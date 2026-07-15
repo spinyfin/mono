@@ -115,3 +115,4 @@ pub(super) use crate::types::WorkRun;
 pub(super) use crate::types::WorkerContextBundle;
 pub(super) use crate::types::WorkerProposal;
 pub(super) use crate::types::WorkerTierDenial;
+pub(super) use crate::boothby::BoothbyActInput;

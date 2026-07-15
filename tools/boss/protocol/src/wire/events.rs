@@ -653,6 +653,9 @@ pub enum FrontendEvent {
         attempt_id: String,
         pr_url: String,
     },
+    /// The guarded Boothby executor verdict, including ordinary refusals.
+    #[worker(passthrough)]
+    BoothbyActed { outcome: crate::BoothbyActOutcome },
     /// Reply for [`FrontendRequest::GetConflictRules`]: the per-path conflict
     /// rules the engine is configured with (empty when none are configured).
     #[worker(passthrough)]

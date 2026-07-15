@@ -295,6 +295,8 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         // Operator diagnostics, editorial evaluation and label resolution
         // drive coordinator workflows, rather than exposing work-model reads.
         R::AuditProductEffort { .. } => bulk_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+        // Boothby acts are serialized and restricted to coordinator authority.
+        R::BoothbyAct { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::CancelExecution { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         // CI classifications and marks are attempt-scoped worker declarations.
         R::ClassifyCiRemediation { .. } => ordered_unreplayable(WorkerAccess::Allow, ProgressionAccess::Deny),

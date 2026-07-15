@@ -130,6 +130,21 @@ remaining_requests! {
         window_days: Option<u32>,
     },
 
+    /// Perform one Boothby catalogue verb against one target — the
+    /// single choke point for every Boothby mutation. Applies the
+    /// blast-radius caps, the live-work / human-touch / lease guards,
+    /// two-pass confirmation for irreversible verbs, and fingerprint
+    /// refusal, then journals the effect to `boothby_actions`.
+    ///
+    /// A refusal is a normal reply, not an error: the outcome enum
+    /// distinguishes "ask again next pass" from "stop asking this
+    /// pass" from "never ask again". Replies with
+    /// [`FrontendEvent::BoothbyActed`].
+    BoothbyAct {
+        #[serde(flatten)]
+        input: BoothbyActInput,
+    },
+
     /// Cancel a non-terminal execution. Marks the execution row
     /// `cancelled`, releases any cube workspace lease it still holds,
     /// and performs a token-verified teardown of the run's tmux session

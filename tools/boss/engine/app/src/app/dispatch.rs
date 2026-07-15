@@ -85,6 +85,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::AnswerAttention { .. } => on_heap(|| attentions::handle_answer_attention(ctx, r)),
         r @ FrontendRequest::AnswerOperatorQuestion { .. } => on_heap(|| work_items::handle_operator_question(ctx, r)),
         r @ FrontendRequest::AuditProductEffort { .. } => on_heap(|| effort::handle_audit_product_effort(ctx, r)),
+        r @ FrontendRequest::BoothbyAct { .. } => on_heap(|| boothby::handle_boothby_act(ctx, r)),
         r @ FrontendRequest::CancelExecution { .. } => on_heap(|| executions::handle_cancel_execution(ctx, r)),
         r @ FrontendRequest::ClassifyCiRemediation { .. } => {
             on_heap(|| ci_remediation::handle_classify_ci_remediation(ctx, r))
