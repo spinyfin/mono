@@ -258,6 +258,12 @@ pub struct StartWorkerInput {
     /// today's launch: no auto-compact window and no compact instructions.
     #[builder(default)]
     pub launch_options: crate::driver::LaunchOptions,
+    /// Forwarded to `WorkerSetupInput` — see that field's doc. Ignored for
+    /// [`WorkerKind::Triage`] / [`WorkerKind::Reviewer`] /
+    /// [`WorkerKind::AnswerAgent`] workers, which never reach the
+    /// standard-worker CLAUDE.md branch it gates.
+    #[builder(default)]
+    pub pr_created_proposals_seam_enabled: bool,
     /// Badge type, project, host, and start-time stamps for the resulting
     /// `LiveWorkerState`. Production dispatch resolves these from the
     /// execution; tests may leave them empty.
