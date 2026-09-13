@@ -321,6 +321,16 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: CostCommand,
     },
+    /// Read-only performance series over the primary tables: review
+    /// duration, execution duration, task lead time, execution outcomes,
+    /// and PRs generated. `boss metrics catalog` lists series and
+    /// dimensions; `boss metrics series` buckets one series. `--json`
+    /// renders the wire shape. Distinct from `bossctl metrics`, which
+    /// still lists the live counter registry.
+    Metrics {
+        #[command(subcommand)]
+        command: MetricCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
