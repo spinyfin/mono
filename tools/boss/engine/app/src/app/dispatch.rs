@@ -91,6 +91,9 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::CommentsDismiss { .. } => on_heap(|| comments::handle_comments_dismiss(ctx, r)),
         r @ FrontendRequest::CommentsGet { .. } => on_heap(|| comments::handle_comments_get(ctx, r)),
         r @ FrontendRequest::CommentsList { .. } => on_heap(|| comments::handle_comments_list(ctx, r)),
+        r @ (FrontendRequest::CommentsApproveEdit { .. } | FrontendRequest::CommentsDismissEdit { .. }) => {
+            on_heap(|| comments::handle_comments_proposed_edit(ctx, r))
+        }
         r @ FrontendRequest::CommentsPostAnswer { .. } => on_heap(|| comments::handle_comments_post_answer(ctx, r)),
         r @ FrontendRequest::CommentsPostFollowup { .. } => on_heap(|| comments::handle_comments_post_followup(ctx, r)),
         r @ FrontendRequest::CommentsRecordGuideOutcome { .. } => {

@@ -616,6 +616,8 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         | R::CommentsPostFollowup { .. }
         | R::CommentsResolve { .. }
         | R::CommentsReviseDoc { .. }
+        | R::CommentsApproveEdit { .. }
+        | R::CommentsDismissEdit { .. }
         | R::CommentsSetIntent { .. }
         | R::CommentsSetStatus { .. }
         | R::CommentsUpdateAnchor { .. }

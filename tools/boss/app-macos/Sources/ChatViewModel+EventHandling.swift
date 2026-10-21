@@ -63,6 +63,7 @@ extension ChatViewModel {
         case .resyncRequired:
             handleResyncRequired() // socket never went down; see ChatViewModel+ResyncRefetch.swift
         case .appSessionRegistered:
+            commentBridge.handleProposalRevisionInvalidation(itemIDs: itemIDs)
             executionLabelsInvalidatedHandler?()
             isAppSessionRegistered = true
             engine.sendRegisterCapabilities(capabilityIds: CapabilityRegistry.shared.all)

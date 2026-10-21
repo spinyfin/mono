@@ -231,6 +231,18 @@ pub enum FrontendRequest {
     CommentsPostAnswer {
         run_id: String,
         body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proposed_edit: Option<ProposedEditInput>,
+    },
+
+    CommentsApproveEdit {
+        entry_id: String,
+        #[serde(default)]
+        instruction: Option<String>,
+    },
+
+    CommentsDismissEdit {
+        entry_id: String,
     },
 
     /// Human-authored follow-up reply in a bucket-2 comment's thread.
