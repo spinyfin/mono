@@ -24,7 +24,7 @@ pub use execution_retention::{
     DEFAULT_RETENTION_KEEP_PER_WORK_ITEM, DEFAULT_RETENTION_MAX_AGE_SECS, ExecutionPruneOutcome,
     ExecutionRetentionPolicy,
 };
-pub use executions_runs::{CancelExecutionOpts, ProviderLimitRequeue};
+pub use executions_runs::{CancelExecutionOpts, CancelledExecution, describe_cancel_actor, ProviderLimitRequeue};
 
 #[cfg(test)]
 mod execution_guardrails_tests;

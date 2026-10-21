@@ -1998,6 +1998,10 @@ fn cancel_execution_queued_only_accepts_ready_refuses_running() {
                 reason: Some("moot after work completed elsewhere".to_owned()),
                 queued_only: true,
                 record_failure_reason: false,
+                keep_work_item_schedulable: false,
+                actor: StatusActor::Engine,
+                peer_pid: None,
+                caller_records_timeline: false,
                 ..CancelExecutionOpts::default()
             },
         )
@@ -2017,6 +2021,10 @@ fn cancel_execution_queued_only_accepts_ready_refuses_running() {
                 reason: Some("requested host became ineligible: inner cause".to_owned()),
                 queued_only: true,
                 record_failure_reason: true,
+                keep_work_item_schedulable: false,
+                actor: StatusActor::Engine,
+                peer_pid: None,
+                caller_records_timeline: false,
                 ..CancelExecutionOpts::default()
             },
         )
@@ -2043,6 +2051,10 @@ fn cancel_execution_queued_only_accepts_ready_refuses_running() {
                 reason: Some("should refuse".to_owned()),
                 queued_only: true,
                 record_failure_reason: false,
+                keep_work_item_schedulable: false,
+                actor: StatusActor::Engine,
+                peer_pid: None,
+                caller_records_timeline: false,
                 ..CancelExecutionOpts::default()
             },
         )
