@@ -450,8 +450,9 @@ impl WorkDb {
         if stale_head {
             let mut conn = self.connect()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tombstone_scope_decision_in_tx(&tx, &batch.cycle_root_id, &proposal.id)?;
-            tx.commit()?;
+            let mut pending = PendingEvents::new();
+            tombstone_scope_decision_in_tx(&tx, &mut pending, &batch.cycle_root_id, &proposal.id)?;
+            self.commit_pending(tx, pending)?;
         }
 
         // incident-002 both-parents deletion tripwire, same halt as the
@@ -479,11 +480,12 @@ impl WorkDb {
             self.hold_cycle_root_for_deletion_signoff(&batch.cycle_root_id, &batch.pr_url, &deletion_signoff)?;
             let mut conn = self.connect()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut pending = PendingEvents::new();
             if let Some(ref existing_task) = existing {
-                tombstone_orphaned_remediation_in_tx(&tx, &existing_task.id, &now_string())?;
+                tombstone_orphaned_remediation_in_tx(&tx, &mut pending, &existing_task.id, &now_string())?;
             }
-            tombstone_scope_decision_in_tx(&tx, &batch.cycle_root_id, &proposal.id)?;
-            tx.commit()?;
+            tombstone_scope_decision_in_tx(&tx, &mut pending, &batch.cycle_root_id, &proposal.id)?;
+            self.commit_pending(tx, pending)?;
         }
 
         let remediating_task = if !deletion_signoff.is_empty() || stale_head {
@@ -792,6 +794,8 @@ impl WorkDb {
         } = extras;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut pending = PendingEvents::new();
+        let mut pending = PendingEvents::new();
         let current_state: Option<String> = tx
             .query_row(
                 "SELECT state FROM worker_proposals WHERE id = ?1",
@@ -821,13 +825,13 @@ impl WorkDb {
             // mints under its own `created_via` key.
             if current_state != ProposalState::Applied.as_str() {
                 if let Some(task_id) = remediating_task_id {
-                    tombstone_orphaned_remediation_in_tx(&tx, task_id, &now_string())?;
+                    tombstone_orphaned_remediation_in_tx(&tx, &mut pending, task_id, &now_string())?;
                 }
                 for task_id in extra_orphan_ids {
-                    tombstone_orphaned_remediation_in_tx(&tx, task_id, &now_string())?;
+                    tombstone_orphaned_remediation_in_tx(&tx, &mut pending, task_id, &now_string())?;
                 }
             }
-            tx.commit()?;
+            self.commit_pending(tx, pending)?;
             return Ok((applied_ref, false));
         }
 
@@ -883,7 +887,6 @@ impl WorkDb {
         }
 
         let now = now_string();
-        let mut pending = PendingEvents::new();
         let batch_rows_changed = tx.execute(
             "UPDATE pr_review_batches
              SET status = 'completed', completed_at = ?2, updated_at = ?2
@@ -1188,8 +1191,9 @@ impl WorkDb {
     pub(crate) fn test_tombstone_orphaned_remediation(&self, task_id: &str) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tombstone_orphaned_remediation_in_tx(&tx, task_id, &now_string())?;
-        tx.commit()?;
+        let mut pending = PendingEvents::new();
+        tombstone_orphaned_remediation_in_tx(&tx, &mut pending, task_id, &now_string())?;
+        commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(())
     }
 }
@@ -1206,6 +1210,10 @@ fn parent_no_longer_revisable(error: &anyhow::Error) -> bool {
 /// Soft-delete a revision/follow-up this call materialised whose owning
 /// proposal turned out not to be the decision that stands (see the
 /// `current_state != Applied` guard in `commit_applied_review_verdict`).
+/// Reason recorded for executions retired with a tombstoned orphaned
+/// remediation.
+const TOMBSTONE_CANCEL_REASON: &str = "orphaned review remediation tombstoned";
+
 /// Soft-delete drops the task from every `tasks.deleted_at IS NULL` list
 /// query (including the `autostart` scheduler query). That is not enough
 /// for dispatch: `list_ready_executions` selects `work_executions` by
@@ -1218,6 +1226,7 @@ fn parent_no_longer_revisable(error: &anyhow::Error) -> bool {
 /// `proposal_id` (keyed by its `created_via`), if one is still live.
 fn tombstone_scope_decision_in_tx(
     tx: &rusqlite::Transaction<'_>,
+    pending: &mut PendingEvents,
     cycle_root_id: &str,
     proposal_id: &str,
 ) -> Result<()> {
@@ -1230,12 +1239,12 @@ fn tombstone_scope_decision_in_tx(
         )
         .optional()?;
     if let Some(decision) = decision {
-        tombstone_orphaned_remediation_in_tx(tx, &decision, &now_string())?;
+        tombstone_orphaned_remediation_in_tx(tx, pending, &decision, &now_string())?;
     }
     Ok(())
 }
 
-fn tombstone_orphaned_remediation_in_tx(tx: &rusqlite::Transaction<'_>, task_id: &str, now: &str) -> Result<()> {
+fn tombstone_orphaned_remediation_in_tx(tx: &rusqlite::Transaction<'_>, pending: &mut PendingEvents, task_id: &str, now: &str) -> Result<()> {
     tx.execute(
         "DELETE FROM pr_review_scope_decisions WHERE decision_task_id = ?1",
         params![task_id],
@@ -1244,6 +1253,19 @@ fn tombstone_orphaned_remediation_in_tx(tx: &rusqlite::Transaction<'_>, task_id:
         "UPDATE tasks SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1 AND deleted_at IS NULL",
         params![task_id, now],
     )?;
+    let pending_executions: Vec<WorkExecution> = {
+        let mut stmt = tx.prepare(
+            "SELECT id FROM work_executions
+             WHERE work_item_id = ?1
+               AND status IN ('queued', 'ready', 'waiting_dependency', 'claimed')",
+        )?;
+        let ids = stmt
+            .query_map(params![task_id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        ids.iter()
+            .map(|id| query_execution(tx, id).require("execution", id))
+            .collect::<Result<Vec<_>>>()?
+    };
     tx.execute(
         "UPDATE work_executions
          SET status = 'cancelled',
@@ -1253,6 +1275,24 @@ fn tombstone_orphaned_remediation_in_tx(tx: &rusqlite::Transaction<'_>, task_id:
            AND status IN ('queued', 'ready', 'waiting_dependency', 'claimed')",
         params![task_id, now],
     )?;
+    for execution in pending_executions {
+        stage_cancel_provenance(
+            tx,
+            pending,
+            CancelProvenance {
+                execution_id: &execution.id,
+                work_item_id: task_id,
+                from_status: execution.status.clone(),
+                actor: StatusActor::Engine,
+                reason: TOMBSTONE_CANCEL_REASON,
+                work_item_moved: false,
+                queued_only: false,
+                peer_pid: None,
+                caller_records_timeline: false,
+            },
+        )?;
+        stage_execution_terminal(pending, tx, &execution.id, task_id)?;
+    }
     Ok(())
 }
 
