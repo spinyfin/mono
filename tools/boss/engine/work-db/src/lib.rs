@@ -1060,6 +1060,7 @@ pub use gatekeeper::{
 };
 pub use gatekeeper_mutations::GatekeeperMutationResult;
 pub use gatekeeper_resolution::{BG_COORDINATOR_NOTES_KEY, MAX_GATEKEEPER_NOTES_BYTES};
+pub use blocked_pr::*;
 pub use github_api_usage_db::{GithubApiCallRow, GithubApiUsageBucket};
 pub use github_merge_intents::{GithubMergeIntent, GithubMergeIntentInsertInput, GithubMergeIntentRecordOutcome};
 pub use guard_reasons::*;
