@@ -1703,6 +1703,13 @@ fn attach_task_projections_with_merge_presentation(
     if let Err(err) = attach_pr_updated_at(conn, &mut tasks, &mut chores) {
         tracing::warn!(?err, task_id = %task.id, "attach_task_derived_projections: pr_updated_at failed; ignoring");
     }
+    if let Err(err) = attach_review_blocked_reason(conn, &mut tasks, &mut chores) {
+        tracing::warn!(
+            ?err,
+            task_id = %task.id,
+            "attach_task_derived_projections: review_blocked_reason failed; ignoring"
+        );
+    }
     if let Err(err) = attach_has_attachments_flag_for_ids(conn, &mut tasks, &mut chores) {
         tracing::warn!(
             ?err,
@@ -1756,6 +1763,7 @@ fn copy_derived_projection_fields(dst: &mut Task, src: &Task) {
     dst.review_section = src.review_section;
     dst.review_blocked_reason = src.review_blocked_reason.clone();
     dst.review_card_summary = src.review_card_summary.clone();
+    dst.review_blocked_category = src.review_blocked_category.clone();
     dst.review_guide_lifecycle = src.review_guide_lifecycle.clone();
     dst.review_guide_readable_version_id = src.review_guide_readable_version_id.clone();
     dst.review_guide_selected_comparison_id = src.review_guide_selected_comparison_id.clone();
