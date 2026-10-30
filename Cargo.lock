@@ -1172,7 +1172,6 @@ dependencies = [
  "tonic",
  "tracing",
  "wiremock",
- "workspace-procs",
 ]
 
 [[package]]
