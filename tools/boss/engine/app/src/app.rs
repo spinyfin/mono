@@ -135,6 +135,7 @@ mod pr_status;
 mod probe_deadline;
 mod probe_dispatch;
 mod probe_interrupt;
+mod probe_reply_text;
 pub(crate) mod probes;
 mod process_signals;
 mod products;

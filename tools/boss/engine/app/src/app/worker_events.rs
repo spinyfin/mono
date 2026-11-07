@@ -3,6 +3,7 @@
 //! Split out of `app.rs`; all `dispatch_*` functions that react to worker
 //! hook events live here. Pure structural move — no behavioural change.
 
+use super::probe_reply_text::read_assistant_reply;
 use super::transcript_persist::persist_transcript_and_capture_cost;
 pub(super) use super::transcript_persist::transcript_offset_for_run;
 use super::*;
@@ -1791,7 +1792,7 @@ pub(super) async fn dispatch_probe_on_stop(
     // falls through to `deliver_probe_via_pane_write`, whose claim then
     // fails and reports `RacedToEmpty` — an anomaly-shaped outcome for what
     // is, on this path, the routine case.
-    if server_state.has_in_flight_probe(run_id) {
+    if server_state.probe_delivery_slot_blocked(run_id) {
         tracing::debug!(
             run_id,
             queued,
@@ -1919,6 +1920,10 @@ pub(super) async fn dispatch_probe_on_post_tool_use(
         tracing::debug!("probe on PostToolUse: hook event carried no run_id");
         return ProbeDispatchOutcome::NoRunId;
     };
+
+    if server_state.next_probe_requires_turn_boundary(run_id) {
+        return ProbeDispatchOutcome::NotADeliveryBoundary;
+    }
 
     // Fast no-op when nothing is queued for this run.
     if !server_state.has_pending_probe(run_id) {
@@ -2054,6 +2059,14 @@ async fn inject_probe_mid_turn(
 /// `tokio::spawn` from the `ProbeRun` handler, so a caller that never sees a
 /// probe arrive has no other way to find out what it decided.
 pub(super) async fn dispatch_probe_now(server_state: &Arc<ServerState>, run_id: &str) -> ProbeDispatchOutcome {
+    if server_state.next_probe_requires_turn_boundary(run_id)
+        && !server_state
+            .live_worker_states
+            .declaration_activity_for_run(run_id)
+            .is_some_and(|activity| activity.at_turn_boundary)
+    {
+        return ProbeDispatchOutcome::NotADeliveryBoundary;
+    }
     let queued = server_state.pending_probe_count(run_id);
     if queued == 0 {
         tracing::debug!(run_id, "probe-now: nothing queued for this run");
@@ -2081,7 +2094,7 @@ pub(super) async fn dispatch_probe_now(server_state: &Arc<ServerState>, run_id: 
         );
         return ProbeDispatchOutcome::NoSlotMapping;
     };
-    if server_state.has_in_flight_probe(run_id) {
+    if server_state.probe_delivery_slot_blocked(run_id) {
         tracing::debug!(
             run_id,
             queued,

@@ -348,6 +348,7 @@ impl ServerState {
                 false,
                 super::probes::ProbeOrigin::Requested,
                 true,
+                false,
             );
             let delivery = super::probe_interrupt::deliver_probe_interrupting(self, run_id, &probe_id).await;
             if delivery.state.is_delivered()
