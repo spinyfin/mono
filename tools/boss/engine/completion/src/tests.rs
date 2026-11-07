@@ -428,6 +428,11 @@ pub struct RecordingProbeQueuer {
 }
 
 impl ProbeQueuer for RecordingProbeQueuer {
+    fn queue_probe_at_turn_boundary(&self, run_id: &str, text: &str) -> bool {
+        self.queue_probe(run_id, text);
+        true
+    }
+
     fn queue_probe(&self, run_id: &str, text: &str) {
         self.calls
             .lock()
@@ -2168,6 +2173,8 @@ mod review_skip_verdicts;
 mod revision_delivery;
 #[cfg(test)]
 mod revision_review_hold;
+#[cfg(test)]
+mod run_done_backstop;
 #[cfg(test)]
 mod status_ledger;
 #[cfg(test)]
