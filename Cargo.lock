@@ -1445,7 +1445,6 @@ dependencies = [
  "boss-engine-recovery",
  "boss-engine-storage-values",
  "boss-engine-structured-output",
- "boss-engine-utils",
  "boss-host-execution",
  "boss-protocol",
  "serde_json",
