@@ -64,17 +64,6 @@ pub fn submit_worker_proposal_with_flags(
     input: SubmitWorkerProposalInput<'_>,
     pr_created_proposals_seam_enabled: bool,
 ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
-    submit_worker_proposal_with_flags(db, input, false)
-}
-
-/// See [`submit_worker_proposal`]. `pr_created_proposals_seam_enabled` is
-/// the caller's composed `worker_proposals && pr_created_proposals_seam`
-/// value; only `apply_pr_created` reads it.
-pub fn submit_worker_proposal_with_flags(
-    db: &WorkDb,
-    input: SubmitWorkerProposalInput<'_>,
-    pr_created_proposals_seam_enabled: bool,
-) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
     let guide = (input.kind == ProposalKind::ReviewGuide).then(|| {
         db.load_review_guide_for_validation(input.execution_id, input.payload_json)
             .map(|guide| {
