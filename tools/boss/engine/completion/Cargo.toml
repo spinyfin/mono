@@ -26,6 +26,7 @@ bon = { workspace = true }
 boss-backoff = { path = "../../backoff" }
 boss-claude-client = { path = "../../claude_client" }
 boss-ci-log-reader = { path = "../ci-log-reader" }
+boss-command-runner = { path = "../../command-runner" }
 boss-dispatch-events = { path = "../dispatch-events" }
 boss-engine-driver = { path = "../driver" }
 boss-engine-effort = { path = "../effort" }

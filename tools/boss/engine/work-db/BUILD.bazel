@@ -196,6 +196,7 @@ rust_test(
     size = "large",
     # Observed locally at roughly 270 seconds; long gives this target 900 seconds.
     timeout = "long",
+    srcs = glob(["src/**/*.rs"]),
     args = [
         "_measurement",
         "--nocapture",
