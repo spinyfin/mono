@@ -103,13 +103,11 @@ impl WorkerCompletionHandler {
         self
     }
 
-    /// Record the merge poller's intentional cancellation of a revision
-    /// execution after its parent PR merged. This is emitted only after the
-    /// durable cancellation succeeds.
+    /// Classify a CI repair after its parent PR merged and its execution was cancelled.
     pub(crate) async fn record_parent_pr_merge_cancellation(
         &self,
         execution: &crate::work::WorkExecution,
-        prior_status: ExecutionStatus,
+        _prior_status: ExecutionStatus,
         chain_root_id: &str,
     ) {
         if let Ok(crate::work::WorkItem::Task(task) | crate::work::WorkItem::Chore(task)) =
@@ -124,16 +122,6 @@ impl WorkerCompletionHandler {
             )
             .await;
         }
-        let mut event = crate::dispatch_events::execution_cancelled_event(
-            &execution.id,
-            &execution.work_item_id,
-            prior_status.as_str(),
-            boss_protocol::StatusActor::Engine.as_str(),
-            "parent_pr_merged",
-            false,
-        );
-        event.details["chain_root_id"] = serde_json::Value::String(chain_root_id.to_owned());
-        self.dispatch_events.emit(event).await;
     }
 
     /// Point structured-output reads at `dir` instead of the process-wide
@@ -691,14 +679,8 @@ impl CompletionRequests for WorkerCompletionHandler {
         let _ = WorkerCompletionHandler::force_release(self, execution_id).await;
     }
 
-    async fn record_parent_pr_merge_cancellation(
-        &self,
-        execution: &boss_protocol::WorkExecution,
-        prior_status: ExecutionStatus,
-        chain_root_id: &str,
-    ) {
-        WorkerCompletionHandler::record_parent_pr_merge_cancellation(self, execution, prior_status, chain_root_id)
-            .await;
+    async fn record_parent_pr_merge_cancellation(&self, execution: &WorkExecution, prior_status: ExecutionStatus, chain_root_id: &str) {
+        WorkerCompletionHandler::record_parent_pr_merge_cancellation(self, execution, prior_status, chain_root_id).await;
     }
 
     async fn force_stop_execution_as(&self, execution_id: &str, actor: boss_protocol::StatusActor, reason: &str) {

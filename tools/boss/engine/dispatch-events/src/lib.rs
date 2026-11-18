@@ -1315,6 +1315,14 @@ pub trait DispatchEventSink: Send + Sync {
     /// commit so provenance is not queued on a bounded, lossy mailbox.
     /// Every sink must explicitly implement this path to avoid losing events.
     fn emit_sync(&self, event: DispatchEvent);
+
+    /// [`Self::emit`] for a publisher that must retry a dropped write. The
+    /// default cannot observe a failure and reports success; a sink that
+    /// persists events overrides it to say whether the event was stored.
+    async fn try_emit(&self, event: DispatchEvent) -> Result<(), String> {
+        self.emit(event).await;
+        Ok(())
+    }
 }
 
 /// Default sink for tests and any caller that doesn't want the
@@ -1539,12 +1547,23 @@ fn recreate_live_file(path: &Path) -> std::io::Result<()> {
 impl DispatchEventSink for JsonlFileSink {
     async fn emit(&self, event: DispatchEvent) {
         let sink = self.clone();
-        if let Err(err) = tokio::task::spawn_blocking(move || sink.emit_sync(event)).await {
+        if let Err(err) = tokio::task::spawn_blocking(move || sink.write_event(event)).await {
             tracing::warn!(?err, "dispatch event writer failed");
         }
     }
 
     fn emit_sync(&self, event: DispatchEvent) {
+        let _ = self.write_event(event);
+    }
+
+    async fn try_emit(&self, event: DispatchEvent) -> Result<(), String> {
+        let sink = self.clone();
+        tokio::task::spawn_blocking(move || sink.write_event(event)).await.map_err(|err| err.to_string())?
+    }
+}
+
+impl JsonlFileSink {
+    fn write_event(&self, event: DispatchEvent) -> Result<(), String> {
         let current_path = self.current_path();
         let execution_path = self.execution_path(&event.execution_id);
 
@@ -1555,6 +1574,7 @@ impl DispatchEventSink for JsonlFileSink {
         let current_result = results.next().expect("append_to_all returns one result per input path");
         let execution_result = results.next().expect("append_to_all returns one result per input path");
 
+        let mut failure = None;
         if let Err(err) = current_result {
             tracing::warn!(
                 ?err,
@@ -1563,6 +1583,7 @@ impl DispatchEventSink for JsonlFileSink {
                 execution_id = %event.execution_id,
                 "failed to append dispatch event to current.jsonl; dropping"
             );
+            failure = Some(format!("current.jsonl: {err}"));
         } else {
             self.maybe_rotate_current(&current_path);
         }
@@ -1575,7 +1596,9 @@ impl DispatchEventSink for JsonlFileSink {
                 execution_id = %event.execution_id,
                 "failed to append dispatch event to per-execution mirror; dropping"
             );
+            failure.get_or_insert_with(|| format!("per-execution mirror: {err}"));
         }
+        failure.map_or(Ok(()), Err)
     }
 }
 

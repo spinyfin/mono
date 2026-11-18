@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::Result;
 use async_trait::async_trait;
 use boss_github::RequiredCheckFailure;
-use boss_protocol::{Attention, AttentionGroup, ExecutionStatus, WorkExecution};
+use boss_protocol::{Attention, AttentionGroup};
 use boss_work_db::{LatePrCandidate, PendingMergeCheck, ReviewBatchDispatch, WorkDb};
 
 /// One slice of GitHub-reported PR lifecycle state, captured by a
