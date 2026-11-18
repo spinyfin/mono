@@ -146,6 +146,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     super::merge_blocking::install_journal_triggers(conn)?;
     super::file_count_allowance::install_journal_triggers(conn)?;
     super::work_provenance::install_journal_triggers(conn)?;
+    super::blocked_pr::install_journal_triggers(conn)?;
     Ok(())
 }
 
