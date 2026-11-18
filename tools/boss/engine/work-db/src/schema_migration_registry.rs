@@ -264,6 +264,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: review_drivers::migrate_agy_reviewer_role,
         },
         Migration {
+            id: comment_thread_entries::PROPOSED_EDIT_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: comment_thread_entries::migrate_proposed_edits,
+        },
+        Migration {
             id: attentions::ANSWER_ACTOR_MIGRATION_ID.into(),
             legacy_version: None,
             apply: attentions::migrate_answer_actor,
