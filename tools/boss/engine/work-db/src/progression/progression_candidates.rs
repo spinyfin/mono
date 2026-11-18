@@ -410,9 +410,10 @@ fn classify_sql(a: &str, root: &str, attention: ClassifyAttention<'_>, include_c
     let abandoned = attention_open("wa.kind = 'abandoned_branch_no_pr'");
     let recovery = attention_open("wa.kind IN ('worker_recovery_permanent_error', 'worker_recovery_exhausted')");
     let review_churn = attention_open("wa.kind = 'churn_guard_parked'");
+    let stopped = crate::EXECUTION_CANCELLED_DISPATCH_FAILED_REASON;
     format!(
         "CASE
-           {cycle_branch}WHEN {a}.dispatch_failed_reason IS NOT NULL THEN
+           {cycle_branch}WHEN {a}.dispatch_failed_reason IS NOT NULL AND {a}.dispatch_failed_reason <> '{stopped}' THEN
                CASE {a}.dispatch_failed_reason
                    WHEN 'churn_guard' THEN 'S2_churn_guard'
                    WHEN 'deliberate_park' THEN 'S3_deliberate_park'
