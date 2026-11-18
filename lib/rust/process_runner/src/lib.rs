@@ -35,6 +35,23 @@ pub fn retry_on_etxtbsy<T>(mut spawn: impl FnMut() -> std::io::Result<T>) -> std
     spawn()
 }
 
+/// Retry an operation up to 50 times, 20 ms apart, if it fails with `ETXTBSY`.
+/// Other errors and successful results are returned immediately.
+pub fn retry_text_file_busy<T>(mut operation: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    // A freshly written executable can be briefly "text file busy" when another
+    // thread forked while its write descriptor was still open; that clears as
+    // soon as the forked child execs, so retry for a short bounded time.
+    let mut attempts = 0;
+    loop {
+        match operation() {
+            Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) && attempts < 50 => {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+}
 /// Run a prepared command, capturing its output, and kill it if it does not
 /// exit before `timeout`.
 ///

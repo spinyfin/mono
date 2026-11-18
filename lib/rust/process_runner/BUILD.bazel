@@ -10,13 +10,13 @@ rust_library(
     visibility = [
         "//tools/boss/command-runner:__pkg__",
         "//tools/boss/engine/codex-hook-trust:__pkg__",
+        "//tools/boss/spoke-package:__pkg__",
         "//tools/changelog:__pkg__",
         "//tools/cube:__pkg__",
         "//tools/release:__pkg__",
     ],
     deps = all_crate_deps(normal = True),
 )
-
 rust_test(
     name = "process_runner_test",
     size = "small",
@@ -26,4 +26,12 @@ rust_test(
         normal = True,
         normal_dev = True,
     ),
+)
+
+rust_test(
+    name = "process_runner_retry_test",
+    size = "small",
+    srcs = ["tests/retry.rs"],
+    edition = "2024",
+    deps = [":process_runner"] + all_crate_deps(normal = True),
 )
