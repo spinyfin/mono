@@ -1320,8 +1320,10 @@ pub fn write_workspace_files_with_options(
     }
     let gitignore_path = config_dir.join(".gitignore");
 
-    let checkleft_pinned =
-        boss_engine_worker_bin::repobin_declares_tool(&input.workspace_path, "checkleft");
+    let checkleft_pinned = boss_engine_worker_bin::environment::workspace_declares_repo_tool(
+        &input.workspace_path,
+        "checkleft",
+    );
     let preamble = driver.agent_rules_preamble(checkleft_pinned);
     let mut rules = render_claude_md_with_invocation(
         input,
