@@ -192,6 +192,16 @@ pub const ATTENTION_LIFECYCLES: &[AttentionLifecycle] = &[
          corrective and never clears the row.",
     ),
     entry(
+        FOREIGN_PR_REFUSED_ATTENTION_KIND,
+        ClearedBy::HumanDecision,
+        "A PR belongs to another work item; a later run starting does not prove that the conflicting binding was repaired.",
+    ),
+    entry(
+        RUN_DONE_FINALIZE_STUCK_ATTENTION_KIND,
+        ClearedBy::HumanDecision,
+        "Finalization stalled after an accepted declaration; a later run does not prove that the earlier execution released its slot and lease. Inspect that execution before resolving.",
+    ),
+    entry(
         RUN_UNDECLARED_ATTENTION_KIND,
         ClearedBy::HumanDecision,
         "The run ended without declaring an outcome. A later run cannot establish what that earlier run delivered.",
