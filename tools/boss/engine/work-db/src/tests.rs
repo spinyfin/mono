@@ -665,8 +665,16 @@ mod work_item_write_tests;
 mod board_review_cache_tests;
 mod board_runtime_cache_tests;
 mod sweep_read_budget_tests;
+
+// Seeded-board scale tests and production-cardinality measurements. They are
+// compiled only into `:work_db_scale_test` (`--cfg=boss_scale_tests`), which
+// runs every test whose path contains `scale`. Keep that word in the name of
+// a module declared here, or the target that builds it never runs it. See the
+// target's comment in BUILD.bazel.
 mod wait_scale_fixture;
+#[cfg(boss_scale_tests)]
 mod wait_scale_tests;
+#[cfg(boss_scale_tests)]
 mod work_tree_scale_tests;
 
 mod board_lane_read_tests;
