@@ -251,8 +251,9 @@ def resolve_checkleft_command(root):
        launcher is an exit-127 stub, so the gate fails closed (the push is
        blocked as a checkleft internal error) rather than silently running
        some other checkleft.
-    3. The workspace repobin (`repobin exec checkleft`), used only after
-       `probe_repobin_checkleft` confirms it can dispatch; a repobin whose
+    3. The bundle repobin at `$BOSS_BIN_DIR/repobin`, or otherwise
+       `<root>/bin/repobin` (never PATH), running `repobin exec checkleft`
+       only after `probe_repobin_checkleft` confirms it can dispatch. A repobin whose
        bazel dispatch is broken falls through instead of taking the whole
        push gate down with it.
     4. `<root>/bin/checkleft`, then a `checkleft` on PATH. The PATH lookup is
