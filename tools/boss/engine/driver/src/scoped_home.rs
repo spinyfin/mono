@@ -2,7 +2,7 @@
 //!
 //! Grok and Antigravity both isolate CLI state under a Boss-owned per-run
 //! `HOME` while still needing the host login home's gh, Cube, jj, git, ssh, and
-//! Bazel configuration and caches. Credential access for tools that use the macOS login
+//! Bazel caches. Credential access for tools that use the macOS login
 //! keychain is a filesystem symlink of that one keychain file — never a
 //! keychain API, never the macOS security CLI, and never a copied token.
 //!
@@ -40,7 +40,6 @@ pub(crate) struct HostToolPaths {
     pub(crate) cube_data_dir: PathBuf,
     pub(crate) cube_config_dir: PathBuf,
     pub(crate) login_keychain: Option<PathBuf>,
-    pub(crate) bazelrc: Option<PathBuf>,
     pub(crate) vcs: HostVcsPaths,
     pub(crate) caches: HostCachePaths,
 }
@@ -81,7 +80,6 @@ impl HostToolPaths {
                 "resolving host Cube config for scoped HOME; set CUBE_CONFIG_DIR or ensure HOME is available",
             )?)
             .maybe_login_keychain(resolve_login_keychain_source())
-            .maybe_bazelrc(nonempty_env("HOME").map(|home| home.join(".bazelrc")))
             .vcs(HostVcsPaths {
                 jj_config: resolve_jj_config(),
                 git_config_global: resolve_git_config_global(),
