@@ -73,8 +73,9 @@ pub struct PrepareRequest<'a> {
     /// A link to the CI build. It is recorded on the draft so that a later run
     /// can say which run left the draft behind.
     pub build_url: Option<&'a str>,
-    /// An operator's instruction to resume a draft for this commit from a
-    /// scheduled build, whatever its claim and however often it was retried.
+    /// Set from `RELEASE_RESUME_DRAFT=1`: resume a draft for this commit from a
+    /// scheduled build, whatever its claim and however many scheduled attempts
+    /// it has used.
     pub resume_draft: bool,
 }
 
@@ -308,21 +309,7 @@ pub fn upload(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str, as
     args.extend(["--repo".to_owned(), config.repo.clone(), "--clobber".to_owned()]);
 
     let command = Command::new("gh", args);
-    retry_command(runner, &command, UPLOAD_ATTEMPTS, "asset upload", || {})
-}
-
-#[derive(Debug, Deserialize)]
-struct ReleaseViewResponse {
-    assets: Vec<ReleaseAssetInfo>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ReleaseAssetInfo {
-    name: String,
-    #[serde(rename = "apiUrl", default)]
-    api_url: String,
-    #[serde(default)]
-    url: String,
+    retry_upload(runner, &command)
 }
 
 #[derive(Debug, Deserialize)]
@@ -366,7 +353,7 @@ pub fn publish(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str) -
         );
     }
 
-    let mut to_verify = required_assets;
+    let mut to_verify = required_assets.clone();
     for asset in &optional_assets {
         if remote_assets.contains_key(asset.as_str()) {
             let checksum = format!("{asset}.sha256");
@@ -409,7 +396,10 @@ pub fn publish(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str) -
     let latest = view_release(runner, config, tag).with_context(|| {
         format!("verification passed, but {tag} could not be read again before publishing; leaving the release draft")
     })?;
-    for asset in &to_verify {
+    // Every configured asset, required or optional, including those that were
+    // absent when verification started. An optional file uploaded during the
+    // download would otherwise be published without a checksum check.
+    for asset in required_assets.iter().chain(optional_assets.iter()) {
         for name in [asset.clone(), format!("{asset}.sha256")] {
             let verified = remote_assets.get(name.as_str()).copied();
             let current = latest.assets.iter().find(|asset| asset.name == name);
@@ -1586,7 +1576,8 @@ project = "tool/PROJECT.yaml"
             Err(RunnerError::new("connection reset by peer")),
         ]);
 
-        let error = prepare(&runner, &config, "ui", Some("job-1"), false).expect_err("exhausted SHA lookup must abort");
+        let error =
+            prepare(&runner, &config, request("ui", Some("job-1"))).expect_err("exhausted SHA lookup must abort");
         assert!(error.to_string().contains("could not resolve SHA"), "{error:#}");
         assert!(
             runner
@@ -1603,8 +1594,10 @@ project = "tool/PROJECT.yaml"
     fn resolve_tag_sha_treats_github_422_no_commit_found_as_missing_without_retrying() {
         let config = ReleaseConfig::parse(CONFIG).expect("config");
         let release = GitHubRelease {
+            id: 1,
             tag_name: "demo-v1.0.0".to_owned(),
             draft: true,
+            body: None,
         };
         let runner = FixtureRunner::new([
             failure("fatal: ambiguous argument 'demo-v1.0.0': unknown revision"),
@@ -1630,8 +1623,10 @@ project = "tool/PROJECT.yaml"
     fn resolve_tag_sha_treats_http_404_as_missing_without_retrying() {
         let config = ReleaseConfig::parse(CONFIG).expect("config");
         let release = GitHubRelease {
+            id: 1,
             tag_name: "demo-v1.0.0".to_owned(),
             draft: false,
+            body: None,
         };
         let runner = FixtureRunner::new([
             failure("fatal: ambiguous argument 'demo-v1.0.0': unknown revision"),
@@ -1657,7 +1652,7 @@ project = "tool/PROJECT.yaml"
         ]);
 
         let error =
-            prepare(&runner, &config, "ui", Some("job-1"), false).expect_err("exhausted release list must abort");
+            prepare(&runner, &config, request("ui", Some("job-1"))).expect_err("exhausted release list must abort");
         assert!(error.to_string().contains("failed to list releases"), "{error:#}");
         assert!(
             runner
@@ -1778,20 +1773,6 @@ source = "github-generated"
         .expect("already-expanded CLI name");
         let calls = runner.calls.into_inner();
         assert!(calls[2].args.iter().any(|arg| arg.ends_with("Boss-1.0.10.zip")));
-    }
-
-    fn release_assets_json(names: &[&str]) -> String {
-        let entries = names
-            .iter()
-            .enumerate()
-            .map(|(idx, name)| {
-                format!(
-                    r#"{{"name":"{name}","apiUrl":"https://api.github.com/repos/example/project/releases/assets/{idx}","url":"https://github.com/example/project/releases/download/tag/{name}"}}"#
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        format!(r#"{{"assets":[{entries}]}}"#)
     }
 
     #[test]
@@ -2085,8 +2066,8 @@ source = "github-generated"
             success(""),
         ]);
 
-        let outcome =
-            prepare(&runner, &config, request("ui", Some("job-1"))).expect("retry should see existing draft and succeed");
+        let outcome = prepare(&runner, &config, request("ui", Some("job-1")))
+            .expect("retry should see existing draft and succeed");
         assert_eq!(
             outcome,
             PrepareOutcome::Created {
@@ -2323,6 +2304,121 @@ source = "github-generated"
             "{error:#}"
         );
         assert!(!published_draft(&runner));
+    }
+
+    #[test]
+    fn publish_leaves_the_release_draft_when_an_optional_asset_appears_during_verification() {
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let required = ["demo-linux", "demo-linux.sha256"];
+        let with_optional = ["demo-linux", "demo-linux.sha256", "demo-darwin", "demo-darwin.sha256"];
+        let runner = FixtureRunner::new([
+            success(&view_json(&required, "notes\n", true, 1).to_string()),
+            success(""),
+            success(&view_json(&with_optional, "notes\n", true, 1).to_string()),
+        ])
+        .with_matching_download();
+
+        let error = publish(&runner, &config, "demo-v1.0.0")
+            .expect_err("an optional asset that was not verified must not be published");
+
+        assert!(
+            error
+                .to_string()
+                .contains("demo-darwin on demo-v1.0.0 changed while it was being verified"),
+            "{error:#}"
+        );
+        assert!(!published_draft(&runner));
+    }
+
+    #[test]
+    fn publish_leaves_the_release_draft_when_an_optional_asset_appears_without_its_sidecar() {
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let required = ["demo-linux", "demo-linux.sha256"];
+        let optional_alone = ["demo-linux", "demo-linux.sha256", "demo-darwin"];
+        let runner = FixtureRunner::new([
+            success(&view_json(&required, "notes\n", true, 1).to_string()),
+            success(""),
+            success(&view_json(&optional_alone, "notes\n", true, 1).to_string()),
+        ])
+        .with_matching_download();
+
+        let error = publish(&runner, &config, "demo-v1.0.0")
+            .expect_err("an optional asset without a sidecar must not be published");
+
+        assert!(
+            error
+                .to_string()
+                .contains("demo-darwin on demo-v1.0.0 changed while it was being verified"),
+            "{error:#}"
+        );
+        assert!(!published_draft(&runner));
+    }
+
+    #[test]
+    fn upload_retries_a_failed_release_view() {
+        let source_dir = tempdir().expect("source dir");
+        let source = source_dir.path().join("binary");
+        fs::write(&source, b"release bytes").expect("write source");
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let runner = FixtureRunner::new([
+            failure("HTTP 502"),
+            release_view(&[], "notes\n"),
+            success(""),
+            success(""),
+        ]);
+
+        upload(
+            &runner,
+            &config,
+            "demo-v1.0.0",
+            &[Asset {
+                name: "demo-linux".to_owned(),
+                source,
+            }],
+        )
+        .expect("the second view succeeds");
+
+        let views = runner
+            .calls
+            .borrow()
+            .iter()
+            .filter(|call| call.args.starts_with(&["release".to_owned(), "view".to_owned()]))
+            .count();
+        assert_eq!(views, 2);
+        assert_eq!(*runner.sleeps.borrow(), vec![Duration::from_secs(5)]);
+        assert!(
+            runner
+                .calls
+                .borrow()
+                .iter()
+                .any(|call| call.args.starts_with(&["release".to_owned(), "upload".to_owned()]))
+        );
+    }
+
+    #[test]
+    fn publish_retries_a_failed_release_view() {
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let assets = ["demo-linux", "demo-linux.sha256"];
+        let runner = FixtureRunner::new([
+            failure("HTTP 502"),
+            release_view(&assets, "notes\n"),
+            success(""),
+            release_view(&assets, "notes\n"),
+            success(""),
+        ])
+        .with_matching_download();
+
+        publish(&runner, &config, "demo-v1.0.0").expect("the second view succeeds");
+
+        let views = runner
+            .calls
+            .borrow()
+            .iter()
+            .filter(|call| call.args.starts_with(&["release".to_owned(), "view".to_owned()]))
+            .count();
+        assert_eq!(views, 3, "one retried view before verification, one after");
+        assert_eq!(*runner.sleeps.borrow(), vec![Duration::from_secs(5)]);
+        assert!(published_draft(&runner));
     }
 
     #[test]
