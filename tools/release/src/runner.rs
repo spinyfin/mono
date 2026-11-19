@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::http_download::{DownloadRequest, download_with_retry};
 
@@ -23,6 +23,9 @@ pub const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct Command {
     pub program: String,
     pub args: Vec<String>,
+    /// Longest the command may run before the runner kills it and reports a
+    /// failure. `None` waits for as long as the command takes.
+    pub timeout: Option<Duration>,
 }
 
 impl Command {
@@ -31,7 +34,16 @@ impl Command {
         Self {
             program: program.into(),
             args: args.into_iter().map(Into::into).collect(),
+            timeout: None,
         }
+    }
+
+    /// Bounds how long the command may run. Meant for network transfers, where
+    /// a stalled connection would otherwise hold the release open indefinitely.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
     }
 }
 
@@ -109,6 +121,12 @@ pub trait CommandRunner {
     fn sleep(&self, duration: Duration) {
         std::thread::sleep(duration);
     }
+
+    /// The current wall-clock time, used to date the claim a run records on a
+    /// draft release. Fixtures override it to keep those dates deterministic.
+    fn now(&self) -> SystemTime {
+        SystemTime::now()
+    }
 }
 
 /// Production command runner for the release CLI.
@@ -117,7 +135,8 @@ pub struct ProcessCommandRunner;
 
 impl CommandRunner for ProcessCommandRunner {
     fn run(&self, command: &Command) -> std::result::Result<CommandOutput, RunnerError> {
-        self.run_with_timeouts(command, Duration::from_secs(60), None)
+        let timeout = command.timeout.unwrap_or(Duration::from_secs(60));
+        self.run_with_timeouts(command, timeout, None)
     }
 
     fn run_with_timeout(
@@ -137,6 +156,7 @@ impl CommandRunner for ProcessCommandRunner {
         let mut cmd = std_command(command);
         let output = run_bounded(&mut cmd, timeout, stall)
             .map_err(|error| RunnerError::new(format!("failed to run {}: {error}", command.program)))?;
+
         Ok(CommandOutput {
             success: output.status.success(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),

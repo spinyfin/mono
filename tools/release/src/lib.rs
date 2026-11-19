@@ -9,11 +9,13 @@ pub mod http_download;
 
 mod config;
 mod decision;
+mod draft_claim;
+mod draft_recovery;
 mod release_state;
 mod runner;
 mod version;
 
-pub use config::{NotesConfig, NotesSource, ReleaseConfig, VersionConfig, VersionScheme};
+pub use config::{NotesConfig, NotesSource, RecoveryConfig, ReleaseConfig, VersionConfig, VersionScheme};
 pub use decision::{SkipDecision, SkipInput, SkipReason, Trigger, assert_allowed_trigger, should_skip, skip_log_line};
 pub use http_download::{DownloadConfig, DownloadRequest};
 pub use release_state::{GitHubRelease, LastReleases, ReleaseState, query_release_state, resolve_last_release};
