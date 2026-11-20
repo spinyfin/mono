@@ -952,6 +952,7 @@ pub mod db_diagnostics;
 mod description_guard;
 mod guide_comments;
 mod guide_feedback;
+mod held_revision_release;
 mod host_load_db;
 mod host_reconcile_queries;
 mod host_storage;
