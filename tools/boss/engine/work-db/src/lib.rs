@@ -1138,6 +1138,7 @@ mod review_guide_recovery;
 mod review_outcomes;
 mod review_recovery_eligibility;
 pub use review_guide_recovery::OrphanedGuideSubmission;
+pub use review_outcomes::ReviewRemediationIncomplete;
 mod review_guide_sources;
 mod review_guide_submission;
 mod review_guide_when_ready;

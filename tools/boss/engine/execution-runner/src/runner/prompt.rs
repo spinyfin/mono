@@ -132,6 +132,8 @@ pub(super) struct ExecutionPromptParams<'a> {
     /// text (paired with slim worker rules). Applies to Standard workers only.
     #[builder(default)]
     slim_worker_brief: bool,
+    #[builder(default)]
+    review_finding_ids: Vec<String>,
 }
 
 /// The structured-output payload this execution's prompt is built around —
@@ -253,6 +255,7 @@ fn compose_execution_prompt_body(
         ci_as_checkleft,
         ci_fix_detailed_brief,
         slim_worker_brief,
+        review_finding_ids,
     } = params;
     let slim_worker_brief = slim_worker_brief && worker_kind_for_execution(&execution.kind) == WorkerKind::Standard;
     let bazel_workspace = if remote_workspace {
@@ -661,8 +664,8 @@ fn compose_execution_prompt_body(
             .slim_worker_brief(slim_worker_brief)
             .build(),
     ));
-    if worker_kind_for_execution(&execution.kind) == WorkerKind::Standard {
-        prompt.push_str("\nIf the task description assigns review findings with stable finding ids, submit every id exactly once using `\"$BOSS_BIN\" propose review-outcomes --body-file /absolute/path/outcomes.json` after publishing the fix and before `propose done`. The JSON is {\"outcomes\":[{\"finding_id\":\"C1\",\"outcome\":\"fixed\",\"commit_sha\":\"<full published commit SHA>\"}]}. Outcomes are fixed, not_fixed, or not_applicable. A non-fixed outcome requires a nonempty reason; fixed requires a full commit SHA on your remediation PR branch. Include all ids even when nothing was changed. Unknown, duplicate, or missing ids are errors. Completion without a complete set is refused. This structured record replaces the legacy findings-status comment for findings with ids; do not post that template for them. Legacy findings without ids retain the comment instructions.\n");
+    if !review_finding_ids.is_empty() {
+        prompt.push_str(&format!("\nThis run is assigned review findings [{}]. Submit every id exactly once using `\"$BOSS_BIN\" propose review-outcomes --body-file /absolute/path/outcomes.json` after publishing the fix and before `propose done`. The JSON is {{\"outcomes\":[{{\"finding_id\":\"C1\",\"outcome\":\"fixed\",\"commit_sha\":\"<full published commit SHA>\"}}]}}. Outcomes are fixed, not_fixed, or not_applicable. A non-fixed outcome requires a nonempty reason; fixed requires a full commit SHA on your remediation PR branch. Include all ids even when nothing was changed. Unknown, duplicate, or missing ids are errors. Completion without a complete set is refused. This structured record replaces the legacy findings-status comment for findings with ids; do not post that template for them. Legacy findings without ids retain the comment instructions.\n", review_finding_ids.join(", ")));
     }
     if let Some(details) = work_item_details(work_item) {
         prompt.push_str("\nThe task you were assigned follows.\n\n## Task description\n\n- details:\n");

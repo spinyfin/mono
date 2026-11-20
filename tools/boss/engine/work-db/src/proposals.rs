@@ -621,8 +621,7 @@ impl WorkDb {
             if matches!(
                 input.kind,
                 ProposalKind::ReviewGuide | ProposalKind::FindingDisposition | ProposalKind::ReviewOutcomes
-            )
-                && let Some(ApplyDecision::Rejected(reason)) = &apply_decision
+            ) && let Some(ApplyDecision::Rejected(reason)) = &apply_decision
             {
                 return Ok(Err(ProposalSubmissionError::new(
                     ProposalErrorCode::NotAccepted,

@@ -1750,6 +1750,16 @@ pub async fn compose_worker_spawn(
             &mut applications,
         )?))
     } else {
+        let review_finding_ids = work_db
+            .assigned_review_finding_ids(&execution.id)
+            .unwrap_or_else(|err| {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    ?err,
+                    "could not load assigned review finding ids for the worker prompt"
+                );
+                Vec::new()
+            });
         super::prompt::compose_execution_prompt_with_evidence(
             ExecutionPromptParams::builder()
                 .review_signal_checks(review_signal_checks)
@@ -1777,6 +1787,7 @@ pub async fn compose_worker_spawn(
                 .ci_as_checkleft(ci_as_checkleft)
                 .ci_fix_detailed_brief(ci_fix_detailed_brief)
                 .slim_worker_brief(slim_worker_brief)
+                .review_finding_ids(review_finding_ids)
                 .build(),
             &mut applications,
         )
