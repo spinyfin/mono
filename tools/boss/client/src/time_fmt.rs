@@ -5,12 +5,12 @@
 //! DST transition from "now" still uses the offset that applied at that
 //! instant. Pass `--utc` for Zulu ISO-8601.
 
-pub(crate) struct DisplayTz {
-    pub(crate) utc: bool,
-    pub(crate) label: String,
+pub struct DisplayTz {
+    pub utc: bool,
+    pub label: String,
 }
 
-pub(crate) fn resolve_display_tz(force_utc: bool) -> DisplayTz {
+pub fn resolve_display_tz(force_utc: bool) -> DisplayTz {
     if force_utc {
         DisplayTz {
             utc: true,
@@ -24,7 +24,7 @@ pub(crate) fn resolve_display_tz(force_utc: bool) -> DisplayTz {
     }
 }
 
-pub(crate) fn format_epoch(epoch_s: i64, tz: &DisplayTz) -> String {
+pub fn format_epoch(epoch_s: i64, tz: &DisplayTz) -> String {
     if tz.utc {
         boss_engine_utils::iso8601::format_epoch_iso8601(epoch_s)
     } else {
@@ -34,7 +34,7 @@ pub(crate) fn format_epoch(epoch_s: i64, tz: &DisplayTz) -> String {
 
 /// Calendar date of a UTC-midnight epoch, `YYYY-MM-DD`. Coordinator day
 /// rows are keyed on midnight UTC, so the date is independent of `--utc`.
-pub(crate) fn format_utc_day(epoch_s: i64) -> String {
+pub fn format_utc_day(epoch_s: i64) -> String {
     boss_engine_utils::iso8601::format_epoch_iso8601(epoch_s)
         .chars()
         .take(10)
@@ -43,7 +43,7 @@ pub(crate) fn format_utc_day(epoch_s: i64) -> String {
 
 /// Format a stored epoch-seconds string for human output. Falls back to the
 /// raw value when it does not parse as an `i64` (legacy non-epoch rows).
-pub(crate) fn format_stored_epoch(raw: &str) -> String {
+pub fn format_stored_epoch(raw: &str) -> String {
     let Ok(epoch_s) = raw.parse::<i64>() else {
         return raw.to_owned();
     };
