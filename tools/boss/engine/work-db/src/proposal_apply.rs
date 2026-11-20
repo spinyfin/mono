@@ -107,6 +107,7 @@ pub fn apply_policy(kind: ProposalKind) -> ProposalApplyPolicy {
         | ProposalKind::ReviewGuide
         | ProposalKind::ReviewReport
         | ProposalKind::FindingDisposition
+        | ProposalKind::ReviewOutcomes
         | ProposalKind::RunDone
         | ProposalKind::Wait => ProposalApplyPolicy::AutoApply,
         // Staged at submission (member reported, batch → applying) but the
@@ -240,6 +241,7 @@ pub(super) fn apply_in_transaction(
             execution_id,
             ctx.prepared_guide.context("missing prepared guide")?,
         ),
+        ProposalKind::ReviewOutcomes => anyhow::bail!("review outcomes require verified submission"),
         ProposalKind::ReviewReport => apply_review_report(tx, execution_id, payload_json, proposal_id),
         ProposalKind::FindingDisposition => {
             super::finding_dispositions::apply_finding_disposition(tx, execution_id, payload_json, proposal_id)
@@ -1251,6 +1253,11 @@ fn apply_run_done(
     let payload: RunDoneProposalPayload =
         serde_json::from_str(payload_json).context("run_done proposal payload_json did not deserialize")?;
 
+    if payload.outcome != boss_protocol::RunDoneOutcome::Blocked
+        && let Err(err) = super::review_outcomes::require_complete(tx, execution_id)
+    {
+        return Ok(ApplyDecision::Rejected(err.to_string()));
+    }
     if let Err(err) = super::queue_ci_evidence::validate_declaration(tx, execution_id, &payload, verified_ci) {
         return Ok(ApplyDecision::Rejected(err.to_string()));
     }

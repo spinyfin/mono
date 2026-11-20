@@ -586,6 +586,7 @@ fn apply_verb(
         | ProposalKind::ReviewReport
         | ProposalKind::ReviewVerdict
         | ProposalKind::FindingDisposition
+        | ProposalKind::ReviewOutcomes
         | ProposalKind::RunDone
         | ProposalKind::Wait => Err(VerbError::Internal(anyhow::anyhow!(
             "`{kind}` is not a progression verb"
