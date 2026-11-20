@@ -5,11 +5,12 @@ edition.workspace = true
 workspace = "../../../.."
 
 [features]
-test-support = ["dep:tempfile", "dep:tracing-subscriber", "rusqlite/backup"]
+test-support = ["dep:libc", "dep:tempfile", "dep:tracing-subscriber", "rusqlite/backup"]
 # Enables production-scale measurement tests (the Bazel `work_tree_scale_test` target).
 scale_measurements = []
 
 [dependencies]
+libc = { version = "0.2", optional = true }
 boss-write-batch = { path = "../write-batch" }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
