@@ -2983,7 +2983,8 @@ pub use events::{FrontendEvent, FrontendEventWorkerVisitor};
 mod invalidation;
 pub use invalidation::{InvalidationClass, MAX_RUNTIME_PATCH_ITEMS, WorkRuntimePatchItem};
 
-// Snapshot / pool-summary DTOs: split out to keep this file under the size limit.
+// Snapshot / pool-summary DTOs: split out to keep this file under the size limit
+// and re-exported so external `boss_protocol::{..}` paths are unchanged.
 mod snapshot_wire;
 pub use snapshot_wire::{
     FeatureFlagSnapshot, OffsiteBackupSettings, OperatorDecisionNotification, SettingSnapshot, TrunkQueueCheckDto,
