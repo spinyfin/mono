@@ -13,4 +13,3 @@ pub(super) fn default_pool_size() -> i64 {
 pub(super) fn default_probe_interrupt() -> bool {
     true
 }
-
