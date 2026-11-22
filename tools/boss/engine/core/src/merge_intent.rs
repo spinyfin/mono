@@ -120,10 +120,10 @@ fn decide(intent: &MergeIntent, current_head: Option<&str>, remediation: MergeIn
 /// attempt and no fix in flight. Called on a definitive clean probe of an
 /// item that is not parked. Ready is the engine's grouping of reviewable
 /// cards (`classify_review_section`): in review, not blocked, no revision
-/// queued or running, no AI review pending, required CI green. Ready can
-/// also hold a deferred-conflict card that is otherwise reviewable;
-/// settling still requires `pr_mergeable_state == mergeable`, so those
-/// cards wait.
+/// queued or running, no AI review pending or missing a current-head
+/// verdict, required CI green. Ready can also hold a deferred-conflict
+/// card that is otherwise reviewable; settling still requires
+/// `pr_mergeable_state == mergeable`, so those cards wait.
 pub async fn settle_after_clean_probe(db: &WorkDb, publisher: &dyn ExecutionPublisher, candidate: &PendingMergeCheck) {
     match settle(db, candidate) {
         Ok(Some(end)) => {
