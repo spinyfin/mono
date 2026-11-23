@@ -1,5 +1,6 @@
 //! Sweep occupants before release and removal; refuse removal when verification fails.
-//! Working-directory ownership catches detached tools after re-parenting.
+//! Working-directory ownership catches detached tools after re-parenting, in
+//! the workspace and in the Claude Code scratch tree that belongs to it.
 
 use std::path::Path;
 use std::time::Duration;
@@ -46,7 +47,15 @@ pub(super) fn sweep_workspace_processes(
     workspace_path: &Path,
     phase: SweepPhase,
 ) -> ReapReport {
-    sweep_scope(table, workspace_id, &Scope::for_workspace(workspace_path), phase)
+    // The holder is finished, so whatever it left in the workspace's Claude
+    // Code scratch tree is leftover too. Read-only occupancy checks do not
+    // look there: a process in it is not writing the checkout.
+    sweep_scope(
+        table,
+        workspace_id,
+        &Scope::for_workspace(workspace_path).with_claude_scratchpads(),
+        phase,
+    )
 }
 
 fn sweep_scope(table: &dyn WorkspaceProcessTable, workspace_id: &str, scope: &Scope, phase: SweepPhase) -> ReapReport {
@@ -111,7 +120,7 @@ pub(super) fn ensure_no_live_processes(
         table,
         workspace_id,
         workspace_path,
-        &Scope::for_workspace(workspace_path),
+        &Scope::for_workspace(workspace_path).with_claude_scratchpads(),
     )
 }
 
@@ -383,6 +392,32 @@ mod tests {
         assert_eq!(json["killed"][0]["signal"], "SIGTERM");
         assert_eq!(json["spared"][0]["pid"], 60);
         assert!(json["survivors"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn release_sweep_reaches_the_workspace_scratch_tree_and_inspection_does_not() {
+        let scratch = workspace_procs::claude_scratchpad_roots(Path::new(WS)).remove(0);
+        let study = scratch.join("session-1/scratchpad/study");
+        let neighbour = workspace_procs::claude_scratchpad_roots(Path::new("/pool/mono-agent-0070")).remove(0);
+        let table = StaticProcessTable::new(
+            vec![
+                fake_process(70, 1, "tmux", study.to_str()),
+                fake_process(71, 70, "python3", study.to_str()),
+                fake_process(72, 1, "python3", neighbour.to_str()),
+            ],
+            900,
+        );
+        let inspected = inspect_workspace_processes(&table, Path::new(WS));
+        assert!(inspected.is_clean(), "{inspected:?}");
+
+        let report = sweep_workspace_processes(&table, "mono-agent-007", Path::new(WS), SweepPhase::Release);
+        assert_eq!(report.killed_pids(), vec![70, 71]);
+        assert!(report.is_clean());
+        assert!(table.is_alive(72), "another workspace's scratch tree is not swept");
+        assert_eq!(
+            sweep_json(&report)["killed"][0]["owned_by"],
+            format!("working directory inside {}", scratch.display())
+        );
     }
 
     #[test]
