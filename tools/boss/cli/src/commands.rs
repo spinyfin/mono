@@ -327,9 +327,17 @@ pub(crate) enum Commands {
     /// / `cache_read_tokens`). Token counts are the measured figures the
     /// system recorded; `--usd` adds an optional, clearly-labelled estimate
     /// against a human-maintained pricing table — never billing truth.
+    /// For full run history (including zero-token/unmeasured runs), see
+    /// `boss runs list`.
     Cost {
         #[command(subcommand)]
         command: CostCommand,
+    },
+    /// Inspect worker run history across time windows, drivers, kinds,
+    /// and statuses (including unmeasured and zero-token runs).
+    Runs {
+        #[command(subcommand)]
+        command: RunsCommand,
     },
 }
 

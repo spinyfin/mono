@@ -1483,6 +1483,12 @@ mod floor_tests {
             Box::new(|c| super::super::question_dedup::migrate(c).unwrap()),
         ));
         steps.push((
+            "20261123_1415_work_runs_created_at_idx",
+            Box::new(|c| {
+                super::super::recurring_read_indexes::migrate_work_runs_created_at_index(c).unwrap();
+            }),
+        ));
+        steps.push((
             "20261203_0721_pr_head_observation_generation",
             Box::new(|c| {
                 c.execute_batch(

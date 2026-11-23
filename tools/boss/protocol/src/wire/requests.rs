@@ -958,6 +958,26 @@ pub enum FrontendRequest {
         id: String,
     },
 
+    /// Every `work_runs` row matching the requested window and/or
+    /// filters, newest first. Read-only; backs `boss runs list`. Replies
+    /// with [`FrontendEvent::RunHistory`].
+    GetRunHistory {
+        #[serde(default)]
+        since_epoch_s: Option<i64>,
+        #[serde(default)]
+        until_epoch_s: Option<i64>,
+        #[serde(default)]
+        driver: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        work_item_id: Option<String>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+
     /// Which product the Boss UI's product chooser is currently set to,
     /// as last reported by the registered app session
     /// ([`FrontendRequest::ReportSelectedProduct`]). Replies with

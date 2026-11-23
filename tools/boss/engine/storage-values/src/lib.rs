@@ -111,6 +111,7 @@ pub struct CostRunRecord {
     /// Kiro credits). `None` on token-billed runs or when no credits were
     /// recorded.
     pub provider_credits: Option<provider_credits::RunProviderCredits>,
+    pub finished_at_epoch_s: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]

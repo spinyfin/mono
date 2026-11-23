@@ -1201,6 +1201,13 @@ fn tag_cases() -> Vec<TagCase> {
             },
             expected_tag: "token_usage_series",
         },
+        TagCase {
+            label: "RunHistory",
+            event: FrontendEvent::RunHistory {
+                report: runs_list_report(),
+            },
+            expected_tag: "run_history",
+        },
         // --- Planner / project lifecycle ---
         TagCase {
             label: "PlannerRunsList",
@@ -2261,6 +2268,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::TopCostConsumers { .. }
         | FrontendEvent::TokenUsageRows { .. }
         | FrontendEvent::TokenUsageSeries { .. }
+        | FrontendEvent::RunHistory { .. }
         | FrontendEvent::PlannerRunsList { .. }
         | FrontendEvent::PlanProjectResult { .. }
         | FrontendEvent::ReleaseProjectResult { .. }
