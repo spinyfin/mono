@@ -90,6 +90,37 @@ The change is resolved again inside the answer's transaction. A deleted target i
 
 A deleted or terminal revision to be archived, an already-standing merge request, an unchanged priority, a dependency already removed, a start whose item already has a queued or running run, or a stop-worker with no live worker instead records the answer with “nothing was left to change”. If the priority has changed since the question was asked, the chosen priority overwrites it.
 
+## Moot CI-fix attempts
+
+A CI-fix revision is created by a `ci_remediations` attempt, and the two are meant to end together. When the revision never gets a worker (its run was cancelled, it was left with automatic start off), the attempt stays `pending` with nothing to finish it, and:
+
+- every later revision on the PR waits behind the dead one;
+- for a merge-queue failure, the PR's stored CI state reads `fail` although every check on its head passes;
+- the board keeps the attempt's "ci failing (n/m)" badge.
+
+On every open probe with green head CI, whatever the mergeability, the merge poller retires such an attempt, archives its revision and releases what waited on it. That includes an item held on `awaiting_operator_answer` with an open question and an active CI-fix: the poller probes it only for this retire, leaves the question's hold in place, and does not admit the row to automatic remediation or merge.
+
+A merge-queue failure is not a required check on the PR head. Head CI is green by construction for those, so a ready or autostart queue-side fix stays pending until one of the three reasons below. Closing it on green head CI alone would drop a real prerequisite. The next writer that can make a queue-side fix moot is a runnable revision of the same PR chain, not a parked dependent or a dependent on another PR.
+
+The reason is recorded as the attempt's `failure_reason`:
+
+| `failure_reason`                      | When                                                                                                                                                                                                                           |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `moot_head_ci_green`                  | The failure was on the PR head, and the head is green now.                                                                                                                                                                     |
+| `moot_conflict_preempts_queue_fix`    | The failure was on a merge-queue build, and the PR now conflicts with its base. It cannot re-enter the queue until the conflict is resolved, which moves the head.                                                             |
+| `moot_stopped_ahead_of_queued_writer` | The failure was on a merge-queue build, the fix was stopped (no run queued, automatic start off), and another writer on the PR is queued behind it. That writer moves the head, which supersedes a merge-queue failure anyway. |
+| `moot_revision_closed`                | The revision was already archived or deleted. Only the attempt is retired.                                                                                                                                                     |
+| `revision_archived_by_owner`          | The owner's answer closed the revision (see above).                                                                                                                                                                            |
+
+Left alone, always:
+
+- a revision a worker is on (`claimed`, `running`, `waiting_human`);
+- a revision that has delivered (`in_review`, or its implementation completed);
+- a merge-queue fix on a PR that still merges cleanly, unless it is both stopped and in another writer's way. Head CI is green by construction for a merge-queue failure, and a fix that is queued to run is doing its job;
+- a parked item.
+
+The retire emits `CiFailureCleared`, and the same pass writes the head's real CI state. An owner answer that archives the revision publishes the same event after commit, so the card's "ci failing" badge is not left on a stale pending row. To see it happen, read `ci_watch: retired a moot CI-fix attempt` in the engine log, or `boss engine ci list --work-item <id>`.
+
 ## Where the code is
 
 - Bound changes, wording refusal, and the answer hook: `tools/boss/engine/work-db/src/answer_actions.rs`, called from `apply_run_done` and from `answer_operator_question_from`.

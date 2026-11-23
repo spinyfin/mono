@@ -2878,6 +2878,7 @@ impl WorkDb {
             crate::answer_actions::apply_bound_in_tx(self, &mut pending, &tx, &task, &question, &chosen, actor)?;
         touched_work_item_ids.extend(bound.touched);
         let stopped_execution_ids = bound.stopped_executions;
+        let retired_ci_attempts = bound.retired_attempts;
 
         if let Some(reason) = archive_reason {
             anyhow::ensure!(
@@ -2909,6 +2910,7 @@ impl WorkDb {
             .touched_work_item_ids(touched_work_item_ids)
             .maybe_dispatch_work_item_id(dispatch_work_item_id)
             .stopped_execution_ids(stopped_execution_ids)
+            .retired_ci_attempts(retired_ci_attempts)
             .build())
     }
 }
