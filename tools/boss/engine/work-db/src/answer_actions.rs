@@ -27,6 +27,7 @@
 //! a human answerer may make a bound change.
 
 use super::*;
+use crate::moot_ci_fix::retire_attempts_of_closed_revision_in_tx;
 use crate::progression_scope::check_progression_scope_on;
 use crate::progression_verbs::resolve_target;
 use crate::task_status_audit::abandon_cause;
@@ -618,10 +619,16 @@ pub(crate) fn apply_bound_in_tx(
             anyhow::ensure!(archived == 1, "revision {} changed underneath the answer", revision.id);
             // Whatever was queued behind the revision is released.
             cascade_dependents_after_prereq_status_change(pending, conn, &revision.id, "archived", &now)?;
+            let retired = retire_attempts_of_closed_revision_in_tx(
+                conn, pending, &revision.id, "revision_archived_by_owner",
+            )?;
             stage_task_board_change(pending, conn, &revision.id)?;
             let mut made = format!("closed revision {}", name_of(&revision));
             if !waiting.is_empty() {
                 made.push_str(&format!("; {} no longer waits on it", waiting.join(", ")));
+            }
+            if !retired.is_empty() {
+                made.push_str("; the CI attempt that created it was retired");
             }
             application.touched.push(revision.id);
             application.touched.extend(waiting);

@@ -947,6 +947,8 @@ mod github_merge_intents;
 mod merge_conflict_merging;
 pub use merge_conflict_merging::human_reason as human_conflict_stop_reason;
 mod merge_intent;
+mod moot_ci_fix;
+pub use moot_ci_fix::{MootCiFixReason, MootCiFixRetirement};
 mod operator_answer_outcome;
 mod operator_disposition;
 pub mod parking;
