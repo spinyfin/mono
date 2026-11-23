@@ -181,6 +181,9 @@ fn the_owners_yes_closes_the_dead_revision_and_releases_what_waited_on_it() {
     for moved in [&stuck.ci_fix, &stuck.conflict_work] {
         assert!(outcome.touched_work_item_ids.contains(moved), "{moved}");
     }
+    assert_eq!(outcome.retired_ci_attempts.len(), 1);
+    assert_eq!(outcome.retired_ci_attempts[0].id, stuck.attempt);
+    assert_eq!(outcome.retired_ci_attempts[0].status, "abandoned");
     // Answering again is the idempotent repeat it always was.
     answer(&fx, &stuck.item, OperatorAnswer::YesNo { value: true }).expect("idempotent repeat");
 }

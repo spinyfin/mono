@@ -742,6 +742,10 @@ const NOT_UPKEEP: &[(&str, &str)] = &[
         "list_short_id_candidates",
         "read-only short-id lookup for chat/UI reveal disambiguation (must include parked rows so they stay revealable); mints no execution or upkeep",
     ),
+    (
+        "list_chores_awaiting_operator_answer_with_active_ci_fix",
+        "observation-only for the merge poller's moot CI-fix retire; it never nominates or mints, and the question hold is not a parked row",
+    ),
 ];
 
 const LISTING_KEYWORDS: &[&str] = &[

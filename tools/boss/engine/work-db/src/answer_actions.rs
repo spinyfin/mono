@@ -502,6 +502,7 @@ pub(crate) struct BoundApplication {
     /// Executions the change cancelled while a worker was on them. Their pane
     /// and workspace lease are released by the caller once the answer commits.
     pub stopped_executions: Vec<String>,
+    pub retired_attempts: Vec<CiRemediation>,
 }
 
 /// Why the question a `run_done` declaration carries may not be asked as it
@@ -725,6 +726,7 @@ pub(crate) fn apply_bound_in_tx(
             }
             application.touched.push(revision.id);
             application.touched.extend(waiting);
+            application.retired_attempts = retired;
             made
         }
         Plan::Start(target) => {
