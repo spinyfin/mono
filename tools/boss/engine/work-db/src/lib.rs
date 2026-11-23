@@ -877,6 +877,8 @@ mod github_api_usage_db;
 mod github_dequeue_identity;
 mod github_merge_intents;
 mod guard_reasons;
+mod moot_ci_fix;
+pub use moot_ci_fix::{MootCiFixReason, MootCiFixRetirement};
 mod guide_comments;
 mod guide_feedback;
 mod held_revision_release;
