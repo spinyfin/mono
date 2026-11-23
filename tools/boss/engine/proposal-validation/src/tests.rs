@@ -964,7 +964,6 @@ fn run_done_superseded_by_accepts_pr_references_only_on_delivered() {
     let parsed: RunDoneProposalPayload = serde_json::from_str(&blocked_canonical).unwrap();
     assert_eq!(parsed.superseded_by.as_deref(), Some("#2977"));
 }
-
 #[test]
 fn finding_disposition_accepts_checkable_evidence_and_rejects_uncheckable_or_missing() {
     for (disposition, evidence) in [
