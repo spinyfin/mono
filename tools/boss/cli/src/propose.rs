@@ -822,9 +822,7 @@ pub(crate) struct RunDoneArgs {
     /// The options of a `multiple-choice` question, each a short single-line
     /// button label: two to six distinct, non-empty values, e.g.
     /// `--choices "Chore is obsolete, archive it" "Rebase and retry"`. Pair
-    /// every option with `--dispositions` in the same order. An option names
-    /// what happens when it is picked, never something the repo owner would
-    /// then have to do.
+    /// every option with `--dispositions` in the same order.
     #[arg(
         long,
         num_args = 1..,
@@ -1376,11 +1374,6 @@ fn payload_for(command: ProposeCommand) -> Result<(ProposalKind, serde_json::Val
         ProposeCommand::Done(args) => {
             let criterion = args.criterion.clone();
             let same_as = args.same_as.clone();
-            let answer_actions = args
-                .on_answer
-                .iter()
-                .map(|flag| boss_protocol::AnswerAction::parse(flag).map_err(CliError::usage))
-                .collect::<Result<Vec<_>, _>>()?;
             let question = operator_question_from_flags(&args)?;
             let mut payload = serde_json::to_value(RunDoneProposalPayload {
                 queue_ci_evidence: read_queue_ci_evidence(args.queue_ci_evidence_file)?,
@@ -1397,16 +1390,6 @@ fn payload_for(command: ProposeCommand) -> Result<(ProposalKind, serde_json::Val
             // `boss_protocol::run_done_question_criterion`.
             if let (Some(criterion), Some(object)) = (criterion, payload.as_object_mut()) {
                 object.insert("criterion".to_owned(), serde_json::Value::String(criterion));
-            }
-            // So do the changes bound to answers; see
-            // `boss_protocol::run_done_answer_actions`.
-            if !answer_actions.is_empty()
-                && let Some(object) = payload.as_object_mut()
-            {
-                object.insert(
-                    boss_protocol::ANSWER_ACTIONS_KEY.to_owned(),
-                    serde_json::json!(answer_actions),
-                );
             }
             if let (Some(main_commit), Some(check_name), Some(object)) =
                 (args.main_red_commit, args.main_red_check, payload.as_object_mut())
@@ -2170,7 +2153,6 @@ fn flag_hint_for_field(kind: ProposalKind, field: &str) -> Option<&'static str> 
         (ProposalKind::Wait, "duration_secs") => Some("--duration"),
         (ProposalKind::Wait, "waiting_on") => Some("--waiting-on"),
         (ProposalKind::RunDone, "criterion") => Some("--criterion"),
-        (ProposalKind::RunDone, "answer_actions") => Some("--on-answer"),
         (ProposalKind::RunDone, "main_red" | "main_red.main_commit") => Some("--main-red-commit"),
         (ProposalKind::RunDone, "main_red.check_name") => Some("--main-red-check"),
         (ProposalKind::Revise, "brief") => Some("--brief / --brief-file"),
