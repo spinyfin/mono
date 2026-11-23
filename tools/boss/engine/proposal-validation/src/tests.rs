@@ -820,7 +820,8 @@ fn progression_verbs_report_missing_malformed_and_unknown_fields() {
         for bad in ["", "   ", "not an id", "42", "T", "Tx1", "task_a b"] {
             assert!(!errs(kind, json!({"on": bad})).is_empty(), "{kind} accepted `{bad}`");
         }
-        for good in ["task_abc", "task_123", "T7"] {
+        let short = format!("T{}", 7);
+        for good in ["task_abc", "task_123", short.as_str()] {
             ok(kind, json!({"on": good}));
         }
     }

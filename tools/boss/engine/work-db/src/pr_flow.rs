@@ -2743,7 +2743,6 @@ impl WorkDb {
             }
             _ => None,
         };
-        let chosen = answer.clone();
         match (answer, &question.question.answer_type) {
             // The engine's own question when progression ran out of attempts.
             (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
