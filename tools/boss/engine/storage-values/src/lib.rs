@@ -103,6 +103,7 @@ pub struct CostRunRecord {
     /// review-batch role and its task's provenance. `None` elsewhere, where the
     /// stage is derived from `execution_kind` alone.
     pub pipeline_stage: Option<String>,
+    pub finished_at_epoch_s: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
