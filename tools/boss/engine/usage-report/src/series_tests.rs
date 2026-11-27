@@ -1265,4 +1265,12 @@ fn coordinator_hour_slices_stay_out_of_the_tokens_per_run_normalizer() {
             .any(|n| n.code == note::COORDINATOR_HOUR_SLICES),
         "coordinator slices emit the COORDINATOR_HOUR_SLICES coverage note"
     );
+    let coordinator_note = report
+        .coverage
+        .notes
+        .iter()
+        .find(|n| n.code == note::COORDINATOR_HOUR_SLICES)
+        .unwrap();
+    assert!(coordinator_note.detail.contains("hourly/model slices"));
+    assert!(coordinator_note.detail.contains("worker work only"));
 }
