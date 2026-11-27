@@ -228,7 +228,6 @@ pub fn build_usage_rows_report(
         .pricing_gaps(gaps.into_iter().collect())
         .taskless(taskless)
         .tasks(task_nodes)
-        .maybe_coordinator_measurement(coordinator_measurement)
         .build()
 }
 
@@ -480,7 +479,6 @@ fn build_groups(
                     .calls(calls)
                     .tool_calls(tool_calls)
                     .subgroups(build_groups(ctx, &members, &dims[1..], &key))
-                    .maybe_coordinator_measurement(coordinator_measurement)
                     .build()
             } else {
                 let (tasks, taskless) = build_tree(ctx, &members);
@@ -491,7 +489,6 @@ fn build_groups(
                     .tool_calls(tool_calls)
                     .tasks(tasks)
                     .taskless(taskless)
-                    .maybe_coordinator_measurement(coordinator_measurement)
                     .build()
             }
         })
