@@ -99,6 +99,12 @@ pub mod claude {
             self.admission(model).await
         }
 
+        /// `claude -p /usage` is a local slash command: the envelope comes
+        /// back with `num_turns: 0` and `total_cost_usd: 0`.
+        fn spends_model_tokens(&self) -> bool {
+            false
+        }
+
         async fn probe(&self) -> DriverQuotaOutcome {
             // Remaining environment is inherited so the CLI can resolve
             // OAuth credentials from the macOS keychain / `~/.claude`.
@@ -301,6 +307,12 @@ pub mod codex {
 
         async fn probe_admission(&self, model: &str) -> crate::admission::AdmissionReport {
             self.admission(model).await
+        }
+
+        /// `account/rateLimits/read` is a first-class app-server method:
+        /// one handshake, no thread, no model turn.
+        fn spends_model_tokens(&self) -> bool {
+            false
         }
 
         async fn probe(&self) -> DriverQuotaOutcome {
@@ -821,6 +833,12 @@ pub mod grok {
 
         async fn probe_admission(&self, model: &str) -> crate::admission::AdmissionReport {
             self.admission(model).await
+        }
+
+        /// HTTPS GET of the CLI's billing endpoint. Headless `grok -p /usage`
+        /// would treat the text as a model prompt; this probe does not.
+        fn spends_model_tokens(&self) -> bool {
+            false
         }
 
         async fn probe(&self) -> DriverQuotaOutcome {

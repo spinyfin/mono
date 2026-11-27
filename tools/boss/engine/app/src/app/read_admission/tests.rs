@@ -202,7 +202,27 @@ fn execution_options_do_not_change_diagnostic_view_identity() {
         key_id(&tree(false, None, Some(sel_next_day)))
     );
     assert_eq!(
-        key_id(&R::GetDriverQuotaUsage { refresh: false }),
-        key_id(&R::GetDriverQuotaUsage { refresh: true })
+        key_id(&R::GetDriverQuotaUsage {
+            refresh: false,
+            since_epoch_s: None,
+            until_epoch_s: None,
+        }),
+        key_id(&R::GetDriverQuotaUsage {
+            refresh: true,
+            since_epoch_s: None,
+            until_epoch_s: None,
+        })
+    );
+    assert_ne!(
+        key_id(&R::GetDriverQuotaUsage {
+            refresh: false,
+            since_epoch_s: Some(1),
+            until_epoch_s: None,
+        }),
+        key_id(&R::GetDriverQuotaUsage {
+            refresh: false,
+            since_epoch_s: Some(2),
+            until_epoch_s: None,
+        })
     );
 }

@@ -757,6 +757,14 @@ pub enum FrontendRequest {
     GetDriverQuotaUsage {
         #[serde(default)]
         refresh: bool,
+        /// Inclusive start of the retained-history window, epoch seconds.
+        /// When set, the reply's snapshot carries [`crate::DriverQuotaHistory`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_epoch_s: Option<i64>,
+        /// Inclusive end of the retained-history window, epoch seconds.
+        /// Defaults to now when `since_epoch_s` is set and this is omitted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_epoch_s: Option<i64>,
     },
 
     /// Query the current driver traffic split (the six-way `grok` /
