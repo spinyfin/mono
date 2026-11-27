@@ -944,6 +944,10 @@ pub enum FrontendRequest {
         series_id: Option<String>,
     },
 
+    /// What automated reviews found in a time window and what became of it.
+    /// Read-only; replies with [`FrontendEvent::ReviewYieldReport`].
+    GetReviewYieldReport(crate::ReviewYieldRequest),
+
     GetRun {
         id: String,
     },

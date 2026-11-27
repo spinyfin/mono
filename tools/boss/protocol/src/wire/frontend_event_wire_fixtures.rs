@@ -432,3 +432,12 @@ pub(super) fn runs_list_report() -> crate::RunsListReport {
         .until_epoch_s(1_747_000_000)
         .build()
 }
+
+pub(super) fn review_yield_report() -> crate::ReviewYieldReport {
+    crate::ReviewYieldReport::builder()
+        .generated_at_epoch_s(1_747_000_000)
+        .since_epoch_s(1_746_000_000)
+        .until_epoch_s(1_747_000_000)
+        .build()
+}
+

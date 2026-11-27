@@ -1141,6 +1141,7 @@ mod review_scope_gate;
 mod review_section;
 mod review_verdict_apply;
 mod review_verdicts;
+mod review_yield_db;
 mod revise_doc;
 mod revision_helpers;
 pub mod revision_sequencing;

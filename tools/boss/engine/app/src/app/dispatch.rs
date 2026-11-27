@@ -212,6 +212,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::GetReviewGuideSummary { .. } => {
             on_heap(|| review_guide::handle_get_review_guide_summary(ctx, r))
         }
+        r @ FrontendRequest::GetReviewYieldReport(_) => on_heap(|| cost::handle_get_review_yield_report(ctx, r)),
         r @ FrontendRequest::GetRun { .. } => on_heap(|| executions::handle_get_run(ctx, r)),
         r @ FrontendRequest::GetSelectedProduct => on_heap(|| selected_product::handle_get_selected_product(ctx, r)),
         r @ FrontendRequest::GetSettings => on_heap(|| engine_meta::handle_get_settings(ctx, r)),
