@@ -59,10 +59,11 @@ pub use experiments::{
     ExperimentArmSet, ExperimentLane, ExperimentListState, ExperimentListing, ExperimentSpec, ExperimentState,
     INVESTIGATION_ROUTING_AB_SPLIT_FLAG, INVESTIGATION_ROUTING_EXPERIMENT, MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG,
     MIN_REVIEW_CHANGED_LINES_EXPERIMENT, MIN_REVIEW_CHANGED_LINES_TREATMENT, POST_MERGE_REVIEW_SLIM_AB_SPLIT_FLAG,
-    POST_MERGE_REVIEW_SLIM_EXPERIMENT, REVISION_GATE_BAR_AB_SPLIT_FLAG, REVISION_GATE_BAR_EXPERIMENT,
-    SUPERVISOR_STANDARD_TIER_AB_SPLIT_FLAG, SUPERVISOR_STANDARD_TIER_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG,
-    TREATMENT_BUCKET_LIMIT, WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, WORKER_AUTOCOMPACT_EXPERIMENT, ab_split_flag_name,
-    assign_arm, experiment_state, is_valid_key, list_experiments, resolve_arms, resolve_coordinator_arms,
+    POST_MERGE_REVIEW_SLIM_EXPERIMENT, REVIEW_GUIDE_WHEN_READY_AB_SPLIT_FLAG, REVIEW_GUIDE_WHEN_READY_EXPERIMENT,
+    REVISION_GATE_BAR_AB_SPLIT_FLAG, REVISION_GATE_BAR_EXPERIMENT, SUPERVISOR_STANDARD_TIER_AB_SPLIT_FLAG,
+    SUPERVISOR_STANDARD_TIER_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG, TREATMENT_BUCKET_LIMIT,
+    WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, WORKER_AUTOCOMPACT_EXPERIMENT, ab_split_flag_name, assign_arm,
+    experiment_state, is_valid_key, list_experiments, resolve_arms, resolve_coordinator_arms,
 };
 
 /// One feature flag entry in the registry. The registry is the
@@ -616,6 +617,31 @@ pub const REGISTRY: &[FeatureFlagSpec] = &[
              share one arm. On: half of families are treated and the rest are control. Off: every family is \
              treated. Has no effect while `claude_lean_environment` is off. DEFAULT ON, so switching \
              `claude_lean_environment` on starts the split; turn this off to treat every family.",
+        category: EXPERIMENT_FLAG_CATEGORY,
+        default_enabled: true,
+        capability_id: None,
+    },
+    FeatureFlagSpec {
+        name: REVIEW_GUIDE_WHEN_READY_EXPERIMENT,
+        description: "Experiment `review_guide_when_ready` (token-consumption investigation R6; no lane). For a \
+             treated PR family a new source capture no longer starts a review guide. One guide is generated when \
+             the PR is ready for a person (no live review batch or revision, required checks green as the merge \
+             poller sees them) or when someone opens the PR's guide and none exists for its current comparison, \
+             whichever comes first, at `small` effort (Codex `medium`) instead of `medium` (Codex `high`). Which \
+             families are treated is decided by `review_guide_when_ready_ab_split`, and every launch records its \
+             family's arm. Has no effect while `token_experiments` is off. DEFAULT \
+             OFF: ships inert. Kill switch: set false and the next capture and the next guide launch behave as \
+             before; a guide already running keeps the effort it started with.",
+        category: EXPERIMENT_FLAG_CATEGORY,
+        default_enabled: false,
+        capability_id: None,
+    },
+    FeatureFlagSpec {
+        name: REVIEW_GUIDE_WHEN_READY_AB_SPLIT_FLAG,
+        description: "Run `review_guide_when_ready` as an A/B experiment on half of PR families, chosen by a stable \
+             hash of the PR family and the experiment key. On: half of families are treated and the rest are \
+             control. Off: every family is treated. Has no effect while `review_guide_when_ready` is off. DEFAULT \
+             ON, so switching `review_guide_when_ready` on starts the split; turn this off to treat every family.",
         category: EXPERIMENT_FLAG_CATEGORY,
         default_enabled: true,
         capability_id: None,
