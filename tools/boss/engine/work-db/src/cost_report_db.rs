@@ -781,6 +781,35 @@ impl WorkDb {
         fill_resolved_cost_drivers(self, records);
     }
 
+    /// Recent and still active runs, including executions without a task.
+    pub(super) fn quota_token_records(&self, since: i64) -> Result<Vec<CostRunRecord>> {
+        let conn = self.connect()?;
+        let columns = COST_RECORD_COLUMNS.replace("t.name,", "COALESCE(t.name, we.kind),");
+        let mut records = conn
+            .prepare(&format!(
+                "SELECT {columns} FROM work_runs wr
+             JOIN work_executions we ON we.id = wr.execution_id
+             LEFT JOIN tasks t ON t.id = we.work_item_id
+             WHERE CAST(wr.created_at AS INTEGER) >= ?1
+                OR wr.finished_at IS NULL OR CAST(wr.finished_at AS INTEGER) >= ?1"
+            ))?
+            .query_map([since], map_cost_run_record)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(conn);
+        let ids: Vec<&str> = records
+            .iter()
+            .filter(|r| r.driver.is_none())
+            .map(|r| r.execution_id.as_str())
+            .collect();
+        let drivers = self.get_execution_driver_slugs_lenient(&ids)?;
+        for record in &mut records {
+            if record.driver.is_none() {
+                record.driver = drivers.get(&record.execution_id).cloned().flatten();
+            }
+        }
+        Ok(records)
+    }
+
     /// Every `work_runs` row created in `[since_epoch_s, until_epoch_s)`
     /// with its execution, launch tuple and task context, for the usage rows
     /// request. A review guide run carries the task that owns its PR as
