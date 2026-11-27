@@ -252,6 +252,23 @@ The three routing experiments are independent: each has its own flag and split, 
 
 To run any of them, switch its key on (a half-and-half split starts), switch `<key>_ab_split` off to treat every family, and switch the key off to stop. To read them: `boss cost rows --experiment <key> --group-by experiment_arm,model` with `--filter pipeline_stage=review_supervisor`, `--filter pipeline_stage=ci_fix_revision`, or `--filter task_kind=investigation,design`.
 
+### `post_merge_review_slim`
+
+| Property        | Value                                                                                                                                                                                                                                                                              |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Source          | R1 steps 1–2 of the token-consumption investigation.                                                                                                                                                                                                                               |
+| Lane            | `post_merge_review`                                                                                                                                                                                                                                                                |
+| Requires        | `token_experiments` and `review_batch_fanout`.                                                                                                                                                                                                                                     |
+| Runs it changes | Post-merge reviewers and admission of reviews for their follow-up PR families.                                                                                                                                                                                                     |
+| Treatment       | Boss `medium` effort (provider `high`) instead of `large` (provider `xhigh`); embeds the landed merge-commit diff with lockfiles excluded when it fits `BOSS_MAX_EMBED_DIFF_LINES`; skips post-merge reviews of families minted by a post-merge review, including their revisions. |
+| Control         | Existing effort, prompt and Deep eligibility, including recursive reviews.                                                                                                                                                                                                         |
+| Effect          | Post-merge review runs and tokens per run, grouped by experiment arm.                                                                                                                                                                                                              |
+| Guardrail       | Critical and high findings per post-merge review, and the share of follow-ups that merge.                                                                                                                                                                                          |
+| Stop early when | Treated reviews find fewer than half the critical and high findings of control, after at least 40 reviews per arm; any hard failure stops immediately.                                                                                                                             |
+
+**Ships inert.** The operator enables `post_merge_review_slim` in Debug → Feature Flags after the reporting prerequisites above land. `post_merge_review_slim_ab_split` defaults on for a half-and-half split; turn it off to treat every family. Turn the experiment off to restore ordinary admission and subsequent launches. Pre-merge diff embedding keeps lockfiles. A zero cap, oversized filtered diff or failed fetch keeps the reviewer-fetch fallback; no diff is truncated.
+
+
 ## Rules for every experiment
 
 - **A hard failure stops an experiment at once.** A treated run that cannot start, loses its hooks, or ends in a state the engine cannot classify is a reason to turn the key off without waiting for a count.
