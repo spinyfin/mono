@@ -665,10 +665,6 @@ fn resolve_batch_reviewer_spawn(
         .map_err(|error| anyhow::anyhow!("review batch effort/model resolution: {error}"))
 }
 
-const REVIEW_GUIDE_MODEL: &str = "gpt-6-astra";
-const REVIEW_GUIDE_EFFORT: EffortLevel = EffortLevel::Medium;
-const REVIEW_GUIDE_EFFORT_VALUE: &str = "high";
-
 /// The enforced-fixed Astra profile for every `pr_review_guide` execution:
 /// driver `codex`, model `gpt-6-astra`, `EffortLevel::Medium` (which
 /// `codex_effort_value_for_level` maps to provider `"high"`). Bypasses task/
@@ -1788,4 +1784,79 @@ fn prompt_with_boss_invocation(prompt: String, driver: &str, kind: &ExecutionKin
         boss_engine_worker_bin::WORKER_BOSS_INVOCATION,
         crate::worker_setup::worker_boss_invocation(driver, &kind),
     )
+}
+
+#[cfg(test)]
+mod review_guide_profile_tests {
+    //! Review-guide spawn profile tests: the fixed Astra profile and the
+    //! `review_guide_when_ready` treated profile.
+
+    use super::*;
+
+    #[test]
+    fn resolve_review_guide_spawn_config_pins_codex_astra_high() {
+        let config = resolve_review_guide_spawn_config(
+            &crate::driver::DriverRegistry::default(),
+            review_guide_profile(&crate::feature_flags::ExperimentArmSet::new()),
+        )
+        .unwrap();
+        assert_eq!(config.driver, REVIEW_GUIDE_DRIVER);
+        assert_eq!(config.model, "gpt-6-astra");
+        assert_eq!(config.effort_value, Some("high"));
+    }
+
+    #[test]
+    fn a_family_treated_in_review_guide_when_ready_runs_its_guide_at_codex_medium() {
+        use crate::feature_flags::{ExperimentArm, ExperimentArmSet, REVIEW_GUIDE_WHEN_READY_EXPERIMENT};
+        let registry = crate::driver::DriverRegistry::default();
+        let arms = |arm| -> ExperimentArmSet { [(REVIEW_GUIDE_WHEN_READY_EXPERIMENT, arm)].into_iter().collect() };
+
+        let treated =
+            resolve_review_guide_spawn_config(&registry, review_guide_profile(&arms(ExperimentArm::Treatment)))
+                .unwrap();
+        assert_eq!(treated.driver, REVIEW_GUIDE_DRIVER);
+        assert_eq!(treated.model, "gpt-6-astra");
+        assert_eq!(treated.effort_value, Some("medium"));
+
+        for untreated in [ExperimentArm::Control, ExperimentArm::Stopped] {
+            let config = resolve_review_guide_spawn_config(&registry, review_guide_profile(&arms(untreated))).unwrap();
+            assert_eq!(config.effort_value, Some("high"), "{untreated:?} keeps today's effort");
+        }
+    }
+
+    #[test]
+    fn ensure_review_guide_profile_refuses_fallback_driver_model_or_effort() {
+        let ok =
+            resolve_review_guide_spawn_config(&crate::driver::DriverRegistry::default(), REVIEW_GUIDE_PROFILE).unwrap();
+        ensure_review_guide_profile(&ok, REVIEW_GUIDE_PROFILE).unwrap();
+
+        let mut wrong_driver = ok.clone();
+        wrong_driver.driver = "claude".into();
+        let error = ensure_review_guide_profile(&wrong_driver, REVIEW_GUIDE_PROFILE)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("resolved driver"), "{error}");
+        assert!(error.contains("claude"), "{error}");
+
+        let mut wrong_model = ok.clone();
+        wrong_model.model = "gpt-5.1".into();
+        let error = ensure_review_guide_profile(&wrong_model, REVIEW_GUIDE_PROFILE)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("resolved model"), "{error}");
+        assert!(error.contains("gpt-5.1"), "{error}");
+
+        let mut wrong_effort = ok.clone();
+        wrong_effort.effort_value = Some("medium");
+        let error = ensure_review_guide_profile(&wrong_effort, REVIEW_GUIDE_PROFILE)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("effort value"), "{error}");
+
+        // The treated profile refuses today's effort the same way.
+        let error = ensure_review_guide_profile(&ok, REVIEW_GUIDE_WHEN_READY_PROFILE)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("effort value"), "{error}");
+    }
 }
