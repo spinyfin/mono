@@ -76,7 +76,7 @@ fn usage_run_source() -> &'static str {
      JOIN work_executions we ON we.id = wr.execution_id"
 }
 
-const COST_RECORD_COLUMNS: &str = "
+pub(crate) const COST_RECORD_COLUMNS: &str = "
     wr.id,
     wr.execution_id,
     COALESCE(t.id, we.work_item_id),
@@ -101,7 +101,7 @@ const COST_RECORD_COLUMNS: &str = "
     wr.usage_unavailable
 ";
 
-fn map_cost_run_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
+pub(crate) fn map_cost_run_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
     Ok(CostRunRecord {
         run_id: row.get(0)?,
         execution_id: row.get(1)?,
