@@ -221,6 +221,7 @@ async fn usage_rows_list_review_guide_executions_under_their_owning_task() {
             until_epoch_s: UNTIL,
             filters: Vec::new(),
             group_by,
+            experiment: None,
             roll_up_revisions: true,
             estimate_usd: false,
         })

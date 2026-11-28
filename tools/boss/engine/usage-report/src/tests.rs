@@ -1780,3 +1780,6 @@ fn a_review_guide_whose_task_is_gone_is_still_counted_as_taskless() {
     assert_eq!(report.overall.total_tokens, 18);
     assert_eq!(report.overall.runs_total, 2);
 }
+
+#[path = "dimension_tests.rs"]
+mod dimensions;

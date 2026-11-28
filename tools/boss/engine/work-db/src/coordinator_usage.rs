@@ -1522,6 +1522,9 @@ fn map_usage_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
         execution_model: launched_model,
         execution_effort: None,
         owning_task_id: None,
+        experiment_family_id: None,
+        experiment_arms: None,
+        review_member_role: None,
     })
 }
 
