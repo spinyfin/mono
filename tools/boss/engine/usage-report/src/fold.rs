@@ -9,7 +9,9 @@
 
 use std::collections::BTreeSet;
 
-use boss_protocol::{CallStats, CostMeasurement, RunCoverage};
+use boss_protocol::{
+    CallStats, CostMeasurement, RunCoverage, RunToolCalls, ToolCallClass, ToolCallClassAverage, ToolCallStats,
+};
 
 /// The USD outcome for one run.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -255,6 +257,91 @@ fn median(values: &mut [i64]) -> Option<f64> {
     } else {
         (values[middle - 1] as f64 + values[middle] as f64) / 2.0
     })
+}
+
+/// Running tool-call class statistics for one set of runs, folded in one pass.
+///
+/// Only runs that recorded a [`RunToolCalls`] contribute to class totals and
+/// per-run averages; NULL runs are never folded in as zeros. Poll requested
+/// yield and wall-clock gap averages divide by the runs that recorded those
+/// poll metrics (`runs_with_poll_yield`, `runs_with_poll_wall_gap`) and return
+/// `None` when none contributed.
+#[derive(Debug, Default, bon::Builder)]
+pub struct ToolCallFold {
+    runs_with_tool_calls: u32,
+    shell_classes_approximate: bool,
+    calls: [i64; 8],
+    result_bytes: [i64; 8],
+    runs_with_poll_yield: u32,
+    poll_requested_yield_ms: i64,
+    runs_with_poll_wall_gap: u32,
+    poll_wall_gap_ms: i64,
+}
+
+impl ToolCallFold {
+    pub fn add(&mut self, run: Option<&RunToolCalls>) {
+        let Some(run) = run else {
+            return;
+        };
+        self.runs_with_tool_calls += 1;
+        self.shell_classes_approximate |= run.shell_classes_approximate;
+        for (index, class) in ToolCallClass::ALL.into_iter().enumerate() {
+            let bucket = run.class(class);
+            self.calls[index] = self.calls[index].saturating_add(bucket.calls);
+            self.result_bytes[index] = self.result_bytes[index].saturating_add(bucket.result_bytes);
+        }
+        if let Some(yield_ms) = run.poll_requested_yield_ms {
+            self.runs_with_poll_yield += 1;
+            self.poll_requested_yield_ms = self.poll_requested_yield_ms.saturating_add(yield_ms);
+        }
+        if let Some(wall_gap_ms) = run.poll_wall_gap_ms {
+            self.runs_with_poll_wall_gap += 1;
+            self.poll_wall_gap_ms = self.poll_wall_gap_ms.saturating_add(wall_gap_ms);
+        }
+    }
+
+    pub fn finish(self) -> ToolCallStats {
+        let denom = self.runs_with_tool_calls;
+        let class_avg = |index: usize| ToolCallClassAverage {
+            calls: self.calls[index],
+            result_bytes: self.result_bytes[index],
+            calls_per_run: (denom > 0).then(|| self.calls[index] as f64 / f64::from(denom)),
+            result_bytes_per_run: (denom > 0).then(|| self.result_bytes[index] as f64 / f64::from(denom)),
+        };
+        let total_calls = self.calls.iter().fold(0_i64, |sum, n| sum.saturating_add(*n));
+        let total_result_bytes = self.result_bytes.iter().fold(0_i64, |sum, n| sum.saturating_add(*n));
+        let calls_per_run = (denom > 0).then(|| total_calls as f64 / f64::from(denom));
+        let result_bytes_per_run = (denom > 0).then(|| total_result_bytes as f64 / f64::from(denom));
+        let poll_requested_yield_ms_per_run = (self.runs_with_poll_yield > 0)
+            .then(|| self.poll_requested_yield_ms as f64 / f64::from(self.runs_with_poll_yield));
+        let poll_wall_gap_ms_per_run = (self.runs_with_poll_wall_gap > 0)
+            .then(|| self.poll_wall_gap_ms as f64 / f64::from(self.runs_with_poll_wall_gap));
+
+        // Indices match `ToolCallClass::ALL`:
+        // [FileRead, Search, Edit, BuildOrTest, Poll, Wait, CiWatch, Other]
+        ToolCallStats::builder()
+            .file_read(class_avg(0))
+            .search(class_avg(1))
+            .edit(class_avg(2))
+            .build_or_test(class_avg(3))
+            .poll(class_avg(4))
+            .wait(class_avg(5))
+            .ci_watch(class_avg(6))
+            .other(class_avg(7))
+            .runs_with_tool_calls(denom)
+            .shell_classes_approximate(self.shell_classes_approximate)
+            .total_calls(total_calls)
+            .total_result_bytes(total_result_bytes)
+            .runs_with_poll_yield(self.runs_with_poll_yield)
+            .poll_requested_yield_ms(self.poll_requested_yield_ms)
+            .runs_with_poll_wall_gap(self.runs_with_poll_wall_gap)
+            .poll_wall_gap_ms(self.poll_wall_gap_ms)
+            .maybe_calls_per_run(calls_per_run)
+            .maybe_result_bytes_per_run(result_bytes_per_run)
+            .maybe_poll_requested_yield_ms_per_run(poll_requested_yield_ms_per_run)
+            .maybe_poll_wall_gap_ms_per_run(poll_wall_gap_ms_per_run)
+            .build()
+    }
 }
 
 #[cfg(test)]

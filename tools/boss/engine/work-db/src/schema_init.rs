@@ -1233,6 +1233,13 @@ mod floor_tests {
             }),
         ));
         steps.push((
+            super::super::run_rows::RUN_TOOL_CLASSES_MIGRATION_ID,
+            Box::new(|c| {
+                c.execute_batch("ALTER TABLE work_runs ADD COLUMN tool_calls_json TEXT")
+                    .unwrap();
+            }),
+        ));
+        steps.push((
             "20261122_0745_operator_question_supersede_close",
             Box::new(|c| {
                 c.execute_batch("ALTER TABLE operator_questions ADD COLUMN supersede_close_json TEXT")

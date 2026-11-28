@@ -18,6 +18,7 @@ use tokio::sync::Mutex;
 
 use crate::transcript_tail::{TailError, TranscriptTail};
 use context_shape::{CallContext, ContextShape};
+use tool_classes::ToolCallAccumulator;
 
 pub(crate) use boss_engine_storage_values::RunCostSnapshot;
 
@@ -63,6 +64,7 @@ impl From<TailError> for CaptureError {
 
 mod context_shape;
 mod native;
+mod tool_classes;
 
 /// Placeholder model Claude stamps on locally synthesized assistant records;
 /// it never priced anything, so it is not an observed model.
@@ -193,6 +195,9 @@ struct CostAccumulator {
     /// Never merged across transcripts: a subagent's context is its own, and the
     /// run's context shape is the parent session's.
     context: ContextShape,
+    /// Per-class tool-call counts, first-written result byte lengths, and poll
+    /// yield / wall-clock gaps for Claude and Codex transcripts.
+    tool_calls: ToolCallAccumulator,
     provider_usage: std::collections::BTreeMap<String, Value>,
     model: Option<String>,
     observed_models: BTreeSet<String>,
@@ -215,6 +220,7 @@ impl CostAccumulator {
     fn ingest(&mut self, transcript_path: &Path, value: &Value, capture_provider_usage: bool) {
         self.native.ingest(transcript_path, value);
         self.ingest_context_shape(value);
+        self.tool_calls.ingest(value);
         // Raw provider objects are only consumed by pr_review_guide_attempts.
         // Ordinary executions still fold token totals below; skip the clone
         // and per-run cache of unused JSON.
@@ -410,6 +416,9 @@ impl CostAccumulator {
         snapshot.first_call_cache_write_tokens = figures.first_call_cache_write_tokens;
         snapshot.peak_context_tokens = figures.peak_context_tokens;
         snapshot.compactions = figures.compactions;
+        if self.native.snapshot().is_none() {
+            snapshot.tool_calls_json = self.tool_calls.snapshot_json();
+        }
         Some(snapshot)
     }
 
@@ -477,6 +486,7 @@ impl CostAccumulator {
 
     fn merge_from(&mut self, other: &Self) {
         self.native.merge_from(&other.native);
+        self.tool_calls.merge_from(&other.tool_calls);
         self.provider_usage.extend(other.provider_usage.clone());
         if let Some(model) = other.model.as_ref() {
             self.model = Some(model.clone());
@@ -1592,3 +1602,7 @@ mod native_tests;
 #[cfg(test)]
 #[path = "run_cost/context_shape_tests.rs"]
 mod context_shape_tests;
+
+#[cfg(test)]
+#[path = "run_cost/tool_classes_tests.rs"]
+mod tool_classes_tests;

@@ -776,6 +776,7 @@ fn print_usage_rows_report(report: &boss_protocol::TokenUsageRowsReport, depth: 
     println!();
     print_measurement_summary(&report.overall);
     println!("  Calls: {}", format_call_stats(&report.overall_calls));
+    println!("  Tools: {}", format_tool_call_stats(&report.overall_tool_calls));
     print_usage_coverage(&report.coverage);
     print_observed_experiments(&report.observed_experiments);
     print_pricing_gaps(&report.pricing_gaps);
@@ -789,8 +790,12 @@ fn print_usage_rows_report(report: &boss_protocol::TokenUsageRowsReport, depth: 
         println!("Grouped by {}.", levels.join(" › "));
         print_usage_groups(&report.groups, depth, usd, 0);
     }
+    println!();
+    println!(
+        "  * Tool-call columns show counts on runs and per-run averages on tasks/executions; \
+         shell command classes are approximate. — means not recorded."
+    );
     if usd {
-        println!();
         println!("  USD figures: (ESTIMATE, not billing truth)");
     }
 }
@@ -851,6 +856,11 @@ fn print_usage_groups(groups: &[boss_protocol::UsageGroup], depth: UsageDepth, u
             group.measurement.runs_total,
         );
         println!("{}  calls: {}", "  ".repeat(level), format_call_stats(&group.calls));
+        println!(
+            "{}  tools: {}",
+            "  ".repeat(level),
+            format_tool_call_stats(&group.tool_calls)
+        );
         if group.subgroups.is_empty() {
             print_usage_tree(&group.tasks, &group.taskless, depth, usd);
         } else {
@@ -871,7 +881,20 @@ fn print_usage_tree(
         return;
     }
     let mut headers = vec![
-        "NAME", "KIND", "DRIVER", "MODEL", "STATUS", "TOKENS", "RUNS", "ROUNDS", "PEAK CTX", "COMPACT", "CAVEATS",
+        "NAME",
+        "KIND",
+        "DRIVER",
+        "MODEL",
+        "STATUS",
+        "TOKENS",
+        "RUNS",
+        "ROUNDS",
+        "PEAK CTX",
+        "COMPACT",
+        "TOOLS*",
+        "READ/SRCH*",
+        "POLL/WAIT/CI*",
+        "CAVEATS",
     ];
     if usd {
         headers.push("USD (EST)");
@@ -936,6 +959,7 @@ fn usage_tree_rows(
             runs.push_str(&format!(" (+{} outside window)", task.runs_outside_window));
         }
         let [rounds, peak, compacted] = node_call_cells(&task.calls);
+        let [tools_total, read_search, poll_wait_ci] = node_tool_call_cells(&task.tool_calls);
         let mut row = vec![
             name,
             task.kind.clone(),
@@ -947,6 +971,9 @@ fn usage_tree_rows(
             rounds,
             peak,
             compacted,
+            tools_total,
+            read_search,
+            poll_wait_ci,
             String::new(),
         ];
         if usd {
@@ -971,6 +998,7 @@ fn usage_tree_rows(
         usd: bool,
     ) {
         let [rounds, peak, compacted] = node_call_cells(&execution.calls);
+        let [tools_total, read_search, poll_wait_ci] = node_tool_call_cells(&execution.tool_calls);
         let mut row = vec![
             format!("{indent}{} ({})", execution.kind, execution.spend_class.as_str()),
             String::new(),
@@ -985,6 +1013,9 @@ fn usage_tree_rows(
             rounds,
             peak,
             compacted,
+            tools_total,
+            read_search,
+            poll_wait_ci,
             String::new(),
         ];
         if usd {
@@ -1002,6 +1033,7 @@ fn usage_tree_rows(
                 };
                 let caveats: Vec<&str> = run.caveats.iter().map(|caveat| caveat.code.as_str()).collect();
                 let [rounds, peak, compacted] = run_call_cells(run);
+                let [tools_total, read_search, poll_wait_ci] = run_tool_call_cells(run);
                 let mut row = vec![
                     format!("{indent}  run {}", run.run_id),
                     String::new(),
@@ -1013,6 +1045,9 @@ fn usage_tree_rows(
                     rounds,
                     peak,
                     compacted,
+                    tools_total,
+                    read_search,
+                    poll_wait_ci,
                     caveats.join(","),
                 ];
                 if usd {
@@ -1037,7 +1072,7 @@ fn usage_tree_rows(
             .clone()
             .unwrap_or_else(|| format!("(no task) {}", execution.work_item_id));
         let mut row = vec![heading];
-        row.resize(11, String::new());
+        row.resize(14, String::new());
         if usd {
             row.push(String::new());
         }
@@ -1127,6 +1162,121 @@ fn format_call_stats(calls: &boss_protocol::CallStats) -> String {
         )
     };
     format!("{rounds}; {first}; {peak}; {compactions}")
+}
+
+/// The three tool-call columns of a run: total calls, `file_read/search`, and
+/// `poll/wait/ci_watch`. A dash when the run has no recorded tool calls.
+fn run_tool_call_cells(run: &boss_protocol::RunUsageRow) -> [String; 3] {
+    let Some(tools) = &run.tool_calls else {
+        return [NO_FIGURE.to_owned(), NO_FIGURE.to_owned(), NO_FIGURE.to_owned()];
+    };
+    [
+        format_tokens(tools.total_calls()),
+        format!("{}/{}", tools.file_read.calls, tools.search.calls),
+        format!("{}/{}/{}", tools.poll.calls, tools.wait.calls, tools.ci_watch.calls),
+    ]
+}
+
+/// The three tool-call columns of a task or execution node: per-run averages
+/// over runs that recorded tool calls. A dash when none did.
+fn node_tool_call_cells(stats: &boss_protocol::ToolCallStats) -> [String; 3] {
+    if stats.runs_with_tool_calls == 0 {
+        return [NO_FIGURE.to_owned(), NO_FIGURE.to_owned(), NO_FIGURE.to_owned()];
+    }
+    let avg = |value: Option<f64>| format!("{:.1}", value.unwrap_or(0.0));
+    [
+        format!("{}/run", avg(stats.calls_per_run)),
+        format!(
+            "{}/{}",
+            avg(stats.file_read.calls_per_run),
+            avg(stats.search.calls_per_run)
+        ),
+        format!(
+            "{}/{}/{}",
+            avg(stats.poll.calls_per_run),
+            avg(stats.wait.calls_per_run),
+            avg(stats.ci_watch.calls_per_run)
+        ),
+    ]
+}
+
+fn format_bytes_per_run(bytes: f64) -> String {
+    if bytes < 1024.0 {
+        format!("{} B", bytes.round() as i64)
+    } else if bytes < 1_048_576.0 {
+        format!("{:.1} KB", bytes / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes / 1_048_576.0)
+    }
+}
+
+fn format_ms_as_secs(ms: f64) -> String {
+    format!("{:.1}s", ms / 1_000.0)
+}
+
+/// One line of tool-call class statistics for a total or a group: per-run call
+/// averages and first-written result byte averages for every class, poll
+/// requested yield and wall-clock gap averages when observed, and an explicit
+/// approximate marker whenever shell commands contributed.
+fn format_tool_call_stats(stats: &boss_protocol::ToolCallStats) -> String {
+    if stats.runs_with_tool_calls == 0 {
+        return "unknown".to_owned();
+    }
+    let runs = |count: u32| format!("{count} run{}", if count == 1 { "" } else { "s" });
+    let classes = [
+        ("read", stats.file_read),
+        ("search", stats.search),
+        ("edit", stats.edit),
+        ("build/test", stats.build_or_test),
+        ("poll", stats.poll),
+        ("wait", stats.wait),
+        ("ci_watch", stats.ci_watch),
+        ("other", stats.other),
+    ];
+    let class_parts: Vec<String> = classes
+        .into_iter()
+        .map(|(label, avg)| {
+            format!(
+                "{label} {:.1} [{}]",
+                avg.calls_per_run.unwrap_or(0.0),
+                format_bytes_per_run(avg.result_bytes_per_run.unwrap_or(0.0)),
+            )
+        })
+        .collect();
+    let mut extras = Vec::new();
+    if stats.poll.calls > 0 || stats.runs_with_poll_yield > 0 || stats.runs_with_poll_wall_gap > 0 {
+        let yield_part = match stats.poll_requested_yield_ms_per_run {
+            Some(ms) => format!(
+                "poll yield {}/run ({})",
+                format_ms_as_secs(ms),
+                runs(stats.runs_with_poll_yield)
+            ),
+            None => "poll yield unknown".to_owned(),
+        };
+        let wall_part = match stats.poll_wall_gap_ms_per_run {
+            Some(ms) => format!(
+                "wall gap {}/run ({})",
+                format_ms_as_secs(ms),
+                runs(stats.runs_with_poll_wall_gap)
+            ),
+            None => "wall gap unknown".to_owned(),
+        };
+        extras.push(format!("{yield_part}, {wall_part}"));
+    }
+    if stats.shell_classes_approximate {
+        extras.push("shell classes approx".to_owned());
+    }
+    let suffix = if extras.is_empty() {
+        String::new()
+    } else {
+        format!("; {}", extras.join("; "))
+    };
+    format!(
+        "{:.1}/run over {} ({}{suffix})",
+        stats.calls_per_run.unwrap_or(0.0),
+        runs(stats.runs_with_tool_calls),
+        class_parts.join(", "),
+    )
 }
 
 fn format_optional_tokens(value: Option<i64>) -> String {
@@ -1678,6 +1828,118 @@ mod tests {
             format_call_stats(&boss_protocol::CallStats::default()),
             "rounds unknown; first-call context unknown; peak context unknown; compactions unknown"
         );
+    }
+
+    #[test]
+    fn tool_call_columns_show_run_counts_node_averages_and_dashes_for_null() {
+        use boss_protocol::{RunToolCalls, ToolCallClassAverage, ToolCallClassSummary, ToolCallStats};
+
+        let recorded = boss_protocol::RunUsageRow::builder()
+            .run_id("run_with_tools")
+            .coverage(boss_protocol::RunCoverage::Measured)
+            .created_at_epoch_s(1)
+            .host_id("local")
+            .input_convention(boss_protocol::InputConvention::Net)
+            .status("completed")
+            .tool_calls(
+                RunToolCalls::builder()
+                    .file_read(ToolCallClassSummary {
+                        calls: 12,
+                        result_bytes: 20_480,
+                    })
+                    .search(ToolCallClassSummary {
+                        calls: 5,
+                        result_bytes: 4_096,
+                    })
+                    .poll(ToolCallClassSummary {
+                        calls: 3,
+                        result_bytes: 900,
+                    })
+                    .wait(ToolCallClassSummary {
+                        calls: 1,
+                        result_bytes: 0,
+                    })
+                    .ci_watch(ToolCallClassSummary {
+                        calls: 2,
+                        result_bytes: 1_200,
+                    })
+                    .build(),
+            )
+            .build();
+        let unrecorded = boss_protocol::RunUsageRow::builder()
+            .run_id("run_without_tools")
+            .coverage(boss_protocol::RunCoverage::Partial)
+            .created_at_epoch_s(1)
+            .host_id("local")
+            .input_convention(boss_protocol::InputConvention::Net)
+            .status("completed")
+            .build();
+        let rows = usage_tree_rows(
+            &[],
+            &[usage_execution(vec![recorded, unrecorded], Some("claude"))],
+            UsageDepth::Run,
+            false,
+        );
+        assert_eq!(rows[2][10..13], ["23", "12/5", "3/1/2"]);
+        assert_eq!(
+            rows[3][10..13],
+            ["—", "—", "—"],
+            "unrecorded tool calls print as dashes, never 0"
+        );
+
+        let stats = ToolCallStats::builder()
+            .runs_with_tool_calls(2)
+            .calls_per_run(11.5)
+            .file_read(ToolCallClassAverage {
+                calls: 12,
+                calls_per_run: Some(6.0),
+                result_bytes: 20_480,
+                result_bytes_per_run: Some(10_240.0),
+            })
+            .search(ToolCallClassAverage {
+                calls: 5,
+                calls_per_run: Some(2.5),
+                result_bytes: 4_096,
+                result_bytes_per_run: Some(2_048.0),
+            })
+            .poll(ToolCallClassAverage {
+                calls: 3,
+                calls_per_run: Some(1.5),
+                result_bytes: 900,
+                result_bytes_per_run: Some(450.0),
+            })
+            .wait(ToolCallClassAverage {
+                calls: 1,
+                calls_per_run: Some(0.5),
+                result_bytes: 0,
+                result_bytes_per_run: Some(0.0),
+            })
+            .ci_watch(ToolCallClassAverage {
+                calls: 2,
+                calls_per_run: Some(1.0),
+                result_bytes: 1_200,
+                result_bytes_per_run: Some(600.0),
+            })
+            .runs_with_poll_yield(1)
+            .poll_requested_yield_ms(90_000)
+            .poll_requested_yield_ms_per_run(90_000.0)
+            .runs_with_poll_wall_gap(1)
+            .poll_wall_gap_ms(32_500)
+            .poll_wall_gap_ms_per_run(32_500.0)
+            .shell_classes_approximate(true)
+            .build();
+        assert_eq!(node_tool_call_cells(&stats), ["11.5/run", "6.0/2.5", "1.5/0.5/1.0"]);
+        assert_eq!(node_tool_call_cells(&ToolCallStats::default()), ["—", "—", "—"]);
+
+        let line = format_tool_call_stats(&stats);
+        assert!(line.starts_with("11.5/run over 2 runs ("), "{line}");
+        assert!(line.contains("read 6.0 [10.0 KB]"), "{line}");
+        assert!(
+            line.contains("poll yield 90.0s/run (1 run), wall gap 32.5s/run (1 run)"),
+            "{line}"
+        );
+        assert!(line.contains("shell classes approx"), "{line}");
+        assert_eq!(format_tool_call_stats(&ToolCallStats::default()), "unknown");
     }
 
     #[test]

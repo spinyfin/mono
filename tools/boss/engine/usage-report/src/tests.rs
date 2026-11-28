@@ -1509,10 +1509,169 @@ fn a_reply_from_an_engine_without_call_stats_still_decodes_with_empty_ones() {
     let report = build(&window(), &mixed_records());
     let mut json = serde_json::to_value(&report).unwrap();
     json.as_object_mut().unwrap().remove("overall_calls");
+    json.as_object_mut().unwrap().remove("overall_tool_calls");
     json["tasks"][0].as_object_mut().unwrap().remove("calls");
+    json["tasks"][0].as_object_mut().unwrap().remove("tool_calls");
     let decoded: TokenUsageRowsReport = serde_json::from_value(json).expect("older replies decode");
     assert_eq!(decoded.overall_calls, boss_protocol::CallStats::default());
+    assert_eq!(decoded.overall_tool_calls, boss_protocol::ToolCallStats::default());
     assert_eq!(decoded.tasks[0].calls, boss_protocol::CallStats::default());
+    assert_eq!(decoded.tasks[0].tool_calls, boss_protocol::ToolCallStats::default());
+}
+
+// ── Tool-call class statistics ────────────────────────────────────────────
+
+fn with_tool_calls(mut record: UsageRunRecord, tool_calls: boss_protocol::RunToolCalls) -> UsageRunRecord {
+    record.tool_calls_json = Some(serde_json::to_string(&tool_calls).unwrap());
+    record
+}
+
+#[test]
+fn tool_call_stats_average_only_over_runs_that_recorded_them_and_keep_nulls_null() {
+    use boss_protocol::{RunToolCalls, ToolCallClassSummary};
+
+    let claude = with_tool_calls(
+        tokens(run("r1", "e1", "t1", BASE_EPOCH_S), 100, 50, 10, 5),
+        RunToolCalls::builder()
+            .file_read(ToolCallClassSummary {
+                calls: 10,
+                result_bytes: 50_000,
+            })
+            .search(ToolCallClassSummary {
+                calls: 4,
+                result_bytes: 8_000,
+            })
+            .edit(ToolCallClassSummary {
+                calls: 2,
+                result_bytes: 600,
+            })
+            .shell_classes_approximate(true)
+            .build(),
+    );
+    let codex = with_tool_calls(
+        with_driver(
+            tokens(run("r2", "e2", "t2", BASE_EPOCH_S + 1), 100, 50, 0, 5),
+            Some("codex"),
+        ),
+        RunToolCalls::builder()
+            .file_read(ToolCallClassSummary {
+                calls: 2,
+                result_bytes: 10_000,
+            })
+            .poll(ToolCallClassSummary {
+                calls: 6,
+                result_bytes: 12_000,
+            })
+            .wait(ToolCallClassSummary {
+                calls: 2,
+                result_bytes: 200,
+            })
+            .ci_watch(ToolCallClassSummary {
+                calls: 2,
+                result_bytes: 2_400,
+            })
+            .build_or_test(ToolCallClassSummary {
+                calls: 4,
+                result_bytes: 24_000,
+            })
+            .other(ToolCallClassSummary {
+                calls: 2,
+                result_bytes: 800,
+            })
+            .shell_classes_approximate(true)
+            .poll_requested_yield_ms(180_000)
+            .poll_wall_gap_ms(66_000)
+            .build(),
+    );
+    // Grok has NULL tool_calls_json: must stay NULL on the run row and never
+    // dilute per-run averages as zero.
+    let grok = with_driver(
+        tokens(run("r3", "e3", "t1", BASE_EPOCH_S + 2), 100, 50, 0, 5),
+        Some("grok"),
+    );
+
+    let recs = records(
+        vec![claude, codex, grok],
+        vec![task("t1", "t1", 2), task("t2", "t1", 1)],
+    );
+    let report = build(&window(), &recs);
+
+    let overall = &report.overall_tool_calls;
+    assert_eq!(overall.runs_with_tool_calls, 2);
+    assert!(overall.shell_classes_approximate);
+    assert_eq!(overall.total_calls, 34);
+    assert_eq!(overall.calls_per_run, Some(17.0));
+    assert_eq!(overall.file_read.calls, 12);
+    assert_eq!(overall.file_read.calls_per_run, Some(6.0));
+    assert_eq!(overall.file_read.result_bytes, 60_000);
+    assert_eq!(overall.file_read.result_bytes_per_run, Some(30_000.0));
+    assert_eq!(overall.poll.calls, 6);
+    assert_eq!(overall.poll.calls_per_run, Some(3.0));
+    assert_eq!(overall.wait.calls_per_run, Some(1.0));
+    assert_eq!(overall.ci_watch.calls_per_run, Some(1.0));
+    // Only Codex recorded poll yield and wall gap; denominator is 1, never 2 or 3.
+    assert_eq!(overall.runs_with_poll_yield, 1);
+    assert_eq!(overall.poll_requested_yield_ms, 180_000);
+    assert_eq!(overall.poll_requested_yield_ms_per_run, Some(180_000.0));
+    assert_eq!(overall.runs_with_poll_wall_gap, 1);
+    assert_eq!(overall.poll_wall_gap_ms, 66_000);
+    assert_eq!(overall.poll_wall_gap_ms_per_run, Some(66_000.0));
+
+    // Tree nodes: root direct has Claude + Grok (1 recorded run), inclusive has all 3 (2 recorded runs).
+    let root = &report.tasks[0];
+    assert_eq!(root.tool_calls.runs_with_tool_calls, 1);
+    assert_eq!(root.tool_calls.file_read.calls_per_run, Some(10.0));
+    let inclusive = root
+        .inclusive_tool_calls
+        .as_ref()
+        .expect("chain root carries inclusive tool calls");
+    assert_eq!(inclusive.runs_with_tool_calls, 2);
+    assert_eq!(inclusive.file_read.calls_per_run, Some(6.0));
+    assert_eq!(root.revisions[0].inclusive_tool_calls, None);
+    let grok_row = root.executions.iter().find(|e| e.execution_id == "e3").unwrap().runs[0]
+        .tool_calls
+        .as_ref();
+    assert_eq!(grok_row, None, "Grok run keeps tool_calls NULL");
+
+    // Grouped by driver: Grok group has zero denominator -> every ratio is None.
+    let grouped = build(
+        &UsageRowsQuery {
+            group_by: vec![UsageDimension::Driver],
+            ..window()
+        },
+        &recs,
+    );
+    let by_driver = |value: &str| {
+        grouped
+            .groups
+            .iter()
+            .find(|g| g.key[0].value == value)
+            .unwrap_or_else(|| panic!("missing group {value}"))
+    };
+    assert_eq!(by_driver("claude").tool_calls.runs_with_tool_calls, 1);
+    assert_eq!(by_driver("claude").tool_calls.file_read.calls_per_run, Some(10.0));
+    assert_eq!(by_driver("claude").tool_calls.poll_requested_yield_ms_per_run, None);
+    assert_eq!(by_driver("codex").tool_calls.runs_with_tool_calls, 1);
+    assert_eq!(by_driver("codex").tool_calls.poll.calls_per_run, Some(6.0));
+    assert_eq!(by_driver("grok").tool_calls, boss_protocol::ToolCallStats::default());
+    assert_eq!(by_driver("grok").tool_calls.calls_per_run, None);
+    assert_eq!(by_driver("grok").tool_calls.file_read.calls_per_run, None);
+}
+
+#[test]
+fn a_recorded_zero_tool_calls_run_contributes_to_the_denominator_while_null_does_not() {
+    use boss_protocol::RunToolCalls;
+
+    let zero_tools = with_tool_calls(
+        tokens(run("r_zero", "e1", "t1", BASE_EPOCH_S), 100, 50, 10, 5),
+        RunToolCalls::default(),
+    );
+    let report = build(&window(), &records(vec![zero_tools], vec![task("t1", "t1", 1)]));
+    assert_eq!(report.overall_tool_calls.runs_with_tool_calls, 1);
+    assert_eq!(report.overall_tool_calls.calls_per_run, Some(0.0));
+    assert_eq!(report.overall_tool_calls.file_read.calls_per_run, Some(0.0));
+    assert_eq!(report.overall_tool_calls.poll_requested_yield_ms_per_run, None);
+    assert_eq!(report.overall_tool_calls.poll_wall_gap_ms_per_run, None);
 }
 
 // ── Wire shape ────────────────────────────────────────────────────────────

@@ -135,3 +135,52 @@ fn a_recorded_zero_compactions_is_stored_as_zero_and_is_not_null() {
         .unwrap();
     assert_eq!(stored(&db, &run_id).3, Some(0));
 }
+
+fn stored_tool_calls(db: &WorkDb, run_id: &str) -> Option<String> {
+    db.connect()
+        .unwrap()
+        .query_row("SELECT tool_calls_json FROM work_runs WHERE id = ?1", [run_id], |row| {
+            row.get(0)
+        })
+        .unwrap()
+}
+
+#[test]
+fn tool_calls_json_starts_null_persists_survives_partial_snapshots_and_clears_on_replacement() {
+    let (db, execution_id, run_id) = running_execution();
+    assert_eq!(stored_tool_calls(&db, &run_id), None);
+
+    let first = r#"{"file_read":{"calls":3,"result_bytes":1200},"shell_classes_approximate":false}"#;
+    db.set_run_cost_snapshot(
+        &execution_id,
+        RunCostSnapshot {
+            tool_calls_json: Some(first.into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(stored_tool_calls(&db, &run_id).as_deref(), Some(first));
+
+    // A snapshot carrying only a duration or usage_unavailable reason must not erase tool_calls_json.
+    db.set_run_cost_snapshot(
+        &execution_id,
+        RunCostSnapshot {
+            agent_active_ms: Some(42),
+            usage_unavailable: Some("partial".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(stored_tool_calls(&db, &run_id).as_deref(), Some(first));
+
+    // A full replacement without tool calls clears stale tool_calls_json to NULL.
+    db.set_run_cost_snapshot(
+        &execution_id,
+        RunCostSnapshot {
+            full_replacement: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(stored_tool_calls(&db, &run_id), None);
+}
