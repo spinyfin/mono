@@ -410,15 +410,27 @@ impl CostAccumulator {
     }
 
     fn snapshot(&self) -> Option<RunCostSnapshot> {
-        let mut snapshot = self.usage_snapshot()?;
+        let tool_calls_json = self
+            .native
+            .snapshot()
+            .is_none()
+            .then(|| self.tool_calls.snapshot_json())
+            .flatten();
+        let mut snapshot = match self.usage_snapshot() {
+            Some(snapshot) => snapshot,
+            None if tool_calls_json.is_some() => RunCostSnapshot {
+                model_mixed: self.observed_models.len() > 1,
+                model: self.model.clone(),
+                ..Default::default()
+            },
+            None => return None,
+        };
         let figures = self.context.figures();
         snapshot.first_call_context_tokens = figures.first_call_context_tokens;
         snapshot.first_call_cache_write_tokens = figures.first_call_cache_write_tokens;
         snapshot.peak_context_tokens = figures.peak_context_tokens;
         snapshot.compactions = figures.compactions;
-        if self.native.snapshot().is_none() {
-            snapshot.tool_calls_json = self.tool_calls.snapshot_json();
-        }
+        snapshot.tool_calls_json = tool_calls_json;
         Some(snapshot)
     }
 

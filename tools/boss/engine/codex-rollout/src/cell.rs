@@ -1076,6 +1076,9 @@ fn scan_top_level_object_nonnegative_i64(object: &str, field: &str) -> Option<i6
                 continue;
             }
             expecting_key = false;
+            if i >= bytes.len() {
+                break;
+            }
         }
         match bytes[i] {
             b'"' | b'\'' | b'`' => {
@@ -1780,6 +1783,24 @@ mod tests {
             write_stdin_yield_time_ms_from_script(
                 r#"await tools.write_stdin({session_id: 1, yield_time_ms: 30000 + 5000});"#
             ),
+            None
+        );
+        // Shorthand properties at the end of an object literal must not panic
+        // and must report an unknown yield.
+        assert_eq!(
+            write_stdin_yield_time_ms_from_script("await tools.write_stdin({session_id});"),
+            None
+        );
+        assert_eq!(
+            write_stdin_yield_time_ms_from_script("await tools.write_stdin({session_id: 1, yield_time_ms});"),
+            None
+        );
+        assert_eq!(
+            write_stdin_yield_time_ms_from_script("await tools.write_stdin({session_id   });"),
+            None
+        );
+        assert_eq!(
+            write_stdin_yield_time_ms_from_script("await tools.write_stdin({session_id: 1, yield_time_ms   });"),
             None
         );
     }

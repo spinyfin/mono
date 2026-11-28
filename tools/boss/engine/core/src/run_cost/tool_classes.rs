@@ -15,7 +15,7 @@
 //! Drivers whose transcripts are not captured here (Grok, Antigravity) never
 //! mark this accumulator active and keep `work_runs.tool_calls_json` NULL.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use boss_engine_codex_rollout::{
     CanonicalRolloutToolCall, canonical_rollout_tool_call, cell, coerce_command_to_string,
@@ -465,13 +465,16 @@ pub(super) fn classify_codex_tool(
             (classify_shell_command(cmd), true, None)
         }
         "shell" | "shell_command" => {
-            let cmd = canonical
+            let value = canonical
                 .tool_input
                 .get("command")
                 .or_else(|| canonical.tool_input.get("cmd"))
-                .map(coerce_command_to_string)
-                .unwrap_or_else(|| coerce_command_to_string(&canonical.tool_input));
-            (classify_shell_command(&cmd), true, None)
+                .unwrap_or(&canonical.tool_input);
+            let class = match value {
+                Value::Array(items) => classify_shell_argv(items),
+                other => classify_shell_command(&coerce_command_to_string(other)),
+            };
+            (class, true, None)
         }
         "apply_patch" => (ToolCallClass::Edit, false, None),
         "read_file" | "open_file" | "view_file" => (ToolCallClass::FileRead, false, None),
@@ -516,6 +519,27 @@ const fn class_priority(class: ToolCallClass) -> u8 {
     }
 }
 
+fn classify_shell_argv(items: &[Value]) -> ToolCallClass {
+    let argv: Vec<String> = items
+        .iter()
+        .filter_map(|v| match v {
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            Value::Bool(b) => Some(b.to_string()),
+            _ => None,
+        })
+        .collect();
+    let tokens = unwrap_prefixes(&argv);
+    if let Some(first) = tokens.first()
+        && matches!(command_basename(first), "sh" | "bash" | "zsh" | "dash")
+        && let Some(script) = shell_c_script(&tokens[1..])
+    {
+        return classify_shell_command_depth(script, 1);
+    }
+    let joined = shlex::try_join(argv.iter().map(String::as_str)).unwrap_or_else(|_| argv.join(" "));
+    classify_shell_command(&joined)
+}
+
 fn split_shell_segments(command: &str) -> Vec<String> {
     let mut segments = Vec::new();
     let mut current = String::new();
@@ -523,6 +547,7 @@ fn split_shell_segments(command: &str) -> Vec<String> {
     let mut i = 0;
     let mut in_single = false;
     let mut in_double = false;
+    let mut pending_heredocs: VecDeque<(String, bool)> = VecDeque::new();
 
     while i < chars.len() {
         let ch = chars[i];
@@ -545,6 +570,13 @@ fn split_shell_segments(command: &str) -> Vec<String> {
             continue;
         }
         if !in_single && !in_double {
+            if ch == '<' && i + 1 < chars.len() && chars[i + 1] == '<' && (i + 2 >= chars.len() || chars[i + 2] != '<')
+            {
+                if let Some(heredoc) = consume_heredoc_delimiter(&chars, &mut i, &mut current) {
+                    pending_heredocs.push_back(heredoc);
+                }
+                continue;
+            }
             let is_separator = match ch {
                 ';' | '\n' | '|' => true,
                 '&' => {
@@ -566,6 +598,11 @@ fn split_shell_segments(command: &str) -> Vec<String> {
                 } else {
                     i += 1;
                 }
+                if ch == '\n' {
+                    while let Some((delim, strip_tabs)) = pending_heredocs.pop_front() {
+                        skip_heredoc_body(&chars, &mut i, &delim, strip_tabs);
+                    }
+                }
                 continue;
             }
         }
@@ -577,6 +614,78 @@ fn split_shell_segments(command: &str) -> Vec<String> {
         segments.push(trimmed.to_owned());
     }
     segments
+}
+
+fn consume_heredoc_delimiter(chars: &[char], i: &mut usize, current: &mut String) -> Option<(String, bool)> {
+    current.push('<');
+    current.push('<');
+    *i += 2;
+    let mut strip_tabs = false;
+    if *i < chars.len() && chars[*i] == '-' {
+        strip_tabs = true;
+        current.push('-');
+        *i += 1;
+    }
+    while *i < chars.len() && matches!(chars[*i], ' ' | '\t') {
+        current.push(chars[*i]);
+        *i += 1;
+    }
+    let mut delim = String::new();
+    let mut q_single = false;
+    let mut q_double = false;
+    while *i < chars.len() {
+        let ch = chars[*i];
+        if !q_single && ch == '\\' && *i + 1 < chars.len() && chars[*i + 1] != '\n' {
+            current.push(ch);
+            current.push(chars[*i + 1]);
+            delim.push(chars[*i + 1]);
+            *i += 2;
+            continue;
+        }
+        if ch == '\'' && !q_double {
+            q_single = !q_single;
+            current.push(ch);
+            *i += 1;
+            continue;
+        }
+        if ch == '"' && !q_single {
+            q_double = !q_double;
+            current.push(ch);
+            *i += 1;
+            continue;
+        }
+        if !q_single && !q_double && (ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '<' | '>' | '(' | ')')) {
+            break;
+        }
+        current.push(ch);
+        delim.push(ch);
+        *i += 1;
+    }
+    (!delim.is_empty()).then_some((delim, strip_tabs))
+}
+
+fn skip_heredoc_body(chars: &[char], i: &mut usize, delim: &str, strip_tabs: bool) {
+    while *i < chars.len() {
+        let line_start = *i;
+        while *i < chars.len() && chars[*i] != '\n' {
+            *i += 1;
+        }
+        let mut line: String = chars[line_start..*i].iter().collect();
+        if *i < chars.len() && chars[*i] == '\n' {
+            *i += 1;
+        }
+        if line.ends_with('\r') {
+            line.pop();
+        }
+        let candidate = if strip_tabs {
+            line.trim_start_matches('\t')
+        } else {
+            line.as_str()
+        };
+        if candidate == delim {
+            break;
+        }
+    }
 }
 
 #[derive(Debug, Default)]

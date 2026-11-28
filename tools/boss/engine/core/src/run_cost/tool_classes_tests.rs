@@ -711,3 +711,131 @@ async fn claude_subagent_tool_calls_fold_into_run_totals_and_persist_to_usage_re
     .unwrap();
     assert_eq!(replayed, stored);
 }
+
+#[tokio::test]
+async fn codex_tool_calls_persist_without_usage_or_duration_records() {
+    let (dir, db) = open_db();
+    let product = create_product(&db);
+    let task = create_test_chore(&db, &product, "codex tool calls only");
+    let execution = create_ready_chore_execution(&db, &task.id);
+    db.create_run(
+        boss_protocol::CreateRunInput::builder()
+            .execution_id(&execution.id)
+            .agent_id("worker")
+            .status("running")
+            .build(),
+    )
+    .unwrap();
+
+    let rollout = dir.path().join("rollout-interrupted.jsonl");
+    std::fs::write(
+        &rollout,
+        format!(
+            "{}{}{}{}",
+            codex_fn_call(
+                "2026-07-29T16:52:10.000Z",
+                "c1",
+                "exec_command",
+                json!({"cmd": "rg -n foo src"})
+            ),
+            codex_output(
+                "2026-07-29T16:52:11.000Z",
+                "function_call_output",
+                "c1",
+                json!("src/lib.rs:1:foo")
+            ),
+            codex_custom_call(
+                "2026-07-29T16:52:12.000Z",
+                "c2",
+                "apply_patch",
+                "*** Begin Patch\n*** End Patch"
+            ),
+            codex_output(
+                "2026-07-29T16:52:13.000Z",
+                "custom_tool_call_output",
+                "c2",
+                json!("Success")
+            ),
+        ),
+    )
+    .unwrap();
+
+    let capture = RunCostCapture::new();
+    let persisted = capture
+        .capture_and_persist(&db, &execution.id, &rollout, None)
+        .await
+        .unwrap();
+    assert!(persisted);
+
+    let records = db.usage_records_for_window(0, i64::MAX).unwrap();
+    assert_eq!(records.runs.len(), 1);
+    let run = &records.runs[0];
+    assert_eq!(run.input_tokens, None);
+    assert_eq!(run.output_tokens, None);
+    assert_eq!(run.rounds, None);
+    assert_eq!(run.agent_active_ms, None);
+    let stored: RunToolCalls = serde_json::from_str(
+        run.tool_calls_json
+            .as_deref()
+            .expect("tool_calls_json persisted even without usage records"),
+    )
+    .unwrap();
+    assert_eq!(stored.search.calls, 1);
+    assert_eq!(stored.search.result_bytes, "src/lib.rs:1:foo".len() as i64);
+    assert_eq!(stored.edit.calls, 1);
+    assert_eq!(stored.edit.result_bytes, "Success".len() as i64);
+}
+
+#[test]
+fn codex_argv_array_shell_commands_preserve_quoting_and_bash_lc_wrappers() {
+    let codex = format!(
+        "{}{}{}{}{}{}{}",
+        codex_usage_line(),
+        codex_fn_call(
+            "2026-07-29T16:52:00.000Z",
+            "c-ci",
+            "shell",
+            json!({"command": ["bash", "-lc", "gh pr checks 1"]})
+        ),
+        codex_output("2026-07-29T16:52:02.000Z", "function_call_output", "c-ci", json!("ok")),
+        codex_fn_call(
+            "2026-07-29T16:52:03.000Z",
+            "c-poll",
+            "shell_command",
+            json!({"command": ["bash", "-lc", "tmux capture-pane -t %1 -p"]})
+        ),
+        codex_output(
+            "2026-07-29T16:52:04.000Z",
+            "function_call_output",
+            "c-poll",
+            json!("pane")
+        ),
+        codex_fn_call(
+            "2026-07-29T16:52:05.000Z",
+            "c-echo",
+            "shell",
+            json!({"command": ["echo", "sleep 30 | bazel test //x"]})
+        ),
+        codex_output(
+            "2026-07-29T16:52:06.000Z",
+            "function_call_output",
+            "c-echo",
+            json!("echoed")
+        ),
+    );
+    let summary = tool_calls_of(&codex).expect("codex argv shell calls");
+    assert!(summary.shell_classes_approximate);
+    assert_eq!(summary.ci_watch.calls, 1);
+    assert_eq!(summary.poll.calls, 1);
+    assert_eq!(summary.other.calls, 1);
+    assert_eq!(summary.build_or_test.calls, 0);
+}
+
+#[test]
+fn heredoc_bodies_are_not_classified_as_shell_commands() {
+    let heredoc_write = "cat > /tmp/pr.md <<'EOF'\nbazel test //x\nit's a note with an apostrophe\nEOF\n";
+    assert_eq!(classify_shell_command(heredoc_write), ToolCallClass::Edit);
+
+    let tab_stripped_heredoc = "cat > /tmp/pr.md <<-'END'\n\tgh pr checks 123\n\tEND\n";
+    assert_eq!(classify_shell_command(tab_stripped_heredoc), ToolCallClass::Edit);
+}
