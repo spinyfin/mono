@@ -14,12 +14,11 @@
 //! reduced live and the same conversation reduced after a restart are the same
 //! conversation.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::pending;
 use std::time::Instant;
 
 use boss_acp_client::schema::RequestId;
-use boss_agent_host::journal::WireRecord;
 use boss_protocol::{
     CoordinatorChatConnectionPhase, CoordinatorChatConnectionState, CoordinatorChatFetchOutcome,
     CoordinatorChatItemKind, CoordinatorChatPermissionResolution,
@@ -28,7 +27,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant as TokioInstant, sleep_until};
 
-use super::host_link::{ConnectError, HostConnection, HostEndpoint, LinkError};
+use super::host_link::{ConnectError, HostConnection, HostEndpoint, HostFrame, LinkError};
 use super::lines::{self, PermissionAnswer};
 use super::push::{ChatPush, PushQueue};
 use super::{CancelOutcome, ChatError, ConnectionStatus, ReturnedDraft, ServiceTuning};
@@ -107,8 +106,9 @@ struct Conversation {
     /// retried send is answered, not queued twice.
     client_message_ids: HashSet<String>,
     /// Permission requests this service has already written an answer for
-    /// whose echo has not yet cleared them from the reducer.
-    answered_permissions: HashSet<String>,
+    /// whose echo has not yet cleared them from the reducer, tagged with the
+    /// connection epoch that wrote the answer.
+    answered_permissions: HashMap<String, u64>,
 }
 
 /// How the conversation reaches the app.
@@ -131,17 +131,26 @@ struct Upkeep {
 }
 
 /// Where the connection stands.
+#[derive(bon::Builder)]
 struct LinkState {
     link: Link,
+    /// Monotonic counter incremented on each new host connection so
+    /// `finish_catch_up` drops only permission-answer markers from older
+    /// connections.
+    connection_epoch: u64,
     /// Whether every record the host held when this connection was made has
     /// been applied. Nothing is sent before that: the reducer does not yet
     /// know what the agent is doing.
     caught_up: bool,
-    /// The host has sent this connection's takeover record, which it writes
-    /// only after fencing the previous client. Catch-up waits for this rather
-    /// than sampling the journal file, so a prompt the old connection still
-    /// had buffered is journalled before anything is resent.
+    /// The host has sent this connection's takeover boundary record, which it
+    /// writes only after fencing the previous client. Catch-up waits for this
+    /// rather than sampling the journal file, so a prompt the old connection
+    /// still had buffered is journalled before anything is resent.
     saw_takeover: bool,
+    /// Deadline by which the host must confirm takeover after connecting.
+    /// `Some(_)` while `Link::Up(_)` and `!saw_takeover`; `None` once caught
+    /// up or disconnected.
+    takeover_deadline: Option<Instant>,
     failures: u32,
     /// Stop wrote `session/cancel` (and cancelled permission answers) but
     /// they did not reach the host. `finish_catch_up` writes them again.
@@ -179,7 +188,7 @@ impl Actor {
                 reducer: init.reducer,
                 intent: init.intent,
                 client_message_ids: init.client_message_ids,
-                answered_permissions: HashSet::new(),
+                answered_permissions: HashMap::new(),
             },
             publish: Publishing {
                 pushes: init.pushes,
@@ -191,8 +200,10 @@ impl Actor {
                 link: Link::Down {
                     retry_at: Instant::now(),
                 },
+                connection_epoch: 0,
                 caught_up: false,
                 saw_takeover: false,
+                takeover_deadline: None,
                 failures: 0,
                 cancel_pending: false,
             },
@@ -212,6 +223,7 @@ impl Actor {
                 Link::Down { retry_at } => Some(*retry_at),
                 Link::Up(_) => None,
             };
+            let takeover_deadline = self.link_state.takeover_deadline;
             tokio::select! {
                 command = self.wiring.commands.recv() => {
                     // Every handle was dropped.
@@ -220,12 +232,13 @@ impl Actor {
                         break;
                     }
                 }
-                records = read_link(&mut self.link_state.link) => match records {
-                    Ok(records) => self.apply_records(records).await,
+                frames = read_link(&mut self.link_state.link) => match frames {
+                    Ok(frames) => self.apply_frames(frames).await,
                     Err(LinkError::Protocol(reason)) => self.protocol_failed(&reason),
                     Err(error) => self.link_lost(&error),
                 },
                 () = until(retry_at) => self.connect().await,
+                () = until(takeover_deadline) => self.takeover_timed_out(),
                 () = until(flush_due) => {}
             }
             if self.stopped().is_some() {
@@ -329,14 +342,21 @@ impl Actor {
         Ok(intent_id)
     }
 
+    /// True when the host connection is up and has finished catching up, so
+    /// the reducer reflects current agent state and wire writes are safe.
+    fn is_live_for_writes(&self) -> bool {
+        matches!(self.link_state.link, Link::Up(_)) && self.link_state.caught_up
+    }
+
     /// Stop: returns queued operator messages to the composer, answers every
     /// pending permission request as cancelled (the protocol requires it
     /// before the cancel itself), then cancels the turn. Queued engine
     /// prompts stay queued and run when the turn ends.
     async fn cancel(&mut self) -> Result<CancelOutcome, ChatError> {
         let plan = self.convo.reducer.queue().plan_stop();
-        if plan.send_cancel && !matches!(self.link_state.link, Link::Up(_)) {
-            // Nothing has been changed yet, so the caller can simply try again.
+        if !self.is_live_for_writes() && (plan.send_cancel || matches!(self.link_state.link, Link::Up(_))) {
+            // Nothing has been changed yet, so the caller can simply try again
+            // once the connection is live and caught up.
             return Err(ChatError::Disconnected);
         }
         let mut returned = Vec::with_capacity(plan.returned_operator_prompts.len());
@@ -365,14 +385,33 @@ impl Actor {
         })
     }
 
-    /// Answers every pending permission request as cancelled, then sends
-    /// `session/cancel`. Records those ids so a later app answer cannot send
-    /// a second response to the same request.
+    /// Writes a permission response for `id` unless this service has already
+    /// written one whose echo is still in flight. Returns `Ok(true)` when a
+    /// response was written and `Ok(false)` when it was skipped.
+    async fn write_permission_response_once(
+        &mut self,
+        id: &RequestId,
+        answer: PermissionAnswer<'_>,
+    ) -> Result<bool, ChatError> {
+        let key = id.to_string();
+        if self.convo.answered_permissions.contains_key(&key) {
+            return Ok(false);
+        }
+        self.write(&lines::permission_response_line(id, answer)).await?;
+        self.convo
+            .answered_permissions
+            .insert(key, self.link_state.connection_epoch);
+        Ok(true)
+    }
+
+    /// Answers every pending permission request as cancelled (skipping any
+    /// already answered whose echo is still in flight), then sends
+    /// `session/cancel`. Records those ids so a later app answer or second
+    /// Stop cannot send a second response to the same request.
     async fn write_cancel_on_wire(&mut self) -> Result<(), ChatError> {
         for id in self.convo.reducer.pending_permission_request_ids() {
-            self.write(&lines::permission_response_line(&id, PermissionAnswer::Cancelled))
+            self.write_permission_response_once(&id, PermissionAnswer::Cancelled)
                 .await?;
-            self.convo.answered_permissions.insert(id.to_string());
         }
         if let Some(session_id) = self.convo.reducer.state().session_id.clone() {
             self.write(&lines::cancel_line(&session_id)).await?;
@@ -388,21 +427,21 @@ impl Actor {
     /// and the client's request 1 are unrelated, and a response is matched to
     /// its request by direction as well as by id.
     async fn answer_permission(&mut self, request_id: &str, option_id: &str) -> Result<(), ChatError> {
-        if !matches!(self.link_state.link, Link::Up(_)) {
+        if !self.is_live_for_writes() {
             return Err(ChatError::Disconnected);
         }
         let pending = self.convo.reducer.pending_permission_request_ids();
         // Anything no longer pending has been answered and echoed.
         self.convo
             .answered_permissions
-            .retain(|answered| pending.iter().any(|id| id.to_string() == *answered));
+            .retain(|answered, _| pending.iter().any(|id| id.to_string() == *answered));
         let Some(id) = pending.into_iter().find(|id| id.to_string() == request_id) else {
             return Err(ChatError::Rejected(format!(
                 "there is no permission request {} waiting for an answer; it may already have been answered or withdrawn",
                 self.wiring.redactor.redact_str(request_id)
             )));
         };
-        if self.convo.answered_permissions.contains(request_id) {
+        if self.convo.answered_permissions.contains_key(request_id) {
             return Err(ChatError::Rejected(format!(
                 "permission request {} was already answered",
                 self.wiring.redactor.redact_str(request_id)
@@ -430,12 +469,9 @@ impl Actor {
                 self.wiring.redactor.redact_str(request_id)
             )));
         }
-        self.write(&lines::permission_response_line(
-            &id,
-            PermissionAnswer::Selected(option_id),
-        ))
-        .await?;
-        self.convo.answered_permissions.insert(request_id.to_owned());
+        let _ = self
+            .write_permission_response_once(&id, PermissionAnswer::Selected(option_id))
+            .await?;
         Ok(())
     }
 
@@ -464,13 +500,17 @@ impl Actor {
 
     // ---- the host's records -------------------------------------------------
 
-    async fn apply_records(&mut self, records: Vec<WireRecord>) {
+    async fn apply_frames(&mut self, frames: Vec<HostFrame>) {
         let now = Instant::now();
-        for record in records {
-            if is_takeover_record(&record) {
-                self.link_state.saw_takeover = true;
-                continue;
-            }
+        for frame in frames {
+            let record = match frame {
+                HostFrame::TakeoverBoundary => {
+                    self.link_state.saw_takeover = true;
+                    self.link_state.takeover_deadline = None;
+                    continue;
+                }
+                HostFrame::Record(record) => record,
+            };
             // The host replays from the sequence number asked for, so this is
             // only a guard against applying a record twice.
             if record.seq <= self.convo.reducer.last_wire_seq() {
@@ -507,14 +547,17 @@ impl Actor {
     /// Once the host has fenced the previous connection and sent the
     /// takeover record, a prompt the intent log says was sent but that never
     /// reached the journal is sent again, under a new request id. Permission
-    /// answers that were written but never echoed are forgotten so they can
-    /// be answered again.
+    /// answers written on an earlier connection that never reached the
+    /// journal are forgotten so they can be answered again.
     async fn finish_catch_up(&mut self) {
         if self.link_state.caught_up || !self.link_state.saw_takeover {
             return;
         }
         self.link_state.caught_up = true;
-        self.convo.answered_permissions.clear();
+        let current_epoch = self.link_state.connection_epoch;
+        self.convo
+            .answered_permissions
+            .retain(|_, epoch| *epoch >= current_epoch);
         if self.link_state.cancel_pending && self.write_cancel_on_wire().await.is_ok() {
             self.link_state.cancel_pending = false;
         }
@@ -584,7 +627,8 @@ impl Actor {
 
     async fn connect(&mut self) {
         let replay_from = self.convo.reducer.last_wire_seq() + 1;
-        match HostConnection::connect(&self.wiring.endpoint, replay_from).await {
+        let write_hook = self.wiring.tuning.write_hook.clone();
+        match HostConnection::connect(&self.wiring.endpoint, replay_from, write_hook).await {
             Ok(connection) => {
                 tracing::info!(
                     generation = self.wiring.generation.id(),
@@ -592,10 +636,13 @@ impl Actor {
                     "attached to the agent host"
                 );
                 let cancel_pending = self.link_state.cancel_pending;
+                let connection_epoch = self.link_state.connection_epoch.saturating_add(1);
                 self.link_state = LinkState {
                     link: Link::Up(connection),
+                    connection_epoch,
                     caught_up: false,
                     saw_takeover: false,
+                    takeover_deadline: Some(Instant::now() + self.wiring.tuning.takeover_timeout),
                     failures: 0,
                     cancel_pending,
                 };
@@ -618,6 +665,19 @@ impl Actor {
         self.go_down(&error.to_string());
     }
 
+    fn takeover_timed_out(&mut self) {
+        if self.link_state.saw_takeover {
+            self.link_state.takeover_deadline = None;
+            return;
+        }
+        let reason = format!(
+            "the agent host did not confirm takeover within {:?}; it may be an older version that does not support takeover fencing",
+            self.wiring.tuning.takeover_timeout,
+        );
+        tracing::error!(generation = self.wiring.generation.id(), %reason, "stopping the chat service");
+        self.set_status(ConnectionStatus::Stopped { reason });
+    }
+
     fn protocol_failed(&mut self, reason: &str) {
         let reason = self.wiring.redactor.redact_str(&format!(
             "the agent host sent a line that is not a journal record: {reason}"
@@ -637,12 +697,15 @@ impl Actor {
             self.wiring.tuning.reconnect_max_delay,
             failures,
         ));
+        let connection_epoch = self.link_state.connection_epoch;
         self.link_state = LinkState {
             link: Link::Down {
                 retry_at: Instant::now() + delay,
             },
+            connection_epoch,
             caught_up: false,
             saw_takeover: false,
+            takeover_deadline: None,
             failures: failures.saturating_add(1),
             cancel_pending,
         };
@@ -734,14 +797,9 @@ impl Actor {
     }
 }
 
-/// The host's socket-only takeover record, whose `invalid` is `"takeover"`.
-fn is_takeover_record(record: &WireRecord) -> bool {
-    record.invalid.as_deref() == Some("takeover")
-}
-
-async fn read_link(link: &mut Link) -> Result<Vec<WireRecord>, LinkError> {
+async fn read_link(link: &mut Link) -> Result<Vec<HostFrame>, LinkError> {
     match link {
-        Link::Up(connection) => connection.read_records().await,
+        Link::Up(connection) => connection.read_frames().await,
         Link::Down { .. } => pending().await,
     }
 }

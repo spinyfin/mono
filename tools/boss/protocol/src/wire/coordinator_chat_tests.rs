@@ -242,3 +242,35 @@ fn topic_update_item_delta_and_state_round_trip() {
         )
     ));
 }
+
+#[test]
+fn cancelled_omits_empty_drafts_on_the_wire() {
+    let value = serde_json::to_value(CoordinatorChatOutcome::cancelled(std::iter::empty())).unwrap();
+    assert_eq!(value, serde_json::json!({"type": "cancelled"}));
+}
+
+#[test]
+fn cancelled_without_drafts_field_decodes_as_empty() {
+    let decoded: CoordinatorChatOutcome = serde_json::from_str(r#"{"type":"cancelled"}"#).unwrap();
+    assert_eq!(
+        decoded,
+        CoordinatorChatOutcome::Cancelled {
+            returned_to_composer: Vec::new(),
+        }
+    );
+}
+
+#[test]
+fn cancelled_carries_returned_drafts() {
+    let outcome = CoordinatorChatOutcome::cancelled([(Some("cm-1".to_owned()), "queued".to_owned())]);
+    let value = serde_json::to_value(&outcome).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "type": "cancelled",
+            "returned_to_composer": [{"client_message_id": "cm-1", "text": "queued"}],
+        })
+    );
+    let round_tripped: CoordinatorChatOutcome = serde_json::from_value(value).unwrap();
+    assert_eq!(round_tripped, outcome);
+}

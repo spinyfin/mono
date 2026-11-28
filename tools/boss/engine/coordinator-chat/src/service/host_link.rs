@@ -1,11 +1,12 @@
 //! The service's end of the agent host's socket.
 //!
 //! The host's wire contract (see the `boss_agent_host` crate docs) is: connect,
-//! send one `{"replay_from":N}` line, then read the journal's records, one JSON
-//! object per line, from record `N` on; every later line the client sends is a
-//! line for the agent. Both directions come back as records, including the
-//! client's own lines, so what the service reads is the journal and nothing
-//! else.
+//! send one `{"replay_from":N,"takeover":true}` line, then read the journal's
+//! records, one JSON object per line, from record `N` on, followed by the
+//! socket-only takeover boundary record once the previous client has been
+//! fenced; every later line the client sends is a line for the agent. Both
+//! directions come back as records, including the client's own lines, so what
+//! the service reads is the journal and nothing else.
 //!
 //! Before it says anything, the service checks who is listening, the way the
 //! inbox client does: the socket's directory must be private and owned by the
@@ -14,6 +15,7 @@
 
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use boss_acp_client::framing::{Frame, LineFramer};
 use boss_agent_host::Handshake;
@@ -23,6 +25,28 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use crate::intent::REPLAY_READ_BUFFER_BYTES;
+
+/// Optional hook invoked before each line is written to the host socket.
+/// Returning `false` simulates a broken-pipe write failure before the line
+/// reaches the host. Used by tests; `None` in production.
+#[derive(Clone)]
+pub struct WriteHook(Arc<dyn Fn(&str) -> bool + Send + Sync>);
+
+impl WriteHook {
+    pub fn new(hook: impl Fn(&str) -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(hook))
+    }
+
+    fn allow(&self, line: &str) -> bool {
+        (self.0)(line)
+    }
+}
+
+impl std::fmt::Debug for WriteHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WriteHook(..)")
+    }
+}
 
 /// Where the agent host listens and who must be listening.
 #[derive(Debug, Clone)]
@@ -60,17 +84,33 @@ pub(super) enum LinkError {
     Protocol(String),
 }
 
+/// One framed line received from the agent host.
+#[derive(Debug)]
+pub(super) enum HostFrame {
+    /// A journal record from either direction.
+    Record(WireRecord),
+    /// The socket-only takeover boundary emitted after the host has fenced the
+    /// previous client and replayed everything up to that fence.
+    TakeoverBoundary,
+}
+
 /// One verified connection, past its handshake.
 pub(super) struct HostConnection {
     reader: OwnedReadHalf,
     writer: OwnedWriteHalf,
     framer: LineFramer,
     chunk: Vec<u8>,
+    write_hook: Option<WriteHook>,
 }
 
 impl HostConnection {
-    /// Connects, verifies the peer, and asks for the journal from `replay_from`.
-    pub(super) async fn connect(endpoint: &HostEndpoint, replay_from: u64) -> Result<Self, ConnectError> {
+    /// Connects, verifies the peer, and asks for the journal from `replay_from`
+    /// with opt-in takeover fencing.
+    pub(super) async fn connect(
+        endpoint: &HostEndpoint,
+        replay_from: u64,
+        write_hook: Option<WriteHook>,
+    ) -> Result<Self, ConnectError> {
         if let Some(dir) = endpoint.socket_path.parent()
             && let Some(problem) = boss_engine_utils::host::private_directory_problem(dir)?
         {
@@ -82,19 +122,20 @@ impl HostConnection {
         verify_peer(&stream, endpoint.peer_pid)?;
         let (reader, mut writer) = stream.into_split();
         writer
-            .write_all(format!("{}\n", Handshake { replay_from }.line()).as_bytes())
+            .write_all(format!("{}\n", Handshake::takeover(replay_from).line()).as_bytes())
             .await?;
         Ok(Self {
             reader,
             writer,
             framer: LineFramer::new(),
             chunk: vec![0; REPLAY_READ_BUFFER_BYTES],
+            write_hook,
         })
     }
 
-    /// The next journal records, at least one. Cancel-safe: bytes read are
+    /// The next host frames, at least one. Cancel-safe: bytes read are
     /// kept in the connection, so a read that loses a `select!` loses nothing.
-    pub(super) async fn read_records(&mut self) -> Result<Vec<WireRecord>, LinkError> {
+    pub(super) async fn read_frames(&mut self) -> Result<Vec<HostFrame>, LinkError> {
         loop {
             let read = self.reader.read(&mut self.chunk).await.map_err(LinkError::Read)?;
             if read == 0 {
@@ -102,18 +143,24 @@ impl HostConnection {
                 // mid-write; the journal still has the whole record.
                 return Err(LinkError::Closed);
             }
-            let mut records = Vec::new();
+            let mut frames = Vec::new();
             for frame in self.framer.push(&self.chunk[..read]) {
                 match frame {
-                    Frame::Line(line) => records.push(
-                        serde_json::from_str::<WireRecord>(&line)
-                            .map_err(|err| LinkError::Protocol(err.to_string()))?,
-                    ),
+                    Frame::Line(line) => {
+                        if boss_agent_host::is_takeover_boundary_line(&line) {
+                            frames.push(HostFrame::TakeoverBoundary);
+                        } else {
+                            frames.push(HostFrame::Record(
+                                serde_json::from_str::<WireRecord>(&line)
+                                    .map_err(|err| LinkError::Protocol(err.to_string()))?,
+                            ));
+                        }
+                    }
                     Frame::Invalid { error, .. } => return Err(LinkError::Protocol(error.to_string())),
                 }
             }
-            if !records.is_empty() {
-                return Ok(records);
+            if !frames.is_empty() {
+                return Ok(frames);
             }
         }
     }
@@ -121,8 +168,13 @@ impl HostConnection {
     /// Writes one line for the agent. The host journals it and echoes it back
     /// as a record, which is how the reducer sees what the service sent.
     pub(super) async fn write_line(&mut self, line: &str) -> Result<(), LinkError> {
-        if let Some(error) = drop_write_for_test(line) {
-            return Err(error);
+        if let Some(hook) = &self.write_hook
+            && !hook.allow(line)
+        {
+            return Err(LinkError::Write(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "write hook rejected the line before the host journalled it",
+            )));
         }
         let mut framed = Vec::with_capacity(line.len() + 1);
         framed.extend_from_slice(line.as_bytes());
@@ -131,24 +183,6 @@ impl HostConnection {
         self.writer.write_all(&framed).await.map_err(LinkError::Write)?;
         self.writer.flush().await.map_err(LinkError::Write)
     }
-}
-
-/// Test-only: drop a write whose text contains
-/// `BOSS_COORDINATOR_CHAT_TEST_DROP_WRITE_CONTAINING`, once. Production
-/// never sets the variable.
-fn drop_write_for_test(line: &str) -> Option<LinkError> {
-    const ENV: &str = "BOSS_COORDINATOR_CHAT_TEST_DROP_WRITE_CONTAINING";
-    let needle = std::env::var(ENV).ok()?;
-    if needle.is_empty() || !line.contains(&needle) {
-        return None;
-    }
-    unsafe {
-        std::env::remove_var(ENV);
-    }
-    Some(LinkError::Write(io::Error::new(
-        io::ErrorKind::BrokenPipe,
-        "test dropped the write before the host journalled it",
-    )))
 }
 
 fn verify_peer(stream: &UnixStream, expected_pid: libc::pid_t) -> Result<(), ConnectError> {
@@ -169,114 +203,9 @@ fn verify_peer(stream: &UnixStream, expected_pid: libc::pid_t) -> Result<(), Con
     Ok(())
 }
 
-/// The sequence number of the last whole record in the host's journal file,
-/// or 0 if the file does not exist or holds none.
-///
-/// A record being written when this runs is not counted: the host appends a
-/// record with one write, and a reader can see its first bytes before its
-/// last. Catch-up waits for the host's takeover record rather than this
-/// sample; the helper remains for tests that inspect a journal file.
-#[cfg(test)]
-fn last_journal_seq(path: &std::path::Path) -> io::Result<u64> {
-    use std::fs::File;
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(err) => return Err(err),
-    };
-    let len = file.metadata()?.len();
-    // The file's bytes from `start` to `len`, grown from the end in chunks
-    // until they hold one whole line.
-    let mut tail: Vec<u8> = Vec::new();
-    let mut start = len;
-    loop {
-        if let Some(line) = last_whole_line(&tail, start == 0) {
-            return serde_json::from_slice::<WireRecord>(line)
-                .map(|record| record.seq)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("journal tail record: {err}")));
-        }
-        if start == 0 {
-            return Ok(0);
-        }
-        let step = start.min(REPLAY_READ_BUFFER_BYTES as u64);
-        start -= step;
-        let mut chunk = vec![0; step as usize];
-        file.seek(SeekFrom::Start(start))?;
-        file.read_exact(&mut chunk)?;
-        chunk.extend_from_slice(&tail);
-        tail = chunk;
-    }
-}
-
-/// The last newline-terminated line in `bytes`, if `bytes` holds all of it.
-/// `from_file_start` says `bytes` begins at the start of the file, so the
-/// first line needs no earlier newline to be whole.
-#[cfg(test)]
-fn last_whole_line(bytes: &[u8], from_file_start: bool) -> Option<&[u8]> {
-    let end = bytes.iter().rposition(|byte| *byte == b'\n')?;
-    let head = &bytes[..end];
-    match head.iter().rposition(|byte| *byte == b'\n') {
-        Some(previous) => Some(&head[previous + 1..]),
-        None if from_file_start => Some(head),
-        None => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
-    use std::path::Path;
-
-    use boss_agent_host::journal::{Direction, Journal};
-
     use super::*;
-
-    fn journal(dir: &Path, lines: &[String]) -> PathBuf {
-        let path = dir.join("wire.jsonl");
-        let mut journal = Journal::create(&path).unwrap();
-        for line in lines {
-            journal.append(Direction::FromAgent, line).unwrap();
-        }
-        path
-    }
-
-    #[test]
-    fn a_missing_or_empty_journal_has_no_last_seq() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(last_journal_seq(&dir.path().join("none.jsonl")).unwrap(), 0);
-        let empty = journal(dir.path(), &[]);
-        assert_eq!(last_journal_seq(&empty).unwrap(), 0);
-    }
-
-    #[test]
-    fn the_last_seq_is_the_last_whole_record() {
-        let dir = tempfile::tempdir().unwrap();
-        let lines: Vec<String> = (0..7).map(|n| format!("line {n}")).collect();
-        let path = journal(dir.path(), &lines);
-        assert_eq!(last_journal_seq(&path).unwrap(), 7);
-
-        // A record cut off mid-write does not count.
-        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
-        file.write_all(br#"{"seq":8,"ts_ms":1,"dir":"from_ag"#).unwrap();
-        assert_eq!(last_journal_seq(&path).unwrap(), 7);
-    }
-
-    #[test]
-    fn a_last_record_longer_than_the_read_chunk_is_found() {
-        // Prompts that carry a screenshot are megabytes of base64.
-        let dir = tempfile::tempdir().unwrap();
-        let big = "x".repeat(REPLAY_READ_BUFFER_BYTES * 3 + 17);
-        let path = journal(dir.path(), &["small".to_owned(), big.clone(), big]);
-        assert_eq!(last_journal_seq(&path).unwrap(), 3);
-    }
-
-    #[test]
-    fn a_single_record_that_is_the_whole_file_is_found() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = journal(dir.path(), &["only".to_owned()]);
-        assert_eq!(last_journal_seq(&path).unwrap(), 1);
-    }
 
     #[tokio::test]
     async fn an_invalid_journal_line_is_a_protocol_error() {
@@ -302,10 +231,11 @@ mod tests {
                 peer_pid: i32::try_from(std::process::id()).unwrap(),
             },
             1,
+            None,
         )
         .await
         .unwrap();
-        let error = connection.read_records().await.unwrap_err();
+        let error = connection.read_frames().await.unwrap_err();
         assert!(matches!(error, LinkError::Protocol(_)), "{error}");
         server.await.unwrap();
     }

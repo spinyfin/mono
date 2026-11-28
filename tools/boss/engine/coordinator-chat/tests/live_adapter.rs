@@ -312,7 +312,7 @@ impl RawClient {
         let stream = UnixStream::connect(socket).await.map_err(|err| err.to_string())?;
         let (read, mut write) = stream.into_split();
         write
-            .write_all(format!("{}\n", Handshake { replay_from: 1 }.line()).as_bytes())
+            .write_all(format!("{}\n", Handshake::new(1).line()).as_bytes())
             .await
             .map_err(|err| err.to_string())?;
         Ok(Self {

@@ -53,7 +53,7 @@ pub use retention::{
 };
 pub use service::{
     CancelOutcome, ChatBackend, ChatError, ChatPush, ChatService, ConnectionStatus, DELTA_PUBLISH_INTERVAL,
-    HostEndpoint, ReturnedDraft, ServiceConfig, ServiceTuning,
+    HostEndpoint, ReturnedDraft, ServiceConfig, ServiceTuning, WriteHook,
 };
 pub use snapshot::{
     DEFAULT_SNAPSHOT_INTERVAL_RECORDS, RecoveryResult, ReducerSnapshot, SNAPSHOT_SCHEMA_VERSION, SnapshotCursor,

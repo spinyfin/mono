@@ -120,30 +120,3 @@ pub enum CoordinatorChatTopicUpdate {
     Delta { delta: CoordinatorChatMessageDelta },
     State { state: CoordinatorChatConnectionState },
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cancelled_omits_empty_drafts_on_the_wire() {
-        let value = serde_json::to_value(CoordinatorChatOutcome::cancelled(std::iter::empty())).unwrap();
-        assert_eq!(value, serde_json::json!({"type": "cancelled"}));
-    }
-
-    #[test]
-    fn cancelled_carries_returned_drafts() {
-        let value = serde_json::to_value(CoordinatorChatOutcome::cancelled([(
-            Some("cm-1".to_owned()),
-            "queued".to_owned(),
-        )]))
-        .unwrap();
-        assert_eq!(
-            value,
-            serde_json::json!({
-                "type": "cancelled",
-                "returned_to_composer": [{"client_message_id": "cm-1", "text": "queued"}],
-            })
-        );
-    }
-}

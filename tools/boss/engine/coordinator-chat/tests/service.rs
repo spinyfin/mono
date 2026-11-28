@@ -14,6 +14,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,7 +27,7 @@ use boss_agent_host::journal::{Direction, WireRecord};
 use boss_engine_coordinator_chat::{
     ChatBackend, ChatError, ChatPush, ChatService, ConnectionStatus, CredentialRedactor, Generation, GenerationStore,
     HostEndpoint, IntentLog, IntentRecordKind, PromptOrigin, REDACTED_PLACEHOLDER, ServiceConfig, ServiceTuning,
-    WithdrawReason, read_intent_file,
+    WithdrawReason, WriteHook, read_intent_file,
 };
 use boss_protocol::{
     CoordinatorChatConnectionPhase, CoordinatorChatFetchOutcome, CoordinatorChatItemKind, CoordinatorChatMessageItem,
@@ -293,6 +294,7 @@ fn tuning() -> ServiceTuning {
         snapshot_interval_records: 500,
         reconnect_initial_delay: Duration::from_millis(20),
         reconnect_max_delay: Duration::from_millis(100),
+        ..ServiceTuning::default()
     }
 }
 
@@ -309,7 +311,7 @@ impl RawClient {
         let stream = UnixStream::connect(socket).await.unwrap();
         let (read, mut write) = stream.into_split();
         write
-            .write_all(format!("{}\n", Handshake { replay_from }.line()).as_bytes())
+            .write_all(format!("{}\n", Handshake::new(replay_from).line()).as_bytes())
             .await
             .unwrap();
         Self {
@@ -1255,7 +1257,25 @@ async fn a_permission_answer_dropped_before_the_journal_can_be_retried() {
     ]);
     let harness = Harness::start(&script, &[]).await;
     harness.establish_session().await;
-    let service = harness.start_service().await;
+    let drop_once = Arc::new(AtomicBool::new(true));
+    let hook = WriteHook::new({
+        let drop_once = drop_once.clone();
+        move |line| {
+            if line.contains("\"id\":99") && drop_once.swap(false, Ordering::SeqCst) {
+                return false;
+            }
+            true
+        }
+    });
+    let service = ChatService::start(harness.config_with(
+        harness.host_pid(),
+        ServiceTuning {
+            write_hook: Some(hook),
+            ..tuning()
+        },
+    ))
+    .await
+    .unwrap();
     wait_live(&service).await;
     service
         .send_operator_message("retry permission".to_owned(), "cm-1".to_owned())
@@ -1265,9 +1285,6 @@ async fn a_permission_answer_dropped_before_the_journal_can_be_retried() {
         pending_permission(fetched).is_some()
     })
     .await;
-    unsafe {
-        std::env::set_var("BOSS_COORDINATOR_CHAT_TEST_DROP_WRITE_CONTAINING", "\"id\":99");
-    }
     let first = service.answer_permission("99", "allow-once").await;
     assert!(
         matches!(first, Err(ChatError::Disconnected)),
@@ -1326,4 +1343,405 @@ async fn a_socket_in_a_directory_others_can_enter_is_refused() {
         matches!(status, ConnectionStatus::Stopped { reason } if reason.contains("private") && reason.contains("mode 0755"))
     })
     .await;
+}
+
+fn wire_record_line(seq: u64, dir: Direction, line: String) -> String {
+    format!(
+        "{}\n",
+        serde_json::to_string(&WireRecord {
+            seq,
+            ts_ms: seq,
+            dir,
+            line,
+            invalid: None,
+        })
+        .unwrap()
+    )
+}
+
+fn takeover_boundary_frame() -> String {
+    format!("{}\n", boss_agent_host::TAKEOVER_BOUNDARY_LINE)
+}
+
+fn pending_permission_replay_lines() -> Vec<String> {
+    vec![
+        wire_record_line(1, Direction::ToAgent, initialize_request()),
+        wire_record_line(2, Direction::FromAgent, initialize_response()),
+        wire_record_line(3, Direction::ToAgent, session_new_request()),
+        wire_record_line(4, Direction::FromAgent, session_new_response()),
+        wire_record_line(5, Direction::ToAgent, prompt_request(3, "wait here")),
+        wire_record_line(6, Direction::FromAgent, permission_request(0, "toolu_1", "touch x")),
+    ]
+}
+
+#[tokio::test]
+async fn permission_answer_and_stop_are_refused_during_catch_up_and_deduplicated_once_live() {
+    use tokio::net::UnixListener;
+    use tokio::sync::oneshot;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = GenerationStore::new(dir.path().join("chat"));
+    let generation = store.create().unwrap();
+    let socket = dir.path().join("h.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (release_takeover_tx, release_takeover_rx) = oneshot::channel::<()>();
+    let (received_tx, mut received_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let _ = lines.next_line().await.unwrap();
+        for record in pending_permission_replay_lines() {
+            write.write_all(record.as_bytes()).await.unwrap();
+        }
+        write.flush().await.unwrap();
+        // Hold back the takeover record until the test checks catch-up behavior.
+        let _ = release_takeover_rx.await;
+        write.write_all(takeover_boundary_frame().as_bytes()).await.unwrap();
+        write.flush().await.unwrap();
+        // Record client writes without echoing them back.
+        while let Ok(Some(line)) = lines.next_line().await {
+            let _ = received_tx.send(line);
+        }
+    });
+
+    let service = ChatService::start(ServiceConfig {
+        generation,
+        endpoint: HostEndpoint {
+            socket_path: socket,
+            peer_pid: i32::try_from(std::process::id()).unwrap(),
+        },
+        redactor: CredentialRedactor::new(CREDENTIAL),
+        tuning: tuning(),
+    })
+    .await
+    .unwrap();
+
+    // Wait until the permission request has been replayed while still catching up.
+    wait_fetch(&service, "the replayed permission request", |fetched| {
+        pending_permission(fetched).is_some()
+    })
+    .await;
+    assert_eq!(*service.status().borrow(), ConnectionStatus::CatchingUp);
+
+    // Queue a draft so we also verify Stop makes no intent-log change during catch-up.
+    service
+        .send_operator_message("queued during catch-up".to_owned(), "cm-queued".to_owned())
+        .await
+        .unwrap();
+    assert!(matches!(
+        service.answer_permission("0", "allow-once").await,
+        Err(ChatError::Disconnected)
+    ));
+    assert!(matches!(service.cancel().await, Err(ChatError::Disconnected)));
+
+    // Release takeover and wait for Live; echo of the answer stays held back.
+    release_takeover_tx.send(()).unwrap();
+    wait_live(&service).await;
+
+    service.answer_permission("0", "allow-once").await.unwrap();
+    assert!(matches!(
+        service.answer_permission("0", "allow-once").await,
+        Err(ChatError::Rejected(_))
+    ));
+
+    let first = tokio::time::timeout(STEP_TIMEOUT, received_rx.recv())
+        .await
+        .unwrap()
+        .expect("one permission response written");
+    assert_eq!(first, permission_selected(0, "allow-once"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), received_rx.recv())
+            .await
+            .is_err(),
+        "no second permission response may be written"
+    );
+
+    service.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_permission_answer_written_but_never_journalled_can_be_retried_after_reconnect() {
+    use tokio::net::UnixListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = GenerationStore::new(dir.path().join("chat"));
+    let generation = store.create().unwrap();
+    let socket = dir.path().join("h.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (conn2_line_tx, conn2_line_rx) = tokio::sync::oneshot::channel::<String>();
+
+    let server = tokio::spawn(async move {
+        // Connection 1: send replay + takeover, accept the client's answer write,
+        // then drop the connection without echoing/journalling it.
+        let (stream1, _) = listener.accept().await.unwrap();
+        let (read1, mut write1) = stream1.into_split();
+        let mut lines1 = BufReader::new(read1).lines();
+        let _ = lines1.next_line().await.unwrap();
+        for record in pending_permission_replay_lines() {
+            write1.write_all(record.as_bytes()).await.unwrap();
+        }
+        write1.write_all(takeover_boundary_frame().as_bytes()).await.unwrap();
+        write1.flush().await.unwrap();
+        let written = lines1.next_line().await.unwrap().expect("answer reached socket");
+        assert_eq!(written, permission_selected(0, "allow-once"));
+        drop(lines1);
+        drop(write1);
+
+        // Connection 2: send takeover (still no echo of the lost answer), and
+        // verify the retried answer arrives.
+        let (stream2, _) = listener.accept().await.unwrap();
+        let (read2, mut write2) = stream2.into_split();
+        let mut lines2 = BufReader::new(read2).lines();
+        let _ = lines2.next_line().await.unwrap();
+        write2.write_all(takeover_boundary_frame().as_bytes()).await.unwrap();
+        write2.flush().await.unwrap();
+        if let Ok(Some(retry)) = lines2.next_line().await {
+            let _ = conn2_line_tx.send(retry);
+        }
+        std::future::pending::<()>().await
+    });
+
+    let service = ChatService::start(ServiceConfig {
+        generation,
+        endpoint: HostEndpoint {
+            socket_path: socket,
+            peer_pid: i32::try_from(std::process::id()).unwrap(),
+        },
+        redactor: CredentialRedactor::new(CREDENTIAL),
+        tuning: tuning(),
+    })
+    .await
+    .unwrap();
+
+    wait_live(&service).await;
+    // Write succeeds locally (so the marker is recorded for epoch 1), then the
+    // mock host drops the socket without journalling it.
+    service.answer_permission("0", "allow-once").await.unwrap();
+    wait_status(&service, "reconnect after dropped socket", |status| {
+        matches!(status, ConnectionStatus::Reconnecting { .. })
+    })
+    .await;
+    wait_live(&service).await;
+
+    // Epoch 1's marker was cleared on epoch 2's takeover, so retry succeeds.
+    service.answer_permission("0", "allow-once").await.unwrap();
+    let retried = tokio::time::timeout(STEP_TIMEOUT, conn2_line_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retried, permission_selected(0, "allow-once"));
+
+    service.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn stop_after_permission_answer_with_echo_held_back_sends_no_contradictory_cancel() {
+    use tokio::net::UnixListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = GenerationStore::new(dir.path().join("chat"));
+    let generation = store.create().unwrap();
+    let socket = dir.path().join("h.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (received_tx, mut received_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let _ = lines.next_line().await.unwrap();
+        for record in pending_permission_replay_lines() {
+            write.write_all(record.as_bytes()).await.unwrap();
+        }
+        write.write_all(takeover_boundary_frame().as_bytes()).await.unwrap();
+        write.flush().await.unwrap();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let _ = received_tx.send(line);
+        }
+    });
+
+    let service = ChatService::start(ServiceConfig {
+        generation,
+        endpoint: HostEndpoint {
+            socket_path: socket,
+            peer_pid: i32::try_from(std::process::id()).unwrap(),
+        },
+        redactor: CredentialRedactor::new(CREDENTIAL),
+        tuning: tuning(),
+    })
+    .await
+    .unwrap();
+
+    wait_live(&service).await;
+    service.answer_permission("0", "allow-once").await.unwrap();
+    service.cancel().await.unwrap();
+
+    let first = tokio::time::timeout(STEP_TIMEOUT, received_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let second = tokio::time::timeout(STEP_TIMEOUT, received_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, permission_selected(0, "allow-once"));
+    assert_eq!(second, cancel_notification());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), received_rx.recv())
+            .await
+            .is_err(),
+        "Stop must not send a contradictory permission cancel after an answer"
+    );
+
+    service.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn two_stops_with_echoes_held_back_send_each_permission_cancellation_once() {
+    use tokio::net::UnixListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = GenerationStore::new(dir.path().join("chat"));
+    let generation = store.create().unwrap();
+    let socket = dir.path().join("h.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (received_tx, mut received_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let _ = lines.next_line().await.unwrap();
+        for record in pending_permission_replay_lines() {
+            write.write_all(record.as_bytes()).await.unwrap();
+        }
+        write.write_all(takeover_boundary_frame().as_bytes()).await.unwrap();
+        write.flush().await.unwrap();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let _ = received_tx.send(line);
+        }
+    });
+
+    let service = ChatService::start(ServiceConfig {
+        generation,
+        endpoint: HostEndpoint {
+            socket_path: socket,
+            peer_pid: i32::try_from(std::process::id()).unwrap(),
+        },
+        redactor: CredentialRedactor::new(CREDENTIAL),
+        tuning: tuning(),
+    })
+    .await
+    .unwrap();
+
+    wait_live(&service).await;
+    service.cancel().await.unwrap();
+    service.cancel().await.unwrap();
+
+    let first = tokio::time::timeout(STEP_TIMEOUT, received_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let second = tokio::time::timeout(STEP_TIMEOUT, received_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let third = tokio::time::timeout(STEP_TIMEOUT, received_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, permission_cancelled(0));
+    assert_eq!(second, cancel_notification());
+    assert_eq!(third, cancel_notification());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), received_rx.recv())
+            .await
+            .is_err(),
+        "second Stop must not re-send the permission cancellation"
+    );
+
+    service.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn stops_when_host_does_not_confirm_takeover() {
+    use tokio::net::UnixListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = GenerationStore::new(dir.path().join("chat"));
+    let generation = store.create().unwrap();
+    let socket = dir.path().join("h.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (handshake_tx, handshake_rx) = tokio::sync::oneshot::channel::<Handshake>();
+
+    // Simulate an older host that accepts the connection, replays records, and
+    // never sends a takeover boundary line.
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let first = lines.next_line().await.unwrap().expect("handshake line");
+        let handshake: Handshake = serde_json::from_str(&first).expect("valid handshake");
+        let _ = handshake_tx.send(handshake);
+        write
+            .write_all(wire_record_line(1, Direction::ToAgent, initialize_request()).as_bytes())
+            .await
+            .unwrap();
+        write.flush().await.unwrap();
+        // Keep the socket open without sending a takeover boundary.
+        let _ = lines.next_line().await;
+    });
+
+    let service = ChatService::start(ServiceConfig {
+        generation,
+        endpoint: HostEndpoint {
+            socket_path: socket,
+            peer_pid: i32::try_from(std::process::id()).unwrap(),
+        },
+        redactor: CredentialRedactor::new(CREDENTIAL),
+        tuning: ServiceTuning {
+            takeover_timeout: Duration::from_millis(150),
+            ..tuning()
+        },
+    })
+    .await
+    .unwrap();
+
+    let handshake = tokio::time::timeout(STEP_TIMEOUT, handshake_rx).await.unwrap().unwrap();
+    assert!(handshake.takeover, "client must opt into takeover fencing");
+
+    let mut status = service.status();
+    let reason = tokio::time::timeout(STEP_TIMEOUT, async {
+        loop {
+            if let ConnectionStatus::Stopped { reason } = status.borrow_and_update().clone() {
+                return reason;
+            }
+            status.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("service should stop when host does not confirm takeover");
+    assert!(
+        reason.contains("takeover"),
+        "stop reason should explain missing takeover confirmation, got: {reason}"
+    );
+    assert!(matches!(
+        service
+            .send_operator_message("hello".to_owned(), "cm-after-timeout".to_owned())
+            .await,
+        Err(ChatError::NotRunning(_))
+    ));
+
+    server.abort();
 }

@@ -39,7 +39,7 @@ use boss_protocol::{CoordinatorChatFetchOutcome, CoordinatorChatOperation, Coord
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use self::actor::{Actor, ActorInit, Command};
-pub use self::host_link::HostEndpoint;
+pub use self::host_link::{HostEndpoint, WriteHook};
 pub use self::push::{ChatPush, DELTA_PUBLISH_INTERVAL};
 use crate::intent::{IntentRecordKind, read_intent_file_if_exists};
 use crate::redact::CredentialRedactor;
@@ -57,19 +57,35 @@ const PUSH_CHANNEL_CAPACITY: usize = 1024;
 /// Commands waiting for the task that owns the generation.
 const COMMAND_CHANNEL_CAPACITY: usize = 64;
 
+/// How long the service waits after connecting for the host to confirm
+/// takeover with its boundary record before stopping the service.
+pub const DEFAULT_TAKEOVER_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Timings the service runs on. The defaults are what the engine uses; tests
 /// shorten them.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, bon::Builder)]
 pub struct ServiceTuning {
     /// How long streamed text is held and merged before it is published.
+    #[builder(default = DELTA_PUBLISH_INTERVAL)]
     pub delta_publish_interval: Duration,
     /// Wire records between reducer snapshots.
+    #[builder(default = DEFAULT_SNAPSHOT_INTERVAL_RECORDS)]
     pub snapshot_interval_records: u64,
     /// First delay before reconnecting to a host that went away, doubling to
     /// [`Self::reconnect_max_delay`]. The engine's shared backoff; not a
     /// measured limit.
+    #[builder(default = Duration::from_millis(100))]
     pub reconnect_initial_delay: Duration,
+    #[builder(default = Duration::from_secs(2))]
     pub reconnect_max_delay: Duration,
+    /// How long to wait after connecting for the host to confirm takeover with
+    /// its boundary record. An older host that does not support takeover
+    /// fencing never sends one, so the service stops with a clear reason
+    /// instead of waiting forever in `CatchingUp`.
+    #[builder(default = DEFAULT_TAKEOVER_TIMEOUT)]
+    pub takeover_timeout: Duration,
+    /// Optional test hook invoked before each socket write; `None` in production.
+    pub write_hook: Option<WriteHook>,
 }
 
 impl Default for ServiceTuning {
@@ -79,6 +95,8 @@ impl Default for ServiceTuning {
             snapshot_interval_records: DEFAULT_SNAPSHOT_INTERVAL_RECORDS,
             reconnect_initial_delay: Duration::from_millis(100),
             reconnect_max_delay: Duration::from_secs(2),
+            takeover_timeout: DEFAULT_TAKEOVER_TIMEOUT,
+            write_hook: None,
         }
     }
 }
