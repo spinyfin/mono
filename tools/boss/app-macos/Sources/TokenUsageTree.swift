@@ -68,6 +68,13 @@ struct TokenUsageTableNode: Identifiable, Hashable {
     let rounds: Int64?
     let models: [ModelUsage]
     let tokens: TokenClasses?
+    let calls: CallStats?
+    let inclusiveCalls: CallStats?
+    let peakContextTokens: Int64?
+    let firstCallContextTokens: Int64?
+    let firstCallCacheWriteTokens: Int64?
+    let compactions: Int64?
+    let experimentArms: String?
 
     var sortName: String { name }
     var sortDriver: String { driver }
@@ -84,6 +91,18 @@ struct TokenUsageTableNode: Identifiable, Hashable {
     var sortActive: Int64 { agentActiveMs ?? Int64.min }
     var sortUsd: Double { estimatedUsd ?? -1 }
     var sortCoverage: String { coverage?.rawValue ?? "" }
+    var sortRounds: Int64 {
+        if kind == .run { return rounds ?? Int64.min }
+        return calls?.rounds ?? Int64.min
+    }
+    var sortPeakContext: Int64 {
+        if kind == .run { return peakContextTokens ?? Int64.min }
+        return calls?.maxPeakContext ?? Int64.min
+    }
+    var sortCompactions: Int64 {
+        if kind == .run { return compactions ?? Int64.min }
+        return calls.map { Int64($0.runsCompacted) } ?? Int64.min
+    }
 }
 
 enum TokenUsageTree {
@@ -170,7 +189,8 @@ enum TokenUsageTree {
             kindLabel: leaf?.dimension.pickerLabel ?? "Group",
             measurement: group.measurement,
             children: children.isEmpty ? nil : children,
-            inputConvention: convention(of: children)
+            inputConvention: convention(of: children),
+            calls: group.calls
         )
     }
 
@@ -237,7 +257,14 @@ enum TokenUsageTree {
             spendClass: nil,
             rounds: nil,
             models: [],
-            tokens: nil
+            tokens: nil,
+            calls: task.calls ?? .empty,
+            inclusiveCalls: task.inclusiveCalls,
+            peakContextTokens: nil,
+            firstCallContextTokens: nil,
+            firstCallCacheWriteTokens: nil,
+            compactions: nil,
+            experimentArms: nil
         )
     }
 
@@ -308,7 +335,14 @@ enum TokenUsageTree {
             spendClass: execution.spendClass,
             rounds: nil,
             models: [],
-            tokens: nil
+            tokens: nil,
+            calls: execution.calls ?? .empty,
+            inclusiveCalls: nil,
+            peakContextTokens: nil,
+            firstCallContextTokens: nil,
+            firstCallCacheWriteTokens: nil,
+            compactions: nil,
+            experimentArms: execution.experimentArms
         )
     }
 
@@ -368,7 +402,14 @@ enum TokenUsageTree {
             spendClass: execution.spendClass,
             rounds: run.rounds,
             models: run.models,
-            tokens: run.tokens
+            tokens: run.tokens,
+            calls: nil,
+            inclusiveCalls: nil,
+            peakContextTokens: run.peakContextTokens,
+            firstCallContextTokens: run.firstCallContextTokens,
+            firstCallCacheWriteTokens: run.firstCallCacheWriteTokens,
+            compactions: run.compactions,
+            experimentArms: execution.experimentArms
         )
     }
 
@@ -510,7 +551,14 @@ enum TokenUsageTree {
                 spendClass: nil,
                 rounds: nil,
                 models: [],
-                tokens: nil
+                tokens: nil,
+                calls: nil,
+                inclusiveCalls: nil,
+                peakContextTokens: nil,
+                firstCallContextTokens: nil,
+                firstCallCacheWriteTokens: nil,
+                compactions: nil,
+                experimentArms: nil
             )
         }
         return [
@@ -565,7 +613,14 @@ enum TokenUsageTree {
                 spendClass: nil,
                 rounds: nil,
                 models: [],
-                tokens: nil
+                tokens: nil,
+                calls: nil,
+                inclusiveCalls: nil,
+                peakContextTokens: nil,
+                firstCallContextTokens: nil,
+                firstCallCacheWriteTokens: nil,
+                compactions: nil,
+                experimentArms: nil
             ),
         ]
     }
@@ -577,7 +632,8 @@ enum TokenUsageTree {
         kindLabel: String,
         measurement: CostMeasurement,
         children: [TokenUsageTableNode]?,
-        inputConvention: InputConvention?
+        inputConvention: InputConvention?,
+        calls: CallStats? = nil
     ) -> TokenUsageTableNode {
         let childList = children ?? []
         return TokenUsageTableNode(
@@ -631,7 +687,14 @@ enum TokenUsageTree {
             spendClass: nil,
             rounds: nil,
             models: [],
-            tokens: nil
+            tokens: nil,
+            calls: calls,
+            inclusiveCalls: nil,
+            peakContextTokens: nil,
+            firstCallContextTokens: nil,
+            firstCallCacheWriteTokens: nil,
+            compactions: nil,
+            experimentArms: nil
         )
     }
 

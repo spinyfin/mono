@@ -36,6 +36,12 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
     case endReason = "end-reason"
     case captureBoundary = "capture-boundary"
     case inspector
+    /// Breakdown grouped by experiment arm for `batched_search`.
+    case byArm = "by-arm"
+    /// Breakdown grouped by experiment arm, then pipeline stage.
+    case armThenStage = "arm-then-stage"
+    /// Toolbar with the experiment picker hidden (empty observed-experiments list).
+    case noExperiments = "no-experiments"
     /// Over time tab, ungrouped, every card including estimated USD.
     case overTime = "over-time"
     /// Over time tab grouped by driver, normalized per active hour.
@@ -50,7 +56,7 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
     var isOverTime: Bool {
         switch self {
         case .overTime, .overTimeGrouped, .overTimeByKind, .overTimeAll, .overTimeHover: return true
-        case .tree, .grouped, .endReason, .captureBoundary, .inspector: return false
+        case .tree, .grouped, .endReason, .captureBoundary, .inspector, .byArm, .armThenStage, .noExperiments: return false
         }
     }
 }
@@ -67,6 +73,7 @@ struct TokenUsageWindow: View {
     @State private var customUntil: Date
     @State private var groupPrimary: UsageDimension?
     @State private var groupSecondary: UsageDimension?
+    @State private var selectedExperiment: String?
     @State private var rollUpRevisions: Bool
     @State private var estimateUsd: Bool
     @State private var selectedFilterValues: [UsageDimension: Set<String>] = [:]
@@ -107,18 +114,31 @@ struct TokenUsageWindow: View {
         case .grouped:
             _groupPrimary = State(initialValue: .driver)
             _groupSecondary = State(initialValue: .model)
+            _selectedExperiment = State(initialValue: nil)
         case .endReason:
             _groupPrimary = State(initialValue: .endReason)
             _groupSecondary = State(initialValue: nil)
+            _selectedExperiment = State(initialValue: nil)
         case .overTimeGrouped:
             _groupPrimary = State(initialValue: .driver)
             _groupSecondary = State(initialValue: nil)
+            _selectedExperiment = State(initialValue: nil)
         case .overTimeByKind:
             _groupPrimary = State(initialValue: .executionKind)
             _groupSecondary = State(initialValue: nil)
+            _selectedExperiment = State(initialValue: nil)
+        case .byArm:
+            _groupPrimary = State(initialValue: .experimentArm)
+            _groupSecondary = State(initialValue: nil)
+            _selectedExperiment = State(initialValue: "batched_search")
+        case .armThenStage:
+            _groupPrimary = State(initialValue: .experimentArm)
+            _groupSecondary = State(initialValue: .pipelineStage)
+            _selectedExperiment = State(initialValue: "batched_search")
         default:
             _groupPrimary = State(initialValue: nil)
             _groupSecondary = State(initialValue: nil)
+            _selectedExperiment = State(initialValue: nil)
         }
         _rollUpRevisions = State(initialValue: true)
         _estimateUsd = State(initialValue: captureScene == .inspector || captureScene == .overTime)
@@ -165,11 +185,14 @@ struct TokenUsageWindow: View {
         .onChange(of: chatModel.tokenUsage.report) { _, report in
             rebuildTree(from: report)
             applyCaptureSelection()
+            if let report, report.observedExperiments.isEmpty {
+                selectedExperiment = nil
+            }
         }
         .onChange(of: sortOrder) { _, _ in
             roots = TokenUsageTree.sort(roots, by: sortOrder)
         }
-        .background(TokenUsageOutlineExpander(expand: captureScene == .tree || captureScene == .inspector || captureScene == .endReason))
+        .background(TokenUsageOutlineExpander(expand: captureScene == .tree || captureScene == .inspector || captureScene == .endReason || captureScene == .byArm || captureScene == .armThenStage))
     }
 
     @ViewBuilder
@@ -282,6 +305,9 @@ struct TokenUsageWindow: View {
                     groupPicker("Then by", selection: $groupSecondary, excluding: groupPrimary)
                         .disabled(groupPrimary == nil)
                 }
+                if !toolbarExperiments.isEmpty {
+                    experimentPicker
+                }
                 if groupPrimary != nil {
                     Button("Clear grouping") {
                         groupPrimary = nil
@@ -311,6 +337,22 @@ struct TokenUsageWindow: View {
             }
         }
         .frame(maxWidth: 220)
+    }
+
+    private var toolbarExperiments: [UsageObservedExperiment] {
+        if captureScene == .noExperiments { return [] }
+        return chatModel.tokenUsage.report?.observedExperiments ?? []
+    }
+
+    private var experimentPicker: some View {
+        Picker("Experiment", selection: $selectedExperiment) {
+            Text("All recorded sets").tag(Optional<String>.none)
+            ForEach(toolbarExperiments) { experiment in
+                Text(experiment.experiment).tag(Optional(experiment.experiment))
+            }
+        }
+        .frame(maxWidth: 240)
+        .help("Selects which experiment the Experiment arm grouping refers to")
     }
 
     @ViewBuilder
@@ -413,6 +455,7 @@ struct TokenUsageWindow: View {
         Table(roots, children: \.children, selection: $selection, sortOrder: $sortOrder) {
             identityColumns
             tokenColumns
+            callColumns
         }
     }
 
@@ -495,6 +538,22 @@ struct TokenUsageWindow: View {
             }
         }
         .width(min: estimateUsd ? 90 : 1, ideal: estimateUsd ? 110 : 1)
+    }
+
+    @TableColumnBuilder<TokenUsageTableNode, KeyPathComparator<TokenUsageTableNode>>
+    private var callColumns: some TableColumnContent<TokenUsageTableNode, KeyPathComparator<TokenUsageTableNode>> {
+        TableColumn("Rounds", value: \.sortRounds) { node in
+            callStatCell(roundsFigure(node), node: node)
+        }
+        .width(min: 70, ideal: 90)
+        TableColumn("Peak ctx", value: \.sortPeakContext) { node in
+            callStatCell(peakContextFigure(node), node: node)
+        }
+        .width(min: 80, ideal: 100)
+        TableColumn("Compact", value: \.sortCompactions) { node in
+            callStatCell(compactFigure(node), node: node)
+        }
+        .width(min: 70, ideal: 90)
         TableColumn("Coverage", value: \.sortCoverage) { node in
             Text(coverageText(node))
                 .font(.caption)
@@ -718,11 +777,11 @@ struct TokenUsageWindow: View {
     // MARK: - Query / tree
 
     private var queryFingerprint: String {
-        "\(range.rawValue)-\(customSince.timeIntervalSince1970)-\(customUntil.timeIntervalSince1970)-\(groupPrimary?.rawValue ?? "")-\(groupSecondary?.rawValue ?? "")-\(rollUpRevisions)-\(estimateUsd)-\(selectedFilterValues.map { "\($0.key.rawValue):\($0.value.sorted().joined(separator: ","))" }.sorted().joined(separator: "|"))"
+        "\(range.rawValue)-\(customSince.timeIntervalSince1970)-\(customUntil.timeIntervalSince1970)-\(groupPrimary?.rawValue ?? "")-\(groupSecondary?.rawValue ?? "")-\(rollUpRevisions)-\(estimateUsd)-\(selectedExperiment ?? "")-\(selectedFilterValues.map { "\($0.key.rawValue):\($0.value.sorted().joined(separator: ","))" }.sorted().joined(separator: "|"))"
     }
 
     private var seriesFingerprint: String {
-        "\(range.rawValue)-\(customSince.timeIntervalSince1970)-\(customUntil.timeIntervalSince1970)-\(groupPrimary?.rawValue ?? "")-\(estimateUsd)-\(selectedFilterValues.map { "\($0.key.rawValue):\($0.value.sorted().joined(separator: ","))" }.sorted().joined(separator: "|"))"
+        "\(range.rawValue)-\(customSince.timeIntervalSince1970)-\(customUntil.timeIntervalSince1970)-\(groupPrimary?.rawValue ?? "")-\(estimateUsd)-\(selectedExperiment ?? "")-\(selectedFilterValues.map { "\($0.key.rawValue):\($0.value.sorted().joined(separator: ","))" }.sorted().joined(separator: "|"))"
     }
 
     private var spansCaptureBoundary: Bool {
@@ -764,7 +823,8 @@ struct TokenUsageWindow: View {
             filters: filters,
             groupBy: groupBy,
             rollUpRevisions: rollUpRevisions,
-            estimateUsd: estimateUsd
+            estimateUsd: estimateUsd,
+            experiment: selectedExperiment
         )
     }
 
@@ -809,7 +869,8 @@ struct TokenUsageWindow: View {
             untilEpochS: rows.untilEpochS,
             filters: rows.filters,
             groupBy: groupPrimary,
-            estimateUsd: estimateUsd
+            estimateUsd: estimateUsd,
+            experiment: rows.experiment
         )
     }
 
@@ -865,6 +926,44 @@ struct TokenUsageWindow: View {
             return "5m \(TokenUsageFormatter.grouped(five)) · 1h \(TokenUsageFormatter.grouped(hour))"
         default:
             return ""
+        }
+    }
+
+    private func roundsFigure(_ node: TokenUsageTableNode) -> TokenUsageFormatter.Figure? {
+        if node.kind == .run {
+            return TokenUsageFormatter.recordedCount(node.rounds)
+        }
+        guard let calls = node.calls else { return nil }
+        return TokenUsageFormatter.roundsPerRun(calls)
+    }
+
+    private func peakContextFigure(_ node: TokenUsageTableNode) -> TokenUsageFormatter.Figure? {
+        if node.kind == .run {
+            return TokenUsageFormatter.recordedCount(node.peakContextTokens)
+        }
+        guard let calls = node.calls else { return nil }
+        return TokenUsageFormatter.maxPeakContext(calls)
+    }
+
+    private func compactFigure(_ node: TokenUsageTableNode) -> TokenUsageFormatter.Figure? {
+        if node.kind == .run {
+            return TokenUsageFormatter.recordedCount(node.compactions)
+        }
+        guard let calls = node.calls else { return nil }
+        return TokenUsageFormatter.compactedRuns(calls)
+    }
+
+    @ViewBuilder
+    private func callStatCell(_ figure: TokenUsageFormatter.Figure?, node: TokenUsageTableNode) -> some View {
+        if node.kind == .tasklessHeader || node.kind == .tasklessKind {
+            EmptyView()
+        } else if let figure {
+            Text(figure.display)
+                .foregroundStyle(figure.isUnknown ? .secondary : .primary)
+                .monospacedDigit()
+                .help(figure.annotation ?? "")
+        } else {
+            Text("")
         }
     }
 }
@@ -983,6 +1082,7 @@ private struct TokenUsageInspector: View {
         labeled("Launched model", node.launchedModel ?? "not recorded")
         labeled("Launched effort", node.launchedEffort ?? "not recorded")
         labeled("Host", node.hostId ?? "not recorded")
+        labeled("Experiment arms", TokenUsageFormatter.experimentArms(node.experimentArms))
         labeled("Created", epoch(node.createdAtEpochS))
         labeled("Started", epoch(node.startedAtEpochS))
         labeled("Finished", epoch(node.finishedAtEpochS))
@@ -1014,7 +1114,11 @@ private struct TokenUsageInspector: View {
         labeled("Status", node.status)
         labeled("Model", node.model)
         labeled("Host", node.hostId ?? "not recorded")
-        labeled("Rounds", node.rounds.map { "\($0)" } ?? "—")
+        labeled("Experiment arms", TokenUsageFormatter.experimentArms(node.experimentArms))
+        labeled("Rounds", TokenUsageFormatter.recordedCount(node.rounds).display)
+        labeled("Peak context", TokenUsageFormatter.recordedCount(node.peakContextTokens).display)
+        labeled("Compactions", TokenUsageFormatter.recordedCount(node.compactions).display)
+        labeled("First-call context", TokenUsageFormatter.recordedCount(node.firstCallContextTokens).display)
         labeled("Active time", TokenUsageFormatter.duration(ms: node.agentActiveMs))
         if !node.caveats.isEmpty {
             Text("Caveats")

@@ -317,6 +317,18 @@ final class TokenUsageFormatterTests: XCTestCase {
             TokenUsageCapture.parseScene(from: ["Boss", "--capture-token-usage-scene=end-reason"]),
             .endReason
         )
+        XCTAssertEqual(
+            TokenUsageCapture.parseScene(from: ["Boss", "--capture-token-usage-scene=by-arm"]),
+            .byArm
+        )
+        XCTAssertEqual(
+            TokenUsageCapture.parseScene(from: ["Boss", "--capture-token-usage-scene=arm-then-stage"]),
+            .armThenStage
+        )
+        XCTAssertEqual(
+            TokenUsageCapture.parseScene(from: ["Boss", "--capture-token-usage-scene=no-experiments"]),
+            .noExperiments
+        )
         XCTAssertNil(TokenUsageCapture.parseScene(from: ["Boss", "--capture-token-usage"]))
     }
 
@@ -386,6 +398,46 @@ final class TokenUsageFormatterTests: XCTestCase {
         XCTAssertEqual(UsageDimension.endReason.rawValue, "end_reason")
         XCTAssertEqual(UsageDimension.endReason.pickerLabel, "End reason")
         XCTAssertTrue(UsageDimension.allCases.contains(.endReason))
+    }
+
+    func testCallStatFiguresUseEngineFieldsAndNeverInventZero() {
+        XCTAssertEqual(TokenUsageFormatter.recordedCount(nil).text, "—")
+        XCTAssertEqual(TokenUsageFormatter.recordedCount(nil).annotation, "not recorded")
+        XCTAssertEqual(TokenUsageFormatter.recordedCount(0).text, "0")
+        XCTAssertEqual(TokenUsageFormatter.recordedCount(12_000).text, "12,000")
+
+        XCTAssertEqual(TokenUsageFormatter.roundsPerRun(.empty).text, "—")
+        XCTAssertEqual(TokenUsageFormatter.roundsPerRun(.empty).annotation, "not recorded")
+        let rounds = CallStats(runsWithRounds: 3, rounds: 9, roundsPerRun: 3.0)
+        XCTAssertEqual(TokenUsageFormatter.roundsPerRun(rounds).text, "3.0/run")
+        XCTAssertEqual(TokenUsageFormatter.roundsPerRun(rounds).annotation, "3 runs")
+
+        XCTAssertEqual(TokenUsageFormatter.maxPeakContext(.empty).text, "—")
+        let peak = CallStats(runsWithPeakContext: 2, maxPeakContext: 19_400)
+        XCTAssertEqual(TokenUsageFormatter.maxPeakContext(peak).text, "max 19,400")
+        XCTAssertEqual(TokenUsageFormatter.maxPeakContext(peak).annotation, "2 runs")
+
+        XCTAssertEqual(TokenUsageFormatter.compactedRuns(.empty).text, "—")
+        let noneCompacted = CallStats(runsWithCompactionsRecorded: 4, runsCompacted: 0)
+        XCTAssertEqual(TokenUsageFormatter.compactedRuns(noneCompacted).text, "0/4")
+        let someCompacted = CallStats(runsWithCompactionsRecorded: 4, runsCompacted: 1)
+        XCTAssertEqual(TokenUsageFormatter.compactedRuns(someCompacted).text, "1/4")
+    }
+
+    func testExperimentArmsLabelDoesNotRewriteTheRecordedSet() {
+        XCTAssertEqual(TokenUsageFormatter.experimentArms(nil), "not recorded")
+        XCTAssertEqual(TokenUsageFormatter.experimentArms("{}"), "none running")
+        XCTAssertEqual(
+            TokenUsageFormatter.experimentArms("{\"batched_search\":\"treatment\",\"worker_autocompact\":\"control\"}"),
+            "{\"batched_search\":\"treatment\",\"worker_autocompact\":\"control\"}"
+        )
+    }
+
+    func testNewDimensionPickerLabels() {
+        XCTAssertEqual(UsageDimension.experimentArm.pickerLabel, "Experiment arm")
+        XCTAssertEqual(UsageDimension.pipelineStage.pickerLabel, "Pipeline stage")
+        XCTAssertEqual(UsageDimension.experimentArm.rawValue, "experiment_arm")
+        XCTAssertEqual(UsageDimension.pipelineStage.rawValue, "pipeline_stage")
     }
 
     func testFourDriverLabelsIncludeAntigravity() {

@@ -232,7 +232,7 @@ extension EngineClient {
         let filters: [[String: Any]] = query.filters.map { filter in
             ["dimension": filter.dimension.rawValue, "values": filter.values]
         }
-        return sendLine([
+        var payload: [String: Any] = [
             "type": "get_token_usage_rows",
             "since_epoch_s": query.sinceEpochS,
             "until_epoch_s": query.untilEpochS,
@@ -240,7 +240,11 @@ extension EngineClient {
             "group_by": query.groupBy.map(\.rawValue),
             "roll_up_revisions": query.rollUpRevisions,
             "estimate_usd": query.estimateUsd,
-        ], queueIfDisconnected: false, reportIfDisconnected: false)
+        ]
+        if let experiment = query.experiment, !experiment.isEmpty {
+            payload["experiment"] = experiment
+        }
+        return sendLine(payload, queueIfDisconnected: false, reportIfDisconnected: false)
     }
 
     /// Bucketed token usage with engine-computed normalizers for the Token
@@ -260,6 +264,9 @@ extension EngineClient {
         ]
         if let groupBy = query.groupBy {
             payload["group_by"] = groupBy.rawValue
+        }
+        if let experiment = query.experiment, !experiment.isEmpty {
+            payload["experiment"] = experiment
         }
         return sendLine(payload, queueIfDisconnected: false, reportIfDisconnected: false)
     }

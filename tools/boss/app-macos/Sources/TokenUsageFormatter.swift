@@ -112,6 +112,53 @@ enum TokenUsageFormatter {
         return .known(grouped(measurement.totalTokens), annotation: annotation)
     }
 
+    // MARK: - Call statistics (engine-computed; the app never divides)
+
+    /// A run's own recorded count. `nil` is unknown, never a displayed zero.
+    static func recordedCount(_ value: Int64?) -> Figure {
+        guard let value else {
+            return .unknown("not recorded")
+        }
+        return .known(grouped(value))
+    }
+
+    /// `rounds_per_run` from the engine. Absent when no run recorded rounds.
+    static func roundsPerRun(_ calls: CallStats) -> Figure {
+        guard let average = calls.roundsPerRun else {
+            return .unknown("not recorded")
+        }
+        return .known(
+            String(format: "%.1f/run", average),
+            annotation: runsOver(calls.runsWithRounds)
+        )
+    }
+
+    /// `max_peak_context` from the engine. Absent when no run recorded a peak.
+    static func maxPeakContext(_ calls: CallStats) -> Figure {
+        guard let peak = calls.maxPeakContext else {
+            return .unknown("not recorded")
+        }
+        return .known("max \(grouped(peak))", annotation: runsOver(calls.runsWithPeakContext))
+    }
+
+    /// Compacted runs over runs that recorded a compaction count.
+    /// `0/n` is a recorded zero, not unknown.
+    static func compactedRuns(_ calls: CallStats) -> Figure {
+        guard calls.runsWithCompactionsRecorded > 0 else {
+            return .unknown("not recorded")
+        }
+        return .known("\(calls.runsCompacted)/\(calls.runsWithCompactionsRecorded)")
+    }
+
+    /// Canonical launch-record arm set. The app does not parse or rewrite it.
+    static func experimentArms(_ recorded: String?) -> String {
+        switch recorded {
+        case nil: return "not recorded"
+        case "{}": return "none running"
+        case let text?: return text
+        }
+    }
+
     // MARK: - USD
 
     /// Grok and Antigravity are unpriced by driver (subscription), never
@@ -446,5 +493,9 @@ enum TokenUsageFormatter {
             return "\(existing) \(extra)"
         }
         return extra
+    }
+
+    private static func runsOver(_ count: UInt32) -> String {
+        count == 1 ? "1 run" : "\(count) runs"
     }
 }

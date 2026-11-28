@@ -708,6 +708,10 @@ pub struct ExecutionUsageNode {
     /// executions (a coordinator session). `None` for ordinary executions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_label: Option<String>,
+    /// Canonical recorded arm set from the launch record. `None` means not
+    /// recorded; `Some("{}")` means recorded with no experiment running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experiment_arms: Option<String>,
 }
 
 /// One task with its own executions and, on a chain root, its revisions.
