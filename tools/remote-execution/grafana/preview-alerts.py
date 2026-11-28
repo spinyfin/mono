@@ -21,6 +21,7 @@ values = {
     "nativelink_hub_store_health_timeouts_total": 4,
     "nativelink_hub_status_up": 0,
     "nativelink_hub_start_time_seconds": "time() - 600",
+    "nativelink_hub_start_time_seconds_changes": 3,
     "nativelink_hub_expected_workers": 10,
     "nativelink_hub_connected_workers": 8,
     "nativelink_pool_admin_up": 1,
@@ -33,16 +34,37 @@ values = {
     "nativelink_hub_cache_filesystem_bytes": 100,
     "nativelink_hub_journal_watch_up": 0,
     "nativelink_hub_status_last_probe_timestamp_seconds": "time() - 120",
+    "node_textfile_mtime_seconds": "time()",
 }
-def preview(rule, inputs, scrape_up=0, expected=1):
+_TEXTFILE_MTIME = 'node_textfile_mtime_seconds{file=~".*nativelink_hub.prom"}'
+
+
+def preview(rule, inputs, scrape_up=0, expected=1, omit=()):
     data = copy.deepcopy(rule["data"])
     expr = data[0]["model"]["expr"]
     # A synthetic linear counter exercises increase() over the original window.
     expr = re.sub(r"increase\((\w+)\[(\d+)m\]\)",
                   lambda m: f"increase((vector(time() * {inputs[m[1]]} / {int(m[2]) * 60}))[{m[2]}m:15s])", expr)
-    for name, value in inputs.items():
-        expr = re.sub(rf"\b{name}\b", f"vector({value})", expr)
+    # changes() of a start-time gauge cannot be synthesized as a stepping
+    # series through vector(); inject the count the rule is meant to see.
+    expr = re.sub(
+        r"changes\((\w+)\[(\d+)m\]\)",
+        lambda m: f"vector({inputs[m[1] + '_changes']})",
+        expr,
+    )
+    if "node_textfile_mtime_seconds" in omit:
+        expr = expr.replace(_TEXTFILE_MTIME, "nativelink_hub_textfile_mtime_missing_preview")
+    else:
+        expr = expr.replace(_TEXTFILE_MTIME, f"vector({inputs['node_textfile_mtime_seconds']})")
     expr = expr.replace('up{job="nativelink-pool"}', f'vector({scrape_up})')
+    for name, value in inputs.items():
+        if name in omit or name == "node_textfile_mtime_seconds" or name.endswith("_changes"):
+            continue
+        expr = re.sub(rf"\b{name}\b", f"vector({value})", expr)
+    for name in omit:
+        if name == "node_textfile_mtime_seconds":
+            continue
+        expr = re.sub(rf"\b{name}\b", f"{name}_missing_preview", expr)
     data[0]["model"]["expr"] = expr
     request = urllib.request.Request(
         sys.argv[2] + "/api/v1/eval",
@@ -63,6 +85,9 @@ for rule in rules:
     if rule["uid"] == "nl-hub-kills-timeouts-burst":
         preview(rule, dict(values, nativelink_hub_command_timeouts_total=0))
         preview(rule, dict(values, nativelink_hub_action_kills_total=0))
+    if rule["uid"] == "nl-hub-restart-loop":
+        preview(rule, dict(values, nativelink_hub_start_time_seconds_changes=1), expected=0)
+        preview(rule, dict(values, nativelink_hub_start_time_seconds_changes=2), expected=0)
     if rule["uid"] == "nl-hub-monitoring-unavailable":
         healthy = dict(values, nativelink_hub_journal_watch_up=1,
                        nativelink_hub_status_last_probe_timestamp_seconds="time()")
@@ -70,3 +95,6 @@ for rule in rules:
         preview(rule, healthy, scrape_up=0)
         preview(rule, dict(healthy, nativelink_hub_journal_watch_up=0), scrape_up=1)
         preview(rule, dict(healthy, nativelink_hub_status_last_probe_timestamp_seconds="time() - 120"), scrape_up=1)
+        preview(rule, healthy, scrape_up=1, omit=("nativelink_hub_start_time_seconds",))
+        preview(rule, healthy, scrape_up=1, omit=("nativelink_hub_expected_workers",))
+        preview(rule, dict(healthy, node_textfile_mtime_seconds="time() - 180"), scrape_up=1)

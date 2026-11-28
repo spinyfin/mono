@@ -410,6 +410,9 @@ def status_metrics():
 # counter starts at 0 at exporter start so Prometheus increase() observes even
 # the first occurrence of a rare fault without a cold-series blind spot.
 # ---------------------------------------------------------------------------
+# The three NativeLink eviction/timeout `"message":"..."` literals below must
+# stay in lockstep with hub-health.sh's awk classifier. config_test.sh asserts
+# each string appears in both files.
 JOURNAL_METRICS = (
     (
         "nativelink_hub_store_health_timeouts_total",
