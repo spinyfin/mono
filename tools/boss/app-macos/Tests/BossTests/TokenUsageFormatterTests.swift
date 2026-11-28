@@ -412,6 +412,27 @@ final class TokenUsageFormatterTests: XCTestCase {
         XCTAssertEqual(TokenUsageFormatter.roundsPerRun(rounds).text, "3.0/run")
         XCTAssertEqual(TokenUsageFormatter.roundsPerRun(rounds).annotation, "3 runs")
 
+        XCTAssertEqual(TokenUsageFormatter.tokensPerRound(.empty).text, "—")
+        XCTAssertEqual(TokenUsageFormatter.tokensPerRound(.empty).annotation, "not recorded")
+        XCTAssertTrue(TokenUsageFormatter.tokensPerRound(.empty).isUnknown)
+        let tpr = CallStats(runsWithRounds: 2, rounds: 10, tokensPerRound: 2_345.6)
+        XCTAssertEqual(TokenUsageFormatter.tokensPerRound(tpr).text, "2,346")
+        XCTAssertNil(TokenUsageFormatter.tokensPerRound(tpr).annotation)
+
+        XCTAssertEqual(TokenUsageFormatter.medianFirstCallContext(.empty).text, "—")
+        XCTAssertEqual(TokenUsageFormatter.medianFirstCallContext(.empty).annotation, "not recorded")
+        XCTAssertTrue(TokenUsageFormatter.medianFirstCallContext(.empty).isUnknown)
+        let firstCtx = CallStats(runsWithFirstCallContext: 1, medianFirstCallContext: 18_920.4)
+        XCTAssertEqual(TokenUsageFormatter.medianFirstCallContext(firstCtx).text, "med 18,920")
+        XCTAssertEqual(TokenUsageFormatter.medianFirstCallContext(firstCtx).annotation, "1 run")
+
+        XCTAssertEqual(TokenUsageFormatter.medianPeakContext(.empty).text, "—")
+        XCTAssertEqual(TokenUsageFormatter.medianPeakContext(.empty).annotation, "not recorded")
+        XCTAssertTrue(TokenUsageFormatter.medianPeakContext(.empty).isUnknown)
+        let medPeak = CallStats(runsWithPeakContext: 4, medianPeakContext: 64_500.5)
+        XCTAssertEqual(TokenUsageFormatter.medianPeakContext(medPeak).text, "med 64,501")
+        XCTAssertEqual(TokenUsageFormatter.medianPeakContext(medPeak).annotation, "4 runs")
+
         XCTAssertEqual(TokenUsageFormatter.maxPeakContext(.empty).text, "—")
         let peak = CallStats(runsWithPeakContext: 2, maxPeakContext: 19_400)
         XCTAssertEqual(TokenUsageFormatter.maxPeakContext(peak).text, "max 19,400")
@@ -422,6 +443,25 @@ final class TokenUsageFormatterTests: XCTestCase {
         XCTAssertEqual(TokenUsageFormatter.compactedRuns(noneCompacted).text, "0/4")
         let someCompacted = CallStats(runsWithCompactionsRecorded: 4, runsCompacted: 1)
         XCTAssertEqual(TokenUsageFormatter.compactedRuns(someCompacted).text, "1/4")
+
+        XCTAssertNil(TokenUsageFormatter.overallCallsSummary(.empty))
+        let summary = TokenUsageFormatter.overallCallsSummary(CallStats(
+            runsWithRounds: 2,
+            rounds: 10,
+            roundsPerRun: 5.0,
+            tokensPerRound: 1_250.0,
+            runsWithFirstCallContext: 2,
+            medianFirstCallContext: 12_000.0,
+            runsWithPeakContext: 2,
+            medianPeakContext: 40_000.0,
+            maxPeakContext: 60_000,
+            runsWithCompactionsRecorded: 2,
+            runsCompacted: 1
+        ))
+        XCTAssertEqual(
+            summary,
+            "Rounds: 5.0/run 2 runs · Tok/round: 1,250 · First ctx: med 12,000 2 runs · Med peak: med 40,000 2 runs · Peak ctx: max 60,000 2 runs · Compact: 1/2"
+        )
     }
 
     func testExperimentArmsLabelDoesNotRewriteTheRecordedSet() {

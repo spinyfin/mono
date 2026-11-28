@@ -361,3 +361,45 @@ fn new_dimensions_conserve_runs_and_tokens_at_every_level() {
         assert_eq!(keys.len(), leaf_groups.len(), "leaf keys are unique: {label}");
     }
 }
+
+#[test]
+fn execution_nodes_project_recorded_experiment_arms_and_omit_when_absent() {
+    let mut with_arms = tokens(run("r_arms", "e_arms", "t_arms", BASE_EPOCH_S), 10, 2, 0, 0);
+    with_arms.experiment_arms = Some(r#"{"alpha":"treatment"}"#.into());
+
+    let mut without_arms = tokens(run("r_none", "e_none", "t_none", BASE_EPOCH_S + 1), 10, 2, 0, 0);
+    without_arms.experiment_arms = None;
+
+    let report = build(
+        &window(),
+        &records(
+            vec![with_arms, without_arms],
+            vec![task("t_arms", "t_arms", 1), task("t_none", "t_none", 1)],
+        ),
+    );
+
+    let exec_by_id = |id: &str| {
+        report
+            .tasks
+            .iter()
+            .flat_map(|t| &t.executions)
+            .find(|e| e.execution_id == id)
+            .expect("execution node present")
+    };
+
+    let recorded = exec_by_id("e_arms");
+    assert_eq!(recorded.experiment_arms.as_deref(), Some(r#"{"alpha":"treatment"}"#));
+    let recorded_json = serde_json::to_value(recorded).expect("serialize recorded execution");
+    assert_eq!(
+        recorded_json.get("experiment_arms").and_then(|v| v.as_str()),
+        Some(r#"{"alpha":"treatment"}"#)
+    );
+
+    let absent = exec_by_id("e_none");
+    assert_eq!(absent.experiment_arms, None);
+    let absent_json = serde_json::to_value(absent).expect("serialize absent execution");
+    assert!(
+        absent_json.get("experiment_arms").is_none(),
+        "absent experiment_arms must be omitted on the wire"
+    );
+}

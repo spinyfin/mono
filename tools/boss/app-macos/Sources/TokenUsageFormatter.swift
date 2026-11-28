@@ -133,6 +133,37 @@ enum TokenUsageFormatter {
         )
     }
 
+    /// `tokens_per_round` from the engine. Absent when no run contributes both
+    /// tokens and rounds, or total rounds is zero.
+    static func tokensPerRound(_ calls: CallStats) -> Figure {
+        guard let rate = calls.tokensPerRound else {
+            return .unknown("not recorded")
+        }
+        return .known(grouped(Int64(rate.rounded())))
+    }
+
+    /// `median_first_call_context` from the engine. Absent when no run recorded a first call.
+    static func medianFirstCallContext(_ calls: CallStats) -> Figure {
+        guard let median = calls.medianFirstCallContext else {
+            return .unknown("not recorded")
+        }
+        return .known(
+            "med \(grouped(Int64(median.rounded())))",
+            annotation: runsOver(calls.runsWithFirstCallContext)
+        )
+    }
+
+    /// `median_peak_context` from the engine. Absent when no run recorded a peak.
+    static func medianPeakContext(_ calls: CallStats) -> Figure {
+        guard let median = calls.medianPeakContext else {
+            return .unknown("not recorded")
+        }
+        return .known(
+            "med \(grouped(Int64(median.rounded())))",
+            annotation: runsOver(calls.runsWithPeakContext)
+        )
+    }
+
     /// `max_peak_context` from the engine. Absent when no run recorded a peak.
     static func maxPeakContext(_ calls: CallStats) -> Figure {
         guard let peak = calls.maxPeakContext else {
@@ -148,6 +179,30 @@ enum TokenUsageFormatter {
             return .unknown("not recorded")
         }
         return .known("\(calls.runsCompacted)/\(calls.runsWithCompactionsRecorded)")
+    }
+
+    /// Compact footer summary of `overall_calls`, omitting absent figures.
+    static func overallCallsSummary(_ calls: CallStats) -> String? {
+        var parts: [String] = []
+        if calls.roundsPerRun != nil {
+            parts.append("Rounds: \(roundsPerRun(calls).display)")
+        }
+        if calls.tokensPerRound != nil {
+            parts.append("Tok/round: \(tokensPerRound(calls).display)")
+        }
+        if calls.medianFirstCallContext != nil {
+            parts.append("First ctx: \(medianFirstCallContext(calls).display)")
+        }
+        if calls.medianPeakContext != nil {
+            parts.append("Med peak: \(medianPeakContext(calls).display)")
+        }
+        if calls.maxPeakContext != nil {
+            parts.append("Peak ctx: \(maxPeakContext(calls).display)")
+        }
+        if calls.runsWithCompactionsRecorded > 0 {
+            parts.append("Compact: \(compactedRuns(calls).display)")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     /// Canonical launch-record arm set. The app does not parse or rewrite it.

@@ -293,7 +293,6 @@ struct TaskUsageNode: Codable, Equatable, Hashable, Sendable, Identifiable {
     var reasoningCurrent: String?
     var shortId: Int64?
     var calls: CallStats? = nil
-    var inclusiveCalls: CallStats? = nil
 
     var id: String { taskId }
 }

@@ -99,14 +99,23 @@ struct TokenUsageWindow: View {
     init(captureScene: TokenUsageCaptureScene? = nil) {
         self.captureScene = captureScene
         let now = Date()
-        _customUntil = State(initialValue: now)
-        _customSince = State(initialValue: now.addingTimeInterval(-7 * 86_400))
+        if captureScene == .noExperiments {
+            // Window covering only the pre-capture seed row (1784000000), before
+            // any run recorded experiment_arms, so observed_experiments is empty.
+            _customSince = State(initialValue: Date(timeIntervalSince1970: 1_783_900_000))
+            _customUntil = State(initialValue: Date(timeIntervalSince1970: 1_784_100_000))
+        } else {
+            _customUntil = State(initialValue: now)
+            _customSince = State(initialValue: now.addingTimeInterval(-7 * 86_400))
+        }
         _tab = State(initialValue: captureScene?.isOverTime == true ? .overTime : .breakdown)
         switch captureScene {
         case .captureBoundary, .overTimeAll:
             _range = State(initialValue: .all)
         case .overTime, .overTimeGrouped, .overTimeByKind, .overTimeHover:
             _range = State(initialValue: .d30)
+        case .noExperiments:
+            _range = State(initialValue: .custom)
         default:
             _range = State(initialValue: .d7)
         }
@@ -182,11 +191,20 @@ struct TokenUsageWindow: View {
             guard hasAppeared else { return }
             debounceRefresh()
         }
+        .onChange(of: selectedExperiment) { _, _ in
+            selectedFilterValues = TokenUsageTree.filtersAfterExperimentChange(selectedFilterValues)
+        }
         .onChange(of: chatModel.tokenUsage.report) { _, report in
             rebuildTree(from: report)
             applyCaptureSelection()
-            if let report, report.observedExperiments.isEmpty {
-                selectedExperiment = nil
+            if let report {
+                let reconciled = TokenUsageTree.reconciledExperiment(
+                    selected: selectedExperiment,
+                    observed: report.observedExperiments
+                )
+                if reconciled != selectedExperiment {
+                    selectedExperiment = reconciled
+                }
             }
         }
         .onChange(of: sortOrder) { _, _ in
@@ -340,8 +358,7 @@ struct TokenUsageWindow: View {
     }
 
     private var toolbarExperiments: [UsageObservedExperiment] {
-        if captureScene == .noExperiments { return [] }
-        return chatModel.tokenUsage.report?.observedExperiments ?? []
+        chatModel.tokenUsage.report?.observedExperiments ?? []
     }
 
     private var experimentPicker: some View {
@@ -450,12 +467,13 @@ struct TokenUsageWindow: View {
     // MARK: - Table
 
     private var table: some View {
-        // SwiftUI's TableColumnBuilder only accepts 10 columns per
-        // buildBlock, so identity and token columns are two contents.
+        // SwiftUI's TableColumnBuilder accepts at most 10 columns per
+        // buildBlock, so columns are split across four builder groups.
         Table(roots, children: \.children, selection: $selection, sortOrder: $sortOrder) {
             identityColumns
             tokenColumns
             callColumns
+            coverageColumns
         }
     }
 
@@ -546,14 +564,30 @@ struct TokenUsageWindow: View {
             callStatCell(roundsFigure(node), node: node)
         }
         .width(min: 70, ideal: 90)
+        TableColumn("Tok/round", value: \.sortTokensPerRound) { node in
+            callStatCell(tokensPerRoundFigure(node), node: node)
+        }
+        .width(min: 75, ideal: 95)
+        TableColumn("First ctx", value: \.sortFirstCallContext) { node in
+            callStatCell(firstCallContextFigure(node), node: node)
+        }
+        .width(min: 80, ideal: 105)
+        TableColumn("Med peak", value: \.sortMedianPeakContext) { node in
+            callStatCell(medianPeakContextFigure(node), node: node)
+        }
+        .width(min: 80, ideal: 105)
         TableColumn("Peak ctx", value: \.sortPeakContext) { node in
             callStatCell(peakContextFigure(node), node: node)
         }
-        .width(min: 80, ideal: 100)
+        .width(min: 80, ideal: 105)
         TableColumn("Compact", value: \.sortCompactions) { node in
             callStatCell(compactFigure(node), node: node)
         }
         .width(min: 70, ideal: 90)
+    }
+
+    @TableColumnBuilder<TokenUsageTableNode, KeyPathComparator<TokenUsageTableNode>>
+    private var coverageColumns: some TableColumnContent<TokenUsageTableNode, KeyPathComparator<TokenUsageTableNode>> {
         TableColumn("Coverage", value: \.sortCoverage) { node in
             Text(coverageText(node))
                 .font(.caption)
@@ -734,6 +768,11 @@ struct TokenUsageWindow: View {
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                     Spacer()
+                }
+                if let overallCalls = TokenUsageFormatter.overallCallsSummary(report.overallCalls) {
+                    Text(overallCalls)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
                 if report.spansCaptureBoundary {
                     let floorDate = TokenUsageFormatter.utcDateString(epochS: report.captureStartEpochS)
@@ -937,6 +976,28 @@ struct TokenUsageWindow: View {
         return TokenUsageFormatter.roundsPerRun(calls)
     }
 
+    private func tokensPerRoundFigure(_ node: TokenUsageTableNode) -> TokenUsageFormatter.Figure? {
+        if node.kind == .run { return nil }
+        guard let calls = node.calls else { return nil }
+        return TokenUsageFormatter.tokensPerRound(calls)
+    }
+
+    private func firstCallContextFigure(_ node: TokenUsageTableNode) -> TokenUsageFormatter.Figure? {
+        if node.kind == .run {
+            return TokenUsageFormatter.recordedCount(node.firstCallContextTokens)
+        }
+        guard let calls = node.calls else { return nil }
+        return TokenUsageFormatter.medianFirstCallContext(calls)
+    }
+
+    private func medianPeakContextFigure(_ node: TokenUsageTableNode) -> TokenUsageFormatter.Figure? {
+        if node.kind == .run {
+            return TokenUsageFormatter.recordedCount(node.peakContextTokens)
+        }
+        guard let calls = node.calls else { return nil }
+        return TokenUsageFormatter.medianPeakContext(calls)
+    }
+
     private func peakContextFigure(_ node: TokenUsageTableNode) -> TokenUsageFormatter.Figure? {
         if node.kind == .run {
             return TokenUsageFormatter.recordedCount(node.peakContextTokens)
@@ -1119,6 +1180,7 @@ private struct TokenUsageInspector: View {
         labeled("Peak context", TokenUsageFormatter.recordedCount(node.peakContextTokens).display)
         labeled("Compactions", TokenUsageFormatter.recordedCount(node.compactions).display)
         labeled("First-call context", TokenUsageFormatter.recordedCount(node.firstCallContextTokens).display)
+        labeled("First-call cache write", TokenUsageFormatter.recordedCount(node.firstCallCacheWriteTokens).display)
         labeled("Active time", TokenUsageFormatter.duration(ms: node.agentActiveMs))
         if !node.caveats.isEmpty {
             Text("Caveats")

@@ -69,7 +69,6 @@ struct TokenUsageTableNode: Identifiable, Hashable {
     let models: [ModelUsage]
     let tokens: TokenClasses?
     let calls: CallStats?
-    let inclusiveCalls: CallStats?
     let peakContextTokens: Int64?
     let firstCallContextTokens: Int64?
     let firstCallCacheWriteTokens: Int64?
@@ -91,17 +90,30 @@ struct TokenUsageTableNode: Identifiable, Hashable {
     var sortActive: Int64 { agentActiveMs ?? Int64.min }
     var sortUsd: Double { estimatedUsd ?? -1 }
     var sortCoverage: String { coverage?.rawValue ?? "" }
-    var sortRounds: Int64 {
-        if kind == .run { return rounds ?? Int64.min }
-        return calls?.rounds ?? Int64.min
+    var sortRounds: Double {
+        if kind == .run { return rounds.map(Double.init) ?? -1 }
+        return calls?.roundsPerRun ?? -1
+    }
+    var sortTokensPerRound: Double {
+        if kind == .run { return -1 }
+        return calls?.tokensPerRound ?? -1
+    }
+    var sortFirstCallContext: Double {
+        if kind == .run { return firstCallContextTokens.map(Double.init) ?? -1 }
+        return calls?.medianFirstCallContext ?? -1
+    }
+    var sortMedianPeakContext: Double {
+        if kind == .run { return peakContextTokens.map(Double.init) ?? -1 }
+        return calls?.medianPeakContext ?? -1
     }
     var sortPeakContext: Int64 {
         if kind == .run { return peakContextTokens ?? Int64.min }
         return calls?.maxPeakContext ?? Int64.min
     }
-    var sortCompactions: Int64 {
-        if kind == .run { return compactions ?? Int64.min }
-        return calls.map { Int64($0.runsCompacted) } ?? Int64.min
+    var sortCompactions: Double {
+        if kind == .run { return compactions.map(Double.init) ?? -1 }
+        guard let calls, calls.runsWithCompactionsRecorded > 0 else { return -1 }
+        return Double(calls.runsCompacted) / Double(calls.runsWithCompactionsRecorded)
     }
 }
 
@@ -166,6 +178,25 @@ enum TokenUsageTree {
             }
         }
         return nil
+    }
+
+    /// Drops a selected experiment key when the latest reply no longer observes it.
+    static func reconciledExperiment(
+        selected: String?,
+        observed: [UsageObservedExperiment]
+    ) -> String? {
+        guard let selected else { return nil }
+        return observed.contains(where: { $0.experiment == selected }) ? selected : nil
+    }
+
+    /// Clears `experiment_arm` filter chips when the experiment selector changes,
+    /// because arm values depend on which experiment is selected.
+    static func filtersAfterExperimentChange(
+        _ filters: [UsageDimension: Set<String>]
+    ) -> [UsageDimension: Set<String>] {
+        var updated = filters
+        updated[.experimentArm] = nil
+        return updated
     }
 
     // MARK: - Groups
@@ -259,7 +290,6 @@ enum TokenUsageTree {
             models: [],
             tokens: nil,
             calls: task.calls ?? .empty,
-            inclusiveCalls: task.inclusiveCalls,
             peakContextTokens: nil,
             firstCallContextTokens: nil,
             firstCallCacheWriteTokens: nil,
@@ -337,7 +367,6 @@ enum TokenUsageTree {
             models: [],
             tokens: nil,
             calls: execution.calls ?? .empty,
-            inclusiveCalls: nil,
             peakContextTokens: nil,
             firstCallContextTokens: nil,
             firstCallCacheWriteTokens: nil,
@@ -404,7 +433,6 @@ enum TokenUsageTree {
             models: run.models,
             tokens: run.tokens,
             calls: nil,
-            inclusiveCalls: nil,
             peakContextTokens: run.peakContextTokens,
             firstCallContextTokens: run.firstCallContextTokens,
             firstCallCacheWriteTokens: run.firstCallCacheWriteTokens,
@@ -553,7 +581,6 @@ enum TokenUsageTree {
                 models: [],
                 tokens: nil,
                 calls: nil,
-                inclusiveCalls: nil,
                 peakContextTokens: nil,
                 firstCallContextTokens: nil,
                 firstCallCacheWriteTokens: nil,
@@ -615,7 +642,6 @@ enum TokenUsageTree {
                 models: [],
                 tokens: nil,
                 calls: nil,
-                inclusiveCalls: nil,
                 peakContextTokens: nil,
                 firstCallContextTokens: nil,
                 firstCallCacheWriteTokens: nil,
@@ -689,7 +715,6 @@ enum TokenUsageTree {
             models: [],
             tokens: nil,
             calls: calls,
-            inclusiveCalls: nil,
             peakContextTokens: nil,
             firstCallContextTokens: nil,
             firstCallCacheWriteTokens: nil,
