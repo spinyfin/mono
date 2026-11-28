@@ -211,7 +211,6 @@ mod tests {
             .run_id("run")
             .execution_id("execution")
             .work_item_id("item")
-            .work_item_name("work")
             .execution_kind("task_implementation")
             .execution_status("completed")
             .run_status("completed")

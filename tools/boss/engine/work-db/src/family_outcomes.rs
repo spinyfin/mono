@@ -391,12 +391,10 @@ fn task_execution_join(alias: &str) -> String {
 }
 
 /// Joins `roots` to the review-guide executions of its families, as `alias`: a
-/// guide's work item is a source comparison, found through its series' root task.
+/// guide records its owning task independently of source retention.
 fn guide_execution_join(alias: &str) -> String {
     format!(
-        "JOIN pr_review_guide_source_series s ON s.root_task_id = roots.task_id
-         JOIN pr_review_guide_source_comparisons c ON c.series_id = s.id
-         JOIN work_executions {alias} ON {alias}.work_item_id = c.id AND {alias}.kind = 'pr_review_guide'"
+        "JOIN work_executions {alias} ON {alias}.owner_task_id = roots.task_id AND {alias}.kind = 'pr_review_guide'"
     )
 }
 
@@ -413,7 +411,7 @@ fn read_merged_family_runs(conn: &Connection, ids: &str) -> Result<HashMap<Strin
              JOIN pr_family_outcomes o ON o.work_item_id = roots.cycle_root_id AND o.merged_at IS NOT NULL
              {join}
              JOIN work_runs wr ON wr.execution_id = we.id
-             LEFT JOIN tasks t ON t.id = we.work_item_id
+             LEFT JOIN tasks t ON t.id = COALESCE(we.owner_task_id, we.work_item_id)
              WHERE CAST(wr.created_at AS INTEGER) <= CAST(o.merged_at AS INTEGER)",
             family_cte_of_bound_roots()
         ))?;

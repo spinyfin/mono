@@ -471,6 +471,42 @@ fn a_family_is_read_through_its_revisions_and_its_review_guide() {
 }
 
 #[test]
+fn guide_ownership_survives_source_pruning_without_duplicate_runs() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let (root, first) = family(&db, &product, "root", Some(ALPHA_TREATED));
+    set_times(&db, &first.id, 10);
+    let (_series, comparison) = crate::test_support::seed_review_guide_series(&db, &root.id);
+    let guide = db
+        .create_pr_review_guide_execution(&comparison, "https://github.com/acme/widget")
+        .unwrap();
+    launch(&db, &guide, "claude", Some(ALPHA_CONTROL));
+    set_times(&db, &guide.id, 20);
+    add_run(&db, &guide, 25, Some(100));
+    merge(&db, &root.id, 50);
+
+    for pruned in [false, true] {
+        if pruned {
+            sql(
+                &db,
+                "DELETE FROM pr_review_guide_source_comparisons WHERE id=?1",
+                [&comparison],
+            );
+        }
+        let records = db.family_outcome_records(Some("alpha")).unwrap();
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(record.launch_arms.len(), 2);
+        assert!(record.launch_arms.contains(&Some("control".to_owned())));
+        assert_eq!(record.runs.len(), 1);
+        let run = &record.runs[0];
+        assert_eq!(run.work_item_id, root.id);
+        assert_eq!(run.work_item_name.as_deref(), Some(root.name.as_str()));
+        assert_eq!(run.input_tokens, Some(100));
+    }
+}
+
+#[test]
 fn a_post_merge_launch_does_not_move_a_merged_family_into_mixed() {
     let (_dir, db) = open_db();
     let product = create_product(&db);
