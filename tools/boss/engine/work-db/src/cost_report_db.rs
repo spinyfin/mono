@@ -1579,7 +1579,7 @@ mod tests {
             .find(|e| e.experiment == "batched_search")
             .unwrap();
         let treatment = experiment.arms.iter().find(|a| a.arm == "treatment").unwrap();
-        assert_eq!((treatment.runs, treatment.families), (4, 1));
+        assert_eq!((treatment.runs, treatment.families), (4, 2));
         let stages = report
             .dimension_values
             .iter()

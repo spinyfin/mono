@@ -135,9 +135,7 @@ pub fn build_usage_rows_report(
         .filter(|run| {
             run.run_created_at_epoch_s >= query.since_epoch_s && run.run_created_at_epoch_s < query.until_epoch_s
         })
-        .map(|run| {
-            classify(run, tasks.get(run.task_key()).copied()).select_experiment(query.experiment.as_deref())
-        })
+        .map(|run| classify(run, tasks.get(run.task_key()).copied()).select_experiment(query.experiment.as_deref()))
         .collect();
 
     let observed_experiments = crate::dimensions::observed_experiments(in_window.iter());

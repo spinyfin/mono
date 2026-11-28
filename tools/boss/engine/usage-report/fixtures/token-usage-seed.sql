@@ -236,10 +236,11 @@ INSERT INTO pr_review_batches (id, cycle_root_id, base_sha, classification_json,
 INSERT INTO pr_review_batch_members (id, batch_id, attempt, created_at, provider_effort, requested_driver, resolved_model, role, status, updated_at, execution_id)
  VALUES ('member_seed_post', 'batch_seed_post', 1, '1784000000', 'medium', 'claude', 'sonnet', 'post_merge_reviewer', 'reported', '1784000000', 'exec_seed_p2');
 
--- A guide's work item is its comparison, but its experiment family is the PR root.
+-- A second guide series on another PR family. Its comparison id is distinct
+-- from comparison_seed_1, which already belongs to series_seed_1 / exec_seed_t2.
 INSERT INTO pr_review_guide_source_series (id, root_task_id, canonical_pr_url, created_at, updated_at)
  VALUES ('series_seed', 'task_seed_b_chain_root', 'https://github.com/example/boss/pull/102', '1784000000', '1784000000');
 INSERT INTO pr_review_guide_source_comparisons (id, series_id, observation_sequence, observed_base_sha, merge_base_sha, head_sha, trigger, packet_hash, complete, omission_count, captured_at)
- VALUES ('comparison_seed_1', 'series_seed', 1, 'seed_base', 'seed_base', 'seed_head', 'seed', 'seed_hash', 1, 0, '1784000000');
+ VALUES ('comparison_seed_family', 'series_seed', 1, 'seed_base', 'seed_base', 'seed_head', 'seed', 'seed_hash', 1, 0, '1784000000');
 
 DROP TABLE seed_clock;

@@ -207,8 +207,8 @@ pub fn build_usage_series_report(
         .iter()
         .filter(|run| seen_runs.insert(run.run_id.as_str()))
         .map(|run| {
-            let mut facts = classify(run, tasks.get(run.task_key()).copied())
-                .select_experiment(query.experiment.as_deref());
+            let mut facts =
+                classify(run, tasks.get(run.task_key()).copied()).select_experiment(query.experiment.as_deref());
             price_if_requested(&mut facts, &classify_ctx);
             facts
         })
