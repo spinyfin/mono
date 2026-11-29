@@ -104,6 +104,8 @@ impl ExecutionCoordinator {
             spoke_pass_completions: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             heartbeat_beats: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            forced_execution_lookup_error: Default::default(),
         }
     }
 
@@ -222,6 +224,16 @@ impl ExecutionCoordinator {
     #[cfg(any(test, feature = "test-support"))]
     pub fn heartbeat_beats(&self) -> u64 {
         self.heartbeat_beats.load(Ordering::Acquire)
+    }
+
+    /// Make the next claimed-status lookup in a forced-dispatch wait fail with
+    /// `error` while the execution row is still `claimed`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_next_claimed_status_lookup_for_test(&self, error: impl Into<String>) {
+        *self
+            .forced_execution_lookup_error
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(error.into());
     }
 
     /// Count a heartbeat loop iteration; a no-op outside test builds.

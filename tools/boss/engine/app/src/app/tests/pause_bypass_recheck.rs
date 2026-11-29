@@ -39,7 +39,7 @@ async fn sole_response(sink: &SessionSink) -> FrontendEvent {
 /// Asserts that status and `last_status_actor` are untouched, no execution
 /// row is created, and the client receives `WorkItemRefused`.
 #[tokio::test]
-async fn pause_bypass_recheck_refusal_reverts_status_and_answers_work_item_refused() {
+async fn pause_bypass_recheck_refuses_before_status_write_and_answers_work_item_refused() {
     let (server_state, _dir) = test_server_state();
     let product = create_test_product_with_repo(
         &server_state.work_db,
@@ -117,5 +117,19 @@ async fn pause_bypass_recheck_refusal_reverts_status_and_answers_work_item_refus
     assert!(
         executions.is_empty(),
         "a re-check-refused force drag must create no execution row; got {executions:?}"
+    );
+
+    let events = boss_dispatch_reader::read_current(&server_state.dispatch_event_root)
+        .expect("read dispatch events")
+        .events;
+    let transition = events
+        .iter()
+        .find(|e| e.stage == "status_transition")
+        .unwrap_or_else(|| panic!("expected a status_transition event, got: {events:?}"));
+    assert_eq!(
+        transition.details.get("status_reverted"),
+        Some(&serde_json::Value::Bool(false)),
+        "pre-mutation refusal never writes status, so status_reverted is false; got {:?}",
+        transition.details
     );
 }

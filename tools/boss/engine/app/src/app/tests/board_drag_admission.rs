@@ -79,6 +79,49 @@ async fn board_launch_waits_for_startup_preflight_after_accepting_the_move() {
 }
 
 #[tokio::test]
+async fn claimed_status_lookup_error_recovers_instead_of_treating_the_row_as_cancelled() {
+    let (state, _dir) = test_server_state_with_fakes();
+    let seeded = seed(&state);
+    state.execution_coordinator.set_local_capability_discovery_pending(true);
+    assert_moved_to_active(drop_on_doing(&state, &seeded.task.id).await);
+    let execution = dispatched_by_the_move(&state, &seeded.task.id);
+    assert_eq!(
+        state.work_db.get_execution(&execution).unwrap().status,
+        ExecutionStatus::Claimed
+    );
+    state
+        .execution_coordinator
+        .fail_next_claimed_status_lookup_for_test("injected claimed-status lookup failure");
+    for _ in 0..100 {
+        if state.work_db.get_execution(&execution).unwrap().status != ExecutionStatus::Claimed {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_ne!(
+        state.work_db.get_execution(&execution).unwrap().status,
+        ExecutionStatus::Claimed,
+        "a lookup error must recover the durable claim instead of disarming it as cancellation"
+    );
+    for _ in 0..100 {
+        if state.execution_coordinator.worker_pool().claims().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        state.execution_coordinator.worker_pool().claims().await.is_empty(),
+        "worker slot must be released after a claimed-status lookup error"
+    );
+    let started = boss_dispatch_reader::read_current(&state.dispatch_event_root)
+        .expect("read dispatch events")
+        .events
+        .into_iter()
+        .any(|event| event.stage == "run_started" && event.execution_id == execution);
+    assert!(!started, "a lookup error must not start the worker");
+}
+
+#[tokio::test]
 async fn confirmed_board_launch_bypasses_focus_and_interactive_cap() {
     for pause_lifted in [false, true] {
         let (state, _dir) = test_server_state_with_fakes();

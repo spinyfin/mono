@@ -1127,7 +1127,7 @@ pub(super) async fn apply_work_item_patch_from(
                                 "did_dispatch": false,
                                 "reason_if_skipped": format!("{err:#}"),
                                 "dispatched_execution_id": null,
-                                "status_reverted": true,
+                                "status_reverted": false,
                                 "dispatch_pause_hold": null,
                             })),
                         )
@@ -1329,8 +1329,9 @@ pub(super) async fn apply_work_item_patch_from(
                         }
                     } else {
                         // Ordinary non-board status update: an existing
-                        // non-terminal execution already owns the slot. Before
-                        // this event existed the skip was silent.
+                        // non-terminal execution already owns the slot, so
+                        // nothing is dispatched; the status_transition event
+                        // records why.
                         (
                             None,
                             false,

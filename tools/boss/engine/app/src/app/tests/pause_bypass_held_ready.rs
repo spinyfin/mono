@@ -226,8 +226,8 @@ async fn board_drag_without_bypass_is_refused_and_leaves_the_held_ready_executio
     );
     assert_eq!(
         transition.details.get("status_reverted"),
-        Some(&serde_json::Value::Bool(true)),
-        "a refused drag must report the reverted move; got {:?}",
+        Some(&serde_json::Value::Bool(false)),
+        "a refused drag before any status write must report status_reverted=false; got {:?}",
         transition.details
     );
     let skip = transition

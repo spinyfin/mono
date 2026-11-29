@@ -152,6 +152,74 @@ enum ForcedDispatchFinish {
     CancelledBeforeSpawn { status: ExecutionStatus },
 }
 
+/// Owns a board launch's durable claim until spawn is detached or admission
+/// is refused. Drop rolls the claim back while the row is still `claimed`,
+/// so a panic or dropped future between preparation and the detached spawn
+/// cannot leave the row stranded.
+struct BoardClaimGuard {
+    work_db: Arc<WorkDb>,
+    execution_id: String,
+    rollback: Option<crate::work::BoardExecutionRollback>,
+    armed: bool,
+}
+
+impl BoardClaimGuard {
+    fn armed(work_db: Arc<WorkDb>, execution_id: String, rollback: crate::work::BoardExecutionRollback) -> Self {
+        Self {
+            work_db,
+            execution_id,
+            rollback: Some(rollback),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn rollback_now(&mut self, cancel_reason: &str) {
+        if !self.armed {
+            return;
+        }
+        let Some(rollback) = self.rollback.clone() else {
+            self.armed = false;
+            return;
+        };
+        match self
+            .work_db
+            .rollback_board_execution(&self.execution_id, rollback, cancel_reason)
+        {
+            Ok(_) => self.armed = false,
+            Err(err) => tracing::warn!(
+                execution_id = %self.execution_id,
+                ?err,
+                "failed to roll back refused board execution"
+            ),
+        }
+    }
+}
+
+impl Drop for BoardClaimGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Some(rollback) = self.rollback.take() else {
+            return;
+        };
+        if let Err(err) =
+            self.work_db
+                .rollback_board_execution(&self.execution_id, rollback, "board launch dropped before spawn")
+        {
+            tracing::warn!(
+                execution_id = %self.execution_id,
+                ?err,
+                "failed to roll back board execution on drop"
+            );
+        }
+    }
+}
+
 /// What a card moved to Doing did.
 #[derive(Debug)]
 pub struct BoardLaunchOutcome {
@@ -291,8 +359,10 @@ impl ExecutionCoordinator {
     /// deferred to the detached spawn tail.
     ///
     /// The caller (`launch_from_board_move`) remains the single owner of the
-    /// durable claim until the detached spawn takes over, so this method does
-    /// not arm a `DrainDispatchClaim`.
+    /// durable claim until the detached spawn takes over: it arms a
+    /// [`BoardClaimGuard`] at preparation and disarms it once this method
+    /// hands the claim to `finish_forced_dispatch`. This method does not arm
+    /// a `DrainDispatchClaim`.
     async fn claim_forced_dispatch_for_board(
         self: &Arc<Self>,
         execution_id: &str,
@@ -378,13 +448,51 @@ impl ExecutionCoordinator {
         })
     }
 
-    /// Returns `Some(status)` if `execution_id` is no longer `claimed` (for
-    /// example because the card was dragged back to Backlog while waiting).
-    fn execution_left_claimed_status(&self, execution_id: &str) -> Option<ExecutionStatus> {
-        match self.work_db.get_execution(execution_id) {
-            Ok(current) if current.status == ExecutionStatus::Claimed => None,
-            Ok(current) => Some(current.status),
-            Err(_) => Some(ExecutionStatus::Cancelled),
+    /// Returns `Ok(Some(status))` if `execution_id` is absent or no longer
+    /// `claimed` (for example because the card was dragged back to Backlog
+    /// while waiting). A database read failure is `Err`, not cancellation.
+    fn execution_left_claimed_status(&self, execution_id: &str) -> Result<Option<ExecutionStatus>> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(error) = self
+            .forced_execution_lookup_error
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
+        {
+            return Err(anyhow!(error));
+        }
+        Ok(match self.work_db.find_execution(execution_id)? {
+            Some(current) if current.status == ExecutionStatus::Claimed => None,
+            Some(current) => Some(current.status),
+            None => Some(ExecutionStatus::Cancelled),
+        })
+    }
+
+    /// Hands the worker back and recovers the durable claim when a lookup
+    /// fails. Disarms and reports cancellation only after the row is confirmed
+    /// absent or no longer `claimed`.
+    async fn abort_if_no_longer_claimed(
+        self: &Arc<Self>,
+        execution: &WorkExecution,
+        worker_id: &str,
+        spawn_claim: &mut DrainDispatchClaim,
+    ) -> Result<Option<ForcedDispatchFinish>> {
+        match self.execution_left_claimed_status(&execution.id) {
+            Ok(None) => Ok(None),
+            Ok(Some(status)) => {
+                spawn_claim.disarm();
+                self.pool_for_execution(execution)
+                    .release_worker_if_execution(worker_id, &execution.id, execution.preferred_workspace_id.as_deref())
+                    .await;
+                Ok(Some(ForcedDispatchFinish::CancelledBeforeSpawn { status }))
+            }
+            Err(err) => {
+                self.pool_for_execution(execution)
+                    .release_worker_if_execution(worker_id, &execution.id, execution.preferred_workspace_id.as_deref())
+                    .await;
+                self.recover_failed_dispatch(execution, worker_id, &err).await;
+                Err(err)
+            }
         }
     }
 
@@ -402,12 +510,11 @@ impl ExecutionCoordinator {
 
         let startup_deadline = tokio::time::Instant::now() + BOARD_LAUNCH_STARTUP_WAIT_TIMEOUT;
         while self.transient_startup_preflight_block_reason().is_some() {
-            if let Some(status) = self.execution_left_claimed_status(&execution.id) {
-                spawn_claim.disarm();
-                self.pool_for_execution(execution)
-                    .release_worker_if_execution(worker_id, &execution.id, execution.preferred_workspace_id.as_deref())
-                    .await;
-                return Ok(ForcedDispatchFinish::CancelledBeforeSpawn { status });
+            if let Some(finish) = self
+                .abort_if_no_longer_claimed(execution, worker_id, &mut spawn_claim)
+                .await?
+            {
+                return Ok(finish);
             }
             if let Some(reason) = self.runtime_dispatch_preflight_block_reason() {
                 let err: anyhow::Error = ForcedDispatchRefusal::DispatchUnavailable(reason).into();
@@ -430,12 +537,11 @@ impl ExecutionCoordinator {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        if let Some(status) = self.execution_left_claimed_status(&execution.id) {
-            spawn_claim.disarm();
-            self.pool_for_execution(execution)
-                .release_worker_if_execution(worker_id, &execution.id, execution.preferred_workspace_id.as_deref())
-                .await;
-            return Ok(ForcedDispatchFinish::CancelledBeforeSpawn { status });
+        if let Some(finish) = self
+            .abort_if_no_longer_claimed(execution, worker_id, &mut spawn_claim)
+            .await?
+        {
+            return Ok(finish);
         }
         if let Some(reason) = self.runtime_dispatch_preflight_block_reason() {
             let err: anyhow::Error = ForcedDispatchRefusal::DispatchUnavailable(reason).into();
@@ -452,12 +558,11 @@ impl ExecutionCoordinator {
                     .await
                     .with_kick(Arc::clone(self)),
             );
-            if let Some(status) = self.execution_left_claimed_status(&execution.id) {
-                spawn_claim.disarm();
-                self.pool_for_execution(execution)
-                    .release_worker_if_execution(worker_id, &execution.id, execution.preferred_workspace_id.as_deref())
-                    .await;
-                return Ok(ForcedDispatchFinish::CancelledBeforeSpawn { status });
+            if let Some(finish) = self
+                .abort_if_no_longer_claimed(execution, worker_id, &mut spawn_claim)
+                .await?
+            {
+                return Ok(finish);
             }
         }
         if let Err(err) = self.schedule_execution(execution, worker_id, admission).await {
@@ -479,9 +584,8 @@ impl ExecutionCoordinator {
     /// machinery, exactly as it is for a claim the drain made.
     ///
     /// On error before spawn is detached, releases the worker slot (if taken)
-    /// and leaves the durable claim owned by the caller
-    /// (`launch_from_board_move`) so refusal cleanup rolls it back atomically
-    /// in one place.
+    /// and leaves the durable claim owned by the caller's [`BoardClaimGuard`]
+    /// so refusal cleanup or Drop rolls it back from `claimed`.
     async fn force_dispatch_at_claim(
         self: &Arc<Self>,
         execution_id: &str,
@@ -624,7 +728,14 @@ impl ExecutionCoordinator {
         })?;
         let execution = prepared.execution;
         let claimed = prepared.claimed;
-        let rollback = prepared.rollback;
+        let mut board_claim = match (claimed, prepared.rollback) {
+            (true, Some(plan)) => Some(BoardClaimGuard::armed(
+                Arc::clone(&self.work_db),
+                execution.id.clone(),
+                plan,
+            )),
+            _ => None,
+        };
         if let Some(stale) = stale {
             self.release_abandoned_run(&stale);
         }
@@ -650,6 +761,9 @@ impl ExecutionCoordinator {
         }
         match self.force_dispatch_at_claim(&execution.id, input, admission).await {
             Ok(()) => {
+                if let Some(guard) = board_claim.as_mut() {
+                    guard.disarm();
+                }
                 if confirmed_pause.is_some() {
                     self.dispatch_events
                         .emit(
@@ -668,21 +782,77 @@ impl ExecutionCoordinator {
                 })
             }
             Err(err) => {
-                if let Some(rollback) = rollback {
-                    let cancel_reason = format!("start from the board refused: {err:#}");
-                    if let Err(cleanup_error) =
-                        self.work_db
-                            .rollback_board_execution(&execution.id, rollback, &cancel_reason)
-                    {
-                        tracing::warn!(
-                            ?cleanup_error,
-                            original_error = ?err,
-                            "failed to roll back refused board execution"
-                        );
-                    }
+                if let Some(guard) = board_claim.as_mut() {
+                    guard.rollback_now(&format!("start from the board refused: {err:#}"));
                 }
                 Err(err)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod board_claim_guard_tests {
+    use super::*;
+    use crate::work::test_support::{create_product, create_test_chore_manual, open_db};
+
+    #[test]
+    fn dropping_an_armed_board_claim_guard_rolls_back_the_claimed_row() {
+        let (_dir, db) = open_db();
+        let db = Arc::new(db);
+        let product_id = create_product(&db);
+        let chore = create_test_chore_manual(&db, product_id, "guard drop");
+        let prepared = db
+            .prepare_board_execution(
+                RequestExecutionInput::builder()
+                    .work_item_id(chore.id)
+                    .explicit_start(true)
+                    .build(),
+                |_| true,
+            )
+            .expect("prepare board execution");
+        assert!(prepared.claimed);
+        let execution_id = prepared.execution.id.clone();
+        assert_eq!(prepared.execution.status, ExecutionStatus::Claimed);
+        {
+            let _guard = BoardClaimGuard::armed(
+                Arc::clone(&db),
+                execution_id.clone(),
+                prepared.rollback.expect("claimed rows have a rollback plan"),
+            );
+        }
+        assert_eq!(
+            db.get_execution(&execution_id).unwrap().status,
+            ExecutionStatus::Cancelled
+        );
+    }
+
+    #[test]
+    fn disarming_the_board_claim_guard_leaves_the_claim() {
+        let (_dir, db) = open_db();
+        let db = Arc::new(db);
+        let product_id = create_product(&db);
+        let chore = create_test_chore_manual(&db, product_id, "guard disarm");
+        let prepared = db
+            .prepare_board_execution(
+                RequestExecutionInput::builder()
+                    .work_item_id(chore.id)
+                    .explicit_start(true)
+                    .build(),
+                |_| true,
+            )
+            .expect("prepare board execution");
+        let execution_id = prepared.execution.id.clone();
+        let mut guard = BoardClaimGuard::armed(
+            Arc::clone(&db),
+            execution_id.clone(),
+            prepared.rollback.expect("claimed rows have a rollback plan"),
+        );
+        guard.disarm();
+        drop(guard);
+        assert_eq!(
+            db.get_execution(&execution_id).unwrap().status,
+            ExecutionStatus::Claimed
+        );
     }
 }
