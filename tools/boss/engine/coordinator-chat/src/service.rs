@@ -57,8 +57,12 @@ const PUSH_CHANNEL_CAPACITY: usize = 1024;
 /// Commands waiting for the task that owns the generation.
 const COMMAND_CHANNEL_CAPACITY: usize = 64;
 
-/// How long the service waits after connecting for the host to confirm
-/// takeover with its boundary record before stopping the service.
+/// Inactivity bound while waiting for the host's takeover boundary after
+/// connecting. Not a measured limit: each host frame received before the
+/// boundary extends the wait by this duration, so a slow replay that is
+/// still sending records is not cut off. An older host that never sends a
+/// boundary still stops the service instead of waiting forever in
+/// `CatchingUp`.
 pub const DEFAULT_TAKEOVER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Timings the service runs on. The defaults are what the engine uses; tests
@@ -78,10 +82,12 @@ pub struct ServiceTuning {
     pub reconnect_initial_delay: Duration,
     #[builder(default = Duration::from_secs(2))]
     pub reconnect_max_delay: Duration,
-    /// How long to wait after connecting for the host to confirm takeover with
-    /// its boundary record. An older host that does not support takeover
-    /// fencing never sends one, so the service stops with a clear reason
-    /// instead of waiting forever in `CatchingUp`.
+    /// Inactivity bound while waiting for the host's takeover boundary after
+    /// connecting. Not a measured limit: each host frame received before the
+    /// boundary extends it by this duration, so a slow replay that is still
+    /// sending records is not cut off. An older host that never sends a
+    /// boundary still stops the service with a clear reason instead of
+    /// waiting forever in `CatchingUp`.
     #[builder(default = DEFAULT_TAKEOVER_TIMEOUT)]
     pub takeover_timeout: Duration,
     /// Optional test hook invoked before each socket write; `None` in production.
@@ -90,14 +96,7 @@ pub struct ServiceTuning {
 
 impl Default for ServiceTuning {
     fn default() -> Self {
-        Self {
-            delta_publish_interval: DELTA_PUBLISH_INTERVAL,
-            snapshot_interval_records: DEFAULT_SNAPSHOT_INTERVAL_RECORDS,
-            reconnect_initial_delay: Duration::from_millis(100),
-            reconnect_max_delay: Duration::from_secs(2),
-            takeover_timeout: DEFAULT_TAKEOVER_TIMEOUT,
-            write_hook: None,
-        }
+        Self::builder().build()
     }
 }
 

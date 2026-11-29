@@ -147,13 +147,19 @@ impl HostConnection {
             for frame in self.framer.push(&self.chunk[..read]) {
                 match frame {
                     Frame::Line(line) => {
-                        if boss_agent_host::is_takeover_boundary_line(&line) {
-                            frames.push(HostFrame::TakeoverBoundary);
-                        } else {
-                            frames.push(HostFrame::Record(
-                                serde_json::from_str::<WireRecord>(&line)
-                                    .map_err(|err| LinkError::Protocol(err.to_string()))?,
-                            ));
+                        // Parse the journal record first so screenshot-bearing
+                        // replay lines are decoded once. The boundary is a
+                        // different shape, so the predicate runs only when
+                        // that parse fails.
+                        match serde_json::from_str::<WireRecord>(&line) {
+                            Ok(record) => frames.push(HostFrame::Record(record)),
+                            Err(err) => {
+                                if boss_agent_host::is_takeover_boundary_line(&line) {
+                                    frames.push(HostFrame::TakeoverBoundary);
+                                } else {
+                                    return Err(LinkError::Protocol(err.to_string()));
+                                }
+                            }
                         }
                     }
                     Frame::Invalid { error, .. } => return Err(LinkError::Protocol(error.to_string())),

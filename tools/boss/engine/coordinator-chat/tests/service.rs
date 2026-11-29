@@ -1408,7 +1408,7 @@ async fn permission_answer_and_stop_are_refused_during_catch_up_and_deduplicated
     });
 
     let service = ChatService::start(ServiceConfig {
-        generation,
+        generation: generation.clone(),
         endpoint: HostEndpoint {
             socket_path: socket,
             peer_pid: i32::try_from(std::process::id()).unwrap(),
@@ -1436,6 +1436,24 @@ async fn permission_answer_and_stop_are_refused_during_catch_up_and_deduplicated
         Err(ChatError::Disconnected)
     ));
     assert!(matches!(service.cancel().await, Err(ChatError::Disconnected)));
+
+    let log = read_intent_file(&generation.intent_path()).unwrap();
+    assert!(
+        log.iter().any(|record| matches!(
+            &record.kind,
+            IntentRecordKind::Queued {
+                client_message_id: Some(id),
+                text,
+                ..
+            } if id == "cm-queued" && text == "queued during catch-up"
+        )),
+        "the queued draft must remain in the intent log after a refused Stop"
+    );
+    assert!(
+        log.iter()
+            .all(|record| !matches!(&record.kind, IntentRecordKind::Withdrawn { .. })),
+        "Stop during catch-up must not withdraw queued drafts"
+    );
 
     // Release takeover and wait for Live; echo of the answer stays held back.
     release_takeover_tx.send(()).unwrap();
@@ -1743,5 +1761,63 @@ async fn stops_when_host_does_not_confirm_takeover() {
         Err(ChatError::NotRunning(_))
     ));
 
+    server.abort();
+}
+
+#[tokio::test]
+async fn stays_live_when_replay_trickles_past_takeover_timeout() {
+    use tokio::net::UnixListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = GenerationStore::new(dir.path().join("chat"));
+    let generation = store.create().unwrap();
+    let socket = dir.path().join("h.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let takeover_timeout = Duration::from_millis(150);
+    let trickle = Duration::from_millis(100);
+
+    // Total replay time is well past takeover_timeout; gaps between records
+    // are shorter, so an inactivity deadline must keep the service alive.
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let _ = lines.next_line().await.unwrap();
+        let replay = [
+            wire_record_line(1, Direction::ToAgent, initialize_request()),
+            wire_record_line(2, Direction::FromAgent, initialize_response()),
+            wire_record_line(3, Direction::ToAgent, session_new_request()),
+            wire_record_line(4, Direction::FromAgent, session_new_response()),
+        ];
+        for record in replay {
+            write.write_all(record.as_bytes()).await.unwrap();
+            write.flush().await.unwrap();
+            tokio::time::sleep(trickle).await;
+        }
+        write.write_all(takeover_boundary_frame().as_bytes()).await.unwrap();
+        write.flush().await.unwrap();
+        let _ = lines.next_line().await;
+    });
+
+    let service = ChatService::start(ServiceConfig {
+        generation,
+        endpoint: HostEndpoint {
+            socket_path: socket,
+            peer_pid: i32::try_from(std::process::id()).unwrap(),
+        },
+        redactor: CredentialRedactor::new(CREDENTIAL),
+        tuning: ServiceTuning {
+            takeover_timeout,
+            ..tuning()
+        },
+    })
+    .await
+    .unwrap();
+
+    wait_live(&service).await;
+    assert_eq!(*service.status().borrow(), ConnectionStatus::Live);
+
+    service.shutdown().await;
     server.abort();
 }

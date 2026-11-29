@@ -130,14 +130,8 @@ struct Upkeep {
     shutdown_reply: Option<oneshot::Sender<()>>,
 }
 
-/// Where the connection stands.
-#[derive(bon::Builder)]
-struct LinkState {
-    link: Link,
-    /// Monotonic counter incremented on each new host connection so
-    /// `finish_catch_up` drops only permission-answer markers from older
-    /// connections.
-    connection_epoch: u64,
+/// Catch-up against the current host connection.
+struct CatchUp {
     /// Whether every record the host held when this connection was made has
     /// been applied. Nothing is sent before that: the reducer does not yet
     /// know what the agent is doing.
@@ -147,10 +141,40 @@ struct LinkState {
     /// rather than sampling the journal file, so a prompt the old connection
     /// still had buffered is journalled before anything is resent.
     saw_takeover: bool,
-    /// Deadline by which the host must confirm takeover after connecting.
-    /// `Some(_)` while `Link::Up(_)` and `!saw_takeover`; `None` once caught
-    /// up or disconnected.
-    takeover_deadline: Option<Instant>,
+    /// Inactivity deadline for the takeover boundary. `Some(_)` while
+    /// connected and `!saw_takeover`; each host frame received before the
+    /// boundary extends it by `takeover_timeout`. `None` once caught up or
+    /// disconnected.
+    deadline: Option<Instant>,
+}
+
+impl CatchUp {
+    fn idle() -> Self {
+        Self {
+            caught_up: false,
+            saw_takeover: false,
+            deadline: None,
+        }
+    }
+
+    fn waiting_for_boundary(deadline: Instant) -> Self {
+        Self {
+            caught_up: false,
+            saw_takeover: false,
+            deadline: Some(deadline),
+        }
+    }
+}
+
+/// Where the connection stands. Constructed with struct literals so every
+/// field is set at each transition.
+struct LinkState {
+    link: Link,
+    /// Monotonic counter incremented on each new host connection so
+    /// `finish_catch_up` drops only permission-answer markers from older
+    /// connections.
+    connection_epoch: u64,
+    catch_up: CatchUp,
     failures: u32,
     /// Stop wrote `session/cancel` (and cancelled permission answers) but
     /// they did not reach the host. `finish_catch_up` writes them again.
@@ -201,9 +225,7 @@ impl Actor {
                     retry_at: Instant::now(),
                 },
                 connection_epoch: 0,
-                caught_up: false,
-                saw_takeover: false,
-                takeover_deadline: None,
+                catch_up: CatchUp::idle(),
                 failures: 0,
                 cancel_pending: false,
             },
@@ -223,7 +245,7 @@ impl Actor {
                 Link::Down { retry_at } => Some(*retry_at),
                 Link::Up(_) => None,
             };
-            let takeover_deadline = self.link_state.takeover_deadline;
+            let takeover_deadline = self.link_state.catch_up.deadline;
             tokio::select! {
                 command = self.wiring.commands.recv() => {
                     // Every handle was dropped.
@@ -345,7 +367,7 @@ impl Actor {
     /// True when the host connection is up and has finished catching up, so
     /// the reducer reflects current agent state and wire writes are safe.
     fn is_live_for_writes(&self) -> bool {
-        matches!(self.link_state.link, Link::Up(_)) && self.link_state.caught_up
+        matches!(self.link_state.link, Link::Up(_)) && self.link_state.catch_up.caught_up
     }
 
     /// Stop: returns queued operator messages to the composer, answers every
@@ -505,12 +527,17 @@ impl Actor {
         for frame in frames {
             let record = match frame {
                 HostFrame::TakeoverBoundary => {
-                    self.link_state.saw_takeover = true;
-                    self.link_state.takeover_deadline = None;
+                    self.link_state.catch_up.saw_takeover = true;
+                    self.link_state.catch_up.deadline = None;
                     continue;
                 }
                 HostFrame::Record(record) => record,
             };
+            // Inactivity, not total catch-up time: a slow host that is still
+            // sending replay records must not be cut off.
+            if self.link_state.catch_up.deadline.is_some() {
+                self.link_state.catch_up.deadline = Some(now + self.wiring.tuning.takeover_timeout);
+            }
             // The host replays from the sequence number asked for, so this is
             // only a guard against applying a record twice.
             if record.seq <= self.convo.reducer.last_wire_seq() {
@@ -550,10 +577,10 @@ impl Actor {
     /// answers written on an earlier connection that never reached the
     /// journal are forgotten so they can be answered again.
     async fn finish_catch_up(&mut self) {
-        if self.link_state.caught_up || !self.link_state.saw_takeover {
+        if self.link_state.catch_up.caught_up || !self.link_state.catch_up.saw_takeover {
             return;
         }
-        self.link_state.caught_up = true;
+        self.link_state.catch_up.caught_up = true;
         let current_epoch = self.link_state.connection_epoch;
         self.convo
             .answered_permissions
@@ -579,7 +606,7 @@ impl Actor {
     /// ready for one.
     async fn dispatch(&mut self) {
         let ready = matches!(self.link_state.link, Link::Up(_))
-            && self.link_state.caught_up
+            && self.link_state.catch_up.caught_up
             && !matches!(
                 self.convo.reducer.state().phase,
                 CoordinatorChatConnectionPhase::Failed { .. }
@@ -640,9 +667,7 @@ impl Actor {
                 self.link_state = LinkState {
                     link: Link::Up(connection),
                     connection_epoch,
-                    caught_up: false,
-                    saw_takeover: false,
-                    takeover_deadline: Some(Instant::now() + self.wiring.tuning.takeover_timeout),
+                    catch_up: CatchUp::waiting_for_boundary(Instant::now() + self.wiring.tuning.takeover_timeout),
                     failures: 0,
                     cancel_pending,
                 };
@@ -666,8 +691,8 @@ impl Actor {
     }
 
     fn takeover_timed_out(&mut self) {
-        if self.link_state.saw_takeover {
-            self.link_state.takeover_deadline = None;
+        if self.link_state.catch_up.saw_takeover {
+            self.link_state.catch_up.deadline = None;
             return;
         }
         let reason = format!(
@@ -703,9 +728,7 @@ impl Actor {
                 retry_at: Instant::now() + delay,
             },
             connection_epoch,
-            caught_up: false,
-            saw_takeover: false,
-            takeover_deadline: None,
+            catch_up: CatchUp::idle(),
             failures: failures.saturating_add(1),
             cancel_pending,
         };
