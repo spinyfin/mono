@@ -728,14 +728,11 @@ impl ExecutionCoordinator {
         })?;
         let execution = prepared.execution;
         let claimed = prepared.claimed;
-        let mut board_claim = match (claimed, prepared.rollback) {
-            (true, Some(plan)) => Some(BoardClaimGuard::armed(
-                Arc::clone(&self.work_db),
-                execution.id.clone(),
-                plan,
-            )),
-            _ => None,
-        };
+        // A rollback plan exists for a claimed row and for a newly created row
+        // that lost the claim (`CancelUnclaimedNew`); both need cleanup on refusal.
+        let mut board_claim = prepared
+            .rollback
+            .map(|plan| BoardClaimGuard::armed(Arc::clone(&self.work_db), execution.id.clone(), plan));
         if let Some(stale) = stale {
             self.release_abandoned_run(&stale);
         }
