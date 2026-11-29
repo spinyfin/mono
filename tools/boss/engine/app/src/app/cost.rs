@@ -223,7 +223,12 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetExperimentOutcomes { experiment } = req else {
+    let FrontendRequest::GetExperimentOutcomes {
+        experiment,
+        since_epoch_s,
+        until_epoch_s,
+    } = req
+    else {
         unreachable!()
     };
     if let Some(key) = experiment.as_deref()
@@ -235,12 +240,25 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
             format!("{key:?} is not an experiment key: keys are lowercase snake case, like `batched_search`"),
         );
     }
-    let records = match work_db.family_outcome_records(experiment.as_deref()) {
+    if let (Some(since), Some(until)) = (since_epoch_s, until_epoch_s)
+        && until <= since
+    {
+        return send_work_error(
+            &sink,
+            &request_id,
+            format!("until_epoch_s ({until}) must be greater than since_epoch_s ({since})"),
+        );
+    }
+    let records = match work_db.family_outcome_records(experiment.as_deref(), since_epoch_s, until_epoch_s) {
         Ok(records) => records,
         Err(err) => return send_work_error(&sink, &request_id, &err),
     };
-    let mut outcomes =
-        boss_engine_runtime::cost_report::outcomes::build_experiment_outcomes(experiment.as_deref(), &records);
+    let mut outcomes = boss_engine_runtime::cost_report::outcomes::build_experiment_outcomes_in_window(
+        experiment.as_deref(),
+        &records,
+        since_epoch_s,
+        until_epoch_s,
+    );
     let listing = server_state.feature_flags.list_experiments();
     if let Some(key) = experiment.as_deref()
         && !listing.iter().any(|entry| entry.key == key)
@@ -771,6 +789,16 @@ mod tests {
         experiment: Option<&str>,
         request_id: &str,
     ) -> (Option<String>, FrontendEvent) {
+        ask_experiment_window(state, experiment, None, None, request_id).await
+    }
+
+    async fn ask_experiment_window(
+        state: &Arc<ServerState>,
+        experiment: Option<&str>,
+        since_epoch_s: Option<i64>,
+        until_epoch_s: Option<i64>,
+        request_id: &str,
+    ) -> (Option<String>, FrontendEvent) {
         let sink = make_session_sink();
         let dispatch = Dispatch::builder()
             .server_state(state.clone())
@@ -783,6 +811,8 @@ mod tests {
             .build();
         let request = FrontendRequest::GetExperimentOutcomes {
             experiment: experiment.map(str::to_owned),
+            since_epoch_s,
+            until_epoch_s,
         };
         handle_get_experiment_outcomes(dispatch, request).await;
         sink.close();
@@ -792,7 +822,7 @@ mod tests {
     }
 
     /// A family with a published PR whose first execution launched under `arms`.
-    fn seed_family(state: &Arc<ServerState>, product: &str, name: &str, arms: &str, merged: bool) {
+    fn seed_family(state: &Arc<ServerState>, product: &str, name: &str, arms: &str, merged: bool) -> String {
         use boss_work_db::test_support::{create_ready_chore_execution, create_test_chore};
         let db = &state.work_db;
         let root = create_test_chore(db, product, name);
@@ -813,8 +843,8 @@ mod tests {
         })
         .unwrap();
         if merged {
-            // Launch times must sit before the merge stamp, or the merge cutoff
-            // would drop the family's own enrolment.
+            // Launch times and opened_at must sit before the merge stamp, or
+            // the merge cutoff would drop the family's own enrolment.
             db.connect()
                 .unwrap()
                 .execute(
@@ -825,11 +855,12 @@ mod tests {
             db.connect()
                 .unwrap()
                 .execute(
-                    "UPDATE pr_family_outcomes SET merged_at = '100' WHERE work_item_id = ?1",
+                    "UPDATE pr_family_outcomes SET opened_at = '10', merged_at = '100' WHERE work_item_id = ?1",
                     [&root.id],
                 )
                 .unwrap();
         }
+        root.id
     }
 
     #[tokio::test]
@@ -873,7 +904,23 @@ mod tests {
         };
         assert_eq!(families("treatment"), (2, 1));
         assert_eq!(families("control"), (1, 1));
-        assert_eq!((outcomes.mixed_families, outcomes.stopped_families), (0, 1));
+        assert_eq!(
+            (
+                outcomes.mixed_families,
+                outcomes.stopped_families,
+                outcomes.not_enrolled_families,
+                outcomes.not_recorded_families,
+            ),
+            (0, 1, 1, 0)
+        );
+        assert!(!outcomes.comparable);
+        assert_eq!(
+            outcomes.not_comparable_reason.as_deref(),
+            Some("treatment has 2 families and control has 1 family; need 15 per arm")
+        );
+        assert!(outcomes.deltas.is_none());
+        assert_eq!(outcomes.arms[0].outcomes.merge_rate, Some(0.5));
+        assert_eq!(outcomes.arms[0].outcomes.median_time_to_merge_secs, Some(90.0));
         let by_driver = &outcomes.arms[0].by_driver;
         assert_eq!(by_driver.len(), 1);
         assert_eq!(by_driver[0].driver, "claude");
@@ -941,6 +988,43 @@ mod tests {
             panic!("expected WorkError, got {payload:?}");
         };
         assert!(message.contains("lowercase snake case"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn experiment_outcomes_filters_by_optional_since_and_until_and_rejects_invalid_range() {
+        let (state, _dir) = test_server_state();
+        let product = boss_work_db::test_support::create_product(&state.work_db);
+        let early = seed_family(&state, &product, "early", r#"{"batched_search":"treatment"}"#, false);
+        let inside = seed_family(&state, &product, "inside", r#"{"batched_search":"control"}"#, false);
+        let late = seed_family(&state, &product, "late", r#"{"batched_search":"treatment"}"#, false);
+        for (id, opened_at) in [(&early, "100"), (&inside, "200"), (&late, "300")] {
+            state
+                .work_db
+                .connect()
+                .unwrap()
+                .execute(
+                    "UPDATE pr_family_outcomes SET opened_at = ?2 WHERE work_item_id = ?1",
+                    [id.as_str(), opened_at],
+                )
+                .unwrap();
+        }
+
+        let (_, payload) =
+            ask_experiment_window(&state, Some("batched_search"), Some(150), Some(300), "req-window-ok").await;
+        let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
+            panic!("expected ExperimentOutcomesReport, got {payload:?}");
+        };
+        assert_eq!(report.outcomes.since_epoch_s, Some(150));
+        assert_eq!(report.outcomes.until_epoch_s, Some(300));
+        assert_eq!(report.outcomes.arms[0].outcomes.families, 0, "early and late excluded");
+        assert_eq!(report.outcomes.arms[1].outcomes.families, 1, "inside included");
+
+        let (_, payload) =
+            ask_experiment_window(&state, Some("batched_search"), Some(300), Some(300), "req-window-empty").await;
+        let FrontendEvent::WorkError { message } = payload else {
+            panic!("expected WorkError, got {payload:?}");
+        };
+        assert!(message.contains("must be greater than"), "{message}");
     }
 
     #[test]

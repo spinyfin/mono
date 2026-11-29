@@ -210,6 +210,19 @@ pub struct SolPrRecord {
     pub first_ci: Option<bool>,
 }
 
+/// What one launched execution recorded for the experiment being read.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RecordedLaunchArm {
+    /// Launch recorded a valid arm set containing this value for the
+    /// experiment (`treatment`, `control`, `stopped`, or a future arm).
+    Arm(String),
+    /// Launch recorded a valid arm set (`{}` or other experiments) without
+    /// this experiment key.
+    NotEnrolled,
+    /// Launch recorded `NULL` or unreadable `experiment_arms`.
+    NotRecorded,
+}
+
 /// Stored outcome facts for one PR family in the family outcome ledger,
 /// everything `boss cost experiment` folds into per-arm figures.
 ///
@@ -221,21 +234,28 @@ pub struct SolPrRecord {
 pub struct FamilyOutcomeRecord {
     /// The chain root work item.
     pub family_root: String,
+    /// Epoch seconds of the family's first launch (`pr_family_outcomes.opened_at`).
+    pub opened_at_epoch_s: Option<i64>,
     /// Driver slug of the family's first launched execution, when it recorded
     /// one.
     pub first_driver: Option<String>,
-    /// For each launched execution of the family, in no particular order: the
-    /// arm it recorded for the experiment being read (`control`, `treatment` or
-    /// `stopped`), or `None` when it recorded nothing for it. Empty when no
-    /// experiment is being read.
+    /// For each launched execution of the family up to merge, in no particular
+    /// order: what it recorded for the experiment being read. Empty when no
+    /// experiment is being read, or when no execution launched before merge.
     #[builder(default)]
-    pub launch_arms: Vec<Option<String>>,
+    pub launch_arms: Vec<RecordedLaunchArm>,
     /// The PR has merged.
     pub merged: bool,
+    /// Epoch seconds of the family's merge (`pr_family_outcomes.merged_at`).
+    pub merged_at_epoch_s: Option<i64>,
     /// The family's first published head passed (`true`) or failed (`false`)
     /// CI; `None` while that has not been observed.
     pub first_ci: Option<bool>,
-    /// Revision work items launched before the merge.
+    /// Launched CI-fix loops (CI-fix revisions and `ci_remediation`
+    /// executions) up to the merge (or to now, for an open PR).
+    #[builder(default)]
+    pub ci_fix_loops: u64,
+    /// Revision work items launched up to the merge (or to now, for an open PR).
     pub revisions: u64,
     /// Pre-merge review batches started.
     pub review_batches: u64,

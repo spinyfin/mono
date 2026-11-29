@@ -840,6 +840,14 @@ pub enum FrontendRequest {
         /// The experiment key to read. Omitted: every family, as one arm.
         #[serde(default)]
         experiment: Option<String>,
+        /// Optional inclusive lower bound on family first launch (`opened_at`),
+        /// in Unix epoch seconds. Omitted: no lower bound (all-time).
+        #[serde(default)]
+        since_epoch_s: Option<i64>,
+        /// Optional exclusive upper bound on family first launch (`opened_at`),
+        /// in Unix epoch seconds. Omitted: no upper bound (all-time).
+        #[serde(default)]
+        until_epoch_s: Option<i64>,
     },
 
     /// Full details for one registered host, including all capabilities.

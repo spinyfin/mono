@@ -13,23 +13,44 @@
 //! experiment drew. That is also the only arm it can have: a family in which
 //! another launched execution recorded the other arm, or recorded nothing for
 //! the experiment, is *mixed*, and a family in which any execution recorded
-//! `stopped` is *stopped*. Both are left out of the arms and counted, so a
-//! flag flipped while a family was in flight can neither move work between the
-//! arms nor hide that it happened. A family no execution of which recorded the
-//! experiment was never in it and is not counted at all.
+//! `stopped` is *stopped*. A family in which no execution recorded the
+//! experiment is *not enrolled* when every launch recorded a valid arm set
+//! without the key, or *not recorded* when any launch had missing or
+//! unreadable arm data (or no execution launched before merge). All four are
+//! left out of the arms and counted, so a flag flipped while a family was in
+//! flight can neither move work between the arms nor hide that it happened,
+//! and every family in the window is accounted for.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use boss_protocol::{ArmOutcomes, DriverOutcomes, ExperimentOutcomes, FamilyOutcomeMetrics};
-use boss_usage_report::RunFold;
+use boss_protocol::{ArmOutcomes, DriverOutcomes, ExperimentOutcomeDeltas, ExperimentOutcomes, FamilyOutcomeMetrics};
+use boss_usage_report::{RunFold, median};
 
 use super::fold_record;
-pub use boss_engine_storage_values::FamilyOutcomeRecord;
+pub use boss_engine_storage_values::{FamilyOutcomeRecord, RecordedLaunchArm};
 
 /// Arm label of the one arm of the all-families figure.
 pub const ALL_FAMILIES_ARM: &str = "all";
 /// Driver label for a family whose first launch recorded no driver.
 pub const UNKNOWN_DRIVER: &str = "unknown";
+
+/// Minimum PR families required in each arm (`treatment` and `control`) before
+/// an experiment is marked `comparable` and treatment-minus-control deltas are
+/// emitted.
+///
+/// The gate checks total families per arm and does not separately gate the
+/// sample sizes of merged-only metrics (`tokens_per_merged_family`,
+/// `revisions_per_merged_pr`, `post_merge_followups_per_merged_pr`,
+/// `median_time_to_merge_secs`); those deltas are emitted whenever both arms
+/// have a defined value for the metric once the family gate is met.
+///
+/// At Boss's observed cadence (~160 families/arm/week under a 50/50 split),
+/// 15 families per arm represents roughly one working day of traffic and caps
+/// single-family rate movement at ~6.7 percentage points, suppressing noisy
+/// early deltas in comparison views without hiding an experiment for days.
+/// Formal rate-guardrail stop decisions remain at 40 units per arm
+/// (`tools/boss/docs/token-experiments.md`).
+pub const MIN_COMPARABLE_FAMILIES_PER_ARM: u64 = 15;
 
 const TREATMENT: &str = "treatment";
 const CONTROL: &str = "control";
@@ -38,28 +59,51 @@ const STOPPED: &str = "stopped";
 /// Where one family stands for one experiment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Enrolment<'a> {
-    /// No execution recorded the experiment: the family was never in it.
+    /// Every launched execution recorded a valid arm set without this key.
     NotEnrolled,
+    /// No execution recorded this key, and at least one launch had missing or
+    /// unreadable arm data (or no execution launched before merge).
+    NotRecorded,
     /// Every launched execution recorded this one arm.
     Arm(&'a str),
-    /// Launched executions recorded different arms, or some recorded none.
+    /// Launched executions recorded different arms, or some recorded this key
+    /// while another recorded none.
     Mixed,
     /// Some execution recorded `stopped`.
     Stopped,
 }
 
 fn enrolment<'a>(family: &'a FamilyOutcomeRecord) -> Enrolment<'a> {
-    let mut recorded = family.launch_arms.iter().flatten().map(String::as_str);
+    let mut recorded = family.launch_arms.iter().filter_map(|arm| match arm {
+        RecordedLaunchArm::Arm(value) => Some(value.as_str()),
+        RecordedLaunchArm::NotEnrolled | RecordedLaunchArm::NotRecorded => None,
+    });
     let Some(first) = recorded.next() else {
-        return Enrolment::NotEnrolled;
+        if !family.launch_arms.is_empty()
+            && family
+                .launch_arms
+                .iter()
+                .all(|arm| matches!(arm, RecordedLaunchArm::NotEnrolled))
+        {
+            return Enrolment::NotEnrolled;
+        }
+        return Enrolment::NotRecorded;
     };
-    if family.launch_arms.iter().flatten().any(|arm| arm == STOPPED) {
+    if family
+        .launch_arms
+        .iter()
+        .any(|arm| matches!(arm, RecordedLaunchArm::Arm(value) if value == STOPPED))
+    {
         return Enrolment::Stopped;
     }
     // Everything launched must have recorded the arm the family enrolled in;
     // a launch that recorded nothing for the experiment is as mixed as one that
     // recorded the other arm.
-    if family.launch_arms.iter().all(|arm| arm.as_deref() == Some(first)) {
+    if family
+        .launch_arms
+        .iter()
+        .all(|arm| matches!(arm, RecordedLaunchArm::Arm(value) if value == first))
+    {
         Enrolment::Arm(first)
     } else {
         Enrolment::Mixed
@@ -67,14 +111,26 @@ fn enrolment<'a>(family: &'a FamilyOutcomeRecord) -> Enrolment<'a> {
 }
 
 /// Fold the families of `experiment` (or every family, when `None`) into
-/// per-arm outcomes.
+/// per-arm outcomes, with no window bounds recorded on the result.
+pub fn build_experiment_outcomes(experiment: Option<&str>, families: &[FamilyOutcomeRecord]) -> ExperimentOutcomes {
+    build_experiment_outcomes_in_window(experiment, families, None, None)
+}
+
+/// Fold the families of `experiment` (or every family, when `None`) into
+/// per-arm outcomes, echoing optional `[since_epoch_s, until_epoch_s)` window
+/// bounds on the result.
 ///
 /// With an experiment, the arms are `treatment` then `control`, both always
 /// present so an empty arm reads as zero families and not as a missing one.
 /// Without one, every family is in the single arm [`ALL_FAMILIES_ARM`]:
 /// `launch_arms` is not consulted and nothing is excluded.
-pub fn build_experiment_outcomes(experiment: Option<&str>, families: &[FamilyOutcomeRecord]) -> ExperimentOutcomes {
-    let (mut mixed, mut stopped) = (0u64, 0u64);
+pub fn build_experiment_outcomes_in_window(
+    experiment: Option<&str>,
+    families: &[FamilyOutcomeRecord],
+    since_epoch_s: Option<i64>,
+    until_epoch_s: Option<i64>,
+) -> ExperimentOutcomes {
+    let (mut mixed, mut stopped, mut not_enrolled, mut not_recorded) = (0u64, 0u64, 0u64, 0u64);
     let arm_labels: &[&str] = if experiment.is_some() {
         &[TREATMENT, CONTROL]
     } else {
@@ -88,7 +144,8 @@ pub fn build_experiment_outcomes(experiment: Option<&str>, families: &[FamilyOut
             continue;
         }
         match enrolment(family) {
-            Enrolment::NotEnrolled => {}
+            Enrolment::NotEnrolled => not_enrolled += 1,
+            Enrolment::NotRecorded => not_recorded += 1,
             Enrolment::Mixed => mixed += 1,
             Enrolment::Stopped => stopped += 1,
             // An arm this build does not know (a future arm value) is not a
@@ -99,14 +156,103 @@ pub fn build_experiment_outcomes(experiment: Option<&str>, families: &[FamilyOut
             },
         }
     }
-    let arms = arm_labels.iter().map(|arm| arm_outcomes(arm, &cohorts[arm])).collect();
-    ExperimentOutcomes {
-        experiment: experiment.map(str::to_owned),
-        arms,
-        mixed_families: mixed,
-        stopped_families: stopped,
-        notes: notes(experiment),
+    let arms: Vec<ArmOutcomes> = arm_labels.iter().map(|arm| arm_outcomes(arm, &cohorts[arm])).collect();
+    let (comparable, not_comparable_reason, deltas) = if experiment.is_some() {
+        let treatment = &arms[0].outcomes;
+        let control = &arms[1].outcomes;
+        match comparability_shortfall(treatment.families, control.families) {
+            None => (true, None, Some(compute_deltas(treatment, control))),
+            Some(reason) => (false, Some(reason), None),
+        }
+    } else {
+        (false, None, None)
+    };
+    ExperimentOutcomes::builder()
+        .maybe_experiment(experiment.map(str::to_owned))
+        .maybe_since_epoch_s(since_epoch_s)
+        .maybe_until_epoch_s(until_epoch_s)
+        .arms(arms)
+        .mixed_families(mixed)
+        .stopped_families(stopped)
+        .not_enrolled_families(not_enrolled)
+        .not_recorded_families(not_recorded)
+        .comparable(comparable)
+        .min_comparable_families(MIN_COMPARABLE_FAMILIES_PER_ARM)
+        .maybe_not_comparable_reason(not_comparable_reason)
+        .maybe_deltas(deltas)
+        .notes(notes(experiment, since_epoch_s.is_some() || until_epoch_s.is_some()))
+        .build()
+}
+
+fn plural_families(count: u64) -> String {
+    if count == 1 {
+        "1 family".to_owned()
+    } else {
+        format!("{count} families")
     }
+}
+
+fn comparability_shortfall(treatment: u64, control: u64) -> Option<String> {
+    let min = MIN_COMPARABLE_FAMILIES_PER_ARM;
+    match (treatment < min, control < min) {
+        (false, false) => None,
+        (true, false) => Some(format!("treatment has {}; need {min}", plural_families(treatment))),
+        (false, true) => Some(format!("control has {}; need {min}", plural_families(control))),
+        (true, true) => Some(format!(
+            "treatment has {} and control has {}; need {min} per arm",
+            plural_families(treatment),
+            plural_families(control),
+        )),
+    }
+}
+
+fn delta(treatment: Option<f64>, control: Option<f64>) -> Option<f64> {
+    Some(treatment? - control?)
+}
+
+/// Compute treatment-minus-control deltas once [`comparability_shortfall`]
+/// passes.
+///
+/// Individual merged-only deltas (`tokens_per_merged_family`,
+/// `revisions_per_merged_pr`, `post_merge_followups_per_merged_pr`,
+/// `median_time_to_merge_secs`) are emitted whenever both arms have a defined
+/// metric value, even if an arm has fewer than `MIN_COMPARABLE_FAMILIES_PER_ARM`
+/// merged families.
+fn compute_deltas(treatment: &FamilyOutcomeMetrics, control: &FamilyOutcomeMetrics) -> ExperimentOutcomeDeltas {
+    ExperimentOutcomeDeltas::builder()
+        .maybe_merge_rate(delta(treatment.merge_rate, control.merge_rate))
+        .maybe_first_attempt_ci_pass_rate(delta(
+            treatment.first_attempt_ci_pass_rate,
+            control.first_attempt_ci_pass_rate,
+        ))
+        .maybe_ci_fix_loops_per_family(delta(
+            treatment.ci_fix_loops_per_family,
+            control.ci_fix_loops_per_family,
+        ))
+        .maybe_median_ci_fix_loops_per_family(delta(
+            treatment.median_ci_fix_loops_per_family,
+            control.median_ci_fix_loops_per_family,
+        ))
+        .maybe_median_time_to_merge_secs(delta(
+            treatment.median_time_to_merge_secs,
+            control.median_time_to_merge_secs,
+        ))
+        .maybe_revisions_per_family(delta(treatment.revisions_per_family, control.revisions_per_family))
+        .maybe_revisions_per_merged_pr(delta(
+            treatment.revisions_per_merged_pr,
+            control.revisions_per_merged_pr,
+        ))
+        .maybe_review_batches_per_pr(delta(treatment.review_batches_per_pr, control.review_batches_per_pr))
+        .maybe_review_findings_per_pr(delta(treatment.review_findings_per_pr, control.review_findings_per_pr))
+        .maybe_post_merge_followups_per_merged_pr(delta(
+            treatment.post_merge_followups_per_merged_pr,
+            control.post_merge_followups_per_merged_pr,
+        ))
+        .maybe_tokens_per_merged_family(delta(
+            treatment.tokens_per_merged_family,
+            control.tokens_per_merged_family,
+        ))
+        .build()
 }
 
 fn arm_outcomes(arm: &str, cohort: &[&FamilyOutcomeRecord]) -> ArmOutcomes {
@@ -136,10 +282,24 @@ fn metrics(cohort: &[&FamilyOutcomeRecord]) -> FamilyOutcomeMetrics {
     let passes = cohort.iter().filter(|family| family.first_ci == Some(true)).count() as u64;
     let merged: Vec<_> = cohort.iter().filter(|family| family.merged).collect();
     let merged_families = merged.len() as u64;
-    let revisions = merged.iter().map(|family| family.revisions).sum();
+    let ci_fix_loops: u64 = cohort.iter().map(|family| family.ci_fix_loops).sum();
+    let mut ci_fix_counts: Vec<i64> = cohort
+        .iter()
+        .map(|family| i64::try_from(family.ci_fix_loops).unwrap_or(i64::MAX))
+        .collect();
+    let revisions_all: u64 = cohort.iter().map(|family| family.revisions).sum();
+    let revisions_before_merge: u64 = merged.iter().map(|family| family.revisions).sum();
     let followups = merged.iter().map(|family| family.followups).sum();
     let review_batches = cohort.iter().map(|family| family.review_batches).sum();
     let findings = cohort.iter().map(|family| family.findings).sum();
+    let mut time_to_merge_secs: Vec<i64> = merged
+        .iter()
+        .filter_map(|family| {
+            let opened = family.opened_at_epoch_s?;
+            let merged_at = family.merged_at_epoch_s?;
+            merged_at.checked_sub(opened).filter(|&secs| secs >= 0)
+        })
+        .collect();
 
     let mut cost = RunFold::default();
     let mut gaps = BTreeSet::new();
@@ -161,15 +321,22 @@ fn metrics(cohort: &[&FamilyOutcomeRecord]) -> FamilyOutcomeMetrics {
     FamilyOutcomeMetrics::builder()
         .families(families)
         .merged_families(merged_families)
+        .maybe_merge_rate(ratio(merged_families, families))
         .ci_observed_families(observed)
         .first_attempt_ci_passes(passes)
-        .revisions_before_merge(revisions)
+        .ci_fix_loops(ci_fix_loops)
+        .revisions_before_merge(revisions_before_merge)
+        .revisions(revisions_all)
         .review_batches(review_batches)
         .review_findings(findings)
         .post_merge_followups(followups)
         .merged_cost(cost.finish())
         .maybe_first_attempt_ci_pass_rate(ratio(passes, observed))
-        .maybe_revisions_per_merged_pr(ratio(revisions, merged_families))
+        .maybe_ci_fix_loops_per_family(ratio(ci_fix_loops, families))
+        .maybe_median_ci_fix_loops_per_family(median(&mut ci_fix_counts))
+        .maybe_median_time_to_merge_secs(median(&mut time_to_merge_secs))
+        .maybe_revisions_per_family(ratio(revisions_all, families))
+        .maybe_revisions_per_merged_pr(ratio(revisions_before_merge, merged_families))
         .maybe_review_batches_per_pr(ratio(review_batches, families))
         .maybe_review_findings_per_pr(ratio(findings, families))
         .maybe_post_merge_followups_per_merged_pr(ratio(followups, merged_families))
@@ -182,20 +349,26 @@ fn ratio(numerator: u64, denominator: u64) -> Option<f64> {
     (denominator != 0).then(|| numerator as f64 / denominator as f64)
 }
 
-fn notes(experiment: Option<&str>) -> Vec<String> {
+fn notes(experiment: Option<&str>, windowed: bool) -> Vec<String> {
     let mut notes = Vec::new();
     match experiment {
         Some(_) => {
-            notes.push("A PR family is in the arm its first launched execution that recorded the experiment drew. A family in which another execution recorded the other arm, or nothing for the experiment, is mixed, and a family in which any execution recorded stopped is stopped; both are left out of the arms and counted. A family that never recorded the experiment is not counted.".into());
+            notes.push("A PR family is in the arm its first launched execution that recorded the experiment drew. Families with conflicting or partial arms are mixed; families with any stopped execution are stopped; families whose launches all recorded arm sets without the key are not enrolled; families with missing or unreadable launch arm data and no recorded arm are not recorded. All four are left out of the arms and counted.".into());
+            notes.push(format!(
+                "Treatment-minus-control deltas are emitted only once both arms reach {MIN_COMPARABLE_FAMILIES_PER_ARM} families. That gate counts all families per arm and does not separately gate merged-only metric sample sizes."
+            ));
         }
         None => {
             notes.push("Every PR family whose first launch the family outcome ledger saw is in one arm. Families that launched before the ledger opened are not tracked.".into());
         }
     }
+    if windowed {
+        notes.push("Window bounds filter families by their first launch (`opened_at`) on the half-open interval [since, until); each matched family is counted whole up to its merge.".into());
+    }
     notes.extend([
         "Per-driver rows group families by the driver of the family's first launched execution; later executions in the family may have run on another driver.".into(),
-        "First-attempt CI is the first terminal CI result on the first head published after the family's first launch. Unobserved families are left out of the rate, with the denominator shown.".into(),
-        "Revisions and post-merge follow-ups are counted over merged families. Review batches are pre-merge batches started; findings sum accepted automated review verdicts before the merge (all verdicts for an open PR). Both are per family, merged or not.".into(),
+        "First-attempt CI is the first terminal CI result on the first head published after the family's first launch. Unobserved families are left out of the rate, with the denominator shown. CI-fix loops count launched CI-fix revisions and `ci_remediation` executions per family, merged or not.".into(),
+        "Revisions per family, review batches and review findings are over every family, merged or not. Revisions per merged PR, post-merge follow-ups and median time to merge (first launch to merge) are over merged families only.".into(),
         "Tokens per merged family average only merged families whose every run, up to the merge, was measured, with the excluded count reported; unmeasured runs are never priced as zero. Post-merge reviews run after the merge and are not in this figure: read them with `boss cost rows`.".into(),
     ]);
     notes
@@ -221,10 +394,10 @@ mod tests {
     }
 
     /// A merged family that recorded `arms` at its launches, with one run.
-    fn family(arms: &[Option<&str>]) -> FamilyOutcomeRecord {
+    fn family(arms: &[RecordedLaunchArm]) -> FamilyOutcomeRecord {
         FamilyOutcomeRecord::builder()
             .family_root("root")
-            .launch_arms(arms.iter().map(|arm| arm.map(str::to_owned)).collect())
+            .launch_arms(arms.to_vec())
             .merged(true)
             .revisions(0)
             .review_batches(0)
@@ -232,6 +405,10 @@ mod tests {
             .followups(0)
             .runs(vec![run(Some(100))])
             .build()
+    }
+
+    fn arm_val(name: &str) -> RecordedLaunchArm {
+        RecordedLaunchArm::Arm(name.to_owned())
     }
 
     fn arm<'a>(outcomes: &'a ExperimentOutcomes, name: &str) -> &'a ArmOutcomes {
@@ -243,15 +420,23 @@ mod tests {
         let outcomes = build_experiment_outcomes(
             Some("alpha"),
             &[
-                family(&[Some("treatment")]),
-                family(&[Some("treatment"), Some("treatment"), Some("treatment")]),
-                family(&[Some("control"), Some("control")]),
+                family(&[arm_val("treatment")]),
+                family(&[arm_val("treatment"), arm_val("treatment"), arm_val("treatment")]),
+                family(&[arm_val("control"), arm_val("control")]),
             ],
         );
         assert_eq!(outcomes.experiment.as_deref(), Some("alpha"));
         assert_eq!(arm(&outcomes, "treatment").outcomes.families, 2);
         assert_eq!(arm(&outcomes, "control").outcomes.families, 1);
-        assert_eq!((outcomes.mixed_families, outcomes.stopped_families), (0, 0));
+        assert_eq!(
+            (
+                outcomes.mixed_families,
+                outcomes.stopped_families,
+                outcomes.not_enrolled_families,
+                outcomes.not_recorded_families,
+            ),
+            (0, 0, 0, 0)
+        );
     }
 
     #[test]
@@ -261,17 +446,49 @@ mod tests {
         assert_eq!(names, ["treatment", "control"]);
         let treatment = &arm(&outcomes, "treatment").outcomes;
         assert_eq!(treatment.families, 0);
+        assert_eq!(treatment.merge_rate, None);
         assert_eq!(treatment.first_attempt_ci_pass_rate, None);
+        assert_eq!(treatment.ci_fix_loops_per_family, None);
+        assert_eq!(treatment.median_ci_fix_loops_per_family, None);
+        assert_eq!(treatment.median_time_to_merge_secs, None);
+        assert_eq!(treatment.revisions_per_family, None);
+        assert_eq!(treatment.revisions_per_merged_pr, None);
         assert_eq!(treatment.tokens_per_merged_family, None);
         assert!(arm(&outcomes, "treatment").by_driver.is_empty());
+        assert!(!outcomes.comparable);
+        assert_eq!(outcomes.min_comparable_families, MIN_COMPARABLE_FAMILIES_PER_ARM);
+        assert_eq!(
+            outcomes.not_comparable_reason.as_deref(),
+            Some("treatment has 0 families and control has 0 families; need 15 per arm")
+        );
+        assert!(outcomes.deltas.is_none());
     }
 
     #[test]
-    fn a_family_that_never_recorded_the_experiment_is_not_counted_anywhere() {
-        let outcomes = build_experiment_outcomes(Some("alpha"), &[family(&[None]), family(&[None, None]), family(&[])]);
+    fn not_enrolled_and_not_recorded_families_are_counted_distinctly() {
+        let outcomes = build_experiment_outcomes(
+            Some("alpha"),
+            &[
+                // Every launch recorded a valid arm set without the experiment.
+                family(&[RecordedLaunchArm::NotEnrolled]),
+                family(&[RecordedLaunchArm::NotEnrolled, RecordedLaunchArm::NotEnrolled]),
+                // Missing/unreadable launch data (or mixed not_enrolled + not_recorded, or no launches).
+                family(&[RecordedLaunchArm::NotRecorded]),
+                family(&[RecordedLaunchArm::NotEnrolled, RecordedLaunchArm::NotRecorded]),
+                family(&[]),
+            ],
+        );
         assert_eq!(arm(&outcomes, "treatment").outcomes.families, 0);
         assert_eq!(arm(&outcomes, "control").outcomes.families, 0);
-        assert_eq!((outcomes.mixed_families, outcomes.stopped_families), (0, 0));
+        assert_eq!(
+            (
+                outcomes.mixed_families,
+                outcomes.stopped_families,
+                outcomes.not_enrolled_families,
+                outcomes.not_recorded_families,
+            ),
+            (0, 0, 2, 3)
+        );
     }
 
     #[test]
@@ -280,16 +497,18 @@ mod tests {
             Some("alpha"),
             &[
                 // The other arm at a later launch.
-                family(&[Some("treatment"), Some("control")]),
+                family(&[arm_val("treatment"), arm_val("control")]),
                 // A launch that recorded nothing for the experiment, before and after.
-                family(&[None, Some("treatment")]),
-                family(&[Some("control"), None]),
+                family(&[RecordedLaunchArm::NotEnrolled, arm_val("treatment")]),
+                family(&[arm_val("control"), RecordedLaunchArm::NotRecorded]),
                 // An arm this build cannot compare.
-                family(&[Some("holdout")]),
-                family(&[Some("control")]),
+                family(&[arm_val("holdout")]),
+                family(&[arm_val("control")]),
             ],
         );
         assert_eq!(outcomes.mixed_families, 4);
+        assert_eq!(outcomes.not_enrolled_families, 0);
+        assert_eq!(outcomes.not_recorded_families, 0);
         assert_eq!(arm(&outcomes, "treatment").outcomes.families, 0);
         assert_eq!(arm(&outcomes, "control").outcomes.families, 1);
     }
@@ -299,10 +518,10 @@ mod tests {
         let outcomes = build_experiment_outcomes(
             Some("alpha"),
             &[
-                family(&[Some("treatment"), Some("stopped")]),
-                family(&[Some("stopped")]),
-                family(&[Some("control"), Some("stopped"), Some("control")]),
-                family(&[Some("treatment")]),
+                family(&[arm_val("treatment"), arm_val("stopped")]),
+                family(&[arm_val("stopped")]),
+                family(&[arm_val("control"), arm_val("stopped"), arm_val("control")]),
+                family(&[arm_val("treatment")]),
             ],
         );
         assert_eq!(outcomes.stopped_families, 3);
@@ -317,21 +536,32 @@ mod tests {
             None,
             &[
                 family(&[]),
-                family(&[Some("treatment"), Some("control")]),
-                family(&[Some("stopped")]),
+                family(&[arm_val("treatment"), arm_val("control")]),
+                family(&[arm_val("stopped")]),
             ],
         );
         assert_eq!(outcomes.experiment, None);
         assert_eq!(outcomes.arms.len(), 1);
         assert_eq!(outcomes.arms[0].arm, ALL_FAMILIES_ARM);
         assert_eq!(outcomes.arms[0].outcomes.families, 3);
-        assert_eq!((outcomes.mixed_families, outcomes.stopped_families), (0, 0));
+        assert_eq!(
+            (
+                outcomes.mixed_families,
+                outcomes.stopped_families,
+                outcomes.not_enrolled_families,
+                outcomes.not_recorded_families,
+            ),
+            (0, 0, 0, 0)
+        );
+        assert!(!outcomes.comparable);
+        assert_eq!(outcomes.not_comparable_reason, None);
+        assert!(outcomes.deltas.is_none());
     }
 
     #[test]
     fn families_split_by_the_driver_of_their_first_launch() {
         let on = |driver: Option<&str>, tokens| {
-            let mut record = family(&[Some("treatment")]);
+            let mut record = family(&[arm_val("treatment")]);
             record.first_driver = driver.map(str::to_owned);
             record.runs = vec![run(Some(tokens))];
             record
@@ -372,32 +602,48 @@ mod tests {
 
     #[test]
     fn rates_divide_by_their_own_denominators() {
-        let mut open = family(&[Some("treatment")]);
+        let mut open = family(&[arm_val("treatment")]);
         open.merged = false;
         open.runs = vec![];
         open.review_batches = 3;
         open.findings = 4;
         open.first_ci = Some(false);
-        open.revisions = 9; // not counted: the family has not merged
-        let mut merged = family(&[Some("treatment")]);
+        open.ci_fix_loops = 4;
+        open.revisions = 9; // counted in all-families revisions, not merged-only revisions
+        let mut merged = family(&[arm_val("treatment")]);
         merged.revisions = 2;
+        merged.ci_fix_loops = 1;
         merged.review_batches = 1;
         merged.findings = 2;
         merged.followups = 3;
         merged.first_ci = Some(true);
-        let mut unobserved = family(&[Some("treatment")]);
+        merged.opened_at_epoch_s = Some(100);
+        merged.merged_at_epoch_s = Some(700);
+        let mut unobserved = family(&[arm_val("treatment")]);
         unobserved.followups = 1;
+        unobserved.ci_fix_loops = 0;
+        unobserved.opened_at_epoch_s = Some(200);
+        unobserved.merged_at_epoch_s = Some(500);
         let outcomes = build_experiment_outcomes(Some("alpha"), &[open, merged, unobserved]);
         let treatment = &arm(&outcomes, "treatment").outcomes;
         assert_eq!(treatment.families, 3);
         assert_eq!(treatment.merged_families, 2);
+        assert_eq!(treatment.merge_rate, Some(2.0 / 3.0));
         // CI: two observed, one pass; the unobserved family is not in the rate.
         assert_eq!(
             (treatment.ci_observed_families, treatment.first_attempt_ci_passes),
             (2, 1)
         );
         assert_eq!(treatment.first_attempt_ci_pass_rate, Some(0.5));
-        // Revisions and follow-ups: over merged families only.
+        // CI-fix loops: over every family (open + merged): [4, 1, 0] -> sum 5, mean 5/3, median 1.0.
+        assert_eq!(treatment.ci_fix_loops, 5);
+        assert_eq!(treatment.ci_fix_loops_per_family, Some(5.0 / 3.0));
+        assert_eq!(treatment.median_ci_fix_loops_per_family, Some(1.0));
+        // Median time to merge: over merged families with valid durations [600, 300] -> 450.0.
+        assert_eq!(treatment.median_time_to_merge_secs, Some(450.0));
+        // All-families revisions vs merged-only revisions stay distinct.
+        assert_eq!(treatment.revisions, 11);
+        assert_eq!(treatment.revisions_per_family, Some(11.0 / 3.0));
         assert_eq!(treatment.revisions_before_merge, 2);
         assert_eq!(treatment.revisions_per_merged_pr, Some(1.0));
         assert_eq!(treatment.post_merge_followups, 4);
@@ -408,9 +654,188 @@ mod tests {
     }
 
     #[test]
+    fn median_time_to_merge_handles_odd_even_zero_and_skips_missing_or_negative_durations() {
+        let timed = |opened: Option<i64>, merged_at: Option<i64>, merged: bool| {
+            let mut record = family(&[arm_val("treatment")]);
+            record.opened_at_epoch_s = opened;
+            record.merged_at_epoch_s = merged_at;
+            record.merged = merged;
+            record
+        };
+        // Odd count (3 valid): 0, 120, 600 -> median 120.0. Open and negative-skew are excluded.
+        let outcomes = build_experiment_outcomes(
+            Some("alpha"),
+            &[
+                timed(Some(100), Some(100), true),  // 0s (valid)
+                timed(Some(100), Some(700), true),  // 600s
+                timed(Some(100), Some(220), true),  // 120s
+                timed(Some(500), Some(100), true),  // negative skew (ignored)
+                timed(None, Some(500), true),       // missing opened_at (ignored)
+                timed(Some(100), Some(900), false), // open (ignored)
+            ],
+        );
+        assert_eq!(
+            arm(&outcomes, "treatment").outcomes.median_time_to_merge_secs,
+            Some(120.0)
+        );
+
+        // Even count (2 valid): 100, 300 -> median 200.0.
+        let outcomes = build_experiment_outcomes(
+            Some("alpha"),
+            &[timed(Some(10), Some(110), true), timed(Some(10), Some(310), true)],
+        );
+        assert_eq!(
+            arm(&outcomes, "treatment").outcomes.median_time_to_merge_secs,
+            Some(200.0)
+        );
+
+        // No valid durations -> None.
+        let outcomes = build_experiment_outcomes(Some("alpha"), &[timed(Some(500), Some(100), true)]);
+        assert_eq!(arm(&outcomes, "treatment").outcomes.median_time_to_merge_secs, None);
+    }
+
+    #[test]
+    fn ci_fix_loops_median_handles_even_count() {
+        let with_loops = |loops: u64| {
+            let mut record = family(&[arm_val("control")]);
+            record.ci_fix_loops = loops;
+            record
+        };
+        let outcomes = build_experiment_outcomes(
+            Some("alpha"),
+            &[with_loops(0), with_loops(1), with_loops(4), with_loops(9)],
+        );
+        let control = &arm(&outcomes, "control").outcomes;
+        assert_eq!(control.ci_fix_loops, 14);
+        assert_eq!(control.ci_fix_loops_per_family, Some(3.5));
+        assert_eq!(control.median_ci_fix_loops_per_family, Some(2.5));
+    }
+
+    #[test]
+    fn not_comparable_reasons_name_the_short_arm_and_omit_deltas() {
+        let min = MIN_COMPARABLE_FAMILIES_PER_ARM as usize;
+        // Only treatment short (2 vs 15).
+        let mut records: Vec<_> = (0..2).map(|_| family(&[arm_val("treatment")])).collect();
+        records.extend((0..min).map(|_| family(&[arm_val("control")])));
+        let outcomes = build_experiment_outcomes(Some("alpha"), &records);
+        assert!(!outcomes.comparable);
+        assert_eq!(
+            outcomes.not_comparable_reason.as_deref(),
+            Some(format!("treatment has 2 families; need {min}").as_str())
+        );
+        assert!(outcomes.deltas.is_none());
+
+        // Only control short (15 vs 1).
+        let mut records: Vec<_> = (0..min).map(|_| family(&[arm_val("treatment")])).collect();
+        records.push(family(&[arm_val("control")]));
+        let outcomes = build_experiment_outcomes(Some("alpha"), &records);
+        assert!(!outcomes.comparable);
+        assert_eq!(
+            outcomes.not_comparable_reason.as_deref(),
+            Some(format!("control has 1 family; need {min}").as_str())
+        );
+        assert!(outcomes.deltas.is_none());
+
+        // Both short (14 vs 14, just below threshold).
+        let mut records: Vec<_> = (0..min - 1).map(|_| family(&[arm_val("treatment")])).collect();
+        records.extend((0..min - 1).map(|_| family(&[arm_val("control")])));
+        let outcomes = build_experiment_outcomes(Some("alpha"), &records);
+        assert!(!outcomes.comparable);
+        assert_eq!(
+            outcomes.not_comparable_reason.as_deref(),
+            Some(
+                format!(
+                    "treatment has {} families and control has {} families; need {min} per arm",
+                    min - 1,
+                    min - 1
+                )
+                .as_str()
+            )
+        );
+        assert!(outcomes.deltas.is_none());
+    }
+
+    #[test]
+    fn comparable_experiment_emits_treatment_minus_control_deltas_for_every_metric() {
+        let min = MIN_COMPARABLE_FAMILIES_PER_ARM as usize;
+        let mut records = Vec::new();
+        for i in 0..min {
+            let mut treated = family(&[arm_val("treatment")]);
+            treated.merged = i < 12; // 12/15 = 0.8
+            treated.opened_at_epoch_s = Some(1_000);
+            treated.merged_at_epoch_s = treated.merged.then_some(1_600); // 600s
+            treated.first_ci = Some(i < 9); // 9/15 = 0.6
+            treated.ci_fix_loops = 1; // mean 1.0, median 1.0
+            treated.revisions = if treated.merged { 1 } else { 4 }; // merged: 12/12 = 1.0; all: 24/15 = 1.6
+            treated.review_batches = 2; // 2.0/PR
+            treated.findings = 3; // 3.0/PR
+            treated.followups = 1; // 1.0/merged PR
+            treated.runs = if treated.merged { vec![run(Some(500))] } else { vec![] }; // 500 tokens/merged
+            records.push(treated);
+
+            let mut control = family(&[arm_val("control")]);
+            control.merged = i < 9; // 9/15 = 0.6
+            control.opened_at_epoch_s = Some(1_000);
+            control.merged_at_epoch_s = control.merged.then_some(2_000); // 1000s
+            control.first_ci = Some(i < 6); // 6/15 = 0.4
+            control.ci_fix_loops = 3; // mean 3.0, median 3.0
+            control.revisions = 2; // merged: 2.0; all: 2.0
+            control.review_batches = 3; // 3.0/PR
+            control.findings = 5; // 5.0/PR
+            control.followups = 2; // 2.0/merged PR
+            control.runs = if control.merged { vec![run(Some(800))] } else { vec![] }; // 800 tokens/merged
+            records.push(control);
+        }
+
+        let outcomes = build_experiment_outcomes_in_window(Some("alpha"), &records, Some(100), Some(5_000));
+        assert!(outcomes.comparable);
+        assert_eq!(outcomes.not_comparable_reason, None);
+        assert_eq!(outcomes.since_epoch_s, Some(100));
+        assert_eq!(outcomes.until_epoch_s, Some(5_000));
+        let deltas = outcomes.deltas.expect("deltas emitted when comparable");
+        let approx = |actual: Option<f64>, expected: f64| {
+            let value = actual.expect("expected Some delta");
+            assert!((value - expected).abs() < 1e-9, "expected {expected}, got {value}");
+        };
+        approx(deltas.merge_rate, 0.2);
+        approx(deltas.first_attempt_ci_pass_rate, 0.2);
+        approx(deltas.ci_fix_loops_per_family, -2.0);
+        approx(deltas.median_ci_fix_loops_per_family, -2.0);
+        approx(deltas.median_time_to_merge_secs, -400.0);
+        approx(deltas.revisions_per_family, -0.4);
+        approx(deltas.revisions_per_merged_pr, -1.0);
+        approx(deltas.review_batches_per_pr, -1.0);
+        approx(deltas.review_findings_per_pr, -2.0);
+        approx(deltas.post_merge_followups_per_merged_pr, -1.0);
+        approx(deltas.tokens_per_merged_family, -300.0);
+    }
+
+    #[test]
+    fn comparable_delta_is_none_for_individual_metrics_missing_a_denominator() {
+        let min = MIN_COMPARABLE_FAMILIES_PER_ARM as usize;
+        let mut records = Vec::new();
+        for _ in 0..min {
+            let mut treated = family(&[arm_val("treatment")]);
+            treated.merged = false; // no merged families in treatment
+            treated.runs = vec![];
+            records.push(treated);
+            records.push(family(&[arm_val("control")]));
+        }
+        let outcomes = build_experiment_outcomes(Some("alpha"), &records);
+        assert!(outcomes.comparable);
+        let deltas = outcomes.deltas.expect("deltas struct emitted when comparable");
+        assert_eq!(deltas.merge_rate, Some(-1.0));
+        assert_eq!(deltas.first_attempt_ci_pass_rate, None);
+        assert_eq!(deltas.revisions_per_merged_pr, None);
+        assert_eq!(deltas.median_time_to_merge_secs, None);
+        assert_eq!(deltas.tokens_per_merged_family, None);
+        assert_eq!(deltas.revisions_per_family, Some(0.0));
+    }
+
+    #[test]
     fn an_unmeasured_family_is_counted_and_does_not_hide_the_measured_ones() {
         let with_tokens = |tokens: Option<i64>| {
-            let mut record = family(&[Some("control")]);
+            let mut record = family(&[arm_val("control")]);
             record.runs = vec![run(Some(100)), run(tokens)];
             record
         };
@@ -427,7 +852,7 @@ mod tests {
 
     #[test]
     fn a_merged_family_with_no_recorded_run_is_unmeasured_not_zero_tokens() {
-        let mut record = family(&[Some("control")]);
+        let mut record = family(&[arm_val("control")]);
         record.runs = vec![];
         let outcomes = build_experiment_outcomes(Some("alpha"), &[record]);
         let control = &arm(&outcomes, "control").outcomes;
@@ -437,7 +862,7 @@ mod tests {
 
     #[test]
     fn an_open_family_costs_nothing_to_the_token_figure() {
-        let mut open = family(&[Some("control")]);
+        let mut open = family(&[arm_val("control")]);
         open.merged = false;
         open.runs = vec![run(None)];
         let outcomes = build_experiment_outcomes(Some("alpha"), &[open]);
