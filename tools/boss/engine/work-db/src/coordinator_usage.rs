@@ -1514,6 +1514,7 @@ fn map_usage_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
         first_call_cache_write_tokens: None,
         peak_context_tokens: None,
         compactions: None,
+        tool_calls_json: None,
         execution_started_at_epoch_s: Some(session_started_at),
         execution_finished_at_epoch_s: is_completed.then_some(session_last_event_at),
         execution_pr_url: None,

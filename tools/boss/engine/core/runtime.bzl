@@ -141,6 +141,7 @@ def runtime_libraries():
             "//tools/boss/engine/attachments",
             "//tools/boss/engine/automation-schedule",
             "//tools/boss/engine/ci-log-reader",
+            "//tools/boss/engine/codex-rollout",
             "//tools/boss/engine/codex-rollout-retention",
             "//tools/boss/engine/comment-classifier",
             "//tools/boss/engine/completion",

@@ -209,7 +209,8 @@ const USAGE_RUN_COLUMNS: &str = "
     wr.compactions,
     we.experiment_arms,
     (SELECT role FROM pr_review_batch_members WHERE execution_id = we.id),
-    we.owner_task_id
+    we.owner_task_id,
+    wr.tool_calls_json
 ";
 
 fn map_usage_run_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
@@ -250,6 +251,7 @@ fn map_usage_run_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
         first_call_cache_write_tokens: row.get(29)?,
         peak_context_tokens: row.get(30)?,
         compactions: row.get(31)?,
+        tool_calls_json: row.get(35)?,
         experiment_arms: row.get(32)?,
         review_member_role: row.get(33)?,
         owning_task_id: row.get(34)?,
@@ -1746,6 +1748,32 @@ mod tests {
                 .unwrap_or_else(|| panic!("a {driver} run"));
             assert!(run.first_call_context_tokens.is_some() && run.peak_context_tokens.is_some());
             assert_eq!((run.first_call_cache_write_tokens, run.compactions), (None, None));
+            assert_eq!(
+                run.tool_calls, None,
+                "{driver} runs must keep tool_calls NULL in the seed fixture"
+            );
+        }
+
+        // Tool-call classes: 17 Claude and Codex worker runs record them;
+        // Grok, Antigravity, pre-capture, zero, synthetic, unmeasured, and
+        // coordinator rows stay NULL.
+        let tools = &report.overall_tool_calls;
+        assert_eq!(tools.runs_with_tool_calls, 17);
+        assert!(tools.shell_classes_approximate);
+        assert_eq!(tools.poll.calls, 11);
+        assert_eq!(tools.wait.calls, 4);
+        assert_eq!(tools.ci_watch.calls, 2);
+        assert_eq!(
+            (tools.runs_with_poll_yield, tools.poll_requested_yield_ms),
+            (3, 330_000)
+        );
+        assert_eq!((tools.runs_with_poll_wall_gap, tools.poll_wall_gap_ms), (3, 130_900));
+        for coord_exec in report
+            .taskless
+            .iter()
+            .filter(|execution| execution.kind == boss_protocol::COORDINATOR_USAGE_KIND)
+        {
+            assert_eq!(coord_exec.tool_calls.runs_with_tool_calls, 0);
         }
 
         // A recent window: the chain root whose own run is 40 days old is

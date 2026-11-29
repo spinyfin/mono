@@ -16,14 +16,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use boss_protocol::{
     COORDINATOR_USAGE_KIND, CallStats, CostBucket, CostMeasurement, ExecutionUsageNode, ModelUsage, RunCoverage,
-    RunUsageRow, SpendClass, TaskUsageNode, TokenUsageRowsReport, UsageCaveatCount, UsageCoverage, UsageDimension,
-    UsageDimensionValue, UsageDimensionValues, UsageFilter, UsageGroup, UsageGroupKey, UsageNote,
+    RunUsageRow, SpendClass, TaskUsageNode, TokenUsageRowsReport, ToolCallStats, UsageCaveatCount, UsageCoverage,
+    UsageDimension, UsageDimensionValue, UsageDimensionValues, UsageFilter, UsageGroup, UsageGroupKey, UsageNote,
     coordinator_session_label,
 };
 
 use crate::classify::{ClassifyContext, RunFacts, UsdEstimator, classify, dimension_value, finalize_kept};
 use crate::classify::{known_total, model_label, token_classes};
-use crate::fold::{CallFold, RunFold, UsdOutcome};
+use crate::fold::{CallFold, RunFold, ToolCallFold, UsdOutcome};
 use crate::record::{UsageRunRecord, UsageTaskRecord, UsageWindowRecords};
 
 /// The most runs one reply carries. Past it the most recent runs are kept
@@ -173,6 +173,7 @@ pub fn build_usage_rows_report(
     // 4. Totals, coverage, notes.
     let overall = measure(&kept);
     let overall_calls = call_stats(&kept);
+    let overall_tool_calls = tool_call_stats(&kept);
     let coordinator_measurement = coordinator_measure(&kept);
     let gaps = pricing_gaps(&kept);
     let mut coverage = coverage(query, &kept, &gaps, want_usd);
@@ -210,6 +211,7 @@ pub fn build_usage_rows_report(
         .generated_at_epoch_s(query.generated_at_epoch_s)
         .overall(overall)
         .overall_calls(overall_calls)
+        .overall_tool_calls(overall_tool_calls)
         .run_cap(query.run_cap)
         .since_epoch_s(query.since_epoch_s)
         .spans_capture_boundary(query.since_epoch_s < query.capture_start_epoch_s)
@@ -239,6 +241,14 @@ fn call_stats(runs: &[&RunFacts<'_>]) -> CallStats {
     let mut fold = CallFold::default();
     for facts in runs {
         fold.add(&facts.calls());
+    }
+    fold.finish()
+}
+
+fn tool_call_stats(runs: &[&RunFacts<'_>]) -> ToolCallStats {
+    let mut fold = ToolCallFold::default();
+    for facts in runs {
+        fold.add(facts.tool_calls.as_ref());
     }
     fold.finish()
 }
@@ -457,12 +467,14 @@ fn build_groups(
             });
             let measurement = measure(&members);
             let calls = call_stats(&members);
+            let tool_calls = tool_call_stats(&members);
             let coordinator_measurement = coordinator_measure(&members);
             if dims.len() > 1 {
                 UsageGroup::builder()
                     .key(key.clone())
                     .measurement(measurement)
                     .calls(calls)
+                    .tool_calls(tool_calls)
                     .subgroups(build_groups(ctx, &members, &dims[1..], &key))
                     .maybe_coordinator_measurement(coordinator_measurement)
                     .build()
@@ -472,6 +484,7 @@ fn build_groups(
                     .key(key)
                     .measurement(measurement)
                     .calls(calls)
+                    .tool_calls(tool_calls)
                     .tasks(tasks)
                     .taskless(taskless)
                     .maybe_coordinator_measurement(coordinator_measurement)
@@ -511,12 +524,14 @@ fn build_tree(ctx: &TreeCtx<'_>, runs: &[&RunFacts<'_>]) -> (Vec<TaskUsageNode>,
         let chain_runs: Vec<&RunFacts<'_>> = member_ids.iter().flat_map(|id| by_task[id].iter().copied()).collect();
         let inclusive = measure(&chain_runs);
         let inclusive_calls = call_stats(&chain_runs);
+        let inclusive_tool_calls = tool_call_stats(&chain_runs);
         if ctx.roll_up {
             let root_record = ctx.tasks[root_id];
             let own: &[&RunFacts<'_>] = by_task.get(root_id).map(Vec::as_slice).unwrap_or(&[]);
             let mut node = task_node(ctx, root_record, own);
             node.inclusive = Some(inclusive);
             node.inclusive_calls = Some(inclusive_calls);
+            node.inclusive_tool_calls = Some(inclusive_tool_calls);
             let mut revisions: Vec<(i64, TaskUsageNode)> = member_ids
                 .iter()
                 .filter(|id| **id != root_id)
@@ -539,6 +554,7 @@ fn build_tree(ctx: &TreeCtx<'_>, runs: &[&RunFacts<'_>]) -> (Vec<TaskUsageNode>,
                 if id == root_id {
                     node.inclusive = Some(inclusive.clone());
                     node.inclusive_calls = Some(inclusive_calls.clone());
+                    node.inclusive_tool_calls = Some(inclusive_tool_calls.clone());
                 }
                 top.push(node);
             }
@@ -558,6 +574,7 @@ fn task_node(ctx: &TreeCtx<'_>, task: &UsageTaskRecord, runs: &[&RunFacts<'_>]) 
         .chain_root_id(ctx.root_of(task))
         .direct(measure(runs))
         .calls(call_stats(runs))
+        .tool_calls(tool_call_stats(runs))
         .is_chain_root(ctx.root_of(task) == task.task_id)
         .kind(&task.kind)
         .name(&task.name)
@@ -602,6 +619,7 @@ fn execution_nodes(runs: &[&RunFacts<'_>]) -> Vec<ExecutionUsageNode> {
                 .kind(&rec.execution_kind)
                 .measurement(measure(&members))
                 .calls(call_stats(&members))
+                .tool_calls(tool_call_stats(&members))
                 .spend_class(first.spend_class)
                 .status(&rec.execution_status)
                 .runs(members.iter().map(|facts| run_row(facts)).collect())
@@ -666,5 +684,6 @@ fn run_row(facts: &RunFacts<'_>) -> RunUsageRow {
         .maybe_usage_unavailable(rec.usage_unavailable.clone())
         .maybe_estimated_usd(estimated_usd)
         .maybe_unpriceable_cause(unpriceable_cause)
+        .maybe_tool_calls(facts.tool_calls.clone())
         .build()
 }

@@ -89,6 +89,10 @@ pub struct UsageRunRecord {
     /// `work_runs.compactions`: context compactions the transcript records.
     /// `None` is "not exposed", never a recorded zero.
     pub compactions: Option<i64>,
+    /// `work_runs.tool_calls_json`: serialized `boss_protocol::RunToolCalls`
+    /// JSON captured from Claude transcripts and Codex rollouts. `None` where
+    /// unavailable (Grok, Antigravity, pre-migration runs, coordinator slices).
+    pub tool_calls_json: Option<String>,
     pub execution_started_at_epoch_s: Option<i64>,
     pub execution_finished_at_epoch_s: Option<i64>,
     pub execution_pr_url: Option<String>,

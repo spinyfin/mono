@@ -3,6 +3,9 @@ use super::*;
 /// Migration id for [`migrate_run_context_shape`].
 pub(super) const RUN_CONTEXT_SHAPE_MIGRATION_ID: &str = "20261127_2052_run_context_shape";
 
+/// Migration id for [`migrate_run_tool_classes`].
+pub(super) const RUN_TOOL_CLASSES_MIGRATION_ID: &str = "20261128_2019_run_tool_classes";
+
 /// Adds the nullable per-run context-shape columns. NULL means the driver's
 /// transcript did not expose the figure, so existing rows stay NULL: nothing
 /// is backfilled, and an old run is never presented as having zero compactions.
@@ -16,6 +19,16 @@ pub(super) fn migrate_run_context_shape(conn: &Connection) -> Result<()> {
         if !crate::schema_init::table_has_column(conn, "work_runs", column)? {
             conn.execute_batch(&format!("ALTER TABLE work_runs ADD COLUMN {column} INTEGER"))?;
         }
+    }
+    Ok(())
+}
+
+/// Adds the nullable `work_runs.tool_calls_json` column storing per-run
+/// tool-call class counts, first-written result byte lengths, and poll timing
+/// sums. Existing rows stay NULL (never backfilled or coalesced to zero).
+pub(super) fn migrate_run_tool_classes(conn: &Connection) -> Result<()> {
+    if !crate::schema_init::table_has_column(conn, "work_runs", "tool_calls_json")? {
+        conn.execute_batch("ALTER TABLE work_runs ADD COLUMN tool_calls_json TEXT")?;
     }
     Ok(())
 }
@@ -370,6 +383,7 @@ impl WorkDb {
             || snapshot.first_call_cache_write_tokens.is_some()
             || snapshot.peak_context_tokens.is_some()
             || snapshot.compactions.is_some();
+        let assign_tool_calls = snapshot.full_replacement || snapshot.tool_calls_json.is_some();
         let updated = conn.execute(
             "UPDATE work_runs
              SET usage_unavailable = CASE
@@ -413,7 +427,8 @@ impl WorkDb {
                  first_call_context_tokens = CASE WHEN ?20 = 1 THEN ?16 ELSE first_call_context_tokens END,
                  first_call_cache_write_tokens = CASE WHEN ?20 = 1 THEN ?17 ELSE first_call_cache_write_tokens END,
                  peak_context_tokens = CASE WHEN ?20 = 1 THEN ?18 ELSE peak_context_tokens END,
-                 compactions = CASE WHEN ?20 = 1 THEN ?19 ELSE compactions END
+                 compactions = CASE WHEN ?20 = 1 THEN ?19 ELSE compactions END,
+                 tool_calls_json = CASE WHEN ?22 = 1 THEN ?21 ELSE tool_calls_json END
              WHERE id = ?1",
             params![
                 run_id,
@@ -436,6 +451,8 @@ impl WorkDb {
                 snapshot.peak_context_tokens,
                 snapshot.compactions,
                 assign_context_shape,
+                snapshot.tool_calls_json,
+                assign_tool_calls,
             ],
         )?;
         Ok(updated > 0 || attempt_updated > 0)

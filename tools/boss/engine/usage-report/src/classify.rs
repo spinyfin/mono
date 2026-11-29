@@ -7,7 +7,7 @@
 
 use boss_protocol::{
     COORDINATOR_USAGE_KIND, DRIVER_SLUG_AGY, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DriverSource,
-    ExecutionKind, InputConvention, RunCoverage, SpendClass, TokenClasses, UsageCaveat, UsageDimension,
+    ExecutionKind, InputConvention, RunCoverage, RunToolCalls, SpendClass, TokenClasses, UsageCaveat, UsageDimension,
 };
 
 pub(crate) use crate::fold::UsdOutcome;
@@ -135,6 +135,7 @@ pub(crate) struct RunFacts<'a> {
     pub caveats: Vec<UsageCaveat>,
     pub task: Option<&'a UsageTaskRecord>,
     pub driver: Option<&'a str>,
+    pub tool_calls: Option<RunToolCalls>,
 }
 
 impl RunFacts<'_> {
@@ -190,6 +191,7 @@ pub(crate) fn classify<'a>(rec: &'a UsageRunRecord, task: Option<&'a UsageTaskRe
         .experiment_arms
         .as_deref()
         .and_then(|s| boss_feature_flags::ExperimentArmSet::decode(s).ok());
+    let tool_calls = rec.tool_calls_json.as_deref().and_then(RunToolCalls::decode_json);
     RunFacts::builder()
         .experiment_arm(arms.as_ref().map_or_else(|| "not_recorded".to_owned(), |a| a.encode()))
         .maybe_experiment_arms(arms)
@@ -205,6 +207,7 @@ pub(crate) fn classify<'a>(rec: &'a UsageRunRecord, task: Option<&'a UsageTaskRe
         .usd(UsdOutcome::NotRequested)
         .maybe_task(task)
         .maybe_driver(driver)
+        .maybe_tool_calls(tool_calls)
         .build()
 }
 

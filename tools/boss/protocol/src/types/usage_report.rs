@@ -341,6 +341,270 @@ pub struct CallStats {
     pub runs_compacted: u32,
 }
 
+/// Coarse class of a worker tool call, used to track read/search/edit/build/poll/wait
+/// activity across runs. Structured provider tool names map directly; shell commands
+/// are assigned by an approximate pattern table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCallClass {
+    FileRead,
+    Search,
+    Edit,
+    BuildOrTest,
+    Poll,
+    Wait,
+    CiWatch,
+    Other,
+}
+
+impl ToolCallClass {
+    pub const ALL: [ToolCallClass; 8] = [
+        Self::FileRead,
+        Self::Search,
+        Self::Edit,
+        Self::BuildOrTest,
+        Self::Poll,
+        Self::Wait,
+        Self::CiWatch,
+        Self::Other,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FileRead => "file_read",
+            Self::Search => "search",
+            Self::Edit => "edit",
+            Self::BuildOrTest => "build_or_test",
+            Self::Poll => "poll",
+            Self::Wait => "wait",
+            Self::CiWatch => "ci_watch",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl fmt::Display for ToolCallClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Call count and first-written result size for one [`ToolCallClass`] on a single run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallClassSummary {
+    /// Tool calls classified into this class during the run.
+    #[serde(default)]
+    pub calls: i64,
+    /// UTF-8 bytes of this class's tool results when first written into the
+    /// transcript (distinct from tokens carried across later rounds).
+    #[serde(default)]
+    pub result_bytes: i64,
+}
+
+/// Per-run tool-call counts by class, first-written result sizes, and poll
+/// yield / wall-clock gap sums. Stored as compact JSON in
+/// `work_runs.tool_calls_json` (NULL when unavailable, never coalesced to zero).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+pub struct RunToolCalls {
+    #[serde(default)]
+    #[builder(default)]
+    pub build_or_test: ToolCallClassSummary,
+    #[serde(default)]
+    #[builder(default)]
+    pub ci_watch: ToolCallClassSummary,
+    #[serde(default)]
+    #[builder(default)]
+    pub edit: ToolCallClassSummary,
+    #[serde(default)]
+    #[builder(default)]
+    pub file_read: ToolCallClassSummary,
+    #[serde(default)]
+    #[builder(default)]
+    pub other: ToolCallClassSummary,
+    #[serde(default)]
+    #[builder(default)]
+    pub poll: ToolCallClassSummary,
+    #[serde(default)]
+    #[builder(default)]
+    pub search: ToolCallClassSummary,
+    /// `true` when at least one shell command in this run was classified via
+    /// the approximate shell pattern table.
+    #[serde(default)]
+    #[builder(default)]
+    pub shell_classes_approximate: bool,
+    #[serde(default)]
+    #[builder(default)]
+    pub wait: ToolCallClassSummary,
+    /// Sum of requested poll yield durations (`yield_time_ms` / timeout) across
+    /// polls in this run that specified one. `None` when no poll reported a
+    /// requested yield.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_requested_yield_ms: Option<i64>,
+    /// Sum of wall-clock durations across polls in this run whose elapsed time
+    /// between call and result was observable. `None` when none was observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_wall_gap_ms: Option<i64>,
+}
+
+impl RunToolCalls {
+    pub fn class(&self, class: ToolCallClass) -> ToolCallClassSummary {
+        match class {
+            ToolCallClass::FileRead => self.file_read,
+            ToolCallClass::Search => self.search,
+            ToolCallClass::Edit => self.edit,
+            ToolCallClass::BuildOrTest => self.build_or_test,
+            ToolCallClass::Poll => self.poll,
+            ToolCallClass::Wait => self.wait,
+            ToolCallClass::CiWatch => self.ci_watch,
+            ToolCallClass::Other => self.other,
+        }
+    }
+
+    pub fn class_mut(&mut self, class: ToolCallClass) -> &mut ToolCallClassSummary {
+        match class {
+            ToolCallClass::FileRead => &mut self.file_read,
+            ToolCallClass::Search => &mut self.search,
+            ToolCallClass::Edit => &mut self.edit,
+            ToolCallClass::BuildOrTest => &mut self.build_or_test,
+            ToolCallClass::Poll => &mut self.poll,
+            ToolCallClass::Wait => &mut self.wait,
+            ToolCallClass::CiWatch => &mut self.ci_watch,
+            ToolCallClass::Other => &mut self.other,
+        }
+    }
+
+    pub fn total_calls(&self) -> i64 {
+        ToolCallClass::ALL
+            .into_iter()
+            .fold(0_i64, |sum, class| sum.saturating_add(self.class(class).calls))
+    }
+
+    pub fn total_result_bytes(&self) -> i64 {
+        ToolCallClass::ALL
+            .into_iter()
+            .fold(0_i64, |sum, class| sum.saturating_add(self.class(class).result_bytes))
+    }
+
+    /// Encode this summary as compact JSON for `work_runs.tool_calls_json`.
+    pub fn encode_json(&self) -> String {
+        serde_json::to_string(self).expect("RunToolCalls serializes")
+    }
+
+    /// Decode a stored `work_runs.tool_calls_json` string; malformed payloads
+    /// return `None` rather than inventing zeros.
+    pub fn decode_json(json: &str) -> Option<Self> {
+        serde_json::from_str(json).ok()
+    }
+}
+
+/// Engine-computed totals and per-run averages for one [`ToolCallClass`] over
+/// the runs that recorded tool calls.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct ToolCallClassAverage {
+    #[serde(default)]
+    pub calls: i64,
+    #[serde(default)]
+    pub result_bytes: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls_per_run: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_bytes_per_run: Option<f64>,
+}
+
+/// Engine-computed per-run tool-call averages for one set of runs (overall, a
+/// group, a task, or an execution).
+///
+/// Averages divide only by the runs that recorded the metric (`runs_with_*`),
+/// never folding NULL runs in as zero, and return `None` when no run
+/// contributes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, bon::Builder)]
+pub struct ToolCallStats {
+    #[serde(default)]
+    #[builder(default)]
+    pub build_or_test: ToolCallClassAverage,
+    #[serde(default)]
+    #[builder(default)]
+    pub ci_watch: ToolCallClassAverage,
+    #[serde(default)]
+    #[builder(default)]
+    pub edit: ToolCallClassAverage,
+    #[serde(default)]
+    #[builder(default)]
+    pub file_read: ToolCallClassAverage,
+    #[serde(default)]
+    #[builder(default)]
+    pub other: ToolCallClassAverage,
+    #[serde(default)]
+    #[builder(default)]
+    pub poll: ToolCallClassAverage,
+    /// Sum of `poll_requested_yield_ms` over `runs_with_poll_yield`.
+    #[serde(default)]
+    #[builder(default)]
+    pub poll_requested_yield_ms: i64,
+    /// Sum of `poll_wall_gap_ms` over `runs_with_poll_wall_gap`.
+    #[serde(default)]
+    #[builder(default)]
+    pub poll_wall_gap_ms: i64,
+    /// Runs that recorded a non-null `poll_requested_yield_ms`.
+    #[serde(default)]
+    #[builder(default)]
+    pub runs_with_poll_yield: u32,
+    /// Runs that recorded a non-null `poll_wall_gap_ms`.
+    #[serde(default)]
+    #[builder(default)]
+    pub runs_with_poll_wall_gap: u32,
+    /// Runs that recorded a tool-call summary; denominator for class averages.
+    #[serde(default)]
+    #[builder(default)]
+    pub runs_with_tool_calls: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub search: ToolCallClassAverage,
+    /// `true` when any contributing run classified shell commands with the
+    /// approximate pattern table.
+    #[serde(default)]
+    #[builder(default)]
+    pub shell_classes_approximate: bool,
+    /// Total tool calls across every class over `runs_with_tool_calls`.
+    #[serde(default)]
+    #[builder(default)]
+    pub total_calls: i64,
+    /// Total first-written result bytes across every class over `runs_with_tool_calls`.
+    #[serde(default)]
+    #[builder(default)]
+    pub total_result_bytes: i64,
+    #[serde(default)]
+    #[builder(default)]
+    pub wait: ToolCallClassAverage,
+    /// `total_calls / runs_with_tool_calls`; `None` when no run recorded tool calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls_per_run: Option<f64>,
+    /// `poll_requested_yield_ms / runs_with_poll_yield`; `None` when none recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_requested_yield_ms_per_run: Option<f64>,
+    /// `poll_wall_gap_ms / runs_with_poll_wall_gap`; `None` when none recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_wall_gap_ms_per_run: Option<f64>,
+    /// `total_result_bytes / runs_with_tool_calls`; `None` when no run recorded tool calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_bytes_per_run: Option<f64>,
+}
+
+impl ToolCallStats {
+    pub fn class(&self, class: ToolCallClass) -> ToolCallClassAverage {
+        match class {
+            ToolCallClass::FileRead => self.file_read,
+            ToolCallClass::Search => self.search,
+            ToolCallClass::Edit => self.edit,
+            ToolCallClass::BuildOrTest => self.build_or_test,
+            ToolCallClass::Poll => self.poll,
+            ToolCallClass::Wait => self.wait,
+            ToolCallClass::CiWatch => self.ci_watch,
+            ToolCallClass::Other => self.other,
+        }
+    }
+}
+
 /// One `work_runs` row.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
@@ -395,6 +659,11 @@ pub struct RunUsageRow {
     /// Why no USD estimate exists for this run, when one was requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unpriceable_cause: Option<String>,
+    /// Per-class tool-call counts, first-written result sizes, and poll
+    /// timing sums. `None` where the driver's transcript carries no captured
+    /// tool calls or for runs predating the capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<RunToolCalls>,
 }
 
 /// One `work_executions` row with its runs.
@@ -418,6 +687,10 @@ pub struct ExecutionUsageNode {
     #[serde(default)]
     #[builder(default)]
     pub calls: CallStats,
+    /// Per-run tool-call class averages over the same runs as `measurement`.
+    #[serde(default)]
+    #[builder(default)]
+    pub tool_calls: ToolCallStats,
     #[serde(default)]
     #[builder(default)]
     pub runs: Vec<RunUsageRow>,
@@ -445,6 +718,10 @@ pub struct TaskUsageNode {
     #[serde(default)]
     #[builder(default)]
     pub calls: CallStats,
+    /// Per-run tool-call class averages over the same runs as `direct`.
+    #[serde(default)]
+    #[builder(default)]
+    pub tool_calls: ToolCallStats,
     pub is_chain_root: bool,
     pub kind: String,
     pub name: String,
@@ -474,6 +751,9 @@ pub struct TaskUsageNode {
     /// Chain roots only: call statistics over the same runs as `inclusive`.
     #[serde(default)]
     pub inclusive_calls: Option<CallStats>,
+    /// Chain roots only: tool-call class averages over the same runs as `inclusive`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inclusive_tool_calls: Option<ToolCallStats>,
     pub pr_url: Option<String>,
     pub project_id: Option<String>,
     /// The task's *current* reasoning setting; historical values are not recorded.
@@ -504,6 +784,10 @@ pub struct UsageGroup {
     #[serde(default)]
     #[builder(default)]
     pub calls: CallStats,
+    /// Per-run tool-call class averages over the same runs as `measurement`.
+    #[serde(default)]
+    #[builder(default)]
+    pub tool_calls: ToolCallStats,
     /// Next grouping level; empty at the leaf level.
     #[serde(default)]
     #[builder(default)]
@@ -613,6 +897,10 @@ pub struct TokenUsageRowsReport {
     #[serde(default)]
     #[builder(default)]
     pub overall_calls: CallStats,
+    /// Per-run tool-call class averages over the same runs as `overall`.
+    #[serde(default)]
+    #[builder(default)]
+    pub overall_tool_calls: ToolCallStats,
     /// The engine's cap on runs in one reply.
     pub run_cap: u32,
     pub since_epoch_s: i64,

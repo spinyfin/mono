@@ -169,9 +169,34 @@ pub fn parse_cell_output(text: &str) -> Option<CellOutput> {
 
 /// Whether `line` is the harness's `Wall time N seconds` header line.
 fn is_wall_time_line(line: &str) -> bool {
-    line.strip_prefix(WALL_TIME_PREFIX)
-        .and_then(|rest| rest.strip_suffix(WALL_TIME_SUFFIX))
-        .is_some_and(|seconds| seconds.parse::<f64>().is_ok())
+    parse_wall_time_ms(line).is_some()
+}
+
+fn parse_wall_time_ms(line: &str) -> Option<i64> {
+    let seconds = line
+        .strip_prefix(WALL_TIME_PREFIX)?
+        .strip_suffix(WALL_TIME_SUFFIX)?
+        .parse::<f64>()
+        .ok()?;
+    if !seconds.is_finite() || seconds < 0.0 {
+        return None;
+    }
+    Some((seconds * 1_000.0).round() as i64)
+}
+
+/// Elapsed milliseconds from the cell harness's `Wall time N seconds` header
+/// line, when `text` is a recognised cell-harness output envelope. Returns
+/// `None` for non-envelope tool outputs so ordinary stdout cannot masquerade
+/// as a harness wall time.
+pub fn cell_output_wall_time_ms(text: &str) -> Option<i64> {
+    let mut lines = text.lines();
+    let header = lines.next()?.trim_end();
+    let wall_ms = parse_wall_time_ms(lines.next()?.trim_end())?;
+    let is_envelope_header = header == COMPLETED_HEADER
+        || header
+            .strip_prefix(YIELD_HEADER_PREFIX)
+            .is_some_and(|cell_id| !cell_id.trim().is_empty());
+    is_envelope_header.then_some(wall_ms)
 }
 
 /// Whether a completed cell's forwarded payload is a harness chunk that
@@ -507,6 +532,27 @@ pub fn commands_from_cell_script(source: &str) -> Vec<String> {
         }
     }
     commands
+}
+
+/// Whether `source` contains a call to `name(` outside strings, comments, and
+/// regex literals.
+pub fn script_calls_tool(source: &str, name: &str) -> bool {
+    find_js_call(source, name).is_some()
+}
+
+/// The literal `yield_time_ms` passed to a `write_stdin({...})` call inside a
+/// cell script, even when sibling properties (such as `session_id: r.session_id`)
+/// are dynamic JavaScript expressions.
+pub fn write_stdin_yield_time_ms_from_script(source: &str) -> Option<i64> {
+    for (at, needle_len) in js_call_sites(source, &["write_stdin"]) {
+        let after = source.get(at + needle_len..).unwrap_or("");
+        if let Some(object) = balanced_object_literal(after)
+            && let Some(yield_ms) = object_literal_nonnegative_i64_field(object, "yield_time_ms")
+        {
+            return Some(yield_ms);
+        }
+    }
+    None
 }
 
 /// The shell-session id a `write_stdin` cell script polls, when the argument
@@ -926,6 +972,146 @@ fn object_literal_string_field(object: &str, field: &str) -> Option<String> {
         other => Some(coerce_command_to_string(other)),
     }
     .filter(|text| !text.is_empty())
+}
+
+/// A non-negative integer field at the top level of a JS object literal, even
+/// when sibling properties hold dynamic expressions (such as
+/// `{"session_id":r.session_id,"yield_time_ms":30000}`).
+fn object_literal_nonnegative_i64_field(object: &str, field: &str) -> Option<i64> {
+    if let Some(parsed) = cell_object::parse_literal_object(object)
+        && let Some(value) = parsed.get(field)
+    {
+        return value
+            .as_i64()
+            .filter(|n| *n >= 0)
+            .or_else(|| value.as_u64().and_then(|n| i64::try_from(n).ok()));
+    }
+    scan_top_level_object_nonnegative_i64(object, field)
+}
+
+fn scan_top_level_object_nonnegative_i64(object: &str, field: &str) -> Option<i64> {
+    let inner = object.trim().strip_prefix('{')?.strip_suffix('}')?;
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut expecting_key = true;
+
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        // Skip JS comments.
+        if bytes[i] == b'/' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+        }
+        if depth == 0 && expecting_key {
+            let key = if bytes[i] == b'"' || bytes[i] == b'\'' {
+                let quote = bytes[i];
+                let start = i + 1;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        break;
+                    }
+                    i += 1;
+                }
+                let key = inner.get(start..i)?;
+                i = (i + 1).min(bytes.len());
+                Some(key)
+            } else if bytes[i].is_ascii_alphabetic() || matches!(bytes[i], b'_' | b'$') {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'$')) {
+                    i += 1;
+                }
+                inner.get(start..i)
+            } else {
+                None
+            };
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b':' {
+                i += 1;
+                expecting_key = false;
+                if key == Some(field) {
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    let num_start = i;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    if i > num_start {
+                        let after_num = inner[i..].trim_start();
+                        if after_num.is_empty()
+                            || after_num.starts_with(',')
+                            || after_num.starts_with("//")
+                            || after_num.starts_with("/*")
+                        {
+                            return inner[num_start..i].parse::<i64>().ok();
+                        }
+                    }
+                }
+                continue;
+            }
+            expecting_key = false;
+            if i >= bytes.len() {
+                break;
+            }
+        }
+        match bytes[i] {
+            b'"' | b'\'' | b'`' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'{' | b'[' | b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' | b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b',' if depth == 0 => {
+                expecting_key = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 /// Take the balanced `{…}` object literal at the start of `source` (after
@@ -1565,5 +1751,70 @@ mod tests {
             &json!({"chunk_id":"d0540d","session_id":8467,"output":"tick"})
         ));
         assert!(!value_reports_exit_code(&json!({"type":"output_text","text":"done"})));
+    }
+
+    #[test]
+    fn write_stdin_yield_time_ms_handles_dynamic_sibling_fields() {
+        // Verbatim shape from p4_longrun's continuation poll cell: `r.session_id`
+        // prevents full JSON parsing, so `yield_time_ms` must still be recovered.
+        let p4_poll = concat!(
+            "const r = load(\"run\");\n",
+            r#"const p = await tools.write_stdin({"session_id":r.session_id,"chars":"","yield_time_ms":30000,"max_output_tokens":2000});"#,
+        );
+        assert_eq!(write_stdin_yield_time_ms_from_script(p4_poll), Some(30_000));
+        assert_eq!(
+            write_stdin_yield_time_ms_from_script(
+                r#"await tools.write_stdin({session_id: r.id, chars: '', yield_time_ms: 60000});"#
+            ),
+            Some(60_000)
+        );
+        // Nested objects and dynamic expressions are not mistaken for top-level literal yields.
+        assert_eq!(
+            write_stdin_yield_time_ms_from_script(
+                r#"await tools.write_stdin({meta: {yield_time_ms: 999}, session_id: 1});"#
+            ),
+            None
+        );
+        assert_eq!(
+            write_stdin_yield_time_ms_from_script(r#"await tools.write_stdin({session_id: 1, yield_time_ms: ms});"#),
+            None
+        );
+        assert_eq!(
+            write_stdin_yield_time_ms_from_script(
+                r#"await tools.write_stdin({session_id: 1, yield_time_ms: 30000 + 5000});"#
+            ),
+            None
+        );
+        // Shorthand properties at the end of an object literal must not panic
+        // and must report an unknown yield.
+        assert_eq!(
+            write_stdin_yield_time_ms_from_script("await tools.write_stdin({session_id});"),
+            None
+        );
+        assert_eq!(
+            write_stdin_yield_time_ms_from_script("await tools.write_stdin({session_id: 1, yield_time_ms});"),
+            None
+        );
+        assert_eq!(
+            write_stdin_yield_time_ms_from_script("await tools.write_stdin({session_id   });"),
+            None
+        );
+        assert_eq!(
+            write_stdin_yield_time_ms_from_script("await tools.write_stdin({session_id: 1, yield_time_ms   });"),
+            None
+        );
+    }
+
+    #[test]
+    fn cell_output_wall_time_ms_reads_harness_envelopes_only() {
+        assert_eq!(
+            cell_output_wall_time_ms("Script completed\nWall time 17.4 seconds\nOutput:\n{}"),
+            Some(17_400)
+        );
+        assert_eq!(
+            cell_output_wall_time_ms("Script running with cell ID 1\nWall time 11.1 seconds\nOutput:\n"),
+            Some(11_100)
+        );
+        assert_eq!(cell_output_wall_time_ms("Wall time 5.0 seconds\nplain stdout"), None);
     }
 }

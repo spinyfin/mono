@@ -135,6 +135,10 @@ pub struct RunCostSnapshot {
     /// Provider usage objects, keyed by provider and transcript/message identity.
     /// Preserve missing fields and provider-specific categories verbatim.
     pub provider_usage_json: Option<String>,
+    /// Serialized `boss_protocol::RunToolCalls` JSON capturing per-class tool
+    /// call counts, first-written result byte sizes, and poll yield / wall-clock
+    /// gaps. `None` where the driver's transcript does not expose tool calls.
+    pub tool_calls_json: Option<String>,
 }
 
 /// Per-execution outcome of the startup probe.
