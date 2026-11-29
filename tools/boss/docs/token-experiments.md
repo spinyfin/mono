@@ -250,7 +250,7 @@ A routed `small` or `medium` launch records `investigation_routing` as its `mode
 
 The three routing experiments are independent: each has its own flag and split, they hold no lane, and their populations do not overlap, so the "at most four at once" rule below counts them as one.
 
-To run any of them, switch its key on (a half-and-half split starts), switch `<key>_ab_split` off to treat every family, and switch the key off to stop. To read them once the usage dimension lands: `boss cost rows --experiment <key> --group-by experiment_arm,model` with `--filter pipeline_stage=review_supervisor`, `--filter pipeline_stage=ci_fix_revision`, or `--filter task_kind=investigation,design`.
+To run any of them, switch its key on (a half-and-half split starts), switch `<key>_ab_split` off to treat every family, and switch the key off to stop. To read them: `boss cost rows --experiment <key> --group-by experiment_arm,model` with `--filter pipeline_stage=review_supervisor`, `--filter pipeline_stage=ci_fix_revision`, or `--filter task_kind=investigation,design`.
 
 ## Rules for every experiment
 
