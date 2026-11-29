@@ -3,7 +3,7 @@
 //!
 //! `bossctl agents launch` and a card moved to Doing are the same request:
 //! start this item now. Both create or reuse the item's execution through
-//! [`ExecutionCoordinator::request_execution_via_db`] and hand it to
+//! the work database and hand the execution to
 //! [`ExecutionCoordinator::claim_forced_dispatch`], which bypasses the focus
 //! set and the interactive concurrency cap and grows the execution's home
 //! pool up to its hard cap. They differ in what they wait for and in what
@@ -125,8 +125,8 @@ impl std::fmt::Display for ForcedDispatchRefusal {
 impl std::error::Error for ForcedDispatchRefusal {}
 
 /// A `ready` execution holding everything a forced dispatch takes before it
-/// spawns: the in-flight reservation, the per-repo lease permit and a worker
-/// slot. Dropping it releases the permit and the reservation; the slot is
+/// spawns: the in-flight reservation and a worker slot. CLI launches also
+/// hold the per-repo lease permit; board launches wait for it after admission. Dropping it releases the permit and the reservation; the slot is
 /// returned by [`ExecutionCoordinator::finish_forced_dispatch`].
 struct ForcedDispatchClaim {
     execution: WorkExecution,
@@ -147,8 +147,10 @@ pub struct BoardLaunchOutcome {
 }
 
 impl ExecutionCoordinator {
-    fn record_live_board_launch(&self, work_item_id: &str) {
-        if let Err(err) = self.work_db.record_explicit_launch(work_item_id) {
+    fn record_live_board_launch(&self, mut input: RequestExecutionInput, execution_id: &str) {
+        input.force = true;
+        let work_item_id = input.work_item_id.clone();
+        if let Err(err) = self.work_db.commit_board_launch(input, execution_id) {
             tracing::warn!(%work_item_id, ?err, "failed to record launch intent for an active worker");
         }
     }
@@ -201,25 +203,33 @@ impl ExecutionCoordinator {
     /// On admission, `try_reserve` precedes the first `.await` (`claim_worker_force`);
     /// the operator-answer first poll of [`Self::launch_answered_work`] depends on it.
     pub async fn force_dispatch(self: &Arc<Self>, execution_id: &str, admission: DispatchAdmission) -> Result<String> {
-        let claim = self.claim_forced_dispatch(execution_id, admission).await?;
+        let claim = self.claim_forced_dispatch(execution_id, admission, false).await?;
         self.finish_forced_dispatch(claim, admission).await
     }
 
-    /// The decision half of a forced dispatch: everything that can refuse it
-    /// before a cube lease is taken. Successful claims reserve before yielding.
+    /// Admit a forced dispatch before taking a cube lease. Board callers own
+    /// the durable claim already and defer transient setup waits until spawn;
+    /// CLI callers take their claim and lease permit here.
     async fn claim_forced_dispatch(
         self: &Arc<Self>,
         execution_id: &str,
         admission: DispatchAdmission,
+        board_launch: bool,
     ) -> Result<ForcedDispatchClaim> {
-        if let Some(reason) = self.dispatch_preflight_block_reason() {
+        if !board_launch && let Some(reason) = self.dispatch_preflight_block_reason() {
             return Err(ForcedDispatchRefusal::DispatchUnavailable(reason).into());
         }
         let execution = self
             .work_db
             .get_execution(execution_id)
             .with_context(|| format!("failed to look up execution {execution_id}"))?;
-        if execution.status != ExecutionStatus::Ready {
+        if board_launch && execution.status != ExecutionStatus::Claimed {
+            return Err(ForcedDispatchRefusal::ClaimRejected {
+                execution_id: execution_id.to_owned(),
+            }
+            .into());
+        }
+        if !board_launch && execution.status != ExecutionStatus::Ready {
             return Err(anyhow!(
                 "execution {execution_id} is in status {status:?}, not ready — cannot force-dispatch",
                 status = execution.status,
@@ -238,7 +248,11 @@ impl ExecutionCoordinator {
         }
         // Take the durable claim before the reservation. If the drain won,
         // it must remain free to reserve the item and finish its dispatch.
-        match self.work_db.claim_execution_for_dispatch(&execution.id) {
+        match if board_launch {
+            Ok(DispatchClaimOutcome::Won)
+        } else {
+            self.work_db.claim_execution_for_dispatch(&execution.id)
+        } {
             Ok(DispatchClaimOutcome::Won) => {}
             Ok(DispatchClaimOutcome::AlreadyHeld) => return Err(ForcedDispatchRefusal::AlreadyStarting.into()),
             Ok(DispatchClaimOutcome::Rejected) => {
@@ -265,7 +279,7 @@ impl ExecutionCoordinator {
         // would add timeouts rather than start sooner. A spoke lease the
         // host has not answered is a retry of a stored command, not a new
         // cube lease, and must not occupy that bound.
-        let lease_attempt = if self.spoke_lease_retry_skips_repo_bound(&execution) {
+        let lease_attempt = if board_launch || self.spoke_lease_retry_skips_repo_bound(&execution) {
             None
         } else {
             let Some(guard) = self
@@ -304,12 +318,23 @@ impl ExecutionCoordinator {
     /// running worker, or hand the slot back and record the failed start.
     async fn finish_forced_dispatch(
         self: &Arc<Self>,
-        claim: ForcedDispatchClaim,
+        mut claim: ForcedDispatchClaim,
         admission: DispatchAdmission,
     ) -> Result<String> {
         let execution = &claim.execution;
         let worker_id = &claim.worker_id;
         let mut spawn_claim = DrainDispatchClaim::already_held(Arc::clone(&self.work_db), execution.id.clone());
+        while self.dispatch_preflight_block_reason().is_some() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if claim._lease_attempt.is_none() && !self.spoke_lease_retry_skips_repo_bound(execution) {
+            claim._lease_attempt = Some(
+                self.repo_lease_limiter
+                    .begin(&execution.repo_remote_url, &execution.id)
+                    .await
+                    .with_kick(Arc::clone(self)),
+            );
+        }
         if let Err(err) = self.schedule_execution(execution, worker_id, admission).await {
             self.pool_for_execution(execution)
                 .release_worker_if_execution(worker_id, &execution.id, execution.preferred_workspace_id.as_deref())
@@ -330,11 +355,13 @@ impl ExecutionCoordinator {
     async fn force_dispatch_at_claim(
         self: &Arc<Self>,
         execution_id: &str,
+        mut input: RequestExecutionInput,
         admission: DispatchAdmission,
-    ) -> Result<String> {
-        let claim = self.claim_forced_dispatch(execution_id, admission).await?;
+    ) -> Result<()> {
+        let claim = self.claim_forced_dispatch(execution_id, admission, true).await?;
         // Persistence is part of admission, before the spawn is detached.
-        if let Err(err) = self.work_db.record_explicit_launch(&claim.execution.work_item_id) {
+        input.force = true;
+        if let Err(err) = self.work_db.commit_board_launch(input, &claim.execution.id) {
             let release = self.work_db.release_dispatch_claim(&claim.execution.id);
             self.pool_for_execution(&claim.execution)
                 .release_worker_if_execution(
@@ -343,10 +370,11 @@ impl ExecutionCoordinator {
                     claim.execution.preferred_workspace_id.as_deref(),
                 )
                 .await;
-            release?;
+            if let Err(cleanup_error) = release {
+                tracing::warn!(?cleanup_error, original_error = ?err, "failed to release refused board dispatch claim");
+            }
             return Err(err.context("failed to record board launch intent"));
         }
-        let worker_id = claim.worker_id.clone();
         let coordinator = Arc::clone(self);
         boss_task_scope::spawn(async move {
             let execution_id = claim.execution.id.clone();
@@ -368,20 +396,20 @@ impl ExecutionCoordinator {
                 ),
             }
         });
-        Ok(worker_id)
+        Ok(())
     }
 
     /// Start `input.work_item_id` now for a card the owner moved to Doing,
     /// the way `bossctl agents launch` starts it: the item's execution is
-    /// created or reused by the same request, claimed past the focus set and
+    /// prepared without clearing holds, claimed past the focus set and
     /// the interactive concurrency cap (growing its pool up to the hard cap),
     /// and the launch is recorded on the item so the review, CI-fix and
     /// merge-conflict work the engine mints for it stays admitted while focus
     /// mode excludes it.
     ///
     /// The gesture is not a pause override. While a pause holds this item the
-    /// request is refused before anything is written; the confirmed override
-    /// is [`Self::dispatch_with_pause_bypass`]. A `critical` item keeps the
+    /// request is refused before anything is written. A confirmed override
+    /// admits only the observed operator-pause generation. A `critical` item keeps the
     /// exemption the drain gives it from a default-scope operator pause.
     ///
     /// A refusal records no launch intent. A newly created execution is
@@ -391,13 +419,27 @@ impl ExecutionCoordinator {
     /// intent-write failure is logged without refusing the move.
     pub async fn launch_from_board_move(
         self: &Arc<Self>,
-        input: RequestExecutionInput,
+        mut input: RequestExecutionInput,
         live_states: Arc<dyn LiveWorkerLiveness>,
     ) -> Result<BoardLaunchOutcome> {
+        let confirmed_pause = if input.bypass_dispatch_pause {
+            let preview = self.evaluate_board_dispatch_admission(&input.work_item_id).await?;
+            let bypass =
+                pause_bypass_decision(&preview, input.observed_pause_since_epoch_s).map_err(anyhow::Error::msg)?;
+            if bypass {
+                preview.pause.paused_since_epoch_s
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let facts = self.work_db.dispatch_admission_facts(&input.work_item_id)?;
         let work_item_id = facts.resolved_work_item_id.clone();
+        input.work_item_id = work_item_id.clone();
         let critical_main = facts.targets_main_pool && facts.is_critical;
         if let Some(pause) = self.dispatch_pause()
+            && confirmed_pause != Some(pause.since_epoch_s)
             && !exempts_work(
                 pause.accepts_pause_bypass(),
                 facts.exempt_from_operator_pause,
@@ -415,7 +457,9 @@ impl ExecutionCoordinator {
             }
             .into());
         }
-        let admission = if critical_main {
+        let admission = if let Some(since_epoch_s) = confirmed_pause {
+            DispatchAdmission::BoardPauseOverride { since_epoch_s }
+        } else if critical_main {
             DispatchAdmission::Critical
         } else {
             DispatchAdmission::Queued
@@ -430,54 +474,79 @@ impl ExecutionCoordinator {
             .filter(|execution| !execution.status.is_terminal())
             .map(|execution| (execution.id, execution.status))
             .collect();
-        let execution = self.request_execution_via_db(input, live_states)?;
-        if execution.status != ExecutionStatus::Ready {
+        let mut stale = None;
+        let prepared = self.work_db.prepare_board_execution(input.clone(), |id| {
+            let live = live_states.is_run_live(id) || self.starting_worker_nonblocking(id);
+            if !live {
+                stale = Some(id.to_owned());
+            }
+            live
+        })?;
+        let execution = prepared.execution;
+        let claimed = prepared.claimed;
+        if let Some(stale) = stale {
+            self.release_abandoned_run(&stale);
+        }
+        if let Some(refusal) = prepared.allocation_refusal {
+            let err = anyhow::Error::new(refusal);
+            self.fail_execution_if_allocation_refused(&execution, &err).await;
+            return Err(err);
+        }
+        if !claimed
+            && matches!(
+                execution.status,
+                ExecutionStatus::Claimed | ExecutionStatus::Running | ExecutionStatus::WaitingHuman
+            )
+        {
             // The item already has a worker, or one being started: there is
             // no second worker to launch. The owner still asked for it by
             // name, so the launch is recorded.
-            self.record_live_board_launch(&work_item_id);
+            self.record_live_board_launch(input, &execution.id);
             return Ok(BoardLaunchOutcome {
                 execution,
                 launched: false,
             });
         }
-        match self.force_dispatch_at_claim(&execution.id, admission).await {
-            Ok(_worker_id) => Ok(BoardLaunchOutcome {
-                execution: self.work_db.get_execution(&execution.id).unwrap_or(execution),
-                launched: true,
-            }),
-            Err(err) => {
-                // A drain that claimed the row first is not a refusal: the
-                // item is being started, which is what was asked for.
-                let refreshed = self.work_db.get_execution(&execution.id).unwrap_or(execution);
-                let dispatching = matches!(
-                    refreshed.status,
-                    ExecutionStatus::Claimed | ExecutionStatus::Running | ExecutionStatus::WaitingHuman
-                ) || self.inflight_dispatches.try_is_execution_dispatching(&refreshed.id)
-                    == Some(true);
-                if dispatching
-                    || matches!(
-                        err.downcast_ref::<ForcedDispatchRefusal>(),
-                        Some(ForcedDispatchRefusal::AlreadyStarting)
-                    )
-                {
-                    self.record_live_board_launch(&work_item_id);
-                    return Ok(BoardLaunchOutcome {
-                        execution: refreshed,
-                        launched: false,
-                    });
+        match self.force_dispatch_at_claim(&execution.id, input, admission).await {
+            Ok(()) => {
+                if confirmed_pause.is_some() {
+                    self.dispatch_events
+                        .emit(
+                            DispatchEvent::new(Stage::DispatchPauseOverride, DispatchOutcome::Ok, &execution.id)
+                                .with_work_item(&work_item_id)
+                                .with_details(serde_json::json!({
+                                    "entry_point": "app_drag",
+                                    "paused_since_epoch_s": confirmed_pause,
+                                })),
+                        )
+                        .await;
                 }
+                Ok(BoardLaunchOutcome {
+                    execution: self.work_db.get_execution(&execution.id).unwrap_or(execution),
+                    launched: true,
+                })
+            }
+            Err(err) => {
+                if let Err(cleanup_error) = self.work_db.release_dispatch_claim(&execution.id) {
+                    tracing::warn!(?cleanup_error, original_error = ?err, "failed to release refused board claim");
+                }
+                let refreshed = self.work_db.get_execution(&execution.id).unwrap_or(execution);
                 if pre_existing.get(&refreshed.id) == Some(&ExecutionStatus::WaitingDependency) {
-                    self.work_db.restore_ready_to_waiting_dependency(&refreshed.id)?;
-                } else if !pre_existing.contains_key(&refreshed.id) && !refreshed.status.is_terminal() {
-                    self.work_db.cancel_execution_with(
+                    if let Err(cleanup_error) = self.work_db.restore_ready_to_waiting_dependency(&refreshed.id) {
+                        tracing::warn!(?cleanup_error, original_error = ?err, "failed to restore refused board execution");
+                    }
+                } else if !pre_existing.contains_key(&refreshed.id)
+                    && !refreshed.status.is_terminal()
+                    && let Err(cleanup_error) = self.work_db.cancel_execution_with(
                         &refreshed.id,
                         CancelExecutionOpts {
                             reason: Some(format!("start from the board refused: {err:#}")),
                             queued_only: true,
                             record_failure_reason: false,
                         },
-                    )?;
+                    )
+                {
+                    tracing::warn!(?cleanup_error, original_error = ?err, "failed to cancel refused board execution");
                 }
                 Err(err)
             }

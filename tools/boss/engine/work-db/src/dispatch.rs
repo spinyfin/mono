@@ -1,6 +1,15 @@
 use super::dispatch_admission::{delivered_or_completed, work_item_is_deliberately_parked};
 use super::*;
 
+/// Prepared board execution and its durable admission result. Allocation refusals
+/// retain their decision audit and row so the coordinator can report the failure.
+#[derive(Debug)]
+pub struct BoardExecutionPreparation {
+    pub execution: WorkExecution,
+    pub claimed: bool,
+    pub allocation_refusal: Option<DriverAllocationRefused>,
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Returns or creates a ready execution for `work_item_id`, applying any
@@ -69,6 +78,77 @@ impl WorkDb {
         let execution = request_execution_in_tx_with_live_check(&mut pending, &tx, input, is_live)?;
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(execution)
+    }
+
+    /// Prepare a board launch without acknowledging questions or clearing holds.
+    /// The durable claim prevents the drain from racing the subsequent admission.
+    pub fn prepare_board_execution<F: FnOnce(&str) -> bool>(
+        &self,
+        input: RequestExecutionInput,
+        is_live: F,
+    ) -> Result<BoardExecutionPreparation> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut pending = PendingEvents::new();
+        let actor = input
+            .audit_actor
+            .clone()
+            .unwrap_or_else(|| boss_protocol::LAST_STATUS_ACTOR_ENGINE.to_owned());
+        let operation = crate::task_status_audit::begin_operation_on(&tx)?;
+        let execution = request_execution_in_tx_body(&mut pending, &tx, input, is_live, &actor, true)?;
+        let mut allocation_refusal = None;
+        let claimed = if execution.status == ExecutionStatus::Ready {
+            match super::dispatch_claim::claim_execution_in_tx(&tx, &mut pending, &execution.id) {
+                Ok(DispatchClaimOutcome::Won) => true,
+                Ok(_) => false,
+                Err(err) => {
+                    let Some(refusal) = err.downcast_ref::<DriverAllocationRefused>() else {
+                        return Err(err);
+                    };
+                    allocation_refusal = Some(refusal.clone());
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        let execution = query_execution(&tx, &execution.id).require("execution", &execution.id)?;
+        operation.end()?;
+        commit_and_publish(tx, pending, &self.event_bus)?;
+        Ok(BoardExecutionPreparation {
+            execution,
+            claimed,
+            allocation_refusal,
+        })
+    }
+
+    /// Commit the accepted move and explicit-start effects together with launch
+    /// intent. A failed validation or intent write rolls every effect back.
+    pub fn commit_board_launch(&self, input: RequestExecutionInput, execution_id: &str) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut pending = PendingEvents::new();
+        let actor = input
+            .audit_actor
+            .as_deref()
+            .unwrap_or(boss_protocol::LAST_STATUS_ACTOR_ENGINE);
+        self.update_task_in_tx(
+            &tx,
+            &mut pending,
+            &input.work_item_id,
+            WorkItemPatch::builder().status("active").build(),
+            crate::task_status_audit::WriteAttribution {
+                actor,
+                provenance: input.audit_basis.as_deref(),
+            },
+        )?;
+        let execution = request_execution_in_tx_with_live_check(&mut pending, &tx, input, |_| true)?;
+        anyhow::ensure!(
+            execution.id == execution_id,
+            "board launch execution changed during admission"
+        );
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(())
     }
 
     /// Re-fire the automated review pipeline for `work_item_id`'s

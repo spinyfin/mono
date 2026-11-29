@@ -242,6 +242,19 @@ impl ExecutionCoordinator {
             .build())
     }
 
+    /// Preview a board launch, which bypasses focus and the interactive cap.
+    pub async fn evaluate_board_dispatch_admission(&self, work_item_id: &str) -> Result<DispatchAdmission> {
+        let mut admission = self.evaluate_dispatch_admission(work_item_id).await?;
+        admission.blockers.retain(|blocker| {
+            !matches!(
+                blocker.code.as_str(),
+                ADMISSION_BLOCKER_FOCUS_MODE | ADMISSION_BLOCKER_INTERACTIVE_CONCURRENCY_CAP
+            )
+        });
+        admission.would_dispatch = !Self::has_hard_blocker(&admission.blockers) && !admission.pause.active;
+        Ok(admission)
+    }
+
     fn has_hard_blocker(blockers: &[DispatchAdmissionBlocker]) -> bool {
         blockers
             .iter()
@@ -333,6 +346,17 @@ impl ExecutionCoordinator {
         input: RequestExecutionInput,
         live_states: Arc<dyn LiveWorkerLiveness>,
     ) -> Result<PauseBypassOutcome> {
+        if input.entry_point == Some(DispatchAdmissionEntryPoint::AppDrag) {
+            let preview = self.evaluate_board_dispatch_admission(&input.work_item_id).await?;
+            let bypassed =
+                pause_bypass_decision(&preview, input.observed_pause_since_epoch_s).map_err(anyhow::Error::msg)?;
+            let outcome = self.launch_from_board_move(input, live_states).await?;
+            return Ok(PauseBypassOutcome {
+                execution: outcome.execution,
+                claimed: outcome.launched,
+                bypassed_active_pause: bypassed && outcome.launched,
+            });
+        }
         let entry_point = input
             .entry_point
             .context("bypass_dispatch_pause requires entry_point")?;
@@ -493,7 +517,7 @@ impl ExecutionCoordinator {
     /// reservation table lock is held across DB calls elsewhere, so it must
     /// never block: a busy lock reads as "starting" (fail safe toward not
     /// abandoning the run).
-    fn starting_worker_nonblocking(&self, execution_id: &str) -> bool {
+    pub(super) fn starting_worker_nonblocking(&self, execution_id: &str) -> bool {
         self.inflight_dispatches
             .try_is_execution_dispatching(execution_id)
             .unwrap_or(true)

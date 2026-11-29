@@ -1,0 +1,48 @@
+//! Durable ready-to-claimed admission shared by queued and board launches.
+use super::*;
+
+pub(crate) fn claim_execution_in_tx(
+    conn: &Connection,
+    pending: &mut PendingEvents,
+    execution_id: &str,
+) -> Result<DispatchClaimOutcome> {
+    if let Some(execution) = query_execution(conn, execution_id)?
+        && execution.status == ExecutionStatus::Ready
+        && execution.kind == ExecutionKind::RevisionImplementation
+        && !super::revision_sequencing::queued_behind_conflict_fixes(conn, &execution.work_item_id)?.is_empty()
+        && let Some(demoted) = update_execution_status(conn, execution_id, ExecutionStatus::WaitingDependency)?
+    {
+        stage_execution_status_changed(pending, &demoted);
+        return Ok(DispatchClaimOutcome::Rejected);
+    }
+    let updated = conn.execute(
+        "UPDATE work_executions SET status = 'claimed' WHERE id = ?1 AND status = 'ready'",
+        [execution_id],
+    )?;
+    if updated > 0 {
+        // Queued executions may predate a driver being set to zero.
+        // An allocation error rolls back the claim instead of spawning
+        // on an excluded driver or leaving a stranded claimed row. The
+        // failed-decision audit is committed without the claim so the
+        // row stays `ready` and still names the launch exclusions.
+        match crate::driver_allocation::dispatch::refresh_execution_driver_decision_conn(conn, execution_id) {
+            Ok(_) => {}
+            Err(err) if err.downcast_ref::<crate::DriverAllocationRefused>().is_some() => {
+                conn.execute(
+                    "UPDATE work_executions SET status = 'ready' WHERE id = ?1 AND status = 'claimed'",
+                    [execution_id],
+                )?;
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    if updated > 0 {
+        return Ok(DispatchClaimOutcome::Won);
+    }
+    let execution = query_execution(conn, execution_id).require("execution", execution_id)?;
+    Ok(match execution.status {
+        ExecutionStatus::Claimed => DispatchClaimOutcome::AlreadyHeld,
+        _ => DispatchClaimOutcome::Rejected,
+    })
+}

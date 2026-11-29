@@ -106,8 +106,8 @@ async fn pause_bypass_recheck_refusal_reverts_status_and_answers_work_item_refus
         "re-check refusal must leave the card at its previous status, not stranded in active"
     );
     assert_eq!(
-        last_status_actor, "engine",
-        "the engine-initiated status revert must stamp last_status_actor=engine, not human"
+        last_status_actor, "human",
+        "refusal before admission must preserve the original status author"
     );
 
     let executions = server_state

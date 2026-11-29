@@ -994,6 +994,16 @@ impl ExecutionCoordinator {
         };
         match admission {
             DispatchAdmission::OperatorForced => None,
+            DispatchAdmission::BoardPauseOverride { since_epoch_s } => {
+                if pause.accepts_pause_bypass() && pause.since_epoch_s == since_epoch_s {
+                    None
+                } else {
+                    hold(format!(
+                        "dispatch pause changed since board confirmation: {}",
+                        pause.reason
+                    ))
+                }
+            }
             DispatchAdmission::BreakerRecoveryProbe => {
                 if pause.origin != DispatchPauseOrigin::Breaker {
                     return hold(format!(

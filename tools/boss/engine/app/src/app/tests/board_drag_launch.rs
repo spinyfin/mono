@@ -412,7 +412,20 @@ fn assert_refused(response: FrontendEvent, task_id: &str) -> String {
 fn assert_nothing_left_behind(state: &ServerState, seeded: &Seeded) {
     let task = current_task(state, &seeded.task.id);
     assert_eq!(task.status, TaskStatus::Blocked, "the refused move must be reverted");
-    assert_eq!(task.blocked_reason.as_deref(), Some("worker_failed"));
+    assert_eq!(task.blocked_reason, seeded.task.blocked_reason);
+    assert_eq!(task.deferred, seeded.task.deferred);
+    assert_eq!(task.dispatch_failed_reason, seeded.task.dispatch_failed_reason);
+    let withdrawn: i64 = state
+        .work_db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM operator_questions WHERE work_item_id = ?1 AND status = ?2",
+            rusqlite::params![seeded.task.id, "withdrawn"],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(withdrawn, 0, "a refused move must preserve open questions");
     let left: Vec<_> = executions(state, &seeded.task.id)
         .into_iter()
         .filter(|execution| !execution.status.is_terminal())
@@ -774,3 +787,6 @@ async fn a_racing_worker_keeps_the_move_when_intent_cannot_be_written() {
         ExecutionStatus::Running
     );
 }
+
+#[path = "board_drag_admission.rs"]
+mod admission;

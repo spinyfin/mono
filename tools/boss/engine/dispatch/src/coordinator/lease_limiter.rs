@@ -41,6 +41,7 @@ struct RepoState {
 
 struct Inner {
     max: usize,
+    released: tokio::sync::Notify,
     state: Mutex<State>,
 }
 
@@ -68,6 +69,7 @@ impl Inner {
         if entry.in_flight == 0 {
             state.repos.remove(&repo);
         }
+        self.released.notify_waiters();
         denied
     }
 }
@@ -96,6 +98,7 @@ impl RepoLeaseLimiter {
         Self {
             inner: Arc::new(Inner {
                 max: max.max(1),
+                released: tokio::sync::Notify::new(),
                 state: Mutex::new(State::default()),
             }),
         }
@@ -133,6 +136,19 @@ impl RepoLeaseLimiter {
             token,
             kick: None,
         })
+    }
+
+    /// Wait for a permit after an explicit board launch has claimed its slot.
+    pub(super) async fn begin(&self, repo: &str, execution_id: &str) -> LeaseAttemptGuard {
+        loop {
+            let released = self.inner.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            if let Some(guard) = self.try_begin(repo, execution_id) {
+                return guard;
+            }
+            released.await;
+        }
     }
 
     /// Release the permit held for `execution_id` (a no-op when none is

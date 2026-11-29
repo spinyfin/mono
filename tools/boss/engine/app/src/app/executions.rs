@@ -247,7 +247,7 @@ pub(super) async fn handle_evaluate_dispatch_admission(ctx: Dispatch, req: Front
     };
     match server_state
         .execution_coordinator
-        .evaluate_dispatch_admission(&work_item_id)
+        .evaluate_board_dispatch_admission(&work_item_id)
         .await
     {
         Ok(admission) => {

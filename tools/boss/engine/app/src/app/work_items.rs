@@ -837,7 +837,7 @@ pub(super) async fn handle_move_work_item_on_board(ctx: Dispatch, req: FrontendR
                 let admission = match ctx
                     .server_state
                     .execution_coordinator
-                    .evaluate_dispatch_admission(&id)
+                    .evaluate_board_dispatch_admission(&id)
                     .await
                 {
                     Ok(admission) => admission,
@@ -1081,6 +1081,80 @@ pub(super) async fn apply_work_item_patch_from(
                 return;
             }
         };
+        // Admit before changing status: that write withdraws open questions and
+        // clears CI holds, which a refused drag must leave untouched.
+        let board_launch = if board_gesture && intends_active_transition && !is_human_driven {
+            if let Err(err) = work_db.precheck_board_task_patch(&id, patch.clone(), actor) {
+                let refusal = BoardRefusal::from_update_error(&work_db, &id, &err);
+                send_refusal(&sink, &request_id, true, &id, refusal);
+                return;
+            }
+            let start_basis = resolve_write_basis(
+                &server_state,
+                peer_pid,
+                &session_id,
+                &request_id,
+                "board_drop:request_execution",
+            )
+            .await;
+            let input = RequestExecutionInput::builder()
+                .work_item_id(id.clone())
+                .explicit_start(true)
+                .bypass_dispatch_pause(pause_bypass.is_some())
+                .entry_point(DispatchAdmissionEntryPoint::AppDrag)
+                .maybe_observed_pause_since_epoch_s(pause_bypass.and_then(|b| b.observed_pause_since_epoch_s))
+                .audit_actor(actor)
+                .audit_basis(start_basis)
+                .build();
+            match server_state
+                .execution_coordinator
+                .launch_from_board_move(input, server_state.live_worker_states.clone())
+                .await
+            {
+                Ok(outcome) => Some(outcome),
+                Err(err) => {
+                    server_state
+                        .dispatch_events
+                        .emit(
+                            boss_dispatch_events::DispatchEvent::new(
+                                boss_dispatch_events::Stage::StatusTransition,
+                                boss_dispatch_events::Outcome::Skipped,
+                                &id,
+                            )
+                            .with_work_item(&id)
+                            .with_details(serde_json::json!({
+                                "from_status": previous_task_status,
+                                "to_status": previous_task_status,
+                                "did_dispatch": false,
+                                "reason_if_skipped": format!("{err:#}"),
+                                "dispatched_execution_id": null,
+                                "status_reverted": true,
+                                "dispatch_pause_hold": null,
+                            })),
+                        )
+                        .await;
+
+                    let refusal = board_dispatch_refusal(
+                        &server_state,
+                        &work_db,
+                        &id,
+                        &err,
+                        if pause_bypass.is_some() {
+                            BoardRefusalCode::PauseOverrideRefused
+                        } else {
+                            BoardRefusalCode::DispatchRefused
+                        },
+                        previous_task_status.clone(),
+                        true,
+                    )
+                    .await;
+                    send_refusal(&sink, &request_id, true, &id, refusal);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         // An un-park reports the rows it released, so the reconciliation
         // sequence's background steps can be scheduled from them below.
         let unparking = patch.parked == Some(false);
@@ -1231,6 +1305,11 @@ pub(super) async fn apply_work_item_patch_from(
                                     .to_owned(),
                             ),
                         )
+                    } else if let Some(outcome) = board_launch {
+                        launched_now = outcome.launched;
+                        claimed_past_pause = pause_bypass.is_some() && outcome.launched;
+                        let reason = (!outcome.launched).then(|| format!("an execution already owns the dispatch slot for this work item (id={}, status={:?}); nothing was launched", outcome.execution.id, outcome.execution.status));
+                        (Some(outcome.execution.id), outcome.launched, reason)
                     } else if let Some(bypass) = pause_bypass {
                         // Do not gate this arm on `needs_dispatch`. A held
                         // `ready` row is non-terminal, so that helper is
@@ -1277,47 +1356,6 @@ pub(super) async fn apply_work_item_patch_from(
                             Err(err) => {
                                 let reason = format!("{err:#}");
                                 dispatch_failure = Some((err, BoardRefusalCode::PauseOverrideRefused));
-                                (None, false, Some(reason))
-                            }
-                        }
-                    } else if board_gesture {
-                        // A card moved to Doing is the owner's explicit start,
-                        // so it launches the way `bossctl agents launch` does
-                        // instead of queueing behind the focus set and the
-                        // interactive cap. Not gated on `needs_dispatch`: the
-                        // request decides whether an execution already owns
-                        // the item, and it is the one reader that tells an
-                        // implementation run from the progression run of a
-                        // stuck item. A refusal (a pause, a pool at its hard
-                        // cap) comes back as an error and takes the revert
-                        // path below, so the card never stays in Doing with
-                        // nothing running and nothing said.
-                        let dispatch_input = RequestExecutionInput::builder()
-                            .work_item_id(work_item_id_for_event.clone())
-                            .explicit_start(true)
-                            .audit_actor(actor)
-                            .audit_basis(start_basis.clone())
-                            .build();
-                        match server_state
-                            .execution_coordinator
-                            .launch_from_board_move(dispatch_input, server_state.live_worker_states.clone())
-                            .await
-                        {
-                            Ok(outcome) if outcome.launched => {
-                                launched_now = true;
-                                (Some(outcome.execution.id), true, None)
-                            }
-                            Ok(outcome) => {
-                                let reason = format!(
-                                    "an execution already has a worker, or one being started, for this work item \
-                                     (id={}, status={:?}); nothing was launched",
-                                    outcome.execution.id, outcome.execution.status
-                                );
-                                (Some(outcome.execution.id), false, Some(reason))
-                            }
-                            Err(err) => {
-                                let reason = format!("{err:#}");
-                                dispatch_failure = Some((err, BoardRefusalCode::DispatchRefused));
                                 (None, false, Some(reason))
                             }
                         }
