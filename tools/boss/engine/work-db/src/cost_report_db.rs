@@ -36,7 +36,7 @@
 //! guide runs are not part of its token figures.
 
 use super::*;
-use crate::exec_status_helpers::{execution_error_sql, launch_failed_sql};
+use crate::progression_candidates::launch_failed_sql;
 use std::sync::LazyLock;
 
 use boss_engine_storage_values::CostRunRecord;
@@ -1187,15 +1187,14 @@ fn late_usage_runs(
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-fn usage_execution_error_sql() -> String {
-    let error = execution_error_sql("we");
-    format!(
-        "COALESCE(CASE WHEN we.status = 'cancelled' THEN
-        (SELECT a.detail FROM task_status_audit a
-         WHERE a.work_item_id = we.work_item_id AND a.execution_id = we.id
-           AND a.property = 'execution_cancelled' ORDER BY a.id DESC LIMIT 1)
-        END, {error})"
-    )
+fn usage_execution_error_sql() -> &'static str {
+    "NULLIF(COALESCE(
+        CASE WHEN we.status = 'cancelled' THEN NULLIF(TRIM(we.cancel_reason), '') END,
+        NULLIF(TRIM(we.last_error), ''),
+        (SELECT NULLIF(TRIM(r.error_text), '') FROM work_runs r
+         WHERE r.execution_id = we.id AND NULLIF(TRIM(r.error_text), '') IS NOT NULL
+         ORDER BY CAST(r.created_at AS INTEGER) DESC, r.id DESC LIMIT 1)
+    ), '')"
 }
 
 /// Fetch intervals without a run-created-at predicate; these carry no countable usage.
@@ -1375,6 +1374,134 @@ mod tests {
             assert_eq!(projected_reason(run), expected);
             assert_eq!(db.get_execution(&execution.id).unwrap().last_error, None);
         }
+        let audit_cancel_rows: i64 = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM task_status_audit WHERE property = 'execution_cancelled'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            audit_cancel_rows, 0,
+            "cancel provenance must live on work_executions.cancel_reason, never task_status_audit"
+        );
+        // Error-free executions must project execution_error_text as None, not Some("").
+        let clean_chore = create_test_chore(&db, &product, "error-free");
+        let clean_exec = create_ready_chore_execution(&db, &clean_chore.id);
+        db.start_execution_run(&clean_exec.id, "agent", "repo", "lease", "ws", "/tmp/ws")
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'completed', finished_at = '5000' WHERE id = ?1",
+                [&clean_exec.id],
+            )
+            .unwrap();
+        let row_records = db.usage_records_for_window(0, i64::MAX).unwrap();
+        let clean_run = row_records
+            .runs
+            .iter()
+            .find(|r| r.execution_id == clean_exec.id)
+            .unwrap();
+        assert_eq!(clean_run.execution_error_text, None);
+        let series_records = db.usage_series_records_for_window(0, i64::MAX).unwrap();
+        let clean_series_exec = series_records
+            .finished_executions
+            .iter()
+            .find(|e| e.execution_id == clean_exec.id)
+            .unwrap();
+        assert_eq!(clean_series_exec.execution_error_text, None);
+    }
+
+    #[test]
+    fn engine_cancel_writers_project_distinct_end_reasons() {
+        let (_dir, db) = open_db();
+        let product = create_product(&db);
+
+        // 1. Live execution cancelled when a dependency blocks its work item.
+        let prereq = create_test_chore(&db, &product, "prerequisite");
+        let dependent = create_test_chore(&db, &product, "dependent");
+        let dep_exec = create_ready_chore_execution(&db, &dependent.id);
+        db.start_execution_run(&dep_exec.id, "agent", "repo", "lease", "ws", "/tmp/ws")
+            .unwrap();
+        db.add_dependency(boss_protocol::AddDependencyInput {
+            dependent: dependent.id.clone(),
+            prerequisite: prereq.id.clone(),
+            relation: None,
+        })
+        .unwrap();
+        let row_records = db.usage_records_for_window(0, i64::MAX).unwrap();
+        let dep_run = row_records.runs.iter().find(|r| r.execution_id == dep_exec.id).unwrap();
+        assert_eq!(projected_reason(dep_run), "cancelled:dependency_blocked");
+
+        // 2. Never-started remediation execution bulk-cancelled on tombstone.
+        let tomb_task = create_test_chore(&db, &product, "orphaned remediation");
+        let tomb_exec = create_ready_chore_execution(&db, &tomb_task.id);
+        db.test_tombstone_orphaned_remediation(&tomb_task.id).unwrap();
+        let series_records = db.usage_series_records_for_window(0, i64::MAX).unwrap();
+        let tomb_series_exec = series_records
+            .finished_executions
+            .iter()
+            .find(|e| e.execution_id == tomb_exec.id)
+            .unwrap();
+        assert_eq!(
+            tomb_series_exec.execution_error_text.as_deref(),
+            Some("remediation tombstoned")
+        );
+        let tomb_reason = boss_usage_report::classify_end_reason(
+            boss_usage_report::EndReasonInput::builder()
+                .execution_status(&tomb_series_exec.execution_status)
+                .maybe_run_done_outcome(tomb_series_exec.execution_run_done_outcome.as_deref())
+                .maybe_error_text(tomb_series_exec.execution_error_text.as_deref())
+                .maybe_abandon_reason(tomb_series_exec.execution_abandon_reason.as_deref())
+                .execution_started(tomb_series_exec.execution_started_at_epoch_s.is_some())
+                .launch_failed(tomb_series_exec.execution_launch_failed)
+                .build(),
+        );
+        assert_eq!(tomb_reason.value, "cancelled:remediation_tombstoned");
+
+        // 3. Review-guide attempt execution cancelled by supersede re-request.
+        let root = create_test_chore(&db, &product, "guide root");
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET repo_remote_url = 'https://github.com/acme/widget.git' WHERE id = ?1",
+                [&root.id],
+            )
+            .unwrap();
+        let (series_id, comparison_id) = crate::test_support::seed_review_guide_series(&db, &root.id);
+        let first_attempt = db
+            .create_pr_review_guide_attempt(&series_id, &comparison_id, "review-guide-v1")
+            .unwrap();
+        let guide_exec = db
+            .create_pr_review_guide_execution(&comparison_id, "acme/widget")
+            .unwrap();
+        db.bind_pr_review_guide_attempt_execution(&first_attempt.id, &guide_exec.id)
+            .unwrap();
+        db.retry_pr_review_guide(&root.id, None, "review-guide-v1").unwrap();
+        let series_records = db.usage_series_records_for_window(0, i64::MAX).unwrap();
+        let guide_series_exec = series_records
+            .finished_executions
+            .iter()
+            .find(|e| e.execution_id == guide_exec.id)
+            .unwrap();
+        assert_eq!(
+            guide_series_exec.execution_error_text.as_deref(),
+            Some("review guide superseded")
+        );
+        let guide_reason = boss_usage_report::classify_end_reason(
+            boss_usage_report::EndReasonInput::builder()
+                .execution_status(&guide_series_exec.execution_status)
+                .maybe_run_done_outcome(guide_series_exec.execution_run_done_outcome.as_deref())
+                .maybe_error_text(guide_series_exec.execution_error_text.as_deref())
+                .maybe_abandon_reason(guide_series_exec.execution_abandon_reason.as_deref())
+                .execution_started(guide_series_exec.execution_started_at_epoch_s.is_some())
+                .launch_failed(guide_series_exec.execution_launch_failed)
+                .build(),
+        );
+        assert_eq!(guide_reason.value, "cancelled:review_guide_superseded");
     }
 
     #[test]

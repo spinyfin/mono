@@ -901,7 +901,8 @@ fn tombstone_orphaned_remediation_in_tx(tx: &rusqlite::Transaction<'_>, task_id:
     tx.execute(
         "UPDATE work_executions
          SET status = 'cancelled',
-             finished_at = ?2
+             finished_at = ?2,
+             cancel_reason = 'remediation tombstoned'
          WHERE work_item_id = ?1
            AND status IN ('queued', 'ready', 'waiting_dependency', 'claimed')",
         params![task_id, now],

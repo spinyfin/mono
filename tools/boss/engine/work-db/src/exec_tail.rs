@@ -75,8 +75,9 @@ impl WorkDb {
         let cancelled = if !execution.status.is_terminal() {
             let affected = tx.execute(
                 "UPDATE work_executions
-                 SET status      = 'cancelled',
-                     finished_at = COALESCE(finished_at, ?2)
+                 SET status        = 'cancelled',
+                     finished_at   = COALESCE(finished_at, ?2),
+                     cancel_reason = 'task changed'
                  WHERE id = ?1",
                 params![execution_id, now],
             )?;
@@ -86,7 +87,6 @@ impl WorkDb {
         };
         let mut pending = PendingEvents::new();
         if cancelled {
-            crate::exec_status_helpers::record_cancel_reason(&tx, execution_id, "task changed")?;
             stage_execution_terminal(&mut pending, &tx, execution_id, &execution.work_item_id)?;
         }
         commit_and_publish(tx, pending, &self.event_bus)?;
@@ -102,8 +102,9 @@ impl WorkDb {
         let exec_cancelled = if !execution.status.is_terminal() {
             let affected = tx.execute(
                 "UPDATE work_executions
-                 SET status     = 'cancelled',
-                     finished_at = COALESCE(finished_at, ?2)
+                 SET status        = 'cancelled',
+                     finished_at   = COALESCE(finished_at, ?2),
+                     cancel_reason = 'explicit stop'
                  WHERE id = ?1",
                 params![execution_id, now],
             )?;
@@ -134,7 +135,6 @@ impl WorkDb {
         let task_demoted = demote_active_if_latest_execution(&tx, &execution.work_item_id, execution_id, &now)?;
         let mut pending = PendingEvents::new();
         if exec_cancelled {
-            crate::exec_status_helpers::record_cancel_reason(&tx, execution_id, "explicit stop")?;
             stage_execution_terminal(&mut pending, &tx, execution_id, &execution.work_item_id)?;
         }
         commit_and_publish(tx, pending, &self.event_bus)?;

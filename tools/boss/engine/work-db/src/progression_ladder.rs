@@ -401,8 +401,8 @@ fn episode_floor(conn: &Connection, item_id: &str) -> Result<Floor> {
 /// run cancelled before it started, and one the engine withdrew before it ever
 /// started, are not attempts (the candidate view skips them the same way).
 fn runs_since(conn: &Connection, item_id: &str, since: Floor) -> Result<Vec<LadderRun>> {
-    let launch_failed = crate::exec_status_helpers::launch_failed_sql("x");
-    let error_sql = crate::exec_status_helpers::execution_error_sql("x");
+    let launch_failed = crate::progression_candidates::launch_failed_sql("x");
+    let error_sql = crate::progression_candidates::execution_error_sql("x");
     let mut stmt = conn.prepare(&format!(
         "SELECT x.id, x.status, x.progression_disposition,
                 (SELECT value FROM metadata WHERE key = 'progression.fingerprint.' || x.id),

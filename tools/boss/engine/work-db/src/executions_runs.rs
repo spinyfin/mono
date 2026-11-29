@@ -2349,16 +2349,17 @@ pub(super) fn cancel_execution_in_tx(
         "UPDATE work_executions
              SET status = 'cancelled',
                  finished_at = ?2,
-                 last_error = CASE WHEN ?3 THEN ?4 ELSE last_error END
+                 last_error = CASE WHEN ?3 THEN ?4 ELSE last_error END,
+                 cancel_reason = ?5
              WHERE id = ?1",
         params![
             execution_id,
             now.as_str(),
             persist_last_error,
             supplied_reason.as_deref().unwrap_or(""),
+            reason.as_str(),
         ],
     )?;
-    crate::exec_status_helpers::record_cancel_reason(tx, execution_id, &reason)?;
     // Live cancel only: demote active → todo when this execution is
     // still the work item's latest, and preserve the cancel reason on the
     // latest run row without touching `work_executions.last_error` (which

@@ -573,7 +573,8 @@ fn cancel_live_execution_for_block_in_tx(
     conn.execute(
         "UPDATE work_executions
          SET status = 'cancelled',
-             finished_at = ?2
+             finished_at = ?2,
+             cancel_reason = 'dependency blocked'
          WHERE id = ?1",
         params![live.id, now_epoch],
     )?;

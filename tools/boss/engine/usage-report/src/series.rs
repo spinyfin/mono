@@ -508,11 +508,7 @@ impl<'a> ExecFact<'a> {
         let end_reason = classify_end_reason(EndReasonInput {
             execution_status: &self.exec.execution_status,
             run_done_outcome: self.exec.execution_run_done_outcome.as_deref(),
-            error_text: self
-                .exec
-                .execution_error_text
-                .as_deref()
-                .or_else(|| latest.and_then(|facts| facts.rec.execution_error_text.as_deref())),
+            error_text: self.exec.execution_error_text.as_deref(),
             abandon_reason: self.exec.execution_abandon_reason.as_deref(),
             execution_started: self.exec.execution_started_at_epoch_s.is_some(),
             launch_failed: self.exec.execution_launch_failed,

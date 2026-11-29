@@ -60,6 +60,9 @@ pub mod code {
     pub const CANCELLED_PAUSE_REFUSED: &str = "cancelled:pause_refused";
     pub const CANCELLED_HOST_FLAG_NOT_QUEUED: &str = "cancelled:host_flag_not_queued";
     pub const CANCELLED_PARKED: &str = "cancelled:parked";
+    pub const CANCELLED_DEPENDENCY_BLOCKED: &str = "cancelled:dependency_blocked";
+    pub const CANCELLED_REMEDIATION_TOMBSTONED: &str = "cancelled:remediation_tombstoned";
+    pub const CANCELLED_REVIEW_GUIDE_SUPERSEDED: &str = "cancelled:review_guide_superseded";
     pub const CANCELLED_EXPLICIT_STOP: &str = "cancelled:explicit_stop";
     pub const CANCELLED_TASK_CHANGED: &str = "cancelled:task_changed";
     pub const CANCELLED_EXPLICIT: &str = "cancelled:explicit";
@@ -315,6 +318,21 @@ fn classify_cancelled(error: Option<&str>) -> EndReason {
     }
     if text == "parked" {
         return EndReason::new(code::CANCELLED_PARKED, "Cancelled: parked");
+    }
+    if text == "dependency blocked" {
+        return EndReason::new(code::CANCELLED_DEPENDENCY_BLOCKED, "Cancelled: dependency blocked");
+    }
+    if text == "remediation tombstoned" {
+        return EndReason::new(
+            code::CANCELLED_REMEDIATION_TOMBSTONED,
+            "Cancelled: remediation tombstoned",
+        );
+    }
+    if text == "review guide superseded" {
+        return EndReason::new(
+            code::CANCELLED_REVIEW_GUIDE_SUPERSEDED,
+            "Cancelled: review guide superseded",
+        );
     }
     if text == "explicit stop" {
         return EndReason::new(code::CANCELLED_EXPLICIT_STOP, "Cancelled: explicit stop");
@@ -922,6 +940,24 @@ mod tests {
     fn cancelled_parked() {
         let r = end_reason("cancelled", None, Some("parked"), None, false, false);
         assert_eq!(r.value, code::CANCELLED_PARKED);
+    }
+
+    #[test]
+    fn cancelled_dependency_blocked() {
+        let r = end_reason("cancelled", None, Some("dependency blocked"), None, true, false);
+        assert_eq!(r.value, code::CANCELLED_DEPENDENCY_BLOCKED);
+    }
+
+    #[test]
+    fn cancelled_remediation_tombstoned() {
+        let r = end_reason("cancelled", None, Some("remediation tombstoned"), None, false, false);
+        assert_eq!(r.value, code::CANCELLED_REMEDIATION_TOMBSTONED);
+    }
+
+    #[test]
+    fn cancelled_review_guide_superseded() {
+        let r = end_reason("cancelled", None, Some("review guide superseded"), None, false, false);
+        assert_eq!(r.value, code::CANCELLED_REVIEW_GUIDE_SUPERSEDED);
     }
 
     #[test]
