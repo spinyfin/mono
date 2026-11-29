@@ -14,8 +14,8 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use boss_engine_merge_poller::{
-    CiFixPolicy, ConflictCleared, ConflictHandling, ConflictResponse, LoopPasses, NoEvidenceCiFixTier,
-    PopulationRequest, PopulationRequests, QueueConflictHandoff, SweepPasses,
+    ConflictCleared, ConflictHandling, ConflictResponse, LoopPasses, PopulationRequest, PopulationRequests,
+    QueueConflictHandoff, SweepPasses,
 };
 use boss_execution_contracts::{CubeClient, ExecutionPublisher};
 use boss_feature_flags::{ConflictDeferralArm, FeatureFlagsStore};
