@@ -26,7 +26,7 @@ pub mod series;
 pub use classify::{
     PricedTokens, UsdEstimateResult, UsdEstimator, cause, caveat, input_convention, run_coverage, spend_class,
 };
-pub use fold::{CallFold, RunCalls, RunFold, RunSample, RunTokens, ToolCallFold, UsdOutcome};
+pub use fold::{CallFold, RunCalls, RunFold, RunSample, RunTokens, ToolCallFold, UsdOutcome, median};
 pub use record::{
     RecordedDriver, UsageExecutionRecord, UsageRunRecord, UsageSeriesRecords, UsageTaskRecord, UsageWindowRecords,
 };

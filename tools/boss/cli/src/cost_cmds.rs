@@ -489,29 +489,36 @@ pub(crate) fn parse_epoch_bound(input: &str, now: i64) -> Result<i64, CliError> 
     Ok(now.saturating_sub(i64::try_from(secs).unwrap_or(i64::MAX)))
 }
 
-fn resolve_window(since: &str, until: Option<&str>) -> Result<(i64, i64), CliError> {
-    let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    let since_epoch_s = parse_epoch_bound(since, now)?;
-    let until_epoch_s = match until {
-        Some(u) => parse_epoch_bound(u, now)?,
-        None => now,
-    };
-    if until_epoch_s <= since_epoch_s {
-        return Err(CliError::usage("--until must be after --since"));
-    }
-    Ok((since_epoch_s, until_epoch_s))
-}
-
-fn resolve_optional_window(since: Option<&str>, until: Option<&str>) -> Result<(Option<i64>, Option<i64>), CliError> {
+fn resolve_window_bounds(
+    since: Option<&str>,
+    until: Option<&str>,
+    default_until_now: bool,
+) -> Result<(Option<i64>, Option<i64>), CliError> {
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let since_epoch_s = since.map(|s| parse_epoch_bound(s, now)).transpose()?;
-    let until_epoch_s = until.map(|u| parse_epoch_bound(u, now)).transpose()?;
+    let until_epoch_s = match until {
+        Some(u) => Some(parse_epoch_bound(u, now)?),
+        None if default_until_now => Some(now),
+        None => None,
+    };
     if let (Some(s), Some(u)) = (since_epoch_s, until_epoch_s)
         && u <= s
     {
         return Err(CliError::usage("--until must be after --since"));
     }
     Ok((since_epoch_s, until_epoch_s))
+}
+
+fn resolve_window(since: &str, until: Option<&str>) -> Result<(i64, i64), CliError> {
+    let (since_epoch_s, until_epoch_s) = resolve_window_bounds(Some(since), until, true)?;
+    Ok((
+        since_epoch_s.expect("since was Some"),
+        until_epoch_s.expect("default_until_now guarantees Some"),
+    ))
+}
+
+fn resolve_optional_window(since: Option<&str>, until: Option<&str>) -> Result<(Option<i64>, Option<i64>), CliError> {
+    resolve_window_bounds(since, until, false)
 }
 
 // ── Rendering ─────────────────────────────────────────────────────────

@@ -24,7 +24,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use boss_protocol::{ArmOutcomes, DriverOutcomes, ExperimentOutcomeDeltas, ExperimentOutcomes, FamilyOutcomeMetrics};
-use boss_usage_report::RunFold;
+use boss_usage_report::{RunFold, median};
 
 use super::fold_record;
 pub use boss_engine_storage_values::{FamilyOutcomeRecord, RecordedLaunchArm};
@@ -37,6 +37,12 @@ pub const UNKNOWN_DRIVER: &str = "unknown";
 /// Minimum PR families required in each arm (`treatment` and `control`) before
 /// an experiment is marked `comparable` and treatment-minus-control deltas are
 /// emitted.
+///
+/// The gate checks total families per arm and does not separately gate the
+/// sample sizes of merged-only metrics (`tokens_per_merged_family`,
+/// `revisions_per_merged_pr`, `post_merge_followups_per_merged_pr`,
+/// `median_time_to_merge_secs`); those deltas are emitted whenever both arms
+/// have a defined value for the metric once the family gate is met.
 ///
 /// At Boss's observed cadence (~160 families/arm/week under a 50/50 split),
 /// 15 families per arm represents roughly one working day of traffic and caps
@@ -204,6 +210,14 @@ fn delta(treatment: Option<f64>, control: Option<f64>) -> Option<f64> {
     Some(treatment? - control?)
 }
 
+/// Compute treatment-minus-control deltas once [`comparability_shortfall`]
+/// passes.
+///
+/// Individual merged-only deltas (`tokens_per_merged_family`,
+/// `revisions_per_merged_pr`, `post_merge_followups_per_merged_pr`,
+/// `median_time_to_merge_secs`) are emitted whenever both arms have a defined
+/// metric value, even if an arm has fewer than `MIN_COMPARABLE_FAMILIES_PER_ARM`
+/// merged families.
 fn compute_deltas(treatment: &FamilyOutcomeMetrics, control: &FamilyOutcomeMetrics) -> ExperimentOutcomeDeltas {
     ExperimentOutcomeDeltas::builder()
         .maybe_merge_rate(delta(treatment.merge_rate, control.merge_rate))
@@ -268,8 +282,11 @@ fn metrics(cohort: &[&FamilyOutcomeRecord]) -> FamilyOutcomeMetrics {
     let passes = cohort.iter().filter(|family| family.first_ci == Some(true)).count() as u64;
     let merged: Vec<_> = cohort.iter().filter(|family| family.merged).collect();
     let merged_families = merged.len() as u64;
-    let mut ci_fix_counts: Vec<u64> = cohort.iter().map(|family| family.ci_fix_loops).collect();
-    let ci_fix_loops: u64 = ci_fix_counts.iter().sum();
+    let ci_fix_loops: u64 = cohort.iter().map(|family| family.ci_fix_loops).sum();
+    let mut ci_fix_counts: Vec<i64> = cohort
+        .iter()
+        .map(|family| i64::try_from(family.ci_fix_loops).unwrap_or(i64::MAX))
+        .collect();
     let revisions_all: u64 = cohort.iter().map(|family| family.revisions).sum();
     let revisions_before_merge: u64 = merged.iter().map(|family| family.revisions).sum();
     let followups = merged.iter().map(|family| family.followups).sum();
@@ -316,8 +333,8 @@ fn metrics(cohort: &[&FamilyOutcomeRecord]) -> FamilyOutcomeMetrics {
         .merged_cost(cost.finish())
         .maybe_first_attempt_ci_pass_rate(ratio(passes, observed))
         .maybe_ci_fix_loops_per_family(ratio(ci_fix_loops, families))
-        .maybe_median_ci_fix_loops_per_family(median_u64(&mut ci_fix_counts))
-        .maybe_median_time_to_merge_secs(median_i64(&mut time_to_merge_secs))
+        .maybe_median_ci_fix_loops_per_family(median(&mut ci_fix_counts))
+        .maybe_median_time_to_merge_secs(median(&mut time_to_merge_secs))
         .maybe_revisions_per_family(ratio(revisions_all, families))
         .maybe_revisions_per_merged_pr(ratio(revisions_before_merge, merged_families))
         .maybe_review_batches_per_pr(ratio(review_batches, families))
@@ -332,39 +349,13 @@ fn ratio(numerator: u64, denominator: u64) -> Option<f64> {
     (denominator != 0).then(|| numerator as f64 / denominator as f64)
 }
 
-fn median_u64(values: &mut [u64]) -> Option<f64> {
-    if values.is_empty() {
-        return None;
-    }
-    values.sort_unstable();
-    let mid = values.len() / 2;
-    Some(if values.len() % 2 == 1 {
-        values[mid] as f64
-    } else {
-        (values[mid - 1] as f64 + values[mid] as f64) / 2.0
-    })
-}
-
-fn median_i64(values: &mut [i64]) -> Option<f64> {
-    if values.is_empty() {
-        return None;
-    }
-    values.sort_unstable();
-    let mid = values.len() / 2;
-    Some(if values.len() % 2 == 1 {
-        values[mid] as f64
-    } else {
-        (values[mid - 1] as f64 + values[mid] as f64) / 2.0
-    })
-}
-
 fn notes(experiment: Option<&str>, windowed: bool) -> Vec<String> {
     let mut notes = Vec::new();
     match experiment {
         Some(_) => {
             notes.push("A PR family is in the arm its first launched execution that recorded the experiment drew. Families with conflicting or partial arms are mixed; families with any stopped execution are stopped; families whose launches all recorded arm sets without the key are not enrolled; families with missing or unreadable launch arm data and no recorded arm are not recorded. All four are left out of the arms and counted.".into());
             notes.push(format!(
-                "Treatment-minus-control deltas are emitted only once both arms reach {MIN_COMPARABLE_FAMILIES_PER_ARM} families."
+                "Treatment-minus-control deltas are emitted only once both arms reach {MIN_COMPARABLE_FAMILIES_PER_ARM} families. That gate counts all families per arm and does not separately gate merged-only metric sample sizes."
             ));
         }
         None => {

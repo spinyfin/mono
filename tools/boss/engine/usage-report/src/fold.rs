@@ -246,7 +246,7 @@ impl CallFold {
 }
 
 /// The middle value, or the mean of the two middle values; `None` for no values.
-fn median(values: &mut [i64]) -> Option<f64> {
+pub fn median(values: &mut [i64]) -> Option<f64> {
     if values.is_empty() {
         return None;
     }

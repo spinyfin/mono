@@ -396,7 +396,11 @@ pub struct FamilyOutcomeMetrics {
 ///
 /// Emitted on [`ExperimentOutcomes::deltas`] only when
 /// [`ExperimentOutcomes::comparable`] is `true`. Each individual delta is
-/// `None` when either arm's underlying figure is `None`.
+/// `None` when either arm's underlying figure is `None`. Note that the
+/// comparability gate checks total families per arm, not the sample sizes of
+/// merged-only metrics (`tokens_per_merged_family`, `revisions_per_merged_pr`,
+/// `post_merge_followups_per_merged_pr`, `median_time_to_merge_secs`), so those
+/// deltas may reflect fewer than `min_comparable_families` merged families.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct ExperimentOutcomeDeltas {
