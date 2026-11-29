@@ -1385,9 +1385,9 @@ pub(super) async fn apply_work_item_patch_from(
                     let exec_for_event = dispatched_execution_id
                         .clone()
                         .unwrap_or_else(|| work_item_id_for_event.clone());
-                    // When the pause-bypass re-check refused and we rolled
-                    // the row back, the surviving status is the previous
-                    // one — not `active`. Report that so engine-audit /
+                    // When an ordinary non-board start failed and its status
+                    // was reverted above, the surviving status is the previous
+                    // one, rather than `active`. Report that so engine-audit /
                     // dispatch-diagnosis do not claim a transition that
                     // did not survive the request.
                     let status_reverted = dispatch_failure_response.is_some();
@@ -1424,11 +1424,10 @@ pub(super) async fn apply_work_item_patch_from(
                     // Suppression keys off `claimed_past_pause` — whether
                     // this request actually claimed a row past an active
                     // pause — not `consented_override`, which only records
-                    // that a bypass was requested. A bypass request that hit
-                    // the "pause already lifted" ordinary path, or reused an
-                    // already-live execution, never claimed anything past a
-                    // pause, so a row it left genuinely `ready` and held
-                    // must still get a `dispatch_pause_hold` note.
+                    // that a bypass was requested. Reusing an already-live
+                    // execution does not claim a row past a pause, so any row
+                    // left `ready` and held must still get a
+                    // `dispatch_pause_hold` note.
                     let pause_hold = server_state
                         .execution_coordinator
                         .dispatch_pause()

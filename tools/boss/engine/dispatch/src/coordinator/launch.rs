@@ -152,8 +152,8 @@ enum ForcedDispatchFinish {
     CancelledBeforeSpawn { status: ExecutionStatus },
 }
 
-/// Owns a board launch's durable claim until spawn is detached or admission
-/// is refused. Drop rolls the claim back while the row is still `claimed`,
+/// Owns a board launch's rollback plan until spawn is detached or admission
+/// is refused. Drop restores a claimed row or cancels a new unclaimed row,
 /// so a panic or dropped future between preparation and the detached spawn
 /// cannot leave the row stranded.
 struct BoardClaimGuard {
@@ -817,6 +817,49 @@ mod board_claim_guard_tests {
                 execution_id.clone(),
                 prepared.rollback.expect("claimed rows have a rollback plan"),
             );
+        }
+        assert_eq!(
+            db.get_execution(&execution_id).unwrap().status,
+            ExecutionStatus::Cancelled
+        );
+    }
+
+    #[test]
+    fn dropping_an_unclaimed_new_board_guard_cancels_the_queued_row() {
+        let (_dir, db) = open_db();
+        let db = Arc::new(db);
+        let product_id = create_product(&db);
+        let chore = create_test_chore_manual(&db, product_id, "unclaimed guard drop");
+        db.connect()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER repark_before_claim BEFORE UPDATE OF status ON work_executions
+                 WHEN NEW.status = 'claimed'
+                 BEGIN
+                     UPDATE work_executions SET status = 'waiting_dependency' WHERE id = OLD.id;
+                     SELECT RAISE(IGNORE);
+                 END;",
+            )
+            .unwrap();
+        let prepared = db
+            .prepare_board_execution(
+                RequestExecutionInput::builder()
+                    .work_item_id(chore.id)
+                    .explicit_start(true)
+                    .build(),
+                |_| true,
+            )
+            .expect("prepare board execution");
+        assert!(!prepared.claimed);
+        assert_eq!(prepared.execution.status, ExecutionStatus::WaitingDependency);
+        let rollback = prepared.rollback.expect("new unclaimed rows have a rollback plan");
+        assert!(matches!(
+            rollback,
+            crate::work::BoardExecutionRollback::CancelUnclaimedNew
+        ));
+        let execution_id = prepared.execution.id;
+        {
+            let _guard = BoardClaimGuard::armed(Arc::clone(&db), execution_id.clone(), rollback);
         }
         assert_eq!(
             db.get_execution(&execution_id).unwrap().status,
