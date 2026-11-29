@@ -30,7 +30,8 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::cost_report_db::{COST_RECORD_COLUMNS, map_cost_run_record};
-use boss_engine_storage_values::{CostRunRecord, FamilyOutcomeRecord};
+use boss_engine_storage_values::{CostRunRecord, FamilyOutcomeRecord, RecordedLaunchArm};
+use boss_protocol::CREATED_VIA_CI_FIX_PREFIX;
 
 pub(crate) const MIGRATION_ID: &str = "20261127_2200_pr_family_outcomes";
 
@@ -178,138 +179,227 @@ fn family_cte_of_bound_roots() -> String {
 
 struct LedgerFamily {
     root: String,
+    opened_at_epoch_s: Option<i64>,
     first_driver: Option<String>,
     first_ci: Option<bool>,
-    merged: bool,
+    merged_at: Option<String>,
 }
 
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Every PR family in the ledger as outcome facts, oldest first.
     ///
-    /// With `experiment`, only the families in which some launched execution
-    /// recorded that experiment, each carrying the arm every launched execution
-    /// recorded for it (`FamilyOutcomeRecord::launch_arms`); the arms are read,
-    /// not judged, so mixed and stopped families come back for the builder to
-    /// count. Without one, every family, with no arms.
+    /// Optional `since_epoch_s` / `until_epoch_s` bound the family's first
+    /// launch (`opened_at`) to the half-open interval
+    /// `[since_epoch_s, until_epoch_s)`. Omitting both reads all-time.
+    ///
+    /// With `experiment`, every family in the window is returned with what
+    /// each launched execution up to merge recorded for that experiment
+    /// (`FamilyOutcomeRecord::launch_arms`); the arms are read, not judged, so
+    /// mixed, stopped, not-enrolled and not-recorded families all come back
+    /// for the builder to count. Metric and run queries are still skipped for
+    /// families that never recorded the experiment. Without `experiment`,
+    /// every family is read with empty `launch_arms`.
     ///
     /// Only families whose root has a PR and has not been deleted are read, as
     /// the Sol comparison reads them. Everything comes from one read
     /// transaction, so the figures describe a single moment.
-    pub fn family_outcome_records(&self, experiment: Option<&str>) -> Result<Vec<FamilyOutcomeRecord>> {
+    pub fn family_outcome_records(
+        &self,
+        experiment: Option<&str>,
+        since_epoch_s: Option<i64>,
+        until_epoch_s: Option<i64>,
+    ) -> Result<Vec<FamilyOutcomeRecord>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
-        let records = read_family_outcomes(&tx, experiment)?;
+        let records = read_family_outcomes(&tx, experiment, since_epoch_s, until_epoch_s)?;
         tx.commit()?;
         Ok(records)
     }
 }
 
-fn read_family_outcomes(conn: &Connection, experiment: Option<&str>) -> Result<Vec<FamilyOutcomeRecord>> {
-    let mut families: Vec<LedgerFamily> = conn
+fn read_family_outcomes(
+    conn: &Connection,
+    experiment: Option<&str>,
+    since_epoch_s: Option<i64>,
+    until_epoch_s: Option<i64>,
+) -> Result<Vec<FamilyOutcomeRecord>> {
+    let families: Vec<LedgerFamily> = conn
         .prepare(
-            "SELECT o.work_item_id, o.first_driver, o.first_ci, o.merged_at
+            "SELECT o.work_item_id, o.opened_at, o.first_driver, o.first_ci, o.merged_at
              FROM pr_family_outcomes o JOIN tasks root ON root.id = o.work_item_id
              WHERE root.pr_url IS NOT NULL AND root.deleted_at IS NULL
+               AND (?1 IS NULL OR CAST(o.opened_at AS INTEGER) >= ?1)
+               AND (?2 IS NULL OR CAST(o.opened_at AS INTEGER) < ?2)
              ORDER BY CAST(o.opened_at AS INTEGER), o.work_item_id",
         )?
-        .query_map([], |row| {
+        .query_map(params![since_epoch_s, until_epoch_s], |row| {
+            let opened_at: String = row.get(1)?;
             Ok(LedgerFamily {
                 root: row.get(0)?,
-                first_driver: row.get(1)?,
-                first_ci: row.get::<_, Option<String>>(2)?.map(|state| state == "success"),
-                merged: row.get::<_, Option<String>>(3)?.is_some(),
+                opened_at_epoch_s: opened_at.parse::<i64>().ok(),
+                first_driver: row.get(2)?,
+                first_ci: row.get::<_, Option<String>>(3)?.map(|state| state == "success"),
+                merged_at: row.get(4)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
 
-    let mut launch_arms: HashMap<String, Vec<Option<String>>> = HashMap::new();
-    if let Some(experiment) = experiment {
-        let roots: Vec<&str> = families.iter().map(|family| family.root.as_str()).collect();
-        launch_arms = read_launch_arms(conn, &roots, experiment)?;
-        // A family that never recorded the experiment was never in it, so it
-        // costs the rest of this read nothing.
-        families.retain(|family| {
-            launch_arms
-                .get(&family.root)
-                .is_some_and(|arms| arms.iter().any(Option::is_some))
-        });
-    }
     if families.is_empty() {
         return Ok(Vec::new());
     }
 
-    let roots: Vec<&str> = families.iter().map(|family| family.root.as_str()).collect();
-    let ids = query_ensure::id_array(&roots);
-    let revisions = count_by_family(
-        conn,
-        &format!(
-            "{} SELECT roots.cycle_root_id, COUNT(DISTINCT t.id)
-             FROM roots
-             JOIN pr_family_outcomes o ON o.work_item_id = roots.cycle_root_id
-             JOIN tasks t ON t.id = roots.task_id AND t.kind = 'revision'
-             WHERE EXISTS (
-                 SELECT 1 FROM work_executions e
-                 WHERE e.work_item_id = t.id AND {LAUNCHED} AND {BEFORE_MERGE})
-             GROUP BY roots.cycle_root_id",
-            family_cte_of_bound_roots()
-        ),
-        &ids,
-    )?;
-    let review_batches = count_by_family(
-        conn,
-        "SELECT cycle_root_id, COUNT(*) FROM pr_review_batches
-         WHERE phase = 'pre_merge' AND cycle_root_id IN (SELECT value FROM json_each(?1))
-         GROUP BY cycle_root_id",
-        &ids,
-    )?;
-    let accepted = review_verdicts::INFORMATIVE_GATE_OUTCOMES
-        .iter()
-        .map(|outcome| format!("'{outcome}'"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let findings = count_by_family(
-        conn,
-        &format!(
-            "{} SELECT roots.cycle_root_id, COALESCE(SUM(v.findings_count), 0)
-             FROM roots
-             JOIN pr_family_outcomes o ON o.work_item_id = roots.cycle_root_id
-             JOIN pr_review_verdicts v ON v.work_item_id = roots.task_id
-             WHERE v.gate_outcome IN ({accepted})
-               AND (o.merged_at IS NULL OR CAST(v.created_at AS INTEGER) <= CAST(o.merged_at AS INTEGER))
-             GROUP BY roots.cycle_root_id",
-            family_cte_of_bound_roots()
-        ),
-        &ids,
-    )?;
-    // A post-merge verdict records the follow-up it minted; one tombstoned as an
-    // orphan of a superseded verdict does not count.
-    let followups = count_by_family(
-        conn,
-        "SELECT b.cycle_root_id, COUNT(DISTINCT v.revision_task_id)
-         FROM pr_review_batches b
-         JOIN pr_review_verdicts v ON v.batch_id = b.id
-         JOIN tasks followup ON followup.id = v.revision_task_id AND followup.deleted_at IS NULL
-         WHERE b.phase = 'post_merge' AND b.cycle_root_id IN (SELECT value FROM json_each(?1))
-         GROUP BY b.cycle_root_id",
-        &ids,
-    )?;
-    let mut runs = read_merged_family_runs(conn, &ids)?;
+    let mut launch_arms: HashMap<String, Vec<RecordedLaunchArm>> = HashMap::new();
+    let metric_roots: Vec<&str> = if let Some(experiment) = experiment {
+        let all_roots: Vec<&str> = families.iter().map(|family| family.root.as_str()).collect();
+        launch_arms = read_launch_arms(conn, &all_roots, experiment)?;
+        // Families that never recorded the experiment still come back so the
+        // builder counts `not_enrolled` and `not_recorded`, but they never
+        // enter an arm so they cost the metric/run queries nothing.
+        families
+            .iter()
+            .filter(|family| {
+                launch_arms
+                    .get(&family.root)
+                    .is_some_and(|arms| arms.iter().any(|arm| matches!(arm, RecordedLaunchArm::Arm(_))))
+            })
+            .map(|family| family.root.as_str())
+            .collect()
+    } else {
+        families.iter().map(|family| family.root.as_str()).collect()
+    };
+
+    let (
+        mut revisions,
+        mut ci_fix_revisions,
+        mut ci_remediation_execs,
+        mut review_batches,
+        mut findings,
+        mut followups,
+        mut runs,
+    ) = (
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+    );
+
+    if !metric_roots.is_empty() {
+        let ids = query_ensure::id_array(&metric_roots);
+        revisions = count_by_family(
+            conn,
+            &format!(
+                "{} SELECT roots.cycle_root_id, COUNT(DISTINCT t.id)
+                 FROM roots
+                 JOIN pr_family_outcomes o ON o.work_item_id = roots.cycle_root_id
+                 JOIN tasks t ON t.id = roots.task_id AND t.kind = 'revision'
+                 WHERE EXISTS (
+                     SELECT 1 FROM work_executions e
+                     WHERE e.work_item_id = t.id AND {LAUNCHED} AND {BEFORE_MERGE})
+                 GROUP BY roots.cycle_root_id",
+                family_cte_of_bound_roots()
+            ),
+            &ids,
+        )?;
+        let ci_fix_pattern = format!("{CREATED_VIA_CI_FIX_PREFIX}%");
+        ci_fix_revisions = count_by_family_with_param(
+            conn,
+            &format!(
+                "{} SELECT roots.cycle_root_id, COUNT(DISTINCT t.id)
+                 FROM roots
+                 JOIN pr_family_outcomes o ON o.work_item_id = roots.cycle_root_id
+                 JOIN tasks t ON t.id = roots.task_id AND t.kind = 'revision' AND t.created_via LIKE ?2
+                 WHERE EXISTS (
+                     SELECT 1 FROM work_executions e
+                     WHERE e.work_item_id = t.id AND {LAUNCHED} AND {BEFORE_MERGE})
+                 GROUP BY roots.cycle_root_id",
+                family_cte_of_bound_roots()
+            ),
+            &ids,
+            &ci_fix_pattern,
+        )?;
+        ci_remediation_execs = count_by_family_with_param(
+            conn,
+            &format!(
+                "{} SELECT roots.cycle_root_id, COUNT(DISTINCT e.id)
+                 FROM roots
+                 JOIN pr_family_outcomes o ON o.work_item_id = roots.cycle_root_id
+                 JOIN tasks t ON t.id = roots.task_id
+                 JOIN work_executions e ON e.work_item_id = roots.task_id
+                 WHERE e.kind = 'ci_remediation'
+                   AND NOT (t.kind = 'revision' AND COALESCE(t.created_via, '') LIKE ?2)
+                   AND {LAUNCHED} AND {BEFORE_MERGE}
+                 GROUP BY roots.cycle_root_id",
+                family_cte_of_bound_roots()
+            ),
+            &ids,
+            &ci_fix_pattern,
+        )?;
+        review_batches = count_by_family(
+            conn,
+            "SELECT cycle_root_id, COUNT(*) FROM pr_review_batches
+             WHERE phase = 'pre_merge' AND cycle_root_id IN (SELECT value FROM json_each(?1))
+             GROUP BY cycle_root_id",
+            &ids,
+        )?;
+        let accepted = review_verdicts::INFORMATIVE_GATE_OUTCOMES
+            .iter()
+            .map(|outcome| format!("'{outcome}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        findings = count_by_family(
+            conn,
+            &format!(
+                "{} SELECT roots.cycle_root_id, COALESCE(SUM(v.findings_count), 0)
+                 FROM roots
+                 JOIN pr_family_outcomes o ON o.work_item_id = roots.cycle_root_id
+                 JOIN pr_review_verdicts v ON v.work_item_id = roots.task_id
+                 WHERE v.gate_outcome IN ({accepted})
+                   AND (o.merged_at IS NULL OR CAST(v.created_at AS INTEGER) <= CAST(o.merged_at AS INTEGER))
+                 GROUP BY roots.cycle_root_id",
+                family_cte_of_bound_roots()
+            ),
+            &ids,
+        )?;
+        // A post-merge verdict records the follow-up it minted; one tombstoned as an
+        // orphan of a superseded verdict does not count.
+        followups = count_by_family(
+            conn,
+            "SELECT b.cycle_root_id, COUNT(DISTINCT v.revision_task_id)
+             FROM pr_review_batches b
+             JOIN pr_review_verdicts v ON v.batch_id = b.id
+             JOIN tasks followup ON followup.id = v.revision_task_id AND followup.deleted_at IS NULL
+             WHERE b.phase = 'post_merge' AND b.cycle_root_id IN (SELECT value FROM json_each(?1))
+             GROUP BY b.cycle_root_id",
+            &ids,
+        )?;
+        runs = read_merged_family_runs(conn, &ids)?;
+    }
 
     Ok(families
         .into_iter()
         .map(|family| {
             let root = family.root;
+            let merged = family.merged_at.is_some();
+            let merged_at_epoch_s = family.merged_at.as_deref().and_then(|s| s.parse::<i64>().ok());
+            let ci_fix_loops =
+                ci_fix_revisions.remove(&root).unwrap_or(0) + ci_remediation_execs.remove(&root).unwrap_or(0);
             FamilyOutcomeRecord::builder()
                 .family_root(&root)
+                .maybe_opened_at_epoch_s(family.opened_at_epoch_s)
                 .maybe_first_driver(family.first_driver)
                 .launch_arms(launch_arms.remove(&root).unwrap_or_default())
-                .merged(family.merged)
+                .merged(merged)
+                .maybe_merged_at_epoch_s(merged_at_epoch_s)
                 .maybe_first_ci(family.first_ci)
-                .revisions(revisions.get(&root).copied().unwrap_or(0))
-                .review_batches(review_batches.get(&root).copied().unwrap_or(0))
-                .findings(findings.get(&root).copied().unwrap_or(0))
-                .followups(followups.get(&root).copied().unwrap_or(0))
+                .ci_fix_loops(ci_fix_loops)
+                .revisions(revisions.remove(&root).unwrap_or(0))
+                .review_batches(review_batches.remove(&root).unwrap_or(0))
+                .findings(findings.remove(&root).unwrap_or(0))
+                .followups(followups.remove(&root).unwrap_or(0))
                 .runs(runs.remove(&root).unwrap_or_default())
                 .build()
         })
@@ -324,9 +414,22 @@ fn count_by_family(conn: &Connection, sql: &str, ids: &str) -> Result<HashMap<St
         .collect::<rusqlite::Result<_>>()?)
 }
 
-/// For each of `roots`, the arm every launched execution of the family recorded
-/// for `experiment` up to the family's merge: `None` for one that recorded
-/// nothing for it (an unrecorded or unreadable arm set, or one without the key).
+/// Run a `(family root, count)` query with the family roots bound as `?1` and
+/// one additional string parameter bound as `?2`.
+fn count_by_family_with_param(conn: &Connection, sql: &str, ids: &str, extra: &str) -> Result<HashMap<String, u64>> {
+    Ok(conn
+        .prepare(sql)?
+        .query_map(params![ids, extra], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// For each of `roots`, what every launched execution of the family recorded
+/// for `experiment` up to the family's merge: [`RecordedLaunchArm::Arm`] when
+/// the arm set contained the key, [`RecordedLaunchArm::NotEnrolled`] when it
+/// was a valid arm set without the key, and [`RecordedLaunchArm::NotRecorded`]
+/// when `experiment_arms` was `NULL` or unreadable.
 ///
 /// A family's executions are those of its work items and of the review guides
 /// built from its PR, whose work item is a source comparison, not a task. A
@@ -336,9 +439,9 @@ fn read_launch_arms(
     conn: &Connection,
     roots: &[&str],
     experiment: &str,
-) -> Result<HashMap<String, Vec<Option<String>>>> {
+) -> Result<HashMap<String, Vec<RecordedLaunchArm>>> {
     let ids = query_ensure::id_array(roots);
-    let mut arms: HashMap<String, Vec<Option<String>>> = HashMap::new();
+    let mut arms: HashMap<String, Vec<RecordedLaunchArm>> = HashMap::new();
     for join in [task_execution_join("e"), guide_execution_join("e")] {
         let mut stmt = conn.prepare(&format!(
             "{} SELECT roots.cycle_root_id, e.experiment_arms
@@ -353,10 +456,13 @@ fn read_launch_arms(
         })?;
         for row in rows {
             let (root, text) = row?;
-            let arm = text
-                .as_deref()
-                .and_then(execution_launch_config::parse_arm_set)
-                .and_then(|set| set.get(experiment).cloned());
+            let arm = match text.as_deref().and_then(execution_launch_config::parse_arm_set) {
+                None => RecordedLaunchArm::NotRecorded,
+                Some(set) => match set.get(experiment) {
+                    Some(arm) => RecordedLaunchArm::Arm(arm.clone()),
+                    None => RecordedLaunchArm::NotEnrolled,
+                },
+            };
             arms.entry(root).or_default().push(arm);
         }
     }

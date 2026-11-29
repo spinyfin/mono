@@ -81,6 +81,21 @@ pub(crate) struct CostExperimentArgs {
     /// as one arm.
     #[arg(value_name = "EXPERIMENT")]
     pub(crate) key: Option<String>,
+
+    /// Include only PR families whose first launch is at or after this bound:
+    /// an RFC3339 timestamp (e.g. `2026-07-01T00:00:00Z`) or a relative
+    /// duration ago (`24h`, `7d`, `2w`). Omitted: all-time.
+    #[arg(long)]
+    pub(crate) since: Option<String>,
+
+    /// Include only PR families whose first launch is before this bound, same
+    /// accepted formats as `--since`. Omitted: no upper bound.
+    #[arg(long)]
+    pub(crate) until: Option<String>,
+
+    /// Print report timestamps in UTC instead of this host's local time.
+    #[arg(long)]
+    pub(crate) utc: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -299,8 +314,13 @@ pub(crate) async fn run_cost_command(command: CostCommand, ctx: &RunContext) -> 
             })
         }
         CostCommand::Experiment(args) => {
+            let (since_epoch_s, until_epoch_s) = resolve_optional_window(args.since.as_deref(), args.until.as_deref())?;
             let response = client
-                .send_request(&FrontendRequest::GetExperimentOutcomes { experiment: args.key })
+                .send_request(&FrontendRequest::GetExperimentOutcomes {
+                    experiment: args.key,
+                    since_epoch_s,
+                    until_epoch_s,
+                })
                 .await
                 .map_err(CliError::internal)?;
             let report = match response {
@@ -310,8 +330,9 @@ pub(crate) async fn run_cost_command(command: CostCommand, ctx: &RunContext) -> 
                 }
                 other => return Err(unexpected_event("cost experiment", &other)),
             };
+            let tz = resolve_display_tz(args.utc);
             print_entity(ctx, &serde_json::json!({ "report": report }), || {
-                for line in experiment_outcome_lines(&report) {
+                for line in experiment_outcome_lines(&report, &tz) {
                     println!("{line}");
                 }
             })
@@ -476,6 +497,18 @@ fn resolve_window(since: &str, until: Option<&str>) -> Result<(i64, i64), CliErr
         None => now,
     };
     if until_epoch_s <= since_epoch_s {
+        return Err(CliError::usage("--until must be after --since"));
+    }
+    Ok((since_epoch_s, until_epoch_s))
+}
+
+fn resolve_optional_window(since: Option<&str>, until: Option<&str>) -> Result<(Option<i64>, Option<i64>), CliError> {
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let since_epoch_s = since.map(|s| parse_epoch_bound(s, now)).transpose()?;
+    let until_epoch_s = until.map(|u| parse_epoch_bound(u, now)).transpose()?;
+    if let (Some(s), Some(u)) = (since_epoch_s, until_epoch_s)
+        && u <= s
+    {
         return Err(CliError::usage("--until must be after --since"));
     }
     Ok((since_epoch_s, until_epoch_s))
@@ -1339,7 +1372,7 @@ fn format_optional_average(value: Option<f64>) -> String {
 
 /// The experiment listing and the outcomes of one experiment (or of every
 /// family), as the lines `boss cost experiment` prints.
-fn experiment_outcome_lines(report: &boss_protocol::ExperimentOutcomesReport) -> Vec<String> {
+fn experiment_outcome_lines(report: &boss_protocol::ExperimentOutcomesReport, tz: &DisplayTz) -> Vec<String> {
     let mut lines = Vec::new();
     lines.push(format!(
         "Token experiments (master switch `token_experiments` is {})",
@@ -1379,6 +1412,22 @@ fn experiment_outcome_lines(report: &boss_protocol::ExperimentOutcomesReport) ->
         Some(key) => lines.push(format!("Outcomes of {key}:")),
         None => lines.push("Outcomes of every PR family:".to_owned()),
     }
+    match (outcomes.since_epoch_s, outcomes.until_epoch_s) {
+        (Some(since), Some(until)) => {
+            lines.push(format!(
+                "  Window: {} .. {}",
+                format_epoch(since, tz),
+                format_epoch(until, tz)
+            ));
+        }
+        (Some(since), None) => {
+            lines.push(format!("  Window: since {}", format_epoch(since, tz)));
+        }
+        (None, Some(until)) => {
+            lines.push(format!("  Window: until {}", format_epoch(until, tz)));
+        }
+        (None, None) => {}
+    }
     for arm in &outcomes.arms {
         lines.push(format!("  {}", family_outcome_line(&arm.arm, &arm.outcomes)));
         for driver in &arm.by_driver {
@@ -1389,8 +1438,15 @@ fn experiment_outcome_lines(report: &boss_protocol::ExperimentOutcomesReport) ->
         }
     }
     if outcomes.experiment.is_some() {
+        if outcomes.comparable
+            && let Some(deltas) = &outcomes.deltas
+        {
+            lines.push(format!("  {}", experiment_delta_line(deltas)));
+        } else if let Some(reason) = &outcomes.not_comparable_reason {
+            lines.push(format!("  Not comparable: {reason}."));
+        }
         lines.push(format!(
-            "  Left out: {} mixed {}, {} stopped {}.",
+            "  Left out: {} mixed {}, {} stopped {}, {} not enrolled, {} not recorded.",
             outcomes.mixed_families,
             if outcomes.mixed_families == 1 {
                 "family"
@@ -1403,6 +1459,8 @@ fn experiment_outcome_lines(report: &boss_protocol::ExperimentOutcomesReport) ->
             } else {
                 "families"
             },
+            outcomes.not_enrolled_families,
+            outcomes.not_recorded_families,
         ));
     }
     lines.extend(outcomes.notes.iter().map(|note| format!("  {note}")));
@@ -1420,17 +1478,107 @@ fn family_outcome_line(label: &str, metrics: &boss_protocol::FamilyOutcomeMetric
         format!(" ({} merged unmeasured)", metrics.merged_families_tokens_unmeasured)
     };
     format!(
-        "{label}: {} families, {} merged; first CI passes {}/{} ({}); revisions/merged PR {}; review batches/PR {}; findings/PR {}; post-merge follow-ups/merged PR {}; tokens/merged family {tokens}{unmeasured}",
+        "{label}: {} families, {} merged ({}); first CI passes {}/{} ({}); CI-fix loops/family {} (median {}); median time to merge {}; revisions/family {}; revisions/merged PR {}; review batches/PR {}; findings/PR {}; post-merge follow-ups/merged PR {}; tokens/merged family {tokens}{unmeasured}",
         metrics.families,
         metrics.merged_families,
+        format_optional_share(metrics.merge_rate),
         metrics.first_attempt_ci_passes,
         metrics.ci_observed_families,
         format_optional_share(metrics.first_attempt_ci_pass_rate),
+        format_optional_average(metrics.ci_fix_loops_per_family),
+        format_optional_average(metrics.median_ci_fix_loops_per_family),
+        format_optional_duration_secs(metrics.median_time_to_merge_secs),
+        format_optional_average(metrics.revisions_per_family),
         format_optional_average(metrics.revisions_per_merged_pr),
         format_optional_average(metrics.review_batches_per_pr),
         format_optional_average(metrics.review_findings_per_pr),
         format_optional_average(metrics.post_merge_followups_per_merged_pr),
     )
+}
+
+fn experiment_delta_line(deltas: &boss_protocol::ExperimentOutcomeDeltas) -> String {
+    format!(
+        "Delta (treatment - control): merge rate {}; first CI {}; CI-fix loops/family {} (median {}); median time to merge {}; revisions/family {}; revisions/merged PR {}; review batches/PR {}; findings/PR {}; post-merge follow-ups/merged PR {}; tokens/merged family {}",
+        format_optional_pp_delta(deltas.merge_rate),
+        format_optional_pp_delta(deltas.first_attempt_ci_pass_rate),
+        format_optional_signed_average(deltas.ci_fix_loops_per_family),
+        format_optional_signed_average(deltas.median_ci_fix_loops_per_family),
+        format_optional_signed_duration_secs(deltas.median_time_to_merge_secs),
+        format_optional_signed_average(deltas.revisions_per_family),
+        format_optional_signed_average(deltas.revisions_per_merged_pr),
+        format_optional_signed_average(deltas.review_batches_per_pr),
+        format_optional_signed_average(deltas.review_findings_per_pr),
+        format_optional_signed_average(deltas.post_merge_followups_per_merged_pr),
+        format_optional_signed_tokens(deltas.tokens_per_merged_family),
+    )
+}
+
+fn format_unsigned_duration_secs(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3_600 {
+        let m = secs / 60;
+        let s = secs % 60;
+        if s == 0 { format!("{m}m") } else { format!("{m}m {s}s") }
+    } else if secs < 86_400 {
+        let h = secs / 3_600;
+        let m = (secs % 3_600) / 60;
+        if m == 0 { format!("{h}h") } else { format!("{h}h {m}m") }
+    } else {
+        let d = secs / 86_400;
+        let h = (secs % 86_400) / 3_600;
+        if h == 0 { format!("{d}d") } else { format!("{d}d {h}h") }
+    }
+}
+
+fn format_optional_duration_secs(value: Option<f64>) -> String {
+    match value {
+        Some(secs) if secs >= 0.0 => format_unsigned_duration_secs(secs.round() as u64),
+        _ => "unknown".to_owned(),
+    }
+}
+
+fn format_optional_signed_duration_secs(value: Option<f64>) -> String {
+    match value {
+        Some(secs) => {
+            let rounded = secs.round() as i64;
+            if rounded == 0 {
+                "0s".to_owned()
+            } else {
+                let sign = if rounded > 0 { "+" } else { "-" };
+                format!("{sign}{}", format_unsigned_duration_secs(rounded.unsigned_abs()))
+            }
+        }
+        None => "unknown".to_owned(),
+    }
+}
+
+fn format_optional_pp_delta(value: Option<f64>) -> String {
+    match value {
+        Some(v) => format!("{:+.1}pp", v * 100.0),
+        None => "unknown".to_owned(),
+    }
+}
+
+fn format_optional_signed_average(value: Option<f64>) -> String {
+    match value {
+        Some(v) => format!("{v:+.2}"),
+        None => "unknown".to_owned(),
+    }
+}
+
+fn format_optional_signed_tokens(value: Option<f64>) -> String {
+    match value {
+        Some(v) => {
+            let rounded = v.round() as i64;
+            if rounded > 0 {
+                format!("+{}", format_tokens(rounded))
+            } else {
+                format_tokens(rounded)
+            }
+        }
+        None => "unknown".to_owned(),
+    }
 }
 
 // ── `boss cost series` ────────────────────────────────────────────────
@@ -2203,14 +2351,21 @@ mod tests {
         boss_protocol::FamilyOutcomeMetrics::builder()
             .families(families)
             .merged_families(merged)
+            .maybe_merge_rate((families > 0).then(|| merged as f64 / families as f64))
             .ci_observed_families(families)
             .first_attempt_ci_passes(families / 2)
+            .ci_fix_loops(families)
             .revisions_before_merge(0)
+            .revisions(families * 2)
             .review_batches(0)
             .review_findings(0)
             .post_merge_followups(0)
             .merged_cost(measurement(0, 0, 0))
             .maybe_first_attempt_ci_pass_rate((families > 0).then_some(0.5))
+            .maybe_ci_fix_loops_per_family((families > 0).then_some(1.0))
+            .maybe_median_ci_fix_loops_per_family((families > 0).then_some(1.0))
+            .maybe_median_time_to_merge_secs((merged > 0).then_some(900.0))
+            .maybe_revisions_per_family((families > 0).then_some(2.0))
             .maybe_revisions_per_merged_pr((merged > 0).then_some(1.5))
             .maybe_tokens_per_merged_family(tokens)
             .merged_families_tokens_unmeasured(if tokens.is_none() { merged } else { 0 })
@@ -2239,9 +2394,9 @@ mod tests {
                     .build(),
                 entry("min_review_changed_lines", "off").build(),
             ],
-            outcomes: boss_protocol::ExperimentOutcomes {
-                experiment: experiment.map(str::to_owned),
-                arms: vec![boss_protocol::ArmOutcomes {
+            outcomes: boss_protocol::ExperimentOutcomes::builder()
+                .maybe_experiment(experiment.map(str::to_owned))
+                .arms(vec![boss_protocol::ArmOutcomes {
                     arm: if experiment.is_some() { "treatment" } else { "all" }.to_owned(),
                     outcomes: outcome_metrics(10, 4, Some(1_234_567.0)),
                     by_driver: vec![
@@ -2254,17 +2409,29 @@ mod tests {
                             outcomes: outcome_metrics(4, 2, None),
                         },
                     ],
-                }],
-                mixed_families: 3,
-                stopped_families: 1,
-                notes: vec!["A note.".to_owned()],
-            },
+                }])
+                .mixed_families(3)
+                .stopped_families(1)
+                .not_enrolled_families(5)
+                .not_recorded_families(2)
+                .comparable(false)
+                .min_comparable_families(15)
+                .maybe_not_comparable_reason(
+                    experiment
+                        .map(|_| "treatment has 10 families and control has 0 families; need 15 per arm".to_owned()),
+                )
+                .notes(vec!["A note.".to_owned()])
+                .build(),
         }
     }
 
     #[test]
     fn the_experiment_listing_names_each_state_and_what_it_waits_on() {
-        let lines = experiment_outcome_lines(&experiment_report(Some("batched_search"), true)).join("\n");
+        let lines = experiment_outcome_lines(
+            &experiment_report(Some("batched_search"), true),
+            &resolve_display_tz(true),
+        )
+        .join("\n");
         assert!(lines.contains("`token_experiments` is on"), "{lines}");
         assert!(
             lines.contains("batched_search") && lines.contains("split  (lane worker_prompt, splits)"),
@@ -2280,22 +2447,32 @@ mod tests {
 
     #[test]
     fn a_switched_off_master_is_said_before_anything_else_is() {
-        let lines = experiment_outcome_lines(&experiment_report(None, false));
+        let lines = experiment_outcome_lines(&experiment_report(None, false), &resolve_display_tz(true));
         assert!(lines[0].contains("is off: every experiment is off"), "{}", lines[0]);
     }
 
     #[test]
     fn an_experiment_prints_each_arm_by_driver_and_what_was_left_out() {
-        let lines = experiment_outcome_lines(&experiment_report(Some("batched_search"), true));
+        let lines = experiment_outcome_lines(
+            &experiment_report(Some("batched_search"), true),
+            &resolve_display_tz(true),
+        );
         let text = lines.join("\n");
         assert!(text.contains("Outcomes of batched_search:"), "{text}");
         assert!(
-            text.contains("treatment: 10 families, 4 merged; first CI passes 5/10 (50.0%)"),
+            text.contains("treatment: 10 families, 4 merged (40.0%); first CI passes 5/10 (50.0%); CI-fix loops/family 1.00 (median 1.00); median time to merge 15m; revisions/family 2.00; revisions/merged PR 1.50"),
             "{text}"
         );
         assert!(text.contains("tokens/merged family 1,234,567"), "{text}");
         assert!(text.contains("first launch on claude: 6 families"), "{text}");
-        assert!(text.contains("Left out: 3 mixed families, 1 stopped family."), "{text}");
+        assert!(
+            text.contains("Not comparable: treatment has 10 families and control has 0 families; need 15 per arm."),
+            "{text}"
+        );
+        assert!(
+            text.contains("Left out: 3 mixed families, 1 stopped family, 5 not enrolled, 2 not recorded."),
+            "{text}"
+        );
         // A family count with nothing to divide by is unknown, never 0.00.
         assert!(text.contains("review batches/PR unknown"), "{text}");
         // Merged families with no measured cost say so beside the figure.
@@ -2306,11 +2483,90 @@ mod tests {
     }
 
     #[test]
-    fn the_all_families_figure_has_no_exclusion_line() {
-        let text = experiment_outcome_lines(&experiment_report(None, true)).join("\n");
+    fn a_comparable_experiment_prints_window_and_treatment_minus_control_deltas() {
+        let mut report = experiment_report(Some("batched_search"), true);
+        report.outcomes.since_epoch_s = Some(1_790_035_200);
+        report.outcomes.until_epoch_s = Some(1_790_121_600);
+        report.outcomes.comparable = true;
+        report.outcomes.not_comparable_reason = None;
+        report.outcomes.deltas = Some(
+            boss_protocol::ExperimentOutcomeDeltas::builder()
+                .merge_rate(0.125)
+                .first_attempt_ci_pass_rate(-0.05)
+                .ci_fix_loops_per_family(-0.5)
+                .median_ci_fix_loops_per_family(-1.0)
+                .median_time_to_merge_secs(-400.0)
+                .revisions_per_family(-0.25)
+                .revisions_per_merged_pr(-0.5)
+                .review_batches_per_pr(0.0)
+                .review_findings_per_pr(-1.25)
+                .post_merge_followups_per_merged_pr(-0.1)
+                .tokens_per_merged_family(-250_000.0)
+                .build(),
+        );
+        let text = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
+        assert!(text.contains("Window:"), "{text}");
+        assert!(!text.contains("Not comparable:"), "{text}");
+        assert!(
+            text.contains(
+                "Delta (treatment - control): merge rate +12.5pp; first CI -5.0pp; CI-fix loops/family -0.50 (median -1.00); median time to merge -6m 40s; revisions/family -0.25; revisions/merged PR -0.50; review batches/PR +0.00; findings/PR -1.25; post-merge follow-ups/merged PR -0.10; tokens/merged family -250,000"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_all_families_figure_has_no_exclusion_or_comparability_line() {
+        let text = experiment_outcome_lines(&experiment_report(None, true), &resolve_display_tz(true)).join("\n");
         assert!(text.contains("Outcomes of every PR family:"), "{text}");
         assert!(text.contains("  all: 10 families"), "{text}");
         assert!(!text.contains("Left out"), "{text}");
+        assert!(!text.contains("Not comparable"), "{text}");
+        assert!(!text.contains("Delta"), "{text}");
+    }
+
+    #[test]
+    fn resolve_optional_window_handles_all_time_one_sided_and_rejects_reversed() {
+        assert_eq!(resolve_optional_window(None, None).unwrap(), (None, None));
+        let (since, until) = resolve_optional_window(Some("2026-07-01T00:00:00Z"), None).unwrap();
+        assert!(since.is_some());
+        assert_eq!(until, None);
+        let (since, until) = resolve_optional_window(None, Some("2026-07-02T00:00:00Z")).unwrap();
+        assert_eq!(since, None);
+        assert!(until.is_some());
+        let err = resolve_optional_window(Some("2026-07-02T00:00:00Z"), Some("2026-07-01T00:00:00Z")).unwrap_err();
+        assert!(err.to_string().contains("--until must be after --since"), "{err:?}");
+    }
+
+    #[test]
+    fn cost_experiment_args_parse_optional_key_and_window_flags() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Exp {
+            #[command(flatten)]
+            args: CostExperimentArgs,
+        }
+        let bare = Exp::try_parse_from(["experiment"]).unwrap().args;
+        assert_eq!(bare.key, None);
+        assert_eq!(bare.since, None);
+        assert_eq!(bare.until, None);
+        assert!(!bare.utc);
+
+        let full = Exp::try_parse_from([
+            "experiment",
+            "batched_search",
+            "--since",
+            "7d",
+            "--until",
+            "1d",
+            "--utc",
+        ])
+        .unwrap()
+        .args;
+        assert_eq!(full.key.as_deref(), Some("batched_search"));
+        assert_eq!(full.since.as_deref(), Some("7d"));
+        assert_eq!(full.until.as_deref(), Some("1d"));
+        assert!(full.utc);
     }
 }
 

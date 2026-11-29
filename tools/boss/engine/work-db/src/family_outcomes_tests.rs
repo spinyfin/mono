@@ -380,31 +380,29 @@ fn without_an_experiment_every_family_with_a_pr_is_read_with_no_arms() {
     let (deleted, _) = family(&db, &product, "deleted", None);
     sql(&db, "UPDATE tasks SET deleted_at='9' WHERE id=?1", [&deleted.id]);
 
-    let records = db.family_outcome_records(None).unwrap();
+    let records = db.family_outcome_records(None, None, None).unwrap();
     let roots: Vec<_> = records.iter().map(|record| record.family_root.as_str()).collect();
     assert_eq!(roots.len(), 2, "{roots:?}");
     assert!(roots.contains(&open.id.as_str()) && roots.contains(&merged.id.as_str()));
     assert!(records.iter().all(|record| record.launch_arms.is_empty()));
     let merged_record = records.iter().find(|record| record.family_root == merged.id).unwrap();
     assert!(merged_record.merged);
+    assert!(merged_record.opened_at_epoch_s.is_some());
+    assert_eq!(merged_record.merged_at_epoch_s, Some(50));
     assert_eq!(merged_record.first_driver.as_deref(), Some("claude"));
-    assert!(
-        !records
-            .iter()
-            .find(|record| record.family_root == open.id)
-            .unwrap()
-            .merged
-    );
+    let open_record = records.iter().find(|record| record.family_root == open.id).unwrap();
+    assert!(!open_record.merged);
+    assert_eq!(open_record.merged_at_epoch_s, None);
 }
 
 #[test]
-fn an_experiment_reads_only_the_families_that_recorded_it_with_every_launch_arm() {
+fn an_experiment_reads_every_family_with_classified_launch_arms_including_not_enrolled_and_not_recorded() {
     let (_dir, db) = open_db();
     let product = create_product(&db);
     let (treated, _) = family(&db, &product, "treated", Some(ALPHA_TREATED));
-    let (_other, _) = family(&db, &product, "other experiment", Some(r#"{"beta":"control"}"#));
-    let (_unrecorded, _) = family(&db, &product, "unrecorded", None);
-    let (_bare, _) = family(&db, &product, "bare", Some("{}"));
+    let (other, _) = family(&db, &product, "other experiment", Some(r#"{"beta":"control"}"#));
+    let (unrecorded, _) = family(&db, &product, "unrecorded", None);
+    let (bare, _) = family(&db, &product, "bare", Some("{}"));
     // A family whose revision launched under the other arm, and one whose
     // revision recorded nothing for the experiment.
     let (flipped, _) = family(&db, &product, "flipped", Some(ALPHA_TREATED));
@@ -431,7 +429,7 @@ fn an_experiment_reads_only_the_families_that_recorded_it_with_every_launch_arm(
         params![never.id, ALPHA_CONTROL],
     );
 
-    let records = db.family_outcome_records(Some("alpha")).unwrap();
+    let records = db.family_outcome_records(Some("alpha"), None, None).unwrap();
     let arms = |root: &Task| {
         let mut arms = records
             .iter()
@@ -442,13 +440,29 @@ fn an_experiment_reads_only_the_families_that_recorded_it_with_every_launch_arm(
         arms.sort();
         arms
     };
-    assert_eq!(records.len(), 3, "only the families that recorded `alpha`");
-    assert_eq!(arms(&treated), [Some("treatment".to_owned())]);
+    assert_eq!(
+        records.len(),
+        6,
+        "every family in window returns for arm/exclusion counting"
+    );
+    assert_eq!(arms(&treated), [RecordedLaunchArm::Arm("treatment".to_owned())]);
     assert_eq!(
         arms(&flipped),
-        [Some("control".to_owned()), Some("treatment".to_owned())]
+        [
+            RecordedLaunchArm::Arm("control".to_owned()),
+            RecordedLaunchArm::Arm("treatment".to_owned()),
+        ]
     );
-    assert_eq!(arms(&half_recorded), [None, Some("control".to_owned())]);
+    assert_eq!(
+        arms(&half_recorded),
+        [
+            RecordedLaunchArm::Arm("control".to_owned()),
+            RecordedLaunchArm::NotEnrolled,
+        ]
+    );
+    assert_eq!(arms(&other), [RecordedLaunchArm::NotEnrolled]);
+    assert_eq!(arms(&bare), [RecordedLaunchArm::NotEnrolled]);
+    assert_eq!(arms(&unrecorded), [RecordedLaunchArm::NotRecorded]);
 }
 
 #[test]
@@ -463,11 +477,17 @@ fn a_family_is_read_through_its_revisions_and_its_review_guide() {
         .unwrap();
     launch(&db, &guide, "claude", Some(ALPHA_CONTROL));
 
-    let records = db.family_outcome_records(Some("alpha")).unwrap();
+    let records = db.family_outcome_records(Some("alpha"), None, None).unwrap();
     assert_eq!(records.len(), 1);
     let mut arms = records[0].launch_arms.clone();
     arms.sort();
-    assert_eq!(arms, [Some("control".to_owned()), Some("treatment".to_owned())]);
+    assert_eq!(
+        arms,
+        [
+            RecordedLaunchArm::Arm("control".to_owned()),
+            RecordedLaunchArm::Arm("treatment".to_owned()),
+        ]
+    );
 }
 
 #[test]
@@ -493,11 +513,15 @@ fn guide_ownership_survives_source_pruning_without_duplicate_runs() {
                 [&comparison],
             );
         }
-        let records = db.family_outcome_records(Some("alpha")).unwrap();
+        let records = db.family_outcome_records(Some("alpha"), None, None).unwrap();
         assert_eq!(records.len(), 1);
         let record = &records[0];
         assert_eq!(record.launch_arms.len(), 2);
-        assert!(record.launch_arms.contains(&Some("control".to_owned())));
+        assert!(
+            record
+                .launch_arms
+                .contains(&RecordedLaunchArm::Arm("control".to_owned()))
+        );
         assert_eq!(record.runs.len(), 1);
         let run = &record.runs[0];
         assert_eq!(run.work_item_id, root.id);
@@ -526,11 +550,11 @@ fn a_post_merge_launch_does_not_move_a_merged_family_into_mixed() {
     launch(&db, &guide, "claude", Some("{}"));
     set_times(&db, &guide.id, 91);
 
-    let records = db.family_outcome_records(Some("alpha")).unwrap();
+    let records = db.family_outcome_records(Some("alpha"), None, None).unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(
         records[0].launch_arms,
-        [Some("treatment".to_owned())],
+        [RecordedLaunchArm::Arm("treatment".to_owned())],
         "post-merge empty-arm launches must not mix a merged family"
     );
 }
@@ -599,12 +623,13 @@ fn outcome_facts_are_counted_per_family_up_to_the_merge() {
     // The first head's CI failed.
     observe_ci(&db.connect().unwrap(), &root.id, Some("h1"), "fail").unwrap();
 
-    let records = db.family_outcome_records(None).unwrap();
+    let records = db.family_outcome_records(None, None, None).unwrap();
     assert_eq!(records.len(), 1);
     let record = &records[0];
     assert!(record.merged);
     assert_eq!(record.first_ci, Some(false));
     assert_eq!(record.revisions, 2, "two launched revisions before the merge");
+    assert_eq!(record.ci_fix_loops, 0, "ordinary revisions are not CI-fix loops");
     assert_eq!(record.review_batches, 2, "pre-merge batches, whatever their status");
     assert_eq!(
         record.findings, 3,
@@ -629,7 +654,7 @@ fn only_merged_families_carry_runs() {
     let (merged, execution) = family(&db, &product, "merged", None);
     add_run(&db, &execution, 5, Some(10));
     merge(&db, &merged.id, 50);
-    let records = db.family_outcome_records(None).unwrap();
+    let records = db.family_outcome_records(None, None, None).unwrap();
     let runs = |root: &Task| {
         records
             .iter()
@@ -649,7 +674,7 @@ fn a_family_with_a_run_with_no_measurement_is_read_as_such() {
     let (merged, execution) = family(&db, &product, "merged", None);
     add_run(&db, &execution, 5, None);
     merge(&db, &merged.id, 50);
-    let records = db.family_outcome_records(None).unwrap();
+    let records = db.family_outcome_records(None, None, None).unwrap();
     assert_eq!(records[0].runs.len(), 1);
     assert_eq!(records[0].runs[0].input_tokens, None);
 }
@@ -657,6 +682,121 @@ fn a_family_with_a_run_with_no_measurement_is_read_as_such() {
 #[test]
 fn an_empty_ledger_reads_as_no_families() {
     let (_dir, db) = open_db();
-    assert!(db.family_outcome_records(None).unwrap().is_empty());
-    assert!(db.family_outcome_records(Some("alpha")).unwrap().is_empty());
+    assert!(db.family_outcome_records(None, None, None).unwrap().is_empty());
+    assert!(db.family_outcome_records(Some("alpha"), None, None).unwrap().is_empty());
+}
+
+#[test]
+fn ci_fix_loops_count_launched_ci_fix_revisions_and_ci_remediation_executions_up_to_merge() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let (root, first) = family(&db, &product, "root", Some(ALPHA_TREATED));
+    set_times(&db, &first.id, 10);
+
+    // One ordinary revision (not a CI-fix loop).
+    let ordinary = make_revision(&db, &product, &root.id, "ordinary revision");
+    let ordinary_exec = create_ready_chore_execution(&db, &ordinary.id);
+    launch(&db, &ordinary_exec, "claude", Some(ALPHA_TREATED));
+    set_times(&db, &ordinary_exec.id, 15);
+
+    // Two launched CI-fix revisions before merge.
+    for (idx, at) in [(1, 20), (2, 25)] {
+        let rev = make_revision(&db, &product, &root.id, &format!("ci fix {idx}"));
+        sql(
+            &db,
+            "UPDATE tasks SET created_via = ?2 WHERE id = ?1",
+            params![rev.id, format!("{CREATED_VIA_CI_FIX_PREFIX}cir_{idx}")],
+        );
+        let exec = create_ready_chore_execution(&db, &rev.id);
+        launch(&db, &exec, "claude", Some(ALPHA_TREATED));
+        set_times(&db, &exec.id, at);
+    }
+
+    // One unlaunched CI-fix revision (must not count).
+    let unlaunched = make_revision(&db, &product, &root.id, "unlaunched ci fix");
+    sql(
+        &db,
+        "UPDATE tasks SET created_via = 'ci-fix:cir_unlaunched' WHERE id = ?1",
+        [&unlaunched.id],
+    );
+    let _never = create_ready_chore_execution(&db, &unlaunched.id);
+
+    // One launched `ci_remediation` retrigger execution before merge (counts).
+    let retrigger = db
+        .create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(root.id.clone())
+                .kind(boss_protocol::ExecutionKind::CiRemediation)
+                .status(boss_protocol::ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    launch(&db, &retrigger, "claude", Some(ALPHA_TREATED));
+    set_times(&db, &retrigger.id, 30);
+
+    // One CI-fix revision launched after merge (must not count).
+    let late_rev = make_revision(&db, &product, &root.id, "late ci fix");
+    sql(
+        &db,
+        "UPDATE tasks SET created_via = 'ci-fix:cir_late' WHERE id = ?1",
+        [&late_rev.id],
+    );
+    let late_exec = create_ready_chore_execution(&db, &late_rev.id);
+    launch(&db, &late_exec, "claude", Some(ALPHA_TREATED));
+    set_times(&db, &late_exec.id, 90);
+
+    merge(&db, &root.id, 50);
+
+    let records = db.family_outcome_records(Some("alpha"), None, None).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].revisions, 3,
+        "ordinary + 2 launched CI-fix revisions before merge"
+    );
+    assert_eq!(
+        records[0].ci_fix_loops, 3,
+        "2 launched CI-fix revisions + 1 launched ci_remediation execution before merge"
+    );
+}
+
+#[test]
+fn window_bounds_filter_families_by_half_open_opened_at() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let (early, _) = family(&db, &product, "early", Some(ALPHA_TREATED));
+    let (at_since, _) = family(&db, &product, "at_since", Some(ALPHA_TREATED));
+    let (middle, _) = family(&db, &product, "middle", Some(ALPHA_CONTROL));
+    let (at_until, _) = family(&db, &product, "at_until", Some(ALPHA_CONTROL));
+    for (task, opened_at) in [(&early, 99), (&at_since, 100), (&middle, 150), (&at_until, 200)] {
+        sql(
+            &db,
+            "UPDATE pr_family_outcomes SET opened_at = ?2 WHERE work_item_id = ?1",
+            params![task.id, opened_at.to_string()],
+        );
+    }
+
+    let roots = |since, until| -> Vec<String> {
+        db.family_outcome_records(Some("alpha"), since, until)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.family_root)
+            .collect()
+    };
+
+    assert_eq!(
+        roots(Some(100), Some(200)),
+        vec![at_since.id.clone(), middle.id.clone()],
+        "half-open [since, until) includes opened_at == since and excludes opened_at == until"
+    );
+    assert_eq!(
+        roots(Some(150), None),
+        vec![middle.id.clone(), at_until.id.clone()],
+        "since-only has no upper bound"
+    );
+    assert_eq!(
+        roots(None, Some(150)),
+        vec![early.id.clone(), at_since.id.clone()],
+        "until-only has no lower bound"
+    );
+    assert_eq!(roots(None, None).len(), 4, "omitting both bounds reads all-time");
 }

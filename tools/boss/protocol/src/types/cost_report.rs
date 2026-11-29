@@ -323,7 +323,8 @@ pub struct ExperimentListEntry {
 }
 
 /// Outcome figures for one set of PR families: one arm, or one driver within
-/// an arm. Every ratio is `None` when its denominator is zero, never zero.
+/// an arm. Every ratio and median is `None` when its denominator or sample is
+/// empty, never zero.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct FamilyOutcomeMetrics {
@@ -331,12 +332,26 @@ pub struct FamilyOutcomeMetrics {
     pub families: u64,
     /// Families whose PR has merged.
     pub merged_families: u64,
+    /// Share of families whose PR has merged (`merged_families / families`);
+    /// `None` when `families == 0`.
+    #[serde(default)]
+    pub merge_rate: Option<f64>,
     /// Families whose first published head reached a terminal CI result.
     pub ci_observed_families: u64,
     /// Of those, the families whose first result was a pass.
     pub first_attempt_ci_passes: u64,
+    /// Launched CI-fix loops (CI-fix revisions and `ci_remediation`
+    /// executions) up to merge (or to now for an open PR), over every family.
+    #[serde(default)]
+    #[builder(default)]
+    pub ci_fix_loops: u64,
     /// Revision work items launched before the merge, over merged families.
     pub revisions_before_merge: u64,
+    /// Revision work items launched up to the merge (or to now for an open
+    /// PR), over every family. Distinct from [`Self::revisions_before_merge`].
+    #[serde(default)]
+    #[builder(default)]
+    pub revisions: u64,
     /// Pre-merge review batches started, over every family.
     pub review_batches: u64,
     /// Findings of the accepted automated review verdicts before the merge
@@ -347,6 +362,22 @@ pub struct FamilyOutcomeMetrics {
     /// Every recorded run of the merged families up to their merge.
     pub merged_cost: super::CostMeasurement,
     pub first_attempt_ci_pass_rate: Option<f64>,
+    /// Mean CI-fix loops per family over every family; `None` when
+    /// `families == 0`.
+    #[serde(default)]
+    pub ci_fix_loops_per_family: Option<f64>,
+    /// Median CI-fix loops per family over every family; `None` when
+    /// `families == 0`.
+    #[serde(default)]
+    pub median_ci_fix_loops_per_family: Option<f64>,
+    /// Median seconds from a family's first launch (`opened_at`) to its merge
+    /// (`merged_at`), over merged families with a valid non-negative duration.
+    #[serde(default)]
+    pub median_time_to_merge_secs: Option<f64>,
+    /// Mean revisions per family over every family (open and merged); distinct
+    /// from [`Self::revisions_per_merged_pr`].
+    #[serde(default)]
+    pub revisions_per_family: Option<f64>,
     pub revisions_per_merged_pr: Option<f64>,
     pub review_batches_per_pr: Option<f64>,
     pub review_findings_per_pr: Option<f64>,
@@ -359,6 +390,38 @@ pub struct FamilyOutcomeMetrics {
     #[serde(default)]
     #[builder(default)]
     pub merged_families_tokens_unmeasured: u64,
+}
+
+/// Treatment-minus-control deltas for each metric on [`FamilyOutcomeMetrics`].
+///
+/// Emitted on [`ExperimentOutcomes::deltas`] only when
+/// [`ExperimentOutcomes::comparable`] is `true`. Each individual delta is
+/// `None` when either arm's underlying figure is `None`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct ExperimentOutcomeDeltas {
+    #[serde(default)]
+    pub merge_rate: Option<f64>,
+    #[serde(default)]
+    pub first_attempt_ci_pass_rate: Option<f64>,
+    #[serde(default)]
+    pub ci_fix_loops_per_family: Option<f64>,
+    #[serde(default)]
+    pub median_ci_fix_loops_per_family: Option<f64>,
+    #[serde(default)]
+    pub median_time_to_merge_secs: Option<f64>,
+    #[serde(default)]
+    pub revisions_per_family: Option<f64>,
+    #[serde(default)]
+    pub revisions_per_merged_pr: Option<f64>,
+    #[serde(default)]
+    pub review_batches_per_pr: Option<f64>,
+    #[serde(default)]
+    pub review_findings_per_pr: Option<f64>,
+    #[serde(default)]
+    pub post_merge_followups_per_merged_pr: Option<f64>,
+    #[serde(default)]
+    pub tokens_per_merged_family: Option<f64>,
 }
 
 /// [`FamilyOutcomeMetrics`] for the families whose first launched execution
@@ -383,19 +446,63 @@ pub struct ArmOutcomes {
 
 /// PR-family outcomes for one experiment, or for every family when none is
 /// selected.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
 pub struct ExperimentOutcomes {
     /// The experiment read, or `None` for the all-families figure.
     pub experiment: Option<String>,
+    /// Inclusive lower bound on family first launch (`opened_at`), in Unix
+    /// epoch seconds, when a window was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_epoch_s: Option<i64>,
+    /// Exclusive upper bound on family first launch (`opened_at`), in Unix
+    /// epoch seconds, when a window was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_epoch_s: Option<i64>,
     /// `treatment` then `control` for an experiment (both present even when
     /// empty); a single `all` arm when none is selected.
+    #[builder(default)]
     pub arms: Vec<ArmOutcomes>,
     /// Families that recorded the experiment but not one arm throughout: another
     /// execution recorded the other arm, or recorded nothing for it. Left out of
     /// `arms`.
+    #[builder(default)]
     pub mixed_families: u64,
     /// Families in which any execution recorded `stopped`. Left out of `arms`.
+    #[builder(default)]
     pub stopped_families: u64,
+    /// Families whose launched executions all recorded a valid arm set without
+    /// this experiment. Left out of `arms`.
+    #[serde(default)]
+    #[builder(default)]
+    pub not_enrolled_families: u64,
+    /// Families in which no execution recorded this experiment and at least one
+    /// launched execution had a missing or unreadable arm set (or no launched
+    /// execution existed before merge). Left out of `arms`.
+    #[serde(default)]
+    #[builder(default)]
+    pub not_recorded_families: u64,
+    /// Whether both `treatment` and `control` meet
+    /// [`Self::min_comparable_families`]. Always `false` when no experiment is
+    /// selected.
+    #[serde(default)]
+    #[builder(default)]
+    pub comparable: bool,
+    /// Minimum PR families required in each arm before the experiment is
+    /// considered comparable and [`Self::deltas`] is emitted.
+    #[serde(default)]
+    #[builder(default)]
+    pub min_comparable_families: u64,
+    /// Human-readable reason why [`Self::comparable`] is `false` when an
+    /// experiment is selected (for example `"treatment has 2 families; need 15"`).
+    /// `None` when comparable or when no experiment is selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_comparable_reason: Option<String>,
+    /// Treatment-minus-control deltas for each metric. Present only when
+    /// [`Self::comparable`] is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deltas: Option<ExperimentOutcomeDeltas>,
+    #[builder(default)]
     pub notes: Vec<String>,
 }
 
@@ -409,4 +516,95 @@ pub struct ExperimentOutcomesReport {
     pub experiments: Vec<ExperimentListEntry>,
     /// The outcomes read: the named experiment's, or every family's.
     pub outcomes: ExperimentOutcomes,
+}
+
+#[cfg(test)]
+mod experiment_outcomes_wire_tests {
+    use super::*;
+    use crate::FrontendRequest;
+
+    #[test]
+    fn get_experiment_outcomes_defaults_optional_window_to_all_time() {
+        let req: FrontendRequest = serde_json::from_str(r#"{"type":"get_experiment_outcomes"}"#).unwrap();
+        assert!(
+            matches!(
+                req,
+                FrontendRequest::GetExperimentOutcomes {
+                    experiment: None,
+                    since_epoch_s: None,
+                    until_epoch_s: None,
+                }
+            ),
+            "unexpected request: {req:?}"
+        );
+
+        let windowed: FrontendRequest = serde_json::from_str(
+            r#"{"type":"get_experiment_outcomes","experiment":"batched_search","since_epoch_s":100,"until_epoch_s":200}"#,
+        )
+        .unwrap();
+        match windowed {
+            FrontendRequest::GetExperimentOutcomes {
+                experiment,
+                since_epoch_s,
+                until_epoch_s,
+            } => {
+                assert_eq!(experiment.as_deref(), Some("batched_search"));
+                assert_eq!(since_epoch_s, Some(100));
+                assert_eq!(until_epoch_s, Some(200));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn experiment_outcomes_omits_deltas_when_not_comparable_and_round_trips_when_present() {
+        let not_comparable = ExperimentOutcomes::builder()
+            .experiment("alpha")
+            .mixed_families(1)
+            .stopped_families(2)
+            .not_enrolled_families(3)
+            .not_recorded_families(4)
+            .comparable(false)
+            .min_comparable_families(15)
+            .not_comparable_reason("treatment has 2 families; need 15")
+            .build();
+        let json = serde_json::to_value(&not_comparable).unwrap();
+        assert!(json.get("deltas").is_none());
+        assert!(json.get("since_epoch_s").is_none());
+        assert!(json.get("until_epoch_s").is_none());
+        assert_eq!(json["not_comparable_reason"], "treatment has 2 families; need 15");
+        assert_eq!(
+            serde_json::from_value::<ExperimentOutcomes>(json).unwrap(),
+            not_comparable
+        );
+
+        let comparable = ExperimentOutcomes::builder()
+            .experiment("alpha")
+            .since_epoch_s(100)
+            .until_epoch_s(500)
+            .comparable(true)
+            .min_comparable_families(15)
+            .deltas(
+                ExperimentOutcomeDeltas::builder()
+                    .merge_rate(0.1)
+                    .first_attempt_ci_pass_rate(-0.05)
+                    .ci_fix_loops_per_family(-0.5)
+                    .median_ci_fix_loops_per_family(-1.0)
+                    .median_time_to_merge_secs(-120.0)
+                    .revisions_per_family(-0.2)
+                    .revisions_per_merged_pr(-0.4)
+                    .review_batches_per_pr(0.0)
+                    .review_findings_per_pr(-1.0)
+                    .post_merge_followups_per_merged_pr(-0.1)
+                    .tokens_per_merged_family(-5000.0)
+                    .build(),
+            )
+            .build();
+        let json = serde_json::to_value(&comparable).unwrap();
+        assert!(json.get("not_comparable_reason").is_none());
+        assert_eq!(json["since_epoch_s"], 100);
+        assert_eq!(json["until_epoch_s"], 500);
+        assert_eq!(json["deltas"]["merge_rate"], 0.1);
+        assert_eq!(serde_json::from_value::<ExperimentOutcomes>(json).unwrap(), comparable);
+    }
 }

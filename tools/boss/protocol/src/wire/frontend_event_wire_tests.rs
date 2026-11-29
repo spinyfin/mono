@@ -2370,13 +2370,7 @@ fn tag_cases() -> Vec<TagCase> {
                 report: crate::ExperimentOutcomesReport {
                     master_switch_on: true,
                     experiments: vec![],
-                    outcomes: crate::ExperimentOutcomes {
-                        experiment: None,
-                        arms: vec![],
-                        mixed_families: 0,
-                        stopped_families: 0,
-                        notes: vec![],
-                    },
+                    outcomes: crate::ExperimentOutcomes::builder().build(),
                 },
             },
             expected_tag: "experiment_outcomes_report",

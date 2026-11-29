@@ -135,15 +135,26 @@ fn an_experiment_compares_arms_excludes_mixed_and_stopped_families_and_splits_by
     let _stopped = family(&db, &product, "stopped", "claude", STOPPED);
     let _unrelated = family(&db, &product, "unrelated", "claude", "{}");
 
-    let records = db.family_outcome_records(Some("alpha")).unwrap();
+    let records = db.family_outcome_records(Some("alpha"), None, None).unwrap();
     let outcomes = build_experiment_outcomes(Some("alpha"), &records);
 
-    assert_eq!((outcomes.mixed_families, outcomes.stopped_families), (1, 1));
+    assert_eq!(
+        (
+            outcomes.mixed_families,
+            outcomes.stopped_families,
+            outcomes.not_enrolled_families,
+            outcomes.not_recorded_families,
+        ),
+        (1, 1, 1, 0)
+    );
     let treatment = arm(&outcomes, "treatment");
     assert_eq!(treatment.outcomes.families, 3);
     assert_eq!(treatment.outcomes.merged_families, 2);
+    assert_eq!(treatment.outcomes.merge_rate, Some(2.0 / 3.0));
     assert_eq!(treatment.outcomes.revisions_before_merge, 1);
     assert_eq!(treatment.outcomes.revisions_per_merged_pr, Some(0.5));
+    assert_eq!(treatment.outcomes.revisions, 1);
+    assert_eq!(treatment.outcomes.revisions_per_family, Some(1.0 / 3.0));
     // First CI: claude's failed on its first head, codex's passed, the open one is unobserved.
     assert_eq!(treatment.outcomes.ci_observed_families, 2);
     assert_eq!(treatment.outcomes.first_attempt_ci_pass_rate, Some(0.5));
@@ -178,7 +189,7 @@ fn without_an_experiment_every_family_gives_one_tokens_per_merged_pr_figure() {
         run(&db, &family.first, 10, Some(tokens));
         merged(&db, &family);
     }
-    let outcomes = build_experiment_outcomes(None, &db.family_outcome_records(None).unwrap());
+    let outcomes = build_experiment_outcomes(None, &db.family_outcome_records(None, None, None).unwrap());
     assert_eq!(outcomes.arms.len(), 1);
     assert_eq!(outcomes.arms[0].arm, ALL_FAMILIES_ARM);
     assert_eq!(outcomes.arms[0].outcomes.families, 3);
@@ -236,7 +247,7 @@ fn a_family_the_sol_share_enrolled_through_a_revision_keeps_its_sol_first_ci() {
         Some(false),
         "Sol judges the first head after Sol enrolled"
     );
-    let family = db.family_outcome_records(None).unwrap();
+    let family = db.family_outcome_records(None, None, None).unwrap();
     assert_eq!(family.len(), 1);
     assert_eq!(
         family[0].first_ci,
