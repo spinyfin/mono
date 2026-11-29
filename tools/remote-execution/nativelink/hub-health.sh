@@ -220,6 +220,7 @@ read -r raw_lines log_events log_lines forced_evictions operation_timeouts lost_
       if (substr($0, RSTART + 13, 19) < since) next
       seen++
     }
+    # These three message strings are pinned to worker-slots-exporter.py by config_test.sh.
     /"message":"Worker timed out, removing from pool"/ { evicted++ }
     /"message":"Worker did not acknowledge a kill in time, removing from pool"/ { evicted++ }
     /"message":"Timing out operation"/ { timed_out++ }

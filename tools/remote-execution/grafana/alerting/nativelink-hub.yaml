@@ -15,6 +15,14 @@
 #     = 10). Worker reconnect backoff caps at 30s; uptime > 180s and `for: 5m`
 #     keep normal hub restarts and worker reconnects silent while catching a
 #     dropped/evicted worker.
+#   - Hub restart loop: a planned restart is one change of
+#     nativelink_hub_start_time_seconds, after which uptime grows past the
+#     120s/180s gates. nativelink-macos-hub.service has Restart=always
+#     RestartSec=5, so a hub that crashes every 60-170s (OOM or panic under
+#     load) never reaches those gates and the status-probe and workers rules
+#     stay silent. changes(start_time[30m]) >= 3 is well above a single
+#     planned restart (1) and fires on that abnormal pattern. Panel 128
+#     graphs the 24h count.
 #   - Burst of worker command timeouts or kills: quiet days (11-24..11-26) saw
 #     1-8/day; 8-day 15m distribution had p95=2.1 / p99=6.1 for KILLED_TIMEOUT
 #     and p95=3.05 / p99=11.19 for all kills; 11-23 burst peaked at 25 in 15m.
@@ -83,7 +91,7 @@ groups:
         dashboardUid: nativelink-overview
         panelId: 146
         noDataState: OK
-        executionErrorState: Alerting
+        execErrState: Alerting
         for: 0s
         annotations:
           summary: NativeLink hub CAS FilesystemStore::check_health stat timed out
@@ -145,7 +153,7 @@ groups:
         dashboardUid: nativelink-overview
         panelId: 141
         noDataState: OK
-        executionErrorState: Alerting
+        execErrState: Alerting
         for: 1m
         annotations:
           summary: NativeLink hub loopback /status probe is failing (non-200 or timeout)
@@ -208,7 +216,7 @@ groups:
         dashboardUid: nativelink-overview
         panelId: 145
         noDataState: OK
-        executionErrorState: Alerting
+        execErrState: Alerting
         for: 5m
         annotations:
           summary: Fewer NativeLink workers connected than expected for >5m
@@ -270,7 +278,7 @@ groups:
         dashboardUid: nativelink-overview
         panelId: 147
         noDataState: OK
-        executionErrorState: Alerting
+        execErrState: Alerting
         for: 0s
         annotations:
           summary: Burst of worker command timeouts (>15/15m) or action kills (>20/15m)
@@ -331,7 +339,7 @@ groups:
         dashboardUid: nativelink-overview
         panelId: 146
         noDataState: OK
-        executionErrorState: Alerting
+        execErrState: Alerting
         for: 0s
         annotations:
           summary: NativeLink hub kill-ack worker eviction or >=3 scheduler Action.timeouts in 15m
@@ -391,7 +399,7 @@ groups:
         dashboardUid: nativelink-overview
         panelId: 146
         noDataState: OK
-        executionErrorState: Alerting
+        execErrState: Alerting
         for: 0s
         annotations:
           summary: NativeLink hub logged a compressed-upload decoded-size error
@@ -451,7 +459,7 @@ groups:
         dashboardUid: nativelink-overview
         panelId: 149
         noDataState: OK
-        executionErrorState: Alerting
+        execErrState: Alerting
         for: 5m
         annotations:
           summary: /mnt/cache is above 96% full for 5m
@@ -462,6 +470,68 @@ groups:
             volume toward ENOSPC.
         labels:
           severity: warning
+          service: nativelink-hub
+        isPaused: false
+
+      - uid: nl-hub-restart-loop
+        title: NativeLink hub restart loop
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 2400
+              to: 0
+            datasourceUid: PBFA97CFB590B2093
+            model:
+              expr: >-
+                changes(nativelink_hub_start_time_seconds[30m])
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 2400
+              to: 0
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 2.5
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - B
+                  reducer:
+                    params: []
+                    type: last
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: B
+              type: threshold
+        dashboardUid: nativelink-overview
+        panelId: 128
+        noDataState: OK
+        execErrState: Alerting
+        for: 0s
+        annotations:
+          summary: NativeLink hub restarted at least 3 times in 30m
+          description: >-
+            nativelink_hub_start_time_seconds changed >=3 times in 30m. A
+            planned restart is one change; a hub that crashes every 60-170s
+            stays below the 120s/180s uptime gates on the status-probe and
+            workers rules, so those stay silent. Inspect the hub journal,
+            cgroup memory, and systemd Result (oom-kill vs exit-code).
+        labels:
+          severity: critical
           service: nativelink-hub
         isPaused: false
 
@@ -482,6 +552,9 @@ groups:
                 or max(absent(up{job="nativelink-pool"}))
                 or absent(nativelink_hub_journal_watch_up)
                 or absent(nativelink_hub_status_last_probe_timestamp_seconds)
+                or absent(nativelink_hub_start_time_seconds)
+                or absent(nativelink_hub_expected_workers)
+                or ((time() - max(node_textfile_mtime_seconds{file=~".*nativelink_hub.prom"})) > 120)
                 or vector(0)
               instant: true
               intervalMs: 1000
@@ -518,14 +591,19 @@ groups:
         dashboardUid: nativelink-overview
         panelId: 141
         noDataState: Alerting
-        executionErrorState: Alerting
+        execErrState: Alerting
         for: 3m
         annotations:
           summary: NativeLink hub monitoring has been unavailable for 3m
           description: >-
             Prometheus cannot scrape the pool exporter, the hub journal is
-            unreadable or its follower stopped, or the last /status probe is
-            older than 90s. Hub event alerts cannot be trusted until restored.
+            unreadable or its follower stopped, the last /status probe is
+            older than 90s, nativelink_hub_start_time_seconds or
+            nativelink_hub_expected_workers is missing (the status-probe and
+            workers rules gate on those and stay silently Normal with
+            noDataState: OK when they are absent), or nativelink_hub.prom is
+            more than 120s stale. Hub event alerts cannot be trusted until
+            restored.
         labels:
           severity: warning
           service: nativelink-hub

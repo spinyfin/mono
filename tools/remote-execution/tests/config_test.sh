@@ -327,10 +327,21 @@ fi
 grep -q -F 'journalctl --unit nativelink-macos-hub.service --output json --all --lines=1' "$readme" ||
   fail "README.md must describe the JSON journal access check with --all"
 grep -q -F -e '--follow --no-tail --after-cursor <cursor>' "$readme" ||
-  fail "README.md must describe cursor-based journal follow, not --output cat --lines=0"
-if grep -q -F 'journalctl --quiet --unit nativelink-macos-hub.service --output cat --follow --lines=0' "$readme"; then
-  fail "README.md must not describe the old cat --lines=0 journal follower"
-fi
+  fail "README.md must describe the cursor-based journal follower (--follow --no-tail --after-cursor)"
+# The exporter's journal counters and hub-health.sh's awk classifier read the
+# same NativeLink message strings. Pin them together so a NativeLink reword
+# cannot leave the counters at 0 (which the alerts read as healthy) while
+# hub-health.sh still trips, or the reverse.
+for msg in \
+  '"message":"Worker timed out, removing from pool"' \
+  '"message":"Worker did not acknowledge a kill in time, removing from pool"' \
+  '"message":"Timing out operation"'
+do
+  grep -q -F "$msg" "$health" ||
+    fail "hub-health.sh must classify ${msg}"
+  grep -q -F "$msg" "$slots_exporter" ||
+    fail "worker-slots-exporter.py must classify ${msg}"
+done
 grep -q -x '## Hub metrics' "$readme" ||
   fail "README.md must keep its \"Hub metrics\" section"
 grep -q -F 'copy_if_changed' "$readme" && grep -q -F 'cmp -s' "$readme" ||
@@ -427,7 +438,12 @@ with open(dash_path) as f:
     dash = json.load(f)
 
 from pathlib import Path
-ast.parse((Path(dash_path).parent.parent / "preview-alerts.py").read_text())
+preview_text = (Path(dash_path).parent.parent / "preview-alerts.py").read_text()
+ast.parse(preview_text)
+assert "omit=(\"nativelink_hub_start_time_seconds\",)" in preview_text
+assert "omit=(\"nativelink_hub_expected_workers\",)" in preview_text
+assert "node_textfile_mtime_seconds=\"time() - 180\"" in preview_text
+assert "nativelink_hub_start_time_seconds_changes" in preview_text
 for path in Path(dash_path).parent.glob("*.json"):
     other = json.loads(path.read_text())
     assert other["uid"] and other["panels"], path
@@ -470,6 +486,10 @@ with open(alert_path) as f:
 
 assert "apiVersion: 1" in alert_text
 assert "PBFA97CFB590B2093" in alert_text
+assert "executionErrorState" not in alert_text, (
+    "nativelink-hub.yaml must not use the legacy dashboard-panel key "
+    "executionErrorState; Grafana file provisioning reads execErrState"
+)
 for uid in (
     "nl-hub-store-health-timeout",
     "nl-hub-status-probe-failed",
@@ -478,9 +498,18 @@ for uid in (
     "nl-hub-sched-timeouts-evictions",
     "nl-hub-decoded-size-error",
     "nl-hub-cache-disk-full",
+    "nl-hub-restart-loop",
     "nl-hub-monitoring-unavailable",
 ):
     assert f"uid: {uid}" in alert_text, f"missing alert rule uid {uid}"
+rule_uids = re.findall(r"^\s+- uid: (\S+)", alert_text, re.M)
+exec_err = re.findall(r"^\s+execErrState:\s*(\S+)", alert_text, re.M)
+assert len(rule_uids) == len(exec_err) and rule_uids, (rule_uids, exec_err)
+assert all(state == "Alerting" for state in exec_err), exec_err
+assert "changes(nativelink_hub_start_time_seconds[30m])" in alert_text
+assert "absent(nativelink_hub_start_time_seconds)" in alert_text
+assert "absent(nativelink_hub_expected_workers)" in alert_text
+assert "node_textfile_mtime_seconds{file=~\".*nativelink_hub.prom\"}" in alert_text
 for m in re.finditer(r"panelId:\s*(\d+)", alert_text):
     pid = int(m.group(1))
     assert pid in ids, f"alert rule references nonexistent panelId {pid}"
