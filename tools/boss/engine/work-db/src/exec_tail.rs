@@ -86,6 +86,7 @@ impl WorkDb {
         };
         let mut pending = PendingEvents::new();
         if cancelled {
+            crate::exec_status_helpers::record_cancel_reason(&tx, execution_id, "task changed")?;
             stage_execution_terminal(&mut pending, &tx, execution_id, &execution.work_item_id)?;
         }
         commit_and_publish(tx, pending, &self.event_bus)?;
@@ -133,6 +134,7 @@ impl WorkDb {
         let task_demoted = demote_active_if_latest_execution(&tx, &execution.work_item_id, execution_id, &now)?;
         let mut pending = PendingEvents::new();
         if exec_cancelled {
+            crate::exec_status_helpers::record_cancel_reason(&tx, execution_id, "explicit stop")?;
             stage_execution_terminal(&mut pending, &tx, execution_id, &execution.work_item_id)?;
         }
         commit_and_publish(tx, pending, &self.event_bus)?;

@@ -238,8 +238,7 @@ pub(crate) fn classify<'a>(rec: &'a UsageRunRecord, task: Option<&'a UsageTaskRe
 ///
 /// Never-started executions (`execution_started_at_epoch_s == None`) and
 /// non-implementation execution kinds (reviews, guides, design, overhead) are
-/// excluded. An open-ended execution (`finished_at == None`) is treated as still
-/// live (`+∞`). Back-to-back sequential executions where one finishes at the
+/// excluded. Only live statuses with no finish time are open-ended (`+∞`). Back-to-back sequential executions where one finishes at the
 /// exact second another starts do not overlap (`start_a < end_b && start_b < end_a`).
 pub(crate) fn mark_overlapping_executions(runs: &mut [RunFacts<'_>]) {
     #[derive(Clone, Copy)]
@@ -253,10 +252,28 @@ pub(crate) fn mark_overlapping_executions(runs: &mut [RunFacts<'_>]) {
         if facts.spend_class != SpendClass::Implementation {
             continue;
         }
+        let item = by_work_item.entry(facts.rec.work_item_id.as_str()).or_default();
+        for peer in &facts.rec.execution_peers {
+            if peer
+                .finished_at_epoch_s
+                .is_none_or(|end| end >= peer.started_at_epoch_s)
+            {
+                item.insert(
+                    peer.execution_id.as_str(),
+                    Interval {
+                        start: peer.started_at_epoch_s,
+                        end: peer.finished_at_epoch_s,
+                    },
+                );
+            }
+        }
         let Some(start) = facts.rec.execution_started_at_epoch_s else {
             continue;
         };
         let end = facts.rec.execution_finished_at_epoch_s;
+        if end.is_none() && !matches!(facts.rec.execution_status.as_str(), "running" | "waiting_human") {
+            continue;
+        }
         if end.is_some_and(|finish| finish < start) {
             continue;
         }

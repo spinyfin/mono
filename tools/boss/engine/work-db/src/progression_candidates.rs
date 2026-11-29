@@ -193,27 +193,7 @@ const LIVE_OR_PENDING: &str = "('queued','ready','waiting_dependency','claimed',
 /// Execution statuses of a progression run that died rather than reported.
 const INFRASTRUCTURE_FAILED: &str = "('failed','orphaned','abandoned')";
 
-/// Whether progression execution `x` failed before its driver started. The
-/// durable marker includes slot collisions without counting them in the
-/// driver's pre-start streak. Session identities are transient teardown state.
-/// Keep the start-time and pre-start-count fallbacks for older executions.
-pub(crate) fn launch_failed_sql(x: &str) -> String {
-    format!(
-        "({x}.status = 'failed' AND ({x}.launch_failed = 1
-          OR {x}.pre_start_failure_count > 0 OR {x}.started_at IS NULL))"
-    )
-}
-
-/// Recorded error text of execution `x`: `last_error`, else the latest run's
-/// `error_text`. The candidate view and the ladder read the same body.
-pub(crate) fn execution_error_sql(x: &str) -> String {
-    format!(
-        "COALESCE(NULLIF(TRIM({x}.last_error), ''),
-                 (SELECT r.error_text FROM work_runs r
-                  WHERE r.execution_id = {x}.id
-                  ORDER BY r.created_at DESC, r.id DESC LIMIT 1), '')"
-    )
-}
+use crate::exec_status_helpers::{execution_error_sql, launch_failed_sql};
 
 /// Whether progression execution `x` died because the host could not reach
 /// the API (DNS / ENOTFOUND / connection-refused), not because of the item.

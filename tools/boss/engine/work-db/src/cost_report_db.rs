@@ -36,6 +36,8 @@
 //! guide runs are not part of its token figures.
 
 use super::*;
+use crate::exec_status_helpers::{execution_error_sql, launch_failed_sql};
+use std::sync::LazyLock;
 
 use boss_engine_storage_values::CostRunRecord;
 use boss_usage_report::{
@@ -174,7 +176,11 @@ pub(super) fn migrate_execution_owner_task(conn: &Connection) -> Result<()> {
 /// Run, execution and launch-tuple columns of [`UsageRunRecord`], in field
 /// order of [`map_usage_run_record`]. Timestamps are cast in the projection
 /// only, so the `WHERE` below matches the index expression.
-const USAGE_RUN_COLUMNS: &str = "
+static USAGE_RUN_COLUMNS: LazyLock<String> = LazyLock::new(|| {
+    let error = usage_execution_error_sql();
+    let launch_failed = launch_failed_sql("we");
+    format!(
+        "
     wr.id,
     wr.status,
     CAST(wr.created_at AS INTEGER),
@@ -212,16 +218,7 @@ const USAGE_RUN_COLUMNS: &str = "
     we.owner_task_id,
     wr.tool_calls_json,
     we.run_done_outcome,
-    COALESCE(
-        NULLIF(TRIM(we.last_error), ''),
-        NULLIF(TRIM(wr.error_text), ''),
-        (SELECT NULLIF(TRIM(r.error_text), '')
-           FROM work_runs r
-          WHERE r.execution_id = we.id
-            AND NULLIF(TRIM(r.error_text), '') IS NOT NULL
-          ORDER BY CAST(r.created_at AS INTEGER) DESC, r.id DESC
-          LIMIT 1)
-    ),
+    {error},
     CASE WHEN we.status = 'abandoned' THEN (
         SELECT a.reason_code
           FROM task_status_audit a
@@ -231,8 +228,10 @@ const USAGE_RUN_COLUMNS: &str = "
          ORDER BY a.id DESC
          LIMIT 1
     ) END,
-    we.launch_failed
-";
+    {launch_failed}
+"
+    )
+});
 
 fn map_usage_run_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
     let driver = row
@@ -240,6 +239,7 @@ fn map_usage_run_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
         .filter(|slug| !slug.is_empty())
         .map_or(RecordedDriver::Unknown, RecordedDriver::LaunchTuple);
     Ok(UsageRunRecord {
+        execution_peers: Vec::new(),
         run_id: row.get(0)?,
         run_status: row.get(1)?,
         run_created_at_epoch_s: row.get(2)?,
@@ -370,7 +370,11 @@ fn fill_resolved_drivers_with_cache<'a>(
 
 /// Execution columns of [`UsageExecutionRecord`] in field order of
 /// [`map_usage_execution_record`].
-const USAGE_EXECUTION_COLUMNS: &str = "
+static USAGE_EXECUTION_COLUMNS: LazyLock<String> = LazyLock::new(|| {
+    let error = usage_execution_error_sql();
+    let launch_failed = launch_failed_sql("we");
+    format!(
+        "
     we.id,
     we.work_item_id,
     we.kind,
@@ -387,15 +391,7 @@ const USAGE_EXECUTION_COLUMNS: &str = "
     (SELECT role FROM pr_review_batch_members WHERE execution_id = we.id),
     we.owner_task_id,
     we.run_done_outcome,
-    COALESCE(
-        NULLIF(TRIM(we.last_error), ''),
-        (SELECT NULLIF(TRIM(r.error_text), '')
-           FROM work_runs r
-          WHERE r.execution_id = we.id
-            AND NULLIF(TRIM(r.error_text), '') IS NOT NULL
-          ORDER BY CAST(r.created_at AS INTEGER) DESC, r.id DESC
-          LIMIT 1)
-    ),
+    {error},
     CASE WHEN we.status = 'abandoned' THEN (
         SELECT a.reason_code
           FROM task_status_audit a
@@ -405,8 +401,10 @@ const USAGE_EXECUTION_COLUMNS: &str = "
          ORDER BY a.id DESC
          LIMIT 1
     ) END,
-    we.launch_failed
-";
+    {launch_failed}
+"
+    )
+});
 
 fn map_usage_execution_record(row: &Row) -> rusqlite::Result<UsageExecutionRecord> {
     let driver = row
@@ -616,10 +614,11 @@ impl WorkDb {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
             let run_source = usage_run_source();
             let sql = format!(
-                "SELECT {USAGE_RUN_COLUMNS}
+                "SELECT {run_columns}
                  FROM {run_source}
                  WHERE CAST(wr.created_at AS INTEGER) >= ?1 AND CAST(wr.created_at AS INTEGER) < ?2
-                 ORDER BY CAST(wr.created_at AS INTEGER) ASC, wr.id ASC"
+                 ORDER BY CAST(wr.created_at AS INTEGER) ASC, wr.id ASC",
+                run_columns = *USAGE_RUN_COLUMNS
             );
             runs = tx
                 .prepare(&sql)?
@@ -659,6 +658,7 @@ impl WorkDb {
                     map_usage_task_record(row, &roots)
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            fill_execution_peers(&tx, &mut runs)?;
             fill_review_guide_families(&tx, &mut runs)?;
             tx.commit()?;
         }
@@ -698,10 +698,11 @@ impl WorkDb {
 
             let run_source = usage_run_source();
             let run_sql = format!(
-                "SELECT {USAGE_RUN_COLUMNS}
+                "SELECT {run_columns}
                  FROM {run_source}
                  WHERE CAST(wr.created_at AS INTEGER) >= ?1 AND CAST(wr.created_at AS INTEGER) < ?2
-                 ORDER BY CAST(wr.created_at AS INTEGER) ASC, wr.id ASC"
+                 ORDER BY CAST(wr.created_at AS INTEGER) ASC, wr.id ASC",
+                run_columns = *USAGE_RUN_COLUMNS
             );
             runs = tx
                 .prepare(&run_sql)?
@@ -714,12 +715,13 @@ impl WorkDb {
             )?);
 
             let exec_sql = format!(
-                "SELECT {USAGE_EXECUTION_COLUMNS}
+                "SELECT {execution_columns}
                  FROM work_executions we
                  WHERE we.finished_at IS NOT NULL
                    AND CAST(we.finished_at AS INTEGER) >= ?1
                    AND CAST(we.finished_at AS INTEGER) < ?2
-                 ORDER BY CAST(we.finished_at AS INTEGER) ASC, we.id ASC"
+                 ORDER BY CAST(we.finished_at AS INTEGER) ASC, we.id ASC",
+                execution_columns = *USAGE_EXECUTION_COLUMNS
             );
             finished_executions = tx
                 .prepare(&exec_sql)?
@@ -751,11 +753,12 @@ impl WorkDb {
                 exec_ids.dedup();
                 if !exec_ids.is_empty() {
                     let extra_exec_run_sql = format!(
-                        "SELECT {USAGE_RUN_COLUMNS}
+                        "SELECT {run_columns}
                          FROM {run_source}
                          WHERE we.id IN (SELECT value FROM json_each(?1))
                            AND (CAST(wr.created_at AS INTEGER) < ?2 OR CAST(wr.created_at AS INTEGER) >= ?3)
-                         ORDER BY CAST(wr.created_at AS INTEGER) ASC, wr.id ASC"
+                         ORDER BY CAST(wr.created_at AS INTEGER) ASC, wr.id ASC",
+                        run_columns = *USAGE_RUN_COLUMNS
                     );
                     let extra_exec_runs = tx
                         .prepare(&extra_exec_run_sql)?
@@ -828,11 +831,12 @@ impl WorkDb {
                 if !chain_task_ids.is_empty() {
                     let owned = execution_owned_by_any_sql("?1");
                     let extra_run_sql = format!(
-                        "SELECT {USAGE_RUN_COLUMNS}
+                        "SELECT {run_columns}
                          FROM {run_source}
                          WHERE {owned}
                            AND (CAST(wr.created_at AS INTEGER) < ?2 OR CAST(wr.created_at AS INTEGER) >= ?3)
-                         ORDER BY CAST(wr.created_at AS INTEGER) ASC, wr.id ASC"
+                         ORDER BY CAST(wr.created_at AS INTEGER) ASC, wr.id ASC",
+                        run_columns = *USAGE_RUN_COLUMNS
                     );
                     let extra_runs = tx
                         .prepare(&extra_run_sql)?
@@ -894,6 +898,7 @@ impl WorkDb {
                     map_usage_task_record(row, &roots)
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            fill_execution_peers(&tx, &mut runs)?;
             fill_review_guide_families(&tx, &mut runs)?;
             tx.commit()?;
         }
@@ -1161,12 +1166,13 @@ fn late_usage_runs(
     let run_source = usage_run_source();
     let owned = execution_owned_by_any_sql("?3");
     let sql = format!(
-        "SELECT {USAGE_RUN_COLUMNS}
+        "SELECT {run_columns}
          FROM {run_source}
          WHERE CAST(wr.created_at AS INTEGER) >= ?1
            AND (wr.execution_id IN (SELECT value FROM json_each(?2))
                 OR {owned})
-         ORDER BY CAST(wr.created_at AS INTEGER) ASC, wr.id ASC"
+         ORDER BY CAST(wr.created_at AS INTEGER) ASC, wr.id ASC",
+        run_columns = *USAGE_RUN_COLUMNS
     );
     Ok(tx
         .prepare(&sql)?
@@ -1179,6 +1185,60 @@ fn late_usage_runs(
             map_usage_run_record,
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn usage_execution_error_sql() -> String {
+    let error = execution_error_sql("we");
+    format!(
+        "COALESCE(CASE WHEN we.status = 'cancelled' THEN
+        (SELECT a.detail FROM task_status_audit a
+         WHERE a.work_item_id = we.work_item_id AND a.execution_id = we.id
+           AND a.property = 'execution_cancelled' ORDER BY a.id DESC LIMIT 1)
+        END, {error})"
+    )
+}
+
+/// Fetch intervals without a run-created-at predicate; these carry no countable usage.
+fn fill_execution_peers(conn: &Connection, runs: &mut [UsageRunRecord]) -> Result<()> {
+    let mut ids: Vec<&str> = runs.iter().map(|r| r.work_item_id.as_str()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut peers: HashMap<String, Vec<boss_usage_report::UsageExecutionInterval>> = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT we.work_item_id, we.id, CAST(we.started_at AS INTEGER),
+                CASE WHEN we.status IN ('running', 'waiting_human') THEN CAST(we.finished_at AS INTEGER)
+                     ELSE COALESCE(CAST(we.finished_at AS INTEGER),
+                         (SELECT MAX(CAST(r.finished_at AS INTEGER)) FROM work_runs r WHERE r.execution_id = we.id)) END,
+                we.kind, we.status
+         FROM work_executions we
+         WHERE we.work_item_id IN (SELECT value FROM json_each(?1)) AND we.started_at IS NOT NULL"
+    )?;
+    let rows = stmt.query_map([query_ensure::id_array(&ids)], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            boss_usage_report::UsageExecutionInterval {
+                execution_id: row.get(1)?,
+                started_at_epoch_s: row.get(2)?,
+                finished_at_epoch_s: row.get(3)?,
+            },
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+        ))
+    })?;
+    for row in rows {
+        let (item, interval, kind, status) = row?;
+        if boss_usage_report::spend_class(&kind) != boss_protocol::SpendClass::Implementation {
+            continue;
+        }
+        if interval.finished_at_epoch_s.is_none() && !matches!(status.as_str(), "running" | "waiting_human") {
+            continue;
+        }
+        peers.entry(item).or_default().push(interval);
+    }
+    for run in runs {
+        run.execution_peers = peers.get(&run.work_item_id).cloned().unwrap_or_default();
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1213,6 +1273,239 @@ mod tests {
                 params![input_tokens, output_tokens, run_id],
             )
             .unwrap();
+    }
+
+    fn projected_reason(run: &UsageRunRecord) -> String {
+        boss_usage_report::classify_end_reason(boss_usage_report::EndReasonInput {
+            execution_status: &run.execution_status,
+            run_done_outcome: run.execution_run_done_outcome.as_deref(),
+            error_text: run.execution_error_text.as_deref(),
+            abandon_reason: run.execution_abandon_reason.as_deref(),
+            execution_started: run.execution_started_at_epoch_s.is_some(),
+            launch_failed: run.execution_launch_failed,
+        })
+        .value
+        .to_owned()
+    }
+
+    #[test]
+    fn cancellation_writers_preserve_provenance_without_failure_badges() {
+        let (_dir, db) = open_db();
+        let product = create_product(&db);
+        for (reason, expected) in [
+            (
+                "start from the board refused: host ineligible",
+                "cancelled:board_start_refused",
+            ),
+            (
+                "pause-only forced dispatch refused: not paused",
+                "cancelled:pause_refused",
+            ),
+            (
+                "--host only applies to a queued execution",
+                "cancelled:host_flag_not_queued",
+            ),
+            ("parked", "cancelled:parked"),
+            ("parent PR merged", "cancelled:parent_pr_merged"),
+            (
+                "requested host dispatch failed during lease: timeout",
+                "cancelled:requested_host_failed",
+            ),
+            ("explicit cancel", "cancelled:explicit"),
+        ] {
+            let chore = create_test_chore(&db, &product, reason);
+            let execution = create_ready_chore_execution(&db, &chore.id);
+            // A parked revision can retain its PR without ever starting a run;
+            // series attributes that distinct PR by the execution's end reason.
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE work_executions SET pr_url = 'https://github.com/example/repo/pull/1' WHERE id = ?1",
+                    [&execution.id],
+                )
+                .unwrap();
+            let cancelled = db
+                .cancel_execution_with(
+                    &execution.id,
+                    crate::CancelExecutionOpts {
+                        reason: Some(reason.to_owned()),
+                        queued_only: true,
+                        record_failure_reason: false,
+                    },
+                )
+                .unwrap();
+            assert_eq!(cancelled.last_error, None);
+            // No run exists: the series execution projection must still carry the reason.
+            let records = db.usage_series_records_for_window(0, i64::MAX).unwrap();
+            let exec = records
+                .finished_executions
+                .iter()
+                .find(|e| e.execution_id == execution.id)
+                .unwrap();
+            assert_eq!(exec.execution_error_text.as_deref(), Some(reason));
+            let query = boss_usage_report::UsageSeriesQuery::builder()
+                .since_epoch_s(0)
+                .until_epoch_s(4_000_000_000)
+                .generated_at_epoch_s(4_000_000_000)
+                .capture_start_epoch_s(0)
+                .completed_at_start_epoch_s(0)
+                .retention_max_age_secs(86_400)
+                .bucket(boss_protocol::UsageBucketWidth::Week)
+                .group_by(boss_protocol::UsageDimension::EndReason)
+                .build();
+            let report = boss_usage_report::build_usage_series_report(&query, &records, None);
+            assert!(
+                report.groups.iter().any(|g| g == expected),
+                "missing {expected}: {:?}",
+                report.groups
+            );
+        }
+        for (demote, expected) in [(false, "cancelled:task_changed"), (true, "cancelled:explicit_stop")] {
+            let chore = create_test_chore(&db, &product, expected);
+            let execution = create_ready_chore_execution(&db, &chore.id);
+            db.start_execution_run(&execution.id, "agent", "repo", "lease", "ws", "/tmp/ws")
+                .unwrap();
+            if demote {
+                assert!(db.cancel_running_execution_and_demote_task(&execution.id).unwrap().0);
+            } else {
+                assert!(db.cancel_running_execution(&execution.id).unwrap());
+            }
+            let records = db.usage_records_for_window(0, i64::MAX).unwrap();
+            let run = records.runs.iter().find(|r| r.execution_id == execution.id).unwrap();
+            assert_eq!(projected_reason(run), expected);
+            assert_eq!(db.get_execution(&execution.id).unwrap().last_error, None);
+        }
+    }
+
+    #[test]
+    fn fatal_driver_writer_projects_driver_error_end_reason() {
+        let (_dir, db) = open_db();
+        let product = create_product(&db);
+        let chore = create_test_chore(&db, &product, "fatal driver");
+        let execution = create_ready_chore_execution(&db, &chore.id);
+        db.start_execution_run(&execution.id, "agent", "repo", "lease", "ws", "/tmp/ws")
+            .unwrap();
+        db.fail_pane_parked_execution(
+            &execution.id,
+            "driver reported terminal error: Fatal error: {\"type\":\"error\",\"status\":400}",
+        )
+        .unwrap();
+        let records = db.usage_records_for_window(0, i64::MAX).unwrap();
+        assert_eq!(projected_reason(&records.runs[0]), "failed:driver_error");
+    }
+
+    #[test]
+    fn all_runs_share_latest_execution_error_and_legacy_launch_failure() {
+        let (_dir, db) = open_db();
+        let product = create_product(&db);
+        let chore = create_test_chore(&db, &product, "two runs");
+        let execution = create_ready_chore_execution(&db, &chore.id);
+        let first = create_run(&db, &execution.id, "failed");
+        let second = create_run(&db, &execution.id, "failed");
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE work_runs SET created_at = '1000', error_text = 'progression-run-timeout: old' WHERE id = ?1",
+            [&first],
+        )
+        .unwrap();
+        conn.execute("UPDATE work_runs SET created_at = '1500', error_text = 'driver reported terminal error: fatal' WHERE id = ?1", [&second]).unwrap();
+        conn.execute("UPDATE work_executions SET status = 'failed', started_at = '900', finished_at = '1800', last_error = NULL WHERE id = ?1", [&execution.id]).unwrap();
+        drop(conn);
+        let records = db.usage_records_for_window(0, 2000).unwrap();
+        assert_eq!(records.runs.len(), 2);
+        for run in &records.runs {
+            assert_eq!(projected_reason(run), "failed:driver_error");
+        }
+        let series = db.usage_series_records_for_window(0, 2000).unwrap();
+        assert_eq!(
+            series.finished_executions[0].execution_error_text,
+            records.runs[0].execution_error_text
+        );
+        let conn = db.connect().unwrap();
+        conn.execute("UPDATE work_runs SET error_text = ' ' WHERE id = ?1", [&second])
+            .unwrap();
+        conn.execute(
+            "UPDATE work_executions SET pre_start_failure_count = 1, launch_failed = 0 WHERE id = ?1",
+            [&execution.id],
+        )
+        .unwrap();
+        drop(conn);
+        let records = db.usage_records_for_window(0, 2000).unwrap();
+        for run in &records.runs {
+            assert!(run.execution_launch_failed);
+            assert_eq!(
+                run.execution_error_text.as_deref(),
+                Some("progression-run-timeout: old")
+            );
+        }
+    }
+
+    #[test]
+    fn pre_window_live_peer_is_reported_without_counting_its_tokens() {
+        let (_dir, db) = open_db();
+        let product = create_product(&db);
+        let conn = db.connect().unwrap();
+        insert_task(&conn, "item", &product, "chore", None);
+        for (id, created) in [("old", 500), ("new", 1500), ("legacy", 400), ("legacy_closed_run", 300)] {
+            insert_run(&conn, &format!("run_{id}"), id, "item", "chore_implementation", created);
+            conn.execute("UPDATE work_executions SET started_at = created_at WHERE id = ?1", [id])
+                .unwrap();
+        }
+        conn.execute("UPDATE work_executions SET status = 'running' WHERE id = 'old'", [])
+            .unwrap();
+        conn.execute("UPDATE work_executions SET finished_at = '1800' WHERE id = 'new'", [])
+            .unwrap();
+        conn.execute(
+            "UPDATE work_runs SET finished_at = '600' WHERE execution_id = 'legacy_closed_run'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let records = db.usage_records_for_window(1000, 2000).unwrap();
+        assert_eq!(records.runs.len(), 1);
+        let query = boss_usage_report::UsageRowsQuery::builder()
+            .since_epoch_s(1000)
+            .until_epoch_s(2000)
+            .generated_at_epoch_s(2000)
+            .capture_start_epoch_s(0)
+            .retention_max_age_secs(86_400)
+            .build();
+        let report = boss_usage_report::build_usage_rows_report(&query, &records, None);
+        assert_eq!(report.overall.runs_total, 1);
+        let run = &report.tasks[0].executions[0].runs[0];
+        let overlap = run
+            .caveats
+            .iter()
+            .find(|c| c.code == boss_usage_report::caveat::OVERLAPPING_EXECUTION)
+            .unwrap();
+        assert_eq!(overlap.detail.as_deref(), Some("old"));
+        let series = db.usage_series_records_for_window(1000, 2000).unwrap();
+        let query = boss_usage_report::UsageSeriesQuery::builder()
+            .since_epoch_s(1000)
+            .until_epoch_s(2000)
+            .generated_at_epoch_s(2000)
+            .capture_start_epoch_s(0)
+            .completed_at_start_epoch_s(0)
+            .retention_max_age_secs(86_400)
+            .bucket(boss_protocol::UsageBucketWidth::Hour)
+            .build();
+        let report = boss_usage_report::build_usage_series_report(&query, &series, None);
+        assert_eq!(
+            report
+                .buckets
+                .iter()
+                .flat_map(|b| &b.cells)
+                .map(|c| c.measurement.runs_total)
+                .sum::<u32>(),
+            1
+        );
+        assert!(
+            report
+                .coverage
+                .by_caveat
+                .iter()
+                .any(|c| c.code == boss_usage_report::caveat::OVERLAPPING_EXECUTION && c.runs == 1)
+        );
     }
 
     #[test]
@@ -1553,9 +1846,10 @@ mod tests {
         let run_source = usage_run_source();
         let plan: String = conn
             .prepare(&format!(
-                "EXPLAIN QUERY PLAN SELECT {USAGE_RUN_COLUMNS}
+                "EXPLAIN QUERY PLAN SELECT {run_columns}
                  FROM {run_source}
-                 WHERE CAST(wr.created_at AS INTEGER) >= 1 AND CAST(wr.created_at AS INTEGER) < 2"
+                 WHERE CAST(wr.created_at AS INTEGER) >= 1 AND CAST(wr.created_at AS INTEGER) < 2",
+                run_columns = *USAGE_RUN_COLUMNS
             ))
             .unwrap()
             .query_map([], |row| row.get::<_, String>(3))

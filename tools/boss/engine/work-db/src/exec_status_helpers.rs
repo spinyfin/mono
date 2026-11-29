@@ -635,6 +635,41 @@ pub(crate) fn default_slug(base_slug: &str) -> String {
     }
 }
 
+/// Whether progression execution `x` failed before its driver started. The
+/// durable marker includes slot collisions without counting them in the
+/// driver's pre-start streak. Session identities are transient teardown state.
+/// Keep the start-time and pre-start-count fallbacks for older executions.
+pub(crate) fn launch_failed_sql(x: &str) -> String {
+    format!(
+        "({x}.status = 'failed' AND ({x}.launch_failed = 1
+          OR {x}.pre_start_failure_count > 0 OR {x}.started_at IS NULL))"
+    )
+}
+
+/// Recorded error text of execution `x`: `last_error`, else the latest run's
+/// `error_text`. The candidate view and the ladder read the same body.
+pub(crate) fn execution_error_sql(x: &str) -> String {
+    format!(
+        "COALESCE(NULLIF(TRIM({x}.last_error), ''),
+                 (SELECT NULLIF(TRIM(r.error_text), '') FROM work_runs r
+                  WHERE r.execution_id = {x}.id AND NULLIF(TRIM(r.error_text), '') IS NOT NULL
+                  ORDER BY CAST(r.created_at AS INTEGER) DESC, r.id DESC LIMIT 1), '')"
+    )
+}
+
+/// Durable cancellation provenance, independent of the failure badge's last_error.
+pub(crate) fn record_cancel_reason(tx: &Connection, execution_id: &str, reason: &str) -> Result<()> {
+    tx.execute(
+        "INSERT INTO task_status_audit
+         (work_item_id, property, old_value, new_value, actor, changed_at, basis, execution_id, reason_code, detail)
+         SELECT work_item_id, 'execution_cancelled', NULL, 'cancelled', 'engine',
+                strftime('%s','now'), 'cancel_execution', id, 'cancelled', ?2
+         FROM work_executions WHERE id = ?1",
+        params![execution_id, reason],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

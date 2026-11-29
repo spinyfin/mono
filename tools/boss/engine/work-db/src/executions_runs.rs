@@ -1893,10 +1893,9 @@ impl WorkDb {
                  cube_repo_id = COALESCE(?2, cube_repo_id),
                  finished_at = ?3,
                  dispatch_wait_reason = NULL,
-                 dispatch_wait_since = NULL,
-                 last_error = COALESCE(NULLIF(TRIM(?4), ''), last_error)
+                 dispatch_wait_since = NULL
              WHERE id = ?1",
-            params![execution_id, cube_repo_id, now, error_text],
+            params![execution_id, cube_repo_id, now],
         )?;
 
         let run_id = next_id("run");
@@ -2359,6 +2358,7 @@ pub(super) fn cancel_execution_in_tx(
             supplied_reason.as_deref().unwrap_or(""),
         ],
     )?;
+    crate::exec_status_helpers::record_cancel_reason(tx, execution_id, &reason)?;
     // Live cancel only: demote active → todo when this execution is
     // still the work item's latest, and preserve the cancel reason on the
     // latest run row without touching `work_executions.last_error` (which
@@ -2723,16 +2723,13 @@ mod event_bus_tests {
     }
 
     #[test]
-    fn fail_execution_start_persists_last_error_and_live_cancel_preserves_reason_on_run() {
+    fn fail_execution_start_preserves_last_error_and_live_cancel_preserves_reason_on_run() {
         let (_dir, db) = open_db();
         let start_fail = ready_execution(&db);
         let (failed_exec, failed_run) = db
             .fail_execution_start(&start_fail.id, "recovery", None, "recovery predecessor timed out")
             .unwrap();
-        assert_eq!(
-            failed_exec.last_error.as_deref(),
-            Some("recovery predecessor timed out")
-        );
+        assert_eq!(failed_exec.last_error, None);
         assert_eq!(failed_run.error_text.as_deref(), Some("recovery predecessor timed out"));
 
         let live_exec = ready_execution(&db);

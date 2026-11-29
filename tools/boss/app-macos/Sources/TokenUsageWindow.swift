@@ -1008,9 +1008,7 @@ private struct TokenUsageInspector: View {
                     .foregroundStyle(caveat.code == "overlapping_execution" ? .orange : .primary)
             }
         }
-        if let usageUnavailable = node.usageUnavailable {
-            labeled("Usage unavailable", usageUnavailable)
-        }
+        labeled("Usage unavailable", node.usageUnavailable ?? "not recorded")
         if let tokens = node.tokens, let coverage = node.coverage {
             Text("Token classes")
                 .font(.caption.weight(.semibold))

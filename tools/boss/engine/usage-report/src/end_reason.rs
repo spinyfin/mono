@@ -2,7 +2,7 @@
 //! refined by a stable reason code derived from the done-declaration outcome
 //! (`work_executions.run_done_outcome`), the engine error text written when an
 //! execution fails, orphans, or cancels (`work_executions.last_error` /
-//! `work_runs.error_text`), and the abandonment cause recorded in
+//! `work_runs.error_text`), cancellation provenance, and the abandonment cause recorded in
 //! `task_status_audit` (`property = 'execution_abandoned'`).
 //!
 //! Every engine end-of-execution writer maps to a dedicated stable code; text
@@ -60,6 +60,8 @@ pub mod code {
     pub const CANCELLED_PAUSE_REFUSED: &str = "cancelled:pause_refused";
     pub const CANCELLED_HOST_FLAG_NOT_QUEUED: &str = "cancelled:host_flag_not_queued";
     pub const CANCELLED_PARKED: &str = "cancelled:parked";
+    pub const CANCELLED_EXPLICIT_STOP: &str = "cancelled:explicit_stop";
+    pub const CANCELLED_TASK_CHANGED: &str = "cancelled:task_changed";
     pub const CANCELLED_EXPLICIT: &str = "cancelled:explicit";
     pub const CANCELLED_OTHER: &str = "cancelled:other";
 
@@ -313,6 +315,12 @@ fn classify_cancelled(error: Option<&str>) -> EndReason {
     }
     if text == "parked" {
         return EndReason::new(code::CANCELLED_PARKED, "Cancelled: parked");
+    }
+    if text == "explicit stop" {
+        return EndReason::new(code::CANCELLED_EXPLICIT_STOP, "Cancelled: explicit stop");
+    }
+    if text == "task changed" {
+        return EndReason::new(code::CANCELLED_TASK_CHANGED, "Cancelled: task changed");
     }
     if text == "explicit cancel" {
         return EndReason::new(code::CANCELLED_EXPLICIT, "Cancelled: explicit");

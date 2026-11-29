@@ -42,12 +42,23 @@ impl RecordedDriver {
     }
 }
 
+/// An implementation peer's active interval, independent of the token window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageExecutionInterval {
+    pub execution_id: String,
+    pub started_at_epoch_s: i64,
+    pub finished_at_epoch_s: Option<i64>,
+}
+
 /// One `work_runs` row with its owning execution. Task context is looked up
 /// by [`Self::task_key`] in [`UsageWindowRecords::tasks`]; an execution with
 /// no task (answer agent, automation triage) simply has no entry there.
 #[derive(Debug, Clone, PartialEq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct UsageRunRecord {
+    /// All started implementation peers on this work item, including pre-window runs.
+    #[builder(default)]
+    pub execution_peers: Vec<UsageExecutionInterval>,
     /// Resolved launch family for taskless review guides.
     pub experiment_family_id: Option<String>,
     /// Canonical arm set from the launch record; NULL means not recorded.

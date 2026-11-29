@@ -154,6 +154,20 @@ async fn driver_terminal_error_fails_execution_releases_lease_and_skips_nudge() 
         "a driver-reported fatal error must fail the execution, not leave it running",
     );
 
+    let records = db.usage_records_for_window(0, i64::MAX).unwrap();
+    let run = records
+        .runs
+        .iter()
+        .find(|r| r.execution_id == pr_review_exec_id)
+        .unwrap();
+    assert!(
+        run.execution_error_text
+            .as_deref()
+            .unwrap()
+            .starts_with("driver reported terminal error: ")
+    );
+    assert!(run.execution_error_text.as_deref().unwrap().contains(&detail));
+
     assert_eq!(
         harness.cube.release_calls.lock().await.as_slice(),
         &["lease-review-1".to_owned()],

@@ -1488,6 +1488,7 @@ fn map_usage_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
     let is_completed = status == "completed";
 
     Ok(UsageRunRecord {
+        execution_peers: Vec::new(),
         run_id: row.get(0)?,
         run_status: status.clone(),
         run_created_at_epoch_s: row.get(20)?,
