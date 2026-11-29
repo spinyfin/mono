@@ -1,13 +1,16 @@
 //! The pause-only forced-dispatch override: the read-only admission
-//! evaluator (`EvaluateDispatchAdmission`) and the mutating orchestration
-//! both `bossctl work start --force` and a confirmed macOS drag-to-Doing
-//! drive through `RequestExecutionInput::bypass_dispatch_pause`. See
+//! evaluators (`evaluate_dispatch_admission` for CLI,
+//! `evaluate_board_dispatch_admission` for the board preview/confirmed drag)
+//! and the mutating CLI orchestration (`dispatch_with_pause_bypass`).
+//! Confirmed macOS drag-to-Doing moves go through
+//! [`ExecutionCoordinator::launch_from_board_move`] using
+//! [`ExecutionCoordinator::evaluate_board_dispatch_admission`]. See
 //! `docs/designs/operator-forced-dispatch-while-dispatch-is-paused.md`.
 //!
 //! [`ExecutionCoordinator::evaluate_dispatch_admission`] is the ONE
-//! reason-producing function: both the read-only preview RPC and
+//! reason-producing function: both the board variant and
 //! [`ExecutionCoordinator::dispatch_with_pause_bypass`]'s mutating refusal
-//! path call it, so a confirmation the app renders can never promise
+//! path build on it, so a confirmation the app renders can never promise
 //! something the mutating request doesn't also honor.
 
 use std::collections::HashSet;
@@ -346,17 +349,6 @@ impl ExecutionCoordinator {
         input: RequestExecutionInput,
         live_states: Arc<dyn LiveWorkerLiveness>,
     ) -> Result<PauseBypassOutcome> {
-        if input.entry_point == Some(DispatchAdmissionEntryPoint::AppDrag) {
-            let preview = self.evaluate_board_dispatch_admission(&input.work_item_id).await?;
-            let bypassed =
-                pause_bypass_decision(&preview, input.observed_pause_since_epoch_s).map_err(anyhow::Error::msg)?;
-            let outcome = self.launch_from_board_move(input, live_states).await?;
-            return Ok(PauseBypassOutcome {
-                execution: outcome.execution,
-                claimed: outcome.launched,
-                bypassed_active_pause: bypassed && outcome.launched,
-            });
-        }
         let entry_point = input
             .entry_point
             .context("bypass_dispatch_pause requires entry_point")?;

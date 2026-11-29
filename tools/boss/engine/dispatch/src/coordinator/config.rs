@@ -1085,19 +1085,31 @@ impl ExecutionCoordinator {
         *self.dispatch_preflight_block_reason.lock().unwrap() = reason;
     }
 
-    /// The reason local dispatch is blocked by startup preflight, if any.
-    /// A failed runtime preflight (tmux) wins; otherwise boot-time recovery
-    /// and the in-flight local capability probe each hold dispatch with
-    /// their own reason. Both must clear before a drain is permitted.
-    pub fn dispatch_preflight_block_reason(&self) -> Option<String> {
-        if let Some(reason) = self.dispatch_preflight_block_reason.lock().unwrap().clone() {
-            return Some(reason);
-        }
+    /// Persistent runtime preflight failure (such as unavailable tmux) that
+    /// blocks local dispatch for the engine's lifetime until explicitly cleared.
+    pub fn runtime_dispatch_preflight_block_reason(&self) -> Option<String> {
+        self.dispatch_preflight_block_reason.lock().unwrap().clone()
+    }
+
+    /// Transient boot-time gates (startup recovery and local capability
+    /// discovery) that clear automatically once startup finishes.
+    pub fn transient_startup_preflight_block_reason(&self) -> Option<String> {
         if self.startup_recovery_pending() {
             return Some(STARTUP_RECOVERY_PENDING_REASON.to_owned());
         }
         self.local_capability_discovery_pending()
             .then(|| LOCAL_CAPABILITY_DISCOVERY_PENDING_REASON.to_owned())
+    }
+
+    /// The reason local dispatch is blocked by startup preflight, if any.
+    /// A failed runtime preflight (tmux) wins; otherwise boot-time recovery
+    /// and the in-flight local capability probe each hold dispatch with
+    /// their own reason. Both must clear before a drain is permitted.
+    pub fn dispatch_preflight_block_reason(&self) -> Option<String> {
+        if let Some(reason) = self.runtime_dispatch_preflight_block_reason() {
+            return Some(reason);
+        }
+        self.transient_startup_preflight_block_reason()
     }
 
     /// Mark the local host's startup capability probe as in flight

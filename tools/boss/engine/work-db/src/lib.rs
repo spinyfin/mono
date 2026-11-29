@@ -1056,7 +1056,7 @@ use cached_task_runtimes::*;
 pub use chain_helpers::*;
 use create_entities::create_project_in_tx;
 pub use dep_helpers::*;
-pub use dispatch::BoardExecutionPreparation;
+pub use dispatch::{BoardExecutionPreparation, BoardExecutionRollback};
 pub use dispatch_class::DispatchClass;
 pub use dispatch_helpers::*;
 pub use driver_allocation::*;

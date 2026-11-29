@@ -170,3 +170,259 @@ async fn board_launch_applies_start_effects_only_after_admission() {
         assert_eq!(status, if refused { "open" } else { "withdrawn" });
     }
 }
+
+#[tokio::test]
+async fn board_launch_refuses_persistent_runtime_preflight_failure_without_mutating_state() {
+    let (state, _dir) = test_server_state_with_fakes();
+    let mut seeded = seed(&state);
+    let conn = state.work_db.connect().unwrap();
+    conn.execute(
+        "UPDATE tasks SET deferred = 1, dispatch_failed_reason = 'churn_guard', blocked_reason = 'awaiting_operator_answer' WHERE id = ?1",
+        [&seeded.task.id],
+    )
+    .unwrap();
+    let question = serde_json::json!({
+        "text": "Retry?",
+        "answer_type": {"kind": "yes_no"},
+        "explanation": "Choose whether to retry."
+    });
+    conn.execute(
+        "INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, created_at) VALUES ('question', ?1, ?2, 'proposal', ?3, 'open', '2026-01-01')",
+        rusqlite::params![seeded.task.id, seeded.prior[0], question.to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    seeded.task = current_task(&state, &seeded.task.id);
+
+    state
+        .execution_coordinator
+        .set_dispatch_preflight_block(Some("tmux binary not found".to_owned()));
+
+    let message = assert_refused(drop_on_doing(&state, &seeded.task.id).await, &seeded.task.id);
+    assert!(message.contains("tmux binary not found"), "{message}");
+    assert_nothing_left_behind(&state, &seeded);
+    assert_eq!(state.execution_coordinator.worker_pool().occupancy().await.working, 0);
+    assert!(
+        !state
+            .execution_coordinator
+            .inflight_dispatches()
+            .is_work_item_dispatching(&seeded.task.id)
+    );
+    let conn = state.work_db.connect().unwrap();
+    let status: String = conn
+        .query_row(
+            "SELECT status FROM operator_questions WHERE id = 'question'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "open");
+}
+
+#[tokio::test]
+async fn hard_cap_refusal_restores_stale_ci_remediation_execution_metadata() {
+    let (state, _dir) = test_server_state_with_fakes();
+    let seeded = seed(&state);
+    let ci_exec = state
+        .work_db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(seeded.task.id.clone())
+                .kind(ExecutionKind::CiRemediation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .expect("create ci_remediation execution");
+    state
+        .work_db
+        .start_execution_run(&ci_exec.id, "worker-9", "repo-1", "lease-ci", "ws-ci", "/tmp/ws-ci")
+        .expect("start ci_remediation run");
+    // Move task back to blocked so the board drop is a transition to Doing;
+    // no worker is registered in live_worker_states, so ci_exec is stale.
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'ci_failure' WHERE id = ?1",
+            [&seeded.task.id],
+        )
+        .unwrap();
+
+    fill_pool_to_its_hard_cap(&state).await;
+    let message = assert_refused(drop_on_doing(&state, &seeded.task.id).await, &seeded.task.id);
+    assert!(message.contains("worker slots are in use"), "{message}");
+
+    let after = state.work_db.get_execution(&ci_exec.id).expect("read ci_remediation");
+    assert_eq!(after.status, ExecutionStatus::Running);
+    assert_eq!(after.cube_lease_id.as_deref(), Some("lease-ci"));
+    assert_eq!(after.cube_workspace_id.as_deref(), Some("ws-ci"));
+    assert_eq!(after.workspace_path.as_deref(), Some("/tmp/ws-ci"));
+    assert_eq!(after.preferred_workspace_id, None);
+
+    let all = executions(&state, &seeded.task.id);
+    assert!(
+        all.iter()
+            .all(|e| !matches!(e.status, ExecutionStatus::Ready | ExecutionStatus::Claimed)),
+        "refused board drop must leave no ready or claimed execution behind: {all:?}"
+    );
+}
+
+#[tokio::test]
+async fn refusal_keeps_single_claim_owner_so_concurrent_drain_cannot_steal_or_lose_claim() {
+    let (state, _dir) = test_server_state_with_fakes();
+    let seeded = seed(&state);
+    let input = boss_protocol::RequestExecutionInput::builder()
+        .work_item_id(seeded.task.id.clone())
+        .explicit_start(true)
+        .build();
+    let prepared = state
+        .work_db
+        .prepare_board_execution(input.clone(), |_| false)
+        .expect("prepare board execution");
+    assert!(prepared.claimed);
+    let exec_id = prepared.execution.id.clone();
+
+    // Inner refusal (pool at hard cap) must NOT release `claimed -> ready`.
+    fill_pool_to_its_hard_cap(&state).await;
+    let err = state
+        .execution_coordinator
+        .force_dispatch_at_claim_for_test(
+            &exec_id,
+            input,
+            boss_engine_dispatch::coordinator::DispatchAdmission::Queued,
+        )
+        .await
+        .expect_err("hard cap must refuse admission");
+    assert!(
+        err.to_string().contains("hard cap") || err.to_string().contains("slots"),
+        "{err:#}"
+    );
+    assert_eq!(
+        state.work_db.get_execution(&exec_id).unwrap().status,
+        ExecutionStatus::Claimed,
+        "inner refusal must keep the durable claim until outer rollback runs"
+    );
+
+    // A concurrent drain between inner refusal and outer rollback cannot claim it.
+    let _ = state.execution_coordinator.drain_ready_queue_for_test().await;
+    assert_eq!(
+        state.work_db.get_execution(&exec_id).unwrap().status,
+        ExecutionStatus::Claimed,
+    );
+
+    // Outer rollback cancels the newly prepared row directly from `claimed`.
+    let rolled_back = state
+        .work_db
+        .rollback_board_execution(&exec_id, prepared.rollback.unwrap(), "refused")
+        .expect("rollback board execution");
+    assert!(rolled_back);
+    assert_eq!(
+        state.work_db.get_execution(&exec_id).unwrap().status,
+        ExecutionStatus::Cancelled,
+    );
+
+    // If a concurrent drain already owns a `Claimed` row for another ready
+    // execution, rollback on a non-claimed row is a no-op and never touches it.
+    let drain_owned = state
+        .work_db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(seeded.task.id.clone())
+                .kind(ExecutionKind::TaskImplementation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .expect("create ready execution");
+    state
+        .work_db
+        .claim_execution_for_dispatch(&drain_owned.id)
+        .expect("drain claims execution");
+    let second_prepared = state
+        .work_db
+        .prepare_board_execution(
+            boss_protocol::RequestExecutionInput::builder()
+                .work_item_id(seeded.task.id.clone())
+                .explicit_start(true)
+                .build(),
+            |_| true,
+        )
+        .expect("prepare sees already-claimed row");
+    assert!(!second_prepared.claimed);
+    assert!(second_prepared.rollback.is_none());
+    assert_eq!(
+        state.work_db.get_execution(&drain_owned.id).unwrap().status,
+        ExecutionStatus::Claimed,
+        "concurrent drain's claim must remain untouched"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_board_launch_aborts_cleanly_while_waiting_on_repo_permit() {
+    let (state, _dir) = test_server_state_with_fakes();
+    let seeded = seed(&state);
+    let limiter = state.execution_coordinator.repo_lease_limiter();
+    let repo = "git@example.com:drag/launch.git";
+    let first = limiter.try_begin(repo, "first-lease").unwrap();
+    let second = limiter.try_begin(repo, "second-lease").unwrap();
+
+    assert_moved_to_active(drop_on_doing(&state, &seeded.task.id).await);
+    let execution = dispatched_by_the_move(&state, &seeded.task.id);
+    assert_eq!(
+        state.work_db.get_execution(&execution).unwrap().status,
+        ExecutionStatus::Claimed
+    );
+    assert_eq!(state.execution_coordinator.worker_pool().claims().await.len(), 1);
+
+    // Cancel the claimed execution while the detached task is waiting on the repo permit.
+    state
+        .work_db
+        .cancel_execution_with(
+            &execution,
+            boss_work_db::CancelExecutionOpts {
+                reason: Some("card dragged back to Backlog".to_owned()),
+                queued_only: true,
+                record_failure_reason: false,
+            },
+        )
+        .expect("cancel waiting claimed execution");
+
+    // Release one permit so the waiting task wakes up and observes cancellation.
+    drop(first);
+    for _ in 0..100 {
+        if state.execution_coordinator.worker_pool().claims().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    assert!(
+        state.execution_coordinator.worker_pool().claims().await.is_empty(),
+        "worker slot must be released when a waiting board launch is cancelled"
+    );
+    assert_eq!(
+        state.work_db.get_execution(&execution).unwrap().status,
+        ExecutionStatus::Cancelled,
+        "cancelled execution must not start"
+    );
+    assert!(
+        !state
+            .execution_coordinator
+            .inflight_dispatches()
+            .is_work_item_dispatching(&seeded.task.id),
+        "in-flight reservation must be released"
+    );
+    let permit_after = limiter.try_begin(repo, "after-cancel");
+    assert!(
+        permit_after.is_some(),
+        "repo permit must be released back to the limiter"
+    );
+    let started = boss_dispatch_reader::read_current(&state.dispatch_event_root)
+        .expect("read dispatch events")
+        .events
+        .into_iter()
+        .any(|event| event.stage == "run_started" && event.execution_id == execution);
+    assert!(!started, "cancelled waiting execution must never emit run_started");
+    drop(permit_after);
+    drop(second);
+}

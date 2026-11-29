@@ -3,11 +3,10 @@
 //!
 //! `bossctl agents launch` and a card moved to Doing are the same request:
 //! start this item now. Both create or reuse the item's execution through
-//! the work database and hand the execution to
-//! [`ExecutionCoordinator::claim_forced_dispatch`], which bypasses the focus
-//! set and the interactive concurrency cap and grows the execution's home
-//! pool up to its hard cap. They differ in what they wait for and in what
-//! they admit past a dispatch pause:
+//! the work database and hand the execution to forced-dispatch admission,
+//! which bypasses the focus set and the interactive concurrency cap and
+//! grows the execution's home pool up to its hard cap. They differ in what
+//! they wait for and in what they admit past a dispatch pause:
 //!
 //! - [`ExecutionCoordinator::force_dispatch`] awaits the spawn, so the CLI
 //!   learns whether the worker started. It names
@@ -26,7 +25,10 @@ use super::lease_limiter::LeaseAttemptGuard;
 use super::scheduler::DrainDispatchClaim;
 use super::*;
 use crate::dispatch_inflight::DispatchReservation;
-use crate::work::CancelExecutionOpts;
+
+/// Maximum time an accepted board launch waits in the background for transient
+/// boot-time gates (startup recovery, local capability discovery) to clear.
+const BOARD_LAUNCH_STARTUP_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Why a forced dispatch could not claim a worker for a `ready` execution.
 ///
@@ -124,9 +126,10 @@ impl std::fmt::Display for ForcedDispatchRefusal {
 
 impl std::error::Error for ForcedDispatchRefusal {}
 
-/// A `ready` execution holding everything a forced dispatch takes before it
-/// spawns: the in-flight reservation and a worker slot. CLI launches also
-/// hold the per-repo lease permit; board launches wait for it after admission. Dropping it releases the permit and the reservation; the slot is
+/// A claimed execution holding everything a forced dispatch takes before it
+/// spawns: the in-flight reservation and a worker slot. CLI launches also hold
+/// the per-repo lease permit; board launches wait for it after admission.
+/// Dropping this claim releases the permit and the reservation; the slot is
 /// returned by [`ExecutionCoordinator::finish_forced_dispatch`].
 struct ForcedDispatchClaim {
     execution: WorkExecution,
@@ -134,6 +137,19 @@ struct ForcedDispatchClaim {
     // Declared so the permit is released before the reservation.
     _lease_attempt: Option<LeaseAttemptGuard>,
     _reservation: DispatchReservation,
+}
+
+/// Whether forced-dispatch admission takes the per-repo cube lease permit
+/// synchronously or defers it to the background spawn tail.
+enum RepoPermitTiming {
+    AcquireNow,
+    DeferToSpawn,
+}
+
+/// Outcome of the spawn half of a forced dispatch.
+enum ForcedDispatchFinish {
+    Spawned(String),
+    CancelledBeforeSpawn { status: ExecutionStatus },
 }
 
 /// What a card moved to Doing did.
@@ -203,33 +219,31 @@ impl ExecutionCoordinator {
     /// On admission, `try_reserve` precedes the first `.await` (`claim_worker_force`);
     /// the operator-answer first poll of [`Self::launch_answered_work`] depends on it.
     pub async fn force_dispatch(self: &Arc<Self>, execution_id: &str, admission: DispatchAdmission) -> Result<String> {
-        let claim = self.claim_forced_dispatch(execution_id, admission, false).await?;
-        self.finish_forced_dispatch(claim, admission).await
+        let claim = self.claim_forced_dispatch_for_cli(execution_id, admission).await?;
+        match self.finish_forced_dispatch(claim, admission).await? {
+            ForcedDispatchFinish::Spawned(worker_id) => Ok(worker_id),
+            ForcedDispatchFinish::CancelledBeforeSpawn { status } => Err(anyhow!(
+                "execution {execution_id} left claimed status ({status:?}) before spawn"
+            )),
+        }
     }
 
-    /// Admit a forced dispatch before taking a cube lease. Board callers own
-    /// the durable claim already and defer transient setup waits until spawn;
-    /// CLI callers take their claim and lease permit here.
-    async fn claim_forced_dispatch(
+    /// Admit a CLI forced dispatch: enforce all preflight gates, verify the row
+    /// is `ready`, acquire its durable claim, and synchronously acquire the
+    /// per-repo lease permit, reservation, and worker slot.
+    async fn claim_forced_dispatch_for_cli(
         self: &Arc<Self>,
         execution_id: &str,
         admission: DispatchAdmission,
-        board_launch: bool,
     ) -> Result<ForcedDispatchClaim> {
-        if !board_launch && let Some(reason) = self.dispatch_preflight_block_reason() {
+        if let Some(reason) = self.dispatch_preflight_block_reason() {
             return Err(ForcedDispatchRefusal::DispatchUnavailable(reason).into());
         }
         let execution = self
             .work_db
             .get_execution(execution_id)
             .with_context(|| format!("failed to look up execution {execution_id}"))?;
-        if board_launch && execution.status != ExecutionStatus::Claimed {
-            return Err(ForcedDispatchRefusal::ClaimRejected {
-                execution_id: execution_id.to_owned(),
-            }
-            .into());
-        }
-        if !board_launch && execution.status != ExecutionStatus::Ready {
+        if execution.status != ExecutionStatus::Ready {
             return Err(anyhow!(
                 "execution {execution_id} is in status {status:?}, not ready — cannot force-dispatch",
                 status = execution.status,
@@ -248,11 +262,7 @@ impl ExecutionCoordinator {
         }
         // Take the durable claim before the reservation. If the drain won,
         // it must remain free to reserve the item and finish its dispatch.
-        match if board_launch {
-            Ok(DispatchClaimOutcome::Won)
-        } else {
-            self.work_db.claim_execution_for_dispatch(&execution.id)
-        } {
+        match self.work_db.claim_execution_for_dispatch(&execution.id) {
             Ok(DispatchClaimOutcome::Won) => {}
             Ok(DispatchClaimOutcome::AlreadyHeld) => return Err(ForcedDispatchRefusal::AlreadyStarting.into()),
             Ok(DispatchClaimOutcome::Rejected) => {
@@ -267,9 +277,62 @@ impl ExecutionCoordinator {
             }
         }
         let mut durable_claim = DrainDispatchClaim::already_held(Arc::clone(&self.work_db), execution.id.clone());
+        let claim = self
+            .reserve_and_claim_worker(execution, RepoPermitTiming::AcquireNow)
+            .await?;
+        durable_claim.disarm();
+        Ok(claim)
+    }
+
+    /// Admit an already-claimed board launch: refuse on a persistent runtime
+    /// preflight block (such as unavailable tmux), verify the row is still
+    /// `claimed`, check the pause gate, and take the in-flight reservation and
+    /// worker slot. Transient startup waits and the per-repo lease permit are
+    /// deferred to the detached spawn tail.
+    ///
+    /// The caller (`launch_from_board_move`) remains the single owner of the
+    /// durable claim until the detached spawn takes over, so this method does
+    /// not arm a `DrainDispatchClaim`.
+    async fn claim_forced_dispatch_for_board(
+        self: &Arc<Self>,
+        execution_id: &str,
+        admission: DispatchAdmission,
+    ) -> Result<ForcedDispatchClaim> {
+        if let Some(reason) = self.runtime_dispatch_preflight_block_reason() {
+            return Err(ForcedDispatchRefusal::DispatchUnavailable(reason).into());
+        }
+        let execution = self
+            .work_db
+            .get_execution(execution_id)
+            .with_context(|| format!("failed to look up execution {execution_id}"))?;
+        if execution.status != ExecutionStatus::Claimed {
+            return Err(ForcedDispatchRefusal::ClaimRejected {
+                execution_id: execution_id.to_owned(),
+            }
+            .into());
+        }
+        if let Some(hold) = self.dispatch_hold_for(&execution, admission) {
+            return Err(ForcedDispatchRefusal::Paused {
+                detail: hold.to_string(),
+                reason: hold.pause.reason.to_string(),
+            }
+            .into());
+        }
+        self.reserve_and_claim_worker(execution, RepoPermitTiming::DeferToSpawn)
+            .await
+    }
+
+    /// Shared admission tail once the execution's durable claim is held:
+    /// reserve the work item in-flight, optionally acquire the per-repo lease
+    /// permit, and claim a worker slot from the execution's home pool.
+    async fn reserve_and_claim_worker(
+        self: &Arc<Self>,
+        execution: WorkExecution,
+        repo_permit: RepoPermitTiming,
+    ) -> Result<ForcedDispatchClaim> {
         let Some(reservation) = self.inflight_dispatches.try_reserve(&execution, &self.work_db) else {
             return Err(ForcedDispatchRefusal::ReservationConflict {
-                execution_id: execution_id.to_owned(),
+                execution_id: execution.id.clone(),
             }
             .into());
         };
@@ -279,22 +342,24 @@ impl ExecutionCoordinator {
         // would add timeouts rather than start sooner. A spoke lease the
         // host has not answered is a retry of a stored command, not a new
         // cube lease, and must not occupy that bound.
-        let lease_attempt = if board_launch || self.spoke_lease_retry_skips_repo_bound(&execution) {
-            None
-        } else {
-            let Some(guard) = self
-                .repo_lease_limiter
-                .try_begin(&execution.repo_remote_url, &execution.id)
-                .map(|guard| guard.with_kick(Arc::clone(self)))
-            else {
-                return Err(ForcedDispatchRefusal::RepoLeaseBound {
-                    bound: self.repo_lease_limiter_bound(),
-                    repo: execution.repo_remote_url.clone(),
-                    execution_id: execution_id.to_owned(),
-                }
-                .into());
-            };
-            Some(guard)
+        let lease_attempt = match repo_permit {
+            RepoPermitTiming::DeferToSpawn => None,
+            RepoPermitTiming::AcquireNow if self.spoke_lease_retry_skips_repo_bound(&execution) => None,
+            RepoPermitTiming::AcquireNow => {
+                let Some(guard) = self
+                    .repo_lease_limiter
+                    .try_begin(&execution.repo_remote_url, &execution.id)
+                    .map(|guard| guard.with_kick(Arc::clone(self)))
+                else {
+                    return Err(ForcedDispatchRefusal::RepoLeaseBound {
+                        bound: self.repo_lease_limiter_bound(),
+                        repo: execution.repo_remote_url.clone(),
+                        execution_id: execution.id.clone(),
+                    }
+                    .into());
+                };
+                Some(guard)
+            }
         };
         let pool = self.pool_for_execution(&execution);
         let worker_id = pool
@@ -303,9 +368,8 @@ impl ExecutionCoordinator {
             .ok_or_else(|| ForcedDispatchRefusal::PoolAtHardCap {
                 pool: self.attributed_pool_label(&execution),
                 hard_cap: pool.hard_cap(),
-                execution_id: execution_id.to_owned(),
+                execution_id: execution.id.clone(),
             })?;
-        durable_claim.disarm();
         Ok(ForcedDispatchClaim {
             execution,
             worker_id,
@@ -314,18 +378,72 @@ impl ExecutionCoordinator {
         })
     }
 
-    /// The spawn half of a forced dispatch: take the claimed execution to a
-    /// running worker, or hand the slot back and record the failed start.
+    /// Returns `Some(status)` if `execution_id` is no longer `claimed` (for
+    /// example because the card was dragged back to Backlog while waiting).
+    fn execution_left_claimed_status(&self, execution_id: &str) -> Option<ExecutionStatus> {
+        match self.work_db.get_execution(execution_id) {
+            Ok(current) if current.status == ExecutionStatus::Claimed => None,
+            Ok(current) => Some(current.status),
+            Err(_) => Some(ExecutionStatus::Cancelled),
+        }
+    }
+
+    /// The spawn half of a forced dispatch: wait out any transient startup
+    /// gates and deferred repo lease permit, then take the claimed execution to
+    /// a running worker, or hand the slot back and record the failed start.
     async fn finish_forced_dispatch(
         self: &Arc<Self>,
         mut claim: ForcedDispatchClaim,
         admission: DispatchAdmission,
-    ) -> Result<String> {
+    ) -> Result<ForcedDispatchFinish> {
         let execution = &claim.execution;
         let worker_id = &claim.worker_id;
         let mut spawn_claim = DrainDispatchClaim::already_held(Arc::clone(&self.work_db), execution.id.clone());
-        while self.dispatch_preflight_block_reason().is_some() {
+
+        let startup_deadline = tokio::time::Instant::now() + BOARD_LAUNCH_STARTUP_WAIT_TIMEOUT;
+        while self.transient_startup_preflight_block_reason().is_some() {
+            if let Some(status) = self.execution_left_claimed_status(&execution.id) {
+                spawn_claim.disarm();
+                self.pool_for_execution(execution)
+                    .release_worker_if_execution(worker_id, &execution.id, execution.preferred_workspace_id.as_deref())
+                    .await;
+                return Ok(ForcedDispatchFinish::CancelledBeforeSpawn { status });
+            }
+            if let Some(reason) = self.runtime_dispatch_preflight_block_reason() {
+                let err: anyhow::Error = ForcedDispatchRefusal::DispatchUnavailable(reason).into();
+                self.pool_for_execution(execution)
+                    .release_worker_if_execution(worker_id, &execution.id, execution.preferred_workspace_id.as_deref())
+                    .await;
+                self.recover_failed_dispatch(execution, worker_id, &err).await;
+                return Err(err);
+            }
+            if tokio::time::Instant::now() >= startup_deadline {
+                let reason = self
+                    .transient_startup_preflight_block_reason()
+                    .unwrap_or_else(|| "startup preflight did not complete in time".to_owned());
+                let err: anyhow::Error = ForcedDispatchRefusal::DispatchUnavailable(reason).into();
+                self.pool_for_execution(execution)
+                    .release_worker_if_execution(worker_id, &execution.id, execution.preferred_workspace_id.as_deref())
+                    .await;
+                self.recover_failed_dispatch(execution, worker_id, &err).await;
+                return Err(err);
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if let Some(status) = self.execution_left_claimed_status(&execution.id) {
+            spawn_claim.disarm();
+            self.pool_for_execution(execution)
+                .release_worker_if_execution(worker_id, &execution.id, execution.preferred_workspace_id.as_deref())
+                .await;
+            return Ok(ForcedDispatchFinish::CancelledBeforeSpawn { status });
+        }
+        if let Some(reason) = self.runtime_dispatch_preflight_block_reason() {
+            let err: anyhow::Error = ForcedDispatchRefusal::DispatchUnavailable(reason).into();
+            self.pool_for_execution(execution)
+                .release_worker_if_execution(worker_id, &execution.id, execution.preferred_workspace_id.as_deref())
+                .await;
+            self.recover_failed_dispatch(execution, worker_id, &err).await;
+            return Err(err);
         }
         if claim._lease_attempt.is_none() && !self.spoke_lease_retry_skips_repo_bound(execution) {
             claim._lease_attempt = Some(
@@ -334,6 +452,13 @@ impl ExecutionCoordinator {
                     .await
                     .with_kick(Arc::clone(self)),
             );
+            if let Some(status) = self.execution_left_claimed_status(&execution.id) {
+                spawn_claim.disarm();
+                self.pool_for_execution(execution)
+                    .release_worker_if_execution(worker_id, &execution.id, execution.preferred_workspace_id.as_deref())
+                    .await;
+                return Ok(ForcedDispatchFinish::CancelledBeforeSpawn { status });
+            }
         }
         if let Err(err) = self.schedule_execution(execution, worker_id, admission).await {
             self.pool_for_execution(execution)
@@ -344,7 +469,7 @@ impl ExecutionCoordinator {
         }
         spawn_claim.disarm();
         self.consume_operator_forced_if_admitted(&execution.id, admission);
-        Ok(worker_id.clone())
+        Ok(ForcedDispatchFinish::Spawned(worker_id.clone()))
     }
 
     /// [`Self::force_dispatch`] that answers once the worker slot, durable
@@ -352,17 +477,21 @@ impl ExecutionCoordinator {
     /// The spawn runs in the background with the same failure handling: a
     /// start that then fails is retried or reported by the ordinary pre-start
     /// machinery, exactly as it is for a claim the drain made.
+    ///
+    /// On error before spawn is detached, releases the worker slot (if taken)
+    /// and leaves the durable claim owned by the caller
+    /// (`launch_from_board_move`) so refusal cleanup rolls it back atomically
+    /// in one place.
     async fn force_dispatch_at_claim(
         self: &Arc<Self>,
         execution_id: &str,
         mut input: RequestExecutionInput,
         admission: DispatchAdmission,
     ) -> Result<()> {
-        let claim = self.claim_forced_dispatch(execution_id, admission, true).await?;
+        let claim = self.claim_forced_dispatch_for_board(execution_id, admission).await?;
         // Persistence is part of admission, before the spawn is detached.
         input.force = true;
         if let Err(err) = self.work_db.commit_board_launch(input, &claim.execution.id) {
-            let release = self.work_db.release_dispatch_claim(&claim.execution.id);
             self.pool_for_execution(&claim.execution)
                 .release_worker_if_execution(
                     &claim.worker_id,
@@ -370,9 +499,6 @@ impl ExecutionCoordinator {
                     claim.execution.preferred_workspace_id.as_deref(),
                 )
                 .await;
-            if let Err(cleanup_error) = release {
-                tracing::warn!(?cleanup_error, original_error = ?err, "failed to release refused board dispatch claim");
-            }
             return Err(err.context("failed to record board launch intent"));
         }
         let coordinator = Arc::clone(self);
@@ -381,11 +507,18 @@ impl ExecutionCoordinator {
             let work_item_id = claim.execution.work_item_id.clone();
             let worker_id = claim.worker_id.clone();
             match coordinator.finish_forced_dispatch(claim, admission).await {
-                Ok(_) => tracing::info!(
+                Ok(ForcedDispatchFinish::Spawned(_)) => tracing::info!(
                     %execution_id,
                     %work_item_id,
                     %worker_id,
                     "spawn_attempt status=ready -> spawned (launched from the board)"
+                ),
+                Ok(ForcedDispatchFinish::CancelledBeforeSpawn { status }) => tracing::info!(
+                    %execution_id,
+                    %work_item_id,
+                    %worker_id,
+                    ?status,
+                    "spawn_attempt cancelled before spawn while waiting (launched from the board)"
                 ),
                 Err(err) => tracing::error!(
                     ?err,
@@ -397,6 +530,19 @@ impl ExecutionCoordinator {
             }
         });
         Ok(())
+    }
+
+    /// Test-only entry point into [`Self::force_dispatch_at_claim`] so
+    /// integration tests can verify single-owner claim rollback under
+    /// concurrent drains.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn force_dispatch_at_claim_for_test(
+        self: &Arc<Self>,
+        execution_id: &str,
+        input: RequestExecutionInput,
+        admission: DispatchAdmission,
+    ) -> Result<()> {
+        self.force_dispatch_at_claim(execution_id, input, admission).await
     }
 
     /// Start `input.work_item_id` now for a card the owner moved to Doing,
@@ -414,14 +560,17 @@ impl ExecutionCoordinator {
     ///
     /// A refusal records no launch intent. A newly created execution is
     /// cancelled unless allocation refusal already failed it visibly. A
-    /// reused queued execution retains its prior queue state. The caller
-    /// owns reverting the status move. For an already-active worker, an
-    /// intent-write failure is logged without refusing the move.
+    /// reused queued or stale CI-remediation execution retains its prior state.
+    /// The caller owns reverting the status move. For an already-active worker,
+    /// an intent-write failure is logged without refusing the move.
     pub async fn launch_from_board_move(
         self: &Arc<Self>,
         mut input: RequestExecutionInput,
         live_states: Arc<dyn LiveWorkerLiveness>,
     ) -> Result<BoardLaunchOutcome> {
+        if let Some(reason) = self.runtime_dispatch_preflight_block_reason() {
+            return Err(ForcedDispatchRefusal::DispatchUnavailable(reason).into());
+        }
         let confirmed_pause = if input.bypass_dispatch_pause {
             let preview = self.evaluate_board_dispatch_admission(&input.work_item_id).await?;
             let bypass =
@@ -465,15 +614,6 @@ impl ExecutionCoordinator {
             DispatchAdmission::Queued
         };
 
-        // Retain prior statuses so refusal can undo a reused waiting row's
-        // promotion as well as cancel a newly created execution.
-        let pre_existing: HashMap<String, ExecutionStatus> = self
-            .work_db
-            .list_executions(Some(&work_item_id))?
-            .into_iter()
-            .filter(|execution| !execution.status.is_terminal())
-            .map(|execution| (execution.id, execution.status))
-            .collect();
         let mut stale = None;
         let prepared = self.work_db.prepare_board_execution(input.clone(), |id| {
             let live = live_states.is_run_live(id) || self.starting_worker_nonblocking(id);
@@ -484,6 +624,7 @@ impl ExecutionCoordinator {
         })?;
         let execution = prepared.execution;
         let claimed = prepared.claimed;
+        let rollback = prepared.rollback;
         if let Some(stale) = stale {
             self.release_abandoned_run(&stale);
         }
@@ -527,26 +668,18 @@ impl ExecutionCoordinator {
                 })
             }
             Err(err) => {
-                if let Err(cleanup_error) = self.work_db.release_dispatch_claim(&execution.id) {
-                    tracing::warn!(?cleanup_error, original_error = ?err, "failed to release refused board claim");
-                }
-                let refreshed = self.work_db.get_execution(&execution.id).unwrap_or(execution);
-                if pre_existing.get(&refreshed.id) == Some(&ExecutionStatus::WaitingDependency) {
-                    if let Err(cleanup_error) = self.work_db.restore_ready_to_waiting_dependency(&refreshed.id) {
-                        tracing::warn!(?cleanup_error, original_error = ?err, "failed to restore refused board execution");
+                if let Some(rollback) = rollback {
+                    let cancel_reason = format!("start from the board refused: {err:#}");
+                    if let Err(cleanup_error) =
+                        self.work_db
+                            .rollback_board_execution(&execution.id, rollback, &cancel_reason)
+                    {
+                        tracing::warn!(
+                            ?cleanup_error,
+                            original_error = ?err,
+                            "failed to roll back refused board execution"
+                        );
                     }
-                } else if !pre_existing.contains_key(&refreshed.id)
-                    && !refreshed.status.is_terminal()
-                    && let Err(cleanup_error) = self.work_db.cancel_execution_with(
-                        &refreshed.id,
-                        CancelExecutionOpts {
-                            reason: Some(format!("start from the board refused: {err:#}")),
-                            queued_only: true,
-                            record_failure_reason: false,
-                        },
-                    )
-                {
-                    tracing::warn!(?cleanup_error, original_error = ?err, "failed to cancel refused board execution");
                 }
                 Err(err)
             }

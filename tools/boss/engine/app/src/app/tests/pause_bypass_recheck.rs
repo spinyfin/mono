@@ -1,9 +1,9 @@
-//! Unit tests for the pause-bypass dispatch re-check refusal arm in
-//! `apply_work_item_patch_from`: when the authoritative re-check refuses after the
-//! status patch has already landed (the narrow window between the board-
-//! handler pre-check and `dispatch_with_pause_bypass`), the row must be
-//! reverted, no execution left behind, and the client answered with a
-//! `WorkItemRefused` rather than a success `WorkItemUpdated`.
+//! Unit tests for the pause-bypass authoritative re-check refusal in
+//! `apply_work_item_patch_from`: when `launch_from_board_move` refuses a stale
+//! pause generation before any status write (covering the TOCTOU window after
+//! `handle_move_work_item_on_board`'s pre-check), the card's status and
+//! `last_status_actor` remain untouched, no execution is left behind, and the
+//! client receives `WorkItemRefused` rather than `WorkItemUpdated`.
 
 use super::*;
 use crate::app::work_items::{BoardDragPauseBypass, apply_work_item_patch_from};
@@ -33,11 +33,11 @@ async fn sole_response(sink: &SessionSink) -> FrontendEvent {
     response
 }
 
-/// Drive the pause-bypass re-check refusal path directly: status is patched
-/// to `active` first, then `dispatch_with_pause_bypass` refuses because the
-/// observed pause generation is stale. Asserts the three contracts the
-/// revert arm exists for: status is back at its previous value, no
-/// execution row was created, and the client receives a `WorkItemRefused`.
+/// Drive the authoritative pause-bypass re-check refusal path directly:
+/// `apply_work_item_patch_from` runs `launch_from_board_move` before any
+/// status write and refuses because the observed pause generation is stale.
+/// Asserts that status and `last_status_actor` are untouched, no execution
+/// row is created, and the client receives `WorkItemRefused`.
 #[tokio::test]
 async fn pause_bypass_recheck_refusal_reverts_status_and_answers_work_item_refused() {
     let (server_state, _dir) = test_server_state();
@@ -58,10 +58,10 @@ async fn pause_bypass_recheck_refusal_reverts_status_and_answers_work_item_refus
     );
 
     // Observed generation is older than the live one — the re-check inside
-    // `dispatch_with_pause_bypass` must refuse. Calling `apply_work_item_patch_from`
-    // directly (rather than `handle_move_work_item_on_board`) skips the
-    // board-handler pre-check that would otherwise refuse before the status
-    // patch, so this exercises the in-request TOCTOU revert arm itself.
+    // `launch_from_board_move` must refuse before any status write. Calling
+    // `apply_work_item_patch_from` directly (rather than
+    // `handle_move_work_item_on_board`) skips the board-handler pre-check so
+    // this exercises the authoritative pre-mutation refusal itself.
     let sink = make_session_sink();
     let ctx = dispatch(&server_state, &sink);
     let patch = WorkItemPatch::builder().status("active").build();
