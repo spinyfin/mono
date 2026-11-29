@@ -64,6 +64,79 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
         XCTAssertEqual(nodes[1].name, "Antigravity")
     }
 
+    func testEndReasonDimensionDecodesAndBuildsHumanReadableGroupsWithOverlapCaveats() throws {
+        var overlapTask = sampleGrokLikeTask(id: "task_ov", driver: "claude", name: "Overlapping work", total: 40)
+        let overlapCaveat = UsageCaveat(code: "overlapping_execution", detail: "exec_peer")
+        overlapTask.executions[0].runs[0].caveats = [overlapCaveat]
+        let report = TokenUsageRowsReport(
+            captureStartEpochS: 1,
+            coverage: UsageCoverage(
+                runsComplete: 2,
+                runsPartial: 0,
+                runsTotal: 2,
+                runsUnmeasured: 0,
+                runsZero: 0,
+                byCaveat: [UsageCaveatCount(code: "overlapping_execution", runs: 2)],
+                notes: [],
+                runsPriceable: nil
+            ),
+            generatedAtEpochS: 100,
+            overall: measurement(measured: 2, totalTokens: 80),
+            runCap: 5_000,
+            sinceEpochS: 1,
+            spansCaptureBoundary: false,
+            truncated: false,
+            untilEpochS: 100,
+            dimensionValues: [
+                UsageDimensionValues(
+                    dimension: .endReason,
+                    values: [
+                        UsageDimensionValue(value: "orphaned:stale_worker_reconcile", label: "Orphaned: stale worker reconcile", runs: 1),
+                        UsageDimensionValue(value: "failed:declared_blocked", label: "Failed: declared blocked", runs: 1),
+                    ]
+                ),
+            ],
+            groupBy: [.endReason],
+            groups: [
+                sampleGroup(
+                    dimension: .endReason,
+                    value: "orphaned:stale_worker_reconcile",
+                    label: "Orphaned: stale worker reconcile",
+                    tasks: [overlapTask]
+                ),
+                sampleGroup(
+                    dimension: .endReason,
+                    value: "failed:declared_blocked",
+                    label: "Failed: declared blocked",
+                    tasks: [sampleGrokLikeTask(id: "task_blk", driver: "claude", name: "Blocked work", total: 40)]
+                ),
+            ],
+            pricingGaps: [],
+            taskless: [],
+            tasks: []
+        )
+
+        // Round-trip through JSON to exercise custom Decodable handling for `end_reason`.
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let decoded = try XCTUnwrap(TokenUsageRowsReport.parse(data: encoder.encode(report)))
+        XCTAssertEqual(decoded.groupBy, [.endReason])
+        XCTAssertEqual(decoded.dimensionValues.map(\.dimension), [.endReason])
+
+        let nodes = TokenUsageTree.build(decoded)
+        XCTAssertEqual(nodes.map(\.name), ["Orphaned: stale worker reconcile", "Failed: declared blocked"])
+        XCTAssertEqual(nodes.map(\.kindLabel), ["End reason", "End reason"])
+
+        let execNode = try XCTUnwrap(nodes[0].children?.first?.children?.first)
+        let runNode = try XCTUnwrap(execNode.children?.first)
+        XCTAssertEqual(execNode.caveats, [overlapCaveat])
+        XCTAssertEqual(runNode.caveats, [overlapCaveat])
+        XCTAssertEqual(
+            TokenUsageFormatter.overlappingExecutionFooterSentence(for: decoded.coverage),
+            "2 runs belonged to implementation executions whose active intervals overlapped another live implementation execution on the same work item."
+        )
+    }
+
     func testSortingAppliesWithinEachSiblingSet() {
         let a = sampleGrokLikeTask(id: "task_a", driver: "claude", name: "Alpha", total: 10)
         let b = sampleGrokLikeTask(id: "task_b", driver: "claude", name: "Beta", total: 50)

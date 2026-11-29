@@ -18,6 +18,7 @@
 
 pub mod classify;
 mod dimensions;
+pub mod end_reason;
 pub mod fold;
 pub mod record;
 pub mod rows;
@@ -26,6 +27,7 @@ pub mod series;
 pub use classify::{
     PricedTokens, UsdEstimateResult, UsdEstimator, cause, caveat, input_convention, run_coverage, spend_class,
 };
+pub use end_reason::{EndReason, EndReasonInput, classify_end_reason, code as end_reason_code};
 pub use fold::{CallFold, RunCalls, RunFold, RunSample, RunTokens, ToolCallFold, UsdOutcome, median};
 pub use record::{
     RecordedDriver, UsageExecutionRecord, UsageRunRecord, UsageSeriesRecords, UsageTaskRecord, UsageWindowRecords,

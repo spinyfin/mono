@@ -78,6 +78,7 @@ pub enum UsageDimension {
     Reasoning,
     TaskStatus,
     ExecutionStatus,
+    EndReason,
     Coverage,
     Host,
     ExperimentArm,
@@ -85,7 +86,7 @@ pub enum UsageDimension {
 }
 
 impl UsageDimension {
-    pub const ALL: [UsageDimension; 15] = [
+    pub const ALL: [UsageDimension; 16] = [
         Self::Product,
         Self::Project,
         Self::TaskKind,
@@ -97,6 +98,7 @@ impl UsageDimension {
         Self::Reasoning,
         Self::TaskStatus,
         Self::ExecutionStatus,
+        Self::EndReason,
         Self::Coverage,
         Self::Host,
         Self::ExperimentArm,
@@ -116,6 +118,7 @@ impl UsageDimension {
             Self::Reasoning => "reasoning",
             Self::TaskStatus => "task_status",
             Self::ExecutionStatus => "execution_status",
+            Self::EndReason => "end_reason",
             Self::Coverage => "coverage",
             Self::Host => "host",
             Self::ExperimentArm => "experiment_arm",

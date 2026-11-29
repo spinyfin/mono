@@ -135,6 +135,7 @@ mod tests {
                 "db_read.pages",
                 "dead_pane_terminal.passes",
                 "dispatch.completed",
+                "dispatch.double_spawn_guard.fail_open",
                 "dispatcher.hook_events.dropped_missing_run_id",
                 "dispatcher.hook_events.for_terminal_execution",
                 "dispatcher.hook_events.total",

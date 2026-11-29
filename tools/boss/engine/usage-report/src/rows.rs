@@ -21,7 +21,9 @@ use boss_protocol::{
     coordinator_session_label,
 };
 
-use crate::classify::{ClassifyContext, RunFacts, UsdEstimator, classify, dimension_value, finalize_kept};
+use crate::classify::{
+    ClassifyContext, RunFacts, UsdEstimator, classify, dimension_value, finalize_kept, mark_overlapping_executions,
+};
 use crate::classify::{known_total, model_label, token_classes};
 use crate::fold::{CallFold, RunFold, ToolCallFold, UsdOutcome};
 use crate::record::{UsageRunRecord, UsageTaskRecord, UsageWindowRecords};
@@ -137,6 +139,9 @@ pub fn build_usage_rows_report(
         })
         .map(|run| classify(run, tasks.get(run.task_key()).copied()).select_experiment(query.experiment.as_deref()))
         .collect();
+    // Compute overlapping live implementation executions over the whole window
+    // before filters and the run cap so filtering never hides an overlap.
+    mark_overlapping_executions(&mut in_window);
 
     let observed_experiments = crate::dimensions::observed_experiments(in_window.iter());
 

@@ -23,6 +23,7 @@ enum UsageDimension: String, Codable, CaseIterable, Identifiable, Hashable, Send
     case reasoning
     case taskStatus = "task_status"
     case executionStatus = "execution_status"
+    case endReason = "end_reason"
     case coverage
     case host
 
@@ -42,6 +43,7 @@ enum UsageDimension: String, Codable, CaseIterable, Identifiable, Hashable, Send
         case .reasoning: return "Reasoning (current)"
         case .taskStatus: return "Task status"
         case .executionStatus: return "Execution status"
+        case .endReason: return "End reason"
         case .coverage: return "Coverage"
         case .host: return "Host"
         }

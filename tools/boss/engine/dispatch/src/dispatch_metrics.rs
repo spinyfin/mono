@@ -61,6 +61,11 @@ boss_metrics::register_counter!(
     "dispatch.completed",
     "Total executions that claimed a worker slot (WorkerClaimed ok) since engine start; rate over a window gives the dispatch rate.",
 );
+boss_metrics::register_counter!(
+    DISPATCH_DOUBLE_SPAWN_GUARD_FAIL_OPEN,
+    "dispatch.double_spawn_guard.fail_open",
+    "Number of times the double-spawn live-execution check errored and proceeded fail-open without the dedup guard.",
+);
 boss_metrics::register_gauge!(
     DISPATCH_DRAIN_PASS_DURATION_MS,
     "dispatch.drain_pass_duration_ms",
@@ -79,6 +84,7 @@ pub fn register_metrics(registry: &Registry) {
     registry.register_gauge(&DISPATCH_QUEUE_OLDEST_WAIT_SECONDS_REVIEW);
     registry.register_gauge(&DISPATCH_QUEUE_OLDEST_WAIT_SECONDS_PROGRESSION);
     registry.register_counter(&DISPATCH_COMPLETED);
+    registry.register_counter(&DISPATCH_DOUBLE_SPAWN_GUARD_FAIL_OPEN);
     registry.register_gauge(&DISPATCH_DRAIN_PASS_DURATION_MS);
 }
 
@@ -120,6 +126,12 @@ pub fn record_dispatch_completed(registry: &Registry) {
     DISPATCH_COMPLETED.inc(registry);
 }
 
+/// Record one fail-open bypass of the double-spawn guard after a live-execution
+/// DB check error, so overlapping-execution caveats can be matched to it.
+pub fn record_double_spawn_guard_fail_open(registry: &Registry) {
+    DISPATCH_DOUBLE_SPAWN_GUARD_FAIL_OPEN.inc(registry);
+}
+
 /// Record the wall-clock duration of one `drain_ready_queue` pass.
 pub fn record_drain_pass_duration_ms(registry: &Registry, duration_ms: i64) {
     DISPATCH_DRAIN_PASS_DURATION_MS.set(registry, duration_ms);
@@ -128,6 +140,16 @@ pub fn record_drain_pass_duration_ms(registry: &Registry, duration_ms: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_double_spawn_guard_fail_open_increments_counter() {
+        let registry = Registry::new();
+        register_metrics(&registry);
+        assert_eq!(registry.counter_value("dispatch.double_spawn_guard.fail_open"), Some(0));
+        record_double_spawn_guard_fail_open(&registry);
+        record_double_spawn_guard_fail_open(&registry);
+        assert_eq!(registry.counter_value("dispatch.double_spawn_guard.fail_open"), Some(2));
+    }
 
     #[test]
     fn record_queue_snapshot_sets_every_pool_gauge() {

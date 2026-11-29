@@ -198,8 +198,9 @@ pub(crate) struct CostRowsArgs {
     /// Group runs by up to two dimensions, outermost first (e.g.
     /// `driver,model`). Dimensions: product, project, task_kind,
     /// execution_kind, spend_class, driver, model, effort, reasoning,
-    /// task_status, execution_status, coverage, host, experiment_arm, pipeline_stage. Reasoning is the task's
-    /// current setting; the launch tuple does not record it.
+    /// task_status, execution_status, end_reason, coverage, host,
+    /// experiment_arm, pipeline_stage. Reasoning is the task's current
+    /// setting; the launch tuple does not record it.
     #[arg(long, value_delimiter = ',', value_name = "DIMENSION")]
     pub(crate) group_by: Vec<boss_protocol::UsageDimension>,
 
@@ -258,7 +259,7 @@ pub(crate) struct CostSeriesArgs {
     pub(crate) bucket: Option<boss_protocol::UsageBucketWidth>,
 
     /// Group series cells by one dimension (e.g. `driver`, `model`,
-    /// `experiment_arm`, `pipeline_stage`).
+    /// `end_reason`, `experiment_arm`, `pipeline_stage`).
     #[arg(long, value_name = "DIMENSION")]
     pub(crate) group_by: Option<boss_protocol::UsageDimension>,
 
@@ -1829,6 +1830,29 @@ mod tests {
         assert_eq!(series.args.group_by, Some(boss_protocol::UsageDimension::ExperimentArm));
         let set = parse_usage_filter(r#"experiment_arm={"zeta":"control","alpha":"treatment"}"#).unwrap();
         assert_eq!(set.values, [r#"{"alpha":"treatment","zeta":"control"}"#]);
+
+        let by_end_reason = Rows::try_parse_from([
+            "rows",
+            "--since",
+            "7d",
+            "--group-by",
+            "end_reason",
+            "--filter",
+            "end_reason=failed:declared_blocked,orphaned:stale_worker_reconcile",
+        ])
+        .unwrap();
+        assert_eq!(
+            by_end_reason.args.group_by,
+            vec![boss_protocol::UsageDimension::EndReason]
+        );
+        assert_eq!(
+            by_end_reason.args.filters[0].dimension,
+            boss_protocol::UsageDimension::EndReason
+        );
+        assert_eq!(
+            by_end_reason.args.filters[0].values,
+            ["failed:declared_blocked", "orphaned:stale_worker_reconcile"]
+        );
     }
 
     #[test]

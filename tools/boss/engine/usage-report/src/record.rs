@@ -104,6 +104,18 @@ pub struct UsageRunRecord {
     pub execution_model: Option<String>,
     /// `work_executions.effort_level`: the effort the execution launched with.
     pub execution_effort: Option<String>,
+    /// `work_executions.run_done_outcome`: typed worker done-declaration
+    /// outcome (`delivered`, `no_changes_needed`, `blocked`), when declared.
+    pub execution_run_done_outcome: Option<String>,
+    /// Recorded engine error/reason text for this execution (`work_executions.last_error`,
+    /// falling back to `work_runs.error_text`). Drives `UsageDimension::EndReason`.
+    pub execution_error_text: Option<String>,
+    /// Stable `task_status_audit.reason_code` recorded when the execution
+    /// transitioned to `abandoned`, when available.
+    pub execution_abandon_reason: Option<String>,
+    /// Whether `work_executions.launch_failed` was recorded for this execution.
+    #[builder(default)]
+    pub execution_launch_failed: bool,
     /// The task this run's spend belongs to when the execution binds to
     /// something else: a review guide execution's `work_item_id` is a source
     /// comparison, and this is `work_executions.owner_task_id` — the task
@@ -194,6 +206,15 @@ pub struct UsageExecutionRecord {
     pub execution_model: Option<String>,
     /// `work_executions.effort_level`: the effort the execution launched with.
     pub execution_effort: Option<String>,
+    /// As [`UsageRunRecord::execution_run_done_outcome`].
+    pub execution_run_done_outcome: Option<String>,
+    /// As [`UsageRunRecord::execution_error_text`].
+    pub execution_error_text: Option<String>,
+    /// As [`UsageRunRecord::execution_abandon_reason`].
+    pub execution_abandon_reason: Option<String>,
+    /// As [`UsageRunRecord::execution_launch_failed`].
+    #[builder(default)]
+    pub execution_launch_failed: bool,
     /// As [`UsageRunRecord::owning_task_id`].
     pub owning_task_id: Option<String>,
 }

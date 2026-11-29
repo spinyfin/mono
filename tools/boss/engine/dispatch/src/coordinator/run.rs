@@ -1729,7 +1729,7 @@ mod conflict_diagnosis_for_attempt_tests {
             "local"
         }
         async fn ensure_repo(&self, _: &str) -> anyhow::Result<CubeRepoHandle> {
-            unimplemented!()
+            Err(anyhow::anyhow!("unused host"))
         }
         async fn lease_workspace(
             &self,
@@ -1992,5 +1992,58 @@ mod conflict_diagnosis_for_attempt_tests {
             .collect_conflict_diagnosis_for_attempt(&stored, &lease)
             .await;
         assert_eq!(lifecycle.classes.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn double_spawn_guard_fail_open_increments_counter() {
+        let (_dir, db) = open_db();
+        let product = create_product(&db);
+        let chore = create_active_chore(&db, &product, "overlap");
+        let ready = db
+            .create_execution(
+                crate::work::CreateExecutionInput::builder()
+                    .work_item_id(&chore)
+                    .kind(boss_protocol::ExecutionKind::ChoreImplementation)
+                    .status(boss_protocol::ExecutionStatus::Ready)
+                    .repo_remote_url("https://github.com/foo/bar")
+                    .build(),
+            )
+            .unwrap();
+        // Insert a sibling live execution with an unparseable kind so
+        // `get_live_execution_for_work_item` returns `Err` and exercises the
+        // fail-open branch in `schedule_execution`.
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at)
+                 VALUES ('exec_corrupt_live', ?1, 'corrupt_kind', 'running', 'https://github.com/foo/bar', '1')",
+                [chore.as_str()],
+            )
+            .unwrap();
+
+        let (coordinator, _lifecycle) = diagnosis_harness(db);
+        let coordinator = Arc::new(coordinator);
+        assert_eq!(
+            coordinator
+                .metrics
+                .counter_value("dispatch.double_spawn_guard.fail_open"),
+            Some(0)
+        );
+        // `schedule_execution` proceeds past the fail-open guard and fails later
+        // when `UnusedHost::ensure_repo` returns an error.
+        let result = coordinator
+            .schedule_execution(&ready, "worker-1", DispatchAdmission::Queued)
+            .await;
+        assert!(
+            result.is_err(),
+            "expected UnusedHost::ensure_repo to fail after the guard"
+        );
+        assert_eq!(
+            coordinator
+                .metrics
+                .counter_value("dispatch.double_spawn_guard.fail_open"),
+            Some(1),
+            "fail-open branch must increment dispatch.double_spawn_guard.fail_open"
+        );
     }
 }

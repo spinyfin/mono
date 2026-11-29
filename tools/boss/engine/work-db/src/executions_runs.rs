@@ -1893,9 +1893,10 @@ impl WorkDb {
                  cube_repo_id = COALESCE(?2, cube_repo_id),
                  finished_at = ?3,
                  dispatch_wait_reason = NULL,
-                 dispatch_wait_since = NULL
+                 dispatch_wait_since = NULL,
+                 last_error = COALESCE(NULLIF(TRIM(?4), ''), last_error)
              WHERE id = ?1",
-            params![execution_id, cube_repo_id, now],
+            params![execution_id, cube_repo_id, now, error_text],
         )?;
 
         let run_id = next_id("run");
@@ -2359,9 +2360,22 @@ pub(super) fn cancel_execution_in_tx(
         ],
     )?;
     // Live cancel only: demote active → todo when this execution is
-    // still the work item's latest. Never-started cancels leave the
-    // kanban alone (shared helper with cancel_running_execution_and_demote_task).
+    // still the work item's latest, and preserve the cancel reason on the
+    // latest run row without touching `work_executions.last_error` (which
+    // benign cancels keep unset). Never-started cancels leave the kanban
+    // alone (shared helper with cancel_running_execution_and_demote_task).
     if existing.status.is_live() {
+        tx.execute(
+            "UPDATE work_runs
+             SET error_text = COALESCE(NULLIF(TRIM(error_text), ''), ?2)
+             WHERE id = (
+                 SELECT id FROM work_runs
+                 WHERE execution_id = ?1
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT 1
+             )",
+            params![execution_id, reason.as_str()],
+        )?;
         demote_active_if_latest_execution(tx, &existing.work_item_id, execution_id, &now)?;
     }
     let updated = query_execution(tx, execution_id)?
@@ -2706,5 +2720,40 @@ mod event_bus_tests {
                 .unwrap()
         );
         assert_eq!(db.latest_run_turn_boundary_for_execution(&execution.id).unwrap(), None);
+    }
+
+    #[test]
+    fn fail_execution_start_persists_last_error_and_live_cancel_preserves_reason_on_run() {
+        let (_dir, db) = open_db();
+        let start_fail = ready_execution(&db);
+        let (failed_exec, failed_run) = db
+            .fail_execution_start(&start_fail.id, "recovery", None, "recovery predecessor timed out")
+            .unwrap();
+        assert_eq!(
+            failed_exec.last_error.as_deref(),
+            Some("recovery predecessor timed out")
+        );
+        assert_eq!(failed_run.error_text.as_deref(), Some("recovery predecessor timed out"));
+
+        let live_exec = ready_execution(&db);
+        let (_started, _run) = db
+            .start_execution_run(&live_exec.id, "agent", "repo", "lease", "ws", "/tmp/ws")
+            .unwrap();
+        let cancelled = db
+            .cancel_execution_with(
+                &live_exec.id,
+                CancelExecutionOpts {
+                    reason: Some("parent PR merged".to_owned()),
+                    queued_only: false,
+                    record_failure_reason: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            cancelled.last_error, None,
+            "benign live cancel must still leave work_executions.last_error unset"
+        );
+        let runs = db.list_runs(&live_exec.id).unwrap();
+        assert_eq!(runs.last().unwrap().error_text.as_deref(), Some("parent PR merged"));
     }
 }

@@ -210,7 +210,28 @@ const USAGE_RUN_COLUMNS: &str = "
     we.experiment_arms,
     (SELECT role FROM pr_review_batch_members WHERE execution_id = we.id),
     we.owner_task_id,
-    wr.tool_calls_json
+    wr.tool_calls_json,
+    we.run_done_outcome,
+    COALESCE(
+        NULLIF(TRIM(we.last_error), ''),
+        NULLIF(TRIM(wr.error_text), ''),
+        (SELECT NULLIF(TRIM(r.error_text), '')
+           FROM work_runs r
+          WHERE r.execution_id = we.id
+            AND NULLIF(TRIM(r.error_text), '') IS NOT NULL
+          ORDER BY CAST(r.created_at AS INTEGER) DESC, r.id DESC
+          LIMIT 1)
+    ),
+    CASE WHEN we.status = 'abandoned' THEN (
+        SELECT a.reason_code
+          FROM task_status_audit a
+         WHERE a.work_item_id = we.work_item_id
+           AND a.property = 'execution_abandoned'
+           AND a.execution_id = we.id
+         ORDER BY a.id DESC
+         LIMIT 1
+    ) END,
+    we.launch_failed
 ";
 
 fn map_usage_run_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
@@ -247,6 +268,10 @@ fn map_usage_run_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
         driver,
         execution_model: row.get(26)?,
         execution_effort: row.get(27)?,
+        execution_run_done_outcome: row.get(36)?,
+        execution_error_text: row.get(37)?,
+        execution_abandon_reason: row.get(38)?,
+        execution_launch_failed: row.get::<_, i64>(39)? != 0,
         first_call_context_tokens: row.get(28)?,
         first_call_cache_write_tokens: row.get(29)?,
         peak_context_tokens: row.get(30)?,
@@ -360,7 +385,27 @@ const USAGE_EXECUTION_COLUMNS: &str = "
     we.effort_level,
     we.experiment_arms,
     (SELECT role FROM pr_review_batch_members WHERE execution_id = we.id),
-    we.owner_task_id
+    we.owner_task_id,
+    we.run_done_outcome,
+    COALESCE(
+        NULLIF(TRIM(we.last_error), ''),
+        (SELECT NULLIF(TRIM(r.error_text), '')
+           FROM work_runs r
+          WHERE r.execution_id = we.id
+            AND NULLIF(TRIM(r.error_text), '') IS NOT NULL
+          ORDER BY CAST(r.created_at AS INTEGER) DESC, r.id DESC
+          LIMIT 1)
+    ),
+    CASE WHEN we.status = 'abandoned' THEN (
+        SELECT a.reason_code
+          FROM task_status_audit a
+         WHERE a.work_item_id = we.work_item_id
+           AND a.property = 'execution_abandoned'
+           AND a.execution_id = we.id
+         ORDER BY a.id DESC
+         LIMIT 1
+    ) END,
+    we.launch_failed
 ";
 
 fn map_usage_execution_record(row: &Row) -> rusqlite::Result<UsageExecutionRecord> {
@@ -381,6 +426,10 @@ fn map_usage_execution_record(row: &Row) -> rusqlite::Result<UsageExecutionRecor
         driver,
         execution_model: row.get(10)?,
         execution_effort: row.get(11)?,
+        execution_run_done_outcome: row.get(15)?,
+        execution_error_text: row.get(16)?,
+        execution_abandon_reason: row.get(17)?,
+        execution_launch_failed: row.get::<_, i64>(18)? != 0,
         experiment_arms: row.get(12)?,
         review_member_role: row.get(13)?,
         owning_task_id: row.get(14)?,
@@ -1561,7 +1610,7 @@ mod tests {
             .expect("the seed fixture applies to a freshly migrated database");
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         let records = db.usage_records_for_window(0, now + 86_400).unwrap();
-        assert_eq!(records.runs.len(), 28);
+        assert_eq!(records.runs.len(), 32);
 
         let query = |since: i64| {
             UsageRowsQuery::builder()
@@ -1628,8 +1677,29 @@ mod tests {
                 coverage.runs_zero,
                 coverage.runs_unmeasured
             ),
-            (28, 21, 2, 1, 4)
+            (32, 25, 2, 1, 4)
         );
+        let end_reasons = report
+            .dimension_values
+            .iter()
+            .find(|d| d.dimension == UsageDimension::EndReason)
+            .unwrap();
+        for expected in [
+            "completed:delivered",
+            "completed:no_changes_needed",
+            "completed:undeclared",
+            "failed:declared_blocked",
+            "failed:pre_start",
+            "orphaned:stale_worker_reconcile",
+            "cancelled:parent_pr_merged",
+            "abandoned:redundant_duplicate",
+        ] {
+            assert!(
+                end_reasons.values.iter().any(|v| v.value == expected),
+                "missing end_reason {expected} in {:?}",
+                end_reasons.values
+            );
+        }
         assert_eq!(
             report.taskless.len(),
             6,
@@ -1693,9 +1763,11 @@ mod tests {
             caveat::MODEL_FROM_LAUNCH_TUPLE,
             caveat::TOKENS_PARTIAL,
             caveat::USAGE_UNAVAILABLE,
+            caveat::OVERLAPPING_EXECUTION,
         ] {
             assert!(count(code) > 0, "the seed has no run with caveat {code}");
         }
+        assert_eq!(count(caveat::OVERLAPPING_EXECUTION), 2);
         assert!(report.spans_capture_boundary);
         assert!(report.overall.runs_unmeasured == 4 && report.overall.runs_zero == 1);
 
@@ -1722,7 +1794,7 @@ mod tests {
         // and Antigravity only the first and peak prompt, and the runs that
         // made no model call or were never captured record none.
         let calls = &report.overall_calls;
-        assert_eq!((calls.runs_with_rounds, calls.rounds), (24, 395));
+        assert_eq!((calls.runs_with_rounds, calls.rounds), (28, 447));
         // Coordinator hourly/model slices contribute their recorded rounds,
         // but do not invent worker-run first-call or compaction observations.
         let coordinator_rounds: i64 = report
@@ -1732,15 +1804,41 @@ mod tests {
             .map(|execution| execution.calls.rounds)
             .sum();
         assert_eq!(coordinator_rounds, 99);
-        assert_eq!(calls.rounds - coordinator_rounds, 296);
-        assert_eq!(calls.runs_with_first_call_context, 19);
-        assert_eq!(calls.runs_with_peak_context, 19);
+        assert_eq!(calls.rounds - coordinator_rounds, 348);
+        assert_eq!(calls.runs_with_first_call_context, 23);
+        assert_eq!(calls.runs_with_peak_context, 23);
         assert_eq!(calls.max_peak_context, Some(205_000));
         assert_eq!(
             (calls.runs_with_compactions_recorded, calls.runs_compacted),
-            (17, 3),
-            "Grok and Antigravity record no compactions; they are not 17 + 2 runs that did not compact"
+            (21, 4),
+            "Grok and Antigravity record no compactions; they are not 21 + 2 runs that did not compact"
         );
+
+        // End-reason dimension: the seed covers completed, failed, orphaned,
+        // cancelled, and abandoned end reasons from done declarations, engine
+        // error text, and abandonment audit rows.
+        let mut by_end_reason = query(0);
+        by_end_reason.group_by = vec![boss_protocol::UsageDimension::EndReason];
+        let end_reason_report = build_usage_rows_report(&by_end_reason, &records, None);
+        let end_reason_keys: std::collections::BTreeSet<&str> = end_reason_report
+            .groups
+            .iter()
+            .map(|g| g.key[0].value.as_str())
+            .collect();
+        for expected in [
+            boss_usage_report::end_reason_code::COMPLETED_DELIVERED,
+            boss_usage_report::end_reason_code::COMPLETED_NO_CHANGES_NEEDED,
+            boss_usage_report::end_reason_code::FAILED_DECLARED_BLOCKED,
+            boss_usage_report::end_reason_code::FAILED_PRE_START,
+            boss_usage_report::end_reason_code::ORPHANED_STALE_WORKER_RECONCILE,
+            boss_usage_report::end_reason_code::CANCELLED_PARENT_PR_MERGED,
+            boss_usage_report::end_reason_code::ABANDONED_REDUNDANT_DUPLICATE,
+        ] {
+            assert!(
+                end_reason_keys.contains(expected),
+                "the seed is missing end_reason group {expected} (found {end_reason_keys:?})"
+            );
+        }
         for driver in ["grok", "agy"] {
             let (_, run) = all_runs
                 .iter()
@@ -1931,10 +2029,10 @@ mod tests {
             .flat_map(|b| b.cells.iter())
             .map(|c| c.measurement.runs_total)
             .sum();
-        // Window has 26 runs (22 worker runs minus pre-capture h1 and 40d-old
+        // Window has 30 runs (26 worker runs minus pre-capture h1 and 40d-old
         // c0, plus 4 coordinator slices in the last 48h).
         // Completed tasks in 7d include ghost_root (which pulls in c0!).
-        assert_eq!(total_window_runs, 26);
+        assert_eq!(total_window_runs, 30);
         assert!(
             total_completed_task_runs > 0,
             "completed tasks in 7d must carry attributed chain runs"
@@ -1947,9 +2045,9 @@ mod tests {
             .flat_map(|b| b.cells.iter())
             .map(|c| c.tasks_completed)
             .sum();
-        // 13 seed tasks total: 3 are revisions (b_rev1, b_rev2, c_ghost_rev),
-        // 1 completed pre-capture (h_precapture) => 9 completed chain-root tasks in 7d.
-        assert_eq!(completed_tasks_total, 9);
+        // 14 seed tasks total: 3 are revisions (b_rev1, b_rev2, c_ghost_rev),
+        // 1 completed pre-capture (h_precapture) => 10 completed chain-root tasks in 7d.
+        assert_eq!(completed_tasks_total, 10);
     }
 
     #[test]

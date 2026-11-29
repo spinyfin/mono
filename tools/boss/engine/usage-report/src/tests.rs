@@ -1940,5 +1940,211 @@ fn a_review_guide_whose_task_is_gone_is_still_counted_as_taskless() {
     assert_eq!(report.overall.runs_total, 2);
 }
 
+#[test]
+fn end_reason_groups_and_filters_runs_with_human_readable_labels() {
+    let mut delivered = tokens(run("r_del", "e_del", "t1", BASE_EPOCH_S), 100, 20, 0, 0);
+    delivered.execution_run_done_outcome = Some("delivered".to_owned());
+
+    let mut blocked = tokens(run("r_blk", "e_blk", "t2", BASE_EPOCH_S + 10), 200, 30, 0, 0);
+    blocked.execution_status = "failed".to_owned();
+    blocked.execution_run_done_outcome = Some("blocked".to_owned());
+
+    let mut stale = tokens(run("r_stl", "e_stl", "t3", BASE_EPOCH_S + 20), 300, 40, 0, 0);
+    stale.execution_status = "orphaned".to_owned();
+    stale.execution_error_text = Some("stale-worker-reconcile: no hook event since 2026-11-28T00:00:00Z".to_owned());
+
+    let mut redundant = tokens(run("r_red", "e_red", "t4", BASE_EPOCH_S + 30), 50, 10, 0, 0);
+    redundant.execution_status = "abandoned".to_owned();
+    redundant.execution_abandon_reason = Some("redundant_duplicate".to_owned());
+
+    let recs = records(
+        vec![delivered, blocked, stale, redundant],
+        vec![
+            task("t1", "t1", 1),
+            task("t2", "t2", 1),
+            task("t3", "t3", 1),
+            task("t4", "t4", 1),
+        ],
+    );
+
+    let mut q = window();
+    q.group_by = vec![UsageDimension::EndReason];
+    let report = build(&q, &recs);
+    let groups: Vec<(&str, &str, i64)> = report
+        .groups
+        .iter()
+        .map(|g| {
+            (
+                g.key[0].value.as_str(),
+                g.key[0].label.as_str(),
+                g.measurement.total_tokens,
+            )
+        })
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            (
+                "orphaned:stale_worker_reconcile",
+                "Orphaned: stale worker reconcile",
+                340
+            ),
+            ("failed:declared_blocked", "Failed: declared blocked", 230),
+            ("completed:delivered", "Completed: delivered", 120),
+            ("abandoned:redundant_duplicate", "Abandoned: redundant duplicate", 60),
+        ]
+    );
+
+    let mut filtered = window();
+    filtered.filters = vec![filter(UsageDimension::EndReason, &["failed:declared_blocked"])];
+    let filtered_report = build(&filtered, &recs);
+    assert_eq!(filtered_report.overall.runs_total, 1);
+    assert_eq!(filtered_report.overall.total_tokens, 230);
+}
+
+#[test]
+fn overlapping_execution_caveat_marks_live_implementation_overlaps_only() {
+    // 1. Overlapping implementation executions on `t_overlap`: [100, 300) and [200, 400).
+    let mut ov_a = tokens(run("r_ov_a", "e_ov_a", "t_overlap", BASE_EPOCH_S + 100), 100, 10, 0, 0);
+    ov_a.execution_started_at_epoch_s = Some(BASE_EPOCH_S + 100);
+    ov_a.execution_finished_at_epoch_s = Some(BASE_EPOCH_S + 300);
+
+    let mut ov_b = tokens(run("r_ov_b", "e_ov_b", "t_overlap", BASE_EPOCH_S + 200), 100, 10, 0, 0);
+    ov_b.driver = RecordedDriver::LaunchTuple("codex".to_owned());
+    ov_b.execution_started_at_epoch_s = Some(BASE_EPOCH_S + 200);
+    ov_b.execution_finished_at_epoch_s = Some(BASE_EPOCH_S + 400);
+
+    // 2. Sequential back-to-back executions on `t_seq`: [100, 200) and [200, 300) -> no overlap.
+    let mut seq_a = tokens(run("r_seq_a", "e_seq_a", "t_seq", BASE_EPOCH_S + 100), 100, 10, 0, 0);
+    seq_a.execution_started_at_epoch_s = Some(BASE_EPOCH_S + 100);
+    seq_a.execution_finished_at_epoch_s = Some(BASE_EPOCH_S + 200);
+
+    let mut seq_b = tokens(run("r_seq_b", "e_seq_b", "t_seq", BASE_EPOCH_S + 200), 100, 10, 0, 0);
+    seq_b.execution_started_at_epoch_s = Some(BASE_EPOCH_S + 200);
+    seq_b.execution_finished_at_epoch_s = Some(BASE_EPOCH_S + 300);
+
+    // 3. Open-ended still-live execution on `t_live`: [100, None) overlapped by [150, 250).
+    let mut live_a = tokens(run("r_live_a", "e_live_a", "t_live", BASE_EPOCH_S + 100), 100, 10, 0, 0);
+    live_a.execution_status = "running".to_owned();
+    live_a.execution_started_at_epoch_s = Some(BASE_EPOCH_S + 100);
+    live_a.execution_finished_at_epoch_s = None;
+
+    let mut live_b = tokens(run("r_live_b", "e_live_b", "t_live", BASE_EPOCH_S + 150), 100, 10, 0, 0);
+    live_b.execution_started_at_epoch_s = Some(BASE_EPOCH_S + 150);
+    live_b.execution_finished_at_epoch_s = Some(BASE_EPOCH_S + 250);
+
+    // 4. Concurrent PR review executions on `t_review` -> NOT implementation, no overlap caveat.
+    let mut rev_a = tokens(run("r_rev_a", "e_rev_a", "t_review", BASE_EPOCH_S + 100), 100, 10, 0, 0);
+    rev_a.execution_kind = "pr_review".to_owned();
+    rev_a.execution_started_at_epoch_s = Some(BASE_EPOCH_S + 100);
+    rev_a.execution_finished_at_epoch_s = Some(BASE_EPOCH_S + 300);
+
+    let mut rev_b = tokens(run("r_rev_b", "e_rev_b", "t_review", BASE_EPOCH_S + 150), 100, 10, 0, 0);
+    rev_b.execution_kind = "pr_review".to_owned();
+    rev_b.execution_started_at_epoch_s = Some(BASE_EPOCH_S + 150);
+    rev_b.execution_finished_at_epoch_s = Some(BASE_EPOCH_S + 350);
+
+    // 5. Never-started execution alongside a live one on `t_unstarted` -> no overlap caveat.
+    let mut unstarted_a = tokens(
+        run("r_un_a", "e_un_a", "t_unstarted", BASE_EPOCH_S + 100),
+        100,
+        10,
+        0,
+        0,
+    );
+    unstarted_a.execution_started_at_epoch_s = Some(BASE_EPOCH_S + 100);
+    unstarted_a.execution_finished_at_epoch_s = Some(BASE_EPOCH_S + 300);
+
+    let mut unstarted_b = tokens(run("r_un_b", "e_un_b", "t_unstarted", BASE_EPOCH_S + 150), 0, 0, 0, 0);
+    unstarted_b.execution_status = "failed".to_owned();
+    unstarted_b.execution_started_at_epoch_s = None;
+    unstarted_b.execution_finished_at_epoch_s = Some(BASE_EPOCH_S + 150);
+
+    // 6. Multi-run single execution on `t_multi` -> must never overlap itself.
+    let mut multi_1 = tokens(run("r_m1", "e_multi", "t_multi", BASE_EPOCH_S + 100), 100, 10, 0, 0);
+    multi_1.execution_started_at_epoch_s = Some(BASE_EPOCH_S + 100);
+    multi_1.execution_finished_at_epoch_s = Some(BASE_EPOCH_S + 300);
+    let mut multi_2 = tokens(run("r_m2", "e_multi", "t_multi", BASE_EPOCH_S + 200), 100, 10, 0, 0);
+    multi_2.execution_started_at_epoch_s = Some(BASE_EPOCH_S + 100);
+    multi_2.execution_finished_at_epoch_s = Some(BASE_EPOCH_S + 300);
+
+    let recs = records(
+        vec![
+            ov_a,
+            ov_b,
+            seq_a,
+            seq_b,
+            live_a,
+            live_b,
+            rev_a,
+            rev_b,
+            unstarted_a,
+            unstarted_b,
+            multi_1,
+            multi_2,
+        ],
+        vec![
+            task("t_overlap", "t_overlap", 2),
+            task("t_seq", "t_seq", 2),
+            task("t_live", "t_live", 2),
+            task("t_review", "t_review", 2),
+            task("t_unstarted", "t_unstarted", 2),
+            task("t_multi", "t_multi", 2),
+        ],
+    );
+
+    let report = build(&window(), &recs);
+    let overlap_detail = |run_id: &str| -> Option<String> {
+        report
+            .tasks
+            .iter()
+            .flat_map(|t| t.executions.iter())
+            .flat_map(|e| e.runs.iter())
+            .find(|r| r.run_id == run_id)
+            .and_then(|r| r.caveats.iter().find(|c| c.code == caveat::OVERLAPPING_EXECUTION))
+            .and_then(|c| c.detail.clone())
+    };
+    assert_eq!(overlap_detail("r_ov_a").as_deref(), Some("e_ov_b"));
+    assert_eq!(overlap_detail("r_ov_b").as_deref(), Some("e_ov_a"));
+    assert_eq!(overlap_detail("r_live_a").as_deref(), Some("e_live_b"));
+    assert_eq!(overlap_detail("r_live_b").as_deref(), Some("e_live_a"));
+    for non_overlapping in [
+        "r_seq_a", "r_seq_b", "r_rev_a", "r_rev_b", "r_un_a", "r_un_b", "r_m1", "r_m2",
+    ] {
+        assert_eq!(
+            overlap_detail(non_overlapping),
+            None,
+            "{non_overlapping} must not carry overlapping_execution"
+        );
+    }
+    let count = report
+        .coverage
+        .by_caveat
+        .iter()
+        .find(|c| c.code == caveat::OVERLAPPING_EXECUTION)
+        .map_or(0, |c| c.runs);
+    assert_eq!(count, 4);
+
+    // Filtering to Claude must still keep `r_ov_a`'s overlap against Codex `e_ov_b`.
+    let mut filtered = window();
+    filtered.filters = vec![filter(UsageDimension::Driver, &["claude"])];
+    let filtered_report = build(&filtered, &recs);
+    let ov_a_filtered = filtered_report
+        .tasks
+        .iter()
+        .flat_map(|t| t.executions.iter())
+        .flat_map(|e| e.runs.iter())
+        .find(|r| r.run_id == "r_ov_a")
+        .unwrap();
+    assert_eq!(
+        ov_a_filtered
+            .caveats
+            .iter()
+            .find(|c| c.code == caveat::OVERLAPPING_EXECUTION)
+            .and_then(|c| c.detail.as_deref()),
+        Some("e_ov_b")
+    );
+}
+
 #[path = "dimension_tests.rs"]
 mod dimensions;

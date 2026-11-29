@@ -313,7 +313,79 @@ final class TokenUsageFormatterTests: XCTestCase {
             TokenUsageCapture.parseScene(from: ["Boss", "--capture-token-usage-scene=capture-boundary"]),
             .captureBoundary
         )
+        XCTAssertEqual(
+            TokenUsageCapture.parseScene(from: ["Boss", "--capture-token-usage-scene=end-reason"]),
+            .endReason
+        )
         XCTAssertNil(TokenUsageCapture.parseScene(from: ["Boss", "--capture-token-usage"]))
+    }
+
+    func testOverlappingExecutionCaveatHasReadableSentenceLabelTooltipAndFooter() {
+        let withDetail = UsageCaveat(code: "overlapping_execution", detail: "exec_seed_l2")
+        let sentence = TokenUsageFormatter.caveatSentence(withDetail)
+        XCTAssertEqual(
+            sentence,
+            "This implementation execution overlapped another live implementation execution on the same work item (exec_seed_l2)."
+        )
+        XCTAssertFalse(sentence.contains("overlapping_execution:"))
+        XCTAssertEqual(
+            TokenUsageFormatter.caveatLabel(code: withDetail.code, detail: withDetail.detail),
+            "overlapped exec_seed_l2"
+        )
+
+        let withoutDetail = UsageCaveat(code: "overlapping_execution", detail: nil)
+        XCTAssertEqual(
+            TokenUsageFormatter.caveatSentence(withoutDetail),
+            "This implementation execution overlapped another live implementation execution on the same work item."
+        )
+        XCTAssertEqual(
+            TokenUsageFormatter.caveatLabel(code: withoutDetail.code, detail: nil),
+            "overlapping execution"
+        )
+
+        let tooltip = TokenUsageFormatter.caveatColumnTooltip(for: [
+            withDetail,
+            UsageCaveat(code: "overlapping_execution", detail: nil),
+            UsageCaveat(code: "subagents_excluded", detail: nil),
+        ])
+        XCTAssertEqual(
+            tooltip,
+            "\(sentence)\nClaude subagent tokens are not included in this figure."
+        )
+
+        let noOverlap = UsageCoverage(
+            runsComplete: 2, runsPartial: 0, runsTotal: 2,
+            runsUnmeasured: 0, runsZero: 0, byCaveat: [], notes: [], runsPriceable: nil
+        )
+        XCTAssertNil(TokenUsageFormatter.overlappingExecutionFooterSentence(for: noOverlap))
+
+        let singleOverlap = UsageCoverage(
+            runsComplete: 2, runsPartial: 0, runsTotal: 2,
+            runsUnmeasured: 0, runsZero: 0,
+            byCaveat: [UsageCaveatCount(code: "overlapping_execution", runs: 1)],
+            notes: [], runsPriceable: nil
+        )
+        XCTAssertEqual(
+            TokenUsageFormatter.overlappingExecutionFooterSentence(for: singleOverlap),
+            "1 run belonged to an implementation execution whose active interval overlapped another live implementation execution on the same work item."
+        )
+
+        let multipleOverlaps = UsageCoverage(
+            runsComplete: 2, runsPartial: 0, runsTotal: 2,
+            runsUnmeasured: 0, runsZero: 0,
+            byCaveat: [UsageCaveatCount(code: "overlapping_execution", runs: 3)],
+            notes: [], runsPriceable: nil
+        )
+        XCTAssertEqual(
+            TokenUsageFormatter.overlappingExecutionFooterSentence(for: multipleOverlaps),
+            "3 runs belonged to implementation executions whose active intervals overlapped another live implementation execution on the same work item."
+        )
+    }
+
+    func testEndReasonDimensionPickerLabelAndRawValue() {
+        XCTAssertEqual(UsageDimension.endReason.rawValue, "end_reason")
+        XCTAssertEqual(UsageDimension.endReason.pickerLabel, "End reason")
+        XCTAssertTrue(UsageDimension.allCases.contains(.endReason))
     }
 
     func testFourDriverLabelsIncludeAntigravity() {
