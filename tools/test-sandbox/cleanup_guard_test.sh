@@ -57,11 +57,9 @@ run_interruption_case() {
     cp -R "${TEST_SRCDIR}/+test_runtime_repository+test_runtime_tools/." "${inner_runfiles}/+test_runtime_repository+test_runtime_tools/"
   fi
 
-
   set -m
   TEST_UNDECLARED_OUTPUTS_DIR="${outputs}" MONO_CAPTURE_TEST_HOLD="${hold}" \
     TEST_SRCDIR="${inner_runfiles}" "${wrapper}" "${child}" "${marker}" 2>"${log}" &
-
   inner_pid=$!
   set +m
 
@@ -218,12 +216,11 @@ run_startup_kill_case() {
       if [[ "${candidate}" != "${TEST_TMPDIR}" && -f "${candidate}/watchdog-ready" ]]; then
         # Other actions share host /tmp. A vanished or stale watchdog-ready
         # whose owner has already exited is not this run; keep looking.
-        # `ps` failing under pipefail must not abort the test.
+        # A failing `ps` must not trip errexit.
         read -r owner <"${candidate}/watchdog-ready" || continue
         owner_pgid="$(ps -o pgid= -p "${owner}" 2>/dev/null || true)"
         owner_pgid="${owner_pgid// /}"
         [[ -n "${owner_pgid}" ]] || continue
-
         if [[ "${owner}" == "${inner_pid}" || "${owner_pgid}" == "${inner_pid}" ]]; then
           inner_root="${candidate}"
           break 2
@@ -432,7 +429,6 @@ signal.signal(signal.SIGINT, signal.SIG_DFL)
 signal.signal(signal.SIGQUIT, signal.SIG_DFL)
 os.execvp(sys.argv[1], sys.argv[1:])' \
     "${wrapper}" /bin/sh -c 'trap "echo got-int; exit 0" INT; trap "" TERM; echo ready; while :; do :; done' "${marker}" >"${out}" 2>&1 &
-
   inner_pid=$!
   set +m
   for _ in {1..400}; do
@@ -573,7 +569,6 @@ run_interruption_case KILL
 run_interruption_case KILL dropped
 run_interruption_case KILL takeover
 run_interruption_case KILL remove-runfiles
-
 run_startup_kill_case
 run_pre_setpgid_case TERM
 run_pre_setpgid_case HUP

@@ -601,7 +601,6 @@ set -m
   terminate_child_group 2>&7 || true
   exec 7>&-
   remove_private_root
-
 ) &
 watchdog_pid=$!
 set +m
