@@ -163,9 +163,22 @@ actor UpdateChecker {
     private var storedETag: String?
     private var lastResult: UpdateCheckResult = .upToDate
 
+    /// The page must hold every `boss-v*` release between the running version and the
+    /// newest one (the changelog lists them all), and the feed also carries other tools'
+    /// releases (about 87 of the last 100 were Boss). A user further behind than the page
+    /// reaches gets a truncated changelog, but still the newest release.
+    /// 100 full release bodies is ~680 KB and took 10–16 s to build on a cold GitHub
+    /// cache, right at the API gateway timeout; 20 is ~140 KB. `releases/latest` can't
+    /// be used because it returns the newest release of *any* tool in the repo.
     static let releasesURL = URL(
-        string: "https://api.github.com/repos/spinyfin/mono/releases?per_page=100"
+        string: "https://api.github.com/repos/spinyfin/mono/releases?per_page=20"
     )!
+
+    /// Delays before each retry of a transient failure (502/503/504 or a transport
+    /// timeout), so a check makes at most `retryBackoff.count + 1` requests. A cold-cache
+    /// 504 was observed to be followed by a warm 0.5–1.6 s success, so two retries cover it.
+    private let retryBackoff: [TimeInterval]
+    private static let requestTimeout: TimeInterval = 25
 
     // Regex is not Sendable but is immutable after compilation; nonisolated(unsafe)
     // is correct here — we never mutate this value after first use.
@@ -175,8 +188,10 @@ actor UpdateChecker {
     init(
         currentVersionString: String,
         fullVersionString: String,
-        fetcher: HTTPFetcher
+        fetcher: HTTPFetcher,
+        retryBackoff: [TimeInterval] = [1, 2]
     ) {
+        self.retryBackoff = retryBackoff
         self.currentVersion = VersionTuple.parse(currentVersionString)
             ?? VersionTuple(major: 0, minor: 0, patch: 0)
         self.isDevBuild = fullVersionString.contains("-dev-")
@@ -215,13 +230,30 @@ actor UpdateChecker {
             request.setValue(etag, forHTTPHeaderField: "If-None-Match")
         }
 
+        request.timeoutInterval = Self.requestTimeout
+
         let data: Data
         let response: HTTPURLResponse
-        do {
-            (data, response) = try await fetcher.fetch(request)
-        } catch {
-            checkerLog.error("update check: network error — \(error.localizedDescription, privacy: .public)")
-            return .networkError(error.localizedDescription)
+        var attempt = 0
+        while true {
+            do {
+                let (d, r) = try await fetcher.fetch(request)
+                if Self.isTransient(status: r.statusCode), attempt < retryBackoff.count {
+                    checkerLog.warning(
+                        "update check: HTTP \(r.statusCode, privacy: .public) request-id=\(r.value(forHTTPHeaderField: "x-github-request-id") ?? "none", privacy: .public) — retry \(attempt + 1, privacy: .public)/\(self.retryBackoff.count, privacy: .public)"
+                    )
+                } else {
+                    (data, response) = (d, r)
+                    break
+                }
+            } catch let error as URLError where error.code == .timedOut && attempt < retryBackoff.count {
+                checkerLog.warning("update check: timed out — retry \(attempt + 1, privacy: .public)/\(self.retryBackoff.count, privacy: .public)")
+            } catch {
+                checkerLog.error("update check: network error — \(error.localizedDescription, privacy: .public)")
+                return .networkError(error.localizedDescription)
+            }
+            try? await Task.sleep(for: .seconds(retryBackoff[attempt]))
+            attempt += 1
         }
 
         switch response.statusCode {
@@ -241,17 +273,23 @@ actor UpdateChecker {
         case 403, 429:
             let retryAfter = parseRateLimitReset(from: response)
             checkerLog.warning(
-                "update check: rate limited (HTTP \(response.statusCode, privacy: .public)) — retry after \(retryAfter.description, privacy: .public)"
+                "update check: rate limited (HTTP \(response.statusCode, privacy: .public)) request-id=\(response.value(forHTTPHeaderField: "x-github-request-id") ?? "none", privacy: .public) — retry after \(retryAfter.description, privacy: .public)"
             )
             return .rateLimited(retryAfter: retryAfter)
 
         default:
-            checkerLog.error("update check: unexpected HTTP \(response.statusCode, privacy: .public)")
+            checkerLog.error(
+                "update check: unexpected HTTP \(response.statusCode, privacy: .public) request-id=\(response.value(forHTTPHeaderField: "x-github-request-id") ?? "none", privacy: .public)"
+            )
             return .networkError("HTTP \(response.statusCode)")
         }
     }
 
     // MARK: - Private helpers
+
+    private static func isTransient(status: Int) -> Bool {
+        status == 502 || status == 503 || status == 504
+    }
 
     private func parseReleases(from data: Data) -> UpdateCheckResult {
         let releases: [GitHubRelease]

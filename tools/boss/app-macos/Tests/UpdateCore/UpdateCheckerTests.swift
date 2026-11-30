@@ -479,6 +479,100 @@ final class UpdateCheckerTests: XCTestCase {
         }
         XCTAssertTrue(msg.contains("500"))
     }
+
+    // MARK: Transient failures
+
+    func testRetries504ThenSucceeds() async {
+        let calls = Counter()
+        let data = jsonData([release(tag: "boss-v1.0.28")])
+        let fetcher = HTTPFetcher { _ in
+            if calls.next() == 1 {
+                return (Data(), self.makeHTTPResponse(statusCode: 504, headers: ["x-github-request-id": "ABC"]))
+            }
+            return (data, self.response200())
+        }
+        let checker = UpdateChecker(
+            currentVersionString: "1.0.27", fullVersionString: "1.0.27",
+            fetcher: fetcher, retryBackoff: [0, 0])
+        let result = await checker.checkForUpdates()
+        guard case .available = result else { return XCTFail("expected .available, got \(result)") }
+        XCTAssertEqual(calls.value, 2)
+    }
+
+    func testRetriesTimeoutThenSucceeds() async {
+        let calls = Counter()
+        let data = jsonData([release(tag: "boss-v1.0.28")])
+        let fetcher = HTTPFetcher { _ in
+            if calls.next() == 1 { throw URLError(.timedOut) }
+            return (data, self.response200())
+        }
+        let checker = UpdateChecker(
+            currentVersionString: "1.0.27", fullVersionString: "1.0.27",
+            fetcher: fetcher, retryBackoff: [0, 0])
+        let result = await checker.checkForUpdates()
+        guard case .available = result else { return XCTFail("expected .available, got \(result)") }
+    }
+
+    func testPersistent503SurfacesErrorAfterBound() async {
+        let calls = Counter()
+        let fetcher = HTTPFetcher { _ in
+            _ = calls.next()
+            return (Data(), self.makeHTTPResponse(statusCode: 503, headers: [:]))
+        }
+        let checker = UpdateChecker(
+            currentVersionString: "1.0.27", fullVersionString: "1.0.27",
+            fetcher: fetcher, retryBackoff: [0, 0])
+        let result = await checker.checkForUpdates()
+        guard case .networkError(let msg) = result else {
+            return XCTFail("expected .networkError, got \(result)")
+        }
+        XCTAssertTrue(msg.contains("503"))
+        XCTAssertEqual(calls.value, 3)
+    }
+
+    func testRateLimitIsNotRetried() async {
+        let calls = Counter()
+        let fetcher = HTTPFetcher { _ in
+            _ = calls.next()
+            return (Data(), self.makeHTTPResponse(statusCode: 429, headers: ["Retry-After": "60"]))
+        }
+        let checker = UpdateChecker(
+            currentVersionString: "1.0.27", fullVersionString: "1.0.27",
+            fetcher: fetcher, retryBackoff: [0, 0])
+        _ = await checker.checkForUpdates()
+        XCTAssertEqual(calls.value, 1)
+    }
+
+    func testRequestUsesSmallPageAndTimeout() async {
+        let recorder = RequestRecorder()
+        let fetcher = HTTPFetcher { request in
+            recorder.record(request)
+            return (Data("[]".utf8), self.response200())
+        }
+        let checker = UpdateChecker(
+            currentVersionString: "1.0.27", fullVersionString: "1.0.27", fetcher: fetcher)
+        _ = await checker.checkForUpdates()
+        let req = recorder.all[0]
+        XCTAssertEqual(req.url?.query, "per_page=20")
+        XCTAssertLessThanOrEqual(req.timeoutInterval, 30)
+    }
+
+    /// A realistic mixed feed (other tools' releases interleaved, newest first) still
+    /// yields the same newest Boss release and changelog as the old 100-entry page.
+    func testMixedFeedPicksSameReleaseAsFullFeed() async {
+        let feed: [[String: Any]] = [
+            release(tag: "checkleft-v0.1.0-alpha.162"),
+            release(tag: "boss-v1.0.30"),
+            release(tag: "repobin-v0.1.0-alpha.5"),
+            release(tag: "boss-v1.0.29"),
+            release(tag: "boss-v1.0.28"),
+        ]
+        let checker = makeChecker(current: "1.0.28", releases: feed)
+        let result = await checker.checkForUpdates()
+        guard case .available(let update) = result else { return XCTFail("got \(result)") }
+        XCTAssertEqual(update.tagName, "boss-v1.0.30")
+        XCTAssertEqual(update.changelog.map(\.version.patch), [30, 29])
+    }
 }
 
 // MARK: - Test helpers
@@ -627,6 +721,14 @@ private final class Counter: @unchecked Sendable {
     var value: Int {
         lock.lock()
         defer { lock.unlock() }
+        return count
+    }
+
+    /// Increments and returns the new count.
+    func next() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        count += 1
         return count
     }
 
