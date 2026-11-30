@@ -365,3 +365,29 @@ fn scratchpad_occupants_are_owned_only_for_the_swept_workspace() {
         "the user's whole Claude temp directory is not in scope"
     );
 }
+
+#[test]
+fn sibling_helpers_are_protected_but_pane_roots_and_orphans_are_owned() {
+    let table = StaticProcessTable::new(
+        vec![
+            ws_process(900, 901, "cube"),
+            ws_process(901, 1, "engine"),
+            ws_process(902, 901, "jj"),
+            ws_process(100, 901, "pane"),
+            ws_process(101, 100, "tool"),
+            ws_process(400, 1, "orphan"),
+        ],
+        900,
+    );
+    let scope = Scope::for_workspace(WS).with_root(&table.snapshot(100).unwrap());
+    let report = reap(&table, &scope, Duration::ZERO).unwrap();
+    assert_eq!(report.killed_pids(), vec![100, 101, 400]);
+    assert!(table.is_alive(902), "the caller's sibling helper survives");
+    assert!(report.is_clean());
+}
+
+#[test]
+fn reparented_sweeper_does_not_protect_other_orphans() {
+    let table = StaticProcessTable::new(vec![ws_process(900, 1, "cube"), ws_process(400, 1, "orphan")], 900);
+    assert_eq!(pids(&scan(&table, &Scope::for_workspace(WS)).unwrap().owned), vec![400]);
+}

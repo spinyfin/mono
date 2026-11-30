@@ -30,7 +30,7 @@ The rules live in `lib/rust/workspace_procs` and are shared by the engine and cu
 
 Cube's kill sweeps add a third directory to the working-directory rule: the workspace's Claude Code scratch tree, `/tmp/claude-<uid>/<slug>/` (`/private/tmp/…` on macOS), where `<slug>` is the workspace path with every character outside `[A-Za-z0-9]` replaced by `-`. A session keeps its scratchpad there, and a job it backgrounds from the scratchpad never has a working directory in the workspace. The tree is keyed by workspace path and shared by every session started there, so it is swept only where the workspace itself is (release, force-release, setup-failure release and removal), never by the read-only expiry and claim checks. A session that sets its own temp directory is outside this rule.
 
-The process running the sweep and its own ancestors are never candidates, so `cube workspace release` typed from a shell inside the workspace cannot kill that shell.
+The process running the sweep and its own ancestors are never candidates, so `cube workspace release` typed from a shell inside the workspace cannot kill that shell. Direct children of the sweeper’s parent are also protected as sibling helpers (for example a concurrent `jj` operation), unless they belong to an explicitly recorded pane tree. This protection does not apply when the parent is pid 1: unrelated re-parented jobs remain cleanup candidates.
 
 Only the workspace's Bazel server is spared and reported. It is recognised by the renamed argv[0] form `bazel(<workspace>)`, or the `A-server.jar` and `--output_base=` pair, never by the executable name alone. Server action children and processes holding a controlling terminal are subject to the same ownership rules as other tools.
 
@@ -58,7 +58,9 @@ The ladder sends `SIGTERM` to owned processes and retains their (pid, start-time
 Every process killed is logged with pid, command, age, which signal, why it was owned and its argument vector:
 
 - engine: `run process reap: killed leftover process` lines in the engine log, with `execution_id`, `pid`, `command`, `age_secs`, `signal`, `owned_by`, `argv`; survivors log at error level as `process survived SIGKILL`.
-- cube: `cube release: <workspace>: killed leftover process pid … (…) age …s SIGTERM [working directory inside …]: …` on stderr, plus a `workspace.processes_reaped` audit event (`phase` is `release`, `force-release`, `remove`, `remove-leftover` or `remove-staged`) carrying the killed, surviving and spared lists, and a `processes` object in the `--json` output of `workspace release`.
+- cube: `cube release: <workspace>: killed leftover process pid … (…) age …s SIGTERM [working directory inside …]: …` on stderr, plus a `workspace.processes_reaped` audit event (`phase` is `release`, `force-release`, `remove`, `remove-leftover`, `remove-staged` or `setup_failed`) carrying the killed, surviving and spared lists, and a `processes` object in the `--json` output of `workspace release`.
+
+Read-only expiry and candidate checks emit `workspace.processes_quarantined` with phase `expire` or `lease` when occupants or inspection failures are found. The post-claim check emits `workspace.processes_inspected` with phase `lease` for the same conditions. All phases gate their audit on a noteworthy report.
 
 ## Where it runs
 

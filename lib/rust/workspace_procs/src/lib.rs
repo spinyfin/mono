@@ -215,6 +215,9 @@ pub fn scan(table: &dyn WorkspaceProcessTable, scope: &Scope) -> io::Result<Scan
     let processes = table.list()?;
     let by_pid: HashMap<i32, &LiveProcess> = processes.iter().map(|p| (p.pid, p)).collect();
     let protected = ancestry(table.own_pid(), &by_pid);
+    // Sibling helpers belong to the caller, unless explicitly rooted in the
+    // pane tree. Never treat pid 1 as a shared launcher after re-parenting.
+    let helper_parent = by_pid.get(&table.own_pid()).map(|p| p.ppid).filter(|pid| *pid > 1);
     let roots: HashSet<i32> = scope
         .roots
         .iter()
@@ -253,6 +256,9 @@ pub fn scan(table: &dyn WorkspaceProcessTable, scope: &Scope) -> io::Result<Scan
         }
         let chain = ancestry(process.pid, &by_pid);
         let descendant_root = chain.iter().find(|p| roots.contains(p)).copied();
+        if descendant_root.is_none() && helper_parent == Some(process.ppid) {
+            continue;
+        }
         let ownership = if let Some(root) = descendant_root {
             Ownership::Descendant { root }
         } else if let Some(inside) = process
