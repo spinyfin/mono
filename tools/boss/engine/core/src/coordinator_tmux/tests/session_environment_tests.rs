@@ -35,3 +35,207 @@ async fn production_session_does_not_export_a_socket_path() {
         "got {args:?}"
     );
 }
+
+// --- coordinator prompt re-read nudge ---
+
+#[tokio::test]
+async fn freshly_created_session_is_not_nudged() {
+    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
+
+    let (tmux, server) = tmux_for(FakeTmux::new(vec![], None, "0"));
+    ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+        .await
+        .unwrap();
+
+    assert!(
+        send_keys_calls(&server.calls()).is_empty(),
+        "creation must never nudge the session it just created"
+    );
+    assert_eq!(
+        db.get_metadata(PROMPT_NUDGE_HASH_KEY).unwrap(),
+        Some(hash_rendered_prompt(dir.path()).unwrap()),
+        "baseline hash must be seeded at creation so the next adoption doesn't spuriously nudge"
+    );
+}
+
+#[tokio::test]
+async fn unchanged_prompt_across_restart_produces_no_nudge() {
+    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
+
+    let (tmux, _server) = tmux_for(FakeTmux::new(vec![], None, "0"));
+    let created = ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+        .await
+        .unwrap();
+
+    let (tmux, server) = tmux_for(FakeTmux::new(
+        vec![COORDINATOR_SESSION_NAME],
+        Some(&created.spawn_token),
+        "0",
+    ));
+    ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+        .await
+        .unwrap();
+
+    assert!(
+        send_keys_calls(&server.calls()).is_empty(),
+        "an unchanged prompt across a restart must not nudge"
+    );
+}
+
+#[tokio::test]
+async fn absent_baseline_on_adoption_seeds_without_nudging() {
+    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
+    db.record_coordinator_tmux_spawn_intent(COORDINATOR_SESSION_NAME, "token", "opus", None)
+        .unwrap();
+    db.record_coordinator_tmux_session_created("token").unwrap();
+    assert_eq!(db.get_metadata(PROMPT_NUDGE_HASH_KEY).unwrap(), None);
+
+    let (tmux, server) = tmux_for(FakeTmux::new(vec![COORDINATOR_SESSION_NAME], Some("token"), "0"));
+    ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+        .await
+        .unwrap();
+
+    assert!(
+        send_keys_calls(&server.calls()).is_empty(),
+        "a session with no recorded baseline must not be nudged"
+    );
+    assert_eq!(
+        db.get_metadata(PROMPT_NUDGE_HASH_KEY).unwrap(),
+        Some(hash_rendered_prompt(dir.path()).unwrap()),
+        "adoption with no recorded baseline must persist the current hash"
+    );
+}
+
+#[tokio::test]
+async fn prompt_change_produces_exactly_one_nudge() {
+    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
+
+    let (tmux, _server) = tmux_for(FakeTmux::new(vec![], None, "0"));
+    let created = ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+        .await
+        .unwrap();
+
+    std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v2").unwrap();
+    let (tmux, server) = tmux_for(FakeTmux::new(
+        vec![COORDINATOR_SESSION_NAME],
+        Some(&created.spawn_token),
+        "0",
+    ));
+    ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+        .await
+        .unwrap();
+
+    let calls = server.calls();
+    let nudges = send_keys_calls(&calls);
+    assert_eq!(
+        nudges.len(),
+        1,
+        "a changed prompt must nudge exactly once, got {nudges:?}"
+    );
+    let message = nudges[0].last().unwrap();
+    assert!(
+        message.contains(&dir.path().join(RENDERED_PROMPT_FILENAME).display().to_string()),
+        "nudge message must name the instructions path, got {message:?}"
+    );
+    assert_eq!(
+        db.get_metadata(PROMPT_NUDGE_HASH_KEY).unwrap(),
+        Some(hash_rendered_prompt(dir.path()).unwrap()),
+    );
+}
+
+#[tokio::test]
+async fn second_restart_with_no_further_change_produces_no_additional_nudge() {
+    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
+
+    let (tmux, _server) = tmux_for(FakeTmux::new(vec![], None, "0"));
+    let created = ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+        .await
+        .unwrap();
+
+    std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v2").unwrap();
+    let (tmux, _server) = tmux_for(FakeTmux::new(
+        vec![COORDINATOR_SESSION_NAME],
+        Some(&created.spawn_token),
+        "0",
+    ));
+    ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+        .await
+        .unwrap();
+
+    let (tmux, server) = tmux_for(FakeTmux::new(
+        vec![COORDINATOR_SESSION_NAME],
+        Some(&created.spawn_token),
+        "0",
+    ));
+    ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+        .await
+        .unwrap();
+
+    assert!(
+        send_keys_calls(&server.calls()).is_empty(),
+        "no further prompt change must not produce an additional nudge"
+    );
+}
+
+#[tokio::test]
+async fn failed_delivery_leaves_hash_unadvanced_for_retry() {
+    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
+
+    let (tmux, _server) = tmux_for(FakeTmux::new(vec![], None, "0"));
+    let created = ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+        .await
+        .unwrap();
+    let hash_v1 = hash_rendered_prompt(dir.path()).unwrap();
+    assert_eq!(db.get_metadata(PROMPT_NUDGE_HASH_KEY).unwrap(), Some(hash_v1.clone()));
+
+    std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v2").unwrap();
+    let (tmux, server) = tmux_for(FakeTmux::with_send_keys_outcome(
+        vec![COORDINATOR_SESSION_NAME],
+        Some(&created.spawn_token),
+        "0",
+        true,
+    ));
+    ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+        .await
+        .unwrap();
+    assert!(
+        !send_keys_calls(&server.calls()).is_empty(),
+        "delivery must have been attempted"
+    );
+    assert_eq!(
+        db.get_metadata(PROMPT_NUDGE_HASH_KEY).unwrap(),
+        Some(hash_v1),
+        "a failed delivery must leave the stored hash unadvanced"
+    );
+
+    let (tmux, server) = tmux_for(FakeTmux::new(
+        vec![COORDINATOR_SESSION_NAME],
+        Some(&created.spawn_token),
+        "0",
+    ));
+    ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+        .await
+        .unwrap();
+    assert_eq!(
+        send_keys_calls(&server.calls()).len(),
+        1,
+        "the retried nudge must be delivered exactly once"
+    );
+    assert_eq!(
+        db.get_metadata(PROMPT_NUDGE_HASH_KEY).unwrap(),
+        Some(hash_rendered_prompt(dir.path()).unwrap()),
+        "a successful retry must advance the stored hash"
+    );
+}

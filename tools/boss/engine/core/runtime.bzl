@@ -146,6 +146,7 @@ def runtime_libraries():
             "//tools/boss/engine/comment-classifier",
             "//tools/boss/engine/completion",
             "//tools/boss/engine/conflict-diagnosis",
+            "//tools/boss/engine/coordinator-chat",
             "//tools/boss/engine/day-rotated-log",
             "//tools/boss/engine/design-doc-fetcher",
             "//tools/boss/engine/design-docs",

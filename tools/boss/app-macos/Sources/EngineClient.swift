@@ -1098,6 +1098,8 @@ final class EngineClient: @unchecked Sendable {
                 let tmuxProgram = request["tmux_program"] as? String ?? ""
                 let tmuxSocketPath = request["tmux_socket_path"] as? String ?? ""
                 let newerInstalledClaudeVersion = request["coordinator_update_available_version"] as? String
+                let backend = (request["backend"] as? String)
+                    .flatMap(CoordinatorBackend.init(rawValue:)) ?? .terminal
                 emit(.engineRequest(
                     requestId: requestId,
                     request: .attachCoordinatorPane(EngineCoordinatorAttachRequest(

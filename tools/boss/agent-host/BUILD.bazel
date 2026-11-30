@@ -69,6 +69,7 @@ rust_binary(
     visibility = [
         "//tools/boss/app-macos:__pkg__",
         "//tools/boss/engine/coordinator-chat:__pkg__",
+        "//tools/boss/engine/core:__pkg__",
         "//tools/boss/installer:__pkg__",
     ],
     deps = [":agent_host"] + all_crate_deps(normal = True),

@@ -39,7 +39,7 @@ use boss_protocol::{CoordinatorChatFetchOutcome, CoordinatorChatOperation, Coord
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use self::actor::{Actor, ActorInit, Command};
-pub use self::host_link::{HostEndpoint, WriteHook};
+pub use self::host_link::{ConnectError, HostConnection, HostEndpoint, HostFrame, LinkError, WriteHook};
 pub use self::push::{ChatPush, DELTA_PUBLISH_INTERVAL};
 use crate::intent::{IntentRecordKind, read_intent_file_if_exists};
 use crate::redact::CredentialRedactor;

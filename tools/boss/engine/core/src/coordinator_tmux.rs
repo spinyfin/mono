@@ -12,7 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use boss_protocol::CoordinatorRecreateReason;
+use boss_engine_coordinator_chat::ChatService;
+use boss_protocol::{CoordinatorBackend, CoordinatorRecreateReason};
 use boss_tmux::{DisplayField, KillSessionOutcome, NewSession, Tmux};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -24,8 +25,11 @@ use crate::spawn_flow::TMUX_SESSION_SCHEMA;
 use crate::tmux_session_options::insert_color_environment;
 use crate::work::{CoordinatorTmuxRecord, WorkDb};
 
+pub mod chat_backend;
 pub mod inbox;
 pub mod reset_handoff;
+
+pub use chat_backend::{CoordinatorLifecycleOutcome, CoordinatorSupervisorOutcome};
 
 pub const COORDINATOR_SESSION_NAME: &str = "boss-coordinator";
 const SPAWN_TOKEN_ENV: &str = "BOSS_SPAWN_TOKEN";
@@ -98,6 +102,12 @@ pub struct CoordinatorSpawn<'a> {
     /// leaves the field unrecorded; callers that resolve flags pass the
     /// encoding, including `"{}"` when nothing is running.
     pub(crate) experiment_arms: Option<&'a str>,
+    /// Backend selected when creating a fresh coordinator session. Defaults to
+    /// [`CoordinatorBackend::Terminal`].
+    #[builder(default)]
+    pub(crate) backend: CoordinatorBackend,
+    /// Chat backend configuration and optional live [`ChatService`] handle.
+    pub(crate) chat: Option<&'a chat_backend::ChatLaunchContext>,
 }
 
 /// A completed spawn carries the exact command line that tmux received. It
@@ -107,6 +117,7 @@ pub struct CoordinatorSpawn<'a> {
 struct StartedCoordinator {
     record: CoordinatorTmuxRecord,
     command: String,
+    chat_service: Option<ChatService>,
 }
 
 /// The code path and stable reason attached to a recreate audit record.
@@ -146,7 +157,10 @@ async fn recreate_and_record(
     spawn: &CoordinatorSpawn<'_>,
     context: CoordinatorRecreateContext<'_>,
     reason: CoordinatorStartReason,
-) -> Result<CoordinatorTmuxRecord> {
+) -> Result<CoordinatorLifecycleOutcome> {
+    if let Some(live_service) = spawn.chat.and_then(|ctx| ctx.live_service.as_ref()) {
+        live_service.shutdown().await;
+    }
     let kill_outcome = if context.teardown.kill_existing_session {
         spawn
             .tmux
@@ -241,7 +255,10 @@ async fn recreate_and_record(
         }
     }
     audit::record_event("coordinator_recreate", &payload);
-    result.map(|started| started.record)
+    result.map(|started| CoordinatorLifecycleOutcome {
+        record: started.record,
+        chat_service: started.chat_service,
+    })
 }
 
 /// Create or recover the coordinator for an app that has just registered.
@@ -253,10 +270,19 @@ async fn recreate_and_record(
 /// is only ever consulted when this call actually creates a new session (see
 /// [`start_new`]).
 pub async fn ensure_for_attach(spawn: &CoordinatorSpawn<'_>) -> Result<CoordinatorTmuxRecord> {
+    ensure_for_attach_with_chat(spawn).await.map(|outcome| outcome.record)
+}
+
+/// Like [`ensure_for_attach`], also returning the started or adopted
+/// [`ChatService`] when the coordinator runs on the chat backend.
+pub async fn ensure_for_attach_with_chat(spawn: &CoordinatorSpawn<'_>) -> Result<CoordinatorLifecycleOutcome> {
     match spawn.work_db.coordinator_tmux_record()? {
         None => start_new(spawn, CoordinatorStartReason::FirstCreation)
             .await
-            .map(|started| started.record),
+            .map(|started| CoordinatorLifecycleOutcome {
+                record: started.record,
+                chat_service: started.chat_service,
+            }),
         Some(record) => reconcile_existing(spawn, record).await,
     }
 }
@@ -272,104 +298,212 @@ pub async fn restart_if_dead(
     spawn: &CoordinatorSpawn<'_>,
     supervisor_restart_churn_before: u32,
 ) -> Result<Option<CoordinatorTmuxRecord>> {
+    match restart_if_dead_with_chat(spawn, supervisor_restart_churn_before).await? {
+        CoordinatorSupervisorOutcome::Recreated(outcome) => Ok(Some(outcome.record)),
+        CoordinatorSupervisorOutcome::Healthy | CoordinatorSupervisorOutcome::AdoptedChat { .. } => Ok(None),
+    }
+}
+
+/// Like [`restart_if_dead`], returning chat service adoption and replacement
+/// outcomes so the engine supervisor can track chat session health and
+/// reconnect after restarts.
+pub async fn restart_if_dead_with_chat(
+    spawn: &CoordinatorSpawn<'_>,
+    supervisor_restart_churn_before: u32,
+) -> Result<CoordinatorSupervisorOutcome> {
     let Some(mut record) = spawn.work_db.coordinator_tmux_record()? else {
-        return Ok(None);
+        return Ok(CoordinatorSupervisorOutcome::Healthy);
     };
     if !session_exists(spawn.tmux, &record.session_name).await? {
-        return recreate_and_record(
-            spawn,
-            CoordinatorRecreateContext {
-                path: CoordinatorRecreatePath {
-                    trigger: "tmux_supervisor",
-                    reason: CoordinatorStartReason::SessionMissing.audit_label(),
-                },
-                liveness: CoordinatorLivenessEvidence {
-                    verdict: "failed",
-                    failed_check: "tmux_session_exists",
-                    observed: "false".to_owned(),
-                    threshold: "true",
-                },
-                old_record: &record,
-                teardown: CoordinatorTeardown {
-                    kill_existing_session: false,
-                    existing_process_disposition: "session_absent",
-                },
-                supervisor_restart_churn_before: Some(supervisor_restart_churn_before),
-            },
-            CoordinatorStartReason::SessionMissing,
-        )
-        .await
-        .map(Some);
+        return recreate_missing_session(spawn, &record, "tmux_supervisor", Some(supervisor_restart_churn_before))
+            .await
+            .map(CoordinatorSupervisorOutcome::Recreated);
     }
-    let live_token = spawn
-        .tmux
-        .show_environment(&record.session_name, SPAWN_TOKEN_ENV)
-        .await?;
-    match live_token {
-        Some(token) if token == record.spawn_token => {
-            crate::tmux_session_options::apply(spawn.tmux, &record.session_name)
-                .await
-                .context("applying Boss coordinator tmux session options")?;
-        }
-        Some(_) => bail!("coordinator tmux token does not match the metadata singleton"),
-        None => bail!("coordinator tmux session exists without the metadata singleton token"),
-    }
+    verify_live_token_and_apply_options(spawn.tmux, &record).await?;
     let pane_dead = spawn
         .tmux
         .display_message(&record.session_name, DisplayField::PaneDead)
         .await?;
     if pane_dead.trim() != "1" {
-        match spawn
-            .tmux
-            .display_message(&record.session_name, DisplayField::PaneId)
+        if record.backend == CoordinatorBackend::Chat {
+            match chat_backend::evaluate_live_chat_session(
+                spawn.work_db,
+                spawn.tmux,
+                &record,
+                spawn.working_directory,
+                spawn.chat,
+            )
             .await
-        {
-            Ok(pane_id) => {
-                if let Err(error) = spawn
-                    .work_db
-                    .record_coordinator_tmux_liveness_pass(&record.spawn_token, &pane_id)
-                {
-                    tracing::warn!(error = %format!("{error:#}"), "coordinator tmux: failed to persist healthy liveness observation");
+            {
+                chat_backend::LiveChatCheck::AlreadyLive(_) => {}
+                chat_backend::LiveChatCheck::Adopted(chat_service) => {
+                    record_live_pane_observation(spawn, &mut record).await;
+                    if record.spawn_state == "intended" {
+                        confirm_existing_intent(spawn.work_db, spawn.tmux, &record).await?;
+                        record.spawn_state = "created".to_owned();
+                    }
+                    return Ok(CoordinatorSupervisorOutcome::AdoptedChat { record, chat_service });
+                }
+                chat_backend::LiveChatCheck::NeedsRecreate {
+                    failed_check,
+                    observed,
+                    threshold,
+                    process_disposition,
+                } => {
+                    tracing::warn!(%failed_check, %observed, "coordinator supervisor: chat backend unhealthy; recreating");
+                    return recreate_unhealthy_live_session(
+                        spawn,
+                        &mut record,
+                        UnhealthyLiveSession {
+                            trigger: "tmux_supervisor",
+                            liveness: CoordinatorLivenessEvidence {
+                                verdict: "failed",
+                                failed_check,
+                                observed,
+                                threshold,
+                            },
+                            existing_process_disposition: process_disposition,
+                            supervisor_restart_churn_before: Some(supervisor_restart_churn_before),
+                        },
+                    )
+                    .await
+                    .map(CoordinatorSupervisorOutcome::Recreated);
                 }
             }
-            Err(error) => {
-                tracing::warn!(error = %format!("{error:#}"), "coordinator tmux: failed to read healthy pane identity");
-            }
         }
+        record_live_pane_observation(spawn, &mut record).await;
         if record.spawn_state == "intended" {
             confirm_existing_intent(spawn.work_db, spawn.tmux, &record).await?;
         }
-        return Ok(None);
+        return Ok(CoordinatorSupervisorOutcome::Healthy);
     }
-    let old_pane_id = spawn
-        .tmux
-        .display_message(&record.session_name, DisplayField::PaneId)
-        .await?;
-    record.pane_id = Some(old_pane_id);
-    recreate_and_record(
+    recreate_unhealthy_live_session(
         spawn,
-        CoordinatorRecreateContext {
-            path: CoordinatorRecreatePath {
-                trigger: "tmux_supervisor",
-                reason: CoordinatorStartReason::PaneDead.audit_label(),
-            },
+        &mut record,
+        UnhealthyLiveSession {
+            trigger: "tmux_supervisor",
             liveness: CoordinatorLivenessEvidence {
                 verdict: "failed",
                 failed_check: "tmux_pane_dead",
                 observed: pane_dead,
                 threshold: "0",
             },
-            old_record: &record,
+            existing_process_disposition: "already_exited_pane_dead",
+            supervisor_restart_churn_before: Some(supervisor_restart_churn_before),
+        },
+    )
+    .await
+    .map(CoordinatorSupervisorOutcome::Recreated)
+}
+
+async fn verify_live_token_and_apply_options(tmux: &Tmux, record: &CoordinatorTmuxRecord) -> Result<()> {
+    match tmux.show_environment(&record.session_name, SPAWN_TOKEN_ENV).await? {
+        Some(token) if token == record.spawn_token => {
+            crate::tmux_session_options::apply(tmux, &record.session_name)
+                .await
+                .context("applying Boss coordinator tmux session options")?;
+            Ok(())
+        }
+        Some(_) => bail!("coordinator tmux token does not match the metadata singleton"),
+        None => bail!("coordinator tmux session exists without the metadata singleton token"),
+    }
+}
+
+async fn recreate_missing_session(
+    spawn: &CoordinatorSpawn<'_>,
+    record: &CoordinatorTmuxRecord,
+    trigger: &'static str,
+    supervisor_restart_churn_before: Option<u32>,
+) -> Result<CoordinatorLifecycleOutcome> {
+    recreate_and_record(
+        spawn,
+        CoordinatorRecreateContext {
+            path: CoordinatorRecreatePath {
+                trigger,
+                reason: CoordinatorStartReason::SessionMissing.audit_label(),
+            },
+            liveness: CoordinatorLivenessEvidence {
+                verdict: "failed",
+                failed_check: "tmux_session_exists",
+                observed: "false".to_owned(),
+                threshold: "true",
+            },
+            old_record: record,
+            teardown: CoordinatorTeardown {
+                kill_existing_session: false,
+                existing_process_disposition: "session_absent",
+            },
+            supervisor_restart_churn_before,
+        },
+        CoordinatorStartReason::SessionMissing,
+    )
+    .await
+}
+
+struct UnhealthyLiveSession {
+    trigger: &'static str,
+    liveness: CoordinatorLivenessEvidence,
+    existing_process_disposition: &'static str,
+    supervisor_restart_churn_before: Option<u32>,
+}
+
+async fn recreate_unhealthy_live_session(
+    spawn: &CoordinatorSpawn<'_>,
+    record: &mut CoordinatorTmuxRecord,
+    info: UnhealthyLiveSession,
+) -> Result<CoordinatorLifecycleOutcome> {
+    if let Ok(old_pane_id) = spawn
+        .tmux
+        .display_message(&record.session_name, DisplayField::PaneId)
+        .await
+    {
+        record.pane_id = Some(old_pane_id);
+    }
+    recreate_and_record(
+        spawn,
+        CoordinatorRecreateContext {
+            path: CoordinatorRecreatePath {
+                trigger: info.trigger,
+                reason: CoordinatorStartReason::PaneDead.audit_label(),
+            },
+            liveness: info.liveness,
+            old_record: record,
             teardown: CoordinatorTeardown {
                 kill_existing_session: true,
-                existing_process_disposition: "already_exited_pane_dead",
+                existing_process_disposition: info.existing_process_disposition,
             },
-            supervisor_restart_churn_before: Some(supervisor_restart_churn_before),
+            supervisor_restart_churn_before: info.supervisor_restart_churn_before,
         },
         CoordinatorStartReason::PaneDead,
     )
     .await
-    .map(Some)
+}
+
+async fn record_live_pane_observation(spawn: &CoordinatorSpawn<'_>, record: &mut CoordinatorTmuxRecord) {
+    match spawn
+        .tmux
+        .display_message(&record.session_name, DisplayField::PaneId)
+        .await
+    {
+        Ok(pane_id) => {
+            record.pane_id = Some(pane_id.clone());
+            match spawn
+                .work_db
+                .record_coordinator_tmux_liveness_pass(&record.spawn_token, &pane_id)
+            {
+                Ok(true) => record.liveness_passed_at = Some(boss_engine_utils::epoch_time::now_epoch_secs()),
+                Ok(false) => {
+                    tracing::warn!("coordinator tmux: healthy liveness observation belonged to a replaced session")
+                }
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), "coordinator tmux: failed to persist healthy liveness observation");
+                }
+            }
+        }
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "coordinator tmux: failed to read healthy pane identity");
+        }
+    }
 }
 
 /// Consecutive-failure tracker for the coordinator tmux supervisor.
@@ -505,6 +639,19 @@ pub async fn recreate_after_confirmation(
     reason: CoordinatorRecreateReason,
     force_without_handoff: bool,
 ) -> Result<CoordinatorTmuxRecord> {
+    recreate_after_confirmation_with_chat(spawn, expected_spawn_token, reason, force_without_handoff)
+        .await
+        .map(|outcome| outcome.record)
+}
+
+/// Like [`recreate_after_confirmation`], also returning the started
+/// [`ChatService`] when the replacement session runs on the chat backend.
+pub async fn recreate_after_confirmation_with_chat(
+    spawn: &CoordinatorSpawn<'_>,
+    expected_spawn_token: &str,
+    reason: CoordinatorRecreateReason,
+    force_without_handoff: bool,
+) -> Result<CoordinatorLifecycleOutcome> {
     let mut record = spawn
         .work_db
         .coordinator_tmux_record()?
@@ -568,120 +715,84 @@ pub async fn recreate_after_confirmation(
 async fn reconcile_existing(
     spawn: &CoordinatorSpawn<'_>,
     mut record: CoordinatorTmuxRecord,
-) -> Result<CoordinatorTmuxRecord> {
+) -> Result<CoordinatorLifecycleOutcome> {
     if !session_exists(spawn.tmux, &record.session_name).await? {
-        // Covers both crash windows in which metadata was committed but
-        // `new-session` never happened, and normal session loss. No live
-        // conversation remains, so recreation is non-destructive.
-        return recreate_and_record(
+        return recreate_missing_session(spawn, &record, "attach_reconcile", None).await;
+    }
+    verify_live_token_and_apply_options(spawn.tmux, &record).await?;
+    let pane_dead = spawn
+        .tmux
+        .display_message(&record.session_name, DisplayField::PaneDead)
+        .await?;
+    if pane_dead.trim() == "1" {
+        return recreate_unhealthy_live_session(
             spawn,
-            CoordinatorRecreateContext {
-                path: CoordinatorRecreatePath {
-                    trigger: "attach_reconcile",
-                    reason: CoordinatorStartReason::SessionMissing.audit_label(),
-                },
+            &mut record,
+            UnhealthyLiveSession {
+                trigger: "attach_reconcile",
                 liveness: CoordinatorLivenessEvidence {
                     verdict: "failed",
-                    failed_check: "tmux_session_exists",
-                    observed: "false".to_owned(),
-                    threshold: "true",
+                    failed_check: "tmux_pane_dead",
+                    observed: pane_dead,
+                    threshold: "0",
                 },
-                old_record: &record,
-                teardown: CoordinatorTeardown {
-                    kill_existing_session: false,
-                    existing_process_disposition: "session_absent",
-                },
+                existing_process_disposition: "already_exited_pane_dead",
                 supervisor_restart_churn_before: None,
             },
-            CoordinatorStartReason::SessionMissing,
         )
         .await;
     }
-    let live_token = spawn
-        .tmux
-        .show_environment(&record.session_name, SPAWN_TOKEN_ENV)
-        .await?;
-    match live_token {
-        Some(token) if token == record.spawn_token => {
-            crate::tmux_session_options::apply(spawn.tmux, &record.session_name)
-                .await
-                .context("applying Boss coordinator tmux session options")?;
-            let pane_dead = spawn
-                .tmux
-                .display_message(&record.session_name, DisplayField::PaneDead)
-                .await?;
-            if pane_dead.trim() == "1" {
-                let old_pane_id = spawn
-                    .tmux
-                    .display_message(&record.session_name, DisplayField::PaneId)
-                    .await?;
-                record.pane_id = Some(old_pane_id);
-                return recreate_and_record(
+    let chat_service = if record.backend == CoordinatorBackend::Chat {
+        match chat_backend::evaluate_live_chat_session(
+            spawn.work_db,
+            spawn.tmux,
+            &record,
+            spawn.working_directory,
+            spawn.chat,
+        )
+        .await
+        {
+            chat_backend::LiveChatCheck::AlreadyLive(service) | chat_backend::LiveChatCheck::Adopted(service) => {
+                Some(service)
+            }
+            chat_backend::LiveChatCheck::NeedsRecreate {
+                failed_check,
+                observed,
+                threshold,
+                process_disposition,
+            } => {
+                tracing::warn!(%failed_check, %observed, "coordinator attach reconcile: chat backend unhealthy; recreating visibly");
+                return recreate_unhealthy_live_session(
                     spawn,
-                    CoordinatorRecreateContext {
-                        path: CoordinatorRecreatePath {
-                            trigger: "attach_reconcile",
-                            reason: CoordinatorStartReason::PaneDead.audit_label(),
-                        },
+                    &mut record,
+                    UnhealthyLiveSession {
+                        trigger: "attach_reconcile",
                         liveness: CoordinatorLivenessEvidence {
                             verdict: "failed",
-                            failed_check: "tmux_pane_dead",
-                            observed: pane_dead,
-                            threshold: "0",
+                            failed_check,
+                            observed,
+                            threshold,
                         },
-                        old_record: &record,
-                        teardown: CoordinatorTeardown {
-                            kill_existing_session: true,
-                            existing_process_disposition: "already_exited_pane_dead",
-                        },
+                        existing_process_disposition: process_disposition,
                         supervisor_restart_churn_before: None,
                     },
-                    CoordinatorStartReason::PaneDead,
                 )
                 .await;
             }
-            // Live matching-token sessions are left alone (including
-            // model mismatches, which the app surfaces for confirmation).
-            // An interrupted create still needs its token mirror repaired.
-            if record.spawn_state == "intended" {
-                confirm_existing_intent(spawn.work_db, spawn.tmux, &record).await?;
-                record.spawn_state = "created".to_owned();
-            }
-            match spawn
-                .tmux
-                .display_message(&record.session_name, DisplayField::PaneId)
-                .await
-            {
-                Ok(pane_id) => {
-                    record.pane_id = Some(pane_id.clone());
-                    match spawn
-                        .work_db
-                        .record_coordinator_tmux_liveness_pass(&record.spawn_token, &pane_id)
-                    {
-                        Ok(true) => record.liveness_passed_at = Some(boss_engine_utils::epoch_time::now_epoch_secs()),
-                        Ok(false) => tracing::warn!(
-                            "coordinator tmux: healthy liveness observation belonged to a replaced session"
-                        ),
-                        Err(error) => {
-                            tracing::warn!(error = %format!("{error:#}"), "coordinator tmux: failed to persist healthy liveness observation")
-                        }
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(error = %format!("{error:#}"), "coordinator tmux: failed to read healthy pane identity")
-                }
-            }
-            seed_claude_version_baseline_if_missing(spawn.work_db, &mut record, spawn.version_probe).await;
-            // This branch is reached only when the engine is *adopting* a
-            // session that already existed (outlived a prior process) —
-            // as opposed to one just created by `start_new` above/below,
-            // which already has the current prompt by construction.
-            maybe_nudge_prompt_change(spawn.work_db, spawn.tmux, &record, spawn.working_directory).await;
-            Ok(record)
         }
-        Some(_) => bail!("coordinator tmux token does not match the metadata singleton"),
-        None => bail!("coordinator tmux session exists without the metadata singleton token"),
+    } else {
+        None
+    };
+    if record.spawn_state == "intended" {
+        confirm_existing_intent(spawn.work_db, spawn.tmux, &record).await?;
+        record.spawn_state = "created".to_owned();
     }
+    record_live_pane_observation(spawn, &mut record).await;
+    seed_claude_version_baseline_if_missing(spawn.work_db, &mut record, spawn.version_probe).await;
+    if record.backend == CoordinatorBackend::Terminal {
+        maybe_nudge_prompt_change(spawn.work_db, spawn.tmux, &record, spawn.working_directory).await;
+    }
+    Ok(CoordinatorLifecycleOutcome { record, chat_service })
 }
 
 /// An adopted session that predates version tracking has no trustworthy
@@ -1010,6 +1121,8 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
         design_docs,
         engine_socket_path,
         experiment_arms,
+        backend,
+        chat,
         ..
     } = *spawn;
     let model = model.trim();
@@ -1022,6 +1135,13 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
             working_directory.display()
         );
     }
+
+    let chat_plan = if backend == CoordinatorBackend::Chat {
+        Some(chat_backend::prepare_chat_launch(tmux, working_directory, chat).await?)
+    } else {
+        None
+    };
+
     // Capture the identity of the session being replaced *before* the new
     // spawn intent overwrites the metadata record: the session-start brief
     // needs it to tell the incoming session whether the outgoing one ever
@@ -1030,13 +1150,21 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
         .coordinator_tmux_record()?
         .map(|record| PreviousSession::from(&record));
     let spawn_token = generate_token();
-    let claude_version = version_probe.probe().await;
-    work_db.record_coordinator_tmux_spawn_intent_with_experiment_arms(
+    let claude_version = match chat_plan
+        .as_ref()
+        .and_then(|plan| plan.preflight.claude_version.clone())
+    {
+        Some(version) => Some(version),
+        None => version_probe.probe().await,
+    };
+    let chat_generation_id = chat_plan.as_ref().map(|plan| plan.generation.id().to_owned());
+    work_db.record_coordinator_tmux_spawn_intent_with_backend(
         COORDINATOR_SESSION_NAME,
         &spawn_token,
         model,
         claude_version.as_deref(),
-        experiment_arms,
+        backend,
+        (chat_generation_id.as_deref(), experiment_arms),
     )?;
     // Product guidance is read from GitHub before the brief is composed
     // (concurrently per product, each within SESSION_START_FETCH_BUDGET), so
@@ -1084,20 +1212,27 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
         environment.insert(FRONTEND_SOCKET_ENV.to_owned(), socket.display().to_string());
     }
     insert_color_environment(&mut environment);
-    // Keep one bounded input directory for this singleton session. The relay
-    // loads the brief before the next coordinator can replace these files.
-    let input_dir = working_directory.with_extension("coordinator-input");
-    std::fs::create_dir_all(&input_dir).context("creating private coordinator input home")?;
-    crate::driver::initial_prompt::warm_preflight()
-        .await
-        .context("checking python3 for coordinator terminal input")?;
-    crate::driver::initial_prompt::provision(&input_dir, &input_dir, &initial_prompt, &crate::driver::ClaudeDriver)
-        .context("provisioning coordinator terminal input")?;
-    let launch = inbox::relay_launch_command(&input_dir, "claude", model);
-    let command = format!(
-        "{}unset ANTHROPIC_API_KEY; {launch}",
-        crate::runner::pane_spawn::path_prepend_clause("BOSS_BIN_DIR")
-    );
+
+    let command = if let Some(plan) = &chat_plan {
+        chat_backend::write_private_initial_prompt(working_directory, &initial_prompt)
+            .context("writing private coordinator brief for chat backend")?;
+        chat_backend::build_agent_host_launch_command(&plan.preflight, &plan.host_socket, &plan.generation.wire_path())
+    } else {
+        // Keep one bounded input directory for this singleton session. The relay
+        // loads the brief before the next coordinator can replace these files.
+        let input_dir = working_directory.with_extension("coordinator-input");
+        std::fs::create_dir_all(&input_dir).context("creating private coordinator input home")?;
+        crate::driver::initial_prompt::warm_preflight()
+            .await
+            .context("checking python3 for coordinator terminal input")?;
+        crate::driver::initial_prompt::provision(&input_dir, &input_dir, &initial_prompt, &crate::driver::ClaudeDriver)
+            .context("provisioning coordinator terminal input")?;
+        let launch = inbox::relay_launch_command(&input_dir, "claude", model);
+        format!(
+            "{}unset ANTHROPIC_API_KEY; {launch}",
+            crate::runner::pane_spawn::path_prepend_clause("BOSS_BIN_DIR")
+        )
+    };
     crate::tmux_session_options::prepare_server(tmux)
         .await
         .context("preparing Boss tmux server before creating coordinator session")?;
@@ -1118,7 +1253,20 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
     let pane_id = tmux
         .display_message(COORDINATOR_SESSION_NAME, DisplayField::PaneId)
         .await?;
+
+    let chat_service = if let Some(plan) = chat_plan {
+        Some(
+            chat_backend::complete_chat_launch(work_db, tmux, &spawn_token, model, working_directory, chat, plan)
+                .await?,
+        )
+    } else {
+        None
+    };
+
     if !work_db.record_coordinator_tmux_session_created_with_pane(&spawn_token, &pane_id)? {
+        if let Some(service) = chat_service {
+            service.shutdown().await;
+        }
         bail!("coordinator session was created but its metadata intent was replaced");
     }
     seed_prompt_nudge_baseline(work_db, working_directory);
@@ -1136,8 +1284,11 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
             pane_id: Some(pane_id),
             liveness_passed_at: Some(boss_engine_utils::epoch_time::now_epoch_secs()),
             experiment_arms,
+            backend,
+            chat_generation_id,
         },
         command,
+        chat_service,
     })
 }
 
@@ -1530,17 +1681,13 @@ mod tests {
     }
 
     fn record_with_launched_version(launched: Option<&str>) -> CoordinatorTmuxRecord {
-        CoordinatorTmuxRecord {
-            session_name: COORDINATOR_SESSION_NAME.to_owned(),
-            spawn_token: "token".to_owned(),
-            spawn_state: "created".to_owned(),
-            model: "opus".to_owned(),
-            launched_claude_version: launched.map(str::to_owned),
-            spawned_at: None,
-            pane_id: None,
-            liveness_passed_at: None,
-            experiment_arms: None,
-        }
+        CoordinatorTmuxRecord::builder()
+            .session_name(COORDINATOR_SESSION_NAME)
+            .spawn_token("token")
+            .spawn_state("created")
+            .model("opus")
+            .maybe_launched_claude_version(launched.map(str::to_owned))
+            .build()
     }
 
     #[test]
@@ -1726,6 +1873,8 @@ mod tests {
             design_docs: offline_design_docs(),
             engine_socket_path: None,
             experiment_arms: None,
+            backend: CoordinatorBackend::Terminal,
+            chat: None,
         }
     }
 
@@ -2580,218 +2729,6 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("not prepared"), "unexpected error: {err:#}");
-    }
-
-    // --- coordinator prompt re-read nudge ---
-
-    #[tokio::test]
-    async fn freshly_created_session_is_not_nudged() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
-
-        let (tmux, server) = tmux_for(FakeTmux::new(vec![], None, "0"));
-        ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
-            .await
-            .unwrap();
-
-        assert!(
-            send_keys_calls(&server.calls()).is_empty(),
-            "creation must never nudge the session it just created"
-        );
-        assert_eq!(
-            db.get_metadata(PROMPT_NUDGE_HASH_KEY).unwrap(),
-            Some(hash_rendered_prompt(dir.path()).unwrap()),
-            "baseline hash must be seeded at creation so the next adoption doesn't spuriously nudge"
-        );
-    }
-
-    #[tokio::test]
-    async fn unchanged_prompt_across_restart_produces_no_nudge() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
-
-        let (tmux, _server) = tmux_for(FakeTmux::new(vec![], None, "0"));
-        let created = ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
-            .await
-            .unwrap();
-
-        // Simulate a restart that adopts the still-live session: same
-        // prompt content, no new-session/kill-session activity this time.
-        let (tmux, server) = tmux_for(FakeTmux::new(
-            vec![COORDINATOR_SESSION_NAME],
-            Some(&created.spawn_token),
-            "0",
-        ));
-        ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
-            .await
-            .unwrap();
-
-        assert!(
-            send_keys_calls(&server.calls()).is_empty(),
-            "an unchanged prompt across a restart must not nudge"
-        );
-    }
-
-    #[tokio::test]
-    async fn absent_baseline_on_adoption_seeds_without_nudging() {
-        // Pre-feature live session: metadata singleton exists, prompt
-        // hash key does not. Adoption must establish a baseline, not
-        // claim the prompt changed.
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
-        db.record_coordinator_tmux_spawn_intent(COORDINATOR_SESSION_NAME, "token", "opus", None)
-            .unwrap();
-        db.record_coordinator_tmux_session_created("token").unwrap();
-        assert_eq!(db.get_metadata(PROMPT_NUDGE_HASH_KEY).unwrap(), None);
-
-        let (tmux, server) = tmux_for(FakeTmux::new(vec![COORDINATOR_SESSION_NAME], Some("token"), "0"));
-        ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
-            .await
-            .unwrap();
-
-        assert!(
-            send_keys_calls(&server.calls()).is_empty(),
-            "a session with no recorded baseline must not be nudged"
-        );
-        assert_eq!(
-            db.get_metadata(PROMPT_NUDGE_HASH_KEY).unwrap(),
-            Some(hash_rendered_prompt(dir.path()).unwrap()),
-            "adoption with no recorded baseline must persist the current hash"
-        );
-    }
-
-    #[tokio::test]
-    async fn prompt_change_produces_exactly_one_nudge() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
-
-        let (tmux, _server) = tmux_for(FakeTmux::new(vec![], None, "0"));
-        let created = ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
-            .await
-            .unwrap();
-
-        std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v2").unwrap();
-        let (tmux, server) = tmux_for(FakeTmux::new(
-            vec![COORDINATOR_SESSION_NAME],
-            Some(&created.spawn_token),
-            "0",
-        ));
-        ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
-            .await
-            .unwrap();
-
-        let calls = server.calls();
-        let nudges = send_keys_calls(&calls);
-        assert_eq!(
-            nudges.len(),
-            1,
-            "a changed prompt must nudge exactly once, got {nudges:?}"
-        );
-        let message = nudges[0].last().unwrap();
-        assert!(
-            message.contains(&dir.path().join(RENDERED_PROMPT_FILENAME).display().to_string()),
-            "nudge message must name the instructions path, got {message:?}"
-        );
-        assert_eq!(
-            db.get_metadata(PROMPT_NUDGE_HASH_KEY).unwrap(),
-            Some(hash_rendered_prompt(dir.path()).unwrap()),
-        );
-    }
-
-    #[tokio::test]
-    async fn second_restart_with_no_further_change_produces_no_additional_nudge() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
-
-        let (tmux, _server) = tmux_for(FakeTmux::new(vec![], None, "0"));
-        let created = ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
-            .await
-            .unwrap();
-
-        std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v2").unwrap();
-        let (tmux, _server) = tmux_for(FakeTmux::new(
-            vec![COORDINATOR_SESSION_NAME],
-            Some(&created.spawn_token),
-            "0",
-        ));
-        ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
-            .await
-            .unwrap();
-
-        // A second restart, prompt unchanged since the nudge above.
-        let (tmux, server) = tmux_for(FakeTmux::new(
-            vec![COORDINATOR_SESSION_NAME],
-            Some(&created.spawn_token),
-            "0",
-        ));
-        ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
-            .await
-            .unwrap();
-
-        assert!(
-            send_keys_calls(&server.calls()).is_empty(),
-            "no further prompt change must not produce an additional nudge"
-        );
-    }
-
-    #[tokio::test]
-    async fn failed_delivery_leaves_hash_unadvanced_for_retry() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
-
-        let (tmux, _server) = tmux_for(FakeTmux::new(vec![], None, "0"));
-        let created = ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
-            .await
-            .unwrap();
-        let hash_v1 = hash_rendered_prompt(dir.path()).unwrap();
-        assert_eq!(db.get_metadata(PROMPT_NUDGE_HASH_KEY).unwrap(), Some(hash_v1.clone()));
-
-        std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v2").unwrap();
-        let (tmux, server) = tmux_for(FakeTmux::with_send_keys_outcome(
-            vec![COORDINATOR_SESSION_NAME],
-            Some(&created.spawn_token),
-            "0",
-            true,
-        ));
-        ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
-            .await
-            .unwrap();
-        assert!(
-            !send_keys_calls(&server.calls()).is_empty(),
-            "delivery must have been attempted"
-        );
-        assert_eq!(
-            db.get_metadata(PROMPT_NUDGE_HASH_KEY).unwrap(),
-            Some(hash_v1),
-            "a failed delivery must leave the stored hash unadvanced"
-        );
-
-        // Next restart retries against the still-changed prompt, and this
-        // time delivery succeeds.
-        let (tmux, server) = tmux_for(FakeTmux::new(
-            vec![COORDINATOR_SESSION_NAME],
-            Some(&created.spawn_token),
-            "0",
-        ));
-        ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
-            .await
-            .unwrap();
-        assert_eq!(
-            send_keys_calls(&server.calls()).len(),
-            1,
-            "the retried nudge must be delivered exactly once"
-        );
-        assert_eq!(
-            db.get_metadata(PROMPT_NUDGE_HASH_KEY).unwrap(),
-            Some(hash_rendered_prompt(dir.path()).unwrap()),
-            "a successful retry must advance the stored hash"
-        );
     }
 
     // --- coordinator session handoff brief ---

@@ -1036,17 +1036,13 @@ mod tests {
     use tempfile::TempDir;
 
     pub(super) fn live_record(token: &str, model: &str, spawned_at: i64) -> CoordinatorTmuxRecord {
-        CoordinatorTmuxRecord {
-            session_name: "boss-coordinator".to_owned(),
-            spawn_token: token.to_owned(),
-            spawn_state: "created".to_owned(),
-            model: model.to_owned(),
-            launched_claude_version: None,
-            spawned_at: Some(spawned_at),
-            pane_id: None,
-            liveness_passed_at: None,
-            experiment_arms: None,
-        }
+        CoordinatorTmuxRecord::builder()
+            .session_name("boss-coordinator")
+            .spawn_token(token)
+            .spawn_state("created")
+            .model(model)
+            .spawned_at(spawned_at)
+            .build()
     }
 
     pub(super) fn setup_projects_dir(dir: &TempDir) -> (PathBuf, PathBuf, PathBuf) {
@@ -1737,17 +1733,7 @@ mod persistence_regressions {
         let ctx1 = CoordinatorUsageContext::builder()
             .working_directory(working.clone())
             .claude_config_dir(config.clone())
-            .live_record(CoordinatorTmuxRecord {
-                session_name: "boss-coordinator".to_owned(),
-                spawn_token: "tok-old".to_owned(),
-                spawn_state: "created".to_owned(),
-                model: "opus".to_owned(),
-                launched_claude_version: None,
-                spawned_at: Some(now - 600),
-                pane_id: None,
-                liveness_passed_at: None,
-                experiment_arms: None,
-            })
+            .live_record(tests::live_record("tok-old", "opus", now - 600))
             .now_epoch_s(now)
             .build();
         recorder.sync(&db, &ctx1).await.unwrap();
@@ -1756,17 +1742,7 @@ mod persistence_regressions {
         let ctx2 = CoordinatorUsageContext::builder()
             .working_directory(working)
             .claude_config_dir(config)
-            .live_record(CoordinatorTmuxRecord {
-                session_name: "boss-coordinator".to_owned(),
-                spawn_token: "tok-new".to_owned(),
-                spawn_state: "created".to_owned(),
-                model: "sonnet".to_owned(),
-                launched_claude_version: None,
-                spawned_at: Some(now + 600),
-                pane_id: None,
-                liveness_passed_at: None,
-                experiment_arms: None,
-            })
+            .live_record(tests::live_record("tok-new", "sonnet", now + 600))
             .now_epoch_s(now + 605)
             .build();
         recorder.sync(&db, &ctx2).await.unwrap();

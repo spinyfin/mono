@@ -4,7 +4,8 @@
 //! carry its durable identity. These metadata keys are therefore updated
 //! together in one SQLite transaction before tmux receives `new-session`.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
+use boss_protocol::CoordinatorBackend;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use super::WorkDb;
@@ -39,6 +40,12 @@ const LIVENESS_PASSED_AT_KEY: &str = "coordinator.tmux_liveness_passed_at";
 /// maps absent and empty values to `None` so pre-existing records stay
 /// indistinguishable from "not recorded".
 const EXPERIMENT_ARMS_KEY: &str = "coordinator.tmux_experiment_arms";
+/// Which backend owns the coordinator pane (`"terminal"` or `"chat"`). Absent
+/// on pre-chat records, which read back as [`CoordinatorBackend::Terminal`].
+const BACKEND_KEY: &str = "coordinator.backend";
+/// Generation directory id under `<state_root>/coordinator-chat` for a
+/// chat-backed coordinator session. Empty for terminal sessions.
+const CHAT_GENERATION_ID_KEY: &str = "coordinator.chat_generation_id";
 
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
@@ -64,6 +71,11 @@ pub struct CoordinatorTmuxRecord {
     /// record arms — never a guess. Empty encoding `"{}"` means recorded
     /// and nothing was running.
     pub experiment_arms: Option<String>,
+    /// Which backend runs inside the coordinator pane.
+    #[builder(default)]
+    pub backend: CoordinatorBackend,
+    /// Generation id in the engine's chat store when `backend == Chat`.
+    pub chat_generation_id: Option<String>,
 }
 
 #[work_db_boundary::instrument]
@@ -191,6 +203,14 @@ impl WorkDb {
         // an empty value from a spawn that did not record arms, has no
         // opinion. `"{}"` is a recorded empty set and is kept.
         let experiment_arms = value_for(EXPERIMENT_ARMS_KEY)?.filter(|v| !v.is_empty());
+        let backend = match value_for(BACKEND_KEY)?.as_deref() {
+            None | Some("") => CoordinatorBackend::Terminal,
+            Some(raw) => match CoordinatorBackend::parse(raw) {
+                Some(backend) => backend,
+                None => bail!("unknown coordinator backend metadata value: {raw:?}"),
+            },
+        };
+        let chat_generation_id = value_for(CHAT_GENERATION_ID_KEY)?.filter(|v| !v.is_empty());
         Ok(Some(CoordinatorTmuxRecord {
             session_name,
             spawn_token,
@@ -201,18 +221,13 @@ impl WorkDb {
             pane_id,
             liveness_passed_at,
             experiment_arms,
+            backend,
+            chat_generation_id,
         }))
     }
 
     /// Persist the coordinator's complete `intended` record atomically before
-    /// creating its tmux session. The order mirrors worker spawn exactly.
-    /// `claude_version` is best-effort (the probe that produced it never
-    /// fails session creation) and stored as an empty string when absent;
-    /// [`Self::coordinator_tmux_record`] maps that back to `None`.
-    ///
-    /// Leaves experiment arms unrecorded (`None` on read). Convenience
-    /// wrapper over [`Self::record_coordinator_tmux_spawn_intent_with_experiment_arms`]
-    /// so existing callers keep compiling.
+    /// creating its tmux session, defaulting to [`CoordinatorBackend::Terminal`].
     pub fn record_coordinator_tmux_spawn_intent(
         &self,
         session_name: &str,
@@ -220,12 +235,13 @@ impl WorkDb {
         model: &str,
         claude_version: Option<&str>,
     ) -> Result<()> {
-        self.record_coordinator_tmux_spawn_intent_with_experiment_arms(
+        self.record_coordinator_tmux_spawn_intent_with_backend(
             session_name,
             spawn_token,
             model,
             claude_version,
-            None,
+            CoordinatorBackend::Terminal,
+            (None, None),
         )
     }
 
@@ -243,6 +259,32 @@ impl WorkDb {
         claude_version: Option<&str>,
         experiment_arms: Option<&str>,
     ) -> Result<()> {
+        self.record_coordinator_tmux_spawn_intent_with_backend(
+            session_name,
+            spawn_token,
+            model,
+            claude_version,
+            CoordinatorBackend::Terminal,
+            (None, experiment_arms),
+        )
+    }
+
+    /// Persist the coordinator's complete `intended` record atomically before
+    /// creating its tmux session. The order mirrors worker spawn exactly.
+    /// `claude_version` is best-effort (the probe that produced it never
+    /// fails session creation) and stored as an empty string when absent;
+    /// [`Self::coordinator_tmux_record`] maps that back to `None`.
+    /// `chat` is `(generation_id, experiment_arms)`.
+    pub fn record_coordinator_tmux_spawn_intent_with_backend(
+        &self,
+        session_name: &str,
+        spawn_token: &str,
+        model: &str,
+        claude_version: Option<&str>,
+        backend: CoordinatorBackend,
+        chat: (Option<&str>, Option<&str>),
+    ) -> Result<()> {
+        let (chat_generation_id, experiment_arms) = chat;
         let mut conn = self.connect()?;
         let spawned_at = boss_engine_utils::epoch_time::now_epoch_secs().to_string();
         let authorization = (self.token_generator)();
@@ -259,6 +301,8 @@ impl WorkDb {
             (PANE_ID_KEY, ""),
             (LIVENESS_PASSED_AT_KEY, ""),
             (EXPERIMENT_ARMS_KEY, experiment_arms.unwrap_or_default()),
+            (BACKEND_KEY, backend.as_str()),
+            (CHAT_GENERATION_ID_KEY, chat_generation_id.unwrap_or_default()),
         ] {
             tx.execute(
                 "INSERT INTO metadata (key, value) VALUES (?1, ?2)
@@ -420,6 +464,8 @@ mod tests {
                 pane_id: None,
                 liveness_passed_at: None,
                 experiment_arms: None,
+                backend: CoordinatorBackend::Terminal,
+                chat_generation_id: None,
             }
         );
         assert!(!db.record_coordinator_tmux_session_created("token-b").unwrap());
@@ -546,5 +592,40 @@ mod tests {
             Some("{}"),
             "pane confirmation must not rewrite launch-time arms"
         );
+    }
+
+    #[test]
+    fn chat_backend_and_generation_id_round_trip_and_absent_backend_defaults_to_terminal() {
+        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        db.record_coordinator_tmux_spawn_intent_with_backend(
+            "boss-coordinator",
+            "token-chat",
+            "opus",
+            Some("2.1.10"),
+            CoordinatorBackend::Chat,
+            (Some("20261130T150000Z-abcd"), None),
+        )
+        .unwrap();
+        let record = db.coordinator_tmux_record().unwrap().unwrap();
+        assert_eq!(record.backend, CoordinatorBackend::Chat);
+        assert_eq!(record.chat_generation_id.as_deref(), Some("20261130T150000Z-abcd"));
+
+        // Simulate a record written before `coordinator.backend` existed.
+        db.connect()
+            .unwrap()
+            .execute(
+                "DELETE FROM metadata WHERE key IN (?1, ?2)",
+                params![BACKEND_KEY, CHAT_GENERATION_ID_KEY],
+            )
+            .unwrap();
+        let legacy = db.coordinator_tmux_record().unwrap().unwrap();
+        assert_eq!(legacy.backend, CoordinatorBackend::Terminal);
+        assert_eq!(legacy.chat_generation_id, None);
+
+        // An unrecognised backend value must fail loudly rather than silently
+        // attaching a terminal viewer to an unknown backend.
+        db.set_metadata(BACKEND_KEY, "future_backend").unwrap();
+        let err = db.coordinator_tmux_record().unwrap_err();
+        assert!(err.to_string().contains("unknown coordinator backend"), "{err:#}");
     }
 }

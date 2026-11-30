@@ -54,6 +54,7 @@ rust_binary(
     # it by absolute path (never PATH). Without this dep a `bazel run` engine
     # has no `cube` of its own and would fall back to a PATH lookup.
     data = [
+        "//tools/boss/agent-host:boss-agent-host",
         "//tools/boss/cli:boss",
         "//tools/boss/event-shim:boss-event",
         "//tools/cube",
@@ -668,6 +669,42 @@ rust_test(
     deps = [
         ":engine_lib",
         ":tmux_fixture",
+    ] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+# Opt-in live test for the coordinator chat backend (`boss-agent-host` +
+# `@agentclientprotocol/claude-agent-acp` + `claude` on a private tmux server).
+# Excluded from wildcard `bazel test //...` (`manual`) and worker pre-push
+# gates (`requires-credentials`) because it needs a live Claude login and an
+# installed ACP adapter (`BOSS_COORDINATOR_ACP_ADAPTER_CMD` or PATH).
+rust_test(
+    name = "coordinator_chat_live_test",
+    size = "medium",
+    timeout = "moderate",
+    srcs = ["tests/coordinator_chat_live.rs"],
+    crate_root = "tests/coordinator_chat_live.rs",
+    data = [
+        "//tools/boss/agent-host:boss-agent-host",
+        "@host_claude//:claude",
+        "@host_tmux//:tmux",
+    ],
+    edition = "2024",
+    env = {
+        "BOSS_AGENT_HOST_BIN": "$(rootpath //tools/boss/agent-host:boss-agent-host)",
+    },
+    tags = [
+        "manual",
+        "requires-credentials",
+    ],
+    deps = [
+        ":engine_lib",
+        ":tmux_fixture",
+        "//tools/boss/engine/design-docs",
+        "//tools/boss/protocol",
+        "//tools/boss/tmux",
     ] + all_crate_deps(
         normal = True,
         normal_dev = True,
