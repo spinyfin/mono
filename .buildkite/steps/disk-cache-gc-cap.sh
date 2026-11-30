@@ -22,11 +22,154 @@
 # letting large dedicated cache disks retain more build outputs. A disk is
 # "too small" only when 80% of it rounds down to 0 GB; that is
 # a configuration error, not a host to size the cache for.
+#
+# Darwin's cache lives under /Volumes/<name>/... (an external volume). If that
+# volume is not mounted, mkdir -p of the cache path would try to create the
+# mount point itself and fail with a confusing Permission denied. The library
+# refuses that: it never creates the volume mount point under /Volumes, and it
+# fails loudly when the volume is missing or is not a separate mounted filesystem.
+# Creating subdirectories inside an already-mounted volume is unchanged.
+# Linux paths such as /mnt/ssd are not Darwin volumes and skip this check.
 
 CI_DISK_CACHE_GC_PERCENT=80
 
+# Darwin volume parent. Tests override this to a temp directory so they can
+# simulate a missing or leftover /Volumes/<name> without touching the host.
+CI_DISK_CACHE_VOLUMES_ROOT="${CI_DISK_CACHE_VOLUMES_ROOT:-/Volumes}"
+
 _ci_disk_cache_err() {
   echo "[ci-env] error: $*" >&2
+}
+
+_ci_disk_cache_trim_slash() {
+  local p="$1"
+  while [[ "$p" != / && "$p" == */ ]]; do
+    p="${p%/}"
+  done
+  printf '%s\n' "$p"
+}
+
+# ci_disk_cache_hostname
+#
+# Short hostname for error messages. Falls back rather than failing closed
+# on a host whose hostname tool is unusual: the volume path is the useful part.
+ci_disk_cache_hostname() {
+  local host
+  host="$(hostname -s 2>/dev/null || true)"
+  if [[ -z "$host" ]]; then
+    host="$(hostname 2>/dev/null || true)"
+  fi
+  if [[ -z "$host" ]]; then
+    host="$(uname -n 2>/dev/null || true)"
+  fi
+  if [[ -z "$host" ]]; then
+    host="unknown-host"
+  fi
+  printf '%s\n' "$host"
+}
+
+# ci_disk_cache_volume_mount_point <cache_path>
+#
+# If <cache_path> lives under <volumes-root>/<name>/... (Darwin: /Volumes/ssd),
+# prints that volume path. Otherwise prints nothing: the path is not a Darwin
+# volume cache and the caller should treat mkdir as it always has.
+ci_disk_cache_volume_mount_point() {
+  local path="$1"
+  local root rest volume
+  root="$(_ci_disk_cache_trim_slash "$CI_DISK_CACHE_VOLUMES_ROOT")"
+  if [[ -z "$root" || "$root" != /* ]]; then
+    _ci_disk_cache_err "disk-cache volumes root must be an absolute path, got '${CI_DISK_CACHE_VOLUMES_ROOT}'"
+    return 1
+  fi
+  case "$path" in
+    "${root}"/*)
+      rest="${path#"${root}"/}"
+      volume="${rest%%/*}"
+      if [[ -z "$volume" || "$volume" == "." || "$volume" == ".." ]]; then
+        return 0
+      fi
+      printf '%s/%s\n' "$root" "$volume"
+      ;;
+  esac
+}
+
+# ci_disk_cache_df_mounted_on <dir>
+#
+# Prints the "Mounted on" field from POSIX `df -P -k <dir>`. <dir> must exist.
+# Capacity is the field that looks like `45%`; everything after it is the
+# mount point, which can contain spaces.
+ci_disk_cache_df_mounted_on() {
+  local dir="$1"
+  local out status line mounted=""
+  if [[ ! -e "$dir" ]]; then
+    _ci_disk_cache_err "path ${dir} does not exist, so its mount cannot be determined"
+    return 1
+  fi
+  if ! command -v df > /dev/null 2>&1; then
+    _ci_disk_cache_err "df is not available; cannot determine the filesystem holding ${dir}"
+    return 1
+  fi
+  out="$(df -P -k "$dir" 2>&1)"
+  status=$?
+  if [[ "$status" -ne 0 ]]; then
+    _ci_disk_cache_err "df -P -k ${dir} failed (exit ${status}): ${out}"
+    return 1
+  fi
+  line="$(printf '%s\n' "$out" | sed -n '2p')"
+  if [[ "$line" =~ [[:space:]][0-9]+%[[:space:]]+(/.+)$ ]]; then
+    mounted="${BASH_REMATCH[1]}"
+    mounted="${mounted%"${mounted##*[![:space:]]}"}"
+  fi
+  if [[ -z "$mounted" ]]; then
+    _ci_disk_cache_err "could not parse a mount point out of 'df -P -k ${dir}' output: ${out}"
+    return 1
+  fi
+  printf '%s\n' "$mounted"
+}
+
+# ci_disk_cache_is_mount_point <dir>
+#
+# True when df reports <dir> as the filesystem's mount point, i.e. it is a
+# separate mounted volume rather than a directory on the parent filesystem.
+# Tests may override this to inject a mount check without stubbing df.
+ci_disk_cache_is_mount_point() {
+  local dir="$1"
+  local mounted
+  mounted="$(ci_disk_cache_df_mounted_on "$dir")" || return 1
+  [[ "$(_ci_disk_cache_trim_slash "$mounted")" == "$(_ci_disk_cache_trim_slash "$dir")" ]]
+}
+
+# ci_disk_cache_require_volume_mounted <cache_path>
+#
+# For a Darwin volume cache path, fail unless the volume exists and is a
+# separate mounted filesystem. Other paths succeed without checking. Never
+# creates the volume directory.
+ci_disk_cache_require_volume_mounted() {
+  local path="$1"
+  local volume host
+  volume="$(ci_disk_cache_volume_mount_point "$path")" || return 1
+  if [[ -z "$volume" ]]; then
+    return 0
+  fi
+  host="$(ci_disk_cache_hostname)"
+  if [[ ! -d "$volume" ]] || ! ci_disk_cache_is_mount_point "$volume"; then
+    _ci_disk_cache_err "disk-cache volume ${volume} is not mounted on ${host}; mount it before running CI"
+    return 1
+  fi
+}
+
+# ci_disk_cache_ensure_dir <cache_path>
+#
+# Confirms a Darwin volume is mounted (when the path is under one), then
+# mkdir -p the cache directory. The volume mount point itself is never
+# created: if it is missing, this fails before mkdir.
+ci_disk_cache_ensure_dir() {
+  local dir="$1"
+  ci_disk_cache_require_volume_mounted "$dir" || return 1
+  if ! mkdir -p "$dir"; then
+    _ci_disk_cache_err "could not create disk-cache directory ${dir}"
+    return 1
+  fi
 }
 
 # ci_disk_cache_path <os_type> <ci_bazelrc>

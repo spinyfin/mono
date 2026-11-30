@@ -2,7 +2,7 @@
 #
 # Tests for .buildkite/steps/disk-cache-gc-cap.sh, the library ci-env.sh uses
 # to size --experimental_disk_cache_gc_max_size to the filesystem that holds
-# the CI disk cache.
+# the CI disk cache, and to refuse an unmounted Darwin disk-cache volume.
 #
 # `df` is stubbed: the hermetic test sandbox's PATH does not carry it, and a
 # stub is also what lets the test exercise specific filesystem sizes, a df
@@ -208,6 +208,118 @@ done
 PATH="$no_df_bin"
 expect_error "df is not available" "df missing" ci_disk_cache_fs_total_kb "$cache_dir"
 PATH="$original_path"
+
+# ---------------------------------------------------------------------------
+# ci_disk_cache_df_mounted_on / ci_disk_cache_is_mount_point
+# ---------------------------------------------------------------------------
+
+PATH="${stub_bin}:${original_path}"
+install_df \
+  'echo "Filesystem     1024-blocks      Used Available Capacity Mounted on"' \
+  'echo "/dev/sda1        512753664  42991616 469762048       9% /mnt/ssd"'
+expect_output "/mnt/ssd" "linux df mounted on" ci_disk_cache_df_mounted_on "$cache_dir"
+
+install_df \
+  'echo "Filesystem   1024-blocks       Used Available Capacity  Mounted on"' \
+  'echo "/dev/disk4s1  3906250000 1722325780 2183924220    45%    /Volumes/ssd"'
+expect_output "/Volumes/ssd" "macos df mounted on" ci_disk_cache_df_mounted_on "$cache_dir"
+
+install_df \
+  'echo "Filesystem   1024-blocks       Used Available Capacity  Mounted on"' \
+  'echo "map auto_home   1000000          0   1000000     0%    /System/Volumes/Data/home"'
+expect_output "/System/Volumes/Data/home" "spaced mount point" ci_disk_cache_df_mounted_on "$cache_dir"
+
+install_df \
+  'echo "Filesystem 1024-blocks Used Available Capacity Mounted on"' \
+  "echo \"/dev/x 2097152 0 2097152 0% ${cache_dir}\""
+if ! ci_disk_cache_is_mount_point "$cache_dir"; then
+  fail "dir whose df Mounted-on is itself must count as a mount point"
+fi
+
+install_df \
+  'echo "Filesystem 1024-blocks Used Available Capacity Mounted on"' \
+  'echo "/dev/disk1 2097152 0 2097152 0% /"'
+if ci_disk_cache_is_mount_point "$cache_dir"; then
+  fail "dir whose df Mounted-on is the parent filesystem must not count as a mount point"
+fi
+PATH="$original_path"
+
+# ---------------------------------------------------------------------------
+# Darwin volume mount: fail loud when /Volumes/<name> is missing or is not a
+# separate filesystem; never mkdir the mount point. Linux cache paths skip this.
+# ---------------------------------------------------------------------------
+
+expect_output "/Volumes/ssd" "real darwin cache volume" \
+  ci_disk_cache_volume_mount_point /Volumes/ssd/bazel/disk_cache
+expect_output "" "linux path is not a darwin volume" \
+  ci_disk_cache_volume_mount_point /mnt/ssd/bazel/disk_cache
+
+fake_volumes="$(mktemp -d "${TEST_TMPDIR:?}/volumes.XXXXXX")"
+CI_DISK_CACHE_VOLUMES_ROOT="$fake_volumes"
+darwin_cache="${fake_volumes}/ssd/bazel/disk_cache"
+host="$(ci_disk_cache_hostname)"
+
+expect_output "${fake_volumes}/ssd" "volume from cache path" \
+  ci_disk_cache_volume_mount_point "$darwin_cache"
+expect_output "${fake_volumes}/ssd" "volume when cache is the volume" \
+  ci_disk_cache_volume_mount_point "${fake_volumes}/ssd"
+
+# Missing volume: no leftover directory, mkdir must not create one.
+expect_error "disk-cache volume ${fake_volumes}/ssd is not mounted on ${host}" \
+  "unmounted missing volume" ci_disk_cache_require_volume_mounted "$darwin_cache"
+expect_error "mount it before running CI" \
+  "unmounted missing volume names the remedy" ci_disk_cache_require_volume_mounted "$darwin_cache"
+expect_error "disk-cache volume ${fake_volumes}/ssd is not mounted on ${host}" \
+  "ensure_dir unmounted missing volume" ci_disk_cache_ensure_dir "$darwin_cache"
+if [[ -e "${fake_volumes}/ssd" ]]; then
+  fail "ensure_dir created the volume mount point ${fake_volumes}/ssd"
+fi
+
+# Leftover directory on the parent filesystem (the volume is not mounted).
+mkdir -p "${fake_volumes}/ssd"
+PATH="${stub_bin}:${original_path}"
+install_df \
+  'echo "Filesystem 1024-blocks Used Available Capacity Mounted on"' \
+  "echo \"/dev/disk1 2097152 0 2097152 0% ${fake_volumes}\""
+expect_error "disk-cache volume ${fake_volumes}/ssd is not mounted on ${host}" \
+  "unmounted leftover directory" ci_disk_cache_require_volume_mounted "$darwin_cache"
+expect_error "disk-cache volume ${fake_volumes}/ssd is not mounted on ${host}" \
+  "ensure_dir unmounted leftover directory" ci_disk_cache_ensure_dir "$darwin_cache"
+if [[ -e "${fake_volumes}/ssd/bazel" ]]; then
+  fail "ensure_dir created cache dirs on an unmounted leftover volume"
+fi
+
+# Mounted volume: create subdirectories inside it, not the volume itself.
+install_df \
+  'echo "Filesystem 1024-blocks Used Available Capacity Mounted on"' \
+  "echo \"/dev/disk4s1 3906250000 0 3906250000 0% ${fake_volumes}/ssd\""
+if ! ci_disk_cache_require_volume_mounted "$darwin_cache"; then
+  fail "mounted volume: require should succeed"
+fi
+if ! ci_disk_cache_ensure_dir "$darwin_cache"; then
+  fail "mounted volume: ensure_dir should succeed"
+fi
+if [[ ! -d "$darwin_cache" ]]; then
+  fail "mounted volume: ensure_dir should mkdir cache subdirectories"
+fi
+
+# Linux cache path: no volume check, mkdir as before.
+PATH="$original_path"
+CI_DISK_CACHE_VOLUMES_ROOT="/Volumes"
+env_sh="${workspace}/.buildkite/steps/ci-env.sh"
+if ! grep -q 'ci_disk_cache_ensure_dir "$CI_DISK_CACHE_DIR"' "$env_sh"; then
+  fail "ci-env.sh must call ci_disk_cache_ensure_dir so it never mkdir's a /Volumes mount point"
+fi
+if grep -E '^[[:space:]]*mkdir -p "\$CI_DISK_CACHE_DIR"' "$env_sh"; then
+  fail "ci-env.sh must not mkdir the disk-cache path itself (that would create /Volumes/<name>)"
+fi
+linux_cache="$(mktemp -d "${TEST_TMPDIR:?}/linux-cache.XXXXXX")/disk_cache"
+if ! ci_disk_cache_ensure_dir "$linux_cache"; then
+  fail "linux cache path: ensure_dir should mkdir without a volume check"
+fi
+if [[ ! -d "$linux_cache" ]]; then
+  fail "linux cache path: ensure_dir should create the cache directory"
+fi
 
 # ---------------------------------------------------------------------------
 # End to end: the three pieces composed the way ci-env.sh composes them.
