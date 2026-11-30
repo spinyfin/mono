@@ -287,7 +287,7 @@ pub(super) fn gc_broken_empty_workspace(
             );
         }
         if !removal_allowed {
-            let detail = sweep.error.clone().unwrap_or_else(|| sweep.survivor_summary());
+            let detail = sweep.verification_error().unwrap_or_else(|| sweep.survivor_summary());
             eprintln!(
                 "warning: cube workspace `{repo}/{workspace_id}` is broken-empty at {} but could not be \
                  verified free of running processes ({detail}); keeping the directory and provisioning a \

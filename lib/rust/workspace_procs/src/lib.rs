@@ -37,6 +37,8 @@ pub struct Scope {
     /// via the workspace's `bazel-out` symlink and via the command line of
     /// a live Bazel server whose `--workspace_directory=` is one of `paths`.
     pub include_bazel_output_bases: bool,
+    /// Workspace identities used only to discover Bazel servers, never cwd ownership.
+    pub bazel_workspace_paths: Vec<PathBuf>,
 }
 
 impl Scope {
@@ -46,6 +48,7 @@ impl Scope {
             roots: Vec::new(),
             paths: vec![path.into()],
             include_bazel_output_bases: true,
+            bazel_workspace_paths: Vec::new(),
         }
     }
 
@@ -167,6 +170,8 @@ pub struct ReapReport {
     pub passes: usize,
     /// Inconclusive verification, retaining the partial signal audit.
     pub error: Option<String>,
+    /// Live processes whose working directory could not be inspected.
+    pub unknown_cwd: Vec<i32>,
 }
 
 impl ReapReport {
@@ -181,7 +186,14 @@ impl ReapReport {
     }
 
     pub fn is_clean(&self) -> bool {
-        self.survivors.is_empty() && self.error.is_none()
+        self.survivors.is_empty() && self.error.is_none() && self.unknown_cwd.is_empty()
+    }
+
+    /// Explain inconclusive verification separately from named survivors.
+    pub fn verification_error(&self) -> Option<String> {
+        self.error.clone().or_else(|| {
+            (!self.unknown_cwd.is_empty()).then(|| format!("unknown working directory for pids {:?}", self.unknown_cwd))
+        })
     }
 
     /// `pid (command)` for each survivor, for an error message.
@@ -213,6 +225,9 @@ pub fn scan_processes(table: &dyn WorkspaceProcessTable, processes: &[LiveProces
         .collect();
 
     let mut paths: Vec<PathBuf> = scope.paths.iter().map(|p| canonical(p)).collect();
+    for identity in &scope.bazel_workspace_paths {
+        validate_path(&canonical(identity))?;
+    }
     let servers: Vec<&LiveProcess> = processes.iter().filter(|p| bazel::is_bazel_server(p)).collect();
     if scope.include_bazel_output_bases {
         for path in scope.paths.iter() {
@@ -222,7 +237,11 @@ pub fn scan_processes(table: &dyn WorkspaceProcessTable, processes: &[LiveProces
         }
         for server in &servers {
             if let Some(ws) = bazel::server_workspace_directory(server)
-                && paths.iter().any(|p| canonical(&ws).starts_with(p))
+                && scope
+                    .paths
+                    .iter()
+                    .chain(&scope.bazel_workspace_paths)
+                    .any(|p| canonical(&ws).starts_with(canonical(p)))
                 && let Some(base) = bazel::server_output_base(server)
             {
                 paths.push(canonical(&base));
@@ -333,7 +352,7 @@ pub fn reap(table: &dyn WorkspaceProcessTable, scope: &Scope, grace: Duration) -
     let first = scan(table, scope)?;
     let mut report = ReapReport {
         passes: 1,
-        error: first.verification_error(),
+        unknown_cwd: first.unknown_cwd,
         ..ReapReport::default()
     };
     if first.owned.is_empty() {
@@ -376,7 +395,7 @@ pub fn reap(table: &dyn WorkspaceProcessTable, scope: &Scope, grace: Duration) -
         }
     };
     report.passes = 3;
-    report.error = third.verification_error();
+    report.unknown_cwd = third.unknown_cwd;
     report.survivors = third.owned;
     report.spared = third.spared;
     Ok(report)

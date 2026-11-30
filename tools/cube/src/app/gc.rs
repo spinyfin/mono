@@ -822,36 +822,37 @@ pub(super) fn gc_aged_unhealthy_workspaces(
             continue;
         }
 
-        // Keep the lease lock through verification and reset: a Free row alone
-        // is not a reservation, including for allow-dirty claims.
+        // Serialize retention attempts separately; lease/release only wait for
+        // the short registry reservation, never for fetch, salvage or reset.
         let Ok(lock_path) = crate::app::util::repo_lock_path(&record.repo, database_path) else {
             continue;
         };
-        let Ok(_lock) = crate::lock::RepoLock::acquire(&lock_path) else {
+        let retention_path = lock_path.with_extension(format!("{}.retention.lock", record.workspace_id));
+        let Ok(Some(_retention_lock)) = crate::lock::RepoLock::try_acquire(&retention_path) else {
             continue;
         };
-        // Leave enough time for both grace and kill-settle before signalling.
-        if deadline.is_some_and(|d| d.saturating_duration_since(Instant::now()) < Duration::from_secs(4)) {
-            break;
+        {
+            let lease_lock = if deadline.is_some() {
+                crate::lock::RepoLock::try_acquire(&lock_path)
+            } else {
+                crate::lock::RepoLock::acquire(&lock_path).map(Some)
+            };
+            let Ok(Some(_lock)) = lease_lock else { continue };
+            if deadline.is_some_and(|d| d.saturating_duration_since(Instant::now()) < Duration::from_secs(4)) {
+                break;
+            }
+            if !store
+                .begin_retention_cleanup(&record.repo, &record.workspace_id, now_epoch_s)
+                .unwrap_or(false)
+            {
+                continue;
+            }
         }
-        // Re-check state: skip if the workspace was claimed between the list
-        // and this point.
-        let current_state = store
-            .list_workspaces_filtered(&WorkspaceListFilter {
-                repo: Some(&record.repo),
-                workspace_id: Some(&record.workspace_id),
-                ..Default::default()
-            })
-            .ok()
-            .and_then(|mut v| v.pop())
-            .map(|r| r.state);
-        if current_state != Some(WorkspaceState::Free) {
-            eprintln!(
-                "cube: unhealthy gc: {} was claimed mid-pass, skipping",
-                record.workspace_id,
-            );
-            continue;
-        }
+        let _reservation = RetentionReservation {
+            store,
+            record: &record,
+            started: now_epoch_s,
+        };
 
         let main_branch = match store.get_repo(&record.repo).ok().flatten() {
             Some(r) => r.main_branch,
@@ -1114,6 +1115,26 @@ fn gc_stale_workspace_logs(store: &Store) {
             && let Err(e) = fs::remove_dir_all(&path)
         {
             eprintln!("cube: workspace logs gc: failed to remove {}: {e}", path.display());
+        }
+    }
+}
+
+// Release only this attempt's reservation on every success, refusal and error.
+struct RetentionReservation<'a> {
+    store: &'a Store,
+    record: &'a crate::metadata::WorkspaceRecord,
+    started: i64,
+}
+impl Drop for RetentionReservation<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = self.store.finish_workspace_cleanup(
+            &self.record.repo,
+            &self.record.workspace_id,
+            crate::store::CleanupResult::Skipped,
+            self.started,
+            self.started,
+        ) {
+            eprintln!("cube: retention: failed to release reservation: {error}");
         }
     }
 }

@@ -312,6 +312,7 @@ pub(super) fn run_workspace_with_process_table(
             // row already quarantined is not selectable anyway, so it is not
             // re-inspected or re-audited on every lease.
             let process_snapshot = ProcessSnapshot::capture(process_table);
+            process_snapshot.warn_verification();
             for workspace in free
                 .into_iter()
                 .filter(|w| w.state == WorkspaceState::Free && w.health_status != Some(WorkspaceHealth::Quarantined))
@@ -322,18 +323,6 @@ pub(super) fn run_workspace_with_process_table(
                     SweepPhase::Lease
                 };
                 let report = process_snapshot.inspect(&workspace.workspace_path);
-                if let Some(error) = report.error.as_deref().filter(|_| !is_occupied(&report)) {
-                    // The process table could not be read. That says nothing
-                    // about this workspace, so it is neither quarantined nor
-                    // excluded: a host-wide inspection failure must not take
-                    // the whole free pool out of circulation.
-                    eprintln!(
-                        "warning: cube {}: {}: could not inspect running processes, not gating on them: {error}",
-                        phase.as_str(),
-                        workspace.workspace_id,
-                    );
-                    continue;
-                }
                 if is_occupied(&report) {
                     store.update_workspace_health(&repo, &workspace.workspace_id, WorkspaceHealth::Quarantined)?;
                     exclude.push(workspace.workspace_id.clone());

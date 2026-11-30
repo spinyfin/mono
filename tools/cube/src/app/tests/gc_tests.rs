@@ -1015,6 +1015,13 @@ fn gc_keeps_an_aged_quarantined_workspace_with_a_surviving_occupant() {
     assert_eq!(reaped[0]["phase"], "retention");
     assert_eq!(reaped[0]["refused"], true);
     assert_eq!(reaped[0]["processes"]["survivors"][0]["pid"], 40);
+    assert!(
+        store
+            .get_workspace_cleanup_status("mono", "mono-agent-001")
+            .unwrap()
+            .is_none(),
+        "a refused reap must release its reservation for a later pass"
+    );
 }
 
 /// Leftovers of a holder whose lease expired long ago are reaped, after which
@@ -1920,5 +1927,102 @@ fn retention_leaves_occupants_alone_when_the_ladder_cannot_fit() {
     assert_eq!(
         store.get_workspace_by_path(&path).unwrap().unwrap().health_status,
         row.health_status
+    );
+}
+
+#[test]
+fn bounded_retention_skips_a_contended_repo_lock_without_work() {
+    use std::time::{Duration, Instant};
+    use workspace_procs_testing::{StaticProcessTable, fake_process};
+    let (tempdir, database) = with_database_path();
+    let (store, path) = setup_unhealthy_gc_scenario(&tempdir, &database);
+    store
+        .update_workspace_health("mono", "mono-agent-001", crate::metadata::WorkspaceHealth::Dirty)
+        .unwrap();
+    let row = store.get_workspace_by_path(&path).unwrap().unwrap();
+    let now = row.unhealthy_since_epoch_s.unwrap() + 6 * 86_400;
+    let lock_path = crate::app::util::repo_lock_path("mono", Some(&database)).unwrap();
+    let _held = crate::lock::RepoLock::acquire(&lock_path).unwrap();
+    let table = StaticProcessTable::new(vec![fake_process(40, 1, "holder", path.to_str())], 900);
+    let runner = FakeRunner::default();
+    let started = Instant::now();
+    assert_eq!(
+        gc_aged_unhealthy_workspaces(
+            &runner,
+            &table,
+            &store,
+            Some(&database),
+            now,
+            5 * 86_400,
+            Some(started + Duration::from_secs(20))
+        ),
+        0
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(table.signals().is_empty());
+    runner.assert_exhausted();
+    assert!(
+        store
+            .get_workspace_cleanup_status("mono", "mono-agent-001")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn retention_fetch_runs_without_lease_lock_and_with_a_claim_exclusion() {
+    use crate::command_runner::{CommandInvocation, CommandRunner};
+    struct CheckReservation<'a> {
+        inner: FakeRunner,
+        database: &'a std::path::Path,
+    }
+    impl CommandRunner for CheckReservation<'_> {
+        fn run(&self, invocation: &CommandInvocation) -> Result<String, crate::app::errors::CubeError> {
+            let lock_path = crate::app::util::repo_lock_path("mono", Some(self.database)).unwrap();
+            let _lock = crate::lock::RepoLock::try_acquire(&lock_path)
+                .unwrap()
+                .expect("lease lock must be free during fetch and reset");
+            let mut store = crate::store::Store::open_at(self.database).unwrap();
+            assert!(
+                store
+                    .get_workspace_cleanup_status("mono", "mono-agent-001")
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                store
+                    .claim_specific_workspace("mono", "mono-agent-001", "worker", "work", "racing-lease", 1, None)
+                    .unwrap()
+                    .is_none()
+            );
+            self.inner.run(invocation)
+        }
+    }
+    let (tempdir, database) = with_database_path();
+    let (store, path) = setup_unhealthy_gc_scenario(&tempdir, &database);
+    store
+        .update_workspace_health("mono", "mono-agent-001", crate::metadata::WorkspaceHealth::Dirty)
+        .unwrap();
+    let row = store.get_workspace_by_path(&path).unwrap().unwrap();
+    let now = row.unhealthy_since_epoch_s.unwrap() + 6 * 86_400;
+    let mut script = vec![
+        ExpectedCommand::ok(path.clone(), "jj", &["git", "fetch"], ""),
+        head_status_command(&path, &head_status_output("abcd1234", true, "main", "main", "main")),
+    ];
+    script.extend(reset_after_fetch_commands_for(&path));
+    let runner = CheckReservation {
+        inner: FakeRunner::new(script),
+        database: &database,
+    };
+    assert_eq!(
+        gc_aged_unhealthy_workspaces(&runner, &no_processes(), &store, Some(&database), now, 5 * 86_400, None),
+        1
+    );
+    runner.inner.assert_exhausted();
+    assert!(
+        store
+            .get_workspace_cleanup_status("mono", "mono-agent-001")
+            .unwrap()
+            .is_none()
     );
 }

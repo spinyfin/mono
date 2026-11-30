@@ -1113,6 +1113,21 @@ impl Store {
         Ok(updated > 0)
     }
 
+    /// Reserve a free retained workspace using the lease-exclusion cleanup mark.
+    /// A per-workspace retention lock excludes live attempts during stale recovery.
+    pub fn begin_retention_cleanup(&self, repo: &str, id: &str, now: i64) -> Result<bool, CubeError> {
+        let updated = self
+            .connection
+            .execute(
+                "UPDATE workspaces SET cleanup_status = 'running', cleanup_started_at_epoch_s = ?3
+             WHERE repo = ?1 AND workspace_id = ?2 AND state = 'free'
+             AND (cleanup_status IS NULL OR (cleanup_status = 'running' AND cleanup_started_at_epoch_s <= ?4))",
+                params![repo, id, now, now.saturating_sub(86_400)],
+            )
+            .map_err(CubeError::Storage)?;
+        Ok(updated > 0)
+    }
+
     /// Record how a cleanup begun with [`Store::begin_workspace_cleanup`]
     /// ended. Only a row still marked `running` by *that attempt* is touched:
     /// `attempt_started_at_epoch_s` is the `now_epoch_s` the attempt passed to

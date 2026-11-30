@@ -1211,3 +1211,80 @@ fn trim_never_signals_a_workspace_claimed_during_the_probe() {
     assert!(table.signals().is_empty());
     assert!(ws.exists());
 }
+
+#[test]
+fn trim_keeps_registered_occupants_and_unknown_cwd_without_signalling() {
+    use workspace_procs_testing::{StaticProcessTable, fake_process};
+    let _config = ConfigGuard::new("[pool]\nmax-free-workspaces = 1\n");
+    for unknown in [false, true] {
+        let (tempdir, database) = with_database_path();
+        let (store, root) = seed_pool(&tempdir, &database, 2, None);
+        let first = root.join("mono-agent-001");
+        let cwd = std::fs::canonicalize(&first).unwrap();
+        let table = StaticProcessTable::new(
+            vec![fake_process(40, 1, "holder", if unknown { None } else { cwd.to_str() })],
+            900,
+        );
+        table.immortal(40);
+        let mut script = trim_probe_reusable(&first);
+        script.extend(trim_probe_holds_work(&root.join("mono-agent-002")));
+        let runner = FakeRunner::new(script);
+        let report = trim_free_workspaces_to_mark(&runner, &table, &store, Some(&database), NOW, None);
+        runner.assert_exhausted();
+        assert_eq!(report.workspaces_removed, 0);
+        assert!(table.signals().is_empty());
+        assert!(first.is_dir());
+        assert!(store.get_workspace_by_path(&first).unwrap().is_some());
+        assert!(!root.join(".removing-mono-agent-001").exists());
+    }
+}
+
+#[test]
+fn trim_retries_unregistered_lower_id_leftovers_even_below_the_mark() {
+    use crate::app::bazel_output_base::output_base_path;
+    use workspace_procs_testing::{StaticProcessTable, fake_process};
+    let _config = ConfigGuard::new("[pool]\nmax-free-workspaces = 1\n");
+    let (tempdir, database) = with_database_path();
+    let source = tempdir.path().join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    let (store, root) = seed_pool(&tempdir, &database, 2, Some(source.clone()));
+    let original = root.join("mono-agent-001");
+    let staged = root.join(".removing-mono-agent-001");
+    std::fs::rename(&original, &staged).unwrap();
+    store.forget_workspace("mono", "mono-agent-001").unwrap();
+    let bazel_root = tempdir.path().join("_bazel_test");
+    let base = output_base_path(&bazel_root, &original);
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join("artifact"), "build output").unwrap();
+
+    let table = StaticProcessTable::new(vec![fake_process(40, 1, "unknown", None)], 900);
+    let refused = FakeRunner::default();
+    trim_free_workspaces_to_mark(&refused, &table, &store, Some(&database), NOW, None);
+    refused.assert_exhausted();
+    assert!(staged.is_dir());
+    assert!(base.is_dir());
+    assert!(table.signals().is_empty());
+    assert!(
+        audit_events(&tempdir)
+            .iter()
+            .any(|e| e["event"] == "workspace.processes_reaped"
+                && e["phase"] == "remove-leftover"
+                && e["refused"] == true)
+    );
+
+    table.replace(fake_process(40, 1, "readable", Some("/elsewhere")));
+    let runner = FakeRunner::new(vec![ExpectedCommand::ok(
+        source,
+        "bazel",
+        &["info", "output_base"],
+        &bazel_root
+            .join("0123456789abcdef0123456789abcdef")
+            .display()
+            .to_string(),
+    )]);
+    trim_free_workspaces_to_mark(&runner, &table, &store, Some(&database), NOW + 1, None);
+    runner.assert_exhausted();
+    assert!(!staged.exists());
+    assert!(!base.exists());
+    assert!(root.join("mono-agent-002").is_dir());
+}

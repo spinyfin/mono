@@ -415,7 +415,8 @@ mod tests {
         .unwrap();
         assert_eq!(report.killed_pids(), vec![10]);
         assert!(!report.is_clean());
-        assert!(report.error.unwrap().contains("unknown working directory"));
+        assert_eq!(report.unknown_cwd, vec![10]);
+        assert!(report.error.is_none());
     }
 
     #[test]
