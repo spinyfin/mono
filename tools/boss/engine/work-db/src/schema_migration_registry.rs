@@ -533,11 +533,6 @@ pub(super) fn all() -> Vec<Migration> {
             apply: family_outcomes::migrate,
         },
         Migration {
-            id: finding_dispositions::MIGRATION_ID.into(),
-            legacy_version: None,
-            apply: finding_dispositions::migrate,
-        },
-        Migration {
             id: "20261028_1900_pr_head_after_capture".into(),
             legacy_version: None,
             apply: |conn| {
@@ -546,6 +541,11 @@ pub(super) fn all() -> Vec<Migration> {
                 }
                 Ok(())
             },
+        },
+        Migration {
+            id: finding_dispositions::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: finding_dispositions::migrate,
         },
         Migration {
             id: "20261109_1930_preserved_archive_cleanup".into(),
