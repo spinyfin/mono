@@ -334,11 +334,14 @@ impl WorkerCompletionHandler {
         // cannot say which review the push would be held for, and a hold
         // taken anyway is one nothing releases. It fails here, before
         // anything is admitted, the way a declared delivery does. Every
-        // other kind keeps the fail-open behaviour described above.
+        // other kind keeps the fail-open behaviour described above. Only
+        // batch mode keys the hold on a head; the legacy single-reviewer
+        // hold is released by that reviewer's own verdict.
         if !merged
             && matches!(target, WorkerPrCompletionTarget::InReview)
             && pr_head_after.is_none()
             && self.enable_revision_triggered_reviews
+            && self.feature_flags.is_enabled("review_batch_fanout")
             && execution.kind == ExecutionKind::RevisionImplementation
             && !super::run_done_declaration::review_skipped_before_hold(
                 &self.work_db,

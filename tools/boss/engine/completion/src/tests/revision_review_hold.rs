@@ -660,3 +660,134 @@ async fn a_stop_completion_proceeds_on_the_head_the_stop_boundary_stamped() {
     assert_eq!(scene.status(), TaskStatus::Active);
     assert_eq!(scene.awaited_head().as_deref(), Some(PUSHED));
 }
+
+/// Admission creates the batch, and the batch reaches its decision before the
+/// admission returns: the window between a Stop completion's admission and
+/// its completion write, in which the decision cannot find the live run.
+struct AdmitThenDecide {
+    head: &'static str,
+    status: &'static str,
+}
+
+#[async_trait]
+impl ReviewBatchEnqueuer for AdmitThenDecide {
+    async fn enqueue(
+        &self,
+        db: &WorkDb,
+        work_item_id: &str,
+        repo_remote_url: &str,
+        pr_url: &str,
+        review_pool_size: usize,
+    ) -> anyhow::Result<ReviewBatchDispatch> {
+        let dispatch = AdmitAtHead::at(self.head)
+            .enqueue(db, work_item_id, repo_remote_url, pr_url, review_pool_size)
+            .await?;
+        if let ReviewBatchDispatch::Created { batch, executions } = &dispatch {
+            for execution in executions {
+                db.mark_execution_redundant(&execution.id)?;
+            }
+            db.connect()?.execute(
+                "UPDATE pr_review_batches SET status = ?2, completed_at = '3' WHERE id = ?1",
+                rusqlite::params![batch.id, self.status],
+            )?;
+        }
+        Ok(dispatch)
+    }
+}
+
+/// A batch admitted by this Stop completion reaches its decision before the
+/// completion write takes the hold. The write settles the hold afterwards, so
+/// the revision goes to `in_review` and the revision queued behind it is
+/// dispatchable instead of waiting on a decision already made.
+#[tokio::test]
+async fn a_stop_completion_settles_a_batch_decided_between_admission_and_the_write() {
+    for status in ["completed", "failed"] {
+        let workspace = tempdir().unwrap();
+        let scene = scene(workspace.path());
+        let later = scene
+            .db
+            .create_revision(
+                boss_protocol::CreateRevisionInput::builder()
+                    .parent_task_id(scene.root_id())
+                    .description("Queued behind the revision under test")
+                    .build(),
+                &crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open),
+            )
+            .unwrap();
+        let handler = scene.handler(
+            Ok(PUSHED),
+            HeadProbe(Some(PUSHED)),
+            Arc::new(AdmitThenDecide { head: PUSHED, status }),
+        );
+
+        let outcome = handler
+            .finalize_pr_transition(
+                &scene.execution_id,
+                PR.into(),
+                WorkerPrCompletionTarget::InReview,
+                "stop_sha_delta",
+            )
+            .await;
+
+        assert_eq!(outcome, StopOutcome::PrDetected { pr_url: PR.into() }, "{status}");
+        assert_eq!(scene.run().status, ExecutionStatus::Completed, "{status}");
+        assert_eq!(scene.status(), TaskStatus::InReview, "{status}: released by settling");
+        assert!(
+            scene.db.gating_prereqs_for(&later.id).unwrap().is_empty(),
+            "{status}: nothing gates the queued revision"
+        );
+        let runs = scene.db.list_executions(Some(&later.id)).unwrap();
+        let pending: Vec<_> = runs.iter().filter(|run| !run.status.is_terminal()).collect();
+        assert_eq!(pending.len(), 1, "{status}: {runs:?}");
+        assert_eq!(pending[0].status, ExecutionStatus::Ready, "{status}");
+    }
+}
+
+/// Without batch fanout the hold is released by the legacy reviewer's own
+/// verdict and needs no head, so a delivery whose head cannot be read is
+/// still held rather than failed.
+#[tokio::test]
+async fn without_fanout_an_unreadable_head_still_holds_for_the_legacy_reviewer() {
+    let workspace = tempdir().unwrap();
+    let scene = scene(workspace.path());
+    scene.flags.set("review_batch_fanout", false).unwrap();
+    let handler = scene.handler(
+        Err("gh api: 502 Bad Gateway"),
+        HeadProbe(None),
+        Arc::new(MetadataUnreadable),
+    );
+
+    let outcome = handler
+        .finalize_declared_run_done(&scene.execution_id, boss_protocol::RunDoneOutcome::Delivered)
+        .await;
+
+    assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
+    assert_eq!(scene.run().status, ExecutionStatus::Completed);
+    assert_eq!(scene.status(), TaskStatus::Active, "held, not blocked");
+}
+
+/// The same holds at the Stop boundary.
+#[tokio::test]
+async fn without_fanout_a_stop_completion_with_an_unreadable_head_still_holds() {
+    let workspace = tempdir().unwrap();
+    let scene = scene(workspace.path());
+    scene.flags.set("review_batch_fanout", false).unwrap();
+    let handler = scene.handler(
+        Err("gh api: 502 Bad Gateway"),
+        HeadProbe(None),
+        Arc::new(MetadataUnreadable),
+    );
+
+    let outcome = handler
+        .finalize_pr_transition(
+            &scene.execution_id,
+            PR.into(),
+            WorkerPrCompletionTarget::InReview,
+            "stop_sha_delta",
+        )
+        .await;
+
+    assert_eq!(outcome, StopOutcome::ReviewerEnqueued { pr_url: PR.into() });
+    assert_eq!(scene.run().status, ExecutionStatus::Completed);
+    assert_eq!(scene.status(), TaskStatus::Active, "held, not blocked");
+}

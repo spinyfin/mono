@@ -2873,10 +2873,10 @@ impl WorkDb {
             }
             // Reaping is a terminal decision for the batch's head like any
             // other failure, so it releases the revisions held for that head
-            // as [`fail_review_batch_with_attention`] does. Without this a
-            // revision whose batch was reaped stayed held until a replacement
-            // generation decided the same head, and for good once the
-            // generation cap left no replacement to come.
+            // as [`fail_review_batch_with_attention`] does. Nothing else
+            // releases a revision held for a reaped batch's head until a
+            // replacement generation decides that head, and nothing does once
+            // the generation cap allows no replacement.
             if let Some((phase, target_sha)) = reaped_target
                 && phase == ReviewBatchPhase::PreMerge.as_str()
                 && deleted_at.is_none()

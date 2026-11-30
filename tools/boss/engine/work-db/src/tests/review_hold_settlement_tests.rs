@@ -29,9 +29,9 @@ fn sql(db: &WorkDb, statement: &str, params: impl rusqlite::Params) {
     db.connect().unwrap().execute(statement, params).unwrap();
 }
 
-/// A revision whose run finished and left it held for review, with nothing
-/// yet recorded about the head it pushed: the state a declared delivery left
-/// behind before it read the head.
+/// A revision whose run finished and left it held for review, with no head
+/// yet recorded for the hold: the state before any admission or completion
+/// has named the head its review is for.
 fn held(label: &str) -> Held {
     let db = WorkDb::open(temp_db_path(label)).unwrap();
     let product_id = make_revision_product(&db, label);
