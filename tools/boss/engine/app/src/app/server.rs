@@ -2111,6 +2111,9 @@ async fn serve_scoped(
         server_state.execution_coordinator.clone(),
         server_state.dispatch_events.clone(),
         boss_engine_runtime::review_verdict_apply_sweep::DEFAULT_INTERVAL,
+        boss_engine_runtime::review_verdict_apply_sweep::ReviewVerdictExperiments::new(
+            server_state.feature_flags.clone(),
+        ),
     );
 
     // Periodic attention-reconcile sweep: lowers failure signals whose

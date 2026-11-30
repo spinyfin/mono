@@ -353,18 +353,59 @@ pub fn review_result_from_candidates(candidates: &[FallbackCandidate]) -> (Optio
 /// `revision_warranted = false` in the `ReviewResult` does not suppress the
 /// gate — the engine's own threshold governs.
 pub fn passes_severity_gate(result: &ReviewResult) -> bool {
+    passes_severity_gate_with_bar(result, AlwaysOnCategoryBar::Any)
+}
+
+/// How severe a finding in one of the four always-on categories (regression,
+/// duplication, deferred scope, agent-isms) must be to force a revision.
+///
+/// Critical and high findings force one in every category whatever the bar;
+/// the bar only changes what the four categories do below high.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AlwaysOnCategoryBar {
+    /// Today's gate: any severity forces a revision.
+    #[default]
+    Any,
+    /// A finding forces a revision only at medium severity or above. Lower
+    /// findings are not dropped: [`findings_below_bar`] returns them so the
+    /// caller can post them in one PR comment instead.
+    MediumOrAbove,
+}
+
+fn is_always_on_category(category: &ReviewFindingCategory) -> bool {
+    matches!(
+        category,
+        ReviewFindingCategory::Regression
+            | ReviewFindingCategory::Duplication
+            | ReviewFindingCategory::DeferredScope
+            | ReviewFindingCategory::AgentIsms
+    )
+}
+
+/// [`passes_severity_gate`] with the always-on categories held to `bar`.
+/// `AlwaysOnCategoryBar::Any` is exactly [`passes_severity_gate`].
+pub fn passes_severity_gate_with_bar(result: &ReviewResult, bar: AlwaysOnCategoryBar) -> bool {
     result.findings.iter().any(|f| {
         matches!(
             f.severity,
             ReviewFindingSeverity::Critical | ReviewFindingSeverity::High
-        ) || matches!(
-            f.category,
-            ReviewFindingCategory::Regression
-                | ReviewFindingCategory::Duplication
-                | ReviewFindingCategory::DeferredScope
-                | ReviewFindingCategory::AgentIsms
-        )
+        ) || (is_always_on_category(&f.category)
+            && match bar {
+                AlwaysOnCategoryBar::Any => true,
+                AlwaysOnCategoryBar::MediumOrAbove => matches!(f.severity, ReviewFindingSeverity::Medium),
+            })
     })
+}
+
+/// Findings that [`AlwaysOnCategoryBar::MediumOrAbove`] stops from forcing a
+/// revision: an always-on category finding below medium severity. These are
+/// the findings the unbarred gate would have acted on, in report order.
+pub fn findings_below_bar(result: &ReviewResult) -> Vec<&ReviewFinding> {
+    result
+        .findings
+        .iter()
+        .filter(|f| is_always_on_category(&f.category) && matches!(f.severity, ReviewFindingSeverity::Low))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1095,5 +1136,101 @@ mod tests {
             !passes_severity_gate(&result),
             "an innocent PR with no duplication/regression/critical findings must not force a revision"
         );
+    }
+
+    fn result_with(findings: Vec<ReviewFinding>) -> ReviewResult {
+        ReviewResult {
+            pr_url: String::new(),
+            head_sha: String::new(),
+            summary: String::new(),
+            revision_warranted: false,
+            findings,
+            regression_check: RegressionCheck {
+                performed: true,
+                suspected_deletions: vec![],
+            },
+        }
+    }
+
+    const ALWAYS_ON: [ReviewFindingCategory; 4] = [
+        ReviewFindingCategory::Regression,
+        ReviewFindingCategory::Duplication,
+        ReviewFindingCategory::DeferredScope,
+        ReviewFindingCategory::AgentIsms,
+    ];
+
+    #[test]
+    fn default_bar_is_todays_gate_for_every_severity() {
+        for category in ALWAYS_ON {
+            for severity in [
+                ReviewFindingSeverity::Critical,
+                ReviewFindingSeverity::High,
+                ReviewFindingSeverity::Medium,
+                ReviewFindingSeverity::Low,
+            ] {
+                let result = result_with(vec![make_finding(severity, category.clone())]);
+                assert!(passes_severity_gate(&result));
+                assert_eq!(
+                    passes_severity_gate_with_bar(&result, AlwaysOnCategoryBar::Any),
+                    passes_severity_gate(&result)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn medium_bar_lets_medium_and_above_through_in_every_always_on_category() {
+        for category in ALWAYS_ON {
+            for severity in [
+                ReviewFindingSeverity::Critical,
+                ReviewFindingSeverity::High,
+                ReviewFindingSeverity::Medium,
+            ] {
+                let result = result_with(vec![make_finding(severity, category.clone())]);
+                assert!(passes_severity_gate_with_bar(
+                    &result,
+                    AlwaysOnCategoryBar::MediumOrAbove
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn medium_bar_stops_low_always_on_findings_and_reports_them_as_below_bar() {
+        for category in ALWAYS_ON {
+            let result = result_with(vec![make_finding(ReviewFindingSeverity::Low, category.clone())]);
+            assert!(!passes_severity_gate_with_bar(
+                &result,
+                AlwaysOnCategoryBar::MediumOrAbove
+            ));
+            assert_eq!(findings_below_bar(&result).len(), 1);
+        }
+    }
+
+    #[test]
+    fn medium_bar_does_not_stop_critical_or_high_in_other_categories_or_mixed_findings() {
+        let result = result_with(vec![
+            make_finding(ReviewFindingSeverity::Low, ReviewFindingCategory::Regression),
+            make_finding(ReviewFindingSeverity::High, ReviewFindingCategory::Correctness),
+        ]);
+        assert!(passes_severity_gate_with_bar(
+            &result,
+            AlwaysOnCategoryBar::MediumOrAbove
+        ));
+        // The low regression finding is still reported as below the bar.
+        assert_eq!(findings_below_bar(&result).len(), 1);
+    }
+
+    #[test]
+    fn findings_outside_the_always_on_categories_are_never_below_bar() {
+        let result = result_with(vec![
+            make_finding(ReviewFindingSeverity::Low, ReviewFindingCategory::Readability),
+            make_finding(ReviewFindingSeverity::Medium, ReviewFindingCategory::Regression),
+        ]);
+        assert!(findings_below_bar(&result).is_empty());
+        assert!(!passes_severity_gate(&result_with(vec![make_finding(
+            ReviewFindingSeverity::Low,
+            ReviewFindingCategory::Readability
+        )])));
     }
 }

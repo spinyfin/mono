@@ -100,6 +100,27 @@ pub const POST_MERGE_REVIEW_SLIM_EXPERIMENT: &str = "post_merge_review_slim";
 /// Split slim post-merge reviews between half of families and all.
 pub const POST_MERGE_REVIEW_SLIM_AB_SPLIT_FLAG: &str = "post_merge_review_slim_ab_split";
 
+/// Key of the revision severity bar experiment: a finding in one of the four
+/// always-on categories (regression, duplication, deferred scope, agent-isms)
+/// mints a revision only at medium severity or above.
+pub const REVISION_GATE_BAR_EXPERIMENT: &str = "revision_gate_bar";
+
+/// Splits [`REVISION_GATE_BAR_EXPERIMENT`] between half of families and all.
+pub const REVISION_GATE_BAR_AB_SPLIT_FLAG: &str = "revision_gate_bar_ab_split";
+
+/// Key of the re-review minimum-size experiment: a revision push that changes
+/// fewer than [`MIN_REVIEW_CHANGED_LINES_TREATMENT`] lines since the last
+/// reviewed commit does not trigger a re-review.
+pub const MIN_REVIEW_CHANGED_LINES_EXPERIMENT: &str = "min_review_changed_lines";
+
+/// Splits [`MIN_REVIEW_CHANGED_LINES_EXPERIMENT`] between half of families and all.
+pub const MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG: &str = "min_review_changed_lines_ab_split";
+
+/// The changed-line floor a treated family's re-review gate uses. A push that
+/// changes fewer lines than this since the last reviewed commit is skipped.
+/// Fixed for the life of the key: a different floor is a new experiment.
+pub const MIN_REVIEW_CHANGED_LINES_TREATMENT: u64 = 10;
+
 /// A surface on which at most one experiment may be assigned at a time.
 ///
 /// Two experiments that rewrite the same instructions, or reshape the same
@@ -210,6 +231,18 @@ pub const EXPERIMENTS: &[ExperimentSpec] = &[
         key: POST_MERGE_REVIEW_SLIM_EXPERIMENT,
         lane: Some(ExperimentLane::PostMergeReview),
         requires: &["review_batch_fanout"],
+        splits: true,
+    },
+    ExperimentSpec {
+        key: REVISION_GATE_BAR_EXPERIMENT,
+        lane: Some(ExperimentLane::PreMergeReview),
+        requires: &[],
+        splits: true,
+    },
+    ExperimentSpec {
+        key: MIN_REVIEW_CHANGED_LINES_EXPERIMENT,
+        lane: Some(ExperimentLane::PreMergeReview),
+        requires: &[],
         splits: true,
     },
 ];
@@ -1517,5 +1550,76 @@ mod tests {
         store.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
         store.set(DELTA_REREVIEW_EXPERIMENT, false).unwrap();
         assert_eq!(store.experiment_state(DELTA_REREVIEW_EXPERIMENT), ExperimentState::Off);
+    }
+
+    #[test]
+    fn review_gate_experiments_are_registered_in_pre_merge_lane_after_delta_rereview() {
+        let position = |key: &str| EXPERIMENTS.iter().position(|spec| spec.key == key).unwrap();
+        assert!(position(DELTA_REREVIEW_EXPERIMENT) < position(REVISION_GATE_BAR_EXPERIMENT));
+        assert!(position(REVISION_GATE_BAR_EXPERIMENT) < position(MIN_REVIEW_CHANGED_LINES_EXPERIMENT));
+        for key in [REVISION_GATE_BAR_EXPERIMENT, MIN_REVIEW_CHANGED_LINES_EXPERIMENT] {
+            let spec = EXPERIMENTS.iter().find(|spec| spec.key == key).unwrap();
+            assert_eq!(spec.lane, Some(ExperimentLane::PreMergeReview));
+            assert!(spec.requires.is_empty());
+            assert!(spec.splits);
+        }
+        assert_eq!(
+            ab_split_flag_name(REVISION_GATE_BAR_EXPERIMENT),
+            REVISION_GATE_BAR_AB_SPLIT_FLAG
+        );
+        assert_eq!(
+            ab_split_flag_name(MIN_REVIEW_CHANGED_LINES_EXPERIMENT),
+            MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG
+        );
+        assert_eq!(MIN_REVIEW_CHANGED_LINES_TREATMENT, 10);
+    }
+
+    #[test]
+    fn review_gate_experiments_ship_inert_and_split_from_their_flags() {
+        for key in [REVISION_GATE_BAR_EXPERIMENT, MIN_REVIEW_CHANGED_LINES_EXPERIMENT] {
+            let (_tmp, store) = store();
+            assert_eq!(store.experiment_state(key), ExperimentState::Off, "{key} ships inert");
+            assert!(store.resolve_experiment_arms(|_| 10).get(key).is_none());
+
+            store.set(key, true).unwrap();
+            assert_eq!(store.experiment_state(key), ExperimentState::Split);
+            assert_eq!(
+                store.resolve_experiment_arms(|_| 10).get(key),
+                Some(ExperimentArm::Treatment)
+            );
+            assert_eq!(
+                store.resolve_experiment_arms(|_| 90).get(key),
+                Some(ExperimentArm::Control)
+            );
+
+            store.set(&ab_split_flag_name(key), false).unwrap();
+            assert_eq!(store.experiment_state(key), ExperimentState::All);
+
+            store.set(TOKEN_EXPERIMENTS_FLAG, false).unwrap();
+            assert_eq!(store.experiment_state(key), ExperimentState::Off);
+        }
+    }
+
+    #[test]
+    fn only_one_pre_merge_review_experiment_runs_at_a_time() {
+        let (_tmp, store) = store();
+        store.set(MIN_REVIEW_CHANGED_LINES_EXPERIMENT, true).unwrap();
+        assert_eq!(
+            store.experiment_state(MIN_REVIEW_CHANGED_LINES_EXPERIMENT),
+            ExperimentState::Split
+        );
+
+        // The severity bar is registered first, so it takes the lane.
+        store.set(REVISION_GATE_BAR_EXPERIMENT, true).unwrap();
+        assert_eq!(
+            store.experiment_state(REVISION_GATE_BAR_EXPERIMENT),
+            ExperimentState::Split
+        );
+        assert_eq!(
+            store.experiment_state(MIN_REVIEW_CHANGED_LINES_EXPERIMENT),
+            ExperimentState::Held {
+                holder: REVISION_GATE_BAR_EXPERIMENT
+            }
+        );
     }
 }

@@ -2529,6 +2529,7 @@ mod delta_rereview_spawn_tests {
                     inputs,
                     freshness: Some(PreMergeTargetFreshness::Current),
                     deletions: Some(Vec::new()),
+                    revision_gate_bar: Default::default(),
                 },
             )
             .unwrap()

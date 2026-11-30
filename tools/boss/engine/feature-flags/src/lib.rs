@@ -57,15 +57,16 @@ pub use experiments::{
     CI_FIX_STANDARD_TIER_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
     DELTA_REREVIEW_AB_SPLIT_FLAG, DELTA_REREVIEW_EXPERIMENT, EXPERIMENT_FLAG_CATEGORY, EXPERIMENTS, ExperimentArm,
     ExperimentArmSet, ExperimentLane, ExperimentListState, ExperimentListing, ExperimentSpec, ExperimentState,
-    INVESTIGATION_ROUTING_AB_SPLIT_FLAG, INVESTIGATION_ROUTING_EXPERIMENT, POST_MERGE_REVIEW_SLIM_AB_SPLIT_FLAG,
-    POST_MERGE_REVIEW_SLIM_EXPERIMENT, SUPERVISOR_STANDARD_TIER_AB_SPLIT_FLAG, SUPERVISOR_STANDARD_TIER_EXPERIMENT,
-    TOKEN_EXPERIMENTS_FLAG, TREATMENT_BUCKET_LIMIT, WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, WORKER_AUTOCOMPACT_EXPERIMENT,
-    ab_split_flag_name, assign_arm, experiment_state, is_valid_key, list_experiments, resolve_arms,
-    resolve_coordinator_arms,
+    INVESTIGATION_ROUTING_AB_SPLIT_FLAG, INVESTIGATION_ROUTING_EXPERIMENT, MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG,
+    MIN_REVIEW_CHANGED_LINES_EXPERIMENT, MIN_REVIEW_CHANGED_LINES_TREATMENT, POST_MERGE_REVIEW_SLIM_AB_SPLIT_FLAG,
+    POST_MERGE_REVIEW_SLIM_EXPERIMENT, REVISION_GATE_BAR_AB_SPLIT_FLAG, REVISION_GATE_BAR_EXPERIMENT,
+    SUPERVISOR_STANDARD_TIER_AB_SPLIT_FLAG, SUPERVISOR_STANDARD_TIER_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG,
+    TREATMENT_BUCKET_LIMIT, WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, WORKER_AUTOCOMPACT_EXPERIMENT, ab_split_flag_name,
+    assign_arm, experiment_state, is_valid_key, list_experiments, resolve_arms, resolve_coordinator_arms,
 };
 
-/// One feature flag entry in the registry. The registry is the source
-/// of truth for which flags exist and what their defaults are; the
+/// One feature flag entry in the registry. The registry is the
+/// source of truth for which flags exist and what their defaults are; the
 /// on-disk TOML file only overrides defaults for flags the human has
 /// touched.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -670,6 +671,58 @@ pub const REGISTRY: &[FeatureFlagSpec] = &[
              backend.",
         category: "coordinator",
         default_enabled: false,
+        capability_id: None,
+    },
+    FeatureFlagSpec {
+        name: REVISION_GATE_BAR_EXPERIMENT,
+        description: "Experiment `revision_gate_bar` (token-consumption investigation R2 step 3; lane \
+             `pre_merge_review`). For treated PR families, a pre-merge review finding in one of the four \
+             always-on categories (regression, duplication, deferred scope, agent-isms) mints a revision only \
+             at medium severity or above. Critical and high findings always mint one. Findings below the bar \
+             are posted in one PR comment rather than dropped. Which PR families are treated is decided by \
+             `revision_gate_bar_ab_split`, and every launch records its family's arm in the execution's launch \
+             record. Has no effect while `token_experiments` is off, and is held back while another experiment \
+             in the `pre_merge_review` lane is also on. DEFAULT OFF: ships inert. Kill switch: set false and \
+             the next verdict uses today's gate.",
+        category: EXPERIMENT_FLAG_CATEGORY,
+        default_enabled: false,
+        capability_id: None,
+    },
+    FeatureFlagSpec {
+        name: REVISION_GATE_BAR_AB_SPLIT_FLAG,
+        description: "Run `revision_gate_bar` as an A/B experiment on half of PR families, chosen by a stable hash \
+             of the PR family and the experiment key. A work item and all of its revisions, reviews and guides \
+             share one arm. On: half of families are treated and the rest are control. Off: every family is \
+             treated. Has no effect while `revision_gate_bar` is off. DEFAULT ON, so switching \
+             `revision_gate_bar` on starts the split; turn this off to treat every family.",
+        category: EXPERIMENT_FLAG_CATEGORY,
+        default_enabled: true,
+        capability_id: None,
+    },
+    FeatureFlagSpec {
+        name: MIN_REVIEW_CHANGED_LINES_EXPERIMENT,
+        description: "Experiment `min_review_changed_lines` (token-consumption investigation R2 step 2; lane \
+             `pre_merge_review`). For treated PR families, a revision push that changes fewer than 10 lines \
+             since the last reviewed commit does not trigger a re-review, and is recorded with the existing \
+             no-op skip outcome. A PR's first review is never skipped. A larger `BOSS_MIN_REVIEW_CHANGED_LINES` \
+             setting still applies to treated families, and it applies unchanged to control families. Which PR \
+             families are treated is decided by `min_review_changed_lines_ab_split`, and every launch records \
+             its family's arm in the execution's launch record. Has no effect while `token_experiments` is \
+             off, and is held back while another experiment in the `pre_merge_review` lane is also on. \
+             DEFAULT OFF: ships inert. Kill switch: set false and the next push uses today's threshold.",
+        category: EXPERIMENT_FLAG_CATEGORY,
+        default_enabled: false,
+        capability_id: None,
+    },
+    FeatureFlagSpec {
+        name: MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG,
+        description: "Run `min_review_changed_lines` as an A/B experiment on half of PR families, chosen by a \
+             stable hash of the PR family and the experiment key. A work item and all of its revisions, reviews \
+             and guides share one arm. On: half of families are treated and the rest are control. Off: every \
+             family is treated. Has no effect while `min_review_changed_lines` is off. DEFAULT ON, so \
+             switching `min_review_changed_lines` on starts the split; turn this off to treat every family.",
+        category: EXPERIMENT_FLAG_CATEGORY,
+        default_enabled: true,
         capability_id: None,
     },
 ];

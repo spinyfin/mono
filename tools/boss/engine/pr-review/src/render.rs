@@ -243,6 +243,38 @@ pub fn render_revision_instructions(result: &ReviewResult, origin: ReviewOrigin)
     out
 }
 
+/// The one PR comment that carries the findings a raised revision bar
+/// stopped from minting a revision (see
+/// [`crate::findings_below_bar`]). The findings stay visible to the PR's
+/// author and reviewers; they just do not start a revision cycle.
+///
+/// `head_sha` is the reviewed commit; an empty one is left out.
+pub fn render_below_bar_comment(findings: &[&ReviewFinding], head_sha: &str) -> String {
+    let reviewed = if head_sha.is_empty() {
+        String::new()
+    } else {
+        format!(" of `{head_sha}`")
+    };
+    let mut out = format!(
+        "Automated review{reviewed} found {} low-severity finding(s) in categories that normally \
+         start a revision. They are below the revision bar for this PR, so no revision was started. \
+         Fix them if they are cheap, or leave them.\n\n",
+        findings.len()
+    );
+    for f in findings {
+        let loc = f.location.as_deref().map(|l| format!(" ({l})")).unwrap_or_default();
+        out.push_str(&format!(
+            "- **[{severity}] {title}** — `{file}`{loc}, {category}: {detail}\n",
+            severity = f.severity.as_str(),
+            title = f.title,
+            file = f.file,
+            category = f.category.as_str(),
+            detail = f.detail.trim().replace('\n', " "),
+        ));
+    }
+    out
+}
+
 /// A finding entry parsed from a revision description produced by
 /// [`render_revision_instructions`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2098,6 +2130,48 @@ mod tests {
     /// nothing here reads as a hardcoded work-item reference.
     fn test_origin() -> ReviewOrigin {
         ReviewOrigin { pr_number: Some(5) }
+    }
+
+    #[test]
+    fn below_bar_comment_lists_every_finding_and_says_no_revision_started() {
+        let findings = [
+            ReviewFinding::builder()
+                .severity(ReviewFindingSeverity::Low)
+                .category(ReviewFindingCategory::AgentIsms)
+                .file("src/main.rs")
+                .location("fn handle")
+                .title("Narrating comment")
+                .detail("The comment recounts history.\nRewrite it.")
+                .confidence(ReviewFindingConfidence::High)
+                .build(),
+            ReviewFinding::builder()
+                .severity(ReviewFindingSeverity::Low)
+                .category(ReviewFindingCategory::Duplication)
+                .file("src/other.rs")
+                .title("Copied helper")
+                .detail("Reuse the shared helper.")
+                .confidence(ReviewFindingConfidence::Medium)
+                .build(),
+        ];
+        let refs: Vec<&ReviewFinding> = findings.iter().collect();
+        let comment = render_below_bar_comment(&refs, "abc123");
+        assert!(comment.contains("2 low-severity finding(s)"), "{comment}");
+        assert!(comment.contains("`abc123`"), "{comment}");
+        assert!(comment.contains("no revision was started"), "{comment}");
+        assert!(
+            comment.contains("**[low] Narrating comment** — `src/main.rs` (fn handle), agent_isms: The comment recounts history. Rewrite it."),
+            "{comment}"
+        );
+        assert!(
+            comment.contains("**[low] Copied helper** — `src/other.rs`, duplication: Reuse the shared helper."),
+            "{comment}"
+        );
+        // One comment: no per-finding headings that would read as separate posts.
+        assert_eq!(comment.matches("\n- ").count(), 2);
+
+        let no_head = render_below_bar_comment(&refs, "");
+        assert!(!no_head.contains("`` "), "{no_head}");
+        assert!(no_head.starts_with("Automated review found 2"), "{no_head}");
     }
 
     #[test]

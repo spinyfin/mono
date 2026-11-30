@@ -176,7 +176,10 @@ use conflict_delivery_gate::ConflictDeliveryDecision;
 use contribution_gate::{RevisionContributionReason, RevisionReviewGate};
 use pr_binding_guard::PrUrlDeliverable;
 pub(crate) use pr_transition::GhReviewBatchEnqueuer;
-pub use pr_transition::{delta_rereview_decision, review_batch_input_from_metadata, should_use_delta_rereview};
+pub use pr_transition::{
+    delta_rereview_decision, effective_min_review_changed_lines, review_batch_input_from_metadata,
+    revision_gate_bar_for_family, should_use_delta_rereview,
+};
 
 // Counter handles for the PR URL capture channels, in the order they are
 // consulted: the worker's structured-output artifact (the driver-agnostic file
@@ -710,6 +713,13 @@ pub trait BranchVerifier: Send + Sync {
     ) -> Result<boss_github::gh_runner::PrMergeQueueSnapshot> {
         Err(anyhow!("merge-queue entry lookup unsupported by this verifier"))
     }
+
+    /// Post `body` as a comment on the PR at `pr_url`. Used to carry review findings a raised
+    /// revision bar kept from minting a revision. Unsupported by default so verifiers that cannot
+    /// post leave the caller to log and carry on.
+    async fn post_pr_comment(&self, _pr_url: &str, _body: &str) -> Result<()> {
+        Err(anyhow!("posting PR comments unsupported by this verifier"))
+    }
 }
 
 /// `BranchVerifier` that shells out to `gh pr view`.
@@ -778,6 +788,14 @@ impl BranchVerifier for CommandBranchVerifier {
 
     async fn fetch_pr_title_and_body(&self, repo_slug: &str, pr_number: u64) -> Result<(String, String)> {
         fetch_pr_title_and_body_cmd(repo_slug, pr_number).await
+    }
+
+    async fn post_pr_comment(&self, pr_url: &str, body: &str) -> Result<()> {
+        gh_scope(
+            callers::COMPLETION,
+            boss_github::gh_runner::post_pr_comment(pr_url, body),
+        )
+        .await
     }
 
     async fn fetch_is_ancestor(&self, repo_slug: &str, base: &str, head: &str) -> Result<bool> {

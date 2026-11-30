@@ -223,6 +223,9 @@ pub struct StubBranchVerifier {
     /// already stamped the same PR's head.
     #[builder(default = std::sync::Mutex::new(Vec::new()))]
     pub head_oid_calls: std::sync::Mutex<Vec<u64>>,
+    /// Every `(pr_url, body)` handed to `post_pr_comment`, in call order.
+    #[builder(default = std::sync::Mutex::new(Vec::new()))]
+    pub posted_comments: std::sync::Mutex<Vec<(String, String)>>,
 }
 
 impl StubBranchVerifier {
@@ -240,6 +243,14 @@ impl StubBranchVerifier {
         self.head_ref_calls
             .lock()
             .expect("head_ref_calls mutex poisoned")
+            .clone()
+    }
+
+    /// Comments posted through `post_pr_comment`, in order.
+    pub fn posted_comments_snapshot(&self) -> Vec<(String, String)> {
+        self.posted_comments
+            .lock()
+            .expect("posted_comments mutex poisoned")
             .clone()
     }
 
@@ -397,6 +408,14 @@ impl BranchVerifier for StubBranchVerifier {
             Some(Err(msg)) => Err(anyhow::anyhow!(msg.clone())),
             None => Err(anyhow::anyhow!("unexpected base {base} for head {head}")),
         }
+    }
+
+    async fn post_pr_comment(&self, pr_url: &str, body: &str) -> Result<()> {
+        self.posted_comments
+            .lock()
+            .expect("posted_comments mutex poisoned")
+            .push((pr_url.to_owned(), body.to_owned()));
+        Ok(())
     }
 
     async fn fetch_pr_title_and_body(&self, _repo_slug: &str, _pr_number: u64) -> Result<(String, String)> {
@@ -2166,6 +2185,8 @@ mod pr_created_seam;
 mod review_skip_verdicts;
 #[cfg(test)]
 mod revision_delivery;
+#[cfg(test)]
+mod revision_gate_bar;
 #[cfg(test)]
 mod revision_review_hold;
 #[cfg(test)]

@@ -199,6 +199,30 @@ pub async fn run_gh(args: &[&str], display: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+/// The `gh pr comment` argument vector that posts `body` on the PR at `pr_url`. The body travels as
+/// one argument, so no shell ever sees it.
+fn pr_comment_args<'a>(pr_url: &'a str, body: &'a str) -> [&'a str; 5] {
+    ["pr", "comment", pr_url, "--body", body]
+}
+
+/// Post `body` as a new comment on the PR at `pr_url` (any form `gh pr comment` accepts, including
+/// the PR's canonical URL).
+pub async fn post_pr_comment(pr_url: &str, body: &str) -> Result<()> {
+    run_gh(&pr_comment_args(pr_url, body), "gh pr comment").await.map(drop)
+}
+
+/// Blocking counterpart to [`post_pr_comment`] for callers that run on a blocking thread.
+pub fn post_pr_comment_blocking(pr_url: &str, body: &str) -> Result<()> {
+    let output = gh_output_blocking(&pr_comment_args(pr_url, body)).context("failed to spawn `gh pr comment`")?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "`gh pr comment` failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
 /// A PR's live `mergeQueueEntry` sub-state (GitHub's merge-queue membership
 /// record). `state` is GitHub's raw enum value (`AWAITING_CHECKS`,
 /// `MERGEABLE`, `LOCKED`, `QUEUED`, `UNMERGEABLE`); `position` and
@@ -686,5 +710,15 @@ mod tests {
             .expect("echo must finish well inside the bound");
         assert!(output.status.success());
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "capability-probe");
+    }
+
+    #[test]
+    fn pr_comment_args_carry_the_body_as_one_argument() {
+        let body = "line one\n`code` $(not run)";
+        let args = pr_comment_args("https://github.com/acme/widget/pull/7", body);
+        assert_eq!(
+            args,
+            ["pr", "comment", "https://github.com/acme/widget/pull/7", "--body", body]
+        );
     }
 }

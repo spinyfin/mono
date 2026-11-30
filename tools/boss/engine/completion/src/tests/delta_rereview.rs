@@ -300,6 +300,7 @@ fn apply_verdict(db: &WorkDb, proposal_id: &str, freshness: PreMergeTargetFreshn
             inputs,
             freshness: Some(freshness),
             deletions,
+            revision_gate_bar: Default::default(),
         },
     )
     .unwrap()

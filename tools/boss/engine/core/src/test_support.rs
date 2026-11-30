@@ -261,7 +261,24 @@ pub fn apply_pending_review_verdicts(
     db: &WorkDb,
     checker: &dyn crate::work::PrStateChecker,
 ) -> anyhow::Result<crate::work::ReviewVerdictApplyStats> {
-    crate::review_verdict_apply_sweep::apply_pending_review_verdicts(db, checker, &|input| {
-        checker.merged_parent_deletions(&input.repo_slug, &input.head_before, &input.base_sha, &input.head_after)
-    })
+    apply_pending_review_verdicts_with_experiments(
+        db,
+        checker,
+        &crate::review_verdict_apply_sweep::ReviewVerdictExperiments::default(),
+    )
+}
+
+pub fn apply_pending_review_verdicts_with_experiments(
+    db: &WorkDb,
+    checker: &dyn crate::work::PrStateChecker,
+    experiments: &crate::review_verdict_apply_sweep::ReviewVerdictExperiments,
+) -> anyhow::Result<crate::work::ReviewVerdictApplyStats> {
+    crate::review_verdict_apply_sweep::apply_pending_review_verdicts_with(
+        db,
+        checker,
+        &|input| {
+            checker.merged_parent_deletions(&input.repo_slug, &input.head_before, &input.base_sha, &input.head_after)
+        },
+        experiments,
+    )
 }

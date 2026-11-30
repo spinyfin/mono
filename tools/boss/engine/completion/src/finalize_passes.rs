@@ -1358,10 +1358,6 @@ impl WorkerCompletionHandler {
             .map(|r| r.head_sha.clone())
             .filter(|s| !s.is_empty());
 
-        let original_revision_warranted = review_result
-            .as_ref()
-            .is_some_and(crate::pr_review::passes_severity_gate);
-
         // Tracked on the review-cycle root (chain root for a revision-
         // triggered pass, the task itself otherwise) so the counter
         // accumulates across the whole revision chain instead of resetting
@@ -1370,6 +1366,22 @@ impl WorkerCompletionHandler {
         // chain parentage, not on anything `record_worker_pr_completion`
         // writes, so it's safe to resolve ahead of that call.
         let cycle_root_id = self.work_db.review_cycle_root_id(producing_task_id);
+
+        // The `revision_gate_bar` experiment raises the bar for a treated family: a finding in an
+        // always-on category then mints a revision only at medium severity or above.
+        let revision_bar = super::pr_transition::revision_gate_bar_for_family(&self.feature_flags, &cycle_root_id);
+        let original_revision_warranted = review_result
+            .as_ref()
+            .is_some_and(|result| crate::pr_review::passes_severity_gate_with_bar(result, revision_bar));
+        // Findings the raised bar kept from minting a revision still reach the PR, in one comment.
+        // Empty unless the bar changed the outcome.
+        let below_bar_comment = review_result
+            .as_ref()
+            .filter(|result| !original_revision_warranted && crate::pr_review::passes_severity_gate(result))
+            .map(|result| {
+                let findings = crate::pr_review::findings_below_bar(result);
+                crate::pr_review::render_below_bar_comment(&findings, &result.head_sha)
+            });
 
         // incident-002 postmortem action item: rationale-independent
         // both-parents deletion tripwire. For a conflict-resolution review, diff the resolution
@@ -1687,6 +1699,20 @@ impl WorkerCompletionHandler {
                          revisable); advancing to in_review without revision",
                     );
                 }
+            }
+        }
+
+        if let Some(comment) = below_bar_comment.filter(|_| !duplicate_head_review) {
+            // Best-effort: the pass is already durably recorded, and the findings were never going
+            // to block the PR.
+            if let Err(err) = self.branch_verifier.post_pr_comment(&pr_url, &comment).await {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    producing_task_id,
+                    pr_url = %pr_url,
+                    ?err,
+                    "pr_review finalize: failed to post the below-bar findings comment",
+                );
             }
         }
 
@@ -2186,6 +2212,7 @@ impl WorkerCompletionHandler {
         &self,
         pr_url: &str,
         producing: &crate::work::WorkExecution,
+        cycle_root_id: &str,
         review_cycle: i64,
         last_reviewed_sha: Option<&str>,
         head_oid_hint: Option<String>,
@@ -2197,7 +2224,12 @@ impl WorkerCompletionHandler {
             review_cycle,
             last_reviewed_sha,
             head_oid_hint,
-            self.min_review_changed_lines,
+            // The `min_review_changed_lines` experiment raises the threshold for a treated family.
+            super::pr_transition::effective_min_review_changed_lines(
+                &self.feature_flags,
+                cycle_root_id,
+                self.min_review_changed_lines,
+            ),
         )
         .await
     }
