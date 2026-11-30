@@ -848,6 +848,15 @@ pub(super) async fn handle_move_work_item_on_board(ctx: Dispatch, req: FrontendR
                     }
                 };
                 if let Err(reason) = pause_bypass_decision(&admission, observed_pause_since_epoch_s) {
+                    ctx.server_state
+                        .execution_coordinator
+                        .emit_pause_override_refused(
+                            &admission.work_item_id,
+                            DispatchAdmissionEntryPoint::AppDrag,
+                            &admission.pause,
+                            &reason,
+                        )
+                        .await;
                     let refusal = BoardRefusal::pause_override(&ctx.work_db, &id, reason);
                     send_refusal(&ctx.sink, &ctx.request_id, true, &id, refusal);
                     return;

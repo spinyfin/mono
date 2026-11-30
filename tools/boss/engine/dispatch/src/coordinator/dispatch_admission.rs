@@ -267,7 +267,7 @@ impl ExecutionCoordinator {
     /// The current global dispatch pause, as [`DispatchAdmission`] reports
     /// it. `overridable` is [`DispatchPause::accepts_pause_bypass`] — an
     /// operator pause that keeps the default scope.
-    fn dispatch_pause_snapshot(&self) -> DispatchPauseSnapshot {
+    pub(super) fn dispatch_pause_snapshot(&self) -> DispatchPauseSnapshot {
         // One snapshot so origin, scope, reason and timestamp describe the
         // same pause episode.
         let Some(pause) = self.dispatch_pause() else {
@@ -441,17 +441,7 @@ impl ExecutionCoordinator {
         let claimed = refreshed.status != ExecutionStatus::Ready
             || self.inflight_dispatches.is_work_item_dispatching(&work_item_id);
         if claimed {
-            self.dispatch_events
-                .emit(
-                    DispatchEvent::new(Stage::DispatchPauseOverride, DispatchOutcome::Ok, refreshed.id.clone())
-                        .with_work_item(refreshed.work_item_id.clone())
-                        .with_details(serde_json::json!({
-                            "entry_point": entry_point_label(entry_point),
-                            "pause_origin": admission.pause.origin,
-                            "pause_reason": admission.pause.reason,
-                            "paused_since_epoch_s": admission.pause.paused_since_epoch_s,
-                        })),
-                )
+            self.emit_pause_override(&refreshed.id, &refreshed.work_item_id, entry_point, &admission.pause)
                 .await;
             return Ok(PauseBypassOutcome {
                 execution: refreshed,
@@ -533,11 +523,14 @@ impl ExecutionCoordinator {
     /// recorded. The request starts that run's release before returning (see
     /// [`Self::release_abandoned_run`]), so the successor it just queued is
     /// not left waiting for a sweep to notice.
-    pub fn request_execution_via_db(
-        self: &Arc<Self>,
-        mut input: RequestExecutionInput,
+    /// Build the live-worker predicate shared by `request_execution_via_db`
+    /// and `launch_from_board_move`: a snapshot of in-flight reservations and
+    /// driving runs taken before any DB transaction, unioned with the live-pane
+    /// registry and the non-blocking in-transaction starting check.
+    pub(super) fn live_worker_predicate<'a>(
+        &'a self,
         live_states: Arc<dyn LiveWorkerLiveness>,
-    ) -> Result<WorkExecution> {
+    ) -> impl Fn(&str) -> bool + 'a {
         // Reservation conflict checks take the table lock before querying the DB.
         // Never acquire it from the store predicate, which holds the DB lock.
         // Read reservations before driving runs: the driver takes ownership
@@ -551,8 +544,15 @@ impl ExecutionCoordinator {
                 .iter()
                 .cloned(),
         );
-        let has_worker =
-            |id: &str| live_states.is_run_live(id) || starting.contains(id) || self.starting_worker_nonblocking(id);
+        move |id: &str| live_states.is_run_live(id) || starting.contains(id) || self.starting_worker_nonblocking(id)
+    }
+
+    pub fn request_execution_via_db(
+        self: &Arc<Self>,
+        mut input: RequestExecutionInput,
+        live_states: Arc<dyn LiveWorkerLiveness>,
+    ) -> Result<WorkExecution> {
+        let has_worker = self.live_worker_predicate(live_states);
         if let Some(host_id) = input.requested_host_id.clone() {
             // `request_execution_with_live_check` (called below) resolves
             // friendly short ids (a `T`-prefixed short id, `#42`, ...) to a
@@ -637,7 +637,28 @@ impl ExecutionCoordinator {
         Ok(execution)
     }
 
-    async fn emit_pause_override_refused(
+    pub(super) async fn emit_pause_override(
+        &self,
+        execution_id: &str,
+        work_item_id: &str,
+        entry_point: DispatchAdmissionEntryPoint,
+        pause: &DispatchPauseSnapshot,
+    ) {
+        self.dispatch_events
+            .emit(
+                DispatchEvent::new(Stage::DispatchPauseOverride, DispatchOutcome::Ok, execution_id)
+                    .with_work_item(work_item_id)
+                    .with_details(serde_json::json!({
+                        "entry_point": entry_point_label(entry_point),
+                        "pause_origin": pause.origin,
+                        "pause_reason": pause.reason,
+                        "paused_since_epoch_s": pause.paused_since_epoch_s,
+                    })),
+            )
+            .await;
+    }
+
+    pub async fn emit_pause_override_refused(
         &self,
         work_item_id: &str,
         entry_point: DispatchAdmissionEntryPoint,

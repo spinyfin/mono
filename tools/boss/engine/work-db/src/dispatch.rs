@@ -92,11 +92,10 @@ impl WorkDb {
     ///   before),
     /// - existing non-terminal AND predicate returns `false` → mark
     ///   existing `abandoned`, insert new `ready`.
-    pub fn request_execution_with_live_check<F: FnOnce(&str) -> bool>(
-        &self,
-        mut input: RequestExecutionInput,
-        is_live: F,
-    ) -> Result<WorkExecution> {
+    fn with_execution_request_tx<T, F>(&self, mut input: RequestExecutionInput, f: F) -> Result<T>
+    where
+        F: FnOnce(&rusqlite::Transaction<'_>, &mut PendingEvents, RequestExecutionInput) -> Result<T>,
+    {
         let mut conn = self.connect()?;
         // Resolve friendly short ids to primary ids before any other check,
         // so callers do not need client-side resolution. Primary ids (task_*, proj_*, prod_*) pass through unchanged.
@@ -106,81 +105,86 @@ impl WorkDb {
         ensure_dispatch_repo_resolvable(&mut conn, &input.work_item_id)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut pending = PendingEvents::new();
-        let execution = request_execution_in_tx_with_live_check(&mut pending, &tx, input, is_live)?;
+        let value = f(&tx, &mut pending, input)?;
         commit_and_publish(tx, pending, &self.event_bus)?;
-        Ok(execution)
+        Ok(value)
+    }
+
+    pub fn request_execution_with_live_check<F: FnOnce(&str) -> bool>(
+        &self,
+        input: RequestExecutionInput,
+        is_live: F,
+    ) -> Result<WorkExecution> {
+        self.with_execution_request_tx(input, |tx, pending, input| {
+            request_execution_in_tx_with_live_check(pending, tx, input, is_live)
+        })
     }
 
     /// Prepare a board launch without acknowledging questions or clearing holds.
     /// The durable claim prevents the drain from racing the subsequent admission.
     pub fn prepare_board_execution<F: FnOnce(&str) -> bool>(
         &self,
-        mut input: RequestExecutionInput,
+        input: RequestExecutionInput,
         is_live: F,
     ) -> Result<BoardExecutionPreparation> {
-        let mut conn = self.connect()?;
-        if let Some(resolved) = resolve_friendly_work_item_id(&conn, &input.work_item_id)? {
-            input.work_item_id = resolved;
-        }
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut pending = PendingEvents::new();
-        let actor = input
-            .audit_actor
-            .clone()
-            .unwrap_or_else(|| boss_protocol::LAST_STATUS_ACTOR_ENGINE.to_owned());
-        let operation = crate::task_status_audit::begin_operation_on(&tx)?;
-        let prior_governing = query_live_execution_for_work_item(&tx, &input.work_item_id)?
-            .or(query_latest_execution_for_work_item(&tx, &input.work_item_id)?);
-        let execution = request_execution_in_tx_body(&mut pending, &tx, input, is_live, &actor, true)?;
-        let mut allocation_refusal = None;
-        let claimed = if execution.status == ExecutionStatus::Ready {
-            match super::dispatch_claim::claim_execution_in_tx(&tx, &mut pending, &execution.id) {
-                Ok(DispatchClaimOutcome::Won) => true,
-                Ok(_) => false,
-                Err(err) => {
-                    let Some(refusal) = err.downcast_ref::<DriverAllocationRefused>() else {
-                        return Err(err);
-                    };
-                    allocation_refusal = Some(refusal.clone());
-                    false
-                }
-            }
-        } else {
-            false
-        };
-        let is_new = prior_governing.as_ref().map(|prior| prior.id.as_str()) != Some(execution.id.as_str());
-        let rollback = if claimed {
-            match prior_governing {
-                Some(prior) if prior.id == execution.id => match prior.status {
-                    ExecutionStatus::WaitingDependency => Some(BoardExecutionRollback::RestoreWaitingDependency),
-                    ExecutionStatus::Ready => Some(BoardExecutionRollback::ReleaseToReady),
-                    status if prior.kind == ExecutionKind::CiRemediation && !status.is_pre_run() => {
-                        Some(BoardExecutionRollback::RestoreStaleCiRemediation {
-                            status,
-                            cube_lease_id: prior.cube_lease_id,
-                            cube_workspace_id: prior.cube_workspace_id,
-                            workspace_path: prior.workspace_path,
-                            preferred_workspace_id: prior.preferred_workspace_id,
-                            finished_at: prior.finished_at,
-                        })
+        self.with_execution_request_tx(input, |tx, pending, input| {
+            let actor = input
+                .audit_actor
+                .clone()
+                .unwrap_or_else(|| boss_protocol::LAST_STATUS_ACTOR_ENGINE.to_owned());
+            let operation = crate::task_status_audit::begin_operation_on(tx)?;
+            let prior_governing = query_live_execution_for_work_item(tx, &input.work_item_id)?
+                .or(query_latest_execution_for_work_item(tx, &input.work_item_id)?);
+            let execution = request_execution_in_tx_body(pending, tx, input, is_live, &actor, true)?;
+            let mut allocation_refusal = None;
+            let claimed = if execution.status == ExecutionStatus::Ready {
+                match super::dispatch_claim::claim_execution_in_tx(tx, pending, &execution.id) {
+                    Ok(DispatchClaimOutcome::Won) => true,
+                    Ok(_) => false,
+                    Err(err) => {
+                        let Some(refusal) = err.downcast_ref::<DriverAllocationRefused>() else {
+                            return Err(err);
+                        };
+                        allocation_refusal = Some(refusal.clone());
+                        false
                     }
-                    _ => Some(BoardExecutionRollback::ReleaseToReady),
-                },
-                _ => Some(BoardExecutionRollback::CancelNew),
-            }
-        } else if is_new && allocation_refusal.is_none() {
-            Some(BoardExecutionRollback::CancelUnclaimedNew)
-        } else {
-            None
-        };
-        let execution = query_execution(&tx, &execution.id).require("execution", &execution.id)?;
-        operation.end()?;
-        commit_and_publish(tx, pending, &self.event_bus)?;
-        Ok(BoardExecutionPreparation {
-            execution,
-            claimed,
-            allocation_refusal,
-            rollback,
+                }
+            } else {
+                false
+            };
+            let is_new = prior_governing.as_ref().map(|prior| prior.id.as_str()) != Some(execution.id.as_str());
+            let rollback = if claimed {
+                match prior_governing {
+                    Some(prior) if prior.id == execution.id => match prior.status {
+                        ExecutionStatus::WaitingDependency => Some(BoardExecutionRollback::RestoreWaitingDependency),
+                        ExecutionStatus::Ready => Some(BoardExecutionRollback::ReleaseToReady),
+                        status if prior.kind == ExecutionKind::CiRemediation && !status.is_pre_run() => {
+                            Some(BoardExecutionRollback::RestoreStaleCiRemediation {
+                                status,
+                                cube_lease_id: prior.cube_lease_id,
+                                cube_workspace_id: prior.cube_workspace_id,
+                                workspace_path: prior.workspace_path,
+                                preferred_workspace_id: prior.preferred_workspace_id,
+                                finished_at: prior.finished_at,
+                            })
+                        }
+                        _ => Some(BoardExecutionRollback::ReleaseToReady),
+                    },
+                    _ => Some(BoardExecutionRollback::CancelNew),
+                }
+            } else if is_new && allocation_refusal.is_none() {
+                Some(BoardExecutionRollback::CancelUnclaimedNew)
+            } else {
+                None
+            };
+            let execution = query_execution(tx, &execution.id).require("execution", &execution.id)?;
+            operation.end()?;
+            Ok(BoardExecutionPreparation {
+                execution,
+                claimed,
+                allocation_refusal,
+                rollback,
+            })
         })
     }
 
