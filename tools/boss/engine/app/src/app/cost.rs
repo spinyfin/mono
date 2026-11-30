@@ -624,10 +624,8 @@ pub(crate) fn resolve_run_history_bounds(
     now_epoch_s: i64,
 ) -> (Option<i64>, Option<i64>) {
     if since_epoch_s.is_none() && !has_work_item {
-        (
-            Some(now_epoch_s.saturating_sub(DEFAULT_RUN_HISTORY_WINDOW_SECS)),
-            until_epoch_s.or(Some(now_epoch_s)),
-        )
+        let until = until_epoch_s.unwrap_or(now_epoch_s);
+        (Some(until.saturating_sub(DEFAULT_RUN_HISTORY_WINDOW_SECS)), Some(until))
     } else {
         (since_epoch_s, until_epoch_s)
     }
@@ -1783,11 +1781,13 @@ mod run_history_tests {
     }
 
     #[test]
-    fn missing_until_on_a_windowless_unscoped_query_defaults_to_now() {
+    fn until_only_on_an_unscoped_query_anchors_the_24h_window_to_until() {
         let now = 2_000_000_000;
-        let (since, until) = resolve_run_history_bounds(None, Some(now - 10), false, now);
-        assert_eq!(since, Some(now - DEFAULT_RUN_HISTORY_WINDOW_SECS));
-        assert_eq!(until, Some(now - 10));
+        let older_until = now - 2 * DEFAULT_RUN_HISTORY_WINDOW_SECS;
+        let (since, until) = resolve_run_history_bounds(None, Some(older_until), false, now);
+        assert_eq!(until, Some(older_until));
+        assert_eq!(since, Some(older_until - DEFAULT_RUN_HISTORY_WINDOW_SECS));
+        assert_eq!(until.unwrap() - since.unwrap(), DEFAULT_RUN_HISTORY_WINDOW_SECS);
     }
 
     #[test]

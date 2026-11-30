@@ -2891,7 +2891,8 @@ pub(crate) enum RunsCommand {
 pub(crate) struct RunsListArgs {
     /// Start of the window: an RFC3339 timestamp (e.g.
     /// `2026-07-01T00:00:00Z`) or a relative duration ago (`24h`, `7d`,
-    /// `2w`). Defaults to `24h` when `--work-item` is omitted.
+    /// `2w`). Defaults to `24h` before `--until` (or now) when `--work-item`
+    /// is omitted.
     #[arg(long)]
     pub(crate) since: Option<String>,
 
