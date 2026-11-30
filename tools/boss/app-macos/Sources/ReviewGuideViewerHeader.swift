@@ -83,7 +83,7 @@ struct ReviewGuideViewerHeader: View {
         if let task = chatModel.task(withID: rootTaskId) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .center, spacing: 8) {
-                    Text("Review guide \u{2014} generated explanation")
+                    Text(inlineGuide == nil ? "Review guide \u{2014} generated explanation" : "Review guide")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 8)
@@ -98,71 +98,19 @@ struct ReviewGuideViewerHeader: View {
                         .disabled(actionsDisabled)
                     }
                 }
-                HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    if let (org, repo, number) = parseGitHubPRURL(task.prURL ?? "") {
-                        if let url = task.prURL.flatMap(URL.init(string:)) {
-                            Link("\(org)/\(repo) #\(number)", destination: url)
-                                .font(.caption)
-                        } else {
-                            Text("\(org)/\(repo) #\(number)")
-                                .font(.caption)
-                        }
+                if inlineGuide != nil {
+                    DisclosureGroup {
+                        ScrollView { metadata(for: task) }
+                            .frame(maxHeight: 180)
+                    } label: {
+                        Text(compactStatus(for: task))
+                            .font(.caption).lineLimit(1)
+                            .help(compactStatus(for: task))
                     }
-                    if let generatedAt {
-                        Text("Generated \(AutomationTime.relative(generatedAt, now: Date()))")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+                } else {
+                    metadata(for: task)
                 }
-                if let artifact {
-                    ForEach(drafts.byVersion.keys.sorted(), id: \.self) { versionId in
-                        if versionId != artifact.guideVersionId {
-                            ForEach(drafts.drafts(for: versionId).filter { $0.seriesId == artifact.id }, id: \.composerId) { draft in
-                                Button("Resume draft: " + String(draft.body.prefix(32))) {
-                                    drafts.pendingResumeVersionId = versionId
-                                    drafts.pendingResumeComposerId = draft.composerId
-                                    openVersion(versionId)
-                                }
-                                .controlSize(.small)
-                            }
-                        }
-                    }
-                }
-                if let seriesId = displayedSeriesId,
-                   let findings = chatModel.reviewGuideFindingsBySeriesID[seriesId] {
-                    Text(findings.statusText)
-                        .font(.caption)
-                        .accessibilityIdentifier("review-guide-findings-status")
-                    VStack(alignment: .leading, spacing: 4) {
-                        Button {
-                            findingsExpanded.toggle()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "chevron.right")
-                                    .font(.caption2.weight(.semibold))
-                                    .rotationEffect(.degrees(findingsExpanded ? 90 : 0))
-                                    .frame(width: 10)
-                                Text("AI review findings addendum")
-                                Spacer(minLength: 0)
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(.isHeader)
-                        .accessibilityValue(findingsExpanded ? "expanded" : "collapsed")
-                        .accessibilityIdentifier("review-guide-findings-toggle")
-                        .onHover { hovering in
-                            if hovering { NSCursor.pointingHand.push() } else { NSCursor.pop() }
-                        }
-                        if findingsExpanded {
-                            ReviewGuideFindingsAddendumList(markdown: findings.addendumMarkdown)
-                        }
-                    }
-                    .font(.caption)
-                }
-                currentnessBanner(for: task)
                 mergeFeedbackRow(for: task)
-                ReviewGuideAttachments(chatModel: chatModel, rootTaskId: rootTaskId)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
@@ -180,6 +128,99 @@ struct ReviewGuideViewerHeader: View {
             }
             Divider()
         }
+    }
+
+    private func metadata(for task: WorkTask) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                if let (org, repo, number) = parseGitHubPRURL(task.prURL ?? "") {
+                    if let url = task.prURL.flatMap(URL.init(string:)) {
+                        Link("\(org)/\(repo) #\(number)", destination: url)
+                            .font(.caption)
+                    } else {
+                        Text("\(org)/\(repo) #\(number)")
+                            .font(.caption)
+                    }
+                }
+                if let generatedAt {
+                    Text("Generated \(AutomationTime.relative(generatedAt, now: Date()))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if let artifact {
+                ForEach(drafts.byVersion.keys.sorted(), id: \.self) { versionId in
+                    if versionId != artifact.guideVersionId {
+                        ForEach(drafts.drafts(for: versionId).filter { $0.seriesId == artifact.id }, id: \.composerId) { draft in
+                            Button("Resume draft: " + String(draft.body.prefix(32))) {
+                                drafts.pendingResumeVersionId = versionId
+                                drafts.pendingResumeComposerId = draft.composerId
+                                openVersion(versionId)
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            }
+            if let seriesId = displayedSeriesId,
+               let findings = chatModel.reviewGuideFindingsBySeriesID[seriesId] {
+                Text(findings.statusText)
+                    .font(.caption)
+                    .accessibilityIdentifier("review-guide-findings-status")
+                VStack(alignment: .leading, spacing: 4) {
+                    Button {
+                        findingsExpanded.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .rotationEffect(.degrees(findingsExpanded ? 90 : 0))
+                                .frame(width: 10)
+                            Text("AI review findings addendum")
+                            Spacer(minLength: 0)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityValue(findingsExpanded ? "expanded" : "collapsed")
+                    .accessibilityIdentifier("review-guide-findings-toggle")
+                    .onHover { hovering in
+                        if hovering { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+                    }
+                    if findingsExpanded {
+                        ReviewGuideFindingsAddendumList(markdown: findings.addendumMarkdown)
+                    }
+                }
+                .font(.caption)
+            }
+            currentnessBanner(for: task)
+            if let versionID = inlineGuide?.versionID {
+                Text("Version: \(versionID)").font(.caption2.monospaced()).textSelection(.enabled)
+            }
+            ReviewGuideAttachments(chatModel: chatModel, rootTaskId: rootTaskId)
+        }
+    }
+
+    private func compactStatus(for task: WorkTask) -> String {
+        var labels = ["Generated explanation"]
+        if let generatedAt { labels.append(AutomationTime.relative(generatedAt, now: Date())) }
+        if let comparisonID = inlineGuide?.comparisonID,
+           let selected = task.reviewGuideSelectedComparisonId, comparisonID != selected {
+            labels.append("Older source revision")
+        }
+        let currentness = currentness(for: task)
+        switch currentness.status {
+        case .refreshing: labels.append("Updating explanation…")
+        case .refreshFailed: labels.append("Refresh failed")
+        case .failed: labels.append("Generation failed")
+        case .none: break
+        }
+        if currentness.showsOpenUpdatedGuide { labels.append("Newer explanation available") }
+        if let seriesID = displayedSeriesId, let findings = chatModel.reviewGuideFindingsBySeriesID[seriesID] {
+            labels.append(findings.statusText)
+        }
+        return labels.joined(separator: " · ")
     }
 
     /// The PR series id of the guide actually on screen, or `nil` while
@@ -225,13 +266,8 @@ struct ReviewGuideViewerHeader: View {
         }
     }
 
-    @ViewBuilder
-    private func currentnessBanner(for task: WorkTask) -> some View {
-        // Derive currentness from the version on screen, not from the
-        // series' current readable version. The viewer stays pinned until
-        // the user switches, so `task.reviewGuideStaleSource` (computed for
-        // the readable pointer) can disagree with what this window shows.
-        let currentness = ReviewGuideViewerCurrentness.from(
+    private func currentness(for task: WorkTask) -> ReviewGuideViewerCurrentness {
+        return ReviewGuideViewerCurrentness.from(
             lifecycle: task.reviewGuideLifecycle,
             readableVersionId: task.reviewGuideReadableVersionId,
             selectedComparisonId: task.reviewGuideSelectedComparisonId,
@@ -239,6 +275,15 @@ struct ReviewGuideViewerHeader: View {
             displayedComparisonId: inlineGuide != nil ? inlineGuide?.comparisonID : chatModel.asyncMarkdownViewerVM.reviewGuideComparisonId,
             error: task.reviewGuideError
         )
+    }
+
+    @ViewBuilder
+    private func currentnessBanner(for task: WorkTask) -> some View {
+        // Derive currentness from the version on screen, not from the
+        // series' current readable version. The viewer stays pinned until
+        // the user switches, so `task.reviewGuideStaleSource` (computed for
+        // the readable pointer) can disagree with what this window shows.
+        let currentness = currentness(for: task)
         let comparisonID = inlineGuide != nil ? inlineGuide?.comparisonID : chatModel.asyncMarkdownViewerVM.reviewGuideComparisonId
         if let comparisonID {
             Text(Self.sourceLabels(comparisonID: comparisonID, selectedID: task.reviewGuideSelectedComparisonId)[0])

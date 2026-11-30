@@ -22,7 +22,7 @@ enum BossNavigatorReviewCapture {
             prURL: "https://github.com/spinyfin/mono/pull/3629", deletedAt: nil,
             createdAt: "2026-11-16T12:00:00Z", updatedAt: "2026-11-17T12:00:00Z"
         )
-        root.reviewGuideLifecycle = "ready"
+        root.reviewGuideLifecycle = kind == "compact" ? "generating" : "ready"
         root.reviewGuideReadableVersionId = "guide-current"
         root.reviewGuideSelectedComparisonId = "comparison-current"
         root.ciRequiredState = "success"
@@ -53,10 +53,13 @@ enum BossNavigatorReviewCapture {
             fputs("navigator review evidence fixture failed: \(error)\n", stderr)
             exit(1)
         }
-        let stale = kind == "working"
+        if kind == "compact" { model.attachmentsByTaskID[root.id] = [] }
+        let stale = kind == "working" || kind == "compact"
         let version = ReviewGuideVersionContent(
             id: stale ? "guide-earlier" : "guide-current", seriesId: "series", comparisonId: stale ? "comparison-earlier" : "comparison-current",
             attemptId: "attempt", markdown: """
+            # Keep keyboard focus while work progresses
+
             ## What changed
             The Work navigator keeps the original task selected while revisions run, questions arrive and the pull request merges.
 
