@@ -287,7 +287,7 @@ pub fn validate_payload(kind: ProposalKind, payload: &Value) -> Result<Validated
                     "evidence",
                     "evidence must cite something checkable: a `file:line` reference, a \
                      backticked test/command/symbol (e.g. `` `fn foo` `` or `` `bazel test ...` ``), \
-                     or a quoted passage from the brief (\"...\")",
+                     or a quoted passage from the task description (\"...\")",
                 );
             }
             reader.finish()?;
@@ -601,7 +601,7 @@ fn quoted_marker_field_problem(text: &str) -> Option<String> {
 /// Returns `true` when `evidence` cites at least one concrete, checkable fact:
 /// - a `file:line` reference (e.g. `src/lib.rs:42` or `a/b/foo:12`),
 /// - a non-empty backticked test, command, or symbol (`` `...` ``), or
-/// - a quoted passage from the brief (`"..."` or `“...”`).
+/// - a quoted passage from the task description (`"..."` or `“...”`).
 fn evidence_cites_checkable_fact(evidence: &str) -> bool {
     has_file_line_reference(evidence) || has_backticked_citation(evidence) || has_quoted_passage(evidence)
 }

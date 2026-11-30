@@ -355,7 +355,7 @@ pub(crate) struct FindingDispositionArgs {
     disposition: FindingDispositionArg,
 
     /// Checkable evidence supporting the disposition (file:line, backticked
-    /// test/command/symbol, or a quoted passage from the brief).
+    /// test/command/symbol, or a quoted passage from the task description).
     #[arg(long)]
     evidence: String,
 
