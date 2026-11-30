@@ -1108,6 +1108,9 @@ mod tests {
     #[test]
     fn agent_rules_preamble_forbids_interactive_approval_gates() {
         let preamble = GrokDriver::default().agent_rules_preamble(true);
+        // An unpinned repo has no `bin/`, so its preamble must not mention it.
+        let unpinned = GrokDriver::default().agent_rules_preamble(false);
+        assert!(!unpinned.contains("bin/checkleft"), "{unpinned}");
         assert!(
             preamble.contains("Never enter an interactive approval gate"),
             "preamble must forbid blocking on plan-approval / confirmation UIs: {preamble}",
@@ -1122,16 +1125,6 @@ mod tests {
         );
         // The ask-threshold paragraph must still be present alongside it.
         assert!(preamble.contains("Default to proceeding on a reasonable assumption"));
-    }
-
-    #[test]
-    fn agent_rules_preamble_unpinned_does_not_say_bin_checkleft() {
-        let preamble = GrokDriver::default().agent_rules_preamble(false);
-        assert!(
-            !preamble.contains("bin/checkleft"),
-            "a repo whose REPOBIN.toml does not declare checkleft has no bin/ dir, \
-             so the preamble must not tell workers to run bin/checkleft: {preamble}"
-        );
     }
 
     #[test]
