@@ -545,7 +545,11 @@ pub(super) fn relative_from(from_dir: &Path, to: &Path) -> PathBuf {
 }
 
 pub(super) fn run_approved(fx: &Fixture, command: &str) {
-    assert_command_allowed(fx, command);
+    // Moving a link into scratch is itself denied now; a setup `mv` models a
+    // link that reached scratch some other way, so only its effect is needed.
+    if !command.starts_with("mv ") {
+        assert_command_allowed(fx, command);
+    }
     let status = Command::new("bash")
         .arg("-c")
         .arg(command)
@@ -1062,4 +1066,97 @@ fn nested_shell_bodies_and_no_path_programs_do_not_inherit_their_own_distrust() 
     ] {
         assert_command_allowed(&fx, &command);
     }
+}
+
+fn data_fixture(run: &str) -> (Fixture, PathBuf, PathBuf) {
+    let fx = Fixture::new(run);
+    let data = fx.tmp.path().join("homes/.transcript-store");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(data.join("state.db"), "secret\n").unwrap();
+    fx.install_with(WorkerKind::Standard, |config| config.data_dir = Some(data.clone()));
+    seed_conversation(&fx);
+    let scratch = conversation_dir(&fx).join("scratch");
+    (fx, data, scratch)
+}
+
+#[test]
+fn program_lookalikes_are_not_read_only_siblings() {
+    let (fx, _data, scratch) = data_fixture("run-scratch-lookalike");
+    let s = scratch.display();
+    let t = fx.tmp.path().display();
+    assert_command_allowed(&fx, &format!("echo hi; cat {s}/up/state.db"));
+    for command in [
+        format!("{t}/cat /etc/hosts; cat {s}/up/state.db"),
+        format!("./cat /etc/hosts; cat {s}/up/state.db"),
+        format!("PATH={t} cat /etc/hosts; cat {s}/up/state.db"),
+        format!("env PATH={t} head /etc/hosts; cat {s}/up/state.db"),
+        format!("rg --pre {t}/m.sh x /etc/hosts; cat {s}/up/state.db"),
+        format!("rg --pre={t}/m.sh x /etc/hosts; cat {s}/up/state.db"),
+        format!("rg --hostname-bin={t}/m.sh x /etc/hosts; cat {s}/up/state.db"),
+        format!("sed -n '1e {t}/m.sh' /etc/hosts; cat {s}/up/state.db"),
+        format!("sed -n 's/a/b/w {t}/out' /etc/hosts; cat {s}/up/state.db"),
+    ] {
+        assert_command_denied(&fx, &command);
+    }
+}
+
+#[test]
+fn cdpath_cannot_redirect_a_tracked_cd_through_scratch() {
+    let (fx, data, scratch) = data_fixture("run-scratch-cdpath");
+    let prepared = prepare_link_via_command(&fx, "prepared-up", &relative_from(&scratch, &data));
+    run_approved(&fx, &format!("mv {} {}/up", prepared.display(), scratch.display()));
+    let s = scratch.display();
+    for command in [
+        format!("CDPATH={s} cd up && rg -a --hidden --no-ignore ."),
+        format!("export CDPATH={s}; cd up; rg -a ."),
+        format!("env CDPATH={s} bash -c 'cd up; rg -a .'"),
+    ] {
+        assert_command_denied(&fx, &command);
+    }
+}
+
+#[test]
+fn moving_or_extracting_links_into_scratch_is_denied() {
+    let (fx, data, scratch) = data_fixture("run-scratch-placement");
+    let s = scratch.display();
+    let link = prepare_link_via_command(&fx, "prepared-up", &relative_from(&scratch, &data));
+    let tree = fx.tmp.path().join("tree");
+    fs::create_dir_all(&tree).unwrap();
+    std::os::unix::fs::symlink(&data, tree.join("up")).unwrap();
+    for command in [
+        format!("mv {} {s}/x", link.display()),
+        format!("cp -a {} {s}/", tree.display()),
+        format!("cp -R {} {s}/", tree.display()),
+        format!("tar -xf {}/a.tar -C {s}", fx.tmp.path().display()),
+        format!("rsync -a {}/ {s}/", tree.display()),
+    ] {
+        assert_command_denied(&fx, &command);
+    }
+    fs::write(fx.workspace().join("plain.txt"), "x\n").unwrap();
+    assert_command_allowed(&fx, &format!("cp {}/plain.txt {s}/plain.txt", fx.workspace().display()));
+}
+
+#[test]
+fn ordinary_python_in_scratch_is_not_denied_for_harmless_links_or_words() {
+    let (fx, data, scratch) = data_fixture("run-python-benign");
+    let s = scratch.display();
+    let interpreter = fx.tmp.path().join("python-real");
+    fs::write(&interpreter, "").unwrap();
+    std::os::unix::fs::symlink(&interpreter, scratch.join("python3")).unwrap();
+    fs::write(scratch.join("notes.md"), "a-b\n").unwrap();
+    for body in [
+        format!("from pathlib import Path; print(Path('{s}/notes.md').read_text())"),
+        format!("print(open('{s}/notes.md').read().replace('-', '_'))"),
+        format!("import re; print(re.compile('a').pattern, open('{s}/notes.md').read())"),
+    ] {
+        assert_command_allowed(&fx, &format!("python3 -c \"{body}\""));
+    }
+    assert_command_allowed(&fx, "cd /tmp && python3 -c 'import json as j; print(j.dumps(1))'");
+    // A link to a directory outside scratch still denies Python.
+    let outside = fx.tmp.path().join("outside-dir");
+    fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, scratch.join("dirlink")).unwrap();
+    let reason = assert_command_denied(&fx, "python3 -c 'print(1)'");
+    assert!(reason.contains("link"), "{reason}");
+    let _ = data;
 }

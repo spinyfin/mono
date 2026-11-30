@@ -148,7 +148,12 @@ fn a_scratch_link_into_the_workspace_does_not_deny_unrelated_python() {
     for command in ["python3 -c 'print(1)'", "python3 -c 'import os; print(os.getcwd())'"] {
         assert_allowed(&p.fx, &command_in(&p.fx, Some(CONVERSATION), command), command);
     }
-    // A link that leaves both scratch and the workspace still denies.
+    // A link to a regular file elsewhere (a venv interpreter) cannot be
+    // walked through, so it is no bypass.
     std::os::unix::fs::symlink("/etc/hosts", std::path::Path::new(&p.scratch).join("out-link")).unwrap();
+    let command = "python3 -c 'print(1)'";
+    assert_allowed(&p.fx, &command_in(&p.fx, Some(CONVERSATION), command), command);
+    // A link to a directory that leaves both scratch and the workspace denies.
+    std::os::unix::fs::symlink("/etc", std::path::Path::new(&p.scratch).join("dir-link")).unwrap();
     deny(&p.fx, "python3 -c 'print(1)'");
 }

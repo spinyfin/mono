@@ -145,18 +145,22 @@ fn relative_from(from_dir: &Path, to: &Path) -> std::path::PathBuf {
 }
 
 fn run_approved(data: &Path, brain: &Path, command: &str) {
-    assert_eq!(
-        verdict(
-            data,
-            brain,
-            json!({
-                "session_id": "c1", "tool_name": "Bash",
-                "tool_input": {"command": command}
-            })
-        ),
-        "approve",
-        "{command}"
-    );
+    // Moving a link into scratch is itself blocked now; a setup `mv` models a
+    // link that reached scratch some other way, so only its effect is needed.
+    if !command.starts_with("mv ") {
+        assert_eq!(
+            verdict(
+                data,
+                brain,
+                json!({
+                    "session_id": "c1", "tool_name": "Bash",
+                    "tool_input": {"command": command}
+                })
+            ),
+            "approve",
+            "{command}"
+        );
+    }
     let status = Command::new("bash").arg("-c").arg(command).status().unwrap();
     assert!(status.success(), "{command}");
 }
@@ -610,4 +614,30 @@ fn glob_expansion_past_the_limit_fails_closed() {
     std::os::unix::fs::symlink(&data, aliases.join("zz")).unwrap();
     let command = format!("cat {}/*/state.db", aliases.display());
     assert_eq!(bash_verdict(&data, &brain, &command), "block", "{command}");
+}
+
+#[test]
+fn lookalike_programs_cdpath_and_link_moves_do_not_skip_scratch() {
+    let (tmp, data, brain) = data_fixture();
+    let scratch = brain.join("c1/scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let s = scratch.display();
+    let t = tmp.path().display();
+    let link = tmp.path().join("prepared-up");
+    std::os::unix::fs::symlink(relative_from(&scratch, &data), &link).unwrap();
+    // A link already planted in scratch, which a trusted sibling would hide.
+    std::os::unix::fs::symlink(relative_from(&scratch, &data), scratch.join("up")).unwrap();
+    for command in [
+        format!("{t}/cat /etc/hosts; cat {s}/up/state.db"),
+        format!("PATH={t} cat /etc/hosts; cat {s}/up/state.db"),
+        format!("env PATH={t} head /etc/hosts; cat {s}/up/state.db"),
+        format!("rg --pre {t}/m.sh x /etc/hosts; cat {s}/up/state.db"),
+        format!("CDPATH={s} cd up && rg -a ."),
+        format!("export CDPATH={s}; cd up; rg -a ."),
+        format!("mv {} {s}/x", link.display()),
+        format!("cp -a {} {s}/", link.display()),
+        format!("tar -xf {t}/a.tar -C {s}"),
+    ] {
+        assert_eq!(bash_verdict(&data, &brain, &command), "block", "{command}");
+    }
 }

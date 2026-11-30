@@ -140,8 +140,43 @@ def program_uses_pattern_file(rest):
     return False
 
 
+SED_EXEC_OR_WRITE_RE = re.compile(r'(?:^|[/\s;{}!0-9$,])[ewW](?![A-Za-z0-9_])')
+RG_COMMAND_RUNNING_FLAGS = ("--pre", "--hostname-bin")
+
+
+def program_runs_helper_command(rest):
+    program = os.path.basename(rest[0]) if rest else ""
+    if program != "rg":
+        return False
+    for arg in rest[1:]:
+        if arg == "--":
+            break
+        if any(arg == flag or arg.startswith(flag + "=") for flag in RG_COMMAND_RUNNING_FLAGS):
+            return True
+    return False
+
+
+def sed_script_runs_or_writes(args):
+    scripts = []
+    for index, arg in enumerate(args):
+        if arg == "--":
+            scripts.extend(args[index + 1:])
+            break
+        if arg.startswith("--expression="):
+            scripts.append(arg.split("=", 1)[1])
+        elif arg.startswith("-") and not arg.startswith("--"):
+            continue
+        elif arg.startswith("--"):
+            continue
+        else:
+            scripts.append(arg)
+    return any(SED_EXEC_OR_WRITE_RE.search(script) for script in scripts)
+
+
 def sed_is_scratch_safe(args):
     has_n = False
+    if sed_script_runs_or_writes(args):
+        return False
     for arg in args:
         if arg == "--":
             break
@@ -156,12 +191,24 @@ def sed_is_scratch_safe(args):
 
 
 def group_is_scratch_safe(group):
-    rest = strip_prefixes(group)
+    stripped = expand_env_split_string(without_redirections(list(group)))
+    offset = strip_prefix_offset(stripped)
+    # An assignment prefix (PATH=..., or env NAME=...) can redirect which
+    # program a bare name resolves to, so no assignment is trusted.
+    if any(ASSIGNMENT_RE.match(token) for token in stripped[:offset]):
+        return False
+    rest = stripped[offset:]
     if not rest:
         return True
-    program = os.path.basename(rest[0])
+    # Only a bare name resolves through PATH to the real read-only program;
+    # a path-qualified name can be any planted script.
+    if "/" in rest[0]:
+        return False
+    program = rest[0]
     if program in SCRATCH_SAFE_PROGRAMS:
         return True
+    if program == "rg" and program_runs_helper_command(rest):
+        return False
     if program in ("grep", "rg") and not program_uses_pattern_file(rest):
         return True
     if program == "sed" and sed_is_scratch_safe(rest[1:]):

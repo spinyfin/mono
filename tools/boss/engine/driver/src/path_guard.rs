@@ -597,7 +597,7 @@ def main():
         for group in bash_groups:
             for index, token in enumerate(group):
                 prog = os.path.basename(token.lstrip("({"))
-                if prog == "ln":
+                if prog in ("ln", "mv", "tar", "bsdtar", "gtar", "unzip", "ditto", "rsync", "cpio", "pax", "7z", "7za"):
                     creates_link = True
                     break
                 if prog != "cp":
@@ -606,8 +606,9 @@ def main():
                     if w == "--":
                         break
                     clustered = w.startswith("-") and not w.startswith("--")
-                    if w in ("-s", "--symbolic-link", "-l", "--link") or (
-                        clustered and ("s" in w[1:] or "l" in w[1:])
+                    if w in ("-s", "--symbolic-link", "-l", "--link", "-a", "--archive", "-R", "--recursive",
+                             "-r", "-P", "-d", "--no-dereference") or (
+                        clustered and any(c in w[1:] for c in "slaRrPd")
                     ):
                         creates_link = True
                         break
@@ -615,6 +616,68 @@ def main():
                     break
             if creates_link:
                 break
+        # Any binding of CDPATH (or an inherited one) makes `cd <rel>` enter a
+        # directory this guard does not track, so a `cd` beside it is refused.
+        cd_operands = [
+            group[i + 1] if i + 1 < len(group) else ""
+            for group in bash_groups
+            for i, token in enumerate(group)
+            if os.path.basename(token) in ("cd", "pushd")
+        ]
+        cdpath_mentioned = re.search(r"(?<![A-Za-z0-9_])CDPATH(?![A-Za-z0-9_])", raw_command)
+        if cd_operands and cdpath_mentioned:
+            emit("block", RECOVERY)
+        if os.environ.get("CDPATH") and any(
+                operand and not operand.startswith(("/", "./", "../")) and operand not in (".", "..")
+                for operand in cd_operands):
+            emit("block", RECOVERY)
+        # A move or link-preserving copy that brings a link (or a directory
+        # that can hold one) into scratch plants it for a later reader.
+        place_base = conversation_scratch_base(
+            os.environ.get("BOSS_AGY_SCRATCH_ROOT"), payload.get("session_id"))
+        for group in bash_groups:
+            for index, token in enumerate(group):
+                prog = os.path.basename(token.lstrip("({"))
+                if prog in ("tar", "bsdtar", "gtar", "unzip", "ditto", "rsync", "cpio", "pax", "7z", "7za"):
+                    rest_args = group[index + 1:]
+                    if prog in ("tar", "bsdtar", "gtar") and not any(
+                            w in ("--extract", "--get") or (not w.startswith("--") and "x" in w.split("=")[0])
+                            for w in rest_args[:1] + [a for a in rest_args if a.startswith("-")]):
+                        continue
+                    for w in rest_args:
+                        operand = w[2:] if w.startswith("-C") and len(w) > 2 else w
+                        if operand.startswith("-"):
+                            continue
+                        try:
+                            if conversation_scratch_contains(canonical(operand, cwd), place_base):
+                                emit("block", RECOVERY)
+                        except SystemExit:
+                            raise
+                        except Exception:
+                            continue
+                    continue
+                if prog not in ("mv", "cp"):
+                    continue
+                args = [w for w in group[index + 1:] if not w.startswith("-")]
+                if prog == "cp" and not any(
+                        w.startswith("-") and (w in ("--archive", "--recursive", "--no-dereference")
+                                               or (not w.startswith("--") and any(c in w[1:] for c in "aRrPd")))
+                        for w in group[index + 1:]):
+                    continue
+                if len(args) < 2:
+                    continue
+                try:
+                    dest = canonical(args[-1], cwd)
+                    if not conversation_scratch_contains(dest, place_base):
+                        continue
+                    for source in args[:-1]:
+                        path = expanded_path(source, cwd)
+                        if os.path.islink(path) or os.path.isdir(path) or not os.path.lexists(path):
+                            emit("block", RECOVERY)
+                except SystemExit:
+                    raise
+                except Exception:
+                    continue
         # Worker shells do not inherit BOSS_DATA_DIR. Any expansion of
         # $BOSS_DATA_DIR or ${BOSS_DATA_DIR} is therefore empty or
         # attacker-controlled, while expandvars still resolves this process's
