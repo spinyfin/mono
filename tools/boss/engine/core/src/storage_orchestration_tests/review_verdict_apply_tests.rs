@@ -2511,10 +2511,29 @@ struct BarOutcome {
 }
 
 fn apply_one_finding(running: bool, treated: bool, severity: &str, category: &str) -> BarOutcome {
+    apply_one_finding_in_batch(running, treated, severity, category, false)
+}
+
+/// As [`apply_one_finding`], optionally as an explicit (`bossctl review start`) batch.
+fn apply_one_finding_in_batch(
+    running: bool,
+    treated: bool,
+    severity: &str,
+    category: &str,
+    explicit: bool,
+) -> BarOutcome {
     let (dir, db) = open_db();
     let product = create_test_product(&db);
     let root = review_target_in_arm(&db, &product.id, treated);
-    let (_batch, proposal_id) = stage_finding_verdict(&db, &root, "head-sha", severity, category);
+    let (batch_id, proposal_id) = stage_finding_verdict(&db, &root, "head-sha", severity, category);
+    if explicit {
+        raw(&db)
+            .execute(
+                "UPDATE pr_review_batches SET explicit = 1 WHERE id = ?1",
+                rusqlite::params![batch_id],
+            )
+            .unwrap();
+    }
     let comments = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&comments);
     let experiments = ReviewVerdictExperiments::new(bar_flags(dir.path(), running)).with_comment_poster(Arc::new(
@@ -2597,4 +2616,100 @@ fn a_low_severity_finding_outside_the_always_on_categories_mints_nothing_under_e
         outcome.comments.is_empty(),
         "the bar changed nothing here, so there is nothing to carry"
     );
+}
+
+#[test]
+fn a_treated_familys_explicit_batch_keeps_todays_gate_for_a_low_severity_always_on_finding() {
+    let outcome = apply_one_finding_in_batch(true, true, "low", "regression", true);
+    assert_eq!(outcome.revisions, 1, "a manual review is untouched by the raised bar");
+    assert!(outcome.comments.is_empty());
+}
+
+#[test]
+fn a_treated_familys_post_merge_batch_keeps_todays_gate_for_a_low_severity_always_on_finding() {
+    let (dir, db) = open_db();
+    let product = create_test_product(&db);
+    let root = review_target_in_arm(&db, &product.id, true);
+    // Merge the PR the target was bound to, so the verdict is a post-merge follow-up.
+    bind_merged_pr(&db, &root);
+    let merge_sha = "merge-commit-sha";
+    let reviewer = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(root.clone())
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Completed)
+                .build(),
+        )
+        .unwrap();
+    let (batch, _) = db
+        .create_review_batch(
+            post_merge_batch_input(root.clone(), merge_sha),
+            &[member(
+                ReviewBatchMemberRole::PostMergeReviewer,
+                Some(reviewer.id.clone()),
+                ReviewBatchMemberStatus::Pending,
+            )],
+        )
+        .unwrap();
+    let payload = post_merge_findings_verdict_payload(&batch.id, merge_sha)
+        .replace("\"severity\":\"high\"", "\"severity\":\"low\"")
+        .replace("\"category\":\"correctness\"", "\"category\":\"regression\"");
+    let outcome = db
+        .submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id: &reviewer.id,
+            work_item_id: &root,
+            kind: ProposalKind::ReviewVerdict,
+            payload_json: &payload,
+            idempotency_key: "post-merge-low",
+        })
+        .unwrap()
+        .unwrap();
+    let comments = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&comments);
+    let experiments = ReviewVerdictExperiments::new(bar_flags(dir.path(), true)).with_comment_poster(Arc::new(
+        move |pr_url, body| {
+            sink.lock().unwrap().push((pr_url.to_owned(), body.to_owned()));
+            Ok(())
+        },
+    ));
+    let checker = FakePrStateChecker::always(PrOpenState::Merged).with_head_sha("head-sha");
+    apply_pending_review_verdicts_with_experiments(&db, &checker, &experiments).unwrap();
+    assert_eq!(proposal_state(&db, &outcome.proposal.id), ProposalState::Applied);
+    let followups = db
+        .list_tasks(&product.id, None, None, true)
+        .unwrap()
+        .iter()
+        .filter(|task| task.created_via.starts_with(CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX))
+        .count();
+    assert_eq!(followups, 1, "a post-merge follow-up keeps today's gate");
+    assert!(comments.lock().unwrap().is_empty());
+}
+
+#[test]
+fn applying_the_same_below_bar_verdict_twice_posts_one_comment() {
+    let (dir, db) = open_db();
+    let product = create_test_product(&db);
+    let root = review_target_in_arm(&db, &product.id, true);
+    let (_batch, proposal_id) = stage_finding_verdict(&db, &root, "head-sha", "low", "regression");
+    let comments = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&comments);
+    let experiments = ReviewVerdictExperiments::new(bar_flags(dir.path(), true)).with_comment_poster(Arc::new(
+        move |pr_url, body| {
+            sink.lock().unwrap().push((pr_url.to_owned(), body.to_owned()));
+            Ok(())
+        },
+    ));
+    let checker = FakePrStateChecker::always(PrOpenState::Open).with_head_sha("head-sha");
+    for _ in 0..2 {
+        crate::review_verdict_apply_sweep::apply_review_verdict_proposal_with(
+            &db,
+            &proposal_id,
+            &checker,
+            &|_| vec![],
+            &experiments,
+        )
+        .unwrap();
+    }
+    assert_eq!(comments.lock().unwrap().len(), 1);
 }

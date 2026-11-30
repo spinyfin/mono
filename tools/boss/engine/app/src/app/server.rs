@@ -2106,14 +2106,13 @@ async fn serve_scoped(
     // stays `proposed` so GitHub probes and remediation task creation do
     // not block the worker socket. This sweep is the crash-recovery path;
     // `app::proposals` also applies immediately after a fresh submit.
-    let _review_verdict_apply_sweep_handle = boss_engine_runtime::review_verdict_apply_sweep::spawn_loop(
+    use boss_engine_runtime::review_verdict_apply_sweep as verdict_sweep;
+    let _review_verdict_apply_sweep_handle = verdict_sweep::spawn_loop(
         server_state.work_db.clone(),
         server_state.execution_coordinator.clone(),
         server_state.dispatch_events.clone(),
-        boss_engine_runtime::review_verdict_apply_sweep::DEFAULT_INTERVAL,
-        boss_engine_runtime::review_verdict_apply_sweep::ReviewVerdictExperiments::new(
-            server_state.feature_flags.clone(),
-        ),
+        verdict_sweep::DEFAULT_INTERVAL,
+        verdict_sweep::ReviewVerdictExperiments::new(server_state.feature_flags.clone()),
     );
 
     // Periodic attention-reconcile sweep: lowers failure signals whose

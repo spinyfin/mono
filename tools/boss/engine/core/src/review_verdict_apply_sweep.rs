@@ -75,24 +75,7 @@ impl ReviewVerdictExperiments {
     }
 }
 
-/// Observe the comparison above storage, before applying its owned result. Applies today's gate;
-/// see [`apply_review_verdict_proposal_with`] to run under the experiments.
-pub fn apply_review_verdict_proposal(
-    db: &WorkDb,
-    proposal_id: &str,
-    pr_checker: &dyn PrStateChecker,
-    observe: &dyn Fn(&MergeParentComparison) -> Vec<String>,
-) -> anyhow::Result<Option<String>> {
-    apply_review_verdict_proposal_with(
-        db,
-        proposal_id,
-        pr_checker,
-        observe,
-        &ReviewVerdictExperiments::default(),
-    )
-}
-
-/// [`apply_review_verdict_proposal`] under `experiments`.
+/// Observe the comparison above storage, before applying its owned result, under `experiments`.
 pub fn apply_review_verdict_proposal_with(
     db: &WorkDb,
     proposal_id: &str,
@@ -429,10 +412,16 @@ mod observation_tests {
         };
         let observed = std::sync::atomic::AtomicUsize::new(0);
 
-        let created = apply_review_verdict_proposal(&db, &proposal.id, &checker, &|_| {
-            observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            vec![]
-        })
+        let created = apply_review_verdict_proposal_with(
+            &db,
+            &proposal.id,
+            &checker,
+            &|_| {
+                observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                vec![]
+            },
+            &ReviewVerdictExperiments::default(),
+        )
         .unwrap();
 
         assert_eq!(created, None);
@@ -459,7 +448,14 @@ mod observation_tests {
             inspects: Default::default(),
         };
 
-        apply_review_verdict_proposal(&db, &proposal.id, &checker, &|_| vec![]).unwrap();
+        apply_review_verdict_proposal_with(
+            &db,
+            &proposal.id,
+            &checker,
+            &|_| vec![],
+            &ReviewVerdictExperiments::default(),
+        )
+        .unwrap();
 
         assert_eq!(checker.inspects.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(
@@ -474,22 +470,28 @@ mod observation_tests {
         let (root, proposal) = stage_conflict_resolution_verdict(&db);
         let checker = FakePrStateChecker::always(PrOpenState::Open).with_head_sha("head");
 
-        let error = apply_review_verdict_proposal(&db, &proposal.id, &checker, &|input| {
-            assert_eq!(input.repo_slug, "acme/widget");
-            assert_eq!(
-                (&*input.head_before, &*input.base_sha, &*input.head_after),
-                ("before", "base", "head")
-            );
-            // Re-entering storage here also proves the service holds no connection lock.
-            db.connect()
-                .unwrap()
-                .execute(
-                    "UPDATE tasks SET repo_remote_url = 'https://github.com/acme/renamed' WHERE id = ?1",
-                    [&root],
-                )
-                .unwrap();
-            vec!["src/lib.rs".to_owned()]
-        })
+        let error = apply_review_verdict_proposal_with(
+            &db,
+            &proposal.id,
+            &checker,
+            &|input| {
+                assert_eq!(input.repo_slug, "acme/widget");
+                assert_eq!(
+                    (&*input.head_before, &*input.base_sha, &*input.head_after),
+                    ("before", "base", "head")
+                );
+                // Re-entering storage here also proves the service holds no connection lock.
+                db.connect()
+                    .unwrap()
+                    .execute(
+                        "UPDATE tasks SET repo_remote_url = 'https://github.com/acme/renamed' WHERE id = ?1",
+                        [&root],
+                    )
+                    .unwrap();
+                vec!["src/lib.rs".to_owned()]
+            },
+            &ReviewVerdictExperiments::default(),
+        )
         .unwrap_err();
         assert!(error.to_string().contains("comparison changed during observation"));
         assert_eq!(
@@ -500,10 +502,16 @@ mod observation_tests {
             matches!(db.get_work_item(&root).unwrap(), boss_protocol::WorkItem::Chore(task) if task.status == boss_protocol::TaskStatus::InReview)
         );
 
-        apply_review_verdict_proposal(&db, &proposal.id, &checker, &|input| {
-            assert_eq!(input.repo_slug, "acme/renamed");
-            vec!["src/lib.rs".to_owned()]
-        })
+        apply_review_verdict_proposal_with(
+            &db,
+            &proposal.id,
+            &checker,
+            &|input| {
+                assert_eq!(input.repo_slug, "acme/renamed");
+                vec!["src/lib.rs".to_owned()]
+            },
+            &ReviewVerdictExperiments::default(),
+        )
         .unwrap();
         assert!(
             matches!(db.get_work_item(&root).unwrap(), boss_protocol::WorkItem::Chore(task) if task.status == boss_protocol::TaskStatus::Blocked)

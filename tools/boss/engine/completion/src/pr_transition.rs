@@ -96,8 +96,8 @@ pub fn revision_gate_bar_for_family(
 
 /// The changed-lines threshold below which a revision push is not re-reviewed, for the PR family
 /// rooted at `cycle_root_id` (the `min_review_changed_lines` experiment). `configured` is the
-/// operator's `BOSS_MIN_REVIEW_CHANGED_LINES` setting, which control keeps unchanged. A treated
-/// family uses the experiment's threshold, but never a lower one than the operator configured.
+/// `BOSS_MIN_REVIEW_CHANGED_LINES` setting, which control keeps unchanged. A treated family uses
+/// the larger of that setting and the experiment's threshold.
 ///
 /// The skip gate itself never skips a PR's first review, so raising the threshold cannot change
 /// that.

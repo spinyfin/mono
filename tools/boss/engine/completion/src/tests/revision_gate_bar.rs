@@ -294,3 +294,74 @@ async fn a_treated_familys_first_review_is_never_skipped() {
         "a PR's first review is never skipped; got {outcome:?}"
     );
 }
+
+// ---- changed-lines skip on the declared-delivery path ---------------------------------------
+
+/// Counts how often a reviewer enqueue is reached, deferring admission each time.
+struct CountingEnqueuer(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl crate::ReviewBatchEnqueuer for CountingEnqueuer {
+    async fn enqueue(
+        &self,
+        _work_db: &WorkDb,
+        _work_item_id: &str,
+        _repo_remote_url: &str,
+        _pr_url: &str,
+        _review_pool_size: usize,
+    ) -> anyhow::Result<crate::work::ReviewBatchDispatch> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(crate::work::ReviewBatchDispatch::AdmissionDeferred)
+    }
+}
+
+/// Run the declared-delivery reviewer decision for a treated family whose push changed
+/// `changed_lines` lines since the last reviewed commit; returns how many enqueues were reached.
+async fn declared_delivery_enqueues(changed_lines: u64) -> usize {
+    for _ in 0..200 {
+        let workspace = tempdir().unwrap();
+        let (dir, db, chore_id, execution_id, _staged, branch) = noop_skip_fixture(workspace.path(), Some("sha_old"));
+        if experiment_bucket(&chore_id, MIN_REVIEW_CHANGED_LINES_EXPERIMENT) >= 50 {
+            continue;
+        }
+        let verifier = StubBranchVerifier::ok(&branch);
+        verifier.set_head_oid(Ok("sha_new".to_owned())).await;
+        verifier.set_diff_line_count(Ok(changed_lines)).await;
+        let flags = skip_flags(dir.path());
+        flags.set("review_batch_fanout", true).unwrap();
+        let enqueuer = CountingEnqueuer(std::sync::atomic::AtomicUsize::new(0));
+        let publisher = Arc::new(RecordingPublisher::default());
+        let execution = db.get_execution(&execution_id).unwrap();
+        crate::run_done_declaration::maybe_enqueue_declared_delivery_reviewer(
+            &db,
+            publisher.as_ref(),
+            verifier.as_ref(),
+            &enqueuer,
+            &flags,
+            5,
+            0,
+            1,
+            &execution,
+            &chore_id,
+            &execution.repo_remote_url,
+            "https://github.com/spinyfin/mono/pull/88",
+        )
+        .await;
+        return enqueuer.0.load(std::sync::atomic::Ordering::SeqCst);
+    }
+    panic!("failed to draw a treated family");
+}
+
+#[tokio::test]
+async fn declared_delivery_for_a_treated_family_skips_a_push_under_ten_changed_lines() {
+    assert_eq!(
+        declared_delivery_enqueues(9).await,
+        0,
+        "a 9-line push is a trivial diff"
+    );
+}
+
+#[tokio::test]
+async fn declared_delivery_for_a_treated_family_reviews_a_push_of_ten_changed_lines() {
+    assert_eq!(declared_delivery_enqueues(10).await, 1);
+}

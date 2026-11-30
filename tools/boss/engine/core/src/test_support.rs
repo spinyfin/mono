@@ -252,9 +252,15 @@ pub fn apply_review_verdict(
     id: &str,
     checker: &dyn crate::work::PrStateChecker,
 ) -> anyhow::Result<Option<String>> {
-    crate::review_verdict_apply_sweep::apply_review_verdict_proposal(db, id, checker, &|input| {
-        checker.merged_parent_deletions(&input.repo_slug, &input.head_before, &input.base_sha, &input.head_after)
-    })
+    crate::review_verdict_apply_sweep::apply_review_verdict_proposal_with(
+        db,
+        id,
+        checker,
+        &|input| {
+            checker.merged_parent_deletions(&input.repo_slug, &input.head_before, &input.base_sha, &input.head_after)
+        },
+        &crate::review_verdict_apply_sweep::ReviewVerdictExperiments::default(),
+    )
 }
 
 pub fn apply_pending_review_verdicts(

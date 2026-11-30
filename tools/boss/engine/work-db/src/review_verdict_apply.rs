@@ -180,7 +180,8 @@ impl WorkDb {
         //
         // A raised bar (the `revision_gate_bar` experiment) applies to a pre-merge verdict only:
         // a post-merge follow-up is not a revision of an open PR, so it keeps today's gate.
-        let bar = if batch.phase == boss_protocol::ReviewBatchPhase::PreMerge {
+        // An explicit batch (`bossctl review start`) is a manual review and keeps today's gate too.
+        let bar = if batch.phase == boss_protocol::ReviewBatchPhase::PreMerge && !batch.explicit {
             observation.revision_gate_bar
         } else {
             boss_pr_review::AlwaysOnCategoryBar::Any
@@ -433,7 +434,7 @@ impl WorkDb {
             .as_ref()
             .map(|task| vec![task.id.clone()])
             .unwrap_or_default();
-        let applied_ref = self.commit_applied_review_verdict(
+        let (applied_ref, applied_by_this_call) = self.commit_applied_review_verdict(
             &proposal,
             &batch,
             &verdict,
@@ -470,14 +471,9 @@ impl WorkDb {
             && gate_outcome == REVIEW_GATE_OUTCOME_COMPLETED_CLEAN
             && !duplicate_head
             && deletion_signoff.is_empty();
-        let below_bar_comment = if bar_changed_outcome
-            && matches!(
-                self.worker_proposal(&proposal.id),
-                Ok(Some(WorkerProposal {
-                    state: ProposalState::Applied,
-                    ..
-                }))
-            ) {
+        // Only the call that made the `proposed` -> `applied` transition carries the comment: a
+        // concurrent apply of the same proposal (accept path vs sweep) must not post it twice.
+        let below_bar_comment = if bar_changed_outcome && applied_by_this_call {
             let findings = boss_pr_review::findings_below_bar(&review_result);
             (!findings.is_empty()).then(|| ReviewVerdictBelowBarComment {
                 pr_url: batch.pr_url.clone(),
@@ -659,7 +655,7 @@ impl WorkDb {
         input: ReviewVerdictInput,
         remediating_task_id: Option<&str>,
         extra_orphan_ids: &[String],
-    ) -> Result<Option<String>> {
+    ) -> Result<(Option<String>, bool)> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current_state: Option<String> = tx
@@ -670,7 +666,7 @@ impl WorkDb {
             )
             .optional()?;
         let Some(current_state) = current_state else {
-            return Ok(None);
+            return Ok((None, false));
         };
         if current_state != ProposalState::Proposed.as_str() {
             let applied_ref: Option<String> = tx.query_row(
@@ -698,7 +694,7 @@ impl WorkDb {
                 }
             }
             tx.commit()?;
-            return Ok(applied_ref);
+            return Ok((applied_ref, false));
         }
 
         let stale_head = input.gate_outcome == REVIEW_GATE_OUTCOME_STALE_HEAD;
@@ -811,7 +807,7 @@ impl WorkDb {
             task_id: batch.cycle_root_id.clone(),
         });
         commit_and_publish(tx, pending, self.event_bus())?;
-        Ok(remediating_task_id.is_some().then_some(applied_ref))
+        Ok((remediating_task_id.is_some().then_some(applied_ref), true))
     }
 
     /// Undecided review verdicts, oldest first, so they apply in the order
