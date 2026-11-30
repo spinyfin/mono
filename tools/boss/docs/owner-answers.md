@@ -103,6 +103,19 @@ Those premises are re-checked whenever rows are deleted or change status, `block
 
 Cards whose premises still hold stay open: unrelated row edits, unreferenced sibling revisions, polls that report the same head and check state, and background CI completions on non-CI product questions leave the card untouched.
 
+## Withdrawing cards whose premise no longer holds
+
+When a progression run (or the escalation ladder) raises a question, the engine records the facts the question was computed from in `metadata` under `operator_question.premises.<question-id>`:
+
+- **Referenced rows** (`referenced_rows`): every neighbour row named by `--on-answer`, a link-prerequisite target, or the question's text, options, and explanation, together with its status and whether it was deleted when the question was asked.
+- **Blocking edges** (`blocking_edges`): `blocks` edges gating the item itself or touching a referenced row.
+- **Pull-request facts** (`pr`): the chain root's `pr_head_sha`, plus `ci_required_state` when the question was raised from a CI-related stuck state or CI-fix revision, and `pr_mergeable_state` when raised from a conflict state or conflict revision.
+- **Pre-question state** (`prior_state`): the item's state before `awaiting_operator_answer` parked it.
+
+Those premises are re-checked whenever rows are deleted or change status, `blocks` edges are added or removed, or the merge poller (or a `pr status --refresh` probe) observes new pull-request state. When any recorded premise no longer holds, the engine withdraws the card immediately (`status = 'withdrawn'`) with a specific `withdrawn_reason` (for example `withdrawn: the row it asked about (<id>) was deleted`, `withdrawn: blocking edge <dependent> -> <prerequisite> was removed`, or `withdrawn: pull request head moved (<old> -> <new>)`) and restores the item's pre-question state (`in_review` for an open PR owner) without waiting for the owner.
+
+Cards whose premises still hold stay open: unrelated row edits, unreferenced sibling revisions, polls that report the same head and check state, and background CI completions on non-CI product questions leave the card untouched.
+
 ## Moot CI-fix attempts
 
 A CI-fix revision is created by a `ci_remediations` attempt, and the two are meant to end together. When the revision never gets a worker (its run was cancelled, it was left with automatic start off), the attempt stays `pending` with nothing to finish it, and:
