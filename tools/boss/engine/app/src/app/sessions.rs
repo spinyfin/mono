@@ -328,6 +328,7 @@ pub(super) async fn request_coordinator_attachment(
                 tmux_program,
                 tmux_socket_path,
                 coordinator_update_available_version: coordinator_update_available_version.clone(),
+                backend: boss_protocol::CoordinatorBackend::Terminal,
             }),
             Duration::from_secs(5),
         )

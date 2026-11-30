@@ -73,7 +73,13 @@ enum EngineAttachResult: Sendable {
     case failure(EngineSpawnError)
 }
 
-struct EngineCoordinatorAttachRequest: Sendable {
+/// Mirrors `boss_protocol::CoordinatorBackend` on the wire.
+enum CoordinatorBackend: String, Sendable, Equatable {
+    case terminal
+    case chat
+}
+
+struct EngineCoordinatorAttachRequest: Sendable, Equatable {
     let sessionName: String
     let spawnToken: String
     let model: String
@@ -85,6 +91,27 @@ struct EngineCoordinatorAttachRequest: Sendable {
     /// with. `nil` means "nothing to show" — never render an "up to date"
     /// state from its absence.
     let newerInstalledClaudeVersion: String?
+    /// Which backend serves the coordinator session inside its tmux pane.
+    /// Defaults to `.terminal` when omitted by an older engine.
+    let backend: CoordinatorBackend
+
+    init(
+        sessionName: String,
+        spawnToken: String,
+        model: String,
+        tmuxProgram: String,
+        tmuxSocketPath: String,
+        newerInstalledClaudeVersion: String?,
+        backend: CoordinatorBackend = .terminal
+    ) {
+        self.sessionName = sessionName
+        self.spawnToken = spawnToken
+        self.model = model
+        self.tmuxProgram = tmuxProgram
+        self.tmuxSocketPath = tmuxSocketPath
+        self.newerInstalledClaudeVersion = newerInstalledClaudeVersion
+        self.backend = backend
+    }
 }
 
 enum EngineCoordinatorAttachResult: Sendable {

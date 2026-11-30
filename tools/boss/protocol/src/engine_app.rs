@@ -84,6 +84,36 @@ pub struct AttachWorkerPaneInput {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AttachWorkerPaneResult {}
 
+/// Which backend serves the coordinator session inside its tmux pane.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordinatorBackend {
+    /// Interactive Claude Code running in the tmux pane, rendered by a
+    /// terminal viewer in the app.
+    #[default]
+    Terminal,
+    /// `boss-agent-host` and an ACP adapter running in the tmux pane, driven
+    /// by the engine's `coordinator_chat` RPC and `coordinator.chat` topic.
+    Chat,
+}
+
+impl CoordinatorBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Terminal => "terminal",
+            Self::Chat => "chat",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "terminal" => Some(Self::Terminal),
+            "chat" => Some(Self::Chat),
+            _ => None,
+        }
+    }
+}
+
 /// Engine asks the app to attach its single Boss-pane surface to the durable
 /// coordinator tmux session. The engine owns session creation and restart;
 /// the app receives only the verified session identity needed to render it.
@@ -104,6 +134,11 @@ pub struct AttachCoordinatorPaneInput {
     /// distinguish those and must never render an "up to date" state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinator_update_available_version: Option<String>,
+    /// Which backend runs inside the coordinator pane. Defaults to
+    /// [`CoordinatorBackend::Terminal`] when omitted by an older engine.
+    #[serde(default)]
+    #[builder(default)]
+    pub backend: CoordinatorBackend,
 }
 
 /// App's reply when its Boss pane is attached to the coordinator session.
@@ -443,9 +478,11 @@ mod tests {
             tmux_program: "/opt/homebrew/bin/tmux".into(),
             tmux_socket_path: "/state/boss/tmux.sock".into(),
             coordinator_update_available_version: None,
+            backend: CoordinatorBackend::Terminal,
         });
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains("attach_coordinator_pane"));
+        assert!(json.contains("\"backend\":\"terminal\""));
         assert!(
             !json.contains("coordinator_update_available_version"),
             "None must be omitted, not serialized as null: {json}"
@@ -470,10 +507,65 @@ mod tests {
             tmux_program: "/opt/homebrew/bin/tmux".into(),
             tmux_socket_path: "/state/boss/tmux.sock".into(),
             coordinator_update_available_version: Some("2.2.0".into()),
+            backend: CoordinatorBackend::Chat,
         });
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains("\"coordinator_update_available_version\":\"2.2.0\""));
+        assert!(json.contains("\"backend\":\"chat\""));
         assert_eq!(serde_json::from_str::<EngineToAppRequest>(&json).unwrap(), request);
+    }
+
+    #[test]
+    fn coordinator_attach_omitted_backend_defaults_to_terminal() {
+        let legacy_json = r#"{
+            "kind": "attach_coordinator_pane",
+            "session_name": "boss-coordinator",
+            "spawn_token": "opaque-token",
+            "model": "opus",
+            "tmux_program": "/opt/homebrew/bin/tmux",
+            "tmux_socket_path": "/state/boss/tmux.sock"
+        }"#;
+        let parsed: EngineToAppRequest = serde_json::from_str(legacy_json).unwrap();
+        match parsed {
+            EngineToAppRequest::AttachCoordinatorPane(input) => {
+                assert_eq!(input.backend, CoordinatorBackend::Terminal);
+            }
+            other => panic!("expected AttachCoordinatorPane, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn coordinator_attach_rejects_unknown_backend_values() {
+        for invalid in [r#""unknown""#, r#""""#, "null", "42"] {
+            let json = format!(
+                r#"{{
+                    "kind": "attach_coordinator_pane",
+                    "session_name": "boss-coordinator",
+                    "spawn_token": "opaque-token",
+                    "model": "opus",
+                    "tmux_program": "/opt/homebrew/bin/tmux",
+                    "tmux_socket_path": "/state/boss/tmux.sock",
+                    "backend": {invalid}
+                }}"#
+            );
+            assert!(
+                serde_json::from_str::<EngineToAppRequest>(&json).is_err(),
+                "expected invalid backend {invalid} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn coordinator_backend_as_str_and_parse_round_trip() {
+        assert_eq!(CoordinatorBackend::Terminal.as_str(), "terminal");
+        assert_eq!(CoordinatorBackend::Chat.as_str(), "chat");
+        assert_eq!(
+            CoordinatorBackend::parse("terminal"),
+            Some(CoordinatorBackend::Terminal)
+        );
+        assert_eq!(CoordinatorBackend::parse("chat"), Some(CoordinatorBackend::Chat));
+        assert_eq!(CoordinatorBackend::parse("unknown"), None);
+        assert_eq!(CoordinatorBackend::parse(""), None);
     }
 
     #[test]
