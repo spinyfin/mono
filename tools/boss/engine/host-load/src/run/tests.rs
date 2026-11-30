@@ -102,3 +102,42 @@ async fn each_tick_observes_and_persists_a_sample_and_prunes_at_startup() {
     assert_eq!(prunes.len(), 1);
     assert_eq!(prunes[0], samples[0].ts_ms - 7 * 24 * 60 * 60 * 1000);
 }
+
+#[derive(Default)]
+struct FailingInsertStore {
+    inserts: Mutex<usize>,
+    prunes: Mutex<Vec<i64>>,
+}
+
+impl SampleStore for FailingInsertStore {
+    fn insert_host_load_sample(&self, _sample: &HostSample) -> Result<()> {
+        *self.inserts.lock().unwrap() += 1;
+        anyhow::bail!("disk full");
+    }
+    fn prune_host_load_samples(&self, older_than_ms: i64) -> Result<usize> {
+        self.prunes.lock().unwrap().push(older_than_ms);
+        Ok(0)
+    }
+}
+
+#[tokio::test]
+async fn prune_runs_on_the_first_tick_even_when_insert_fails() {
+    let store = Arc::new(FailingInsertStore::default());
+    let observer: SampleObserver = Arc::new(|_: &HostSample| {});
+    let config = LoopConfig {
+        interval: Duration::from_millis(20),
+        retention: Duration::from_secs(7 * 24 * 60 * 60),
+    };
+    let handle = spawn_sampler(ZeroProbe, store.clone(), observer, config);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while store.prunes.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("prune within 10s despite insert failure");
+    handle.abort();
+
+    assert!(*store.inserts.lock().unwrap() >= 1, "insert was still attempted");
+    assert_eq!(store.prunes.lock().unwrap().len(), 1);
+}

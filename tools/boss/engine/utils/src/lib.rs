@@ -9,6 +9,7 @@
 pub mod duration;
 pub mod env_parse;
 pub mod epoch_time;
+pub mod format_local;
 pub mod heap_future;
 pub mod host;
 pub mod iso8601;

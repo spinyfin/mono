@@ -28,13 +28,11 @@
 use serde::{Deserialize, Serialize};
 
 mod darwin;
-mod local_time;
 mod probe;
 mod run;
 mod sampler;
 
 pub use darwin::platform_probe;
-pub use local_time::format_local_ms;
 pub use probe::{CpuTicks, ErrorSource, HostProbe, ProbeError, SwapReading, VmReading};
 pub use run::{
     DEFAULT_INTERVAL_SECONDS, DEFAULT_RETENTION_DAYS, LoopConfig, MIN_INTERVAL_SECONDS, MIN_RETENTION_DAYS,

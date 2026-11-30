@@ -53,20 +53,24 @@ fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-/// Spawn the sampler on the current tokio runtime.
+/// Spawn the sampler on the current tokio runtime, owned by the engine
+/// task scope when one is active (`boss_task_scope::spawn` falls back to
+/// `tokio::spawn` outside a scope, so standalone tests are unchanged).
 ///
 /// The syscalls run inline (microseconds); only the database write goes
 /// through `spawn_blocking`, so a contended shared connection can never
 /// stall a runtime worker. The first tick fires immediately, recording a
 /// sample with no CPU percentages (there is no previous reading yet) and
-/// pruning anything past retention.
+/// pruning anything past retention. Insert and prune are independent: a
+/// failed insert still runs a scheduled prune, and each failure is logged
+/// on its own.
 pub fn spawn_sampler(
     probe: impl HostProbe + 'static,
     store: Arc<dyn SampleStore>,
     observer: SampleObserver,
     config: LoopConfig,
 ) -> JoinHandle<()> {
-    tokio::spawn(async move {
+    boss_task_scope::spawn(async move {
         let mut sampler = HostSampler::new(probe);
         let mut ticker = tokio::time::interval(config.interval);
         // After a stall (machine sleep) one fresh sample is wanted, not a
@@ -76,7 +80,8 @@ pub fn spawn_sampler(
             .unwrap_or(u64::MAX)
             .max(1);
         let mut tick: u64 = 0;
-        let mut store_failing = false;
+        let mut insert_failing = false;
+        let mut prune_failing = false;
         loop {
             ticker.tick().await;
             let sample = sampler.sample(now_ms());
@@ -88,21 +93,33 @@ pub fn spawn_sampler(
             tick += 1;
 
             let store = store.clone();
-            let outcome = tokio::task::spawn_blocking(move || -> Result<()> {
-                store.insert_host_load_sample(&sample)?;
-                if let Some(cutoff) = prune_before {
-                    store.prune_host_load_samples(cutoff)?;
-                }
-                Ok(())
+            let outcome = tokio::task::spawn_blocking(move || {
+                let insert = store.insert_host_load_sample(&sample);
+                let prune = prune_before.map(|cutoff| store.prune_host_load_samples(cutoff));
+                (insert, prune)
             })
             .await;
             match outcome {
-                Ok(Ok(())) => store_failing = false,
-                Ok(Err(err)) => {
-                    if !store_failing {
-                        tracing::warn!(?err, "host_load: persisting sample failed; will keep trying");
+                Ok((insert, prune)) => {
+                    match insert {
+                        Ok(()) => insert_failing = false,
+                        Err(err) => {
+                            if !insert_failing {
+                                tracing::warn!(?err, "host_load: persisting sample failed; will keep trying");
+                            }
+                            insert_failing = true;
+                        }
                     }
-                    store_failing = true;
+                    match prune {
+                        Some(Ok(_)) => prune_failing = false,
+                        Some(Err(err)) => {
+                            if !prune_failing {
+                                tracing::warn!(?err, "host_load: pruning samples failed; will keep trying");
+                            }
+                            prune_failing = true;
+                        }
+                        None => {}
+                    }
                 }
                 Err(join_err) => tracing::warn!(?join_err, "host_load: persist task did not complete"),
             }

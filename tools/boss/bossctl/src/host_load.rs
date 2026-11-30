@@ -9,7 +9,8 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use boss_engine::host_load::{HostSample, format_local_ms};
+use boss_engine::host_load::HostSample;
+use boss_engine_utils::format_local::format_local_ms;
 
 /// Rows printed in text mode before the series is thinned. `--json`
 /// always returns every sample.
