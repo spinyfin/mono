@@ -1,10 +1,17 @@
 #!/usr/bin/env bash
 # boss-release.sh — post-merge release step.
 #
-# Loads shake credentials, stubs GhosttyKit, builds an opt Boss.app zip, and
-# delegates version resolution, tagging, notes, draft creation, asset upload,
-# checksum verification, and publish to //tools/release. The GitHub Release
-# stays a draft until the zip and its .sha256 sidecar verify.
+# Loads shake credentials, stubs GhosttyKit, builds an opt Boss.app zip, signs
+# and notarizes the app in it, and delegates version resolution, tagging,
+# notes, draft creation, asset upload, checksum verification, and publish to
+# //tools/release. The GitHub Release stays a draft until the zip and its
+# .sha256 sidecar verify.
+#
+# The uploaded Boss.app is signed with a Developer ID Application certificate
+# under the hardened runtime, notarized and stapled by
+# tools/boss/installer/sign-boss-app.sh. There is no ad-hoc or unsigned
+# fallback: a host without the signing identity or the notary credentials
+# fails this step before a tag is pushed or a draft release is created.
 #
 # Asset name Boss-1.0.N.zip and tag scheme boss-v1.0.N are unchanged.
 #
@@ -14,8 +21,9 @@
 #   1. Env var already set (Pipeline Settings → Environment Variables).
 #   2. Buildkite native secrets store via `buildkite-agent secret get`.
 #
-# See tools/boss/docs/buildkite-release-setup.md and
-# tools/boss/docs/buildkite-shake-secrets-setup.md.
+# See tools/boss/docs/buildkite-release-setup.md,
+# tools/boss/docs/buildkite-shake-secrets-setup.md and
+# tools/boss/docs/boss-app-signing.md.
 set -euo pipefail
 
 # Cheap already-tagged skip. ci-env.sh installs bin/release via repobin, which
@@ -123,6 +131,37 @@ fi
 
 echo "[boss-release] credentials loaded (APP_ID=[REDACTED])"
 
+# ── signing identity and notary credentials ──────────────────────────────────
+# tools/boss/docs/boss-app-signing.md says what each setting is. A setting
+# with no value is unset rather than exported empty, so sign-boss-app.sh sees
+# an optional setting that is not configured as absent. None of the values is
+# echoed here.
+for _name in \
+  BOSS_DEVELOPER_ID_APPLICATION BOSS_DEVELOPER_TEAM_ID \
+  BOSS_CODESIGN_KEYCHAIN BOSS_CODESIGN_KEYCHAIN_PASSWORD \
+  AC_KEYCHAIN_PROFILE \
+  APP_STORE_CONNECT_KEY_ID APP_STORE_CONNECT_ISSUER_ID \
+  APP_STORE_CONNECT_PRIVATE_KEY; do
+  _value="$(_read_secret "${_name}")"
+  if [[ -n "${_value}" ]]; then
+    export "${_name}=${_value}"
+  else
+    unset "${_name}"
+  fi
+done
+unset _name _value
+
+# This runs before `prepare` on purpose. `prepare` pushes the tag and creates
+# the draft release, and a scheduled run does not resume a draft, so a host
+# that cannot sign or cannot reach Apple's notary service has to stop here,
+# with nothing published and nothing to clean up. The check proves the
+# certificate is a Developer ID Application certificate of the configured
+# team, that its private key can be used without a prompt, and that the notary
+# credentials are accepted. It signs nothing that ships.
+SIGN_TOOL="tools/boss/installer/sign-boss-app.sh"
+log "[boss-release] checking the signing identity and notary credentials"
+"${SIGN_TOOL}" preflight --notary
+
 # prepare: skip/idempotency, next boss-v1.0.N, tag HEAD, draft GitHub Release.
 # Prints the tag on stdout, or nothing when this run is a no-op (exit 0).
 # The tag is pushed before the build so workspace-status.sh can
@@ -168,8 +207,8 @@ tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh
 # not resume a draft, so a failed build here needs a manual run to finish the
 # release. It does not cover an action that runs and fails.
 #
-# This is plain `bazel build`, not bazel_verify_only: the zip is uploaded
-# below, so it has to be downloaded to the agent.
+# This is plain `bazel build`, not bazel_verify_only: the zip is signed on
+# this agent and uploaded below, so it has to be downloaded to the agent.
 BUILD_FLAGS=(
   --config=release
   -c opt
@@ -198,40 +237,72 @@ echo "[boss-release] Boss.zip: ${ZIP_PATH}"
 # ── verify stamped version in Boss.zip ───────────────────────────────────────
 # Release correctness depends on --config=release flipping the stamp_flag select
 # so Boss.app's Info.plist and bundled binaries embed the tag-derived version
-# instead of the unstamped 0.0.0-dev placeholder. Verify the zip before upload.
-log "[boss-release] verifying stamped version in Boss.zip"
+# instead of the unstamped 0.0.0-dev placeholder. The build output is checked
+# before it is sent to the notary service, and the signed zip is checked again
+# before upload, because that one is the file people download.
 EXPECTED_VERSION="${TAG#boss-v}"
-VERIFY_DIR=$(mktemp -d)
-(
-  # Subshell keeps this cleanup trap isolated from ci-env.sh's outer EXIT trap.
-  trap 'rm -rf "${VERIFY_DIR}"' EXIT
-  unzip -q "${ZIP_PATH}" -d "${VERIFY_DIR}"
 
-  APP_PLIST="${VERIFY_DIR}/Boss.app/Contents/Info.plist"
-  [[ -f "${APP_PLIST}" ]] || die "Boss.app/Contents/Info.plist missing from ${ZIP_PATH}"
+# verify_release_zip <zip>: the zip holds a Boss.app whose Info.plist and
+# bundled command line tools report EXPECTED_VERSION.
+verify_release_zip() {
+  local zip="$1" verify_dir
+  # An explicit template, because a bare `mktemp -d` on macOS ignores TMPDIR.
+  verify_dir=$(mktemp -d "${TMPDIR:-/tmp}/boss-release-verify.XXXXXX")
+  (
+    # Subshell keeps this cleanup trap isolated from ci-env.sh's outer EXIT trap.
+    trap 'rm -rf "${verify_dir}"' EXIT
+    unzip -q "${zip}" -d "${verify_dir}"
 
-  for key in CFBundleShortVersionString CFBundleVersion BossFullVersion; do
-    actual=$(plutil -extract "${key}" raw -o - "${APP_PLIST}" 2>/dev/null || true)
-    if [[ "${actual}" != "${EXPECTED_VERSION}" ]] || [[ "${actual}" == *-dev-* ]]; then
-      die "Version mismatch in ${APP_PLIST} for ${key}: got '${actual}', expected '${EXPECTED_VERSION}' (no -dev-)"
+    APP_PLIST="${verify_dir}/Boss.app/Contents/Info.plist"
+    [[ -f "${APP_PLIST}" ]] || die "Boss.app/Contents/Info.plist missing from ${zip}"
+
+    for key in CFBundleShortVersionString CFBundleVersion BossFullVersion; do
+      actual=$(plutil -extract "${key}" raw -o - "${APP_PLIST}" 2>/dev/null || true)
+      if [[ "${actual}" != "${EXPECTED_VERSION}" ]] || [[ "${actual}" == *-dev-* ]]; then
+        die "Version mismatch in ${APP_PLIST} for ${key}: got '${actual}', expected '${EXPECTED_VERSION}' (no -dev-)"
+      fi
+    done
+
+    actual_boss_ver=$("${verify_dir}/Boss.app/Contents/Resources/bin/boss" --version)
+    if [[ "${actual_boss_ver}" != "boss ${EXPECTED_VERSION}" ]]; then
+      die "Version mismatch for bundled boss --version: got '${actual_boss_ver}', expected 'boss ${EXPECTED_VERSION}'"
     fi
-  done
 
-  actual_boss_ver=$("${VERIFY_DIR}/Boss.app/Contents/Resources/bin/boss" --version)
-  if [[ "${actual_boss_ver}" != "boss ${EXPECTED_VERSION}" ]]; then
-    die "Version mismatch for bundled boss --version: got '${actual_boss_ver}', expected 'boss ${EXPECTED_VERSION}'"
-  fi
+    actual_bossctl_ver=$("${verify_dir}/Boss.app/Contents/Resources/bin/bossctl" --version)
+    if [[ "${actual_bossctl_ver}" != "bossctl ${EXPECTED_VERSION}" ]]; then
+      die "Version mismatch for bundled bossctl --version: got '${actual_bossctl_ver}', expected 'bossctl ${EXPECTED_VERSION}'"
+    fi
+  )
+}
 
-  actual_bossctl_ver=$("${VERIFY_DIR}/Boss.app/Contents/Resources/bin/bossctl" --version)
-  if [[ "${actual_bossctl_ver}" != "bossctl ${EXPECTED_VERSION}" ]]; then
-    die "Version mismatch for bundled bossctl --version: got '${actual_bossctl_ver}', expected 'bossctl ${EXPECTED_VERSION}'"
-  fi
-)
+log "[boss-release] verifying stamped version in Boss.zip"
+verify_release_zip "${ZIP_PATH}"
 echo "[boss-release] verified version ${EXPECTED_VERSION} in Info.plist, boss, and bossctl"
+
+# ── sign, notarize and staple ────────────────────────────────────────────────
+# The zip bazel built holds an ad-hoc signed app, whose identity is a hash of
+# its contents and so changes with every build. sign-boss-app.sh signs every
+# Mach-O in it and then the bundle with the Developer ID Application identity,
+# has Apple notarize it, staples the ticket, and writes the zip only after
+# `codesign --verify --deep --strict` and Gatekeeper accept the app extracted
+# from that zip. A failure anywhere in it fails this step: the build output is
+# never uploaded in its place.
+SIGNED_DIR="$(mktemp -d "${TMPDIR:-/tmp}/boss-release-signed.XXXXXX")"
+# Expand the path now, as the EXIT handler runs it later as a string.
+ci_set_exit_trap "rm -rf -- $(printf '%q' "${SIGNED_DIR}")"
+SIGNED_ZIP="${SIGNED_DIR}/Boss.zip"
+
+log "[boss-release] signing and notarizing Boss.app"
+"${SIGN_TOOL}" release-zip "${ZIP_PATH}" "${SIGNED_ZIP}"
+[[ -f "${SIGNED_ZIP}" ]] || die "sign-boss-app.sh reported success but wrote no zip at ${SIGNED_ZIP}"
+
+log "[boss-release] verifying stamped version in the signed Boss.zip"
+verify_release_zip "${SIGNED_ZIP}"
+echo "[boss-release] verified version ${EXPECTED_VERSION} in the signed, notarized Boss.zip"
 
 log "[boss-release] uploading Boss-{version}.zip"
 bin/release upload --config "${CONFIG}" --tag "${TAG}" \
-  --asset "Boss-{version}.zip=${ZIP_PATH}"
+  --asset "Boss-{version}.zip=${SIGNED_ZIP}"
 
 log "[boss-release] publishing ${TAG}"
 bin/release publish --config "${CONFIG}" --tag "${TAG}"

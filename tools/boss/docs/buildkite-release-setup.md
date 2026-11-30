@@ -2,12 +2,15 @@
 
 This document is the operator checklist for the **Boss release step** — the `boss-release` step in the existing `mono` pipeline that builds `Boss.app` and publishes it as `Boss-1.0.N.zip` on a GitHub Release of `spinyfin/mono` tagged `boss-v1.0.N`. Unlike checkleft, Boss is **not** a separately registered pipeline: it is one step inside [`.buildkite/pipeline.yml`](../../../.buildkite/pipeline.yml), gated on `main` and on the three PR steps going green.
 
-Version resolution, skip/idempotency, notes, the draft GitHub Release, the `.sha256` sidecar, verification, and publish are owned by the shared `//tools/release` tool. This step keeps only what is unique to Boss: loading `BOSS_SHAKE_*` compile secrets, the GhosttyKit stub, `bazel build --config=release -c opt --define=...`, and `.zip` `cquery` discovery.
+Version resolution, skip/idempotency, notes, the draft GitHub Release, the `.sha256` sidecar, verification, and publish are owned by the shared `//tools/release` tool. This step keeps only what is unique to Boss: loading `BOSS_SHAKE_*` compile secrets, the GhosttyKit stub, `bazel build --config=release -c opt --define=...`, `.zip` `cquery` discovery, and signing and notarizing the app before it is uploaded.
 
 The pipeline also needs the shake credentials (for embedding GitHub App credentials into the release binary). Those are documented separately in [`buildkite-shake-secrets-setup.md`](buildkite-shake-secrets-setup.md).
 
+The published app is signed with a Developer ID Application certificate, notarized and stapled. What that needs on the release agent, how the step does it, and how to rotate the certificate are in [`boss-app-signing.md`](boss-app-signing.md).
+
 - Pipeline step: [`.buildkite/pipeline.yml`](../../../.buildkite/pipeline.yml) (`boss-release`, lines 39–53)
 - Release script: [`.buildkite/steps/boss-release.sh`](../../../.buildkite/steps/boss-release.sh)
+- Signer: [`../installer/sign-boss-app.sh`](../installer/sign-boss-app.sh)
 - Product record: [`../release.toml`](../release.toml)
 - Shared tool: [`../../release/`](../../release/) (invoked as `bin/release` via [REPOBIN.toml](../../../REPOBIN.toml))
 
@@ -37,7 +40,7 @@ Inside mono the tool is always **built from source** and never consumed as a pre
 The script makes three calls in one Buildkite step — the tool does not care that they are not three jobs:
 
 1. `release prepare` — skip or proceed, compute `boss-v1.0.N`, tag HEAD, generate notes, create the GitHub Release as a **draft**, print the tag.
-2. `release upload` — stage `Boss-1.0.N.zip` plus `Boss-1.0.N.zip.sha256`, upload with `--clobber`.
+2. `release upload` — stage `Boss-1.0.N.zip` plus `Boss-1.0.N.zip.sha256`, upload with `--clobber`. The zip handed to it is the signed, notarized one `sign-boss-app.sh` wrote, never the zip Bazel built.
 3. `release publish` — re-download the zip and sidecar from GitHub, re-hash, then flip the draft to published.
 
 A published release now means "the zip is present and checksum-correct". The previous published-first ordering could advertise a resolvable-but-assetless tag (`boss-v1.0.21`); draft-then-publish closes that. Anything polling for the newest _published_ release will see it appear at the end of the step rather than at tag-creation time. The auto-update design already skips assetless releases, so the change is strictly an improvement.
@@ -48,7 +51,7 @@ The asset name `Boss-1.0.N.zip` and the `boss-v1.0.N` tag scheme are unchanged, 
 
 ## One-time setup
 
-The `boss-release` step is already registered as part of the `mono` pipeline. The remaining operator setup is the hourly schedule, the `boss release` CLI token, and the shake secrets.
+The `boss-release` step is already registered as part of the `mono` pipeline. The remaining operator setup is the hourly schedule, the `boss release` CLI token, the shake secrets, and the signing identity and notary credentials.
 
 ### 1. Configure the hourly cron schedule in Buildkite
 
@@ -64,7 +67,7 @@ This is a one-time setup in the Buildkite web UI.
    - **Commit:** `HEAD`
 4. Click **Create Schedule**.
 
-The schedule fires every hour. If HEAD is already the latest published `boss-v1.0.N` commit, the step logs `release skipped: HEAD is already …` and exits 0 before building the release tool. A HEAD pinned to an older published `boss-v*` tag, or a draft, falls through to `release prepare`. If HEAD is untagged and no Boss-affecting files have changed since the last published `boss-v*` tag, `release prepare` logs `release skipped: ...` and the step exits 0 without creating a release.
+The schedule fires every hour. If HEAD is already the latest published `boss-v1.0.N` commit, the step logs `release skipped: HEAD is already …` and exits 0 before building the release tool. A HEAD pinned to an older published `boss-v*` tag, or a draft, falls through to `release prepare`. Every run that gets past that first skip checks the signing identity and the notary credentials before `release prepare`, so an agent that cannot sign or notarize fails here, with nothing tagged and nothing built, even on a run that would have had nothing to release. If HEAD is untagged and no Boss-affecting files have changed since the last published `boss-v*` tag, `release prepare` logs `release skipped: ...` and the step exits 0 without creating a release.
 
 ### 2. Provision `BK_API_TOKEN` for `boss release`
 
@@ -101,6 +104,10 @@ No release token is needed. The tool pushes the tag with `git push origin` and c
 
 No branch-protection bypass is involved: the release only pushes a **tag** (which protected branches permit) and never a commit to `main`.
 
+### 5. Signing identity and notary credentials
+
+Required. The step refuses to release without a Developer ID Application identity it can sign with and notary credentials Apple accepts; there is no ad-hoc or unsigned fallback. Follow "One-time setup on the release agent" in [`boss-app-signing.md`](boss-app-signing.md): install the certificate where the agent user can use it, provide `BOSS_DEVELOPER_ID_APPLICATION`, `BOSS_DEVELOPER_TEAM_ID` and the notary credentials, and confirm with `tools/boss/installer/sign-boss-app.sh preflight --notary`.
+
 ---
 
 ## Triggering a release manually
@@ -136,8 +143,8 @@ Because `BUILDKITE_SOURCE` will be `ui`/`api`, change-detection is skipped and a
 ## Verifying the setup
 
 1. Trigger a manual build (above) and open the build URL.
-2. `release prepare` should compute the next `boss-v1.0.N`, push the tag, and create the GitHub Release as a **draft**.
-3. The same step then builds `Boss.app`, uploads `Boss-1.0.N.zip` and `Boss-1.0.N.zip.sha256` to that draft, re-downloads them, verifies the checksum, and flips the release from draft to published.
+2. The step first logs `signing identity ok: …` and `notary credentials ok (…)`. `release prepare` should then compute the next `boss-v1.0.N`, push the tag, and create the GitHub Release as a **draft**.
+3. The same step then builds `Boss.app`, signs every binary in it and the bundle, has Apple notarize it, staples the ticket, uploads `Boss-1.0.N.zip` and `Boss-1.0.N.zip.sha256` to that draft, re-downloads them, verifies the checksum, and flips the release from draft to published. The log lists the designated requirement of each signed object and ends the signing section with `notarized, stapled and accepted by Gatekeeper: …`.
 4. Confirm the release and its assets:
 
 ```sh
@@ -146,7 +153,7 @@ gh release view boss-v1.0.N --repo spinyfin/mono
 
 Expected assets:
 
-- `Boss-1.0.N.zip` — **required**; the name UpdateChecker resolves by exact string
+- `Boss-1.0.N.zip` — **required**; the name UpdateChecker resolves by exact string. The app in it is Developer ID signed, notarized and stapled; [`boss-app-signing.md`](boss-app-signing.md) lists the `codesign` and `spctl` commands that check it
 - `Boss-1.0.N.zip.sha256` — **required**; `sha256sum -c` sidecar written by `release upload`
 
 A missing or checksum-mismatched required asset fails `release publish` and leaves the release as an unpublished draft.
@@ -161,18 +168,19 @@ release skipped: no release-affecting changes since boss-v1.0.N
 
 ## Recovering from a partial release
 
-`prepare` creates the tag and the GitHub Release as a **draft** before the zip is built, then `upload` attaches the zip and sidecar, and `publish` verifies + publishes at the end. If the build, upload, or publish fails, the release is left as a draft — never published — with whatever assets did upload still attached. To recover:
+`prepare` creates the tag and the GitHub Release as a **draft** before the zip is built, then `upload` attaches the zip and sidecar, and `publish` verifies + publishes at the end. If the build, signing, notarization, upload, or publish fails, the release is left as a draft — never published — with whatever assets did upload still attached. To recover:
 
 - **Re-run the failed `boss-release` job** (`bk job retry <job-id>`). A manual re-trigger of the whole `mono` pipeline on the same commit also works: because the stranded release is still a draft (`isDraft == true`), the cheap already-published skip does not fire, `prepare` re-adopts the existing draft/tag instead of computing a new version, and `upload` uses `--clobber`. Once a release is published (`isDraft == false`) and it is the latest published `boss-v*` family release, any trigger (scheduled or manual) whose `HEAD` is that commit exits 0 before `prepare` unless `RELEASE_RESUME_DRAFT=1` is set. A HEAD pinned to an older published `boss-v*` tag does not take that skip — `prepare` still runs, so a UI/API trigger can cut a new release from that commit. A **scheduled (cron)** trigger that reaches `prepare` on a drafted `HEAD` refuses to auto-resume the stranded draft unless `RELEASE_RESUME_DRAFT=1` is set — see "Abandoning a draft release" below — to avoid silently retrying a stuck release forever.
-- **Or upload manually** from a macOS agent checked out at the tag, after building the zip with the same `-c opt --define=BOSS_SHAKE_*` flags, then:
+- **Or upload manually** from a macOS agent checked out at the tag, after building the zip with the same `-c opt --define=BOSS_SHAKE_*` flags. Sign and notarize it first, with the signing settings from [`boss-app-signing.md`](boss-app-signing.md) exported; never upload the zip Bazel built:
 
   ```sh
+  tools/boss/installer/sign-boss-app.sh release-zip <path-to-built-zip> <path-to-signed-zip>
   bin/release upload --config tools/boss/release.toml --tag boss-v1.0.N \
-    --asset "Boss-1.0.N.zip=<path-to-zip>"
+    --asset "Boss-1.0.N.zip=<path-to-signed-zip>"
   bin/release publish --config tools/boss/release.toml --tag boss-v1.0.N
   ```
 
-(If `prepare` itself fails before the Release is created, the tool deletes any tag it pushed, so a fresh run starts clean.)
+(If `prepare` itself fails before the Release is created, the tool deletes any tag it pushed, so a fresh run starts clean. A run that fails the signing identity or notary credentials check never reaches `prepare`, so it leaves nothing to recover.)
 
 ## Abandoning a draft release
 
@@ -191,7 +199,8 @@ A scheduled build that finds a draft for the current `HEAD` refuses to resume it
 
 - **Version:** `patch-counter` with literal `major_minor = "1.0"`. The next N is `highest published (or tagged) boss-v1.0.* + 1`, starting at `boss-v1.0.0` when none exist. The bump is never committed to `main`; it lives only in the tag and the GitHub Release. The release **commit** (`HEAD`) is tagged `boss-v1.0.N` _before_ Bazel runs, so `workspace-status.sh` can `git describe --exact-match` and stamp the binary with `1.0.N`.
 - **Build tool:** `bazel build --config=release -c opt --define=BOSS_SHAKE_*=... //tools/boss/app-macos:Boss`. `--config=release` turns on `--stamp` so the tag-derived version is compiled into `--version`, About, and the zip; check builds (`bazel-build-test`, `mac-app-build`, `checks`) stay unstamped and keep a constant `0.0.0-dev` placeholder. The `.zip` path is discovered with the same flag set via `cquery` (a different configuration would resolve the credential-free `fastbuild` zip left by `mac-app-build`). `BOSS_SHAKE_*` are compile inputs and never enter the shared tool.
-- **Structure:** one Buildkite step, three tool calls (`prepare` → build → `upload` → `publish`). The release is created as a **draft** and published only after the required zip and sidecar re-download and checksum-verify.
+- **Structure:** one Buildkite step: signing check → `prepare` → build → sign and notarize → `upload` → `publish`, of which `prepare`, `upload` and `publish` are the three calls of the shared tool. The release is created as a **draft** and published only after the required zip and sidecar re-download and checksum-verify.
+- **Signing:** `tools/boss/installer/sign-boss-app.sh` signs every Mach-O in the built app and then the bundle with the Developer ID Application identity under the hardened runtime, has Apple notarize it, staples the ticket, and writes the zip that is uploaded only after `codesign --verify --deep --strict` and Gatekeeper accept the app extracted from it. A missing identity or missing notary credentials fails the step; nothing falls back to the ad-hoc signature Bazel leaves on the build output. See [`boss-app-signing.md`](boss-app-signing.md).
 - **Loop prevention:** `pipeline.yml` only schedules the step on `main` + schedule/ui/api; the tool also refuses any other `BUILDKITE_SOURCE`; no commit is pushed to `main` (only a tag); and the idempotency guard no-ops any run whose `HEAD` is already the latest published release commit.
 
 ---
@@ -226,7 +235,9 @@ Moving the three `BOSS_SHAKE_*` values out of `boss_github`'s `rustc_env` into a
 ## Related
 
 - [`.buildkite/pipeline.yml`](../../../.buildkite/pipeline.yml) — `boss-release` step definition
-- [`.buildkite/steps/boss-release.sh`](../../../.buildkite/steps/boss-release.sh) — secrets, stub, build, cquery, then three `bin/release` calls
+- [`.buildkite/steps/boss-release.sh`](../../../.buildkite/steps/boss-release.sh) — secrets, signing check, stub, build, cquery, sign and notarize, and the three `bin/release` calls
+- [`boss-app-signing.md`](boss-app-signing.md) — Developer ID signing and notarization: why, agent setup, verification, certificate rotation
+- [`../installer/sign-boss-app.sh`](../installer/sign-boss-app.sh) — the signer the step runs
 - [`../release.toml`](../release.toml) — Boss's product record for `//tools/release`
 - [`../../release/`](../../release/) — shared prepare / upload / publish tool
 - [`buildkite-shake-secrets-setup.md`](buildkite-shake-secrets-setup.md) — shake credential setup (required for embedding GitHub App credentials into the release binary)

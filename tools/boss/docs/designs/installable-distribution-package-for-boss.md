@@ -103,6 +103,8 @@ Two distinct Apple Developer certs, both issued by Apple's CA:
 
 These are different certs with different purposes; productsign refuses an Application cert and codesign refuses an Installer cert. Both live in the developer's login keychain on whatever machine drives the release; CI is a future concern.
 
+The CI release step has since started signing the app in the published `Boss-1.0.N.zip` with the Developer ID Application certificate as well. Where that certificate lives on the release agent, and how it is rotated, is in [`../boss-app-signing.md`](../boss-app-signing.md).
+
 The release driver script reads the cert identity references from the developer's keychain by stable identifier; it does not hard-code names. The exact identifier scheme — whether SHA-1 hashes, friendly names, or labels — is part of the build-machine credential configuration tracked by chore `task_18af2b6ce51452e0_1c`.
 
 ### Entitlements
@@ -115,6 +117,8 @@ The .app and the engine both need the hardened runtime (notarization mandates it
 - The engine does **not** need `allow-jit` or `allow-unsigned-executable-memory` — it's a plain Rust binary with no JIT and no foreign dylibs.
 
 These go in two `Boss.entitlements` plist files (one for the .app, one for the engine), checked in at `tools/boss/installer/entitlements/`. Keeping them as files (not inline in BUILD.bazel) means a reviewer can read what we're asking Apple to trust us with without parsing Starlark.
+
+**As built.** The shipped set is empty. There is one file, `tools/boss/installer/entitlements/app.entitlements`, with no entries, applied to the app bundle; the bundled tools are signed with no entitlements. GhosttyKit is linked statically, so no separately signed library is loaded and `disable-library-validation` is not needed, and Ghostty's own notarized releases carry neither `allow-jit` nor `allow-unsigned-executable-memory`. Signing itself moved out of `release.sh` into `tools/boss/installer/sign-boss-app.sh`, which both the CI release step and `release.sh` run. The reasoning for each entitlement is in [`../boss-app-signing.md`](../boss-app-signing.md).
 
 ### Notarization
 
@@ -459,6 +463,8 @@ The day we want to call something "v1.0," we drop a `VERSION` file at the repo r
 `libghostty` is a Zig-built dynamic library that does its own GPU shader compilation via Metal. Apple's hardened-runtime defaults forbid runtime code generation and runtime-loaded executable memory. Whether notarization accepts the bundle with just `disable-library-validation`, or whether we additionally need `allow-jit` and/or `allow-unsigned-executable-memory`, can only be answered by an actual `notarytool submit` against an actual built bundle.
 
 **Resolution plan**: the implementation chore for `release.sh` runs the entire pipeline against a test Apple ID first (the user's personal Developer ID), iterating on the entitlements set until notarization returns `Accepted`. The final entitlements files are committed; the design accepts that the entitlements set may grow by one or two keys.
+
+**Status:** the entitlements file ships empty (see "Entitlements" above). Apple's verdict on it is checked by the signer on every release, and a rejection fails the release with Apple's log — see [`../boss-app-signing.md`](../boss-app-signing.md).
 
 ### Q-Risk-2 — Bazel + the Apple toolchain pin on the build machine
 

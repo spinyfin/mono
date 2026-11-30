@@ -12,9 +12,16 @@
 #   Dry-run — print all commands without executing anything beyond setup:
 #     bazel run //tools/boss/installer:release --config=release -- --dry-run
 #
-# Signing identity env vars (required unless identities can be auto-detected):
-#   BOSS_DEVELOPER_ID_APPLICATION  e.g. "Developer ID Application: Jane Doe (TEAMID)"
-#   BOSS_DEVELOPER_ID_INSTALLER    e.g. "Developer ID Installer: Jane Doe (TEAMID)"
+# Signing identity env vars:
+#   BOSS_DEVELOPER_ID_APPLICATION  required: the certificate's name, e.g.
+#                                  "Developer ID Application: Jane Doe (TEAMID)",
+#                                  or its SHA-1 hash. Never auto-detected, and
+#                                  there is no ad-hoc or unsigned fallback.
+#   BOSS_DEVELOPER_TEAM_ID         required: the 10-character id of the team
+#                                  that certificate must belong to.
+#   BOSS_DEVELOPER_ID_INSTALLER    e.g. "Developer ID Installer: Jane Doe (TEAMID)";
+#                                  auto-detected from the keychain when unset.
+#   BOSS_CODESIGN_KEYCHAIN         optional: see tools/boss/docs/boss-app-signing.md.
 #
 # Notarization env vars (required unless --skip-notary):
 #   AC_KEYCHAIN_PROFILE            keychain profile name stored via:
@@ -34,7 +41,10 @@
 # Implementation follows design doc Q2 "Order matters":
 #   1. codesign every Mach-O with Developer ID Application + hardened runtime
 #   2. codesign Boss.app bundle
-#   3. codesign --verify --deep --strict + spctl --assess (fail-fast)
+#   3. codesign --verify --deep --strict (fail-fast) + spctl --assess
+#      Steps 1-3 are sign-boss-app.sh, the signer the Buildkite release step
+#      also uses, so the .pkg and the release zip carry the same signature and
+#      the same designated requirement.
 #   4. pkgbuild → productbuild → productsign with Developer ID Installer
 #   5. xcrun notarytool submit --wait (unless --skip-notary)
 #   6. xcrun stapler staple (unless --skip-notary)
@@ -90,13 +100,14 @@ PKG_INSTALLER="tools/boss/installer"
 PAYLOAD_DIR="${WS}/${PKG_INSTALLER}/boss_pkg_payload"
 PKG_UNSIGNED_DIR="${WS}/${PKG_INSTALLER}/boss_pkg_unsigned"
 SCRIPTS_DIR="${WS}/${PKG_INSTALLER}/scripts"
+# sign-boss-app.sh reads the entitlements from the directory it sits in.
+SIGN_TOOL="${WS}/${PKG_INSTALLER}/sign-boss-app.sh"
 APP_ENTITLEMENTS="${WS}/${PKG_INSTALLER}/entitlements/app.entitlements"
-ENGINE_ENTITLEMENTS="${WS}/${PKG_INSTALLER}/entitlements/engine.entitlements"
 DISTRIBUTION_XML="${WS}/${PKG_INSTALLER}/distribution.xml"
 ENGINE_BINARY_NAME_FILE="${WS}/${PKG_INSTALLER}/engine_binary_name.txt"
 
 for path in "$PAYLOAD_DIR" "$PKG_UNSIGNED_DIR" "$SCRIPTS_DIR" \
-            "$APP_ENTITLEMENTS" "$ENGINE_ENTITLEMENTS" "$DISTRIBUTION_XML" \
+            "$SIGN_TOOL" "$APP_ENTITLEMENTS" "$DISTRIBUTION_XML" \
             "$ENGINE_BINARY_NAME_FILE"; do
   [[ -e "$path" ]] || die "Missing runfile: $path"
 done
@@ -123,16 +134,14 @@ fi
 
 # ── resolve signing identities ────────────────────────────────────────────────
 
-APP_IDENTITY="${BOSS_DEVELOPER_ID_APPLICATION:-}"
-INSTALLER_IDENTITY="${BOSS_DEVELOPER_ID_INSTALLER:-}"
+# The application identity is never auto-detected. Boss.app's macOS privacy
+# grants survive an update only while every build is signed by the same team,
+# so the signer insists on a Developer ID Application certificate of exactly
+# BOSS_DEVELOPER_TEAM_ID and stops here, before anything is staged, when it
+# cannot use one. This runs in dry-run mode too: it signs nothing that ships.
+"$SIGN_TOOL" preflight
 
-if [[ -z "$APP_IDENTITY" ]]; then
-  APP_IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null \
-    | grep -o '"Developer ID Application: [^"]*"' | head -1 | tr -d '"' || true)
-  [[ -n "$APP_IDENTITY" ]] || die \
-    "Set BOSS_DEVELOPER_ID_APPLICATION or add a 'Developer ID Application' cert to your keychain."
-  warn "Auto-detected application identity: $APP_IDENTITY"
-fi
+INSTALLER_IDENTITY="${BOSS_DEVELOPER_ID_INSTALLER:-}"
 
 if [[ -z "$INSTALLER_IDENTITY" ]]; then
   INSTALLER_IDENTITY=$(security find-identity -v 2>/dev/null \
@@ -147,7 +156,7 @@ fi
 OUTPUT_DIR="${BUILD_WORKSPACE_DIRECTORY:-.}"
 OUTPUT_PKG="${OUTPUT_DIR}/Boss-${SHA}.pkg"
 
-log "Application identity : $APP_IDENTITY"
+log "Application identity : ${BOSS_DEVELOPER_ID_APPLICATION} (team ${BOSS_DEVELOPER_TEAM_ID})"
 log "Installer identity   : $INSTALLER_IDENTITY"
 log "Output               : $OUTPUT_PKG"
 $SKIP_NOTARY && log "Notarization         : SKIPPED (--skip-notary)"
@@ -166,52 +175,22 @@ chmod -R u+w "$PAYLOAD_STAGING/Boss.app"
 
 APP="${PAYLOAD_STAGING}/Boss.app"
 
-# ── step 1: codesign every Mach-O (inside-out) ───────────────────────────────
-# Sign leaf binaries first (dylibs, helpers), then the bundle envelope last.
-# See design doc §Q2 "Order matters".
+# ── steps 1–2: codesign every Mach-O (inside-out), then the bundle ───────────
+# sign-boss-app.sh finds every Mach-O in the bundle itself, so a newly bundled
+# tool cannot be left out of a hand-kept list. It signs each one and then the
+# bundle with the hardened runtime and a secure timestamp, applies the
+# entitlements to the bundle only, and reads every signature back to check it
+# is the stable Developer ID form. See design doc §Q2 "Order matters".
 
-log "Signing GhosttyKit framework binaries..."
-FRAMEWORKS_DIR="${APP}/Contents/Frameworks"
-if [[ -d "$FRAMEWORKS_DIR" ]]; then
-  # Sign each Mach-O inside the Frameworks directory (dylibs, framework binaries).
-  while IFS= read -r -d '' macho; do
-    run codesign --force --options runtime \
-      -s "$APP_IDENTITY" "$macho"
-  done < <(find "$FRAMEWORKS_DIR" -type f -print0 | while IFS= read -r -d '' f; do
-    file "$f" | grep -q "Mach-O" && printf '%s\0' "$f"
-  done)
-fi
-
-log "Signing bundled CLI binaries..."
+# A miss here is a hard failure, not a skip: silently omitting the engine
+# binary would ship a bundle without its engine inside a signed, notarized
+# .pkg, which only shows up on a fresh install.
 BIN_DIR="${APP}/Contents/Resources/bin"
-if [[ -d "$BIN_DIR" ]]; then
-  # engine needs the engine entitlements (empty, but explicit for forward-compat).
-  # A miss here is a hard failure, not a skip: silently omitting the engine
-  # binary would ship an unsigned engine inside a signed, notarized .pkg,
-  # which Gatekeeper only catches on a fresh install.
-  [[ -f "${BIN_DIR}/${ENGINE_BINARY_NAME}" ]] || \
-    die "engine binary missing from payload: ${BIN_DIR}/${ENGINE_BINARY_NAME}"
-  run codesign --force --options runtime \
-    --entitlements "$ENGINE_ENTITLEMENTS" \
-    -s "$APP_IDENTITY" "${BIN_DIR}/${ENGINE_BINARY_NAME}"
+[[ -f "${BIN_DIR}/${ENGINE_BINARY_NAME}" ]] || \
+  die "engine binary missing from payload: ${BIN_DIR}/${ENGINE_BINARY_NAME}"
 
-  # These are plain Rust CLIs (plus the relaunch helper's C exit-observer) with no
-  # special entitlements.
-  for bin in boss bossctl boss-event boss-agent-host repobin exit-observer; do
-    [[ -f "${BIN_DIR}/${bin}" ]] && \
-      run codesign --force --options runtime \
-        -s "$APP_IDENTITY" "${BIN_DIR}/${bin}"
-  done
-fi
-
-# ── step 2: codesign Boss.app bundle ─────────────────────────────────────────
-# Signing the bundle re-seals the code-signature directory and covers the main
-# executable (Contents/MacOS/Boss) and all previously signed sub-components.
-
-log "Signing Boss.app bundle..."
-run codesign --force --options runtime \
-  --entitlements "$APP_ENTITLEMENTS" \
-  -s "$APP_IDENTITY" "$APP"
+log "Signing every Mach-O in Boss.app, then the bundle..."
+run "$SIGN_TOOL" sign "$APP"
 
 # ── step 3: verify signatures (fail-fast) ────────────────────────────────────
 

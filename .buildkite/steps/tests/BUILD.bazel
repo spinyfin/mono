@@ -114,6 +114,25 @@ sh_test(
     ],
 )
 
+# Script-level test for where boss-release.sh signs the app it publishes: the
+# signing identity is checked before `release prepare` (so a host that cannot
+# sign creates no tag and no draft), the zip that is uploaded is the one
+# sign-boss-app.sh wrote rather than the one bazel built, and a failure of the
+# signer stops the step before upload and publish. The real signer is a data
+# dependency only so the test can check it is where the step looks for it.
+sh_test(
+    name = "boss_release_signing_flow_test",
+    size = "small",
+    srcs = ["boss_release_signing_flow_test.sh"],
+    data = [
+        "//.buildkite/steps:boss-head-release-tag.sh",
+        "//.buildkite/steps:boss-release.sh",
+        "//.buildkite/steps:fetch-boss-tags.sh",
+        "//tools:boss/release.toml",
+        "//tools/boss/installer:sign-boss-app.sh",
+    ],
+)
+
 # Script-level test for the boss-v* tag sync ci-env.sh runs before its first
 # bazel call: missing boss-v* tags are fetched, deleted boss-v* tags are
 # pruned, moved boss-v* tags are updated, unrelated tags are untouched, and
