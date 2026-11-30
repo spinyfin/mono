@@ -296,6 +296,35 @@ impl WorkerCompletionHandler {
         if let Some(ref attempt) = conflict_attempt
             && open_status.mergeability == OpenPrMergeability::Clean
         {
+            // For a merge-queue-evicted conflict, GitHub already reported the
+            // PR MERGEABLE at trigger time, so a bare Stop with an unmoved
+            // head does not prove the conflict was reconciled — retiring here
+            // would immediately requeue the exact head the queue rejected.
+            let queue_eviction_head_unmoved = attempt.event_source
+                == crate::work::CONFLICT_EVENT_SOURCE_TRUNK_QUEUE_EVICTION
+                && attempt
+                    .head_sha_before
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|h| !h.is_empty())
+                    .is_some_and(|before| {
+                        probe
+                            .head_ref_oid
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|h| !h.is_empty())
+                            .is_none_or(|after| after == before)
+                    });
+            if queue_eviction_head_unmoved {
+                tracing::info!(
+                    execution_id,
+                    attempt_id = %attempt.id,
+                    bound_pr_url,
+                    "stop event: queue-evicted conflict head has not moved from trigger SHA; \
+                     not retiring on MERGEABLE alone",
+                );
+                return Self::blocking_signal_not_retired(None);
+            }
             tracing::info!(
                 execution_id,
                 attempt_id = %attempt.id,

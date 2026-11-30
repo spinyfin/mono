@@ -26,6 +26,24 @@ impl WorkerCompletionHandler {
         execution: &crate::work::WorkExecution,
         pr_url: Option<&str>,
     ) -> ConflictDeliveryDecision {
+        self.conflict_delivery_decision_with_mode(execution, pr_url, false)
+            .await
+    }
+
+    pub(super) async fn conflict_delivery_decision_for_no_op(
+        &self,
+        execution: &crate::work::WorkExecution,
+        pr_url: Option<&str>,
+    ) -> ConflictDeliveryDecision {
+        self.conflict_delivery_decision_with_mode(execution, pr_url, true).await
+    }
+
+    async fn conflict_delivery_decision_with_mode(
+        &self,
+        execution: &crate::work::WorkExecution,
+        pr_url: Option<&str>,
+        is_no_op: bool,
+    ) -> ConflictDeliveryDecision {
         if execution.kind != ExecutionKind::RevisionImplementation {
             return ConflictDeliveryDecision::Proceed { verified_head: None };
         }
@@ -44,6 +62,7 @@ impl WorkerCompletionHandler {
         let probe = HeadRecordingProbe {
             inner: self.merge_probe.as_ref(),
             head: std::sync::Mutex::new(None),
+            base: std::sync::Mutex::new(None),
         };
         let result = tokio::time::timeout(
             super::run_done_declaration::DECLARED_DELIVERY_NETWORK_BUDGET,
@@ -52,9 +71,20 @@ impl WorkerCompletionHandler {
         .await;
         let reason = match result {
             Ok(ConflictClearance::Cleared) => {
-                return ConflictDeliveryDecision::Proceed {
-                    verified_head: probe.head.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner()),
-                };
+                let verified_head = probe.head.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let current_base = probe.base.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(attempt) = self.queue_eviction_attempt_for_revision(&execution.work_item_id)
+                    && let Some(reconciliation_error) = queue_eviction_reconciliation_error(
+                        &attempt,
+                        verified_head.as_deref(),
+                        current_base.as_deref(),
+                        is_no_op,
+                    )
+                {
+                    reconciliation_error
+                } else {
+                    return ConflictDeliveryDecision::Proceed { verified_head };
+                }
             }
             Ok(ConflictClearance::Merged) => return ConflictDeliveryDecision::Merged,
             Ok(ConflictClearance::ClosedUnmerged) => return ConflictDeliveryDecision::ClosedUnmerged,
@@ -86,14 +116,78 @@ impl WorkerCompletionHandler {
         }
         ConflictDeliveryDecision::Failed(StopOutcome::RunDoneDeclaredWithoutDelivery { detail })
     }
+
+    fn queue_eviction_attempt_for_revision(&self, revision_id: &str) -> Option<crate::work::ConflictResolution> {
+        let WorkItem::Task(task) = self.work_db.get_work_item(revision_id).ok()? else {
+            return None;
+        };
+        let attempt_id = task.created_via.strip_prefix(CREATED_VIA_MERGE_CONFLICT_PREFIX)?;
+        let attempt = self.work_db.get_conflict_resolution(attempt_id).ok().flatten()?;
+        (attempt.event_source == crate::work::CONFLICT_EVENT_SOURCE_TRUNK_QUEUE_EVICTION).then_some(attempt)
+    }
 }
 
-/// Keeps the head commit of the last answer the gate read, so a cleared
-/// delivery can name the commit it was verified at without asking GitHub
-/// again.
+/// For a merge-queue-evicted conflict attempt, GitHub already reported
+/// `MERGEABLE` at trigger time, so a `Cleared` probe alone does not prove the
+/// worker reconciled with the current base.
+///
+/// - On a delivery (`is_no_op == false`), the PR head must have moved away
+///   from `attempt.head_sha_before` (when recorded).
+/// - On an explicit no-op (`is_no_op == true`), an unmoved head is accepted
+///   only when the base branch has not advanced past `attempt.base_sha_at_trigger`
+///   (the colliding sibling is still queued and not yet merged).
+fn queue_eviction_reconciliation_error(
+    attempt: &crate::work::ConflictResolution,
+    verified_head: Option<&str>,
+    current_base: Option<&str>,
+    is_no_op: bool,
+) -> Option<String> {
+    let before = attempt
+        .head_sha_before
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())?;
+    let head_moved = verified_head
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .is_some_and(|after| after != before);
+    if head_moved {
+        return None;
+    }
+    if is_no_op {
+        let base_moved = matches!(
+            (
+                attempt
+                    .base_sha_at_trigger
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                current_base.map(str::trim).filter(|s| !s.is_empty()),
+            ),
+            (Some(base_before), Some(base_now)) if base_now != base_before
+        );
+        if !base_moved {
+            return None;
+        }
+        return Some(format!(
+            "the merge queue evicted this PR at head {before}, and the base branch has since advanced, \
+             but the PR head did not move; rebase onto the latest base and push before completing"
+        ));
+    }
+    Some(format!(
+        "the merge queue evicted this PR at head {before}, and GitHub still reports that same head; \
+         for a queue-evicted conflict, GitHub reporting MERGEABLE does not prove the conflict is cleared — \
+         rebase onto the latest base and push the moved head"
+    ))
+}
+
+/// Keeps the head and base commits of the last answer the gate read, so a
+/// cleared delivery can name the commit it was verified at and verify head/base
+/// movement for queue-evicted conflicts without asking GitHub again.
 struct HeadRecordingProbe<'a> {
     inner: &'a dyn MergeProbe,
     head: std::sync::Mutex<Option<String>>,
+    base: std::sync::Mutex<Option<String>>,
 }
 
 #[async_trait]
@@ -101,7 +195,9 @@ impl MergeProbe for HeadRecordingProbe<'_> {
     async fn probe(&self, pr_url: &str) -> Result<PrLifecycleProbe> {
         let probe = self.inner.probe(pr_url).await?;
         let head = probe.head_ref_oid.clone().filter(|head| !head.trim().is_empty());
+        let base = probe.base_ref_oid.clone().filter(|base| !base.trim().is_empty());
         *self.head.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = head;
+        *self.base.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = base;
         Ok(probe)
     }
 }

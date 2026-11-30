@@ -24,6 +24,7 @@ async fn evict(
         &open_checker(),
         &candidate(product, chore, pr),
         &mergeable_probe(pr),
+        None,
     )
     .await
 }
@@ -245,4 +246,173 @@ async fn an_eviction_starts_nothing_when_pr_maintenance_is_turned_off() {
     );
     assert!(attempts(&db, &chore).is_empty());
     assert!(conflict_revisions(&db, &chore).is_empty());
+}
+
+#[tokio::test]
+async fn a_sibling_conflict_eviction_names_the_colliding_pr_in_the_revision() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/2088";
+    let (product, chore) = make_in_review(&db, "C-queue-evict-sibling", pr);
+    let publisher = RecordingPublisher::default();
+
+    let handoff = on_queue_conflict_eviction(
+        &db,
+        &publisher,
+        &open_checker(),
+        &candidate(&product, &chore, pr),
+        &mergeable_probe(pr),
+        Some(2080),
+    )
+    .await;
+
+    assert_eq!(handoff, QueueConflictHandoff::RevisionSpawned);
+    let revisions = conflict_revisions(&db, &chore);
+    assert_eq!(revisions.len(), 1);
+    assert_eq!(
+        task(&db, &revisions[0]).description,
+        "Resolve merge conflict against main (conflicted with queued PR #2080)",
+    );
+}
+
+struct FailingPrChecker;
+
+impl crate::work::PrStateChecker for FailingPrChecker {
+    fn check(&self, _pr_url: &str) -> anyhow::Result<crate::work::PrOpenState> {
+        anyhow::bail!("simulated transient gh error")
+    }
+}
+
+#[tokio::test]
+async fn a_transient_spawn_failure_returns_retryable_and_succeeds_on_retry() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/2089";
+    let (product, chore) = make_in_review(&db, "C-queue-evict-retryable", pr);
+    let publisher = RecordingPublisher::default();
+
+    let first = on_queue_conflict_eviction(
+        &db,
+        &publisher,
+        &FailingPrChecker,
+        &candidate(&product, &chore, pr),
+        &mergeable_probe(pr),
+        None,
+    )
+    .await;
+    assert!(
+        matches!(first, QueueConflictHandoff::RetryableFailure { .. }),
+        "transient spawn failure must be retryable, got {first:?}",
+    );
+    assert!(conflict_revisions(&db, &chore).is_empty());
+
+    let second = evict(&db, &publisher, &product, &chore, pr).await;
+    assert_eq!(second, QueueConflictHandoff::RevisionSpawned);
+    assert_eq!(conflict_revisions(&db, &chore).len(), 1);
+}
+
+struct CleanSweepProbe {
+    probe: PrLifecycleProbe,
+}
+
+#[async_trait::async_trait]
+impl crate::merge_poller::MergeProbe for CleanSweepProbe {
+    async fn probe(&self, _pr_url: &str) -> anyhow::Result<PrLifecycleProbe> {
+        Ok(self.probe.clone())
+    }
+}
+
+/// End-to-end loop: queue eviction -> real conflict lane mints revision ->
+/// clean merge-poller sweep while revision is still todo keeps attempt open ->
+/// revision rests in `in_review` -> one real merge-poller sweep retires the
+/// attempt as `succeeded` (not stale/moot) and moves the trunk intent to
+/// `awaiting_resubmit`.
+#[tokio::test]
+async fn a_rested_queue_evicted_revision_is_retired_and_requeues_the_pr_on_a_clean_sweep() {
+    use crate::merge_poller::run_one_pass;
+    use crate::merge_poller_adapters::CoreSweepHost;
+    use crate::work::{
+        TRUNK_INTENT_AWAITING_RESUBMIT, TRUNK_INTENT_SUPERSEDED_BY_CONFLICT, TrunkMergeIntentInsertInput,
+    };
+
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/2090";
+    let (product, chore) = make_in_review(&db, "C-queue-evict-e2e-requeue", pr);
+    db.insert_trunk_merge_intent(
+        TrunkMergeIntentInsertInput::builder()
+            .work_item_id(chore.as_str())
+            .pr_url(pr)
+            .pr_number(2090)
+            .repo("foo/bar")
+            .target_branch("main")
+            .initial_trunk_state(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
+            .build(),
+    )
+    .unwrap()
+    .expect("parent has no prior intent");
+    let publisher = RecordingPublisher::default();
+
+    assert_eq!(
+        evict(&db, &publisher, &product, &chore, pr).await,
+        QueueConflictHandoff::RevisionSpawned,
+    );
+    let revision = conflict_revisions(&db, &chore).remove(0);
+    let attempt_id = db
+        .active_conflict_resolution_for_work_item(&chore)
+        .unwrap()
+        .expect("eviction opens an active attempt")
+        .id;
+
+    let clean_probe = CleanSweepProbe {
+        probe: mergeable_probe(pr),
+    };
+    let host = CoreSweepHost::with_remediation(None);
+
+    // Sweep while the revision is still `todo`: must NOT retire the attempt or
+    // close the revision as moot, and must keep the intent superseded.
+    run_one_pass(&db, &clean_probe, &publisher, None, None, Some(&host)).await;
+    assert_eq!(
+        db.get_conflict_resolution(&attempt_id).unwrap().unwrap().status,
+        "pending",
+        "a clean probe before the revision rests must leave the attempt pending",
+    );
+    assert_eq!(task(&db, &revision).status, TaskStatus::Todo);
+    assert!(task(&db, &revision).deleted_at.is_none());
+    assert_eq!(
+        db.get_active_trunk_merge_intent(&chore)
+            .unwrap()
+            .unwrap()
+            .last_trunk_state
+            .as_deref(),
+        Some(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT),
+    );
+
+    // Revision finishes and rests in `in_review`.
+    db.update_work_item(
+        &revision,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            ..WorkItemPatch::default()
+        },
+    )
+    .unwrap();
+
+    // One real merge-poller sweep now retires the attempt as `succeeded` and
+    // releases the trunk merge intent to `awaiting_resubmit`.
+    run_one_pass(&db, &clean_probe, &publisher, None, None, Some(&host)).await;
+    assert_eq!(
+        db.get_conflict_resolution(&attempt_id).unwrap().unwrap().status,
+        "succeeded",
+        "the rested revision must retire the attempt as succeeded, not stale/abandoned",
+    );
+    assert_eq!(
+        db.get_active_trunk_merge_intent(&chore)
+            .unwrap()
+            .expect("intent remains active for resubmission")
+            .last_trunk_state
+            .as_deref(),
+        Some(TRUNK_INTENT_AWAITING_RESUBMIT),
+        "the PR's trunk intent must advance to awaiting_resubmit",
+    );
 }

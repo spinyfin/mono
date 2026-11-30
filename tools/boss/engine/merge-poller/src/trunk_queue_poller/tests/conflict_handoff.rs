@@ -17,21 +17,34 @@ use crate::{OpenPrStatus, PrLifecycleState, PrReviewState};
 const VS_BASE_CONFLICT_COMMENT: &str =
     "❌ This pull request could not start testing because there was a merge conflict.";
 
-/// Answers every queue eviction with a fixed reply and remembers who asked.
+/// Answers queue evictions from a scripted sequence (repeating the last reply
+/// once exhausted) and remembers every call.
 struct RecordingLane {
-    answer: QueueConflictHandoff,
-    asked: Mutex<Vec<(PendingMergeCheck, PrLifecycleProbe)>>,
+    answers: Mutex<std::collections::VecDeque<QueueConflictHandoff>>,
+    fallback: QueueConflictHandoff,
+    asked: Mutex<Vec<(PendingMergeCheck, PrLifecycleProbe, Option<u64>)>>,
 }
 
 impl RecordingLane {
     fn answering(answer: QueueConflictHandoff) -> Arc<Self> {
         Arc::new(Self {
-            answer,
+            answers: Mutex::new(std::collections::VecDeque::new()),
+            fallback: answer,
             asked: Mutex::new(Vec::new()),
         })
     }
 
-    fn asked(&self) -> Vec<(PendingMergeCheck, PrLifecycleProbe)> {
+    fn answering_sequence(answers: impl IntoIterator<Item = QueueConflictHandoff>) -> Arc<Self> {
+        let queue: std::collections::VecDeque<_> = answers.into_iter().collect();
+        let fallback = queue.back().cloned().unwrap_or(QueueConflictHandoff::RevisionSpawned);
+        Arc::new(Self {
+            answers: Mutex::new(queue),
+            fallback,
+            asked: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn asked(&self) -> Vec<(PendingMergeCheck, PrLifecycleProbe, Option<u64>)> {
         self.asked.lock().unwrap().clone()
     }
 }
@@ -45,9 +58,17 @@ impl ConflictHandling for RecordingLane {
         _: &dyn PrStateChecker,
         candidate: &PendingMergeCheck,
         probe: &PrLifecycleProbe,
+        colliding_pr: Option<u64>,
     ) -> QueueConflictHandoff {
-        self.asked.lock().unwrap().push((candidate.clone(), probe.clone()));
-        self.answer.clone()
+        self.asked
+            .lock()
+            .unwrap()
+            .push((candidate.clone(), probe.clone(), colliding_pr));
+        self.answers
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| self.fallback.clone())
     }
 
     async fn on_conflict_detected(
@@ -195,10 +216,11 @@ async fn a_queue_conflict_on_a_pr_github_calls_mergeable_starts_one_conflict_rem
     assert_eq!(ci_ledger_state(&db, &task_id), (0, 0), "and spends no CI attempt");
     let asked = lane.asked();
     assert_eq!(asked.len(), 1, "the conflict lane is asked for the fix");
-    let (candidate, probe) = &asked[0];
+    let (candidate, probe, colliding_pr) = &asked[0];
     assert_eq!(candidate.work_item_id, task_id);
     assert_eq!(candidate.product_id, product_id);
     assert_eq!(candidate.pr_url, pr_url(2082));
+    assert_eq!(*colliding_pr, None);
     assert_eq!(
         probe, &github,
         "with the PR as GitHub reads it, so the attempt records its head and base",
@@ -336,4 +358,99 @@ async fn an_eviction_whose_pr_cannot_be_read_is_retried_until_it_can() {
         intent_state(&db, &task_id).as_deref(),
         Some(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT),
     );
+}
+
+/// A transient failure inside the conflict lane (DB error, transient gh probe
+/// failure during revision creation) must NOT write the
+/// `SUPERSEDED_BY_CONFLICT` sentinel — doing so would permanently drop the
+/// eviction with no revision. Instead the eviction is forgotten so the next
+/// sweep retries until the lane succeeds.
+#[tokio::test]
+async fn a_transient_lane_failure_is_retried_until_remediation_starts() {
+    let (_tmp, db) = crate::test_support::open_db();
+    let (_, task_id) = seed_intent(&db, "queue-conflict-transient-lane", 2087);
+    let evidence = conflict_eviction(Some(github_reads(2087, OpenPrStatus::clean())));
+    let lane = RecordingLane::answering_sequence([
+        QueueConflictHandoff::RetryableFailure {
+            reason: "the rebase task could not be created".to_owned(),
+        },
+        QueueConflictHandoff::RevisionSpawned,
+    ]);
+    let mut pr = EvictedPr::new(2087, Arc::clone(&evidence), Arc::clone(&lane));
+
+    let first = pr.sweep_through_the_eviction(&db).await;
+
+    assert_eq!(first.merge_side_evictions, 0);
+    assert_eq!(first.evictions_detected, 0);
+    assert_eq!(ci_ledger_state(&db, &task_id), (0, 0));
+    assert_eq!(lane.asked().len(), 1);
+    assert_ne!(
+        intent_state(&db, &task_id).as_deref(),
+        Some(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT),
+        "a retryable failure must not write the dedup sentinel",
+    );
+    assert!(attention_kinds(&db, &task_id).is_empty());
+
+    let second = pr.sweep(&db).await;
+
+    assert_eq!(second.merge_side_evictions, 1);
+    assert_eq!(second.evictions_detected, 0);
+    assert_eq!(ci_ledger_state(&db, &task_id), (0, 0));
+    assert_eq!(lane.asked().len(), 2);
+    assert_eq!(
+        intent_state(&db, &task_id).as_deref(),
+        Some(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT),
+    );
+    assert!(attention_bodies(&db, &task_id)[0].contains("Boss created a merge-conflict revision"));
+
+    for _ in 0..2 {
+        let later = pr.sweep(&db).await;
+        assert_eq!(later.merge_side_evictions, 0);
+    }
+    assert_eq!(lane.asked().len(), 2, "dedups once the hand-off succeeded");
+}
+
+/// A sibling-in-queue eviction ("conflicted with #N") on a PR GitHub reports
+/// MERGEABLE with green CI must go to the conflict lane with the colliding PR
+/// number preserved, spend no CI budget, and dedup across subsequent sweeps.
+#[tokio::test]
+async fn a_sibling_in_queue_conflict_hands_the_colliding_pr_to_the_conflict_lane() {
+    let (_tmp, db) = crate::test_support::open_db();
+    let (_, task_id) = seed_intent(&db, "queue-conflict-sibling", 2088);
+    set_github_mergeable_state(&db, &task_id, "mergeable");
+    let github = github_reads(2088, OpenPrStatus::clean());
+    let evidence = Arc::new(StubEvictionEvidence {
+        answers: StubEvictionEvidenceAnswers {
+            bot_comment: Some(
+                "❌ This pull request could not start testing because it conflicted with #2080. \
+                 To resolve, wait for #2080 to merge, or rebase or stack on top of #2080 and resubmit."
+                    .to_owned(),
+            ),
+            pr_snapshot: Mutex::new(Some(github.clone())),
+            ..StubEvictionEvidenceAnswers::default()
+        },
+        ..StubEvictionEvidence::default()
+    });
+    let lane = RecordingLane::answering(QueueConflictHandoff::RevisionSpawned);
+    let mut pr = EvictedPr::new(2088, Arc::clone(&evidence), Arc::clone(&lane));
+
+    let outcome = pr.sweep_through_the_eviction(&db).await;
+
+    assert_eq!(outcome.merge_side_evictions, 1);
+    assert_eq!(outcome.evictions_detected, 0, "a sibling conflict is not a CI failure");
+    assert_eq!(ci_ledger_state(&db, &task_id), (0, 0), "no CI ledger use");
+    let asked = lane.asked();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].2, Some(2080), "colliding PR number is preserved");
+    assert_eq!(
+        intent_state(&db, &task_id).as_deref(),
+        Some(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT),
+    );
+    assert!(attention_bodies(&db, &task_id)[0].contains("Boss created a merge-conflict revision"));
+
+    for _ in 0..3 {
+        let later = pr.sweep(&db).await;
+        assert_eq!(later.merge_side_evictions, 0);
+    }
+    assert_eq!(lane.asked().len(), 1, "dedups across sweeps");
 }

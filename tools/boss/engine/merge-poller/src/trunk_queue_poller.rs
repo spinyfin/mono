@@ -1615,12 +1615,14 @@ enum TrunkEvictionCause {
     /// it is the only ledger that accepts off-head evidence, which a
     /// build on an ephemeral `trunk-merge/pr-<N>/*` branch is.
     TestFailure,
-    /// The PR no longer merges into the queue's target branch, so Trunk never
-    /// got as far as testing. Routed to the conflict lane: the cause is
-    /// head-vs-base, which is precisely the predicate `conflict_watch`
-    /// independently confirms, and it already owns the whole
+    /// The PR no longer merges into the queue's target branch (or conflicts
+    /// with a sibling queued ahead of it), so Trunk never got as far as
+    /// testing. Routed to the conflict lane, which owns the
     /// detect → resolve → resubmit chain for it.
-    HeadConflict { evidence: String },
+    HeadConflict {
+        evidence: String,
+        colliding_pr: Option<u64>,
+    },
     /// The PR is not pointed at the branch this queue merges into. Neither a
     /// rebase nor a code change fixes that, so no automated remediation is
     /// possible and none is attempted — the intent is retired and the
@@ -1694,6 +1696,7 @@ fn classify_trunk_eviction_from_payload(
     {
         return Some(TrunkEvictionCause::HeadConflict {
             evidence: format!("Trunk readiness reported `gitHubMergeability: {mergeability}`"),
+            colliding_pr: None,
         });
     }
     None
@@ -1704,13 +1707,9 @@ fn classify_trunk_eviction_from_payload(
 /// a genuine head-vs-base conflict says "because there was a merge
 /// conflict"; a sibling-in-queue rejection names the colliding PR ("because
 /// it conflicted with #N. To resolve, wait for #N to merge, or rebase or
-/// stack on top of #N and resubmit."). Booleanizing that prose into "does
-/// this comment mention a merge failure at all" (the previous
-/// `BOT_MERGE_FAILURE_MARKERS` shape) is what let a vs-base conflict on
-/// flunge#1136/#1137 read as a fixable CI failure: the first marker to match
-/// ("could not start testing") won even though the same comment also
-/// contained the decisive "merge conflict" text, and neither carried its
-/// meaning forward.
+/// stack on top of #N and resubmit."). Both are merge conflicts and route
+/// to the conflict lane without consuming CI budget; naming the sibling PR
+/// lets the conflict revision know which queued change collided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BotCommentClass {
     /// The comment names a real conflict against the target branch. This is
@@ -1718,11 +1717,11 @@ enum BotCommentClass {
     /// enqueuing the merge — so it routes to the conflict lane without
     /// consulting mergeability at all.
     VsBaseConflict,
-    /// The comment names a colliding sibling entry in the same batch. This
-    /// PR's own head is fine; the remedy is to wait for the sibling and
-    /// resubmit, which is exactly what minting the queue-rejection
-    /// revision (`TrunkEvictionCause::TestFailure`) does.
-    SiblingInQueue,
+    /// The comment names a colliding sibling entry in the same batch. This is
+    /// still a merge conflict (against a change queued just ahead), so it
+    /// routes to the conflict lane with the colliding PR number preserved for
+    /// the revision prompt, without consuming CI budget.
+    SiblingInQueue { colliding_pr: Option<u64> },
     /// The comment asserts *some* pre-testing failure ("could not start
     /// testing" / "merge conflict") without matching either specific
     /// pattern above — a wording Trunk has not been observed to use, or a
@@ -1735,6 +1734,14 @@ enum BotCommentClass {
 /// comment matches neither [`BotCommentClass::VsBaseConflict`] nor
 /// [`BotCommentClass::SiblingInQueue`]'s specific phrasing.
 const AMBIGUOUS_MERGE_FAILURE_MARKERS: [&str; 2] = ["could not start testing", "merge conflict"];
+
+/// Extract the PR number immediately following `"conflicted with #"` in a
+/// lowercased Trunk bot comment.
+fn extract_sibling_pr_number(lowered: &str) -> Option<u64> {
+    let after = lowered.split("conflicted with #").nth(1)?;
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
 
 /// Classify a `trunk-io[bot]` comment body's prose, returning `None` when it
 /// asserts no pre-testing failure at all.
@@ -1755,7 +1762,9 @@ fn classify_bot_comment(body: &str) -> Option<BotCommentClass> {
         return Some(BotCommentClass::VsBaseConflict);
     }
     if lowered.contains("conflicted with #") {
-        return Some(BotCommentClass::SiblingInQueue);
+        return Some(BotCommentClass::SiblingInQueue {
+            colliding_pr: extract_sibling_pr_number(&lowered),
+        });
     }
     if AMBIGUOUS_MERGE_FAILURE_MARKERS
         .iter()
@@ -1990,18 +1999,28 @@ async fn handle_trunk_queue_eviction(
                     );
                     TrunkEvictionCause::HeadConflict {
                         evidence: "trunk-io[bot] comment named a merge conflict against the target branch".to_owned(),
+                        colliding_pr: None,
                     }
                 }
-                // Equally authoritative in the other direction: Trunk named
-                // a colliding sibling, so this PR's own head is fine.
-                Some(BotCommentClass::SiblingInQueue) => {
+                // A sibling-in-queue collision is still a merge conflict
+                // (against a change queued just ahead). Route to the conflict
+                // lane with the colliding PR preserved so the revision knows
+                // what collided, without consuming CI budget.
+                Some(BotCommentClass::SiblingInQueue { colliding_pr }) => {
                     tracing::info!(
                         work_item_id = %member.intent.work_item_id,
                         pr_url = %member.intent.pr_url,
-                        "trunk queue poller: bot comment names a sibling-in-queue collision; minting a \
-                         queue-rejection revision",
+                        ?colliding_pr,
+                        "trunk queue poller: bot comment names a sibling-in-queue merge conflict; \
+                         routing to the conflict lane without consulting mergeability",
                     );
-                    TrunkEvictionCause::TestFailure
+                    let evidence = match colliding_pr {
+                        Some(pr) => format!("trunk-io[bot] comment named a merge conflict with queued PR #{pr}"),
+                        None => {
+                            "trunk-io[bot] comment named a merge conflict with a sibling PR in the queue".to_owned()
+                        }
+                    };
+                    TrunkEvictionCause::HeadConflict { evidence, colliding_pr }
                 }
                 // Neither specific phrasing matched, so the comment alone
                 // cannot decide this. Read GitHub's own *live* mergeability
@@ -2028,6 +2047,7 @@ async fn handle_trunk_queue_eviction(
                                     "trunk-io[bot] comment named a pre-testing failure and live GitHub \
                                      mergeability is {raw_mergeable} ({raw_merge_state_status})"
                                 ),
+                                colliding_pr: None,
                             }
                         }
                         ConflictClearance::Cleared => {
@@ -2107,6 +2127,7 @@ async fn handle_trunk_queue_eviction(
                         "mint-time mergeability recheck found GitHub mergeability {raw_mergeable} \
                          ({raw_merge_state_status})"
                     ),
+                    None,
                     outcome,
                 )
                 .await;
@@ -2153,8 +2174,11 @@ async fn handle_trunk_queue_eviction(
             // a downstream side effect for it.
             snap_card_back_to_review(ctx, member, "trunk_queue_eviction", outcome).await;
         }
-        TrunkEvictionCause::HeadConflict { evidence: reason } => {
-            hand_eviction_to_conflict_lane(ctx, evidence, conflict_lane, member, &reason, outcome).await;
+        TrunkEvictionCause::HeadConflict {
+            evidence: reason,
+            colliding_pr,
+        } => {
+            hand_eviction_to_conflict_lane(ctx, evidence, conflict_lane, member, &reason, colliding_pr, outcome).await;
         }
         TrunkEvictionCause::BaseBranchMismatch { pr_base } => {
             retire_eviction_with_no_remediation(ctx, member, &pr_base, outcome).await;

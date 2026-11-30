@@ -44,15 +44,24 @@ fn not_started(reason: &str) -> QueueConflictHandoff {
     }
 }
 
+fn retryable_failure(reason: &str) -> QueueConflictHandoff {
+    QueueConflictHandoff::RetryableFailure {
+        reason: reason.to_owned(),
+    }
+}
+
 /// Ensure exactly one live conflict remediation exists for a PR the merge
 /// queue evicted for a merge conflict. `probe` supplies the branch names,
 /// SHAs and labels; its mergeability is deliberately not consulted.
+/// `colliding_pr` names the queued sibling PR when Trunk's eviction comment
+/// identified one.
 pub(crate) async fn on_queue_conflict_eviction(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
     pr_checker: &dyn PrStateChecker,
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
+    colliding_pr: Option<u64>,
 ) -> QueueConflictHandoff {
     if super::auto_pr_maintenance_disabled(work_db, candidate, &probe.labels) {
         return not_started("automatic PR maintenance is turned off for this PR");
@@ -67,7 +76,7 @@ pub(crate) async fn on_queue_conflict_eviction(
                 ?err,
                 "conflict_watch: could not check for a live conflict revision after a queue eviction",
             );
-            return not_started("the engine could not check whether a rebase is already in progress");
+            return retryable_failure("the engine could not check whether a rebase is already in progress");
         }
     }
     if let Err(handoff) = clear_dead_attempts(work_db, candidate) {
@@ -75,23 +84,32 @@ pub(crate) async fn on_queue_conflict_eviction(
     }
     let attempt = match insert_attempt(work_db, candidate, probe) {
         Ok(attempt) => attempt,
-        Err(reason) => return not_started(&reason),
+        Err(handoff) => return handoff,
     };
     // Conflict pre-empts CI: a CI-fix attempt still open for this PR would
     // race the rebase for the same branch.
     super::supersede_stale_ci_remediation(work_db, publisher, candidate).await;
-    if super::spawn_conflict_revision_after_ladder(work_db, publisher, pr_checker, candidate, probe, &attempt, false)
-        .await
+    if super::spawn_conflict_revision_for_queue_eviction(
+        work_db,
+        publisher,
+        pr_checker,
+        candidate,
+        probe,
+        &attempt,
+        colliding_pr,
+    )
+    .await
     {
         tracing::info!(
             work_item_id = %candidate.work_item_id,
             pr_url = %candidate.pr_url,
             attempt_id = %attempt.id,
+            ?colliding_pr,
             "conflict_watch: spawned a merge-conflict revision for a queue conflict eviction",
         );
         QueueConflictHandoff::RevisionSpawned
     } else {
-        not_started("the rebase task could not be created")
+        retryable_failure("the rebase task could not be created")
     }
 }
 
@@ -105,7 +123,7 @@ fn clear_dead_attempts(work_db: &WorkDb, candidate: &PendingMergeCheck) -> Resul
             ?err,
             "conflict_watch: could not inspect open conflict attempts after a queue eviction",
         );
-        not_started("the engine could not check whether a rebase is already in progress")
+        retryable_failure("the engine could not check whether a rebase is already in progress")
     };
     let active = work_db
         .active_conflict_resolutions_for_work_item(&candidate.work_item_id)
@@ -143,7 +161,7 @@ fn insert_attempt(
     work_db: &WorkDb,
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
-) -> Result<ConflictResolution, String> {
+) -> Result<ConflictResolution, QueueConflictHandoff> {
     let insert = || {
         work_db.insert_conflict_resolution_with_source(
             ConflictResolutionInsertInput {
@@ -166,7 +184,7 @@ fn insert_attempt(
             ?err,
             "conflict_watch: failed to record a conflict attempt for a queue eviction",
         );
-        "the engine could not record the rebase attempt".to_owned()
+        retryable_failure("the engine could not record the rebase attempt")
     };
     let attempt = match insert().map_err(record_failed)? {
         Some(attempt) => attempt,
@@ -189,12 +207,14 @@ fn insert_attempt(
                 }
             }
             insert().map_err(record_failed)?.ok_or_else(|| {
-                "an earlier rebase attempt for this exact PR head ended without resolving the conflict".to_owned()
+                retryable_failure("an earlier rebase attempt for this exact PR head could not be cleared")
             })?
         }
     };
     if attempt.status == "abandoned" {
-        return Err("too many rebase attempts were made for this PR in the last hour".to_owned());
+        return Err(not_started(
+            "too many rebase attempts were made for this PR in the last hour",
+        ));
     }
     Ok(attempt)
 }

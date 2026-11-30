@@ -83,9 +83,15 @@ const LOCAL_STATE_HAZARDS: &str = "\
 /// from its first line of output; nothing in the prompt this function
 /// composes told the worker what that meant.
 ///
-/// The engine enforces this independently at the Stop boundary
-/// ([`crate::conflict_stop_gate`]) — this fragment is the cooperative
-/// half, not the guarantee.
+/// At the Stop boundary, the engine enforces GitHub `MERGEABLE` for every
+/// conflict attempt ([`crate::conflict_stop_gate`]). For
+/// `trunk_queue_eviction` attempts, where GitHub already reported `MERGEABLE`
+/// at trigger time, the Stop boundary also requires the PR head to have moved
+/// from `head_sha_before` on delivery (and rejects a bare Stop or an
+/// explicit `no-changes-needed` when the base branch has advanced). When the
+/// base branch has not moved since the eviction probe, the Stop boundary
+/// allows an explicit `no-changes-needed` without a git ancestry check, so
+/// this fragment remains the cooperative half for the unchanged-base case.
 pub(super) fn compose_conflict_ground_truth_fragment(attempt: &ConflictResolution) -> String {
     let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
     if reported_by_merge_queue(attempt) {

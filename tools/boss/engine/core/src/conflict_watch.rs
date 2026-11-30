@@ -1414,7 +1414,10 @@ pub async fn on_conflict_detected_with(
                     candidate,
                     probe,
                     a,
-                    use_small_agent_profile,
+                    ConflictRevisionSpawnOptions {
+                        use_small_agent_profile,
+                        colliding_pr: None,
+                    },
                 )
                 .await;
                 if spawned {
@@ -1849,6 +1852,12 @@ async fn take_over_foreign_ci_block(
 /// [`blocking_signal::unblock_for_revision`] → publish
 /// `conflict_revision_in_flight`), so a deferred remediation lands the
 /// parent in exactly the state an inline one would have.
+#[derive(Clone, Copy)]
+struct ConflictRevisionSpawnOptions {
+    use_small_agent_profile: bool,
+    colliding_pr: Option<u64>,
+}
+
 pub(crate) async fn spawn_conflict_revision_after_ladder(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
@@ -1858,22 +1867,65 @@ pub(crate) async fn spawn_conflict_revision_after_ladder(
     attempt: &crate::work::ConflictResolution,
     use_small_agent_profile: bool,
 ) -> bool {
+    spawn_conflict_revision_inner(
+        work_db,
+        publisher,
+        pr_checker,
+        candidate,
+        probe,
+        attempt,
+        ConflictRevisionSpawnOptions {
+            use_small_agent_profile,
+            colliding_pr: None,
+        },
+    )
+    .await
+}
+
+/// Queue-eviction counterpart of [`spawn_conflict_revision_after_ladder`],
+/// preserving the colliding queued PR number when Trunk's bot comment named
+/// one.
+pub(crate) async fn spawn_conflict_revision_for_queue_eviction(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    pr_checker: &dyn PrStateChecker,
+    candidate: &PendingMergeCheck,
+    probe: &PrLifecycleProbe,
+    attempt: &crate::work::ConflictResolution,
+    colliding_pr: Option<u64>,
+) -> bool {
+    spawn_conflict_revision_inner(
+        work_db,
+        publisher,
+        pr_checker,
+        candidate,
+        probe,
+        attempt,
+        ConflictRevisionSpawnOptions {
+            use_small_agent_profile: false,
+            colliding_pr,
+        },
+    )
+    .await
+}
+
+async fn spawn_conflict_revision_inner(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    pr_checker: &dyn PrStateChecker,
+    candidate: &PendingMergeCheck,
+    probe: &PrLifecycleProbe,
+    attempt: &crate::work::ConflictResolution,
+    options: ConflictRevisionSpawnOptions,
+) -> bool {
     let Ok(Some(attempt)) = work_db.get_conflict_resolution(&attempt.id) else {
         return false;
     };
     if !matches!(attempt.status.as_str(), "pending" | "running") {
         return false;
     }
-    let spawned = maybe_spawn_conflict_revision(
-        work_db,
-        publisher,
-        pr_checker,
-        candidate,
-        probe,
-        &attempt,
-        use_small_agent_profile,
-    )
-    .await;
+    let spawned =
+        maybe_spawn_conflict_revision(work_db, publisher, pr_checker, candidate, probe, &attempt, options).await;
     if spawned && blocking_signal::unblock_for_revision(work_db, SignalKind::MergeConflict, candidate, &attempt.id) {
         publisher
             .publish_work_item_changed(
@@ -1927,8 +1979,12 @@ async fn maybe_spawn_conflict_revision(
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
     attempt: &crate::work::ConflictResolution,
-    use_small_agent_profile: bool,
+    options: ConflictRevisionSpawnOptions,
 ) -> bool {
+    let ConflictRevisionSpawnOptions {
+        use_small_agent_profile,
+        colliding_pr,
+    } = options;
     let tier = if use_small_agent_profile {
         "small_agent"
     } else {
@@ -1967,7 +2023,10 @@ async fn maybe_spawn_conflict_revision(
     // hunks" (`compose_conflict_resolution_fragment`), so rung 2 reuses it
     // unchanged — the small-agent profile only changes the effort/model
     // knob, not the prompt.
-    let description = format!("Resolve merge conflict against {base_branch}");
+    let description = match colliding_pr {
+        Some(pr) => format!("Resolve merge conflict against {base_branch} (conflicted with queued PR #{pr})"),
+        None => format!("Resolve merge conflict against {base_branch}"),
+    };
     let created_via = format!("{CREATED_VIA_MERGE_CONFLICT_PREFIX}{}", attempt.id);
 
     let revision = match work_db.create_revision(

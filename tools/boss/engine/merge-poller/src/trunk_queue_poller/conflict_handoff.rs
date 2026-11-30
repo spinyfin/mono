@@ -91,9 +91,10 @@ pub(super) async fn hand_eviction_to_conflict_lane(
     conflict_lane: Option<&dyn ConflictHandling>,
     member: &ActiveTrunkMergeIntent,
     evidence: &str,
+    colliding_pr: Option<u64>,
     outcome: &mut TrunkSweepOutcome,
 ) {
-    let Some(remediation) = start_remediation(ctx, evidence_source, conflict_lane, member).await else {
+    let Some(remediation) = start_remediation(ctx, evidence_source, conflict_lane, member, colliding_pr).await else {
         // The PR is provably out of the queue, so the card leaves the Merging
         // lane now. The hand-off is still owed: the eviction is forgotten so
         // the next sweep resolves the entry again instead of reading it as
@@ -130,18 +131,23 @@ pub(super) async fn hand_eviction_to_conflict_lane(
         work_item_id = %member.intent.work_item_id,
         pr_url = %member.intent.pr_url,
         evidence,
+        ?colliding_pr,
         ?remediation,
         "trunk queue poller: eviction was a merge failure, not a test failure; \
          handed to the conflict lane (no CI attempt consumed)",
     );
     snap_card_back_to_review(ctx, member, "trunk_queue_merge_failure", outcome).await;
+    let title = match colliding_pr {
+        Some(pr) => format!("Trunk could not merge this PR: it conflicted with queued PR #{pr}"),
+        None => "Trunk could not merge this PR: it conflicts with the target branch".to_owned(),
+    };
     file_attention(
         ctx,
         &member.product_id,
         &member.intent.work_item_id,
         QueueAttention {
             kind: TRUNK_QUEUE_MERGE_FAILURE_ATTENTION_KIND,
-            title: "Trunk could not merge this PR: it conflicts with the target branch".to_owned(),
+            title,
             body: format!(
                 "{pr} was evicted from the Trunk merge queue **before any test ran** — {evidence}.\n\n\
                  This is a merge conflict, not a CI failure. The PR's own required checks are \
@@ -158,12 +164,14 @@ pub(super) async fn hand_eviction_to_conflict_lane(
 }
 
 /// Ask the conflict lane to fix the evicted PR. `None` means the PR could not
-/// be read from GitHub, so nothing was decided and the caller must retry.
+/// be read from GitHub or the lane hit a retryable failure, so nothing was
+/// decided and the caller must retry on the next sweep.
 async fn start_remediation(
     ctx: &TrunkSweepContext<'_>,
     evidence_source: &dyn TrunkEvictionEvidence,
     conflict_lane: Option<&dyn ConflictHandling>,
     member: &ActiveTrunkMergeIntent,
+    colliding_pr: Option<u64>,
 ) -> Option<Remediation> {
     let Some(lane) = conflict_lane else {
         return Some(Remediation::LeftToConflictSweep);
@@ -198,13 +206,24 @@ async fn start_remediation(
                     &StaticPrStateChecker(PrOpenState::Open),
                     &candidate,
                     &snapshot,
+                    colliding_pr,
                 )
                 .await;
-            Some(match handoff {
-                QueueConflictHandoff::RevisionSpawned => Remediation::RevisionSpawned,
-                QueueConflictHandoff::AlreadyInFlight => Remediation::AlreadyInFlight,
-                QueueConflictHandoff::NotStarted { reason } => Remediation::NotStarted(reason),
-            })
+            match handoff {
+                QueueConflictHandoff::RevisionSpawned => Some(Remediation::RevisionSpawned),
+                QueueConflictHandoff::AlreadyInFlight => Some(Remediation::AlreadyInFlight),
+                QueueConflictHandoff::NotStarted { reason } => Some(Remediation::NotStarted(reason)),
+                QueueConflictHandoff::RetryableFailure { reason } => {
+                    tracing::warn!(
+                        work_item_id = %member.intent.work_item_id,
+                        pr_url = %member.intent.pr_url,
+                        reason,
+                        "trunk queue poller: conflict lane hit a retryable failure for an evicted PR; \
+                         retrying next cycle",
+                    );
+                    None
+                }
+            }
         }
         PrLifecycleState::Merged | PrLifecycleState::ClosedUnmerged => {
             Some(Remediation::NotStarted("the PR is no longer open".to_owned()))

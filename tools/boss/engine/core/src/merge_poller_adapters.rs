@@ -133,8 +133,9 @@ impl ConflictHandling for CoreSweepHost {
         pr_checker: &dyn PrStateChecker,
         candidate: &PendingMergeCheck,
         probe: &PrLifecycleProbe,
+        colliding_pr: Option<u64>,
     ) -> QueueConflictHandoff {
-        conflict_watch::on_queue_conflict_eviction(work_db, publisher, pr_checker, candidate, probe).await
+        conflict_watch::on_queue_conflict_eviction(work_db, publisher, pr_checker, candidate, probe, colliding_pr).await
     }
 
     async fn on_conflict_resolved(
