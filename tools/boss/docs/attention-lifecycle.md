@@ -57,7 +57,12 @@ Both apply the same rule, so the sweep is never doing anything the inline path w
 
 Attention items are scoped to one execution or one work item. A failure pattern that only exists _across_ executions has no row to live on, so it is raised as an engine-health issue instead.
 
-The first such signal is `pre_start_spawn_failure_streak` (`engine/core/src/pre_start_streak.rs`). The engine counts pre-start spawn outcomes per (driver, worker kind). Two consecutive failures with no success in between raise one alert for that combination; each further failure updates the same alert with the live count and the latest full error; the combination's next successful spawn clears it. `SlotBusy` rejections are not counted. It never pauses dispatch and changes nothing about how each failure is handled.
+The first such signal is the driver failure-streak alert (`pre_start_spawn_failure_streak` and `post_start_failure_streak`, rendered by `engine/core/src/pre_start_streak.rs`).
+
+- **Pre-start:** The engine counts pre-start spawn outcomes in memory per `(driver, worker kind)`. Two consecutive failures with no success in between raise one alert for that combination; each further failure updates the same alert with the live count and the latest full error; the combination's next successful spawn clears it. `SlotBusy` rejections are not counted.
+- **Post-start:** Derived from `work_executions` (`engine/work-db/src/post_start_streak.rs`), the same alert also fires when a `(driver, worker kind)` pair's last 5 consecutive post-start runs all end in failure (`failed`, `orphaned`, or `abandoned`, including `"no disposition"`) across at least 2 distinct work items, excluding host-environment network/API unreachable failures (`environment_failure`). It updates in place on further failures and clears on the pair's next successful (`completed`) run. While active for a `(driver, worker kind)` pair (and for runs that belonged to such a cross-item streak), progression failures of that pair do not accrue per-item progression strikes or raise per-item "could not unstick" cards; strikes resume counting normally once the alert clears.
+
+Neither alert pauses dispatch or disables/reroutes the driver.
 
 It appears in three places, all rendered from the same engine health report:
 

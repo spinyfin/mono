@@ -1,13 +1,19 @@
-//! Health-report presentation for the shared pre-start failure tracker.
+//! Health-report presentation for the shared driver failure-streak alerts
+//! (both pre-start spawn failures and post-start run failures).
 
-use boss_protocol::{EngineHealthIssue, SpawnFailureStreak};
+use boss_protocol::{EngineHealthIssue, FailureStreakPhase, SpawnFailureStreak};
 
 pub use boss_execution_contracts::{
     FailureEffect, PRE_START_FAILURE_STREAK_THRESHOLD, PreStartStreakTracker, StreakKey, UNRESOLVED_DRIVER_LABEL,
 };
 
-/// `EngineHealthIssue::kind` of the alert in the engine health report.
+/// `EngineHealthIssue::kind` of a pre-start spawn-failure streak alert in the
+/// engine health report.
 pub const PRE_START_FAILURE_STREAK_ISSUE_KIND: &str = "pre_start_spawn_failure_streak";
+
+/// `EngineHealthIssue::kind` of a post-start run-failure streak alert in the
+/// engine health report.
+pub const POST_START_FAILURE_STREAK_ISSUE_KIND: &str = "post_start_failure_streak";
 
 /// Render one active alert as the engine-health issue the app banner and
 /// `bossctl` show. The engine owns the wording; the app renders it verbatim.
@@ -25,30 +31,64 @@ pub fn health_issue_for(alert: &SpawnFailureStreak, now_epoch_secs: i64) -> Engi
             phrase
         }
     };
-    EngineHealthIssue {
-        kind: PRE_START_FAILURE_STREAK_ISSUE_KIND.to_owned(),
-        severity: "error".to_owned(),
-        title: format!(
-            "{driver} {kind} workers are failing to start: {count} consecutive failures, none succeeded \
-             (first {first})",
-            driver = alert.driver,
-            kind = alert.worker_kind,
-            count = alert.consecutive_failures,
-            first = phrase(alert.first_failure_epoch_s),
-        ),
-        body: format!(
-            "Latest error ({latest}, execution {execution}):\n{error}\n\n\
-             Every {driver} {kind} spawn since the first failure {first} has failed during spawn or \
-             spawn confirmation (no worker started its first turn). This alert updates on each further failure and clears \
-             itself on the next successful {driver} {kind} spawn. Dispatch is not paused by it. Each \
-             failed execution also has its own `spawn_failed` entry in its dispatch event log.",
-            latest = phrase(alert.latest_failure_epoch_s),
-            execution = alert.latest_execution_id,
-            error = alert.latest_error,
-            driver = alert.driver,
-            kind = alert.worker_kind,
-            first = phrase(alert.first_failure_epoch_s),
-        ),
+    match alert.phase {
+        FailureStreakPhase::PreStart => EngineHealthIssue {
+            kind: PRE_START_FAILURE_STREAK_ISSUE_KIND.to_owned(),
+            severity: "error".to_owned(),
+            title: format!(
+                "{driver} {kind} workers are failing to start: {count} consecutive failures, none succeeded \
+                 (first {first})",
+                driver = alert.driver,
+                kind = alert.worker_kind,
+                count = alert.consecutive_failures,
+                first = phrase(alert.first_failure_epoch_s),
+            ),
+            body: format!(
+                "Latest error ({latest}, execution {execution}):\n{error}\n\n\
+                 Every {driver} {kind} spawn since the first failure {first} has failed during spawn or \
+                 spawn confirmation (no worker started its first turn). This alert updates on each further failure and clears \
+                 itself on the next successful {driver} {kind} spawn. Dispatch is not paused by it. Each \
+                 failed execution also has its own `spawn_failed` entry in its dispatch event log.",
+                latest = phrase(alert.latest_failure_epoch_s),
+                execution = alert.latest_execution_id,
+                error = alert.latest_error,
+                driver = alert.driver,
+                kind = alert.worker_kind,
+                first = phrase(alert.first_failure_epoch_s),
+            ),
+        },
+        FailureStreakPhase::PostStart => {
+            let across_items = alert
+                .distinct_work_items
+                .map(|items| format!(" across {items} work items"))
+                .unwrap_or_default();
+            EngineHealthIssue {
+                kind: POST_START_FAILURE_STREAK_ISSUE_KIND.to_owned(),
+                severity: "error".to_owned(),
+                title: format!(
+                    "{driver} {kind} workers are failing after start: {count} consecutive failures{across_items}, \
+                     none succeeded (first {first})",
+                    driver = alert.driver,
+                    kind = alert.worker_kind,
+                    count = alert.consecutive_failures,
+                    first = phrase(alert.first_failure_epoch_s),
+                ),
+                body: format!(
+                    "Latest error ({latest}, execution {execution}):\n{error}\n\n\
+                     Every {driver} {kind} post-start run since the first failure {first} has ended in failure \
+                     ({count} runs{across_items}). This alert updates on each further failure and clears itself \
+                     on the next successful {driver} {kind} run. Dispatch is not paused by it; while active, \
+                     failures of this pair do not accrue per-item progression strikes.",
+                    latest = phrase(alert.latest_failure_epoch_s),
+                    execution = alert.latest_execution_id,
+                    error = alert.latest_error,
+                    driver = alert.driver,
+                    kind = alert.worker_kind,
+                    count = alert.consecutive_failures,
+                    first = phrase(alert.first_failure_epoch_s),
+                ),
+            }
+        }
     }
 }
 
@@ -227,6 +267,38 @@ mod tests {
             issue.body
         );
         assert!(issue.body.contains("exec_28"), "{}", issue.body);
+        assert!(
+            !issue.title.contains('Z') && !issue.title.contains("1970"),
+            "{}",
+            issue.title
+        );
+    }
+
+    #[test]
+    fn post_start_health_issue_carries_count_items_combination_and_latest_error() {
+        let alert = SpawnFailureStreak::builder()
+            .driver("agy")
+            .worker_kind("progression")
+            .consecutive_failures(23)
+            .first_failure_epoch_s(1_000)
+            .latest_failure_epoch_s(1_000 + 2 * 3600)
+            .latest_error("no disposition")
+            .latest_execution_id("exec_prog_23")
+            .phase(FailureStreakPhase::PostStart)
+            .distinct_work_items(9)
+            .build();
+        let issue = health_issue_for(&alert, 1_000 + 2 * 3600 + 60);
+        assert_eq!(issue.kind, POST_START_FAILURE_STREAK_ISSUE_KIND);
+        assert_eq!(issue.severity, "error");
+        assert!(issue.title.contains("agy progression"), "{}", issue.title);
+        assert!(issue.title.contains("failing after start"), "{}", issue.title);
+        assert!(
+            issue.title.contains("23 consecutive failures across 9 work items"),
+            "{}",
+            issue.title
+        );
+        assert!(issue.body.contains("no disposition"), "{}", issue.body);
+        assert!(issue.body.contains("exec_prog_23"), "{}", issue.body);
         assert!(
             !issue.title.contains('Z') && !issue.title.contains("1970"),
             "{}",
