@@ -29,19 +29,9 @@ struct WorkNavigatorReview: View {
     }
 
     var body: some View {
-        GeometryReader { geometry in
-            VStack(alignment: .leading, spacing: 10) {
-                actions
-                if geometry.size.width >= 780 {
-                    HStack(alignment: .top, spacing: 12) {
-                        guide.frame(maxWidth: .infinity, maxHeight: .infinity)
-                        diffPlaceholder.frame(width: 220)
-                    }
-                } else {
-                    diffPlaceholder
-                    guide
-                }
-            }
+        VStack(alignment: .leading, spacing: 6) {
+            actions
+            guide
         }
         .environmentObject(model)
         .environment(\.commentBackend, model.commentBridge)
@@ -62,17 +52,31 @@ struct WorkNavigatorReview: View {
     }
 
     private var actions: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(Self.gateExplanation(root)).font(.callout).foregroundStyle(.secondary)
+        HStack(spacing: 8) {
+            Image(systemName: "info.circle")
+                .help(Self.gateExplanation(root))
+                .accessibilityLabel(Self.gateExplanation(root))
+            if let url = Self.diffURL(root.prURL) {
+                Link("Open PR diff", destination: url)
+            }
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 12) { actionButtons }
-                VStack(alignment: .leading, spacing: 8) { actionButtons }
+                HStack(spacing: 8) { actionButtons }
+                Menu("Review actions") { actionButtons }
             }
         }
     }
 
     @ViewBuilder
     private var actionButtons: some View {
+        if let reader, reader.versions.count > 1 {
+            Menu("Guide versions") {
+                ForEach(reader.versions, id: \.id) { version in
+                    Button("\(version.generatedAt) · \(version.id)") {
+                        model.loadNavigatorReviewGuide(for: root, versionID: version.id)
+                    }
+                }
+            }
+        }
         if let versionID = reader?.versionID {
             Button("Open guide in window") { model.openReviewGuide(versionId: versionID, rootTaskId: root.id) }
         }
@@ -89,35 +93,15 @@ struct WorkNavigatorReview: View {
 
     private var guide: some View {
         VStack(spacing: 0) {
-            // Cap the metadata area so attachments and findings cannot crowd
-            // the markdown out of a short or narrow detail pane.
-            ScrollView {
-                ReviewGuideViewerHeader(
-                    chatModel: model, rootTaskId: root.id, generatedAt: content?.generatedAt,
-                    inlineGuide: InlineReviewGuideHeader(
-                        versionID: reader?.versionID, comparisonID: content?.comparisonId,
-                        artifact: artifact,
-                        openVersion: { model.loadNavigatorReviewGuide(for: root, versionID: $0) }
-                    ),
-                    isReadOnly: context.isReadOnly, isActive: isActive
-                )
-                if let reader {
-                    HStack {
-                        Text("Version: \(reader.versionID)").font(.caption2.monospaced()).textSelection(.enabled)
-                        if reader.versions.count > 1 {
-                            Menu("Viewed versions") {
-                                ForEach(reader.versions, id: \.id) { version in
-                                    Button("\(version.generatedAt) · \(version.id)") {
-                                        model.loadNavigatorReviewGuide(for: root, versionID: version.id)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                }
-            }
-            .frame(maxHeight: 210)
+            ReviewGuideViewerHeader(
+                chatModel: model, rootTaskId: root.id, generatedAt: content?.generatedAt,
+                inlineGuide: InlineReviewGuideHeader(
+                    versionID: reader?.versionID, comparisonID: content?.comparisonId,
+                    artifact: artifact,
+                    openVersion: { model.loadNavigatorReviewGuide(for: root, versionID: $0) }
+                ),
+                isReadOnly: context.isReadOnly, isActive: isActive
+            )
             guideBody
         }
     }
@@ -126,7 +110,8 @@ struct WorkNavigatorReview: View {
     private var guideBody: some View {
         switch reader?.state {
         case .loaded(let content):
-            MarkdownViewerView(title: "Review guide", source: content.markdown, artifact: artifact)
+            MarkdownDocumentChrome(title: "Review guide", source: content.markdown, artifact: artifact, compact: true)
+                .environment(\.markdownCompactHeadings, true)
                 .id(content.id)
         case .loading:
             ProgressView("Loading review guide…").frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -148,20 +133,6 @@ struct WorkNavigatorReview: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-    }
-
-    private var diffPlaceholder: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label("Diff preview", systemImage: "doc.text.magnifyingglass").font(.headline)
-            Text("Not available in this view.").font(.callout).foregroundStyle(.secondary)
-            if let url = Self.diffURL(root.prURL) {
-                Link("Open PR diff on GitHub", destination: url)
-            }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 6))
-        .accessibilityIdentifier("navigator-diff-placeholder")
     }
 
     static func diffURL(_ prURL: String?) -> URL? {

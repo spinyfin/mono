@@ -20,7 +20,17 @@ private struct MarkdownEditorialStyleKey: EnvironmentKey {
     static let defaultValue = false
 }
 
+/// Side-pane guides retain document body styling with smaller headings.
+private struct MarkdownCompactHeadingsKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
 extension EnvironmentValues {
+    var markdownCompactHeadings: Bool {
+        get { self[MarkdownCompactHeadingsKey.self] }
+        set { self[MarkdownCompactHeadingsKey.self] = newValue }
+    }
+
     var markdownProseMeasure: CGFloat? {
         get { self[MarkdownProseMeasureKey.self] }
         set { self[MarkdownProseMeasureKey.self] = newValue }
@@ -912,9 +922,9 @@ struct BossStructuredTextStyle: StructuredText.Style {
     let tableCellStyle: BossTableCellStyle
     let thematicBreakStyle: BossThematicBreakStyle
 
-    init(editorial: Bool) {
+    init(editorial: Bool, compactHeadings: Bool = false) {
         inlineStyle = .boss(editorial: editorial)
-        headingStyle = .boss(editorial: editorial)
+        headingStyle = .boss(editorial: editorial && !compactHeadings)
         paragraphStyle = .boss(editorial: editorial)
         blockQuoteStyle = .boss(editorial: editorial)
         codeBlockStyle = .boss(editorial: editorial)
@@ -931,11 +941,12 @@ struct BossStructuredTextStyle: StructuredText.Style {
 
 private struct BossMarkdownTheme<Content: View>: View {
     @Environment(\.markdownEditorialStyle) private var isEditorial
+    @Environment(\.markdownCompactHeadings) private var compactHeadings
     let content: Content
 
     var body: some View {
         let styled = content
-            .textual.structuredTextStyle(BossStructuredTextStyle(editorial: isEditorial))
+            .textual.structuredTextStyle(BossStructuredTextStyle(editorial: isEditorial, compactHeadings: compactHeadings))
             .textual.highlighterTheme(isEditorial ? BossMarkdownHighlighterTheme.editorial : .default)
             // The gap between items is derived from the same leading the
             // paragraph style uses, so it is never tighter than the lines
