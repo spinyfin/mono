@@ -548,11 +548,15 @@ PYTHON_RELOCATE_RE = re.compile(
     # `p = Path(...); p.replace(...)` is accepted residue: it can only move a
     # path the body already names. Aliased imports (`from os import replace`,
     # `import os as o`, `from pathlib import Path as P`) are not.
-    r"|(?<![A-Za-z0-9_])os\s*\.\s*replace(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9_])(?:os|posix|nt)\s*\.\s*replace(?![A-Za-z0-9_])"
     r"|(?<![A-Za-z0-9_])Path\s*\([^)]*\)\s*\.\s*replace(?![A-Za-z0-9_])"
-    r"|(?<![A-Za-z0-9_])from\s+(?:os|pathlib|shutil)\s+import\b[^\n;]*\b(?:replace|rename|renames|move)\b"
-    r"|(?<![A-Za-z0-9_])from\s+pathlib\s+import\b[^\n;]*\bPath\s+as\b"
-    r"|(?<![A-Za-z0-9_])import\s+(?:os|pathlib)\s+as\b"
+    # A from-import list may be parenthesised across lines.
+    r"|(?<![A-Za-z0-9_])from\s+(?:os|posix|nt|pathlib|shutil)\s+import\s*"
+    r"(?:\([^)]*?\b(?:replace|rename|renames|move)\b|[^\n;(]*\b(?:replace|rename|renames|move)\b)"
+    r"|(?<![A-Za-z0-9_])from\s+pathlib\s+import\s*(?:\([^)]*?|[^\n;(]*)\bPath\s+as\b"
+    # Any `os as x` / `posix as x` / `pathlib as x` in an import statement,
+    # including later items of a comma list.
+    r"|(?<![A-Za-z0-9_])import\s+[^\n;]*?(?<![A-Za-z0-9_.])(?:os|posix|nt|pathlib)\s+as\b"
 )
 PYTHON_HOME_BUILDER_RE = re.compile(
     r"HOME|expanduser|\.home\s*\(|getenv|environ|getpwuid|getpass|~"
@@ -1656,8 +1660,8 @@ def relocation_places_link(rest, policy, current):
         return within_conversation_scratch(resolve_path(token, policy, cwd), policy)
 
     dest_tokens = list(info["dest_tokens"])
-    if info["uses_cwd"] and not dest_tokens:
-        dest_tokens = ["."]
+    if info["uses_cwd"]:
+        dest_tokens.append(".")
     if not any(in_scratch(token) for token in dest_tokens):
         return False
     if info["kind"] in ("extract", "rsync"):
@@ -1672,6 +1676,7 @@ def relocation_places_link(rest, policy, current):
 
 
 def link_creation_touches_protected(rest, policy, current):
+    rest = strip_launchers(rest)
     program = os.path.basename(rest[0]) if rest else ""
     if relocation_places_link(rest, policy, current):
         return True

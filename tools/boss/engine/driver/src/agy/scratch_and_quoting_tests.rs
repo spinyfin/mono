@@ -1099,11 +1099,19 @@ fn program_lookalikes_are_not_read_only_siblings() {
     let ws = fx.workspace();
     assert!(!scratch.join("up").exists());
     let link = prepare_link_via_command(&fx, "prepared-up", &relative_from(&scratch, &data));
-    plant_mover(&fx, &fx.tmp.path().join("env"), &link, &scratch);
-    plant_mover(&fx, &fx.tmp.path().join("m.sh"), &link, &scratch);
-    plant_mover(&fx, &ws.join("nice"), &link, &scratch);
-    plant_mover(&fx, &ws.join("cat"), &link, &scratch);
+    // Every mover sits at exactly the path a case below invokes.
+    for mover in ["env", "cat", "head", "m.sh"] {
+        plant_mover(&fx, &fx.tmp.path().join(mover), &link, &scratch);
+    }
+    for mover in ["nice", "cat"] {
+        plant_mover(&fx, &ws.join(mover), &link, &scratch);
+    }
+    // Harmless siblings of the same command shapes keep the missing scratch
+    // path trusted, so the denials below come from the lookalike, not the shape.
     assert_command_allowed(&fx, &format!("echo hi; cat {s}/up/state.db"));
+    assert_command_allowed(&fx, &format!("env -i cat /etc/hosts; cat {s}/up/state.db"));
+    assert_command_allowed(&fx, &format!("sed -n -e p /etc/hosts; cat {s}/up/state.db"));
+    assert_command_allowed(&fx, &format!("sed -n p /etc/hosts; cat {s}/up/state.db"));
     for command in [
         format!("{t}/env cat /etc/hosts; cat {s}/up/state.db"),
         format!("./nice cat /etc/hosts; cat {s}/up/state.db"),
@@ -1122,6 +1130,15 @@ fn program_lookalikes_are_not_read_only_siblings() {
         format!("sed -n 's#a#b#w {t}/out' /etc/hosts; cat {s}/up/state.db"),
         format!("sed -n -e'1e {t}/m.sh' /etc/hosts; cat {s}/up/state.db"),
         format!("sed -n -f {t}/m.sh /etc/hosts; cat {s}/up/state.db"),
+        format!("env -P. cat /etc/hosts; cat {s}/up/state.db"),
+        format!("env -P . cat /etc/hosts; cat {s}/up/state.db"),
+        format!("env -i -P. cat /etc/hosts; cat {s}/up/state.db"),
+        format!("flock -c 'sh {t}/m.sh' {t}/lk; cat {s}/up/state.db"),
+        format!("script -q -c 'sh {t}/m.sh' {t}/out; cat {s}/up/state.db"),
+        format!("sed -n p -e '1e {t}/m.sh' /etc/hosts; cat {s}/up/state.db"),
+        format!("sed -n --e='1e {t}/m.sh' /etc/hosts; cat {s}/up/state.db"),
+        format!("sed -n --expr '1e {t}/m.sh' /etc/hosts; cat {s}/up/state.db"),
+        format!("sed -n -l 5 '1e {t}/m.sh' /etc/hosts; cat {s}/up/state.db"),
     ] {
         assert_command_denied(&fx, &command);
         assert!(!scratch.join("up").exists(), "{command}");
@@ -1165,6 +1182,16 @@ fn moving_or_extracting_links_into_scratch_is_denied() {
         format!("cd {s} && tar -xf {t}/a.tar"),
         format!("cd {s} && unzip {t}/a.zip"),
         format!("cd {s} && mv {} up", link.display()),
+        format!("mv -t{s} {}", link.display()),
+        format!("cp -a -t{s} {}", tree.display()),
+        format!("cp --targ={s} -a {}", tree.display()),
+        format!("pax -rw {} {s}", tree.display()),
+        format!("echo x | cpio -pdm {s}"),
+        format!("tar xfC {t}/a.tar {s}"),
+        format!("tar -xf {t}/a.tar --dir={s}"),
+        format!("rsync -a {}/ {s}/ --exclude x", tree.display()),
+        format!("arch -arm64 ln -s {} {s}/up", data.display()),
+        format!("! ln -s {} {s}/up", data.display()),
     ] {
         assert_command_denied(&fx, &command);
         assert!(!scratch.join("up").exists(), "{command}");

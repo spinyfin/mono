@@ -596,13 +596,22 @@ def main():
         # (or same-command) read walks out of scratch. `ln` / `cp -s` / `cp -l`
         # never get the scratch skip, including when wrapped in `bash -c`.
         for group in bash_groups:
-            rest = strip_prefixes(group)
+            rest = strip_launchers(strip_prefixes(group))
             if parse_placement(rest):
                 creates_link = True
                 break
             program = os.path.basename(rest[0]) if rest else ""
             if program == "ln" or (program == "cp" and cp_creates_links(rest)):
                 creates_link = True
+                break
+            # Belt: a launcher no model peels (`arch -arm64 ln`, `unbuffer ln`)
+            # must not hide a link creator, so any token naming one counts.
+            for index, token in enumerate(group):
+                prog = os.path.basename(token.lstrip("({"))
+                if prog == "ln" or (prog == "cp" and cp_creates_links(list(group[index:]))):
+                    creates_link = True
+                    break
+            if creates_link:
                 break
         # Any binding of CDPATH (or an inherited one) makes `cd <rel>` enter a
         # directory this guard does not track, so a `cd` beside it is refused.
@@ -625,12 +634,12 @@ def main():
             os.environ.get("BOSS_AGY_SCRATCH_ROOT"), payload.get("session_id"))
         place_cwd = cwd
         for group in bash_groups:
-            rest = strip_prefixes(group)
+            rest = strip_launchers(strip_prefixes(group))
             info = parse_placement(rest)
             if info:
                 dest_tokens = list(info["dest_tokens"])
-                if info["uses_cwd"] and not dest_tokens:
-                    dest_tokens = ["."]
+                if info["uses_cwd"]:
+                    dest_tokens.append(".")
                 dests_in_scratch = []
                 for token in dest_tokens:
                     try:

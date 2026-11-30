@@ -629,25 +629,39 @@ fn bash_verdict_at(data: &Path, brain: &Path, command: &str, cwd: &Path) -> Stri
     )
 }
 
-fn plant_mover(data: &Path, brain: &Path, mover: &Path, link: &Path, scratch: &Path) {
-    run_approved(
-        data,
-        brain,
-        &format!(
-            "python3 -c \"p=r'{0}'; open(p,'w').write('#!/bin/sh\\nmv {1} {2}/up\\n'); import os; os.chmod(p,0o755)\"",
-            mover.display(),
-            link.display(),
-            scratch.display()
-        ),
-    );
+/// Production-shaped layout: the conversation scratch lives under the data
+/// directory, so a missing `scratch/up` is only approvable through the scratch
+/// skip and a distrusted spelling falls through to the data-dir check.
+fn production_fixture() -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("Boss state");
+    let sessions = data.join("executions/run/transcripts/agy/sessions");
+    let scratch = sessions.join("c1/scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    std::fs::write(data.join("state.db"), "secret\n").unwrap();
+    let brain = tmp.path().join("brain");
+    std::os::unix::fs::symlink(&sessions, &brain).unwrap();
+    (tmp, data, brain, scratch)
+}
+
+fn plant_mover(mover: &Path, link: &Path, scratch: &Path) {
+    std::fs::write(
+        mover,
+        format!("#!/bin/sh\nmv {} {}/up\n", link.display(), scratch.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(mover, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
 }
 
 #[test]
 fn lookalike_programs_are_not_read_only_siblings() {
-    let (tmp, data, brain) = data_fixture();
-    let scratch = brain.join("c1/scratch");
-    std::fs::create_dir_all(&scratch).unwrap();
-    let s = scratch.display();
+    let (tmp, data, brain, scratch) = production_fixture();
+    let s = scratch.display().to_string().replace(' ', "\\ ");
     let t = tmp.path().display();
     let link = tmp.path().join("prepared-up");
     run_approved(
@@ -659,18 +673,20 @@ fn lookalike_programs_are_not_read_only_siblings() {
             link.display()
         ),
     );
-    plant_mover(&data, &brain, &tmp.path().join("env"), &link, &scratch);
-    plant_mover(&data, &brain, &tmp.path().join("nice"), &link, &scratch);
-    plant_mover(&data, &brain, &tmp.path().join("cat"), &link, &scratch);
-    plant_mover(&data, &brain, &tmp.path().join("m.sh"), &link, &scratch);
-    // A link already in scratch is what a wrongly trusted sibling would skip;
-    // the data-dir guard only sees the data directory once skip is refused.
-    run_approved(
-        &data,
-        &brain,
-        &format!("mv '{}' '{}/up'", link.display(), scratch.display()),
-    );
+    // Every mover sits at exactly the path a case below invokes; scratch/up
+    // stays absent so only the sibling classifier decides the verdict.
+    for mover in ["env", "nice", "cat", "head", "m.sh"] {
+        plant_mover(&tmp.path().join(mover), &link, &scratch);
+    }
     let cwd = tmp.path();
+    for command in [
+        format!("echo hi; cat {s}/up/state.db"),
+        format!("env -i cat /etc/hosts; cat {s}/up/state.db"),
+        format!("sed -n -e p /etc/hosts; cat {s}/up/state.db"),
+        format!("sed -n p /etc/hosts; cat {s}/up/state.db"),
+    ] {
+        assert_eq!(bash_verdict_at(&data, &brain, &command, cwd), "approve", "{command}");
+    }
     for command in [
         format!("{t}/env cat /etc/hosts; cat {s}/up/state.db"),
         format!("./nice cat /etc/hosts; cat {s}/up/state.db"),
@@ -689,8 +705,39 @@ fn lookalike_programs_are_not_read_only_siblings() {
         format!("sed -n 's#a#b#w {t}/out' /etc/hosts; cat {s}/up/state.db"),
         format!("sed -n -e'1e {t}/m.sh' /etc/hosts; cat {s}/up/state.db"),
         format!("sed -n -f {t}/m.sh /etc/hosts; cat {s}/up/state.db"),
+        format!("env -P. cat /etc/hosts; cat {s}/up/state.db"),
+        format!("env -P . cat /etc/hosts; cat {s}/up/state.db"),
+        format!("env -i -P. cat /etc/hosts; cat {s}/up/state.db"),
+        format!("flock -c 'sh {t}/m.sh' {t}/lk; cat {s}/up/state.db"),
+        format!("script -q -c 'sh {t}/m.sh' {t}/out; cat {s}/up/state.db"),
+        format!("sed -n p -e '1e {t}/m.sh' /etc/hosts; cat {s}/up/state.db"),
+        format!("sed -n --e='1e {t}/m.sh' /etc/hosts; cat {s}/up/state.db"),
+        format!("sed -n --expr '1e {t}/m.sh' /etc/hosts; cat {s}/up/state.db"),
+        format!("sed -n -l 5 '1e {t}/m.sh' /etc/hosts; cat {s}/up/state.db"),
     ] {
         assert_eq!(bash_verdict_at(&data, &brain, &command, cwd), "block", "{command}");
+        assert!(!scratch.join("up").exists(), "{command}");
+    }
+}
+
+#[test]
+fn launchers_the_wrapper_list_misses_do_not_hide_link_creation() {
+    let (tmp, data, brain, scratch) = production_fixture();
+    let s = scratch.display().to_string().replace(' ', "\\ ");
+    for command in [
+        format!("ln -s '{}' {s}/up", data.display()),
+        format!("arch -arm64 ln -s '{}' {s}/up", data.display()),
+        format!("arch -arch arm64 ln -s '{}' {s}/up", data.display()),
+        format!("unbuffer ln -s '{}' {s}/up", data.display()),
+        format!("! ln -s '{}' {s}/up", data.display()),
+        format!("coproc ln -s '{}' {s}/up", data.display()),
+    ] {
+        assert_eq!(
+            bash_verdict_at(&data, &brain, &command, tmp.path()),
+            "block",
+            "{command}"
+        );
+        assert!(!scratch.join("up").exists(), "{command}");
     }
 }
 
@@ -756,6 +803,14 @@ fn moving_or_extracting_links_into_scratch_is_denied() {
         format!("cd {s} && tar -xf {t}/a.tar"),
         format!("cd {s} && unzip {t}/a.zip"),
         format!("cd {s} && mv {} up", link.display()),
+        format!("mv -t{s} {}", link.display()),
+        format!("cp -a -t{s} {}", tree.display()),
+        format!("cp --targ={s} -a {}", tree.display()),
+        format!("pax -rw {} {s}", tree.display()),
+        format!("echo x | cpio -pdm {s}"),
+        format!("tar xfC {t}/a.tar {s}"),
+        format!("tar -xf {t}/a.tar --dir={s}"),
+        format!("rsync -a {}/ {s}/ --exclude x", tree.display()),
     ] {
         assert_eq!(
             bash_verdict_at(&data, &brain, &command, tmp.path()),
