@@ -29,8 +29,10 @@ fn context(working_dir: &Path, claude_config: &Path) -> CoordinatorUsageContext 
         .build()
 }
 
-fn with_arms(mut context: CoordinatorUsageContext, arms: &'static str) -> CoordinatorUsageContext {
-    context.experiment_arms = Some(ExperimentArmsResolver::new(move |_| Some(arms.to_owned())));
+fn with_launch_arms(mut context: CoordinatorUsageContext, arms: &'static str) -> CoordinatorUsageContext {
+    if let Some(record) = context.live_record.as_mut() {
+        record.experiment_arms = Some(arms.to_owned());
+    }
     context
 }
 
@@ -247,7 +249,7 @@ async fn experiment_arms_are_recorded_once_when_a_session_is_first_captured() {
     std::fs::write(&transcript, SESSION).unwrap();
 
     let recorder = CoordinatorUsageRecorder::for_claude_transcripts();
-    let first = with_arms(
+    let first = with_launch_arms(
         context(&working_dir, &claude_config),
         r#"{"coordinator_autocompact":"treatment"}"#,
     );
@@ -265,7 +267,7 @@ async fn experiment_arms_are_recorded_once_when_a_session_is_first_captured() {
         &transcript,
         r#"{"type":"assistant","timestamp":"2026-11-25T12:05:00Z","message":{"id":"msg_f","model":"claude-opus-5-5","usage":{"input_tokens":1,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
     );
-    let later = with_arms(
+    let later = with_launch_arms(
         context(&working_dir, &claude_config),
         r#"{"coordinator_autocompact":"control"}"#,
     );
@@ -280,7 +282,7 @@ async fn experiment_arms_are_recorded_once_when_a_session_is_first_captured() {
 }
 
 #[tokio::test]
-async fn a_session_captured_without_a_resolver_stays_not_recorded() {
+async fn a_session_captured_without_launch_arms_stays_not_recorded() {
     let (_db_dir, db) = crate::test_support::open_db();
     let dir = TempDir::new().unwrap();
     let (working_dir, claude_config, projects_dir) = setup_projects_dir(&dir);
@@ -291,7 +293,7 @@ async fn a_session_captured_without_a_resolver_stays_not_recorded() {
         .sync(&db, &context(&working_dir, &claude_config))
         .await
         .unwrap();
-    let late = with_arms(
+    let late = with_launch_arms(
         context(&working_dir, &claude_config),
         r#"{"coordinator_autocompact":"treatment"}"#,
     );
@@ -303,5 +305,67 @@ async fn a_session_captured_without_a_resolver_stays_not_recorded() {
     assert!(
         records.iter().all(|r| r.experiment_arms.is_none()),
         "arms learned after the first capture cannot be attributed to the sessions already measured"
+    );
+}
+
+#[tokio::test]
+async fn a_historical_transcript_with_no_launch_evidence_stays_not_recorded() {
+    let (_db_dir, db) = crate::test_support::open_db();
+    let dir = TempDir::new().unwrap();
+    let (working_dir, claude_config, projects_dir) = setup_projects_dir(&dir);
+    std::fs::write(projects_dir.join("sess-hist.jsonl"), SESSION).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    // Spawn is in the future of this file's creation, so the transcript is
+    // not the live session and has no launch record to copy arms from.
+    let mut live = live_record("tok-live", "opus", now + 600);
+    live.experiment_arms = Some(r#"{"coordinator_autocompact":"treatment"}"#.to_owned());
+    let ctx = CoordinatorUsageContext::builder()
+        .working_directory(working_dir)
+        .claude_config_dir(claude_config)
+        .live_record(live)
+        .now_epoch_s(now)
+        .build();
+
+    CoordinatorUsageRecorder::for_claude_transcripts()
+        .sync(&db, &ctx)
+        .await
+        .unwrap();
+    let records = coordinator_runs(&db);
+    assert!(
+        !records.is_empty(),
+        "the historical transcript is still captured for tokens"
+    );
+    assert!(
+        records.iter().all(|r| r.experiment_arms.is_none()),
+        "a transcript discovered without launch evidence stays not_recorded, even when the live spawn has arms"
+    );
+}
+
+#[tokio::test]
+async fn a_flag_flip_before_first_capture_still_records_the_launch_arms() {
+    let (_db_dir, db) = crate::test_support::open_db();
+    let dir = TempDir::new().unwrap();
+    let (working_dir, claude_config, projects_dir) = setup_projects_dir(&dir);
+    std::fs::write(projects_dir.join("sess-launch.jsonl"), SESSION).unwrap();
+
+    // Launch stored treatment. Live flags would now say control; capture
+    // reads the spawn record, not the current flags.
+    let ctx = with_launch_arms(
+        context(&working_dir, &claude_config),
+        r#"{"coordinator_autocompact":"treatment"}"#,
+    );
+    CoordinatorUsageRecorder::for_claude_transcripts()
+        .sync(&db, &ctx)
+        .await
+        .unwrap();
+    let records = coordinator_runs(&db);
+    assert!(
+        records
+            .iter()
+            .all(|r| r.experiment_arms.as_deref() == Some(r#"{"coordinator_autocompact":"treatment"}"#)),
+        "the first capture copies the arms written at spawn, not whatever flags are on now"
     );
 }

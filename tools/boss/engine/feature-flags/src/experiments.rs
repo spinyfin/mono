@@ -434,7 +434,6 @@ pub fn resolve_coordinator_arms(specs: &[ExperimentSpec], flag: &dyn Fn(&str) ->
         .collect()
 }
 
-
 /// The arm of each experiment that was running for one execution's first
 /// launch. Stored as one text value in the launch record.
 ///
@@ -637,7 +636,6 @@ impl FeatureFlagsStore {
     pub fn resolve_coordinator_experiment_arms(&self) -> ExperimentArmSet {
         resolve_coordinator_arms(EXPERIMENTS, &|name| self.is_enabled(name))
     }
-
 
     /// Rewrite every key of `arms` whose experiment is not running now to
     /// [`ExperimentArm::Stopped`]. See [`ExperimentArmSet::stop_where_not_running`].

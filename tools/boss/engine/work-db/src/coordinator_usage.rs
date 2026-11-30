@@ -1067,9 +1067,10 @@ fn upsert_facts_snapshot(
         None => load_slices(conn, &snapshot.session_id)?,
     };
 
-    // Arms are fixed when the session is first captured. A session with stored
-    // state or slices from before the arms were recorded stays unrecorded, so a
-    // flag turned on later is never read back onto usage captured before it.
+    // Arms are fixed when the session is first captured, from launch-time
+    // evidence on the snapshot. A session with stored state or slices from
+    // before arms were recorded, or a historical transcript with no launch
+    // record, stays unrecorded: live flags are never sampled onto it later.
     let first_capture = !state_existed && legacy.is_empty();
     let experiment_arms = state_row
         .as_ref()

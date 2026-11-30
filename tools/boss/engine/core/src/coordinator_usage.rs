@@ -49,32 +49,6 @@ pub const CLAUDE_TRANSCRIPT_SOURCE: &str = "claude_transcript";
 
 const HOUR_SECS: i64 = 3_600;
 
-/// Resolves the coordinator-lane experiment arms that apply to a session, as
-/// the canonical text the usage report groups by (`None` when the engine cannot
-/// say). It is called with the session id when a session is first captured; the
-/// store records the answer once and never overwrites it, so a later flag change
-/// does not reattribute a session that was already measured.
-#[derive(Clone)]
-pub struct ExperimentArmsResolver(Arc<ArmsResolveFn>);
-
-type ArmsResolveFn = dyn Fn(&str) -> Option<String> + Send + Sync;
-
-impl ExperimentArmsResolver {
-    pub fn new(resolve: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
-        Self(Arc::new(resolve))
-    }
-
-    fn resolve(&self, session_id: &str) -> Option<String> {
-        (self.0)(session_id)
-    }
-}
-
-impl std::fmt::Debug for ExperimentArmsResolver {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ExperimentArmsResolver")
-    }
-}
-
 /// Inputs supplied to a [`CoordinatorUsageSource`] on each sync pass.
 #[derive(Debug, Clone, bon::Builder)]
 #[builder(on(String, into))]
@@ -86,12 +60,12 @@ pub struct CoordinatorUsageContext {
     /// When `None`, resolved from `CLAUDE_CONFIG_DIR` then `$HOME/.claude`.
     pub claude_config_dir: Option<PathBuf>,
     /// Current durable coordinator tmux record from `WorkDb`, if one exists.
+    /// The live session's experiment arms are copied from this record's
+    /// launch-time `experiment_arms`; a transcript with no matching launch
+    /// stays unrecorded.
     pub live_record: Option<CoordinatorTmuxRecord>,
     /// Current wall-clock time (epoch seconds).
     pub now_epoch_s: i64,
-    /// Which coordinator-lane experiments and arms apply to a session. `None`
-    /// records nothing, which the report shows as `not_recorded`.
-    pub experiment_arms: Option<ExperimentArmsResolver>,
 }
 
 impl CoordinatorUsageContext {
@@ -694,10 +668,9 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
                         .fallback_ts(fallback_ts)
                         .maybe_gap(gap.as_deref())
                         .maybe_experiment_arms(
-                            context
-                                .experiment_arms
-                                .as_ref()
-                                .and_then(|resolver| resolver.resolve(session_id)),
+                            is_active
+                                .then(|| live_record.and_then(|r| r.experiment_arms.clone()))
+                                .flatten(),
                         )
                         .build(),
                     &capture.acc,
@@ -740,6 +713,7 @@ fn emit_unmeasured_spawn_placeholder(
         CoordinatorSessionSnapshot::builder()
             .session_id(session_id.clone())
             .spawn_token(rec.spawn_token.clone())
+            .maybe_experiment_arms(rec.experiment_arms.clone())
             .slices(vec![
                 CoordinatorUsageSlice::builder()
                     .session_id(session_id)

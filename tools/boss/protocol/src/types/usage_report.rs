@@ -745,8 +745,8 @@ pub struct CoordinatorDayUsage {
     pub compactions: Option<i64>,
     pub inbound_turns: Option<i64>,
     /// The coordinator experiment arms in force for the session, in the same
-    /// encoding as the `experiment_arm` dimension. `None` when the session was
-    /// first captured before arms were recorded.
+    /// encoding as the `experiment_arm` dimension. `None` when the session has
+    /// no launch record, or was first captured before arms were recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub experiment_arms: Option<String>,
 }
