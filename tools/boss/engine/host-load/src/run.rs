@@ -53,9 +53,9 @@ fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-/// Spawn the sampler on the current tokio runtime, owned by the engine
-/// task scope when one is active (`boss_task_scope::spawn` falls back to
-/// `tokio::spawn` outside a scope, so standalone tests are unchanged).
+/// Spawn the sampler through `boss_task_scope::spawn`, so engine shutdown
+/// cancels and drains it with the other background loops. Outside a scope
+/// (e.g. standalone tests), it runs as a plain `tokio::spawn` task.
 ///
 /// The syscalls run inline (microseconds); only the database write goes
 /// through `spawn_blocking`, so a contended shared connection can never
