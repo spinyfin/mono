@@ -1137,7 +1137,7 @@ impl WorkDb {
                         e.pre_start_failure_count, e.dispatch_not_before, e.pr_url, e.pr_head_before,
                         e.prefer_is_soft, e.worker_branch_prefix, e.transient_failure_count,
                         e.allow_dirty, e.branch_naming, e.dispatch_wait_reason, e.dispatch_wait_since,
-                        e.driver_runtime_state, e.driver, e.model, e.effort_level, e.pr_head_after, e.last_error, e.host_id, e.dispatch_wait_blocker_id, e.created_via, e.launch_failed, e.force_launched, e.operator_forced_admission, e.progression_disposition
+                        e.driver_runtime_state, e.driver, e.model, e.effort_level, e.pr_head_after, e.last_error, e.superseded_by_pr, e.host_id, e.dispatch_wait_blocker_id, e.created_via, e.launch_failed, e.force_launched, e.operator_forced_admission, e.progression_disposition
                  FROM work_executions e
                  JOIN tasks t ON t.id = e.work_item_id
                  WHERE t.kind IN ('chore', 'followup')
