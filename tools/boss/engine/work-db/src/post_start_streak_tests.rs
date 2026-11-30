@@ -413,3 +413,6 @@ fn premature_item_card_is_withdrawn_once_cross_item_driver_streak_trips() {
     );
     assert!(fx.open_question(&item_1).is_none());
 }
+
+#[path = "post_start_streak_regression_tests.rs"]
+mod regressions;

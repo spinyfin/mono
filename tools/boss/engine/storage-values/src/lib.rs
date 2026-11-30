@@ -21,6 +21,7 @@ pub mod pool_policy;
 pub mod postmortem_brief;
 pub mod progression;
 pub mod provider_credits;
+pub mod worker_kind;
 
 mod semantic_progress;
 pub use semantic_progress::{

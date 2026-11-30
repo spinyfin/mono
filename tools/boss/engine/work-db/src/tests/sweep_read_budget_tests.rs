@@ -217,6 +217,9 @@ type Read = (&'static str, &'static str, u64, fn(&WorkDb));
 /// The recurring reads, with the timer that drives each and its page budget.
 fn recurring_reads() -> Vec<Read> {
     vec![
+        ("post-start streak health", "execution terminal", 64, |db| {
+            db.active_post_start_failure_streaks().unwrap();
+        }),
         ("review verdict applier", "10 s", READ_BUDGET_PAGES, |db| {
             db.list_proposed_review_verdicts().unwrap();
         }),

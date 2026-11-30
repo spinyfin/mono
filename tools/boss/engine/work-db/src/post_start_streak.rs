@@ -16,12 +16,12 @@
 //!   when its trailing contiguous qualifying post-start runs (newest first,
 //!   stopped by the first `completed` run) are at least
 //!   [`POST_START_FAILURE_STREAK_THRESHOLD`] (5) failures spanning at least
-//!   [`POST_START_FAILURE_STREAK_MIN_ITEMS`] (2) distinct work items.
+//!   [`POST_START_FAILURE_STREAK_MIN_ITEMS`] (2) distinct work items among the newest five failures.
 //! - The alert clears as soon as the pair's next qualifying post-start run ends
 //!   `completed`.
 //! - For progression runs, [`progression_driver_streak_executions_view_sql`]
 //!   identifies every failing run that belonged to such a cross-item streak
-//!   (both active and historical) using the exact same predicate and island
+//!   (both active and historical) using the same incremental island
 //!   partitioning, so those failures do not accrue per-item progression strikes
 //!   while the alert is active and do not retroactively blame items once the
 //!   alert clears; new failures after a clearing success resume counting
@@ -30,7 +30,7 @@
 use super::*;
 use crate::progression_candidates::{environment_failed_sql, execution_error_sql, launch_failed_sql};
 use boss_engine_storage_values::driver_failure_streak::{
-    POST_START_FAILURE_STREAK_MIN_ITEMS, POST_START_FAILURE_STREAK_THRESHOLD, worker_kind_label_sql,
+    POST_START_FAILURE_STREAK_MIN_ITEMS, POST_START_FAILURE_STREAK_THRESHOLD,
 };
 use boss_protocol::{FailureStreakPhase, SpawnFailureStreak};
 
@@ -49,54 +49,20 @@ fn qualifying_post_start_where_sql(x: &str) -> String {
     )
 }
 
-/// `CREATE VIEW progression_driver_streak_executions` SQL embedded by
-/// `progression_candidates::views_sql`. Emits the `execution_id` of every
-/// post-start failing `progression` execution that belongs to a cross-item
-/// driver failure streak (at least [`POST_START_FAILURE_STREAK_THRESHOLD`]
-/// consecutive failures across at least [`POST_START_FAILURE_STREAK_MIN_ITEMS`]
-/// distinct work items for the same driver with no qualifying `completed` run
-/// in between).
+#[path = "post_start_streak_schema.rs"]
+mod schema;
+pub(crate) use schema::{migrate, refresh_triggers};
+
+/// Indexed membership lookup; historical islands keep their final verdict
+/// after recovery, while the current island uses its newest five failures.
 pub(crate) fn progression_driver_streak_executions_view_sql() -> String {
-    let qualifying = qualifying_post_start_where_sql("x");
     format!(
         "CREATE VIEW progression_driver_streak_executions AS
-         WITH post_start AS (
-             SELECT x.id AS execution_id,
-                    x.work_item_id AS work_item_id,
-                    TRIM(x.driver) AS driver,
-                    x.status AS status,
-                    COALESCE(CAST(x.finished_at AS INTEGER), CAST(x.created_at AS INTEGER)) AS finish_epoch,
-                    x.rowid AS exec_rowid
-             FROM work_executions x
-             WHERE x.kind = 'progression'
-               AND {qualifying}
-         ),
-         islands AS (
-             SELECT execution_id,
-                    work_item_id,
-                    driver,
-                    status,
-                    SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) OVER (
-                        PARTITION BY driver
-                        ORDER BY finish_epoch DESC, exec_rowid DESC
-                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                    ) AS completed_after
-             FROM post_start
-         ),
-         streak_groups AS (
-             SELECT driver, completed_after
-             FROM islands
-             WHERE status <> 'completed'
-             GROUP BY driver, completed_after
-             HAVING COUNT(*) >= {POST_START_FAILURE_STREAK_THRESHOLD}
-                AND COUNT(DISTINCT work_item_id) >= {POST_START_FAILURE_STREAK_MIN_ITEMS}
-         )
-         SELECT i.execution_id AS execution_id
-         FROM islands i
-         JOIN streak_groups g
-           ON g.driver = i.driver
-          AND g.completed_after = i.completed_after
-         WHERE i.status <> 'completed'"
+     SELECT m.execution_id FROM post_start_members m
+     JOIN post_start_islands i ON i.id = m.island
+     WHERE i.worker_kind = 'progression'
+       AND i.failures >= {POST_START_FAILURE_STREAK_THRESHOLD}
+       AND i.recent_items >= {POST_START_FAILURE_STREAK_MIN_ITEMS}"
     )
 }
 
@@ -111,79 +77,19 @@ impl WorkDb {
 }
 
 pub(crate) fn active_post_start_failure_streaks_on(conn: &Connection) -> Result<Vec<SpawnFailureStreak>> {
-    let qualifying = qualifying_post_start_where_sql("x");
-    let worker_kind = worker_kind_label_sql("x.kind");
     let latest_error = execution_error_sql("lx");
     let sql = format!(
-        "WITH post_start AS (
-             SELECT x.id AS execution_id,
-                    x.work_item_id AS work_item_id,
-                    TRIM(x.driver) AS driver,
-                    {worker_kind} AS worker_kind,
-                    x.status AS status,
-                    COALESCE(CAST(x.finished_at AS INTEGER), CAST(x.created_at AS INTEGER)) AS finish_epoch,
-                    x.rowid AS exec_rowid
-             FROM work_executions x
-             WHERE {qualifying}
-         ),
-         ordered AS (
-             SELECT execution_id,
-                    work_item_id,
-                    driver,
-                    worker_kind,
-                    status,
-                    finish_epoch,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY driver, worker_kind
-                        ORDER BY finish_epoch DESC, exec_rowid DESC
-                    ) AS rn,
-                    SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) OVER (
-                        PARTITION BY driver, worker_kind
-                        ORDER BY finish_epoch DESC, exec_rowid DESC
-                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                    ) AS completed_after
-             FROM post_start
-         ),
-         trailing AS (
-             SELECT execution_id,
-                    work_item_id,
-                    driver,
-                    worker_kind,
-                    status,
-                    finish_epoch,
-                    rn
-             FROM ordered
-             WHERE completed_after = 0
-               AND status <> 'completed'
-         ),
-         grouped AS (
-             SELECT driver,
-                    worker_kind,
-                    COUNT(*) AS consecutive_failures,
-                    COUNT(DISTINCT work_item_id) AS distinct_work_items,
-                    MIN(finish_epoch) AS first_failure_epoch_s,
-                    MAX(finish_epoch) AS latest_failure_epoch_s
-             FROM trailing
-             GROUP BY driver, worker_kind
-             HAVING COUNT(*) >= {POST_START_FAILURE_STREAK_THRESHOLD}
-                AND COUNT(DISTINCT work_item_id) >= {POST_START_FAILURE_STREAK_MIN_ITEMS}
-         )
-         SELECT g.driver,
-                g.worker_kind,
-                g.consecutive_failures,
-                g.distinct_work_items,
-                g.first_failure_epoch_s,
-                g.latest_failure_epoch_s,
-                latest.execution_id,
-                latest.status,
-                {latest_error}
-         FROM grouped g
-         JOIN trailing latest
-           ON latest.driver = g.driver
-          AND latest.worker_kind = g.worker_kind
-          AND latest.rn = 1
-         JOIN work_executions lx ON lx.id = latest.execution_id
-         ORDER BY g.driver ASC, g.worker_kind ASC"
+        "SELECT i.driver, i.worker_kind, i.failures, i.distinct_items,
+                first.finish_epoch, latest.finish_epoch,
+                lx.id, lx.status, {latest_error}, i.recent_items
+         FROM post_start_pairs p
+         CROSS JOIN post_start_islands i ON i.id = p.island
+         CROSS JOIN post_start_members first ON first.sequence = (
+             SELECT sequence FROM post_start_members WHERE island = i.id ORDER BY sequence LIMIT 1)
+         CROSS JOIN post_start_members latest ON latest.sequence = (
+             SELECT sequence FROM post_start_members WHERE island = i.id ORDER BY sequence DESC LIMIT 1)
+         CROSS JOIN work_executions lx ON lx.id = latest.execution_id
+         ORDER BY i.driver, i.worker_kind"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], |row| {
@@ -191,6 +97,11 @@ pub(crate) fn active_post_start_failure_streaks_on(conn: &Connection) -> Result<
         let worker_kind: String = row.get(1)?;
         let consecutive_failures: u32 = row.get(2)?;
         let distinct_work_items: u32 = row.get(3)?;
+        if consecutive_failures < POST_START_FAILURE_STREAK_THRESHOLD
+            || row.get::<_, u32>(9)? < POST_START_FAILURE_STREAK_MIN_ITEMS as u32
+        {
+            return Ok(None);
+        }
         let first_failure_epoch_s: i64 = row.get(4)?;
         let latest_failure_epoch_s: i64 = row.get(5)?;
         let latest_execution_id: String = row.get(6)?;
@@ -201,19 +112,25 @@ pub(crate) fn active_post_start_failure_streaks_on(conn: &Connection) -> Result<
         } else {
             raw_error
         };
-        Ok(SpawnFailureStreak::builder()
-            .driver(driver)
-            .worker_kind(worker_kind)
-            .consecutive_failures(consecutive_failures)
-            .first_failure_epoch_s(first_failure_epoch_s)
-            .latest_failure_epoch_s(latest_failure_epoch_s)
-            .latest_error(latest_error)
-            .latest_execution_id(latest_execution_id)
-            .phase(FailureStreakPhase::PostStart)
-            .distinct_work_items(distinct_work_items)
-            .build())
+        Ok(Some(
+            SpawnFailureStreak::builder()
+                .driver(driver)
+                .worker_kind(worker_kind)
+                .consecutive_failures(consecutive_failures)
+                .first_failure_epoch_s(first_failure_epoch_s)
+                .latest_failure_epoch_s(latest_failure_epoch_s)
+                .latest_error(latest_error)
+                .latest_execution_id(latest_execution_id)
+                .phase(FailureStreakPhase::PostStart)
+                .distinct_work_items(distinct_work_items)
+                .build(),
+        ))
     })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    Ok(rows
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect())
 }
 
 #[cfg(test)]

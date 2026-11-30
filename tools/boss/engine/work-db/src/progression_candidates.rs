@@ -196,15 +196,17 @@ const LIVE_OR_PENDING: &str = "('queued','ready','waiting_dependency','claimed',
 /// Execution statuses of a progression run that died rather than reported.
 const INFRASTRUCTURE_FAILED: &str = "('failed','orphaned','abandoned')";
 
-/// Whether progression execution `x` failed before its agent started: the
+/// Whether progression execution `x` failed before its driver started: the
 /// durable `launch_failed` marker (which includes slot collisions, without
 /// counting them in the driver's pre-start streak), or a run that never reached
 /// run start (`started_at IS NULL`, which is how an exhausted pre-run retry
-/// ends). `pre_start_failure_count` is not evidence either way: a pre-run
-/// failure that was retried resets the run, and a run that started on the retry
-/// and then died has a non-zero count. A run's driver session identity is not
-/// used as evidence that it started either: teardown clears it, so it cannot
-/// tell a failed launch from a run that started and died.
+/// ends and also covers legacy pre-start failures). `pre_start_failure_count`
+/// is not evidence either way: a pre-run failure that was retried resets the
+/// run, and a run that started on the retry and then died has a non-zero count.
+/// A historical retry counter must never override evidence that the agent
+/// later started. A run's driver session identity is not used as evidence
+/// that it started either: teardown clears it, so it cannot tell a failed
+/// launch from a run that started and died.
 pub(crate) fn launch_failed_sql(x: &str) -> String {
     format!("({x}.status = 'failed' AND ({x}.launch_failed = 1 OR {x}.started_at IS NULL))")
 }
@@ -788,7 +790,7 @@ fn infrastructure_failing_sql(a: &str) -> String {
             format!(
                 "COALESCE((SELECT fx.status FROM work_executions fx
                            WHERE {attempt} AND NOT {non_item_failure}
-                             AND fx.id NOT IN (SELECT execution_id FROM progression_driver_streak_executions)
+                             AND NOT EXISTS (SELECT 1 FROM progression_driver_streak_executions ds WHERE ds.execution_id = fx.id)
                              AND (CAST(fx.created_at AS INTEGER) >
                                   COALESCE((SELECT l.reset_at FROM progression_ladder l
                                             WHERE l.work_item_id = {a}.id), 0)

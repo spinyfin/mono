@@ -30,51 +30,17 @@ pub const POST_START_FAILURE_STREAK_THRESHOLD: u32 = 5;
 /// fleet-level driver alert.
 pub const POST_START_FAILURE_STREAK_MIN_ITEMS: usize = 2;
 
-/// All [`ExecutionKind`] variants in a fixed order, used to generate SQL
-/// `CASE` expressions from the same exhaustive match as Rust.
-const ALL_EXECUTION_KINDS: &[ExecutionKind] = &[
-    ExecutionKind::AnswerAgent,
-    ExecutionKind::AutomationTriage,
-    ExecutionKind::ChoreImplementation,
-    ExecutionKind::CiRemediation,
-    ExecutionKind::ConflictResolution,
-    ExecutionKind::InvestigationImplementation,
-    ExecutionKind::PrReview,
-    ExecutionKind::PrReviewGuide,
-    ExecutionKind::ProductDesign,
-    ExecutionKind::ProjectDesign,
-    ExecutionKind::Progression,
-    ExecutionKind::RevisionImplementation,
-    ExecutionKind::TaskImplementation,
-];
-
-/// Display label of the worker kind that runs `kind`. Matches
-/// `boss_execution_contracts::worker_kind_for_execution(kind).label()` (pinned
-/// by a unit test in `boss_execution_contracts`).
-pub const fn worker_kind_label_for_execution(kind: &ExecutionKind) -> &'static str {
-    match kind {
-        ExecutionKind::PrReview => "reviewer",
-        ExecutionKind::AutomationTriage => "triage",
-        ExecutionKind::AnswerAgent => "answer-agent",
-        ExecutionKind::PrReviewGuide => "review-guide",
-        ExecutionKind::Progression => "progression",
-        ExecutionKind::ChoreImplementation
-        | ExecutionKind::CiRemediation
-        | ExecutionKind::ConflictResolution
-        | ExecutionKind::InvestigationImplementation
-        | ExecutionKind::ProductDesign
-        | ExecutionKind::ProjectDesign
-        | ExecutionKind::RevisionImplementation
-        | ExecutionKind::TaskImplementation => "standard",
-    }
+/// Display label from the shared permission-posture mapping.
+pub fn worker_kind_label_for_execution(kind: &ExecutionKind) -> &'static str {
+    crate::worker_kind::worker_kind_for_execution(kind).label()
 }
 
 /// SQL `CASE` expression mapping `work_executions.kind` column `column` to its
 /// worker-kind label (`standard`, `reviewer`, `triage`, `answer-agent`,
-/// `review-guide`, `progression`). Generated from [`ALL_EXECUTION_KINDS`] and
+/// `review-guide`, `progression`). Generated from [`ExecutionKind::ALL`] and
 /// [`worker_kind_label_for_execution`] so SQL and Rust cannot drift.
 pub fn worker_kind_label_sql(column: &str) -> String {
-    let arms = ALL_EXECUTION_KINDS
+    let arms = ExecutionKind::ALL
         .iter()
         .map(|kind| {
             format!(
@@ -95,7 +61,7 @@ mod tests {
     #[test]
     fn sql_mapping_covers_every_execution_kind() {
         let sql = worker_kind_label_sql("x.kind");
-        for kind in ALL_EXECUTION_KINDS {
+        for kind in ExecutionKind::ALL {
             let expected_arm = format!(
                 "WHEN '{}' THEN '{}'",
                 kind.as_str(),
