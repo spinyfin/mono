@@ -159,13 +159,6 @@ impl WriteAttribution<'_> {
     }
 }
 
-fn skips_premise_recheck(basis: &str) -> bool {
-    matches!(
-        basis,
-        "progression_question" | "progression_ladder_question" | "progression_question_premise_withdrawn"
-    ) || basis.starts_with("progression_ladder_restore")
-}
-
 /// A savepoint also makes callers that otherwise use autocommit atomic.
 /// The context is transaction-local in effect: SQLite serializes writers and
 /// readers cannot see the context until the savepoint has removed it.
@@ -207,9 +200,6 @@ pub fn execute<P: rusqlite::Params>(
         conn.execute("DELETE FROM task_status_audit_context", [])?;
         if parking_ctx {
             conn.execute("DELETE FROM parking_audit_context", [])?;
-        }
-        if count > 0 && !skips_premise_recheck(basis) {
-            crate::answer_actions::recheck_open_progression_questions_on_conn(conn)?;
         }
         Ok(count)
     })();
