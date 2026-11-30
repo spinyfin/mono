@@ -75,6 +75,11 @@ struct GhosttyTerminalView: NSViewRepresentable {
     /// activity and the scrape is redundant); Boss panes pass `false`
     /// (they never display `paneMonitorState`).
     let paneMonitorEnabled: Bool
+    /// Whether SwiftUI has this surface on show: its screen is the current
+    /// one, its page is selected and its container is not collapsed. The
+    /// host view combines it with the window and app state; a surface that
+    /// cannot be seen stops drawing while its PTY keeps being read.
+    var isSurfaceVisible: Bool = true
 
     func makeNSView(context: Context) -> GhosttyTerminalAnchorView {
         let anchor = GhosttyTerminalAnchorView()
@@ -84,16 +89,22 @@ struct GhosttyTerminalView: NSViewRepresentable {
                 runtime: runtime,
                 session: session,
                 launchSpec: launchSpec,
-                paneMonitorEnabled: paneMonitorEnabled
+                paneMonitorEnabled: paneMonitorEnabled,
+                isSurfaceVisible: isSurfaceVisible
             ))
+        } else {
+            (anchor.host ?? session.hostView)?.setSurfaceVisible(isSurfaceVisible)
         }
         return anchor
     }
 
     func updateNSView(_ view: GhosttyTerminalAnchorView, context: Context) {
         session.homeAnchor = view
-        (view.host ?? session.hostView)?.syncGeometry()
-        (view.host ?? session.hostView)?.reconcilePaneMonitor(enabled: paneMonitorEnabled)
+        if let host = view.host ?? session.hostView {
+            host.setSurfaceVisible(isSurfaceVisible)
+            host.syncGeometry()
+            host.reconcilePaneMonitor(enabled: paneMonitorEnabled)
+        }
     }
 
     /// SwiftUI removes the representable here — while it still holds a
@@ -115,6 +126,16 @@ struct GhosttyTerminalView: NSViewRepresentable {
     }
 }
 
+/// Window and app state a terminal surface's visibility depends on. Tests
+/// supply one directly: they run without a window server, so they cannot
+/// occlude, miniaturize or hide for real.
+struct HostWindowVisibilityOverride: Equatable {
+    var hasWindow: Bool
+    var isWindowVisible: Bool
+    var isMiniaturized: Bool
+    var isAppHidden: Bool
+}
+
 final class GhosttyTerminalHostView: NSView {
     private let runtimeProvider: () -> GhosttyRuntime
     var runtime: GhosttyRuntime { runtimeProvider() }
@@ -124,6 +145,27 @@ final class GhosttyTerminalHostView: NSView {
     let launchSpec: TerminalLaunchSpec
     private(set) var isTornDown = false
     private(set) var surface: ghostty_surface_t?
+
+    /// What SwiftUI last asked for (`GhosttyTerminalView.isSurfaceVisible`).
+    private var logicalSurfaceVisible: Bool
+    /// True while a container outside the Agents grid shows this host (the
+    /// Work screen's embedded worker terminal). A claimed host is on show
+    /// there even though its home screen is not.
+    private(set) var isClaimedInAuxiliaryContainer = false
+    /// Whether this surface can be seen right now.
+    private(set) var effectiveIsVisible = false
+    /// The visibility last handed to libghostty; `nil` before the first one.
+    private(set) var lastDispatchedOcclusionVisible: Bool?
+    private var appVisibilityObservers: [NSObjectProtocol] = []
+    private var windowVisibilityObservers: [NSObjectProtocol] = []
+    private weak var observedWindow: NSWindow?
+    var windowVisibilityOverrideForTesting: HostWindowVisibilityOverride? {
+        didSet {
+            if windowVisibilityOverrideForTesting != oldValue {
+                reconcileVisibility()
+            }
+        }
+    }
 
     private var trackingAreaRef: NSTrackingArea?
     private var currentCursor: NSCursor = .iBeam
@@ -238,6 +280,7 @@ final class GhosttyTerminalHostView: NSView {
         session: TerminalPaneSession,
         launchSpec: TerminalLaunchSpec,
         paneMonitorEnabled: Bool,
+        isSurfaceVisible: Bool = true,
         surfaceCreationEnabled: Bool = true
     ) {
         self.runtimeProvider = runtime
@@ -245,12 +288,15 @@ final class GhosttyTerminalHostView: NSView {
         self.session = session
         self.launchSpec = launchSpec
         self.paneMonitorEnabled = paneMonitorEnabled
+        self.logicalSurfaceVisible = isSurfaceVisible
         super.init(frame: NSRect(x: 0, y: 0, width: 320, height: 820))
 
         wantsLayer = true
         layer?.backgroundColor = backgroundColor.cgColor
 
+        installAppVisibilityObserversIfNeeded()
         attemptSurfaceCreation()
+        reconcileVisibility(force: true)
     }
 
     /// Create the libghostty surface if we don't already have one, and
@@ -312,6 +358,8 @@ final class GhosttyTerminalHostView: NSView {
             TerminalLoopMonitor.shared.register(self)
             syncGeometry()
             reconcilePaneMonitor()
+            // A new surface starts out drawing; tell it where it stands.
+            reconcileVisibility(force: true)
 
         case .failed(let host, let diagnostic):
             if case .worker = session.role, session.id.hasPrefix("run-"),
@@ -542,6 +590,7 @@ final class GhosttyTerminalHostView: NSView {
         pendingGeometrySync?.cancel()
         paneMonitorTimer?.invalidate()
         removeScreenObserver()
+        removeAllVisibilityObservers()
         // Stop the event-loop sampler from probing a pane that's going
         // away (the bypass teardown path that skips `tearDown`).
         TerminalLoopMonitor.shared.unregister(self)
@@ -610,6 +659,8 @@ final class GhosttyTerminalHostView: NSView {
         pendingGeometrySync?.cancel()
         paneMonitorTimer?.invalidate()
         removeScreenObserver()
+        removeAllVisibilityObservers()
+        effectiveIsVisible = false
         guard let surface else { return }
         self.surface = nil
 
@@ -670,8 +721,124 @@ final class GhosttyTerminalHostView: NSView {
         return accepted
     }
 
+    func setSurfaceVisible(_ visible: Bool) {
+        guard logicalSurfaceVisible != visible else { return }
+        logicalSurfaceVisible = visible
+        reconcileVisibility()
+    }
+
+    func setClaimedInAuxiliaryContainer(_ claimed: Bool) {
+        guard isClaimedInAuxiliaryContainer != claimed else { return }
+        isClaimedInAuxiliaryContainer = claimed
+        reconcileVisibility()
+    }
+
+    private func computeEffectiveVisibility() -> Bool {
+        guard !isTornDown, !session.isReleased else { return false }
+        guard logicalSurfaceVisible || isClaimedInAuxiliaryContainer else { return false }
+
+        if let override = windowVisibilityOverrideForTesting {
+            return override.hasWindow
+                && override.isWindowVisible
+                && !override.isMiniaturized
+                && !override.isAppHidden
+        }
+
+        guard let window else { return false }
+        if window.isMiniaturized || (NSApp?.isHidden ?? false) { return false }
+        // A quiet capture instance draws into a window that is never put on
+        // screen, so its occlusion state says nothing about what is captured.
+        if !window.isVisible { return BossCaptureArgs.shared.isCaptureMode }
+        return window.occlusionState.contains(.visible)
+    }
+
+    /// Tell libghostty whether this surface can be seen.
+    ///
+    /// A surface that cannot be seen stops its `CVDisplayLink`, and its
+    /// renderer thread neither rebuilds cells nor draws. Its io thread is
+    /// untouched: the PTY keeps being read into terminal state, so nothing
+    /// is lost while hidden. On becoming visible the renderer rebuilds from
+    /// that state and draws at once, before the display link restarts, so
+    /// the pane is current on its first frame.
+    ///
+    /// Geometry is deliberately left alone while hidden. The PTY keeps its
+    /// size, so output that arrives meanwhile is laid out for the pane it
+    /// will be shown in and revealing it causes no reflow.
+    private func reconcileVisibility(force: Bool = false) {
+        let desired = computeEffectiveVisibility()
+        effectiveIsVisible = desired
+        guard force || lastDispatchedOcclusionVisible != desired else { return }
+        lastDispatchedOcclusionVisible = desired
+        guard let surface else { return }
+        // Off the main thread, like focus changes (see `focusQueue`): the
+        // call pushes to the renderer thread's mailbox and can block. The
+        // queue is serial, so hide and show stay in order, and both teardown
+        // paths drain it before freeing the surface.
+        let box = SurfaceBox(surface: surface)
+        Self.focusQueue.async {
+            ghostty_surface_set_occlusion(box.surface, desired)
+        }
+    }
+
+    private func installAppVisibilityObserversIfNeeded() {
+        guard appVisibilityObservers.isEmpty else { return }
+        let center = NotificationCenter.default
+        let names: [Notification.Name] = [
+            NSApplication.didHideNotification,
+            NSApplication.didUnhideNotification,
+        ]
+        for name in names {
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.reconcileVisibility()
+                }
+            }
+            appVisibilityObservers.append(token)
+        }
+    }
+
+    private func updateWindowVisibilityObservers(for newWindow: NSWindow?) {
+        guard observedWindow !== newWindow else { return }
+        removeWindowVisibilityObservers()
+        observedWindow = newWindow
+        guard let newWindow else { return }
+        let center = NotificationCenter.default
+        let names: [Notification.Name] = [
+            NSWindow.didChangeOcclusionStateNotification,
+            NSWindow.didMiniaturizeNotification,
+            NSWindow.didDeminiaturizeNotification,
+        ]
+        for name in names {
+            let token = center.addObserver(forName: name, object: newWindow, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.reconcileVisibility()
+                }
+            }
+            windowVisibilityObservers.append(token)
+        }
+    }
+
+    private func removeWindowVisibilityObservers() {
+        let center = NotificationCenter.default
+        for token in windowVisibilityObservers {
+            center.removeObserver(token)
+        }
+        windowVisibilityObservers.removeAll()
+        observedWindow = nil
+    }
+
+    private func removeAllVisibilityObservers() {
+        removeWindowVisibilityObservers()
+        let center = NotificationCenter.default
+        for token in appVisibilityObservers {
+            center.removeObserver(token)
+        }
+        appVisibilityObservers.removeAll()
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        updateWindowVisibilityObservers(for: window)
 
         // If surface creation failed earlier (e.g. no active display at
         // init time), gaining a window is a good moment to retry — the
@@ -681,6 +848,7 @@ final class GhosttyTerminalHostView: NSView {
         }
 
         reconcilePaneMonitor()
+        reconcileVisibility()
         syncGeometry()
     }
 

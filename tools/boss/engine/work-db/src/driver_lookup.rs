@@ -226,43 +226,52 @@ impl WorkDb {
     /// An `automation_triage` execution binds to an automation id; the
     /// non-task path still returns the pool driver.
     pub fn get_execution_driver_slug(&self, execution_id: &str) -> Result<Option<String>> {
-        // Each `WorkDb` call below takes and releases the (non-reentrant)
-        // pooled connection on its own; none may run while another holds it.
-        if let Some(member) = self.review_batch_member_for_execution(execution_id)? {
-            return Ok(Some(member.requested_driver));
-        }
-        let claimed_worker_id = self.latest_run_agent_id_for_execution(execution_id)?;
-        if let Some(pool_driver) = claimed_worker_pool_driver(claimed_worker_id.as_deref()) {
-            return Ok(Some(pool_driver));
-        }
-        // Scoped so the pooled connection is released before the non-task-bound
-        // fallback below, which re-enters `WorkDb` methods that take the same
-        // (non-reentrant) connection lock.
-        let binding = {
+        // Resolve inside a single connection hold so inbound hook connections
+        // do not acquire and release the shared `WorkDb` mutex three separate
+        // times per hook event. Released before `answer_agent_driver_slug`,
+        // which takes its own connection holds on the rare `answer_agent` path.
+        let (claimed_worker_id, binding) = {
             let conn = self.connect()?;
+            let member_driver: Option<String> = {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT requested_driver
+                       FROM pr_review_batch_members
+                      WHERE execution_id = ?1",
+                )?;
+                stmt.query_row([execution_id], |row| row.get(0)).optional()?
+            };
+            if let Some(requested_driver) = member_driver {
+                return Ok(Some(requested_driver));
+            }
+
+            let claimed_worker_id = crate::run_rows::latest_run_agent_id_for_execution_in(&conn, execution_id)?;
+            if let Some(pool_driver) = claimed_worker_pool_driver(claimed_worker_id.as_deref()) {
+                return Ok(Some(pool_driver));
+            }
+
             // `e.kind` and `t.kind` are needed up front: pool-bound executions
             // short-circuit to the pool driver before any row pin can win, and
             // a pin that fails the capability gate for this execution kind
             // must yield (same substitution the spawn path applies).
-            let row: Option<ExecutionDriverRow> = conn
-                .query_row(
+            let row: Option<ExecutionDriverRow> = {
+                let mut stmt = conn.prepare_cached(
                     "SELECT e.kind, t.kind, t.driver, t.reasoning, p.default_driver
                        FROM work_executions e
                        JOIN tasks t ON t.id = e.work_item_id
                        LEFT JOIN products p ON p.id = t.product_id
                       WHERE e.id = ?1",
-                    [execution_id],
-                    |row| {
-                        Ok(ExecutionDriverRow {
-                            exec_kind_raw: row.get(0)?,
-                            task_kind_raw: row.get(1)?,
-                            task_driver: row.get(2)?,
-                            reasoning_raw: row.get(3)?,
-                            product_default_driver: row.get(4)?,
-                        })
-                    },
-                )
-                .optional()?;
+                )?;
+                stmt.query_row([execution_id], |row| {
+                    Ok(ExecutionDriverRow {
+                        exec_kind_raw: row.get(0)?,
+                        task_kind_raw: row.get(1)?,
+                        task_driver: row.get(2)?,
+                        reasoning_raw: row.get(3)?,
+                        product_default_driver: row.get(4)?,
+                    })
+                })
+                .optional()?
+            };
             if let Some(row) = row {
                 let allocation = get_execution_driver_decision_conn(&conn, execution_id)?;
                 return Ok(Some(resolve_task_bound_driver(
@@ -275,8 +284,9 @@ impl WorkDb {
 
             // No `tasks` row. Either the execution does not exist at all, or it
             // is one of the kinds that binds to something other than a task.
-            query_execution(&conn, execution_id)?
-                .map(|execution| (execution.kind, execution.work_item_id, execution.driver))
+            let binding = query_execution(&conn, execution_id)?
+                .map(|execution| (execution.kind, execution.work_item_id, execution.driver));
+            (claimed_worker_id, binding)
         };
         let Some((kind, work_item_id, launched_driver)) = binding else {
             return Ok(None);

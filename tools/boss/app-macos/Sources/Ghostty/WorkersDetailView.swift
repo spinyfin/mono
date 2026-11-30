@@ -113,11 +113,19 @@ struct WorkersDetailView: View, @MainActor Equatable {
         let layout = grid.layout
         return GeometryReader { geo in
             ZStack(alignment: .topLeading) {
-                AgentSurfaceCollection(runIds: grid.renderRunIds(attached: workspace.viewersByRunId.keys), layout: layout, area: geo.size) { runId in
+                AgentSurfaceCollection(
+                    runIds: grid.renderRunIds(attached: workspace.viewersByRunId.keys),
+                    layout: layout,
+                    area: geo.size
+                ) { runId, isOnSelectedPage in
                     let snapshot = renderSnapshot(runId: runId)
                     WorkerSlotView(
                         runtime: workspace.runtime,
                         snapshot: snapshot,
+                        // `isVisible` is false whenever another screen is
+                        // showing: this view stays mounted under it at
+                        // opacity 0, so its surfaces must be told to stop.
+                        isCellVisible: isVisible && isOnSelectedPage,
                         isHighlighted: grid.highlightedRunId == runId,
                         focusCoordinator: workspace.agentFocus,
                         focusRunId: runId,
@@ -260,34 +268,37 @@ private struct AgentsPaneSizeKey: PreferenceKey {
 struct WorkerSlotView: View, @MainActor Equatable {
     let runtime: GhosttyRuntime
     let snapshot: WorkerSlotSnapshot
+    /// True only while the Agents screen is showing and this slot's cell is
+    /// on the selected page. Stops the terminal surface's renderer without
+    /// unmounting the surface, so its output keeps being read and buffered.
+    var isCellVisible = true
     /// Outline shown on the cell a focus request just revealed.
     var isHighlighted = false
     var focusCoordinator: AgentFocusCoordinator?
     var focusRunId: String?
     var onRevealWorkItem: ((String, String) -> Void)? = nil
     /// Builds the terminal surface for a slot that has a session. Production
-    /// uses `WorkerPaneTerminalView`; tests inject a counting probe to observe
-    /// the representable's create/dismantle lifecycle without a live libghostty
-    /// surface. Outside `==`, like the other closure.
-    let terminalContent: WorkerTerminalContent
+    /// leaves this `nil` and renders `WorkerPaneTerminalView`; tests inject a
+    /// counting probe to observe the representable's create/dismantle
+    /// lifecycle without a live libghostty surface. Outside `==`, like the
+    /// other closure.
+    let terminalContent: WorkerTerminalContent?
 
     typealias WorkerTerminalContent = @MainActor (GhosttyRuntime, TerminalPaneSession, Bool) -> AnyView
-
-    static let productionTerminalContent: WorkerTerminalContent = { runtime, session, liveStatePresent in
-        AnyView(WorkerPaneTerminalView(runtime: runtime, session: session, liveStatePresent: liveStatePresent))
-    }
 
     init(
         runtime: GhosttyRuntime,
         snapshot: WorkerSlotSnapshot,
+        isCellVisible: Bool = true,
         isHighlighted: Bool = false,
         focusCoordinator: AgentFocusCoordinator? = nil,
         focusRunId: String? = nil,
         onRevealWorkItem: ((String, String) -> Void)? = nil,
-        terminalContent: @escaping WorkerTerminalContent = WorkerSlotView.productionTerminalContent
+        terminalContent: WorkerTerminalContent? = nil
     ) {
         self.runtime = runtime
         self.snapshot = snapshot
+        self.isCellVisible = isCellVisible
         self.isHighlighted = isHighlighted
         self.focusCoordinator = focusCoordinator
         self.focusRunId = focusRunId
@@ -298,6 +309,7 @@ struct WorkerSlotView: View, @MainActor Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.runtime === rhs.runtime
             && lhs.snapshot == rhs.snapshot
+            && lhs.isCellVisible == rhs.isCellVisible
             && lhs.isHighlighted == rhs.isHighlighted
             && lhs.focusCoordinator === rhs.focusCoordinator
             && lhs.focusRunId == rhs.focusRunId
@@ -330,10 +342,23 @@ struct WorkerSlotView: View, @MainActor Equatable {
     }
 
     private func terminal(_ session: TerminalPaneSession) -> some View {
-        terminalContent(runtime, session, snapshot.live != nil)
-            .onChange(of: snapshot.displayName, initial: true) { _, name in
-                session.setWorkerName(name)
+        Group {
+            if let terminalContent {
+                terminalContent(runtime, session, snapshot.live != nil)
+            } else {
+                WorkerPaneTerminalView(
+                    runtime: runtime,
+                    session: session,
+                    liveStatePresent: snapshot.live != nil,
+                    // The surface stays mounted at opacity 0 under a
+                    // placeholder or viewer-missing card.
+                    isSurfaceVisible: isCellVisible && snapshot.bodyKind == .terminal
+                )
             }
+        }
+        .onChange(of: snapshot.displayName, initial: true) { _, name in
+            session.setWorkerName(name)
+        }
     }
 
     private var placeholderCard: some View {
@@ -764,6 +789,7 @@ private struct WorkerPaneTerminalView: View {
     /// worker, which makes the titlebar pill hook-driven and the
     /// per-pane 0.5s viewport screen-scrape redundant.
     let liveStatePresent: Bool
+    let isSurfaceVisible: Bool
 
     var body: some View {
         // Once the engine pushes a LiveWorkerState for this worker the
@@ -779,7 +805,8 @@ private struct WorkerPaneTerminalView: View {
             runtime: runtime,
             session: session,
             launchSpec: session.launchSpec,
-            paneMonitorEnabled: !liveStatePresent
+            paneMonitorEnabled: !liveStatePresent,
+            isSurfaceVisible: isSurfaceVisible
         )
         .background(Color(nsColor: .black))
     }

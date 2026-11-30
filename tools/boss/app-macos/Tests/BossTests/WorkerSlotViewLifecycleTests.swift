@@ -36,7 +36,7 @@ final class WorkerSlotViewLifecycleTests: XCTestCase {
                 runIds: grid.renderRunIds(attached: workspace.viewersByRunId.keys),
                 layout: grid.layout,
                 area: area
-            ) { runId in
+            ) { runId, _ in
                 WorkerSlotView(
                     runtime: workspace.runtime,
                     snapshot: WorkerSlotSnapshot(

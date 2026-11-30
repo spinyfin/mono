@@ -827,7 +827,10 @@ struct ContentView: View {
                         .allowsHitTesting(!isCollapsed)
                 } else {
                     #if canImport(GhosttyKit)
-                    BossPaneTerminalView(boss: bossPane)
+                    BossPaneTerminalView(
+                        boss: bossPane,
+                        isSurfaceVisible: model.navigationMode == .work && !isCollapsed
+                    )
                         .frame(width: expandedWidth)
                         .frame(maxHeight: .infinity)
                         .opacity(isCollapsed ? 0 : 1)

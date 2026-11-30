@@ -255,10 +255,12 @@ final class TerminalPaneSession: ObservableObject, Identifiable {
     func claimHost(into container: NSView) {
         guard !isReleased, let host = hostView, !host.isTornDown else { return }
         reparent(host, into: container)
+        host.setClaimedInAuxiliaryContainer(true)
     }
 
     func returnHostHome() {
         guard let host = hostView else { return }
+        host.setClaimedInAuxiliaryContainer(false)
         guard !isReleased, let home = homeAnchor else {
             host.tearDown()
             return

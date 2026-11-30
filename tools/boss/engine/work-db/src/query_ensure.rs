@@ -27,7 +27,8 @@ impl<T> RequireRow<T> for Result<Option<T>> {
 /// at every site. `sql` must be a single `SELECT EXISTS(...)` expression
 /// yielding one `i64` column.
 pub(crate) fn row_exists(conn: &Connection, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Result<bool> {
-    let exists: i64 = conn.query_row(sql, params, |row| row.get(0))?;
+    let mut stmt = conn.prepare_cached(sql)?;
+    let exists: i64 = stmt.query_row(params, |row| row.get(0))?;
     Ok(exists != 0)
 }
 
@@ -83,28 +84,22 @@ pub(crate) fn resolve_execution_branch_naming(conn: &Connection, work_item_id: &
 }
 
 pub fn query_product(conn: &Connection, id: &str) -> Result<Option<Product>> {
-    conn.query_row(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, name, slug, description, repo_remote_url, status, created_at, updated_at, default_model, dispatch_preamble, external_tracker_kind, external_tracker_config, design_repo, docs_repo, worker_branch_prefix, editorial_rules, default_driver, merge_mechanism, design_guidance, last_status_actor, status_basis
          FROM products
          WHERE id = ?1",
-        [id],
-        map_product,
-    )
-    .optional()
-    .map_err(Into::into)
+    )?;
+    stmt.query_row([id], map_product).optional().map_err(Into::into)
 }
 
 pub fn query_project(conn: &Connection, id: &str) -> Result<Option<Project>> {
-    conn.query_row(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, product_id, name, slug, description, goal, status, priority, created_at, updated_at, last_status_actor,
                 design_doc_repo_remote_url, design_doc_branch, design_doc_path, short_id, status_basis, parked_at, parked_by, parked_reason, parked_via
          FROM projects
          WHERE id = ?1",
-        [id],
-        map_project,
-    )
-    .optional()
-    .map_err(Into::into)
+    )?;
+    stmt.query_row([id], map_project).optional().map_err(Into::into)
 }
 
 /// Column list `map_task_with_parent_provenance_and_archived_reason` reads,
@@ -112,30 +107,30 @@ pub fn query_project(conn: &Connection, id: &str) -> Result<Option<Project>> {
 pub(crate) const TASK_COLUMNS: &str = "id, product_id, project_id, kind, name, description, status, ordinal, pr_url, deleted_at, created_at, updated_at, autostart, last_status_actor, priority, created_via, blocked_reason, blocked_attempt_id, repo_remote_url, effort_level, model_override, ci_attempt_budget, ci_attempts_used, short_id, ci_required_state, review_required_state, ci_required_detail, review_required_detail, pr_state_polled_at, merge_queue_state, merge_queue_detail, driver, pr_mergeable_state, reasoning, review_cycle, last_reviewed_sha, parent_task_id, origin_task_short_id, origin_pr_number, completed_at, archived_by, archived_at, archived_reason, dispatch_failed_reason, dispatch_failed_error, dispatch_failed_at, blocked_detail, deferred, tags, human_driven, completion_summary, effort_matched_rule, effort_reasons, external_ref_kind, external_ref_canonical_id, external_ref_raw, external_ref_synced_at, external_ref_unbound_at, source_automation_id, design_reasoning_effort_xhigh, critical_set_by, critical_set_at, parked_at, parked_by, parked_reason, parked_via, (SELECT view_json FROM open_operator_questions WHERE work_item_id = tasks.id) AS operator_question, (SELECT view_json FROM card_merge_intents WHERE work_item_id = tasks.id) AS merge_intent";
 
 pub fn query_task(conn: &Connection, id: &str) -> Result<Option<Task>> {
-    conn.query_row(
-        &format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1"),
-        [id],
-        map_task_with_parent_provenance_and_archived_reason,
-    )
-    .optional()
-    .map_err(Into::into)
+    static SQL: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1"));
+    let mut stmt = conn.prepare_cached(&SQL)?;
+    stmt.query_row([id], map_task_with_parent_provenance_and_archived_reason)
+        .optional()
+        .map_err(Into::into)
 }
 
 /// [`query_task`] for every id in `ids`, read with one statement. Ids with no
 /// row are absent from the result; the order is unspecified.
 pub(crate) fn query_tasks<S: AsRef<str>>(conn: &Connection, ids: &[S]) -> Result<Vec<Task>> {
+    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id IN (SELECT value FROM json_each(?1))")
+    });
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {TASK_COLUMNS} FROM tasks WHERE id IN (SELECT value FROM json_each(?1))"
-    ))?;
+    let mut stmt = conn.prepare_cached(&SQL)?;
     let rows = stmt.query_map([id_array(ids)], map_task_with_parent_provenance_and_archived_reason)?;
     collect_rows(rows)
 }
 
 pub(crate) fn query_execution(conn: &Connection, id: &str) -> Result<Option<WorkExecution>> {
-    conn.query_row(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, work_item_id, kind, status, repo_remote_url, cube_repo_id, cube_lease_id,
                 cube_workspace_id, workspace_path, priority, preferred_workspace_id,
                 created_at, started_at, finished_at,
@@ -144,36 +139,27 @@ pub(crate) fn query_execution(conn: &Connection, id: &str) -> Result<Option<Work
                 driver, model, effort_level, pr_head_after, last_error, superseded_by_pr
          FROM work_executions
          WHERE id = ?1",
-        [id],
-        map_execution,
-    )
-    .optional()
-    .map_err(Into::into)
+    )?;
+    stmt.query_row([id], map_execution).optional().map_err(Into::into)
 }
 
 pub(crate) fn query_run(conn: &Connection, id: &str) -> Result<Option<WorkRun>> {
-    conn.query_row(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, execution_id, agent_id, status, error_text, result_summary, transcript_path,
                 artifacts_path, created_at, started_at, finished_at, persona
          FROM work_runs
          WHERE id = ?1",
-        [id],
-        map_run,
-    )
-    .optional()
-    .map_err(Into::into)
+    )?;
+    stmt.query_row([id], map_run).optional().map_err(Into::into)
 }
 
 pub(crate) fn query_attention_item(conn: &Connection, id: &str) -> Result<Option<WorkAttentionItem>> {
-    conn.query_row(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, execution_id, work_item_id, kind, status, title, body_markdown, created_at, resolved_at, converted_task_id
          FROM work_attention_items
          WHERE id = ?1",
-        [id],
-        map_attention_item,
-    )
-    .optional()
-    .map_err(Into::into)
+    )?;
+    stmt.query_row([id], map_attention_item).optional().map_err(Into::into)
 }
 
 pub(crate) fn list_projects_for_product(conn: &Connection, product_id: &str) -> Result<Vec<Project>> {

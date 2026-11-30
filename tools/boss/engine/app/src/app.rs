@@ -785,6 +785,11 @@ struct ServerState {
     /// read it later.
     #[builder(default)]
     queued_dispatch_refresh: StdMutex<()>,
+    /// Single-flight state (`0 = IDLE`, `1 = RUNNING`, `2 = DIRTY`) coalescing
+    /// fire-and-forget queued-dispatch invalidation bursts onto at most one
+    /// active refresh pass plus one trailing pass.
+    #[builder(default)]
+    queued_dispatch_coalesce_state: std::sync::atomic::AtomicU8,
     /// Set while a retry of the queued-order refresh is scheduled behind an
     /// outstanding dispatch claim, so a burst of invalidations arms one.
     #[builder(default)]
@@ -2127,12 +2132,9 @@ impl ServerState {
         publisher_impl.set_kick(move || coord_for_kick.kick());
         let weak_for_queue = Arc::downgrade(&server_state);
         let queue_changed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            let weak = weak_for_queue.clone();
-            tokio::spawn(async move {
-                if let Some(state) = weak.upgrade() {
-                    state.republish_queued_dispatch_if_changed().await;
-                }
-            });
+            if let Some(state) = weak_for_queue.upgrade() {
+                state.schedule_queued_dispatch_republish();
+            }
         });
         let _ = server_state.queued_dispatch_changed.set(queue_changed.clone());
         publisher_impl.set_queue_changed(move || queue_changed());

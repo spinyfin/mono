@@ -150,7 +150,7 @@ final class AgentSurfaceCollectionTests: XCTestCase {
             layout.selectPage(visible ? 1 : 0)
             return AgentSurfaceCollection(
                 runIds: currentIds, layout: layout, area: CGSize(width: 1200, height: 1200)
-            ) { run in
+            ) { run, _ in
                 MountProbe(runId: run, recorder: recorder)
             }
         }
@@ -211,7 +211,7 @@ private struct PageHarness: View {
                     .background(PageProbe(selector: selector, selected: selected))
             }
             GeometryReader { geo in
-                AgentSurfaceCollection(runIds: ["a", "b"], layout: layout, area: geo.size) { run in
+                AgentSurfaceCollection(runIds: ["a", "b"], layout: layout, area: geo.size) { run, _ in
                     (run == "a" ? Color(red: 1, green: 0, blue: 0) : Color(red: 0, green: 0, blue: 1))
                         .background(MountProbe(runId: run, recorder: recorder))
                 }

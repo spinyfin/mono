@@ -59,14 +59,79 @@ impl ServerState {
         self.work_db
             .connect()
             .and_then(|conn| {
-                conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM work_executions WHERE status = 'claimed')",
-                    [],
-                    |row| row.get::<_, bool>(0),
-                )
-                .map_err(Into::into)
+                let mut stmt =
+                    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM work_executions WHERE status = 'claimed')")?;
+                stmt.query_row([], |row| row.get::<_, bool>(0)).map_err(Into::into)
             })
             .unwrap_or(true)
+    }
+
+    /// Coalesce fire-and-forget invalidation bursts onto a single in-flight
+    /// queued-dispatch refresh plus at most one trailing pass when another
+    /// invalidation arrives mid-refresh. Prevents dozens of spawned async tasks
+    /// from piling up on `queued_dispatch_refresh` on Tokio worker threads.
+    pub(super) fn schedule_queued_dispatch_republish(self: &Arc<Self>) {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        const IDLE: u8 = 0;
+        const RUNNING: u8 = 1;
+        const DIRTY: u8 = 2;
+
+        /// A refresh that panics must not leave the state at `RUNNING`: every
+        /// later invalidation would coalesce onto a pass that no longer exists.
+        struct ReopenOnPanic<'a>(&'a AtomicU8);
+        impl Drop for ReopenOnPanic<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.0.store(IDLE, Ordering::Release);
+                }
+            }
+        }
+
+        loop {
+            match self.queued_dispatch_coalesce_state.load(Ordering::Acquire) {
+                IDLE => {
+                    if self
+                        .queued_dispatch_coalesce_state
+                        .compare_exchange(IDLE, RUNNING, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        break;
+                    }
+                }
+                RUNNING => {
+                    if self
+                        .queued_dispatch_coalesce_state
+                        .compare_exchange(RUNNING, DIRTY, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        return;
+                    }
+                }
+                _ => return,
+            }
+        }
+
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let Some(state) = weak.upgrade() else {
+                    return;
+                };
+                {
+                    let _reopen = ReopenOnPanic(&state.queued_dispatch_coalesce_state);
+                    state.republish_queued_dispatch_if_changed().await;
+                }
+                if state
+                    .queued_dispatch_coalesce_state
+                    .compare_exchange(RUNNING, IDLE, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return;
+                }
+                state.queued_dispatch_coalesce_state.store(RUNNING, Ordering::Release);
+                drop(state);
+            }
+        });
     }
 
     /// Refresh the stored order and re-push the board snapshot when it moved.
@@ -100,7 +165,7 @@ impl ServerState {
                 state
                     .queued_dispatch_retry_pending
                     .store(false, std::sync::atomic::Ordering::SeqCst);
-                state.republish_queued_dispatch_if_changed().await;
+                state.schedule_queued_dispatch_republish();
             }
         });
     }
@@ -130,7 +195,7 @@ impl ServerState {
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
             if let Some(state) = weak.upgrade() {
-                state.republish_queued_dispatch_if_changed().await;
+                state.schedule_queued_dispatch_republish();
             }
         });
     }

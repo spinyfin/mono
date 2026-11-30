@@ -6,11 +6,16 @@ import SwiftUI
 /// parent's single `bossAgentHeader` row.
 struct BossPaneTerminalView: View {
     @ObservedObject var boss: BossPaneModel
+    var isSurfaceVisible: Bool = true
 
     var body: some View {
         Group {
             if let session = boss.session {
-                BossTerminalSurface(runtime: boss.runtime, session: session)
+                BossTerminalSurface(
+                    runtime: boss.runtime,
+                    session: session,
+                    isSurfaceVisible: isSurfaceVisible
+                )
                     .id(session.id)
             } else {
                 Color(nsColor: .black)
@@ -23,6 +28,7 @@ struct BossPaneTerminalView: View {
 private struct BossTerminalSurface: View {
     let runtime: GhosttyRuntime
     @ObservedObject var session: TerminalPaneSession
+    let isSurfaceVisible: Bool
 
     var body: some View {
         GhosttyTerminalView(
@@ -31,7 +37,8 @@ private struct BossTerminalSurface: View {
             launchSpec: session.launchSpec,
             // Boss panes never display `paneMonitorState`, so the screen
             // scrape stays off.
-            paneMonitorEnabled: false
+            paneMonitorEnabled: false,
+            isSurfaceVisible: isSurfaceVisible
         )
     }
 }
