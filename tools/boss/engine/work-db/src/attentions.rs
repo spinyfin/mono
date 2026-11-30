@@ -1102,6 +1102,7 @@ struct UnmergedSourcePr {
     product_id: String,
     task_name: String,
     pr_url: String,
+    can_block_same_product: bool,
 }
 
 /// Inspect the originating work item (walking to the chain root when it is a
@@ -1111,13 +1112,16 @@ struct UnmergedSourcePr {
 ///
 /// Returns `None` when:
 /// - the source item has no `pr_url`,
-/// - the source item is deleted, `done` (merged), or `archived` (satisfied, and
-///   refused as a `blocks` prerequisite), or
+/// - the source item is deleted or `done` (merged), or
 /// - the live `pr_checker` confirms `PrOpenState::Merged`.
 ///
+/// An `archived` source still has its `pr_url` probed because archiving does
+/// not establish that the PR merged, but `can_block_same_product` is `false`
+/// because archived tasks are refused as `blocks` prerequisites.
+///
 /// If `pr_checker.check` fails while the local row still carries a non-empty
-/// `pr_url` in a non-terminal status, falls back conservatively to treating
-/// the PR as unmerged so a transient GitHub failure never lets a follow-up
+/// `pr_url` in a non-`done` status, falls back conservatively to treating the
+/// PR as unmerged so a transient GitHub failure never lets a follow-up
 /// dispatch ahead of unmerged code.
 fn resolve_unmerged_source_pr(
     conn: &Connection,
@@ -1133,7 +1137,7 @@ fn resolve_unmerged_source_pr(
     } else {
         origin.clone()
     };
-    if pr_owner.deleted_at.is_some() || matches!(pr_owner.status, TaskStatus::Done | TaskStatus::Archived) {
+    if pr_owner.deleted_at.is_some() || pr_owner.status == TaskStatus::Done {
         return Ok(None);
     }
     let Some(pr_url) = pr_owner.pr_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
@@ -1145,13 +1149,15 @@ fn resolve_unmerged_source_pr(
         Err(err) => {
             tracing::warn!(
                 source_task_id = %pr_owner.id,
+                source_status = ?pr_owner.status,
                 pr_url,
                 "failed to check source PR state while actioning followup group; \
-                 gating followup conservatively based on local non-terminal status: {err}"
+                 treating source PR as unmerged conservatively: {err}"
             );
         }
     }
     Ok(Some(UnmergedSourcePr {
+        can_block_same_product: pr_owner.status != TaskStatus::Archived,
         prerequisite_task_id: pr_owner.id,
         product_id: pr_owner.product_id,
         task_name: pr_owner.name,
@@ -1196,10 +1202,12 @@ fn append_description_note(existing: Option<String>, note: &str) -> String {
 /// the effective project, or a chore when there is no project.
 ///
 /// When the source work item has an unmerged PR, same-product follow-ups gain
-/// an atomic `blocks` edge onto the PR-owning task so they wait for it to reach
-/// a satisfied status (`done` / `archived`). Cross-product follow-ups (where
-/// dependency edges are forbidden) are created with `autostart = false` and a
-/// description note instructing the operator to wait for the source PR to merge.
+/// an atomic `blocks` edge onto the PR-owning task (unless that task is already
+/// `archived`, which cannot serve as a `blocks` prerequisite) so they wait for
+/// it to reach a satisfied status (`done` / `archived`). Cross-product
+/// follow-ups (where dependency edges are forbidden) are created with
+/// `autostart = false` and a description note stating that work must wait for
+/// the source PR to merge.
 fn action_followup_group(
     conn: &Connection,
     group: &AttentionGroup,
@@ -1285,7 +1293,9 @@ fn action_followup_group(
         let mut autostart = true;
         if let Some(source_pr) = &unmerged_source_pr {
             if product_id == source_pr.product_id {
-                depends_on.push(source_pr.prerequisite_task_id.clone());
+                if source_pr.can_block_same_product {
+                    depends_on.push(source_pr.prerequisite_task_id.clone());
+                }
             } else {
                 autostart = false;
                 let note = format_cross_product_wait_note(&source_pr.task_name, &source_pr.pr_url);

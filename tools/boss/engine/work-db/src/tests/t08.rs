@@ -1882,3 +1882,54 @@ fn action_followup_cross_product_with_empty_description_sets_wait_note_cleanly()
     assert!(created.description.starts_with("**Wait for source PR:**"));
     assert!(created.description.contains(pr_url));
 }
+
+/// Cross-product follow-up from an archived source whose PR is still unmerged
+/// (`Open` or `ClosedUnmerged`) must still be held with `autostart = false` and
+/// the wait note, because archiving does not establish that the PR merged.
+#[test]
+fn action_followup_cross_product_from_archived_source_with_unmerged_pr_is_held() {
+    for (idx, pr_state) in [PrOpenState::Open, PrOpenState::ClosedUnmerged].into_iter().enumerate() {
+        let (db, _product_id, _project_id, source_task_id) = fixture();
+        let pr_url = format!("https://github.com/spinyfin/mono/pull/{}", 3920 + idx);
+        set_task_pr(&db, &source_task_id, &pr_url, "archived");
+        let other_product = create_test_product_named(&db, &format!("Other Product Archived {idx}"));
+
+        let (a, _g) = db
+            .create_attention(followup(&source_task_id, "archived cross-product followup"))
+            .unwrap();
+        let g = db.answer_attention(&a.id, None, false, false).unwrap();
+
+        let mut overrides = std::collections::HashMap::new();
+        overrides.insert(
+            a.id.clone(),
+            FollowupMemberOverride {
+                product_id: Some(other_product.id.clone()),
+                ..Default::default()
+            },
+        );
+
+        let checker = FakePrStateChecker::always(pr_state.clone());
+        let actioned = db.action_attention_group(&g.id, false, &overrides, &checker).unwrap();
+        let followup_id = &actioned.produced_work_item_ids[0];
+
+        let created = read_task(&db, followup_id);
+        assert_eq!(created.product_id, other_product.id);
+        assert_eq!(created.status, TaskStatus::Todo);
+        assert!(
+            !created.autostart,
+            "cross-product follow-up from archived source with {pr_state:?} PR must disable autostart"
+        );
+        assert!(
+            created.description.contains("**Wait for source PR:**") && created.description.contains(&pr_url),
+            "description must contain wait note and PR URL for {pr_state:?}: {}",
+            created.description
+        );
+        assert!(prereqs_of(&db, followup_id).is_empty());
+
+        db.reconcile_product_executions(&other_product.id).unwrap();
+        assert!(
+            db.latest_execution_for_work_item(followup_id).unwrap().is_none(),
+            "cross-product follow-up from archived source with {pr_state:?} PR must not dispatch"
+        );
+    }
+}
