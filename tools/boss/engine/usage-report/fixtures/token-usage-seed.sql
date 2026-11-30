@@ -301,4 +301,28 @@ INSERT INTO pr_review_guide_source_series (id, root_task_id, canonical_pr_url, c
 INSERT INTO pr_review_guide_source_comparisons (id, series_id, observation_sequence, observed_base_sha, merge_base_sha, head_sha, trigger, packet_hash, complete, omission_count, captured_at)
  VALUES ('comparison_seed_family', 'series_seed', 1, 'seed_base', 'seed_base', 'seed_head', 'seed', 'seed_hash', 1, 0, '1784000000');
 
+-- Family outcome ledger rows for existing seeded PR tasks so `boss cost experiment`
+-- and the Token Usage window's Experiments tab exercise treatment, control,
+-- stopped, not_enrolled, and not_recorded cohorts without changing run counts.
+INSERT INTO pr_family_outcomes (work_item_id, opened_at, first_driver, baseline_head, first_head, first_ci, merged_at) VALUES
+  ('task_seed_b_chain_root', (SELECT now - 100 * 3600 FROM seed_clock), 'claude', 'base_b', 'head_b1', 'fail',    (SELECT now - 40 * 3600 FROM seed_clock)),
+  ('task_seed_a_claude',     (SELECT now - 30 * 3600 FROM seed_clock),  'claude', 'base_a', 'head_a1', 'success', (SELECT now - 25 * 3600 FROM seed_clock)),
+  ('task_seed_c_ghost_root', (SELECT now - 960 * 3600 FROM seed_clock), 'claude', 'base_c', 'head_c1', 'success', (SELECT now - 10 * 3600 FROM seed_clock)),
+  ('task_seed_d_codex',      (SELECT now - 12 * 3600 FROM seed_clock),  'codex',  'base_d', 'head_d1', 'success', (SELECT now - 11 * 3600 FROM seed_clock)),
+  ('task_seed_e_grok',       (SELECT now - 9 * 3600 FROM seed_clock),   'grok',   'base_e', 'head_e1', 'success', (SELECT now - 8 * 3600 FROM seed_clock));
+
+-- Informative pre-merge review verdicts so review findings are non-zero in seeded outcomes.
+INSERT INTO pr_review_verdicts (id, execution_id, work_item_id, head_sha, findings_count, revision_warranted, gate_outcome, revision_task_id, created_at) VALUES
+  ('verdict_seed_a', 'exec_seed_a2', 'task_seed_a_claude',     'head_a1', 1, 0, 'completed_with_findings', NULL,              (SELECT now - 26 * 3600 FROM seed_clock)),
+  ('verdict_seed_b', 'exec_seed_b0', 'task_seed_b_chain_root', 'head_b1', 2, 1, 'completed_with_findings', 'task_seed_b_rev1', (SELECT now - 80 * 3600 FROM seed_clock)),
+  ('verdict_seed_d', 'exec_seed_d1', 'task_seed_d_codex',      'head_d1', 1, 0, 'completed_with_findings', NULL,              (SELECT now - 11 * 3600 FROM seed_clock));
+
+-- Sol/Astra comparison ledger rows for `boss cost sol` and the Experiments tab Sol adapter.
+INSERT INTO execution_sol_decisions (execution_id, eligible, bucket, percentage, escalated, arm, selected_model) VALUES
+  ('exec_seed_d1', 1, 12, 50, 0, 'sol',   'gpt-6-sol'),
+  ('exec_seed_b2', 1, 74, 50, 0, 'astra', 'gpt-6-astra');
+INSERT INTO sol_pr_outcomes (work_item_id, baseline_head, first_head, first_ci, merged_at) VALUES
+  ('task_seed_d_codex',      'base_d', 'head_d1', 'success', (SELECT now - 11 * 3600 FROM seed_clock)),
+  ('task_seed_b_chain_root', 'base_b', 'head_b2', 'fail',    (SELECT now - 40 * 3600 FROM seed_clock));
+
 DROP TABLE seed_clock;

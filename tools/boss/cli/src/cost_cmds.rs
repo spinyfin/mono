@@ -284,7 +284,10 @@ pub(crate) async fn run_cost_command(command: CostCommand, ctx: &RunContext) -> 
     match command {
         CostCommand::Sol => {
             let response = client
-                .send_request(&FrontendRequest::GetSolComparisonReport)
+                .send_request(&FrontendRequest::GetSolComparisonReport {
+                    since_epoch_s: None,
+                    until_epoch_s: None,
+                })
                 .await
                 .map_err(CliError::internal)?;
             let report = match response {

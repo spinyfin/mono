@@ -672,8 +672,18 @@ pub(super) async fn handle_get_driver_traffic_split(ctx: Dispatch, req: Frontend
     }
 }
 
-pub(super) async fn handle_sol_comparison_report(ctx: Dispatch, _req: FrontendRequest) {
-    match ctx.work_db.sol_comparison_records() {
+pub(super) async fn handle_sol_comparison_report(ctx: Dispatch, req: FrontendRequest) {
+    let FrontendRequest::GetSolComparisonReport {
+        since_epoch_s,
+        until_epoch_s,
+    } = req
+    else {
+        unreachable!()
+    };
+    match ctx
+        .work_db
+        .sol_comparison_records_in_window(since_epoch_s, until_epoch_s)
+    {
         Ok(records) => send_response(
             &ctx.sink,
             &ctx.request_id,

@@ -20,12 +20,14 @@ enum TokenUsageRangePreset: String, CaseIterable, Identifiable {
 enum TokenUsageTab: String, CaseIterable, Identifiable {
     case breakdown
     case overTime
+    case experiments
 
     var id: String { rawValue }
     var title: String {
         switch self {
         case .breakdown: return "Breakdown"
         case .overTime: return "Over time"
+        case .experiments: return "Experiments"
         }
     }
 }
@@ -52,12 +54,31 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
     case overTimeAll = "over-time-all"
     /// Over time tab with the pointer readout on the normalized card.
     case overTimeHover = "over-time-hover"
+    /// Experiments tab comparing `batched_search` Treatment vs Control.
+    case experiments = "experiments"
+    /// Experiments tab comparing `batched_search` with per-first-driver split open.
+    case experimentsPerDriver = "experiments-per-driver"
+    /// Experiments tab showing the Sol vs Astra Codex comparison adapter.
+    case experimentsSol = "experiments-sol"
 
     var isOverTime: Bool {
         switch self {
         case .overTime, .overTimeGrouped, .overTimeByKind, .overTimeAll, .overTimeHover: return true
-        case .tree, .grouped, .endReason, .captureBoundary, .inspector, .byArm, .armThenStage, .noExperiments: return false
+        default: return false
         }
+    }
+
+    var isExperiments: Bool {
+        switch self {
+        case .experiments, .experimentsPerDriver, .experimentsSol: return true
+        default: return false
+        }
+    }
+
+    var initialTab: TokenUsageTab {
+        if isOverTime { return .overTime }
+        if isExperiments { return .experiments }
+        return .breakdown
     }
 }
 
@@ -74,6 +95,9 @@ struct TokenUsageWindow: View {
     @State private var groupPrimary: UsageDimension?
     @State private var groupSecondary: UsageDimension?
     @State private var selectedExperiment: String?
+    @State private var selectedComparisonTarget: ExperimentComparisonTarget?
+    @State private var requestedExperimentUsageKey: String?
+    @State private var preserveFiltersOnNextExperimentChange = false
     @State private var rollUpRevisions: Bool
     @State private var estimateUsd: Bool
     @State private var selectedFilterValues: [UsageDimension: Set<String>] = [:]
@@ -92,6 +116,8 @@ struct TokenUsageWindow: View {
     /// input and back within the debounce window still re-issues the request
     /// instead of leaving the spinner stuck.
     @State private var seriesInvalidated = false
+    @State private var lastExperimentsFingerprint = ""
+    @State private var experimentsInvalidated = false
 
     private let captureScene: TokenUsageCaptureScene?
     private let pollTimer = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
@@ -108,12 +134,14 @@ struct TokenUsageWindow: View {
             _customUntil = State(initialValue: now)
             _customSince = State(initialValue: now.addingTimeInterval(-7 * 86_400))
         }
-        _tab = State(initialValue: captureScene?.isOverTime == true ? .overTime : .breakdown)
+        _tab = State(initialValue: captureScene?.initialTab ?? .breakdown)
         switch captureScene {
         case .captureBoundary, .overTimeAll:
             _range = State(initialValue: .all)
         case .overTime, .overTimeGrouped, .overTimeByKind, .overTimeHover:
             _range = State(initialValue: .d30)
+        case .experiments, .experimentsPerDriver, .experimentsSol:
+            _range = State(initialValue: .d90)
         case .noExperiments:
             _range = State(initialValue: .custom)
         default:
@@ -124,30 +152,47 @@ struct TokenUsageWindow: View {
             _groupPrimary = State(initialValue: .driver)
             _groupSecondary = State(initialValue: .model)
             _selectedExperiment = State(initialValue: nil)
+            _selectedComparisonTarget = State(initialValue: nil)
         case .endReason:
             _groupPrimary = State(initialValue: .endReason)
             _groupSecondary = State(initialValue: nil)
             _selectedExperiment = State(initialValue: nil)
+            _selectedComparisonTarget = State(initialValue: nil)
         case .overTimeGrouped:
             _groupPrimary = State(initialValue: .driver)
             _groupSecondary = State(initialValue: nil)
             _selectedExperiment = State(initialValue: nil)
+            _selectedComparisonTarget = State(initialValue: nil)
         case .overTimeByKind:
             _groupPrimary = State(initialValue: .executionKind)
             _groupSecondary = State(initialValue: nil)
             _selectedExperiment = State(initialValue: nil)
+            _selectedComparisonTarget = State(initialValue: nil)
         case .byArm:
             _groupPrimary = State(initialValue: .experimentArm)
             _groupSecondary = State(initialValue: nil)
             _selectedExperiment = State(initialValue: "batched_search")
+            _selectedComparisonTarget = State(initialValue: .experiment("batched_search"))
         case .armThenStage:
             _groupPrimary = State(initialValue: .experimentArm)
             _groupSecondary = State(initialValue: .pipelineStage)
             _selectedExperiment = State(initialValue: "batched_search")
+            _selectedComparisonTarget = State(initialValue: .experiment("batched_search"))
+        case .experiments, .experimentsPerDriver:
+            _groupPrimary = State(initialValue: nil)
+            _groupSecondary = State(initialValue: nil)
+            _selectedExperiment = State(initialValue: "batched_search")
+            _selectedComparisonTarget = State(initialValue: .experiment("batched_search"))
+        case .experimentsSol:
+            _groupPrimary = State(initialValue: nil)
+            _groupSecondary = State(initialValue: nil)
+            _selectedExperiment = State(initialValue: nil)
+            _selectedComparisonTarget = State(initialValue: .sol)
         default:
             _groupPrimary = State(initialValue: nil)
             _groupSecondary = State(initialValue: nil)
             _selectedExperiment = State(initialValue: nil)
+            _selectedComparisonTarget = State(initialValue: nil)
         }
         _rollUpRevisions = State(initialValue: true)
         _estimateUsd = State(initialValue: captureScene == .inspector || captureScene == .overTime)
@@ -162,6 +207,8 @@ struct TokenUsageWindow: View {
                 breakdownContent
             case .overTime:
                 overTimeContent
+            case .experiments:
+                experimentsContent
             }
         }
         .frame(minWidth: 900, minHeight: 520)
@@ -183,27 +230,55 @@ struct TokenUsageWindow: View {
             requestAll()
         }
         .onChange(of: tab) { _, newTab in
-            // The series is requested lazily: it is the heavier scan, so the
-            // Breakdown tab never pays for it.
+            // The series and experiment-outcomes scans are requested lazily so
+            // the Breakdown tab never pays for them.
             if newTab == .overTime { requestSeries() }
+            if newTab == .experiments {
+                if selectedComparisonTarget == nil, let selectedExperiment {
+                    selectedComparisonTarget = .experiment(selectedExperiment)
+                }
+                requestExperimentComparison()
+            }
         }
         .onChange(of: queryFingerprint) { _, _ in
             guard hasAppeared else { return }
             debounceRefresh()
         }
-        .onChange(of: selectedExperiment) { _, _ in
-            selectedFilterValues = TokenUsageTree.filtersAfterExperimentChange(selectedFilterValues)
+        .onChange(of: selectedComparisonTarget) { _, _ in
+            guard hasAppeared, tab == .experiments else { return }
+            requestExperimentComparison()
+        }
+        .onChange(of: selectedExperiment) { _, newValue in
+            selectedComparisonTarget = ExperimentNavigation.comparisonTarget(afterSelecting: newValue, current: selectedComparisonTarget)
+            if preserveFiltersOnNextExperimentChange {
+                preserveFiltersOnNextExperimentChange = false
+            } else {
+                selectedFilterValues = TokenUsageTree.filtersAfterExperimentChange(selectedFilterValues)
+            }
         }
         .onChange(of: chatModel.tokenUsage.report) { _, report in
             rebuildTree(from: report)
             applyCaptureSelection()
-            if let report {
+            if tab != .experiments, let report {
                 let reconciled = TokenUsageTree.reconciledExperiment(
                     selected: selectedExperiment,
                     observed: report.observedExperiments
                 )
                 if reconciled != selectedExperiment {
                     selectedExperiment = reconciled
+                }
+            }
+        }
+        .onChange(of: chatModel.experimentOutcomes.report) { _, report in
+            guard tab == .experiments, selectedComparisonTarget == nil, let report else { return }
+            let options = ExperimentComparisonBuilder.pickerOptions(
+                registered: report.experiments,
+                observed: toolbarExperiments
+            )
+            if let first = options.first?.target {
+                selectedComparisonTarget = first
+                if let key = first.experimentKey {
+                    selectedExperiment = key
                 }
             }
         }
@@ -250,6 +325,30 @@ struct TokenUsageWindow: View {
         .opacity(chatModel.tokenUsageSeries.error != nil && chatModel.tokenUsageSeries.report != nil ? 0.55 : 1)
     }
 
+    @ViewBuilder
+    private var experimentsContent: some View {
+        if let message = experimentComparisonError {
+            inlineBanner(message) {
+                chatModel.experimentUsage.error = nil
+                chatModel.experimentOutcomes.error = nil
+                chatModel.solComparison.error = nil
+            }
+        }
+        TokenUsageExperimentsView(
+            snapshot: experimentComparisonSnapshot,
+            loading: experimentComparisonLoading,
+            connected: chatModel.isConnected,
+            initialSplitByDriver: captureScene == .experimentsPerDriver,
+            onDrillDown: { experiment, arm in
+                applyDrillDown(experiment: experiment, arm: arm)
+            },
+            onJumpToOverTime: { experiment in
+                applyJumpToOverTime(experiment: experiment)
+            }
+        )
+        .opacity(experimentComparisonError != nil && experimentComparisonSnapshot != nil ? 0.55 : 1)
+    }
+
     private var overTimeInitial: TokenUsageOverTimeInitial {
         switch captureScene {
         case .overTimeGrouped:
@@ -274,7 +373,7 @@ struct TokenUsageWindow: View {
                     options: TokenUsageTab.allCases,
                     title: \.title
                 )
-                .frame(width: 190)
+                .frame(width: 280)
                 NativeSegmentedPicker(
                     "Range",
                     selection: $range,
@@ -305,41 +404,52 @@ struct TokenUsageWindow: View {
                 .disabled(!chatModel.isConnected)
                 .help(chatModel.isConnected ? "Refresh token usage" : "Waiting for engine connection")
             }
-            HStack(spacing: 8) {
-                groupPicker(
-                    "Group by",
-                    selection: Binding(
-                        get: { groupPrimary },
-                        set: { newValue in
-                            groupPrimary = newValue
-                            if let newValue, newValue == groupSecondary {
-                                groupSecondary = nil
-                            }
-                        }
-                    ),
-                    excluding: tab == .breakdown ? groupSecondary : nil
-                )
-                if tab == .breakdown {
-                    groupPicker("Then by", selection: $groupSecondary, excluding: groupPrimary)
-                        .disabled(groupPrimary == nil)
-                }
-                if !toolbarExperiments.isEmpty {
-                    experimentPicker
-                }
-                if groupPrimary != nil {
-                    Button("Clear grouping") {
-                        groupPrimary = nil
-                        groupSecondary = nil
+            if tab == .experiments {
+                HStack(spacing: 8) {
+                    experimentsTabPicker
+                    Spacer()
+                    if experimentComparisonLoading {
+                        ProgressView()
+                            .controlSize(.small)
                     }
-                    .buttonStyle(.borderless)
                 }
-                Spacer()
-                if chatModel.tokenUsage.loading || (tab == .overTime && chatModel.tokenUsageSeries.loading) {
-                    ProgressView()
-                        .controlSize(.small)
+            } else {
+                HStack(spacing: 8) {
+                    groupPicker(
+                        "Group by",
+                        selection: Binding(
+                            get: { groupPrimary },
+                            set: { newValue in
+                                groupPrimary = newValue
+                                if let newValue, newValue == groupSecondary {
+                                    groupSecondary = nil
+                                }
+                            }
+                        ),
+                        excluding: tab == .breakdown ? groupSecondary : nil
+                    )
+                    if tab == .breakdown {
+                        groupPicker("Then by", selection: $groupSecondary, excluding: groupPrimary)
+                            .disabled(groupPrimary == nil)
+                    }
+                    if !toolbarExperiments.isEmpty {
+                        experimentPicker
+                    }
+                    if groupPrimary != nil {
+                        Button("Clear grouping") {
+                            groupPrimary = nil
+                            groupSecondary = nil
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    Spacer()
+                    if chatModel.tokenUsage.loading || (tab == .overTime && chatModel.tokenUsageSeries.loading) {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
                 }
+                filterChips
             }
-            filterChips
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -370,6 +480,41 @@ struct TokenUsageWindow: View {
         }
         .frame(maxWidth: 240)
         .help("Selects which experiment the Experiment arm grouping refers to")
+    }
+
+    private var comparisonOptions: [ExperimentPickerOption] {
+        ExperimentComparisonBuilder.pickerOptions(
+            registered: chatModel.experimentOutcomes.report?.experiments ?? [],
+            observed: toolbarExperiments
+        )
+    }
+
+    private var effectiveComparisonTarget: ExperimentComparisonTarget? {
+        selectedComparisonTarget ?? selectedExperiment.map(ExperimentComparisonTarget.experiment) ?? comparisonOptions.first?.target
+    }
+
+    private var experimentsTabPicker: some View {
+        Picker(
+            "Experiment",
+            selection: Binding<ExperimentComparisonTarget?>(
+                get: { effectiveComparisonTarget },
+                set: { newTarget in
+                    selectedComparisonTarget = newTarget
+                    if let key = newTarget?.experimentKey {
+                        selectedExperiment = key
+                    }
+                }
+            )
+        ) {
+            if comparisonOptions.isEmpty {
+                Text("Loading experiments…").tag(Optional<ExperimentComparisonTarget>.none)
+            }
+            ForEach(comparisonOptions) { option in
+                Text(option.label).tag(Optional(option.target))
+            }
+        }
+        .frame(maxWidth: 320)
+        .help("Select an experiment (or Sol vs Astra) to compare Treatment vs Control")
     }
 
     @ViewBuilder
@@ -423,7 +568,18 @@ struct TokenUsageWindow: View {
 
     private var stalePill: some View {
         Group {
-            if let received = tab == .overTime ? chatModel.tokenUsageSeries.receivedAt : chatModel.tokenUsage.receivedAt {
+            let received: Date? = {
+                switch tab {
+                case .breakdown: return chatModel.tokenUsage.receivedAt
+                case .overTime: return chatModel.tokenUsageSeries.receivedAt
+                case .experiments:
+                    if effectiveComparisonTarget == .sol {
+                        return chatModel.solComparison.receivedAt
+                    }
+                    return chatModel.experimentOutcomes.receivedAt ?? chatModel.experimentUsage.receivedAt
+                }
+            }()
+            if let received {
                 let age = Date().timeIntervalSince(received)
                 Text(age >= 60 ? "stale" : "live")
                     .font(.caption2.weight(.semibold))
@@ -823,6 +979,44 @@ struct TokenUsageWindow: View {
         "\(range.rawValue)-\(customSince.timeIntervalSince1970)-\(customUntil.timeIntervalSince1970)-\(groupPrimary?.rawValue ?? "")-\(estimateUsd)-\(selectedExperiment ?? "")-\(selectedFilterValues.map { "\($0.key.rawValue):\($0.value.sorted().joined(separator: ","))" }.sorted().joined(separator: "|"))"
     }
 
+    private var experimentsFingerprint: String {
+        "\(range.rawValue)-\(customSince.timeIntervalSince1970)-\(customUntil.timeIntervalSince1970)-\(estimateUsd)-\(effectiveComparisonTarget?.id ?? "")"
+    }
+
+    private var experimentComparisonLoading: Bool {
+        if effectiveComparisonTarget == .sol {
+            return chatModel.solComparison.loading
+        }
+        return chatModel.experimentUsage.loading || chatModel.experimentOutcomes.loading
+    }
+
+    private var experimentComparisonError: String? {
+        if effectiveComparisonTarget == .sol {
+            return chatModel.solComparison.error ?? chatModel.experimentOutcomes.error
+        }
+        return chatModel.experimentOutcomes.error ?? chatModel.experimentUsage.error
+    }
+
+    private var experimentComparisonSnapshot: ExperimentComparisonSnapshot? {
+        guard let target = effectiveComparisonTarget else { return nil }
+        switch target {
+        case .sol:
+            guard let report = chatModel.solComparison.report else { return nil }
+            return ExperimentComparisonBuilder.buildSolComparison(report: report, isAllTime: range == .all)
+        case .experiment(let key):
+            let matchingUsage = requestedExperimentUsageKey == key ? chatModel.experimentUsage.report : nil
+            let outcomesReport = chatModel.experimentOutcomes.report
+            let hasMatchingOutcomes = outcomesReport?.outcomes.experiment == key
+            guard matchingUsage != nil || hasMatchingOutcomes else { return nil }
+            return ExperimentComparisonBuilder.buildExperiment(
+                key: key,
+                usageReport: matchingUsage,
+                outcomesReport: outcomesReport,
+                estimateUsd: estimateUsd
+            )
+        }
+    }
+
     private var spansCaptureBoundary: Bool {
         chatModel.tokenUsage.report?.spansCaptureBoundary ?? false
     }
@@ -874,6 +1068,11 @@ struct TokenUsageWindow: View {
             seriesInvalidated = true
             chatModel.invalidatePendingTokenUsageSeries()
         }
+        let needsExperiments = tab == .experiments && (experimentsInvalidated || experimentsFingerprint != lastExperimentsFingerprint)
+        if needsExperiments {
+            experimentsInvalidated = true
+            chatModel.invalidatePendingExperimentComparison()
+        }
         debounceTask?.cancel()
         debounceTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 150_000_000)
@@ -883,15 +1082,19 @@ struct TokenUsageWindow: View {
             if tab == .overTime && (seriesInvalidated || seriesFingerprint != lastSeriesFingerprint) {
                 requestSeries()
             }
+            if tab == .experiments && (experimentsInvalidated || experimentsFingerprint != lastExperimentsFingerprint) {
+                requestExperimentComparison()
+            }
         }
     }
 
-    /// Rows always (they feed the filter chips on both tabs); the series
-    /// only while the Over time tab is showing.
+    /// Rows always (they feed the filter chips and observed experiments); the
+    /// series and experiment outcomes only while their respective tabs show.
     private func requestAll() {
         guard chatModel.isConnected else { return }
         chatModel.requestTokenUsage(makeQuery())
         if tab == .overTime { requestSeries() }
+        if tab == .experiments { requestExperimentComparison() }
     }
 
     private func requestSeries() {
@@ -899,6 +1102,71 @@ struct TokenUsageWindow: View {
         seriesInvalidated = false
         lastSeriesFingerprint = seriesFingerprint
         chatModel.requestTokenUsageSeries(makeSeriesQuery())
+    }
+
+    private func requestExperimentComparison() {
+        guard chatModel.isConnected else { return }
+        experimentsInvalidated = false
+        lastExperimentsFingerprint = experimentsFingerprint
+        let rows = makeQuery()
+        let sinceOpt: Int64? = range == .all ? nil : rows.sinceEpochS
+        let untilOpt: Int64? = range == .all ? nil : rows.untilEpochS
+
+        switch effectiveComparisonTarget {
+        case .sol:
+            chatModel.requestSolComparison(since: sinceOpt, until: untilOpt)
+            if chatModel.experimentOutcomes.report == nil {
+                chatModel.requestExperimentOutcomes(ExperimentOutcomesQuery(
+                    experiment: nil,
+                    sinceEpochS: sinceOpt,
+                    untilEpochS: untilOpt
+                ))
+            }
+        case .experiment(let key):
+            requestedExperimentUsageKey = key
+            chatModel.requestExperimentUsage(TokenUsageQuery(
+                sinceEpochS: rows.sinceEpochS,
+                untilEpochS: rows.untilEpochS,
+                filters: [],
+                groupBy: [.experimentArm],
+                rollUpRevisions: true,
+                estimateUsd: estimateUsd,
+                experiment: key
+            ))
+            chatModel.requestExperimentOutcomes(ExperimentOutcomesQuery(
+                experiment: key,
+                sinceEpochS: sinceOpt,
+                untilEpochS: untilOpt
+            ))
+        case nil:
+            chatModel.requestExperimentOutcomes(ExperimentOutcomesQuery(
+                experiment: nil,
+                sinceEpochS: sinceOpt,
+                untilEpochS: untilOpt
+            ))
+        }
+    }
+
+    private func applyDrillDown(experiment: String, arm: String) {
+        let next = ExperimentNavigation.drillDownToBreakdown(experiment: experiment, arm: arm)
+        preserveFiltersOnNextExperimentChange = selectedExperiment != next.selectedExperiment
+        selectedExperiment = next.selectedExperiment
+        groupPrimary = next.groupPrimary
+        groupSecondary = next.groupSecondary
+        selectedFilterValues = next.selectedFilterValues
+        tab = next.tab
+    }
+
+    private func applyJumpToOverTime(experiment: String) {
+        let next = ExperimentNavigation.jumpToOverTime(
+            experiment: experiment,
+            existingFilters: selectedFilterValues
+        )
+        selectedExperiment = next.selectedExperiment
+        groupPrimary = next.groupPrimary
+        groupSecondary = next.groupSecondary
+        selectedFilterValues = next.selectedFilterValues
+        tab = next.tab
     }
 
     private func makeSeriesQuery() -> TokenUsageSeriesQuery {

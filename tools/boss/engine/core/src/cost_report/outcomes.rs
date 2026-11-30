@@ -256,27 +256,31 @@ fn compute_deltas(treatment: &FamilyOutcomeMetrics, control: &FamilyOutcomeMetri
 }
 
 fn arm_outcomes(arm: &str, cohort: &[&FamilyOutcomeRecord]) -> ArmOutcomes {
-    let mut by_driver: BTreeMap<&str, Vec<&FamilyOutcomeRecord>> = BTreeMap::new();
+    ArmOutcomes {
+        arm: arm.to_owned(),
+        outcomes: metrics(cohort),
+        by_driver: by_driver(cohort),
+    }
+}
+
+pub(super) fn by_driver(cohort: &[&FamilyOutcomeRecord]) -> Vec<DriverOutcomes> {
+    let mut grouped: BTreeMap<&str, Vec<&FamilyOutcomeRecord>> = BTreeMap::new();
     for family in cohort {
-        by_driver
+        grouped
             .entry(family.first_driver.as_deref().unwrap_or(UNKNOWN_DRIVER))
             .or_default()
             .push(family);
     }
-    ArmOutcomes {
-        arm: arm.to_owned(),
-        outcomes: metrics(cohort),
-        by_driver: by_driver
-            .into_iter()
-            .map(|(driver, families)| DriverOutcomes {
-                driver: driver.to_owned(),
-                outcomes: metrics(&families),
-            })
-            .collect(),
-    }
+    grouped
+        .into_iter()
+        .map(|(driver, families)| DriverOutcomes {
+            driver: driver.to_owned(),
+            outcomes: metrics(&families),
+        })
+        .collect()
 }
 
-fn metrics(cohort: &[&FamilyOutcomeRecord]) -> FamilyOutcomeMetrics {
+pub(super) fn metrics(cohort: &[&FamilyOutcomeRecord]) -> FamilyOutcomeMetrics {
     let families = cohort.len() as u64;
     let observed = cohort.iter().filter(|family| family.first_ci.is_some()).count() as u64;
     let passes = cohort.iter().filter(|family| family.first_ci == Some(true)).count() as u64;

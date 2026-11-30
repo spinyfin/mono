@@ -266,10 +266,22 @@ pub struct TopCostReport {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct SolArmReport {
+    #[serde(default)]
+    pub outcomes: Option<FamilyOutcomeMetrics>,
+    #[serde(default)]
+    #[builder(default)]
+    pub by_driver: Vec<DriverOutcomes>,
+    #[serde(default)]
+    #[builder(default)]
+    pub calls: super::CallStats,
     pub arm: String,
     pub ci_observed_prs: u64,
     pub first_attempt_ci_passes: u64,
     pub merged_prs: u64,
+    /// Share of PR families that merged (`merged_prs / prs`); `None` when
+    /// `prs == 0`.
+    #[serde(default)]
+    pub merge_rate: Option<f64>,
     pub prs: u64,
     pub review_findings: u64,
     pub revisions_before_merge: u64,
@@ -291,6 +303,10 @@ pub struct SolArmReport {
 pub struct SolComparisonReport {
     pub arms: Vec<SolArmReport>,
     pub notes: Vec<String>,
+    /// Why excluded-family counts (`stopped`, `not_enrolled`, `not_recorded`,
+    /// `mixed`) do not apply to the Sol comparison ledger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded_not_applicable_reason: Option<String>,
 }
 
 /// One registered experiment and where it stands, a line of the experiment

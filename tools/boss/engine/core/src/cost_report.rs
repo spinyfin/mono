@@ -61,11 +61,46 @@ pub mod sol {
                 }
                 let measured = cost.finish();
                 let tokens_per_pr = ratio(measured_tokens, measured_prs);
+                // Family records are loaded without runs; the Sol path already
+                // holds each PR's runs, so fold token metrics from those.
+                let owned_families: Vec<_> = cohort
+                    .iter()
+                    .filter_map(|pr| {
+                        pr.family.as_ref().map(|family| {
+                            let mut family = family.clone();
+                            family.runs = pr.runs.clone();
+                            family
+                        })
+                    })
+                    .collect();
+                let family_records: Vec<_> = owned_families.iter().collect();
+                let all_families_recorded = family_records.len() == cohort.len();
+                let outcomes = all_families_recorded.then(|| super::outcomes::metrics(&family_records));
+                let by_driver = if all_families_recorded {
+                    super::outcomes::by_driver(&family_records)
+                } else {
+                    Vec::new()
+                };
+                let mut calls = boss_usage_report::CallFold::default();
+                for run in cohort.iter().flat_map(|pr| &pr.runs) {
+                    let tokens = super::run_tokens(run);
+                    calls.add(&boss_usage_report::RunCalls {
+                        rounds: run.rounds,
+                        known_tokens: tokens.is_measured().then(|| tokens.known_total()),
+                        first_call_context: run.first_call_context_tokens,
+                        peak_context: run.peak_context_tokens,
+                        compactions: run.compactions,
+                    });
+                }
                 SolArmReport::builder()
+                    .maybe_outcomes(outcomes)
+                    .by_driver(by_driver)
+                    .calls(calls.finish())
                     .arm(arm)
                     .ci_observed_prs(observed)
                     .first_attempt_ci_passes(passes)
                     .merged_prs(merged)
+                    .maybe_merge_rate(ratio(merged, count))
                     .prs(count)
                     .review_findings(findings)
                     .revisions_before_merge(revisions)
@@ -78,12 +113,18 @@ pub mod sol {
                     .build()
             })
             .collect();
-        SolComparisonReport { arms, notes: vec![
-        "PRs enroll in the arm of their first launched Sol-eligible execution; later revisions and Astra retries remain charged to that arm. Families without a recorded eligible assignment are excluded.".into(),
-        "CI is the first terminal observation on the first published head after enrollment. Unknown observations are excluded from the rate, with the denominator shown.".into(),
-        "Revision counts include launched revision work items before merge. Findings sum accepted automated review verdicts before merge (or all verdicts for open PRs).".into(),
-        "Token cost includes all recorded runs in the merged PR family, including follow-up revisions and escalated retries. Tokens per merged PR average only the merged families whose every run was measured, with the excluded count reported; unmeasured runs are never priced as zero. No unverified dollar prices are assumed.".into(),
-    ] }
+        SolComparisonReport {
+            arms,
+            notes: vec![
+                "PRs enroll in the arm of their first launched Sol-eligible execution; later revisions and Astra retries remain charged to that arm. Families without a recorded eligible assignment are excluded.".into(),
+                "CI is the first terminal observation on the first published head after enrollment. Unknown observations are excluded from the rate, with the denominator shown.".into(),
+                "Revision counts include launched revision work items before merge. Findings sum accepted automated review verdicts before merge (or all verdicts for open PRs).".into(),
+                "Token cost includes all recorded runs in the merged PR family, including follow-up revisions and escalated retries. Tokens per merged PR average only the merged families whose every run was measured, with the excluded count reported; unmeasured runs are never priced as zero. No unverified dollar prices are assumed.".into(),
+            ],
+            excluded_not_applicable_reason: Some(
+                "No stopped or mixed exclusions; families without a recorded eligible assignment are not enrolled and not counted.".into(),
+            ),
+        }
     }
 
     fn ratio(numerator: u64, denominator: u64) -> Option<f64> {
@@ -108,6 +149,88 @@ pub mod sol {
                 .model(model)
                 .maybe_input_tokens(tokens)
                 .build()
+        }
+
+        #[test]
+        fn sol_reuses_recorded_call_and_family_metrics() {
+            let mut measured = run("gpt-6.1-sol", Some(100));
+            measured.rounds = Some(2);
+            measured.compactions = Some(1);
+            measured.peak_context_tokens = Some(80);
+            let family = boss_engine_storage_values::FamilyOutcomeRecord::builder()
+                .family_root("family")
+                .first_driver("codex")
+                .opened_at_epoch_s(10)
+                .merged_at_epoch_s(70)
+                .merged(true)
+                .ci_fix_loops(2)
+                .revisions(3)
+                .review_batches(1)
+                .findings(0)
+                .followups(0)
+                .runs(vec![measured.clone()])
+                .build();
+            let report = build_sol_report(&[SolPrRecord::builder()
+                .arm("sol")
+                .merged(true)
+                .revisions(3)
+                .findings(0)
+                .family(family)
+                .runs(vec![measured])
+                .build()]);
+            assert!(report.excluded_not_applicable_reason.is_some());
+            let sol = &report.arms[0];
+            assert_eq!(sol.by_driver.len(), 1);
+            assert_eq!(sol.by_driver[0].driver, "codex");
+            assert_eq!(sol.by_driver[0].outcomes.families, 1);
+            let outcomes = sol.outcomes.as_ref().unwrap();
+            assert_eq!(outcomes.revisions_per_family, Some(3.0));
+            assert_eq!(outcomes.ci_fix_loops_per_family, Some(2.0));
+            assert_eq!(outcomes.median_time_to_merge_secs, Some(60.0));
+            assert_eq!(sol.calls.rounds_per_run, Some(2.0));
+            assert_eq!(sol.calls.tokens_per_round, Some(50.0));
+            assert_eq!(sol.calls.max_peak_context, Some(80));
+            assert_eq!(sol.calls.runs_compacted, 1);
+            let legacy = build_sol_report(&[SolPrRecord::builder()
+                .arm("sol")
+                .merged(false)
+                .revisions(0)
+                .findings(0)
+                .runs(vec![])
+                .build()]);
+            assert!(legacy.arms[0].outcomes.is_none());
+            assert!(legacy.arms[0].calls.rounds_per_run.is_none());
+        }
+
+        #[test]
+        fn sol_driver_split_measures_tokens_from_pr_runs_not_family_runs() {
+            let measured = run("gpt-6.1-sol", Some(100));
+            let family = boss_engine_storage_values::FamilyOutcomeRecord::builder()
+                .family_root("family")
+                .first_driver("codex")
+                .merged(true)
+                .revisions(0)
+                .ci_fix_loops(0)
+                .review_batches(0)
+                .findings(0)
+                .followups(0)
+                .runs(vec![])
+                .build();
+            let report = build_sol_report(&[SolPrRecord::builder()
+                .arm("sol")
+                .merged(true)
+                .revisions(0)
+                .findings(0)
+                .family(family)
+                .runs(vec![measured])
+                .build()]);
+            let sol = &report.arms[0];
+            let driver = &sol.by_driver[0].outcomes;
+            assert_eq!(driver.tokens_per_merged_family, Some(100.0));
+            assert_eq!(driver.merged_families_tokens_unmeasured, 0);
+            let outcomes = sol.outcomes.as_ref().unwrap();
+            assert_eq!(outcomes.tokens_per_merged_family, Some(100.0));
+            assert_eq!(outcomes.merged_families_tokens_unmeasured, 0);
         }
 
         #[test]
@@ -140,11 +263,13 @@ pub mod sol {
             let report = build_sol_report(&prs);
             let sol = &report.arms[0];
             assert_eq!(sol.prs, 2);
+            assert_eq!(sol.merge_rate, Some(0.5));
             assert_eq!(sol.ci_observed_prs, 1);
             assert_eq!(sol.first_attempt_ci_pass_rate, Some(0.0));
             assert_eq!(sol.findings_per_pr, Some(2.0));
             assert_eq!(sol.revisions_per_merged_pr, Some(2.0));
             assert_eq!(sol.tokens_per_merged_pr, Some(400.0));
+            assert_eq!(report.arms[1].merge_rate, Some(1.0));
             assert_eq!(report.arms[1].tokens_per_merged_pr, Some(200.0));
             assert_eq!(report.arms[1].first_attempt_ci_pass_rate, Some(1.0));
         }
@@ -152,6 +277,7 @@ pub mod sol {
         #[test]
         fn missing_tokens_and_empty_denominators_remain_unknown() {
             let empty = build_sol_report(&[]);
+            assert_eq!(empty.arms[0].merge_rate, None);
             assert_eq!(empty.arms[0].tokens_per_merged_pr, None);
             assert_eq!(empty.arms[0].first_attempt_ci_pass_rate, None);
             let report = build_sol_report(&[SolPrRecord::builder()

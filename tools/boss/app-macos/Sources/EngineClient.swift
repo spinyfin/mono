@@ -1501,6 +1501,20 @@ final class EngineClient: @unchecked Sendable {
             } else {
                 emit(.error(message: "received invalid token_usage_series payload", requestId: envelopeRequestId))
             }
+        case "experiment_outcomes_report":
+            if let reportRaw = payload["report"],
+               let report = ExperimentOutcomesReport.parse(reportRaw) {
+                emit(.experimentOutcomesReport(report: report, requestId: envelopeRequestId))
+            } else {
+                emit(.error(message: "received invalid experiment_outcomes_report payload", requestId: envelopeRequestId))
+            }
+        case "sol_comparison_report":
+            if let reportRaw = payload["report"],
+               let report = SolComparisonReport.parse(reportRaw) {
+                emit(.solComparisonReport(report: report, requestId: envelopeRequestId))
+            } else {
+                emit(.error(message: "received invalid sol_comparison_report payload", requestId: envelopeRequestId))
+            }
         case "attention_items_for_work_item_list":
             let workItemID = payload["work_item_id"] as? String ?? ""
             let raw = payload["items"] as? [[String: Any]] ?? []

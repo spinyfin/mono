@@ -500,19 +500,27 @@ enum TokenUsageFormatter {
 
     static func duration(ms: Int64?) -> String {
         guard let ms else { return "—" }
-        if ms == 0 { return "0s" }
-        let totalSeconds = ms / 1000
-        let hours = totalSeconds / 3600
-        let minutes = (totalSeconds % 3600) / 60
-        let seconds = totalSeconds % 60
-        if hours > 0 {
-            return minutes > 0 ? "\(hours)h \(minutes)m" : "\(hours)h"
-        }
-        if minutes > 0 {
-            return seconds > 0 ? "\(minutes)m \(seconds)s" : "\(minutes)m"
-        }
-        return "\(seconds)s"
+        return unsignedDurationSeconds(UInt64(max(0, ms / 1000)), includeDays: false)
     }
+
+    static func unsignedDurationSeconds(_ secs: UInt64, includeDays: Bool = true) -> String {
+        if secs < 60 {
+            return "\(secs)s"
+        } else if secs < 3_600 {
+            let m = secs / 60
+            let s = secs % 60
+            return s == 0 ? "\(m)m" : "\(m)m \(s)s"
+        } else if secs < 86_400 || !includeDays {
+            let h = secs / 3_600
+            let m = (secs % 3_600) / 60
+            return m == 0 ? "\(h)h" : "\(h)h \(m)m"
+        } else {
+            let d = secs / 86_400
+            let h = (secs % 86_400) / 3_600
+            return h == 0 ? "\(d)d" : "\(d)d \(h)h"
+        }
+    }
+
 
     static func grouped(_ value: Int64) -> String {
         let formatter = NumberFormatter()

@@ -8,9 +8,9 @@ Every experiment ships **inert**: its flag is off, and a build that contains it 
 
 The mechanism, experiments, usage-row dimensions and outcomes report are in the engine and CLI:
 
-- **Landed:** the experiment registry and flags, the arm assigned to every launch, the `experiment_arms` column in the launch record, the `pane_spawned` dispatch event carrying the arm set, usage rows and series with `--experiment <key>` and the `experiment_arm` / `pipeline_stage` dimensions, the family outcome ledger, the per-family outcomes report (`boss cost experiment`, see [Reading outcomes](#reading-outcomes-boss-cost-experiment)), and the Token Usage window experiment picker with grouping by arm and pipeline stage.
+- **Landed:** the experiment registry and flags, the arm assigned to every launch, the `experiment_arms` column in the launch record, the `pane_spawned` dispatch event carrying the arm set, usage rows and series with `--experiment <key>` and the `experiment_arm` / `pipeline_stage` dimensions, the family outcome ledger, the per-family outcomes report (`boss cost experiment`, see [Reading outcomes](#reading-outcomes-boss-cost-experiment)), the Token Usage window experiment picker with grouping by arm and pipeline stage, and the Token Usage window's **Experiments** tab with per-experiment Treatment vs Control usage/outcome comparison (plus the Sol vs Astra adapter, per-driver split, Breakdown drill-down, and Over time trend jump).
 
-The CLI and the Token Usage window can compare recorded token usage by arm, and the CLI can read family outcomes and guardrails. Recorded arms are durable, so work launched before a reader was available remains readable.
+The CLI and the Token Usage window can compare recorded token usage, PR-family outcomes, and guardrails by arm. Recorded arms are durable, so work launched before a reader was available remains readable.
 
 ## Starting, splitting and stopping
 

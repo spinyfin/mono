@@ -1,0 +1,418 @@
+import Foundation
+
+/// Wire shapes for `get_experiment_outcomes` / `experiment_outcomes_report`
+/// and `get_sol_comparison_report` / `sol_comparison_report`.
+///
+/// Every ratio, median, and delta is computed by the engine. The app only
+/// selects and formats fields; an absent figure stays unknown and is never
+/// rendered as zero.
+
+struct ExperimentListEntry: Codable, Equatable, Hashable, Sendable, Identifiable {
+    var key: String
+    /// `off`, `waiting`, `held`, `split`, or `all`.
+    var state: String
+    var lane: String?
+    var splits: Bool
+    var requires: [String] = []
+    var waitingOn: [String] = []
+    var heldBy: String?
+
+    var id: String { key }
+
+    init(
+        key: String,
+        state: String,
+        lane: String? = nil,
+        splits: Bool = true,
+        requires: [String] = [],
+        waitingOn: [String] = [],
+        heldBy: String? = nil
+    ) {
+        self.key = key
+        self.state = state
+        self.lane = lane
+        self.splits = splits
+        self.requires = requires
+        self.waitingOn = waitingOn
+        self.heldBy = heldBy
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        key = try c.decode(String.self, forKey: .key)
+        state = try c.decode(String.self, forKey: .state)
+        lane = try c.decodeIfPresent(String.self, forKey: .lane)
+        splits = try c.decode(Bool.self, forKey: .splits)
+        requires = try c.decodeIfPresent([String].self, forKey: .requires) ?? []
+        waitingOn = try c.decodeIfPresent([String].self, forKey: .waitingOn) ?? []
+        heldBy = try c.decodeIfPresent(String.self, forKey: .heldBy)
+    }
+}
+
+struct FamilyOutcomeMetrics: Codable, Equatable, Hashable, Sendable {
+    var families: UInt64 = 0
+    var mergedFamilies: UInt64 = 0
+    var mergeRate: Double?
+    var ciObservedFamilies: UInt64 = 0
+    var firstAttemptCiPasses: UInt64 = 0
+    var ciFixLoops: UInt64 = 0
+    var revisionsBeforeMerge: UInt64 = 0
+    var revisions: UInt64 = 0
+    var reviewBatches: UInt64 = 0
+    var reviewFindings: UInt64 = 0
+    var postMergeFollowups: UInt64 = 0
+    var mergedCost: CostMeasurement = .empty
+    var firstAttemptCiPassRate: Double?
+    var ciFixLoopsPerFamily: Double?
+    var medianCiFixLoopsPerFamily: Double?
+    var medianTimeToMergeSecs: Double?
+    var revisionsPerFamily: Double?
+    var revisionsPerMergedPr: Double?
+    var reviewBatchesPerPr: Double?
+    var reviewFindingsPerPr: Double?
+    var postMergeFollowupsPerMergedPr: Double?
+    var tokensPerMergedFamily: Double?
+    var mergedFamiliesTokensUnmeasured: UInt64 = 0
+
+    static let empty = FamilyOutcomeMetrics()
+
+    init(
+        families: UInt64 = 0,
+        mergedFamilies: UInt64 = 0,
+        mergeRate: Double? = nil,
+        ciObservedFamilies: UInt64 = 0,
+        firstAttemptCiPasses: UInt64 = 0,
+        ciFixLoops: UInt64 = 0,
+        revisionsBeforeMerge: UInt64 = 0,
+        revisions: UInt64 = 0,
+        reviewBatches: UInt64 = 0,
+        reviewFindings: UInt64 = 0,
+        postMergeFollowups: UInt64 = 0,
+        mergedCost: CostMeasurement = .empty,
+        firstAttemptCiPassRate: Double? = nil,
+        ciFixLoopsPerFamily: Double? = nil,
+        medianCiFixLoopsPerFamily: Double? = nil,
+        medianTimeToMergeSecs: Double? = nil,
+        revisionsPerFamily: Double? = nil,
+        revisionsPerMergedPr: Double? = nil,
+        reviewBatchesPerPr: Double? = nil,
+        reviewFindingsPerPr: Double? = nil,
+        postMergeFollowupsPerMergedPr: Double? = nil,
+        tokensPerMergedFamily: Double? = nil,
+        mergedFamiliesTokensUnmeasured: UInt64 = 0
+    ) {
+        self.families = families
+        self.mergedFamilies = mergedFamilies
+        self.mergeRate = mergeRate
+        self.ciObservedFamilies = ciObservedFamilies
+        self.firstAttemptCiPasses = firstAttemptCiPasses
+        self.ciFixLoops = ciFixLoops
+        self.revisionsBeforeMerge = revisionsBeforeMerge
+        self.revisions = revisions
+        self.reviewBatches = reviewBatches
+        self.reviewFindings = reviewFindings
+        self.postMergeFollowups = postMergeFollowups
+        self.mergedCost = mergedCost
+        self.firstAttemptCiPassRate = firstAttemptCiPassRate
+        self.ciFixLoopsPerFamily = ciFixLoopsPerFamily
+        self.medianCiFixLoopsPerFamily = medianCiFixLoopsPerFamily
+        self.medianTimeToMergeSecs = medianTimeToMergeSecs
+        self.revisionsPerFamily = revisionsPerFamily
+        self.revisionsPerMergedPr = revisionsPerMergedPr
+        self.reviewBatchesPerPr = reviewBatchesPerPr
+        self.reviewFindingsPerPr = reviewFindingsPerPr
+        self.postMergeFollowupsPerMergedPr = postMergeFollowupsPerMergedPr
+        self.tokensPerMergedFamily = tokensPerMergedFamily
+        self.mergedFamiliesTokensUnmeasured = mergedFamiliesTokensUnmeasured
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        families = try c.decode(UInt64.self, forKey: .families)
+        mergedFamilies = try c.decode(UInt64.self, forKey: .mergedFamilies)
+        mergeRate = try c.decodeIfPresent(Double.self, forKey: .mergeRate)
+        ciObservedFamilies = try c.decode(UInt64.self, forKey: .ciObservedFamilies)
+        firstAttemptCiPasses = try c.decode(UInt64.self, forKey: .firstAttemptCiPasses)
+        ciFixLoops = try c.decodeIfPresent(UInt64.self, forKey: .ciFixLoops) ?? 0
+        revisionsBeforeMerge = try c.decode(UInt64.self, forKey: .revisionsBeforeMerge)
+        revisions = try c.decodeIfPresent(UInt64.self, forKey: .revisions) ?? 0
+        reviewBatches = try c.decode(UInt64.self, forKey: .reviewBatches)
+        reviewFindings = try c.decode(UInt64.self, forKey: .reviewFindings)
+        postMergeFollowups = try c.decode(UInt64.self, forKey: .postMergeFollowups)
+        mergedCost = try c.decode(CostMeasurement.self, forKey: .mergedCost)
+        firstAttemptCiPassRate = try c.decodeIfPresent(Double.self, forKey: .firstAttemptCiPassRate)
+        ciFixLoopsPerFamily = try c.decodeIfPresent(Double.self, forKey: .ciFixLoopsPerFamily)
+        medianCiFixLoopsPerFamily = try c.decodeIfPresent(Double.self, forKey: .medianCiFixLoopsPerFamily)
+        medianTimeToMergeSecs = try c.decodeIfPresent(Double.self, forKey: .medianTimeToMergeSecs)
+        revisionsPerFamily = try c.decodeIfPresent(Double.self, forKey: .revisionsPerFamily)
+        revisionsPerMergedPr = try c.decodeIfPresent(Double.self, forKey: .revisionsPerMergedPr)
+        reviewBatchesPerPr = try c.decodeIfPresent(Double.self, forKey: .reviewBatchesPerPr)
+        reviewFindingsPerPr = try c.decodeIfPresent(Double.self, forKey: .reviewFindingsPerPr)
+        postMergeFollowupsPerMergedPr = try c.decodeIfPresent(Double.self, forKey: .postMergeFollowupsPerMergedPr)
+        tokensPerMergedFamily = try c.decodeIfPresent(Double.self, forKey: .tokensPerMergedFamily)
+        mergedFamiliesTokensUnmeasured = try c.decodeIfPresent(UInt64.self, forKey: .mergedFamiliesTokensUnmeasured) ?? 0
+    }
+}
+
+struct ExperimentOutcomeDeltas: Codable, Equatable, Hashable, Sendable {
+    var mergeRate: Double?
+    var firstAttemptCiPassRate: Double?
+    var ciFixLoopsPerFamily: Double?
+    var medianCiFixLoopsPerFamily: Double?
+    var medianTimeToMergeSecs: Double?
+    var revisionsPerFamily: Double?
+    var revisionsPerMergedPr: Double?
+    var reviewBatchesPerPr: Double?
+    var reviewFindingsPerPr: Double?
+    var postMergeFollowupsPerMergedPr: Double?
+    var tokensPerMergedFamily: Double?
+
+    init(
+        mergeRate: Double? = nil,
+        firstAttemptCiPassRate: Double? = nil,
+        ciFixLoopsPerFamily: Double? = nil,
+        medianCiFixLoopsPerFamily: Double? = nil,
+        medianTimeToMergeSecs: Double? = nil,
+        revisionsPerFamily: Double? = nil,
+        revisionsPerMergedPr: Double? = nil,
+        reviewBatchesPerPr: Double? = nil,
+        reviewFindingsPerPr: Double? = nil,
+        postMergeFollowupsPerMergedPr: Double? = nil,
+        tokensPerMergedFamily: Double? = nil
+    ) {
+        self.mergeRate = mergeRate
+        self.firstAttemptCiPassRate = firstAttemptCiPassRate
+        self.ciFixLoopsPerFamily = ciFixLoopsPerFamily
+        self.medianCiFixLoopsPerFamily = medianCiFixLoopsPerFamily
+        self.medianTimeToMergeSecs = medianTimeToMergeSecs
+        self.revisionsPerFamily = revisionsPerFamily
+        self.revisionsPerMergedPr = revisionsPerMergedPr
+        self.reviewBatchesPerPr = reviewBatchesPerPr
+        self.reviewFindingsPerPr = reviewFindingsPerPr
+        self.postMergeFollowupsPerMergedPr = postMergeFollowupsPerMergedPr
+        self.tokensPerMergedFamily = tokensPerMergedFamily
+    }
+}
+
+struct DriverOutcomes: Codable, Equatable, Hashable, Sendable, Identifiable {
+    var driver: String
+    var outcomes: FamilyOutcomeMetrics
+
+    var id: String { driver }
+}
+
+struct ArmOutcomes: Codable, Equatable, Hashable, Sendable, Identifiable {
+    var arm: String
+    var outcomes: FamilyOutcomeMetrics
+    var byDriver: [DriverOutcomes]
+
+    var id: String { arm }
+}
+
+struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
+    var experiment: String?
+    var sinceEpochS: Int64?
+    var untilEpochS: Int64?
+    var arms: [ArmOutcomes] = []
+    var mixedFamilies: UInt64 = 0
+    var stoppedFamilies: UInt64 = 0
+    var notEnrolledFamilies: UInt64 = 0
+    var notRecordedFamilies: UInt64 = 0
+    var comparable: Bool = false
+    var minComparableFamilies: UInt64 = 0
+    var notComparableReason: String?
+    var deltas: ExperimentOutcomeDeltas?
+    var notes: [String] = []
+
+    init(
+        experiment: String? = nil,
+        sinceEpochS: Int64? = nil,
+        untilEpochS: Int64? = nil,
+        arms: [ArmOutcomes] = [],
+        mixedFamilies: UInt64 = 0,
+        stoppedFamilies: UInt64 = 0,
+        notEnrolledFamilies: UInt64 = 0,
+        notRecordedFamilies: UInt64 = 0,
+        comparable: Bool = false,
+        minComparableFamilies: UInt64 = 0,
+        notComparableReason: String? = nil,
+        deltas: ExperimentOutcomeDeltas? = nil,
+        notes: [String] = []
+    ) {
+        self.experiment = experiment
+        self.sinceEpochS = sinceEpochS
+        self.untilEpochS = untilEpochS
+        self.arms = arms
+        self.mixedFamilies = mixedFamilies
+        self.stoppedFamilies = stoppedFamilies
+        self.notEnrolledFamilies = notEnrolledFamilies
+        self.notRecordedFamilies = notRecordedFamilies
+        self.comparable = comparable
+        self.minComparableFamilies = minComparableFamilies
+        self.notComparableReason = notComparableReason
+        self.deltas = deltas
+        self.notes = notes
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        experiment = try c.decodeIfPresent(String.self, forKey: .experiment)
+        sinceEpochS = try c.decodeIfPresent(Int64.self, forKey: .sinceEpochS)
+        untilEpochS = try c.decodeIfPresent(Int64.self, forKey: .untilEpochS)
+        arms = try c.decodeIfPresent([ArmOutcomes].self, forKey: .arms) ?? []
+        mixedFamilies = try c.decodeIfPresent(UInt64.self, forKey: .mixedFamilies) ?? 0
+        stoppedFamilies = try c.decodeIfPresent(UInt64.self, forKey: .stoppedFamilies) ?? 0
+        notEnrolledFamilies = try c.decodeIfPresent(UInt64.self, forKey: .notEnrolledFamilies) ?? 0
+        notRecordedFamilies = try c.decodeIfPresent(UInt64.self, forKey: .notRecordedFamilies) ?? 0
+        comparable = try c.decodeIfPresent(Bool.self, forKey: .comparable) ?? false
+        minComparableFamilies = try c.decodeIfPresent(UInt64.self, forKey: .minComparableFamilies) ?? 0
+        notComparableReason = try c.decodeIfPresent(String.self, forKey: .notComparableReason)
+        deltas = try c.decodeIfPresent(ExperimentOutcomeDeltas.self, forKey: .deltas)
+        notes = try c.decodeIfPresent([String].self, forKey: .notes) ?? []
+    }
+}
+
+struct ExperimentOutcomesReport: Codable, Equatable, Hashable, Sendable {
+    var masterSwitchOn: Bool
+    var experiments: [ExperimentListEntry]
+    var outcomes: ExperimentOutcomes
+
+    static func parse(_ value: Any) -> ExperimentOutcomesReport? {
+        guard JSONSerialization.isValidJSONObject(value),
+              let data = try? JSONSerialization.data(withJSONObject: value)
+        else { return nil }
+        return parse(data: data)
+    }
+
+    static func parse(data: Data) -> ExperimentOutcomesReport? {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try? decoder.decode(ExperimentOutcomesReport.self, from: data)
+    }
+}
+
+struct SolArmReport: Codable, Equatable, Hashable, Sendable, Identifiable {
+    var outcomes: FamilyOutcomeMetrics? = nil
+    var byDriver: [DriverOutcomes] = []
+    var calls: CallStats = .empty
+    var arm: String
+    var ciObservedPrs: UInt64
+    var firstAttemptCiPasses: UInt64
+    var mergedPrs: UInt64
+    var mergeRate: Double?
+    var prs: UInt64
+    var reviewFindings: UInt64
+    var revisionsBeforeMerge: UInt64
+    var mergedPrCost: CostMeasurement
+    var firstAttemptCiPassRate: Double?
+    var findingsPerPr: Double?
+    var revisionsPerMergedPr: Double?
+    var tokensPerMergedPr: Double?
+    var mergedPrsTokensUnmeasured: UInt64 = 0
+
+    var id: String { arm }
+
+    init(
+        arm: String,
+        outcomes: FamilyOutcomeMetrics? = nil,
+        byDriver: [DriverOutcomes] = [],
+        calls: CallStats = .empty,
+        ciObservedPrs: UInt64 = 0,
+        firstAttemptCiPasses: UInt64 = 0,
+        mergedPrs: UInt64 = 0,
+        mergeRate: Double? = nil,
+        prs: UInt64 = 0,
+        reviewFindings: UInt64 = 0,
+        revisionsBeforeMerge: UInt64 = 0,
+        mergedPrCost: CostMeasurement = .empty,
+        firstAttemptCiPassRate: Double? = nil,
+        findingsPerPr: Double? = nil,
+        revisionsPerMergedPr: Double? = nil,
+        tokensPerMergedPr: Double? = nil,
+        mergedPrsTokensUnmeasured: UInt64 = 0
+    ) {
+        self.arm = arm
+        self.outcomes = outcomes
+        self.byDriver = byDriver
+        self.calls = calls
+        self.ciObservedPrs = ciObservedPrs
+        self.firstAttemptCiPasses = firstAttemptCiPasses
+        self.mergedPrs = mergedPrs
+        self.mergeRate = mergeRate
+        self.prs = prs
+        self.reviewFindings = reviewFindings
+        self.revisionsBeforeMerge = revisionsBeforeMerge
+        self.mergedPrCost = mergedPrCost
+        self.firstAttemptCiPassRate = firstAttemptCiPassRate
+        self.findingsPerPr = findingsPerPr
+        self.revisionsPerMergedPr = revisionsPerMergedPr
+        self.tokensPerMergedPr = tokensPerMergedPr
+        self.mergedPrsTokensUnmeasured = mergedPrsTokensUnmeasured
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        outcomes = try c.decodeIfPresent(FamilyOutcomeMetrics.self, forKey: .outcomes)
+        byDriver = try c.decodeIfPresent([DriverOutcomes].self, forKey: .byDriver) ?? []
+        calls = try c.decodeIfPresent(CallStats.self, forKey: .calls) ?? .empty
+        arm = try c.decode(String.self, forKey: .arm)
+        ciObservedPrs = try c.decode(UInt64.self, forKey: .ciObservedPrs)
+        firstAttemptCiPasses = try c.decode(UInt64.self, forKey: .firstAttemptCiPasses)
+        mergedPrs = try c.decode(UInt64.self, forKey: .mergedPrs)
+        mergeRate = try c.decodeIfPresent(Double.self, forKey: .mergeRate)
+        prs = try c.decode(UInt64.self, forKey: .prs)
+        reviewFindings = try c.decode(UInt64.self, forKey: .reviewFindings)
+        revisionsBeforeMerge = try c.decode(UInt64.self, forKey: .revisionsBeforeMerge)
+        mergedPrCost = try c.decode(CostMeasurement.self, forKey: .mergedPrCost)
+        firstAttemptCiPassRate = try c.decodeIfPresent(Double.self, forKey: .firstAttemptCiPassRate)
+        findingsPerPr = try c.decodeIfPresent(Double.self, forKey: .findingsPerPr)
+        revisionsPerMergedPr = try c.decodeIfPresent(Double.self, forKey: .revisionsPerMergedPr)
+        tokensPerMergedPr = try c.decodeIfPresent(Double.self, forKey: .tokensPerMergedPr)
+        mergedPrsTokensUnmeasured = try c.decodeIfPresent(UInt64.self, forKey: .mergedPrsTokensUnmeasured) ?? 0
+    }
+}
+
+struct SolComparisonReport: Codable, Equatable, Hashable, Sendable {
+    var arms: [SolArmReport]
+    var notes: [String]
+    var excludedNotApplicableReason: String? = nil
+
+    init(
+        arms: [SolArmReport],
+        notes: [String],
+        excludedNotApplicableReason: String? = nil
+    ) {
+        self.arms = arms
+        self.notes = notes
+        self.excludedNotApplicableReason = excludedNotApplicableReason
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        arms = try c.decode([SolArmReport].self, forKey: .arms)
+        notes = try c.decode([String].self, forKey: .notes)
+        excludedNotApplicableReason = try c.decodeIfPresent(String.self, forKey: .excludedNotApplicableReason)
+    }
+
+    static func parse(_ value: Any) -> SolComparisonReport? {
+        guard JSONSerialization.isValidJSONObject(value),
+              let data = try? JSONSerialization.data(withJSONObject: value)
+        else { return nil }
+        return parse(data: data)
+    }
+
+    static func parse(data: Data) -> SolComparisonReport? {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try? decoder.decode(SolComparisonReport.self, from: data)
+    }
+}
+
+struct ExperimentOutcomesQuery: Equatable, Sendable {
+    var experiment: String?
+    var sinceEpochS: Int64?
+    var untilEpochS: Int64?
+}
+
+typealias ExperimentOutcomesSessionState = UsageRequestState<ExperimentOutcomesReport>
+typealias SolComparisonSessionState = UsageRequestState<SolComparisonReport>
