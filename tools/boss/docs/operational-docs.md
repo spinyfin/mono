@@ -77,5 +77,9 @@
   left running in its workspace, why working directory rather than process
   group, and how a workspace's Bazel server is told apart and spared):
   [`tools/boss/docs/run-process-teardown.md`](run-process-teardown.md)
+- Global dispatch outage (every host excluded for every item: what raises
+  it, the app banner, `bossctl dispatch state`/`diagnose` fields, and why a
+  successful launch, not a cleared flag, ends it):
+  [`tools/boss/docs/dispatch-outage.md`](dispatch-outage.md)
 - Operator runbooks:
   [`tools/boss/docs/runbooks/`](runbooks/)

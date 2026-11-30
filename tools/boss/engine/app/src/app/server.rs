@@ -640,6 +640,8 @@ async fn serve_scoped(
     //    selection then reports `DriverProbeNotRun` loudly instead of
     //    silently matching.
     server_state.execution_coordinator.set_startup_recovery_pending(true);
+    // Restore any active dispatch outage from the event stream before sweeps or schedulers start.
+    server_state.restore_dispatch_outage().await;
     let local_quarantine =
         boss_engine_runtime::local_worker_quarantine::quarantine_historical_local_workers(&server_state.work_db)
             .context("establishing historical local worker quarantine before startup recovery")?;
@@ -2621,6 +2623,8 @@ async fn serve_scoped(
     // Same seam for pre-start spawn-failure streak alerts: raise, in-place
     // update and resolve each push a fresh health snapshot to the app.
     let _spawn_streak_health_handle = server_state.spawn_spawn_streak_health_broadcaster();
+    // Push health updates when a dispatch outage starts, ends, or ages.
+    let _dispatch_outage_health_handle = server_state.spawn_dispatch_outage_health_broadcaster();
     if _dispatch_ready_subscriber_handle.is_some() {
         // Boot-time sanity check that the bus injected via `set_event_bus`
         // in `app.rs` is the same one the subscriber just attached to —
