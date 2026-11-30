@@ -66,6 +66,7 @@ pub mod sol {
                     .ci_observed_prs(observed)
                     .first_attempt_ci_passes(passes)
                     .merged_prs(merged)
+                    .maybe_merge_rate(ratio(merged, count))
                     .prs(count)
                     .review_findings(findings)
                     .revisions_before_merge(revisions)
@@ -140,11 +141,13 @@ pub mod sol {
             let report = build_sol_report(&prs);
             let sol = &report.arms[0];
             assert_eq!(sol.prs, 2);
+            assert_eq!(sol.merge_rate, Some(0.5));
             assert_eq!(sol.ci_observed_prs, 1);
             assert_eq!(sol.first_attempt_ci_pass_rate, Some(0.0));
             assert_eq!(sol.findings_per_pr, Some(2.0));
             assert_eq!(sol.revisions_per_merged_pr, Some(2.0));
             assert_eq!(sol.tokens_per_merged_pr, Some(400.0));
+            assert_eq!(report.arms[1].merge_rate, Some(1.0));
             assert_eq!(report.arms[1].tokens_per_merged_pr, Some(200.0));
             assert_eq!(report.arms[1].first_attempt_ci_pass_rate, Some(1.0));
         }
@@ -152,6 +155,7 @@ pub mod sol {
         #[test]
         fn missing_tokens_and_empty_denominators_remain_unknown() {
             let empty = build_sol_report(&[]);
+            assert_eq!(empty.arms[0].merge_rate, None);
             assert_eq!(empty.arms[0].tokens_per_merged_pr, None);
             assert_eq!(empty.arms[0].first_attempt_ci_pass_rate, None);
             let report = build_sol_report(&[SolPrRecord::builder()

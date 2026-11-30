@@ -5,9 +5,10 @@ import SwiftUI
 /// Requires `--capture-to`, `--capture-token-usage`, and an isolated socket.
 /// Optional `--capture-token-usage-scene=tree|grouped|end-reason|capture-boundary|inspector|
 /// by-arm|arm-then-stage|no-experiments|
-/// over-time|over-time-grouped|over-time-by-kind|over-time-all|over-time-hover`
-/// selects which screenshot to take; default is `tree`. The Over time scenes use
-/// a taller window so all five cards fit without scrolling.
+/// over-time|over-time-grouped|over-time-by-kind|over-time-all|over-time-hover|
+/// experiments|experiments-per-driver|experiments-sol`
+/// selects which screenshot to take; default is `tree`. The Over time and
+/// Experiments scenes use a taller window so cards fit without scrolling.
 @MainActor
 enum TokenUsageCapture {
     private static var window: NSWindow?
@@ -47,7 +48,14 @@ enum TokenUsageCapture {
         model.startIfNeeded()
         let captureScene = Self.scene
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-            let height: CGFloat = captureScene.isOverTime ? 1200 : 720
+            let height: CGFloat
+            if captureScene.isOverTime {
+                height = 1200
+            } else if captureScene.isExperiments {
+                height = captureScene == .experimentsPerDriver ? 1350 : 1080
+            } else {
+                height = 720
+            }
             let captureWindow = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 1180, height: height),
                 styleMask: [.titled, .closable, .resizable],
@@ -63,9 +71,22 @@ enum TokenUsageCapture {
             captureWindow.contentView?.layoutSubtreeIfNeeded()
             Task { @MainActor in
                 for _ in 0..<150 {
-                    let ready = captureScene.isOverTime
-                        ? model.tokenUsageSeries.report != nil
-                        : model.tokenUsage.report != nil
+                    let ready: Bool
+                    let failure: String?
+                    if captureScene.isOverTime {
+                        ready = model.tokenUsageSeries.report != nil
+                        failure = model.tokenUsageSeries.error
+                    } else if captureScene == .experimentsSol {
+                        ready = model.solComparison.report != nil && model.experimentOutcomes.report != nil
+                        failure = model.solComparison.error ?? model.experimentOutcomes.error
+                    } else if captureScene.isExperiments {
+                        ready = model.experimentUsage.report != nil
+                            && model.experimentOutcomes.report?.outcomes.experiment == "batched_search"
+                        failure = model.experimentUsage.error ?? model.experimentOutcomes.error
+                    } else {
+                        ready = model.tokenUsage.report != nil
+                        failure = model.tokenUsage.error
+                    }
                     if ready {
                         try? await Task.sleep(nanoseconds: 250_000_000)
                         expandOutlines(in: captureWindow.contentView)
@@ -80,7 +101,6 @@ enum TokenUsageCapture {
                             exit(1)
                         }
                     }
-                    let failure = captureScene.isOverTime ? model.tokenUsageSeries.error : model.tokenUsage.error
                     if let error = failure, !ready {
                         fputs("token-usage capture failed: \(error)\n", stderr)
                         exit(1)

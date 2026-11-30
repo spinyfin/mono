@@ -1,0 +1,774 @@
+import XCTest
+@testable import Boss
+
+/// Unit tests for the Experiments comparison tab: wire decoding, formatter
+/// honesty invariants, comparison builder, Sol/Astra adapter, and navigation
+/// transitions to Breakdown and Over time.
+final class TokenUsageExperimentTests: XCTestCase {
+    // MARK: - Wire decoding
+
+    func testExperimentOutcomesReportDecodesEngineWirePayload() throws {
+        let json: [String: Any] = [
+            "master_switch_on": true,
+            "experiments": [
+                [
+                    "key": "batched_search",
+                    "state": "split",
+                    "lane": "worker_prompt",
+                    "splits": true,
+                    "requires": [],
+                    "waiting_on": [],
+                    "held_by": NSNull(),
+                ],
+                [
+                    "key": "worker_autocompact",
+                    "state": "off",
+                    "lane": NSNull(),
+                    "splits": true,
+                    "requires": [],
+                    "waiting_on": [],
+                    "held_by": NSNull(),
+                ],
+            ],
+            "outcomes": [
+                "experiment": "batched_search",
+                "since_epoch_s": 1_700_000_000,
+                "until_epoch_s": 1_700_600_000,
+                "arms": [
+                    armJson(
+                        arm: "treatment",
+                        families: 18,
+                        mergedFamilies: 15,
+                        mergeRate: 15.0 / 18.0,
+                        ciObserved: 16,
+                        ciPasses: 14,
+                        ciPassRate: 14.0 / 16.0,
+                        ciFixLoops: 4,
+                        ciFixLoopsPerFamily: 4.0 / 18.0,
+                        medianCiFixLoops: 0.0,
+                        revisions: 7,
+                        revisionsPerFamily: 7.0 / 18.0,
+                        revisionsBeforeMerge: 6,
+                        revisionsPerMergedPr: 0.4,
+                        reviewBatches: 20,
+                        reviewBatchesPerPr: 20.0 / 18.0,
+                        reviewFindings: 12,
+                        reviewFindingsPerPr: 12.0 / 18.0,
+                        postMergeFollowups: 3,
+                        postMergeFollowupsPerMergedPr: 0.2,
+                        medianTimeToMergeSecs: 5_400.0,
+                        tokensPerMergedFamily: 850_000.0,
+                        mergedUnmeasured: 1,
+                        byDriver: [
+                            driverJson(driver: "claude", families: 16, merged: 14),
+                            driverJson(driver: "codex", families: 2, merged: 1),
+                        ]
+                    ),
+                    armJson(
+                        arm: "control",
+                        families: 16,
+                        mergedFamilies: 12,
+                        mergeRate: 0.75,
+                        ciObserved: 15,
+                        ciPasses: 11,
+                        ciPassRate: 11.0 / 15.0,
+                        ciFixLoops: 8,
+                        ciFixLoopsPerFamily: 0.5,
+                        medianCiFixLoops: 1.0,
+                        revisions: 10,
+                        revisionsPerFamily: 0.625,
+                        revisionsBeforeMerge: 9,
+                        revisionsPerMergedPr: 0.75,
+                        reviewBatches: 18,
+                        reviewBatchesPerPr: 1.125,
+                        reviewFindings: 16,
+                        reviewFindingsPerPr: 1.0,
+                        postMergeFollowups: 4,
+                        postMergeFollowupsPerMergedPr: 4.0 / 12.0,
+                        medianTimeToMergeSecs: 7_200.0,
+                        tokensPerMergedFamily: 1_050_000.0,
+                        mergedUnmeasured: 0,
+                        byDriver: [
+                            driverJson(driver: "claude", families: 16, merged: 12),
+                        ]
+                    ),
+                ],
+                "mixed_families": 2,
+                "stopped_families": 1,
+                "not_enrolled_families": 5,
+                "not_recorded_families": 3,
+                "comparable": true,
+                "min_comparable_families": 15,
+                "deltas": [
+                    "merge_rate": 0.0833,
+                    "first_attempt_ci_pass_rate": 0.1417,
+                    "ci_fix_loops_per_family": -0.2778,
+                    "median_ci_fix_loops_per_family": -1.0,
+                    "median_time_to_merge_secs": -1_800.0,
+                    "revisions_per_family": -0.2361,
+                    "revisions_per_merged_pr": -0.35,
+                    "review_batches_per_pr": -0.0139,
+                    "review_findings_per_pr": -0.3333,
+                    "post_merge_followups_per_merged_pr": -0.1333,
+                    "tokens_per_merged_family": -200_000.0,
+                ],
+                "notes": ["Engine note one."],
+            ],
+        ]
+
+        let report = try XCTUnwrap(ExperimentOutcomesReport.parse(json))
+        XCTAssertTrue(report.masterSwitchOn)
+        XCTAssertEqual(report.experiments.map(\.key), ["batched_search", "worker_autocompact"])
+        XCTAssertEqual(report.experiments[0].state, "split")
+        XCTAssertEqual(report.experiments[0].lane, "worker_prompt")
+        XCTAssertEqual(report.outcomes.experiment, "batched_search")
+        XCTAssertTrue(report.outcomes.comparable)
+        XCTAssertEqual(report.outcomes.stoppedFamilies, 1)
+        XCTAssertEqual(report.outcomes.mixedFamilies, 2)
+        XCTAssertEqual(report.outcomes.notEnrolledFamilies, 5)
+        XCTAssertEqual(report.outcomes.notRecordedFamilies, 3)
+        XCTAssertEqual(report.outcomes.arms.count, 2)
+        XCTAssertEqual(report.outcomes.arms[0].byDriver.map(\.driver), ["claude", "codex"])
+        XCTAssertEqual(report.outcomes.deltas?.tokensPerMergedFamily, -200_000.0)
+        XCTAssertEqual(report.outcomes.deltas?.medianTimeToMergeSecs, -1_800.0)
+    }
+
+    func testSolComparisonReportDecodesEngineWirePayloadIncludingMergeRate() throws {
+        let json: [String: Any] = [
+            "arms": [
+                [
+                    "arm": "sol",
+                    "ci_observed_prs": 10,
+                    "first_attempt_ci_passes": 8,
+                    "merged_prs": 9,
+                    "merge_rate": 0.9,
+                    "prs": 10,
+                    "review_findings": 12,
+                    "revisions_before_merge": 4,
+                    "merged_pr_cost": measurementJson(totalTokens: 900_000, runsMeasured: 9, runsTotal: 9),
+                    "first_attempt_ci_pass_rate": 0.8,
+                    "findings_per_pr": 1.2,
+                    "revisions_per_merged_pr": 0.4444,
+                    "tokens_per_merged_pr": 100_000.0,
+                    "merged_prs_tokens_unmeasured": 0,
+                ],
+                [
+                    "arm": "astra",
+                    "ci_observed_prs": 8,
+                    "first_attempt_ci_passes": 6,
+                    "merged_prs": 6,
+                    "merge_rate": 0.75,
+                    "prs": 8,
+                    "review_findings": 10,
+                    "revisions_before_merge": 6,
+                    "merged_pr_cost": measurementJson(totalTokens: 720_000, runsMeasured: 6, runsTotal: 7),
+                    "first_attempt_ci_pass_rate": 0.75,
+                    "findings_per_pr": 1.25,
+                    "revisions_per_merged_pr": 1.0,
+                    "tokens_per_merged_pr": 120_000.0,
+                    "merged_prs_tokens_unmeasured": 1,
+                ],
+            ],
+            "notes": ["Sol ledger note."],
+        ]
+
+        let report = try XCTUnwrap(SolComparisonReport.parse(json))
+        XCTAssertEqual(report.arms.map(\.arm), ["sol", "astra"])
+        XCTAssertEqual(report.arms[0].mergeRate, 0.9)
+        XCTAssertEqual(report.arms[1].mergeRate, 0.75)
+        XCTAssertEqual(report.arms[1].mergedPrsTokensUnmeasured, 1)
+    }
+
+    // MARK: - Formatter invariants (unknown is never zero)
+
+    func testOutcomeAndDeltaFormattersNeverRenderNilAsZero() {
+        let missingRate = TokenUsageFormatter.ratePercent(nil, numerator: 0, denominator: 0, unknownReason: "no families")
+        XCTAssertTrue(missingRate.isUnknown)
+        XCTAssertEqual(missingRate.text, "—")
+        XCTAssertEqual(missingRate.annotation, "no families")
+        XCTAssertFalse(missingRate.display.contains("0"))
+
+        let knownRate = TokenUsageFormatter.ratePercent(0.75, numerator: 3, denominator: 4)
+        XCTAssertEqual(knownRate.text, "75.0%")
+        XCTAssertEqual(knownRate.annotation, "(3/4)")
+
+        let missingAvg = TokenUsageFormatter.averageRatio(nil, unknownReason: "no PRs")
+        XCTAssertTrue(missingAvg.isUnknown)
+        XCTAssertEqual(missingAvg.text, "—")
+
+        let missingTokens = TokenUsageFormatter.tokensPerFamily(nil, unmeasuredMerged: 2)
+        XCTAssertTrue(missingTokens.isUnknown)
+        XCTAssertEqual(missingTokens.text, "—")
+        XCTAssertEqual(missingTokens.annotation, "2 merged unmeasured")
+
+        let knownTokens = TokenUsageFormatter.tokensPerFamily(850_123.6, unmeasuredMerged: 1)
+        XCTAssertEqual(knownTokens.text, "850,124")
+        XCTAssertEqual(knownTokens.annotation, "(1 unmeasured)")
+
+        let missingDuration = TokenUsageFormatter.durationSeconds(nil)
+        XCTAssertTrue(missingDuration.isUnknown)
+        XCTAssertEqual(missingDuration.text, "—")
+        XCTAssertEqual(TokenUsageFormatter.durationSeconds(45).text, "45s")
+        XCTAssertEqual(TokenUsageFormatter.durationSeconds(5_400).text, "1h 30m")
+        XCTAssertEqual(TokenUsageFormatter.durationSeconds(90_000).text, "1d 1h")
+
+        let missingPeak = TokenUsageFormatter.peakContextMedianMax(.empty)
+        XCTAssertTrue(missingPeak.isUnknown)
+        XCTAssertEqual(missingPeak.text, "—")
+        let knownPeak = TokenUsageFormatter.peakContextMedianMax(
+            CallStats(runsWithPeakContext: 4, medianPeakContext: 64_500.4, maxPeakContext: 190_400)
+        )
+        XCTAssertEqual(knownPeak.text, "64,500 / 190,400")
+        XCTAssertEqual(knownPeak.annotation, "4 runs")
+
+        XCTAssertTrue(TokenUsageFormatter.signedPercentagePointDelta(nil).isUnknown)
+        XCTAssertEqual(TokenUsageFormatter.signedPercentagePointDelta(0.125).text, "+12.5 pp")
+        XCTAssertEqual(TokenUsageFormatter.signedPercentagePointDelta(-0.05).text, "-5.0 pp")
+        XCTAssertEqual(TokenUsageFormatter.signedPercentagePointDelta(0.0).text, "0.0 pp")
+
+        XCTAssertTrue(TokenUsageFormatter.signedAverageDelta(nil).isUnknown)
+        XCTAssertEqual(TokenUsageFormatter.signedAverageDelta(-0.35).text, "-0.35")
+        XCTAssertEqual(TokenUsageFormatter.signedAverageDelta(0.4).text, "+0.40")
+        XCTAssertEqual(TokenUsageFormatter.signedAverageDelta(0.0).text, "0.00")
+
+        XCTAssertTrue(TokenUsageFormatter.signedTokenDelta(nil).isUnknown)
+        XCTAssertEqual(TokenUsageFormatter.signedTokenDelta(-200_000).text, "-200,000")
+        XCTAssertEqual(TokenUsageFormatter.signedTokenDelta(1_500).text, "+1,500")
+        XCTAssertEqual(TokenUsageFormatter.signedTokenDelta(0).text, "0")
+
+        XCTAssertTrue(TokenUsageFormatter.signedDurationSecondsDelta(nil).isUnknown)
+        XCTAssertEqual(TokenUsageFormatter.signedDurationSecondsDelta(-1_800).text, "-30m")
+        XCTAssertEqual(TokenUsageFormatter.signedDurationSecondsDelta(3_900).text, "+1h 5m")
+        XCTAssertEqual(TokenUsageFormatter.signedDurationSecondsDelta(0).text, "0s")
+    }
+
+    // MARK: - Comparison builder
+
+    func testNotComparableExperimentHidesDeltasAndShowsEngineReason() {
+        let usage = sampleArmUsageReport(experiment: "batched_search")
+        let outcomes = ExperimentOutcomesReport(
+            masterSwitchOn: true,
+            experiments: [
+                ExperimentListEntry(key: "batched_search", state: "split", lane: "worker_prompt", splits: true),
+            ],
+            outcomes: ExperimentOutcomes(
+                experiment: "batched_search",
+                arms: [
+                    ArmOutcomes(arm: "treatment", outcomes: sampleMetrics(families: 2, merged: 1), byDriver: []),
+                    ArmOutcomes(arm: "control", outcomes: sampleMetrics(families: 1, merged: 1), byDriver: []),
+                ],
+                mixedFamilies: 1,
+                stoppedFamilies: 2,
+                notEnrolledFamilies: 3,
+                notRecordedFamilies: 4,
+                comparable: false,
+                minComparableFamilies: 15,
+                notComparableReason: "treatment has 2 families and control has 1 family; need 15 per arm",
+                deltas: nil,
+                notes: ["Note A"]
+            )
+        )
+
+        let snapshot = ExperimentComparisonBuilder.buildExperiment(
+            key: "batched_search",
+            usageReport: usage,
+            outcomesReport: outcomes,
+            estimateUsd: false
+        )
+
+        XCTAssertEqual(snapshot.title, "batched_search")
+        XCTAssertEqual(snapshot.stateLabel, "split (50/50) · lane worker_prompt")
+        XCTAssertEqual(snapshot.stateTone, .active)
+        XCTAssertFalse(snapshot.comparable)
+        XCTAssertFalse(snapshot.showDeltaColumn)
+        XCTAssertEqual(
+            snapshot.notComparableReason,
+            "treatment has 2 families and control has 1 family; need 15 per arm"
+        )
+        XCTAssertEqual(
+            snapshot.excluded,
+            ExperimentExcludedCounts(stopped: 2, notEnrolled: 3, notRecorded: 4, mixed: 1)
+        )
+        XCTAssertTrue(snapshot.outcomeRows.allSatisfy { $0.delta == nil })
+
+        // Verify all 7 required usage rows and drill-down arms.
+        XCTAssertEqual(
+            snapshot.usageRows.map(\.metric),
+            [
+                "Families",
+                "Runs",
+                "Tokens",
+                "Turns per run",
+                "Tokens per turn",
+                "Runs that actually compacted",
+                "Peak context (median / max)",
+            ]
+        )
+        XCTAssertEqual(snapshot.usageRows[0].treatment.text, "2")
+        XCTAssertEqual(snapshot.usageRows[0].control.text, "1")
+        XCTAssertEqual(snapshot.usageRows[1].treatment.text, "4")
+        XCTAssertEqual(snapshot.usageRows[1].control.text, "2")
+        XCTAssertEqual(snapshot.usageRows[3].treatment.text, "25.0/run")
+        XCTAssertEqual(snapshot.usageRows[5].treatment.text, "1/4")
+        XCTAssertEqual(snapshot.usageRows[6].treatment.text, "88,000 / 205,000")
+        XCTAssertEqual(snapshot.usageRows[0].treatmentDrillDownArm, "treatment")
+        XCTAssertEqual(snapshot.usageRows[0].controlDrillDownArm, "control")
+    }
+
+    func testComparableExperimentShowsEngineDeltasAndPerDriverSplit() {
+        let usage = sampleArmUsageReport(experiment: "batched_search")
+        let outcomes = ExperimentOutcomesReport(
+            masterSwitchOn: true,
+            experiments: [
+                ExperimentListEntry(key: "batched_search", state: "split", lane: "worker_prompt", splits: true),
+            ],
+            outcomes: ExperimentOutcomes(
+                experiment: "batched_search",
+                arms: [
+                    ArmOutcomes(
+                        arm: "treatment",
+                        outcomes: sampleMetrics(families: 16, merged: 14),
+                        byDriver: [
+                            DriverOutcomes(driver: "claude", outcomes: sampleMetrics(families: 15, merged: 13)),
+                            DriverOutcomes(driver: "codex", outcomes: sampleMetrics(families: 1, merged: 1)),
+                        ]
+                    ),
+                    ArmOutcomes(
+                        arm: "control",
+                        outcomes: sampleMetrics(families: 15, merged: 12),
+                        byDriver: [
+                            DriverOutcomes(driver: "claude", outcomes: sampleMetrics(families: 15, merged: 12)),
+                        ]
+                    ),
+                ],
+                comparable: true,
+                minComparableFamilies: 15,
+                notComparableReason: nil,
+                deltas: ExperimentOutcomeDeltas(
+                    mergeRate: 0.075,
+                    firstAttemptCiPassRate: 0.1,
+                    ciFixLoopsPerFamily: -0.2,
+                    medianCiFixLoopsPerFamily: 0.0,
+                    medianTimeToMergeSecs: -600.0,
+                    revisionsPerFamily: -0.3,
+                    revisionsPerMergedPr: -0.25,
+                    reviewBatchesPerPr: 0.0,
+                    reviewFindingsPerPr: -0.5,
+                    postMergeFollowupsPerMergedPr: -0.1,
+                    tokensPerMergedFamily: -120_000.0
+                )
+            )
+        )
+
+        let snapshot = ExperimentComparisonBuilder.buildExperiment(
+            key: "batched_search",
+            usageReport: usage,
+            outcomesReport: outcomes,
+            estimateUsd: false
+        )
+
+        XCTAssertTrue(snapshot.comparable)
+        XCTAssertTrue(snapshot.showDeltaColumn)
+        XCTAssertNil(snapshot.notComparableReason)
+        let tokensDelta = snapshot.outcomeRows.first { $0.id == "outcome-tokens-per-family" }?.delta
+        XCTAssertEqual(tokensDelta?.text, "-120,000")
+        let mergeDelta = snapshot.outcomeRows.first { $0.id == "outcome-merge-rate" }?.delta
+        XCTAssertEqual(mergeDelta?.text, "+7.5 pp")
+
+        // Per-driver split includes union of drivers sorted alphabetically, with no deltas.
+        XCTAssertEqual(snapshot.driverBreakdowns.map(\.driver), ["claude", "codex"])
+        XCTAssertEqual(snapshot.driverBreakdowns[0].label, "Claude")
+        XCTAssertEqual(snapshot.driverBreakdowns[0].treatmentFamilies, 15)
+        XCTAssertEqual(snapshot.driverBreakdowns[0].controlFamilies, 15)
+        XCTAssertEqual(snapshot.driverBreakdowns[1].label, "Codex")
+        XCTAssertEqual(snapshot.driverBreakdowns[1].controlFamilies, 0)
+        XCTAssertTrue(snapshot.driverBreakdowns[1].rows.allSatisfy { $0.control.isUnknown && $0.delta == nil })
+    }
+
+    func testSolAdapterMapsArmsAndLeavesUntrackedFieldsUnknown() {
+        let sol = SolComparisonReport(
+            arms: [
+                SolArmReport(
+                    arm: "sol",
+                    ciObservedPrs: 4,
+                    firstAttemptCiPasses: 3,
+                    mergedPrs: 3,
+                    mergeRate: 0.75,
+                    prs: 4,
+                    reviewFindings: 2,
+                    revisionsBeforeMerge: 1,
+                    mergedPrCost: CostMeasurement(
+                        usageUnavailable: [],
+                        tokensPartial: false,
+                        agentActiveMs: 120_000,
+                        cacheCreationTokens: 0,
+                        cacheReadTokens: 40_000,
+                        estimatedUsdPartial: false,
+                        inputTokens: 100_000,
+                        outputTokens: 5_000,
+                        runsMeasured: 3,
+                        runsTotal: 3,
+                        runsUnmeasured: 0,
+                        runsZero: 0,
+                        totalTokens: 105_000,
+                        estimatedUsd: nil
+                    ),
+                    firstAttemptCiPassRate: 0.75,
+                    findingsPerPr: 0.5,
+                    revisionsPerMergedPr: 1.0 / 3.0,
+                    tokensPerMergedPr: 35_000.0,
+                    mergedPrsTokensUnmeasured: 0
+                ),
+                SolArmReport(
+                    arm: "astra",
+                    ciObservedPrs: 2,
+                    firstAttemptCiPasses: 1,
+                    mergedPrs: 1,
+                    mergeRate: 0.5,
+                    prs: 2,
+                    reviewFindings: 3,
+                    revisionsBeforeMerge: 2,
+                    mergedPrCost: CostMeasurement(
+                        usageUnavailable: [],
+                        tokensPartial: false,
+                        agentActiveMs: 90_000,
+                        cacheCreationTokens: 0,
+                        cacheReadTokens: 20_000,
+                        estimatedUsdPartial: false,
+                        inputTokens: 60_000,
+                        outputTokens: 3_000,
+                        runsMeasured: 1,
+                        runsTotal: 1,
+                        runsUnmeasured: 0,
+                        runsZero: 0,
+                        totalTokens: 63_000,
+                        estimatedUsd: nil
+                    ),
+                    firstAttemptCiPassRate: 0.5,
+                    findingsPerPr: 1.5,
+                    revisionsPerMergedPr: 2.0,
+                    tokensPerMergedPr: 63_000.0,
+                    mergedPrsTokensUnmeasured: 0
+                ),
+            ],
+            notes: ["Sol note"]
+        )
+
+        let snapshot = ExperimentComparisonBuilder.buildSolComparison(report: sol)
+        XCTAssertEqual(snapshot.target, .sol)
+        XCTAssertEqual(snapshot.treatmentColumnTitle, "Sol (Treatment)")
+        XCTAssertEqual(snapshot.controlColumnTitle, "Astra (Control)")
+        XCTAssertFalse(snapshot.supportsOverTimeTrend)
+        XCTAssertFalse(snapshot.supportsDriverSplit)
+        XCTAssertFalse(snapshot.showDeltaColumn)
+        XCTAssertNil(snapshot.excluded)
+
+        // Tracked outcome metrics use engine-computed figures.
+        let mergeRow = snapshot.outcomeRows.first { $0.id == "outcome-merge-rate" }
+        XCTAssertEqual(mergeRow?.treatment.text, "75.0%")
+        XCTAssertEqual(mergeRow?.control.text, "50.0%")
+
+        // Untracked call stats and outcome metrics stay unknown (never zero).
+        let turnsRow = snapshot.usageRows.first { $0.id == "usage-turns-per-run" }
+        XCTAssertTrue(turnsRow?.treatment.isUnknown == true)
+        XCTAssertEqual(turnsRow?.treatment.text, "—")
+        let timeToMergeRow = snapshot.outcomeRows.first { $0.id == "outcome-time-to-merge" }
+        XCTAssertTrue(timeToMergeRow?.treatment.isUnknown == true)
+        XCTAssertEqual(timeToMergeRow?.treatment.text, "—")
+    }
+
+    func testPickerOptionsCombineRegisteredObservedAndSol() {
+        let options = ExperimentComparisonBuilder.pickerOptions(
+            registered: [
+                ExperimentListEntry(key: "batched_search", state: "split"),
+                ExperimentListEntry(key: "worker_autocompact", state: "off"),
+            ],
+            observed: [
+                UsageObservedExperiment(experiment: "batched_search", arms: []),
+                UsageObservedExperiment(experiment: "retired_exp", arms: []),
+            ]
+        )
+        XCTAssertEqual(
+            options.map(\.target),
+            [.experiment("batched_search"), .experiment("worker_autocompact"), .experiment("retired_exp"), .sol]
+        )
+        XCTAssertEqual(options[2].label, "retired_exp (historical)")
+        XCTAssertEqual(options[3].label, "Sol vs Astra (Codex)")
+    }
+
+    func testNavigationTransitionsForDrillDownAndOverTimeTrend() {
+        let drill = ExperimentNavigation.drillDownToBreakdown(experiment: "batched_search", arm: "treatment")
+        XCTAssertEqual(drill.tab, .breakdown)
+        XCTAssertEqual(drill.selectedExperiment, "batched_search")
+        XCTAssertNil(drill.groupPrimary)
+        XCTAssertNil(drill.groupSecondary)
+        XCTAssertEqual(drill.selectedFilterValues, [.experimentArm: ["treatment"]])
+
+        let trend = ExperimentNavigation.jumpToOverTime(
+            experiment: "batched_search",
+            existingFilters: [.driver: ["claude"], .experimentArm: ["treatment"]]
+        )
+        XCTAssertEqual(trend.tab, .overTime)
+        XCTAssertEqual(trend.selectedExperiment, "batched_search")
+        XCTAssertEqual(trend.groupPrimary, .experimentArm)
+        XCTAssertNil(trend.groupSecondary)
+        XCTAssertEqual(trend.selectedFilterValues, [.driver: ["claude"]])
+    }
+
+    func testCaptureScenesParseExperimentScenes() {
+        XCTAssertEqual(
+            TokenUsageCapture.parseScene(from: ["Boss", "--capture-token-usage-scene=experiments"]),
+            .experiments
+        )
+        XCTAssertEqual(
+            TokenUsageCapture.parseScene(from: ["Boss", "--capture-token-usage-scene=experiments-per-driver"]),
+            .experimentsPerDriver
+        )
+        XCTAssertEqual(
+            TokenUsageCapture.parseScene(from: ["Boss", "--capture-token-usage-scene=experiments-sol"]),
+            .experimentsSol
+        )
+    }
+
+    // MARK: - Fixtures
+
+    private func measurementJson(totalTokens: Int64, runsMeasured: UInt32, runsTotal: UInt32) -> [String: Any] {
+        [
+            "usage_unavailable": [],
+            "tokens_partial": false,
+            "agent_active_ms": 100_000,
+            "cache_creation_tokens": 0,
+            "cache_read_tokens": 10_000,
+            "estimated_usd_partial": false,
+            "input_tokens": totalTokens,
+            "output_tokens": 0,
+            "runs_measured": runsMeasured,
+            "runs_total": runsTotal,
+            "runs_unmeasured": runsTotal - runsMeasured,
+            "runs_zero": 0,
+            "total_tokens": totalTokens,
+        ]
+    }
+
+    private func armJson(
+        arm: String,
+        families: UInt64,
+        mergedFamilies: UInt64,
+        mergeRate: Double,
+        ciObserved: UInt64,
+        ciPasses: UInt64,
+        ciPassRate: Double,
+        ciFixLoops: UInt64,
+        ciFixLoopsPerFamily: Double,
+        medianCiFixLoops: Double,
+        revisions: UInt64,
+        revisionsPerFamily: Double,
+        revisionsBeforeMerge: UInt64,
+        revisionsPerMergedPr: Double,
+        reviewBatches: UInt64,
+        reviewBatchesPerPr: Double,
+        reviewFindings: UInt64,
+        reviewFindingsPerPr: Double,
+        postMergeFollowups: UInt64,
+        postMergeFollowupsPerMergedPr: Double,
+        medianTimeToMergeSecs: Double,
+        tokensPerMergedFamily: Double,
+        mergedUnmeasured: UInt64,
+        byDriver: [[String: Any]]
+    ) -> [String: Any] {
+        [
+            "arm": arm,
+            "outcomes": [
+                "families": families,
+                "merged_families": mergedFamilies,
+                "merge_rate": mergeRate,
+                "ci_observed_families": ciObserved,
+                "first_attempt_ci_passes": ciPasses,
+                "ci_fix_loops": ciFixLoops,
+                "revisions_before_merge": revisionsBeforeMerge,
+                "revisions": revisions,
+                "review_batches": reviewBatches,
+                "review_findings": reviewFindings,
+                "post_merge_followups": postMergeFollowups,
+                "merged_cost": measurementJson(totalTokens: 1_000_000, runsMeasured: 10, runsTotal: 10),
+                "first_attempt_ci_pass_rate": ciPassRate,
+                "ci_fix_loops_per_family": ciFixLoopsPerFamily,
+                "median_ci_fix_loops_per_family": medianCiFixLoops,
+                "median_time_to_merge_secs": medianTimeToMergeSecs,
+                "revisions_per_family": revisionsPerFamily,
+                "revisions_per_merged_pr": revisionsPerMergedPr,
+                "review_batches_per_pr": reviewBatchesPerPr,
+                "review_findings_per_pr": reviewFindingsPerPr,
+                "post_merge_followups_per_merged_pr": postMergeFollowupsPerMergedPr,
+                "tokens_per_merged_family": tokensPerMergedFamily,
+                "merged_families_tokens_unmeasured": mergedUnmeasured,
+            ],
+            "by_driver": byDriver,
+        ]
+    }
+
+    private func driverJson(driver: String, families: UInt64, merged: UInt64) -> [String: Any] {
+        [
+            "driver": driver,
+            "outcomes": [
+                "families": families,
+                "merged_families": merged,
+                "merge_rate": Double(merged) / Double(families),
+                "ci_observed_families": families,
+                "first_attempt_ci_passes": merged,
+                "ci_fix_loops": 0,
+                "revisions_before_merge": 0,
+                "revisions": 0,
+                "review_batches": families,
+                "review_findings": 0,
+                "post_merge_followups": 0,
+                "merged_cost": measurementJson(totalTokens: 500_000, runsMeasured: 5, runsTotal: 5),
+                "first_attempt_ci_pass_rate": Double(merged) / Double(families),
+                "ci_fix_loops_per_family": 0.0,
+                "median_ci_fix_loops_per_family": 0.0,
+                "median_time_to_merge_secs": 3_600.0,
+                "revisions_per_family": 0.0,
+                "revisions_per_merged_pr": 0.0,
+                "review_batches_per_pr": 1.0,
+                "review_findings_per_pr": 0.0,
+                "post_merge_followups_per_merged_pr": 0.0,
+                "tokens_per_merged_family": 100_000.0,
+                "merged_families_tokens_unmeasured": 0,
+            ],
+        ]
+    }
+
+    private func sampleMetrics(families: UInt64, merged: UInt64) -> FamilyOutcomeMetrics {
+        FamilyOutcomeMetrics(
+            families: families,
+            mergedFamilies: merged,
+            mergeRate: families > 0 ? Double(merged) / Double(families) : nil,
+            ciObservedFamilies: families,
+            firstAttemptCiPasses: merged,
+            ciFixLoops: 2,
+            revisionsBeforeMerge: 3,
+            revisions: 4,
+            reviewBatches: families,
+            reviewFindings: 5,
+            postMergeFollowups: 1,
+            mergedCost: .empty,
+            firstAttemptCiPassRate: families > 0 ? Double(merged) / Double(families) : nil,
+            ciFixLoopsPerFamily: 0.5,
+            medianCiFixLoopsPerFamily: 0.0,
+            medianTimeToMergeSecs: 3_600.0,
+            revisionsPerFamily: 0.5,
+            revisionsPerMergedPr: 0.4,
+            reviewBatchesPerPr: 1.0,
+            reviewFindingsPerPr: 0.6,
+            postMergeFollowupsPerMergedPr: 0.1,
+            tokensPerMergedFamily: 500_000.0,
+            mergedFamiliesTokensUnmeasured: 0
+        )
+    }
+
+    private func sampleArmUsageReport(experiment: String) -> TokenUsageRowsReport {
+        let treatmentMeasurement = CostMeasurement(
+            usageUnavailable: [],
+            tokensPartial: false,
+            agentActiveMs: 3_500_000,
+            cacheCreationTokens: 111_000,
+            cacheReadTokens: 2_400_000,
+            estimatedUsdPartial: false,
+            inputTokens: 98_100,
+            outputTokens: 22_300,
+            runsMeasured: 4,
+            runsTotal: 4,
+            runsUnmeasured: 0,
+            runsZero: 0,
+            totalTokens: 2_631_400,
+            estimatedUsd: nil
+        )
+        let controlMeasurement = CostMeasurement(
+            usageUnavailable: [],
+            tokensPartial: false,
+            agentActiveMs: 1_980_000,
+            cacheCreationTokens: 79_000,
+            cacheReadTokens: 1_300_000,
+            estimatedUsdPartial: false,
+            inputTokens: 2_300,
+            outputTokens: 13_500,
+            runsMeasured: 2,
+            runsTotal: 2,
+            runsUnmeasured: 0,
+            runsZero: 0,
+            totalTokens: 1_394_800,
+            estimatedUsd: nil
+        )
+        return TokenUsageRowsReport(
+            captureStartEpochS: 1_785_144_180,
+            coverage: UsageCoverage(
+                runsComplete: 6, runsPartial: 0, runsTotal: 6,
+                runsUnmeasured: 0, runsZero: 0, byCaveat: [], notes: [], runsPriceable: nil
+            ),
+            generatedAtEpochS: 1_800_000_000,
+            overall: treatmentMeasurement,
+            runCap: 5_000,
+            sinceEpochS: 1_799_000_000,
+            spansCaptureBoundary: false,
+            truncated: false,
+            untilEpochS: 1_800_000_000,
+            dimensionValues: [],
+            groupBy: [.experimentArm],
+            groups: [
+                UsageGroup(
+                    key: [UsageGroupKey(dimension: .experimentArm, value: "treatment", label: "treatment")],
+                    measurement: treatmentMeasurement,
+                    subgroups: [],
+                    tasks: [],
+                    taskless: [],
+                    calls: CallStats(
+                        runsWithRounds: 4,
+                        rounds: 100,
+                        roundsPerRun: 25.0,
+                        tokensPerRound: 25_000.0,
+                        runsWithFirstCallContext: 4,
+                        medianFirstCallContext: 19_000.0,
+                        runsWithPeakContext: 4,
+                        medianPeakContext: 88_000.0,
+                        maxPeakContext: 205_000,
+                        runsWithCompactionsRecorded: 4,
+                        runsCompacted: 1
+                    )
+                ),
+                UsageGroup(
+                    key: [UsageGroupKey(dimension: .experimentArm, value: "control", label: "control")],
+                    measurement: controlMeasurement,
+                    subgroups: [],
+                    tasks: [],
+                    taskless: [],
+                    calls: CallStats(
+                        runsWithRounds: 2,
+                        rounds: 50,
+                        roundsPerRun: 25.0,
+                        tokensPerRound: 27_896.0,
+                        runsWithFirstCallContext: 2,
+                        medianFirstCallContext: 20_000.0,
+                        runsWithPeakContext: 2,
+                        medianPeakContext: 115_000.0,
+                        maxPeakContext: 190_400,
+                        runsWithCompactionsRecorded: 2,
+                        runsCompacted: 1
+                    )
+                ),
+            ],
+            pricingGaps: [],
+            taskless: [],
+            tasks: [],
+            observedExperiments: [
+                UsageObservedExperiment(
+                    experiment: experiment,
+                    arms: [
+                        UsageExperimentArm(arm: "treatment", runs: 4, families: 2),
+                        UsageExperimentArm(arm: "control", runs: 2, families: 1),
+                    ]
+                ),
+            ],
+            overallCalls: .empty
+        )
+    }
+}

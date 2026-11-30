@@ -271,6 +271,30 @@ extension EngineClient {
         return sendLine(payload, queueIfDisconnected: false, reportIfDisconnected: false)
     }
 
+    /// PR-family outcomes per experiment arm plus the listing of registered
+    /// experiments and their flag states. Never queued while disconnected.
+    @discardableResult
+    func sendGetExperimentOutcomes(_ query: ExperimentOutcomesQuery) -> String? {
+        var payload: [String: Any] = ["type": "get_experiment_outcomes"]
+        if let experiment = query.experiment, !experiment.isEmpty {
+            payload["experiment"] = experiment
+        }
+        if let sinceEpochS = query.sinceEpochS {
+            payload["since_epoch_s"] = sinceEpochS
+        }
+        if let untilEpochS = query.untilEpochS {
+            payload["until_epoch_s"] = untilEpochS
+        }
+        return sendLine(payload, queueIfDisconnected: false, reportIfDisconnected: false)
+    }
+
+    /// Sol vs Astra PR-family comparison (`boss cost sol`). Never queued while
+    /// disconnected.
+    @discardableResult
+    func sendGetSolComparisonReport() -> String? {
+        sendLine(["type": "get_sol_comparison_report"], queueIfDisconnected: false, reportIfDisconnected: false)
+    }
+
     /// Signal the engine that the Boss app window just became active.
     /// The engine schedules an immediate pass of every PR-state reconciler
     /// so the kanban reflects upstream GitHub changes (merged PRs, new

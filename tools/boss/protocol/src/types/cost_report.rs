@@ -270,6 +270,10 @@ pub struct SolArmReport {
     pub ci_observed_prs: u64,
     pub first_attempt_ci_passes: u64,
     pub merged_prs: u64,
+    /// Share of PR families that merged (`merged_prs / prs`); `None` when
+    /// `prs == 0`.
+    #[serde(default)]
+    pub merge_rate: Option<f64>,
     pub prs: u64,
     pub review_findings: u64,
     pub revisions_before_merge: u64,
