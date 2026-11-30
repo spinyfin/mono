@@ -5,13 +5,11 @@
 //!
 //! - [`classify_host_exclusions`] decides whether one refused host selection
 //!   is global. It is only global when every host is excluded for a reason
-//!   that does not depend on the item (disabled, or the local host held by
-//!   the startup quarantine), or when a failed startup worker scan holds every
-//!   work item ([`scan_error_exclusions`]). An item that merely does not fit
-//!   one host — missing capability, pinned elsewhere, pool full — is not an
-//!   outage. This is deliberately narrower than "no queued item can be placed
-//!   anywhere": an enabled host that lacks what every queued item needs is
-//!   not reported (see `tools/boss/docs/dispatch-outage.md`).
+//!   that does not depend on the item (such as being disabled). An item that
+//!   merely does not fit one host — missing capability, pinned elsewhere, pool
+//!   full — is not an outage. This is deliberately narrower than "no queued item
+//!   can be placed anywhere": an enabled host that lacks what every queued item
+//!   needs is not reported (see `tools/boss/docs/dispatch-outage.md`).
 //! - [`DispatchOutageTracker`] is the one outage record. Refusals during an
 //!   outage fold into it; it ends only when a new dispatch actually claims a
 //!   host ([`DispatchOutageTracker::record_claim`]), never because a flag
@@ -31,25 +29,8 @@ use boss_protocol::{DispatchOutage, DispatchOutageHostExclusion, EngineHealthIss
 /// `EngineHealthIssue::kind` of the outage banner entry.
 pub const DISPATCH_OUTAGE_ISSUE_KIND: &str = "dispatch_outage";
 
-/// `DispatchOutageHostExclusion::kind` of the local host held by the startup quarantine.
-pub const EXCLUSION_LOCAL_QUARANTINE: &str = "local_quarantine";
-/// `DispatchOutageHostExclusion::kind` of a non-local host that cannot take any
-/// work item because a failed startup worker scan holds every one.
-pub const EXCLUSION_ALL_ITEMS_HELD: &str = "all_items_held";
 /// `DispatchOutageHostExclusion::kind` of a host the registry has disabled.
 pub const EXCLUSION_HOST_DISABLED: &str = "host_disabled";
-
-/// The local-dispatch hold as the coordinator reads it from the quarantine
-/// record: the engine's refusal text plus what it names.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LocalHold {
-    /// The engine's refusal text, verbatim.
-    pub reason: String,
-    /// Executions whose workers the hold could not prove dead.
-    pub held_executions: Vec<String>,
-    /// The error that aborted the startup scan, if one did.
-    pub scan_error: Option<String>,
-}
 
 /// Per-host exclusions when this refusal is global, `None` otherwise.
 ///
@@ -57,78 +38,21 @@ pub struct LocalHold {
 /// attempt. The refusal is global only when every host has an item-independent
 /// exclusion; a registry with no hosts is never an outage (there is nothing to
 /// recover).
-pub fn classify_host_exclusions(
-    hosts: &[Host],
-    local_hold: Option<&LocalHold>,
-) -> Option<Vec<DispatchOutageHostExclusion>> {
+pub fn classify_host_exclusions(hosts: &[Host]) -> Option<Vec<DispatchOutageHostExclusion>> {
     if hosts.is_empty() {
         return None;
     }
     hosts
         .iter()
-        .map(|host| match local_hold {
-            Some(hold) if host.id == "local" => Some(local_quarantine_exclusion(hold)),
-            _ if !host.enabled => Some(disabled_exclusion(host)),
-            _ => None,
+        .map(|host| {
+            if !host.enabled {
+                Some(disabled_exclusion(host))
+            } else {
+                None
+            }
         })
         .collect()
 }
-
-/// Exclusions when a failed startup worker scan holds every work item. That
-/// hold refuses every item on every host, so each host is listed: the local
-/// host as a quarantine exclusion, any other as held for every work item.
-pub fn scan_error_exclusions(hosts: &[Host], hold: &LocalHold) -> Vec<DispatchOutageHostExclusion> {
-    let mut exclusions: Vec<DispatchOutageHostExclusion> = Vec::new();
-    for host in hosts {
-        if host.id == "local" {
-            exclusions.push(local_quarantine_exclusion(hold));
-        } else {
-            exclusions.push(DispatchOutageHostExclusion {
-                host_id: host.id.clone(),
-                kind: EXCLUSION_ALL_ITEMS_HELD.to_owned(),
-                cause: format!(
-                    "every work item is held because the startup worker scan failed: {}",
-                    hold.scan_error.as_deref().unwrap_or("unknown error")
-                ),
-                reason: hold.reason.clone(),
-                recovery_action: Some(LOCAL_QUARANTINE_RECOVERY.to_owned()),
-            });
-        }
-    }
-    if !hosts.iter().any(|host| host.id == "local") {
-        exclusions.insert(0, local_quarantine_exclusion(hold));
-    }
-    exclusions
-}
-
-fn local_quarantine_exclusion(hold: &LocalHold) -> DispatchOutageHostExclusion {
-    let cause = match (hold.held_executions.is_empty(), hold.scan_error.as_deref()) {
-        (false, _) => format!(
-            "local dispatch is held by the startup quarantine of historical workers (executions: {})",
-            hold.held_executions.join(", ")
-        ),
-        (true, Some(error)) => format!("local dispatch is held because the startup worker scan failed: {error}"),
-        (true, None) => "local dispatch is held by the startup quarantine of historical workers".to_owned(),
-    };
-    DispatchOutageHostExclusion {
-        host_id: "local".to_owned(),
-        kind: EXCLUSION_LOCAL_QUARANTINE.to_owned(),
-        cause,
-        reason: hold.reason.clone(),
-        recovery_action: Some(LOCAL_QUARANTINE_RECOVERY.to_owned()),
-    }
-}
-
-/// Recovery action for the local startup-quarantine hold. The hold survives an
-/// engine restart (the startup scan re-holds the same execution) and
-/// cancelling the held execution does not release it, so neither is offered.
-/// When a supported clear command exists, point this at it.
-const LOCAL_QUARANTINE_RECOVERY: &str = "Restarting Boss does not lift this hold, and neither does cancelling the held execution. \
-Before removing it, check each held execution for a live worker with `bossctl agents list --all`, which includes \
-lost-track panes the default view hides; a worker missing from that list is unknown, not dead, because the hold exists \
-precisely for workers the engine cannot identify. Only when you have confirmed that no held worker is still running, \
-delete the `local_worker_startup_quarantine` row from the `metadata` table of the engine's `state.db`; it takes effect \
-on the next dispatch, with no restart.";
 
 fn disabled_exclusion(host: &Host) -> DispatchOutageHostExclusion {
     let cause = match host.last_error_text.as_deref().filter(|text| !text.is_empty()) {
@@ -614,29 +538,25 @@ mod tests {
         }
     }
 
-    fn hold() -> LocalHold {
-        LocalHold {
-            reason: "local dispatch quarantined: historical workers lack tmux identity; roll back or drain them and restart (executions: exec_1; scan error: none)".to_owned(),
-            held_executions: vec!["exec_1".to_owned()],
-            scan_error: None,
-        }
-    }
-
     fn exclusions() -> Vec<DispatchOutageHostExclusion> {
-        classify_host_exclusions(&[host("local", true), host("anaplian", false)], Some(&hold())).unwrap()
+        classify_host_exclusions(&[host("local", false), host("anaplian", false)]).unwrap()
     }
 
     #[test]
     fn every_host_excluded_for_a_host_level_reason_is_global() {
         let exclusions = exclusions();
         assert_eq!(exclusions.len(), 2);
-        assert_eq!(exclusions[0].kind, EXCLUSION_LOCAL_QUARANTINE);
-        assert_eq!(
-            exclusions[0].reason,
-            hold().reason,
-            "the engine's text is kept verbatim"
+        assert_eq!(exclusions[0].kind, EXCLUSION_HOST_DISABLED);
+        assert_eq!(exclusions[0].host_id, "local");
+        assert!(
+            exclusions[0]
+                .recovery_action
+                .as_deref()
+                .unwrap()
+                .contains("bossctl hosts enable local"),
+            "{:?}",
+            exclusions[0]
         );
-        assert!(exclusions[0].cause.contains("exec_1"));
         assert_eq!(exclusions[1].kind, EXCLUSION_HOST_DISABLED);
         assert_eq!(exclusions[1].host_id, "anaplian");
         assert!(
@@ -652,31 +572,22 @@ mod tests {
 
     #[test]
     fn one_usable_host_means_the_refusal_is_not_global() {
-        // Local is held but the remote is enabled: this item failed on its own
+        // Local is disabled but the remote is enabled: this item failed on its own
         // merits (a capability, a pin, a full pool), not because dispatch is down.
         assert_eq!(
-            classify_host_exclusions(&[host("local", true), host("remote", true)], Some(&hold())),
+            classify_host_exclusions(&[host("local", false), host("remote", true)]),
             None
         );
-        // Enabled local with no hold, remote disabled: same.
+        // Enabled local, remote disabled: same.
         assert_eq!(
-            classify_host_exclusions(&[host("local", true), host("remote", false)], None),
+            classify_host_exclusions(&[host("local", true), host("remote", false)]),
             None
         );
         assert_eq!(
-            classify_host_exclusions(&[], None),
+            classify_host_exclusions(&[]),
             None,
             "no hosts is not an outage to recover from"
         );
-    }
-
-    #[test]
-    fn the_quarantine_recovery_does_not_repeat_advice_known_not_to_work() {
-        let recovery = exclusions()[0].recovery_action.clone().unwrap();
-        assert!(recovery.contains("does not lift this hold"), "{recovery}");
-        assert!(!recovery.contains("roll back or drain"), "{recovery}");
-        let issue = health_issue_for(&tracker_with_one_refusal().active().unwrap(), "just now");
-        assert!(!issue.body.contains("roll back or drain"), "{}", issue.body);
     }
 
     fn tracker_with_one_refusal() -> DispatchOutageTracker {
@@ -752,42 +663,12 @@ mod tests {
         assert_eq!(issue.kind, DISPATCH_OUTAGE_ISSUE_KIND);
         assert_eq!(issue.severity, "error");
         assert!(issue.title.contains("13 minutes ago"), "{}", issue.title);
-        assert!(
-            issue
-                .body
-                .contains("local: local dispatch is held by the startup quarantine")
-        );
+        assert!(issue.body.contains("local: host is disabled"));
         assert!(issue.body.contains("anaplian: host is disabled"));
         assert!(issue.body.contains("Recovery:"));
+        assert!(issue.body.contains("bossctl hosts enable local"));
         assert!(issue.body.contains("bossctl hosts enable anaplian"));
-        assert!(issue.body.contains("local_worker_startup_quarantine"));
         assert!(issue.body.contains("claims a host"));
-    }
-
-    #[test]
-    fn recovery_text_names_the_check_that_covers_lost_track_workers() {
-        let recovery = exclusions()[0].recovery_action.clone().unwrap();
-        assert!(recovery.contains("bossctl agents list --all"), "{recovery}");
-        assert!(recovery.contains("unknown, not dead"), "{recovery}");
-    }
-
-    #[test]
-    fn a_scan_error_hold_excludes_every_host_even_an_enabled_remote() {
-        let hold = LocalHold {
-            reason: "scan failed".to_owned(),
-            held_executions: Vec::new(),
-            scan_error: Some("tmux unreachable".to_owned()),
-        };
-        let exclusions = scan_error_exclusions(&[host("local", true), host("remote", true)], &hold);
-        assert_eq!(exclusions.len(), 2);
-        assert_eq!(exclusions[0].kind, EXCLUSION_LOCAL_QUARANTINE);
-        assert!(
-            exclusions[0].cause.contains("tmux unreachable"),
-            "{}",
-            exclusions[0].cause
-        );
-        assert_eq!(exclusions[1].kind, EXCLUSION_ALL_ITEMS_HELD);
-        assert!(exclusions[1].cause.contains("tmux unreachable"));
     }
 
     #[test]

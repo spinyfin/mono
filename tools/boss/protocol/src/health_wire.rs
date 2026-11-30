@@ -72,9 +72,8 @@ pub struct EngineHealthReport {
 
 /// A global dispatch outage: the engine refused a launch because every
 /// registered host is excluded for a reason that does not depend on the work
-/// item (a host that is disabled, or the local host under the startup
-/// quarantine). An item that merely does not fit one host (missing capability,
-/// pinned elsewhere, pool full) never raises it.
+/// item (for example, a host that is disabled). An item that merely does not
+/// fit one host (missing capability, pinned elsewhere, pool full) never raises it.
 ///
 /// The record is keyed to the outage, not to the refused items: every further
 /// refusal while it lasts is folded into the counters below. It ends when a
@@ -103,7 +102,7 @@ pub struct DispatchOutage {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DispatchOutageHostExclusion {
     pub host_id: String,
-    /// Stable kind: `local_quarantine` or `host_disabled`.
+    /// Stable kind, e.g. `host_disabled`.
     pub kind: String,
     /// One-line cause, rendered for people (what the banner shows).
     pub cause: String,

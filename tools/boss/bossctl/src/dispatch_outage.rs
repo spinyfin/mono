@@ -92,10 +92,10 @@ mod tests {
             "triggering_execution_id": "exec_1",
             "host_exclusions": [{
                 "host_id": "local",
-                "kind": "local_quarantine",
-                "cause": "held",
-                "reason": "local dispatch quarantined: x",
-                "recovery_action": "delete the row",
+                "kind": "host_disabled",
+                "cause": "host is disabled",
+                "reason": "disabled",
+                "recovery_action": "bossctl hosts enable local",
             }],
         }))
     }
@@ -132,8 +132,8 @@ mod tests {
         assert_eq!(active.host_exclusions[0].host_id, "local");
         let text = lines(&active, 1_780).join("\n");
         assert!(text.contains("13 minutes ago"), "{text}");
-        assert!(text.contains("engine refusal: local dispatch quarantined: x"), "{text}");
-        assert!(text.contains("recovery: delete the row"), "{text}");
+        assert!(text.contains("engine refusal: disabled"), "{text}");
+        assert!(text.contains("recovery: bossctl hosts enable local"), "{text}");
     }
 
     #[test]

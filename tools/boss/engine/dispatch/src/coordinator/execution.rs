@@ -248,18 +248,7 @@ impl ExecutionCoordinator {
             required_capabilities.insert(driver_capability(driver));
         }
 
-        if let Err(err) = self.work_db.ensure_work_item_not_quarantined(work_item.primary_id()) {
-            // A failed startup worker scan holds every work item, so this
-            // refusal is a global outage rather than one item's quarantine.
-            return Err(match self.scan_error_hold_exclusions() {
-                Some(global_exclusions) => anyhow!(HostSelectionFailure {
-                    report: Vec::new(),
-                    message: format!("{err:#}"),
-                    global_exclusions: Some(global_exclusions),
-                }),
-                None => err,
-            });
-        }
+        self.work_db.ensure_work_item_not_quarantined(work_item.primary_id())?;
         let quarantine_reason = self.work_db.local_dispatch_quarantine_reason()?;
         let mut hosts = self.work_db.list_hosts().context("host-selection: list hosts")?;
         let registry = hosts.clone();
@@ -317,7 +306,7 @@ impl ExecutionCoordinator {
                 .ok_or_else(|| anyhow!("selected host '{host_id}' is missing from the registry")),
             None => Err(anyhow!(HostSelectionFailure {
                 report: report.clone(),
-                global_exclusions: self.global_host_exclusions(&registry, quarantine_reason.as_deref()),
+                global_exclusions: self.global_host_exclusions(&registry),
                 message: format!(
                     "no eligible host for work item {}: {}{}",
                     work_item.primary_id(),

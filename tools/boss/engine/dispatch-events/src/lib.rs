@@ -544,8 +544,8 @@ pub enum Stage {
     /// lasted), and a human-readable `reason`.
     DispatchResumed,
     /// A host selection was refused because every registered host is excluded
-    /// for a reason that does not depend on the work item (a disabled host,
-    /// the local host under the startup quarantine): a global dispatch outage,
+    /// for a reason that does not depend on the work item (such as a disabled
+    /// host): a global dispatch outage, not one item failing to fit one host.
     /// not one item failing to fit one host. Emitted once, by the refusal that
     /// starts the outage (`outcome=error`, execution id `engine`); the further
     /// refusals it absorbs are counted in the outage record, not emitted. The

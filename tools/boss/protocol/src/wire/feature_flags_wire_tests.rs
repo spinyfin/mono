@@ -408,10 +408,10 @@ fn engine_health_result_event_round_trips_dispatch_outage() {
         .host_exclusions(vec![
             DispatchOutageHostExclusion {
                 host_id: "local".into(),
-                kind: "local_quarantine".into(),
-                cause: "held by the startup quarantine".into(),
-                reason: "local dispatch quarantined: historical workers lack tmux identity".into(),
-                recovery_action: Some("clear the hold".into()),
+                kind: "host_disabled".into(),
+                cause: "host is disabled".into(),
+                reason: "disabled".into(),
+                recovery_action: Some("bossctl hosts enable local".into()),
             },
             DispatchOutageHostExclusion {
                 host_id: "anaplian".into(),

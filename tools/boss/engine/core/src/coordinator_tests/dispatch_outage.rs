@@ -3,16 +3,10 @@
 //! per-item failure handling is untouched by either.
 use super::helpers::*;
 use crate::dispatch_events::RecordingDispatchEventSink;
-use crate::work::LocalWorkerQuarantine;
 
-/// A hold on the local host naming an execution that is not any of the items
-/// the tests dispatch, so only the host-level exclusion applies to them.
-fn hold_local_dispatch(db: &WorkDb) {
-    db.write_local_worker_quarantine(&LocalWorkerQuarantine {
-        executions: [("exec_held".to_owned(), "task_held".to_owned())].into(),
-        scan_error: None,
-    })
-    .unwrap();
+fn disable_all_hosts(db: &WorkDb) {
+    db.set_host_enabled("local", false).unwrap();
+    db.set_host_enabled("anaplian", false).unwrap();
 }
 
 struct Fixture {
@@ -94,8 +88,7 @@ async fn engine_stages(fixture: &Fixture) -> Vec<String> {
 #[tokio::test]
 async fn every_host_excluded_raises_one_outage_with_each_hosts_reason_and_recovery() {
     let fixture = fixture(1);
-    hold_local_dispatch(&fixture.db);
-    fixture.db.set_host_enabled("anaplian", false).unwrap();
+    disable_all_hosts(&fixture.db);
 
     dispatch(&fixture, &fixture.executions[0]).await.unwrap_err();
 
@@ -103,19 +96,14 @@ async fn every_host_excluded_raises_one_outage_with_each_hosts_reason_and_recove
     assert_eq!(outage.refused_attempts, 1);
     assert_eq!(outage.refused_work_items, 1);
     let local = outage.host_exclusions.iter().find(|h| h.host_id == "local").unwrap();
-    assert_eq!(local.kind, "local_quarantine");
-    assert!(
-        local.reason.contains("local dispatch quarantined"),
-        "verbatim: {}",
-        local.reason
-    );
-    assert!(local.cause.contains("exec_held"), "{}", local.cause);
+    assert_eq!(local.kind, "host_disabled");
+    assert_eq!(local.reason, "disabled");
     assert!(
         local
             .recovery_action
             .as_deref()
             .unwrap()
-            .contains("local_worker_startup_quarantine")
+            .contains("bossctl hosts enable local")
     );
     let remote = outage.host_exclusions.iter().find(|h| h.host_id == "anaplian").unwrap();
     assert_eq!(remote.kind, "host_disabled");
@@ -147,9 +135,9 @@ async fn an_item_that_fits_no_host_while_another_host_is_usable_is_not_an_outage
 }
 
 #[tokio::test]
-async fn a_held_local_host_with_a_usable_remote_is_not_an_outage() {
+async fn a_disabled_local_host_with_a_usable_remote_is_not_an_outage() {
     let fixture = fixture(1);
-    hold_local_dispatch(&fixture.db);
+    fixture.db.set_host_enabled("local", false).unwrap();
     // Remote stays enabled but lacks the driver the item needs: refused for
     // that item, while the host itself is still accepting launches. This is
     // the documented narrowing of the outage definition: placement is not
@@ -167,8 +155,7 @@ async fn a_held_local_host_with_a_usable_remote_is_not_an_outage() {
 #[tokio::test]
 async fn repeated_refusals_fold_into_one_record_and_leave_each_items_own_failure_intact() {
     let fixture = fixture(3);
-    hold_local_dispatch(&fixture.db);
-    fixture.db.set_host_enabled("anaplian", false).unwrap();
+    disable_all_hosts(&fixture.db);
 
     for execution in &fixture.executions {
         dispatch(&fixture, execution).await.unwrap_err();
@@ -203,16 +190,12 @@ async fn repeated_refusals_fold_into_one_record_and_leave_each_items_own_failure
 #[tokio::test]
 async fn the_first_successful_claim_ends_the_outage_and_records_how_long_it_lasted() {
     let fixture = fixture(2);
-    hold_local_dispatch(&fixture.db);
-    fixture.db.set_host_enabled("anaplian", false).unwrap();
+    disable_all_hosts(&fixture.db);
     dispatch(&fixture, &fixture.executions[0]).await.unwrap_err();
     assert!(fixture.coordinator.dispatch_outage().active().is_some());
 
-    // Clearing the hold changes a flag, not the outage: nothing has launched.
-    fixture
-        .db
-        .write_local_worker_quarantine(&LocalWorkerQuarantine::default())
-        .unwrap();
+    // Re-enabling a host changes a flag, not the outage: nothing has launched.
+    fixture.db.set_host_enabled("local", true).unwrap();
     assert!(
         fixture.coordinator.dispatch_outage().active().is_some(),
         "a cleared flag is not recovery",
@@ -238,32 +221,9 @@ async fn the_first_successful_claim_ends_the_outage_and_records_how_long_it_last
 }
 
 #[tokio::test]
-async fn a_failed_startup_scan_holds_every_item_and_is_reported_as_an_outage() {
-    let fixture = fixture(2);
-    fixture
-        .db
-        .write_local_worker_quarantine(&LocalWorkerQuarantine {
-            executions: Default::default(),
-            scan_error: Some("tmux list-panes failed".to_owned()),
-        })
-        .unwrap();
-    fixture.db.set_host_enabled("anaplian", false).unwrap();
-
-    for execution in &fixture.executions {
-        dispatch(&fixture, execution).await.unwrap_err();
-    }
-
-    let outage = fixture.coordinator.dispatch_outage().active().expect("outage raised");
-    assert_eq!(outage.refused_attempts, 2);
-    let local = outage.host_exclusions.iter().find(|h| h.host_id == "local").unwrap();
-    assert!(local.cause.contains("tmux list-panes failed"), "{}", local.cause);
-}
-
-#[tokio::test]
 async fn reconciling_a_held_spoke_execution_on_a_disabled_remote_does_not_end_the_outage() {
     let fixture = fixture(2);
-    hold_local_dispatch(&fixture.db);
-    fixture.db.set_host_enabled("anaplian", false).unwrap();
+    disable_all_hosts(&fixture.db);
     dispatch(&fixture, &fixture.executions[0]).await.unwrap_err();
     let before = fixture.coordinator.dispatch_outage().active().expect("outage raised");
 
@@ -289,88 +249,10 @@ async fn reconciling_a_held_spoke_execution_on_a_disabled_remote_does_not_end_th
     );
 }
 
-fn hold_every_item_with_a_scan_error(db: &WorkDb) {
-    db.write_local_worker_quarantine(&LocalWorkerQuarantine {
-        executions: Default::default(),
-        scan_error: Some("tmux list-panes failed".to_owned()),
-    })
-    .unwrap();
-}
-
-#[tokio::test]
-async fn a_launch_refused_at_admission_by_a_startup_scan_failure_raises_the_outage() {
-    // The hold is in place before anything is requested, so the refusal
-    // happens at admission: no execution row is created, and host selection
-    // is never reached.
-    let fixture = fixture(1);
-    hold_every_item_with_a_scan_error(&fixture.db);
-    assert_eq!(fixture.coordinator.dispatch_outage().active(), None);
-
-    let err = fixture
-        .coordinator
-        .request_execution_via_db(
-            RequestExecutionInput::builder()
-                .work_item_id(fixture.executions[0].work_item_id.clone())
-                .build(),
-            Arc::new(crate::live_worker_state::LiveWorkerStateRegistry::new()),
-        )
-        .unwrap_err();
-    assert!(format!("{err:#}").contains("quarantined"), "{err:#}");
-
-    let outage = fixture
-        .coordinator
-        .dispatch_outage()
-        .active()
-        .expect("the admission refusal raises the outage");
-    assert_eq!(outage.refused_attempts, 1);
-    assert_eq!(outage.refused_work_items, 1);
-    assert_eq!(outage.latest_work_item_id, fixture.executions[0].work_item_id);
-    let local = outage.host_exclusions.iter().find(|h| h.host_id == "local").unwrap();
-    assert!(
-        local.cause.contains("tmux list-panes failed"),
-        "the scan error is carried verbatim: {}",
-        local.cause
-    );
-
-    // The events go out on a spawned task; both are replayable.
-    let mut stages = Vec::new();
-    for _ in 0..200 {
-        stages = engine_stages(&fixture).await;
-        if stages.len() >= 2 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert_eq!(stages, ["host_selected", "dispatch_outage_started"]);
-    let replay = boss_execution_contracts::replay_outage_events(&fixture.events.events().await);
-    assert_eq!(replay.active.expect("the stream shows the outage").refused_attempts, 1);
-}
-
-#[tokio::test]
-async fn the_startup_sweep_reports_active_work_a_scan_failure_is_holding_back() {
-    let fixture = fixture(1);
-    // Healthy: nothing held, nothing reported.
-    fixture.coordinator.sweep_scan_error_hold();
-    assert_eq!(fixture.coordinator.dispatch_outage().active(), None);
-
-    // The chore is active work with no live worker, which reconcile skips
-    // under the hold.
-    fixture
-        .db
-        .force_task_status_for_test(&fixture.executions[0].work_item_id, "active")
-        .unwrap();
-    hold_every_item_with_a_scan_error(&fixture.db);
-    fixture.coordinator.sweep_scan_error_hold();
-
-    let outage = fixture.coordinator.dispatch_outage().active().expect("outage raised");
-    assert_eq!(outage.refused_work_items, 1);
-}
-
 #[tokio::test]
 async fn a_restarted_engine_ends_a_restored_outage_with_the_first_production_claim() {
     let fixture = fixture(3);
-    hold_local_dispatch(&fixture.db);
-    fixture.db.set_host_enabled("anaplian", false).unwrap();
+    disable_all_hosts(&fixture.db);
     dispatch(&fixture, &fixture.executions[0]).await.unwrap_err();
     dispatch(&fixture, &fixture.executions[1]).await.unwrap_err();
     let before = fixture.coordinator.dispatch_outage().active().expect("outage raised");
@@ -388,12 +270,9 @@ async fn a_restarted_engine_ends_a_restored_outage_with_the_first_production_cla
     assert_eq!(active.started_epoch_s, before.started_epoch_s);
     assert_eq!((active.refused_attempts, active.refused_work_items), (2, 2));
 
-    // The hold clears and a new dispatch claims the local host through the
-    // production path: that, not the flag, ends the restored outage.
-    fixture
-        .db
-        .write_local_worker_quarantine(&LocalWorkerQuarantine::default())
-        .unwrap();
+    // Re-enabling local and launching through the production path: that, not
+    // the flag, ends the restored outage.
+    fixture.db.set_host_enabled("local", true).unwrap();
     assert!(restarted.dispatch_outage().active().is_some());
     let _ = dispatch_on(&restarted, &fixture.executions[2]).await;
 
@@ -420,77 +299,4 @@ async fn a_restarted_engine_ends_a_restored_outage_with_the_first_production_cla
         boss_execution_contracts::replay_outage_events(&events).active.is_none(),
         "the stream also shows the outage ended",
     );
-}
-
-#[tokio::test]
-async fn a_launch_the_scan_hold_refuses_outside_the_coordinator_is_reported_by_the_periodic_check() {
-    // Boot under a scan error with no active work: the startup sweep finds
-    // nothing, so nothing is reported yet.
-    let fixture = fixture(1);
-    hold_every_item_with_a_scan_error(&fixture.db);
-    fixture.coordinator.sweep_scan_error_hold();
-    assert_eq!(fixture.coordinator.dispatch_outage().active(), None);
-
-    // The board drop to Doing: the task goes active and the work db is asked
-    // directly, so the coordinator never sees the refusal.
-    let item = fixture.executions[0].work_item_id.clone();
-    fixture.db.force_task_status_for_test(&item, "active").unwrap();
-    let err = fixture
-        .db
-        .request_execution_with_live_check(
-            RequestExecutionInput::builder()
-                .work_item_id(item.clone())
-                .explicit_start(true)
-                .build(),
-            |_| false,
-        )
-        .unwrap_err();
-    assert!(format!("{err:#}").contains("quarantined"), "{err:#}");
-    assert_eq!(fixture.coordinator.dispatch_outage().active(), None);
-
-    // The periodic check is the seam every such path shares.
-    fixture.coordinator.sweep_scan_error_hold();
-    let outage = fixture.coordinator.dispatch_outage().active().expect("outage raised");
-    assert_eq!((outage.refused_attempts, outage.refused_work_items), (1, 1));
-    assert_eq!(outage.latest_work_item_id, item);
-    let local = outage.host_exclusions.iter().find(|h| h.host_id == "local").unwrap();
-    assert!(
-        local.cause.contains("tmux list-panes failed"),
-        "the scan error is carried verbatim: {}",
-        local.cause
-    );
-
-    // Re-checking the same held item does not inflate the attempt count.
-    fixture.coordinator.sweep_scan_error_hold();
-    fixture.coordinator.sweep_scan_error_hold();
-    assert_eq!(
-        fixture.coordinator.dispatch_outage().active().unwrap().refused_attempts,
-        1
-    );
-}
-
-#[tokio::test]
-async fn an_admission_error_that_is_not_the_scan_hold_does_not_raise_the_outage() {
-    // One item is quarantined for its own historical worker; there is no scan
-    // error, so the refusal is that item's problem and not a global hold.
-    let fixture = fixture(1);
-    fixture
-        .db
-        .write_local_worker_quarantine(&LocalWorkerQuarantine {
-            executions: [("exec_old".to_owned(), "task_quarantined".to_owned())].into(),
-            scan_error: None,
-        })
-        .unwrap();
-
-    fixture
-        .coordinator
-        .request_execution_via_db(
-            RequestExecutionInput::builder()
-                .work_item_id("task_quarantined".to_owned())
-                .build(),
-            Arc::new(crate::live_worker_state::LiveWorkerStateRegistry::new()),
-        )
-        .unwrap_err();
-
-    assert_eq!(fixture.coordinator.dispatch_outage().active(), None);
 }
