@@ -805,6 +805,14 @@ impl boss_engine_driver_quota::QuotaSnapshotSink for WorkDbQuotaSink {
     }
 }
 
+/// Installs the persist sink so every probe outcome is stored, then starts the sampler.
+pub(super) fn start_driver_quota_history(server_state: &Arc<ServerState>) -> tokio::task::JoinHandle<()> {
+    server_state.driver_quota.set_sink(Arc::new(WorkDbQuotaSink {
+        db: server_state.work_db.clone(),
+    }));
+    spawn_driver_quota_sampler(Arc::clone(server_state))
+}
+
 /// 15-minute token-free quota sample plus retention prune. The flag is a
 /// kill switch for the sample; prune still runs so app-driven rows cannot
 /// grow without bound.
