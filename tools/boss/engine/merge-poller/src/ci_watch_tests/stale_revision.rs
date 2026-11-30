@@ -534,3 +534,104 @@ async fn sweep_retires_a_cancelled_fix_while_an_owner_question_is_open() {
     );
     assert!(publisher.ci_failure_cleared_count(pr).await >= 1);
 }
+
+#[tokio::test]
+async fn sweep_withdraws_a_progression_question_once_its_pr_premise_no_longer_holds() {
+    use crate::tests::StubProbe;
+
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/714";
+    let (_product, chore) = make_in_review(&db, "C-progression-premise", pr);
+    let publisher = Arc::new(RecordingPublisher::default());
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_head_sha = 'head-1', ci_required_state = 'fail' WHERE id = ?1",
+            [&chore],
+        )
+        .unwrap();
+
+    let progression_exec = db
+        .create_execution(
+            crate::work::CreateExecutionInput::builder()
+                .work_item_id(chore.clone())
+                .kind(crate::work::ExecutionKind::Progression)
+                .status(crate::work::ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+    db.capture_progression_neighbourhood(&progression_exec.id).unwrap();
+    db.record_progression_episode(&progression_exec.id, "fp-1", "S6_ci_failure")
+        .unwrap();
+    let payload = serde_json::json!({
+        "outcome": "blocked",
+        "summary": "CI retries exhausted on head-1",
+        "criterion": "1",
+        "question": {
+            "text": "CI keeps failing on this pull request. Park it, or archive it?",
+            "answer_type": {
+                "kind": "multiple_choice",
+                "choices": ["Park it", "Archive it"],
+                "options": [
+                    {"label": "Park it", "disposition": "park"},
+                    {"label": "Archive it", "disposition": "archive"}
+                ]
+            },
+            "explanation": "Context:\nPark it pauses upkeep; Archive it closes the item.\nRecommendation:\nPark it."
+        }
+    });
+    let payload_json = payload.to_string();
+    db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+        execution_id: &progression_exec.id,
+        work_item_id: &chore,
+        kind: boss_protocol::ProposalKind::RunDone,
+        payload_json: &payload_json,
+        idempotency_key: "ask-1",
+    })
+    .unwrap()
+    .unwrap();
+    db.finish_progression_declared(&progression_exec.id).unwrap();
+    assert_eq!(
+        task(&db, &chore).blocked_reason.as_deref(),
+        Some("awaiting_operator_answer")
+    );
+
+    let probe = StubProbe::new();
+    // Same head, still failing: the premise still holds, so the card stays open.
+    probe.set_with_base_head(
+        pr,
+        PrLifecycleState::Open(OpenPrStatus::ci_failing(vec![failure("ci/test", "FAILURE")])),
+        "base-1",
+        "head-1",
+    );
+    crate::run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, None).await;
+    assert_eq!(
+        db.list_operator_questions(&chore).unwrap()[0].status,
+        boss_protocol::OperatorQuestionStatus::Open
+    );
+
+    // New head with green checks: the premise is gone, so the card is withdrawn and the item returns to review.
+    probe.set_with_base_head(
+        pr,
+        PrLifecycleState::Open(OpenPrStatus {
+            mergeability: OpenPrMergeability::Clean,
+            ci: OpenPrCiStatus::Clean,
+        }),
+        "base-1",
+        "head-2",
+    );
+    crate::run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, None).await;
+    let withdrawn = &db.list_operator_questions(&chore).unwrap()[0];
+    assert_eq!(withdrawn.status, boss_protocol::OperatorQuestionStatus::Withdrawn);
+    assert!(
+        withdrawn
+            .withdrawn_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("pull request head moved (head-1 -> head-2)")),
+        "{:?}",
+        withdrawn.withdrawn_reason
+    );
+    assert_eq!(task(&db, &chore).status, TaskStatus::InReview);
+    assert_eq!(task(&db, &chore).blocked_reason, None);
+}

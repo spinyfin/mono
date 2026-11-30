@@ -2336,6 +2336,7 @@ impl WorkDb {
         let _ = reconcile_head_move_in_tx(&tx, Some(&mut pending), work_item_id, input.pr_head_sha)?;
         let conflict_dequeue_cleared = input.pr_mergeable_state == "mergeable"
             && crate::merge_blocking::reconcile_conflict_dequeue(&tx, work_item_id)?;
+        let withdrawn = crate::answer_actions::recheck_open_progression_questions(&tx, &mut pending)?;
         commit_and_publish(tx, pending, self.event_bus())?;
         if changed > 0
             && (prior_ci_state.as_deref() != Some(input.ci_required_state)
@@ -2363,7 +2364,7 @@ impl WorkDb {
             (true, false) => input.merge_queue_state.map(str::to_owned),
         };
         Ok(PrPollStateOutcome {
-            changed: changed > 0 || intent_changed || conflict_dequeue_cleared,
+            changed: changed > 0 || intent_changed || conflict_dequeue_cleared || !withdrawn.is_empty(),
             prior_ci_state,
             prior_merge_queue_state,
             merge_queue_state,
@@ -2464,8 +2465,10 @@ impl WorkDb {
             params![work_item_id, mergeable_state, merge_state_status, head_sha, observed_at],
         )?;
         let after = read_pr_observation_columns(&tx, work_item_id)?;
-        tx.commit()?;
-        Ok(before != after)
+        let mut pending = PendingEvents::new();
+        let withdrawn = crate::answer_actions::recheck_open_progression_questions(&tx, &mut pending)?;
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(before != after || !withdrawn.is_empty())
     }
 
     /// Write the Merging-UI columns for `work_item_id` directly — the

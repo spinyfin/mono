@@ -383,26 +383,37 @@ impl WorkDb {
         if retired.is_empty() {
             return Ok(retired);
         }
+        crate::answer_actions::recheck_open_progression_questions(&tx, &mut pending)?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(retired)
     }
 
-    /// Items held for an owner question that still have an open PR and an
-    /// active CI-fix attempt. The merge poller probes these only to retire a
-    /// moot CI-fix; they are not admitted to automatic remediation or merge.
+    /// Items held for an owner question that still have an open PR and either
+    /// an active CI-fix attempt or a progression question with recorded
+    /// premises. The merge poller probes these to retire moot CI-fix attempts
+    /// and withdraw progression questions whose PR premises no longer hold;
+    /// while the question stays open, they are not admitted to automatic
+    /// remediation or merge.
     pub fn list_chores_awaiting_operator_answer_with_active_ci_fix(&self) -> Result<Vec<PendingMergeCheck>> {
         self.query_pending_merge_checks(
             "t.status = 'blocked'
                AND t.blocked_reason = 'awaiting_operator_answer'
                AND EXISTS (
                    SELECT 1 FROM operator_questions q
-                    WHERE q.work_item_id = t.id AND q.status = 'open'
-               )
-               AND EXISTS (
-                   SELECT 1 FROM ci_remediations ci
-                    WHERE ci.work_item_id = t.id
-                      AND ci.status IN ('pending', 'running')
-                      AND ci.revision_task_id IS NOT NULL
+                    WHERE q.work_item_id = t.id
+                      AND q.status = 'open'
+                      AND (
+                          EXISTS (
+                              SELECT 1 FROM metadata m
+                               WHERE m.key = 'operator_question.premises.' || q.id
+                          )
+                          OR EXISTS (
+                              SELECT 1 FROM ci_remediations ci
+                               WHERE ci.work_item_id = t.id
+                                 AND ci.status IN ('pending', 'running')
+                                 AND ci.revision_task_id IS NOT NULL
+                          )
+                      )
                )",
         )
     }

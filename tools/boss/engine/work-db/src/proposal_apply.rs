@@ -2014,7 +2014,7 @@ fn apply_run_done(
                 tracing::debug!(?ingress, execution_id, "gatekeeper ingress decision");
             } else {
                 let allow_dedup = !is_confirmation;
-                match super::pr_flow::insert_question_with_liveness(
+                match super::pr_flow::insert_question_with_liveness_and_payload(
                     tx,
                     execution_id,
                     proposal_id,
@@ -2022,6 +2022,7 @@ fn apply_run_done(
                     question_worker,
                     allow_dedup.then_some(&dedup_payload),
                     preserved_attentions,
+                    Some(payload_json),
                 )? {
                     super::pr_flow::QuestionInsertOutcome::Opened(question_id) => {
                         super::finding_confirmation::link_question(tx, execution_id, &question_id, question)?;
