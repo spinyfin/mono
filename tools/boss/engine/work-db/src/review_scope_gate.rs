@@ -103,12 +103,25 @@ pub struct ReviewScopeAnswerCounts {
     pub unanswered: u64,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+impl ReviewScopeAnswerCounts {
+    fn record(&mut self, answer: &str) {
+        match answer {
+            ANSWER_IN_SCOPE => self.in_scope += 1,
+            ANSWER_DROPPED => self.dropped += 1,
+            ANSWER_FOLLOW_UP => self.follow_up += 1,
+            _ => self.unanswered += 1,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, bon::Builder)]
+#[builder(on(String, into))]
 pub struct ReviewScopeStatsBucket {
     pub decisions_raised: u64,
     pub findings_held: u64,
     pub by_trigger: ReviewScopeTriggerCounts,
     pub by_answer: ReviewScopeAnswerCounts,
+    pub by_trigger_answer: BTreeMap<String, ReviewScopeAnswerCounts>,
     pub median_time_to_answer_secs: Option<i64>,
 }
 
@@ -159,8 +172,7 @@ pub(crate) fn finding_identity_key(file: &str, title: &str) -> String {
 ///
 /// Ordinary (`scope_expanding == false`) findings are NEVER suppressed by prior
 /// scope decisions. Only `scope_expanding == true` findings whose stable
-/// `(file, title)` identity was already dropped or routed to separate work are
-/// omitted.
+/// `(file, title)` identity is pending, dropped, or routed to separate work are omitted.
 pub(crate) fn partition_findings(
     findings: &[ConsolidatedFinding],
     suppressed_keys: &HashSet<String>,
@@ -302,7 +314,7 @@ fn decision_label_for_answer(answer: &str) -> &'static str {
         ANSWER_DROPPED => CHOICE_OUT_OF_SCOPE,
         ANSWER_FOLLOW_UP => CHOICE_FOLLOW_UP,
         ANSWER_IN_SCOPE => "In scope: revision pending",
-        _ => "Unanswered",
+        _ => "Awaiting decision",
     }
 }
 
@@ -407,14 +419,14 @@ These choices apply to the listed findings only.\n",
     )
 }
 
-/// Stable `(file, title)` keys already dropped or routed to separate work for
-/// this review cycle.
+/// Stable `(file, title)` keys pending, dropped, or routed to separate work
+/// for this review cycle.
 pub(crate) fn suppressed_keys_for_cycle(conn: &Connection, cycle_root_id: &str) -> Result<HashSet<String>> {
     let mut stmt = conn.prepare(
         "SELECT finding_key
          FROM pr_review_scope_decisions
          WHERE work_item_id = ?1
-           AND answer IN ('dropped', 'follow_up')",
+           AND answer IN ('dropped', 'follow_up', 'unanswered')",
     )?;
     let rows = stmt.query_map(params![cycle_root_id], |row| row.get::<_, String>(0))?;
     let mut keys = HashSet::new();
@@ -425,6 +437,7 @@ pub(crate) fn suppressed_keys_for_cycle(conn: &Connection, cycle_root_id: &str) 
 }
 
 /// Prior scope-gate decisions to inject into later review briefs for this PR:
+/// - every finding awaiting a decision (`unanswered`),
 /// - every finding marked out of scope (`dropped`),
 /// - every finding routed to separate work (`follow_up`), and
 /// - every finding marked `in_scope` whose accepted revision/follow-up is still
@@ -435,7 +448,7 @@ pub(crate) fn load_prior_scope_decisions(conn: &Connection, cycle_root_id: &str)
          FROM pr_review_scope_decisions d
          WHERE d.work_item_id = ?1
            AND (
-               d.answer IN ('dropped', 'follow_up')
+               d.answer IN ('dropped', 'follow_up', 'unanswered')
                OR (
                    d.answer = 'in_scope'
                    AND EXISTS (
@@ -479,12 +492,14 @@ struct StatsRow {
     answered_at: Option<i64>,
 }
 
-#[derive(Default)]
+#[derive(Default, bon::Builder)]
+#[builder(on(String, into))]
 struct BucketAccumulator {
     decision_tasks: BTreeSet<String>,
     findings_held: u64,
     by_trigger: ReviewScopeTriggerCounts,
     by_answer: ReviewScopeAnswerCounts,
+    by_trigger_answer: BTreeMap<String, ReviewScopeAnswerCounts>,
     answer_latencies_secs: Vec<i64>,
 }
 
@@ -504,11 +519,12 @@ impl BucketAccumulator {
         if row.triggers[3] != 0 {
             self.by_trigger.d += 1;
         }
-        match row.answer.as_str() {
-            ANSWER_IN_SCOPE => self.by_answer.in_scope += 1,
-            ANSWER_DROPPED => self.by_answer.dropped += 1,
-            ANSWER_FOLLOW_UP => self.by_answer.follow_up += 1,
-            _ => self.by_answer.unanswered += 1,
+        self.by_answer.record(&row.answer);
+        for (trigger, flag) in ["a", "b", "c", "d"].into_iter().zip(row.triggers) {
+            let counts = self.by_trigger_answer.entry(trigger.to_owned()).or_default();
+            if flag != 0 {
+                counts.record(&row.answer);
+            }
         }
         if row.answer != ANSWER_UNANSWERED
             && let Some(answered_at) = row.answered_at
@@ -524,6 +540,7 @@ impl BucketAccumulator {
             findings_held: self.findings_held,
             by_trigger: self.by_trigger,
             by_answer: self.by_answer,
+            by_trigger_answer: self.by_trigger_answer,
             median_time_to_answer_secs: compute_median(&mut self.answer_latencies_secs),
         }
     }
@@ -741,23 +758,6 @@ impl WorkDb {
         Ok(parked)
     }
 
-    /// Answer a legacy round-wide scope-gate card by applying the single choice
-    /// to every listed finding.
-    pub(crate) fn answer_review_scope_gate_single_in_tx(
-        &self,
-        ctx: &mut ScopeGateTx<'_, '_>,
-        task: &Task,
-        question: &OperatorQuestionView,
-        choice: &str,
-        now: &str,
-        answered_at: chrono::DateTime<chrono::Utc>,
-    ) -> Result<()> {
-        let findings = findings_from_decision_description(&task.description)?;
-        let ids = canonical_finding_ids(&findings);
-        let choices: BTreeMap<String, String> = ids.into_iter().map(|id| (id, choice.to_owned())).collect();
-        self.answer_review_scope_gate_in_tx(ctx, task, question, &choices, now, answered_at)
-    }
-
     pub(crate) fn answer_review_scope_gate_in_tx(
         &self,
         ctx: &mut ScopeGateTx<'_, '_>,
@@ -908,7 +908,7 @@ impl WorkDb {
                             origin_meta,
                             findings.len(),
                         ))
-                        .created_via(format!("{CREATED_VIA_FOLLOWUP_PREFIX}{proposal_id}"))
+                        .created_via(format!("{CREATED_VIA_ACCEPTED_PREFIX}{proposal_id}"))
                         .description(instructions_for_closed_origin(
                             &origin.pr_url,
                             &review_result,

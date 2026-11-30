@@ -2852,24 +2852,6 @@ impl WorkDb {
                 archive_reason = Some("review scope-gate decision recorded");
             }
             (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
-                if crate::review_scope_gate::is_scope_gate_item(&task) =>
-            {
-                self.answer_review_scope_gate_single_in_tx(
-                    &mut crate::review_scope_gate::ScopeGateTx {
-                        pending: &mut pending,
-                        tx: &tx,
-                        pr_checker,
-                        attribution: crate::task_status_audit::WriteAttribution { actor, provenance },
-                    },
-                    &task,
-                    &question.question,
-                    &value,
-                    &now,
-                    answered_at,
-                )?;
-                archive_reason = Some("review scope-gate decision recorded");
-            }
-            (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
                 if disposition == Some(boss_protocol::ChoiceDisposition::Park) =>
             {
                 let timestamp = answered_at.format("%Y-%m-%d %H:%M UTC").to_string();

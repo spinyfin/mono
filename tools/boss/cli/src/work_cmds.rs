@@ -837,9 +837,27 @@ pub(crate) async fn run_task_command(command: TaskCommand, ctx: &RunContext) -> 
         }
         TaskCommand::Answer(args) => {
             let response = client
-                .send_request(&answer_request(args, ctx.no_autostart))
+                .send_request(&FrontendRequest::ListOperatorQuestions { id: args.id.clone() })
                 .await
                 .map_err(CliError::internal)?;
+            let FrontendEvent::OperatorQuestionsList { questions } = response else {
+                return Err(unexpected_event("task answer questions", &response));
+            };
+            let per_item = questions.iter().any(|record| {
+                record.status == boss_protocol::OperatorQuestionStatus::Open
+                    && matches!(
+                        record.question.answer_type,
+                        boss_protocol::OperatorAnswerType::PerItemChoice { .. }
+                    )
+            });
+            let mut request = answer_request(args, ctx.no_autostart);
+            if per_item
+                && let FrontendRequest::AnswerOperatorQuestion { answer, .. } = &mut request
+                && let boss_protocol::OperatorAnswer::MultipleChoice { value } = answer
+            {
+                *answer = parse_choice_answer(value.clone());
+            }
+            let response = client.send_request(&request).await.map_err(CliError::internal)?;
             let item = answer_outcome(response)?;
             print_entity(ctx, &item, || println!("Answer recorded."))
         }
@@ -2250,7 +2268,7 @@ async fn request_critical(
     )
 }
 
-/// Parse `--choice` into either a per-item choice map (`{"C1":"..."}` or
+/// For a per-item question, parse `--choice` into either a per-item choice map (`{"C1":"..."}` or
 /// `C1=<option>;C2=<option>`) or a single multiple-choice string.
 fn parse_choice_answer(value: String) -> boss_protocol::OperatorAnswer {
     let trimmed = value.trim();
@@ -2294,7 +2312,7 @@ pub(crate) fn answer_request(args: TaskAnswerArgs, no_autostart: bool) -> Fronte
     FrontendRequest::AnswerOperatorQuestion {
         id: args.id,
         answer: match args.choice {
-            Some(value) => parse_choice_answer(value),
+            Some(value) => boss_protocol::OperatorAnswer::MultipleChoice { value },
             None => boss_protocol::OperatorAnswer::YesNo { value: args.yes },
         },
         suppress_start: no_autostart,
@@ -2357,5 +2375,35 @@ mod field_audit_show_tests {
             .is_empty()
         );
         assert!(field_audit_from_reply(Err(anyhow::anyhow!("engine closed"))).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod scope_choice_tests {
+    use super::*;
+
+    #[test]
+    fn literal_multiple_choice_labels_and_per_item_maps_are_distinct() {
+        for value in ["mode=fast", r#"{"mode":"fast"}"#] {
+            let args = TaskAnswerArgs {
+                id: "task_example".into(),
+                yes: false,
+                no: false,
+                choice: Some(value.into()),
+            };
+            let FrontendRequest::AnswerOperatorQuestion { answer, .. } = answer_request(args, false) else {
+                panic!("expected answer");
+            };
+            assert_eq!(
+                answer,
+                boss_protocol::OperatorAnswer::MultipleChoice { value: value.into() }
+            );
+        }
+        assert_eq!(
+            parse_choice_answer(r#"{"finding":"Separate work"}"#.into()),
+            boss_protocol::OperatorAnswer::PerItemChoice {
+                choices: std::collections::BTreeMap::from([("finding".into(), "Separate work".into())])
+            }
+        );
     }
 }

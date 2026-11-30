@@ -187,7 +187,7 @@ fn review_stats_reports_seeded_scope_decisions_with_filters_and_median_tta() {
              'medium', 'B', 0, 1, 0, 0, 'follow_up', 1700000000, 1700000300),
             ('rsd_3', 'prod_a', 'task_2', 'dec_2', 'prop_2', 102, 2,
              'C1', 'src/big.rs', 'Large refactor', 'src/big.rs' || char(0) || 'large refactor',
-             'high', 'D', 0, 0, 0, 1, 'unanswered', 1700001000, NULL),
+             'high', 'D', 0, 0, 0, 1, 'in_scope', 1700001000, 1700001210),
             ('rsd_4', 'prod_b', 'task_3', 'dec_3', 'prop_3', 201, 1,
              'C1', 'src/db.rs', 'Backfill old rows', 'src/db.rs' || char(0) || 'backfill old rows',
              'critical', 'A', 1, 0, 0, 0, 'in_scope', 1699000000, 1699000060);",
@@ -226,11 +226,15 @@ fn review_stats_reports_seeded_scope_decisions_with_filters_and_median_tta() {
     assert_eq!(alpha["by_trigger"]["b"], 1);
     assert_eq!(alpha["by_trigger"]["c"], 1);
     assert_eq!(alpha["by_trigger"]["d"], 1);
-    assert_eq!(alpha["by_answer"]["in_scope"], 0);
+    assert_eq!(alpha["by_answer"]["in_scope"], 1);
     assert_eq!(alpha["by_answer"]["dropped"], 1);
     assert_eq!(alpha["by_answer"]["follow_up"], 1);
-    assert_eq!(alpha["by_answer"]["unanswered"], 1);
-    // Answered latencies for alpha: 120s and 300s -> median 210s.
+    assert_eq!(alpha["by_answer"]["unanswered"], 0);
+    assert_eq!(alpha["by_trigger_answer"]["a"]["dropped"], 1);
+    assert_eq!(alpha["by_trigger_answer"]["c"]["dropped"], 1);
+    assert_eq!(alpha["by_trigger_answer"]["d"]["in_scope"], 1);
+    assert_eq!(alpha["by_trigger_answer"]["d"]["dropped"], 0);
+    // Answered latencies for alpha: 120s, 210s and 300s -> median 210s.
     assert_eq!(alpha["median_time_to_answer_secs"], 210);
 
     let text_out = std::process::Command::new(&bin)
@@ -246,6 +250,8 @@ fn review_stats_reports_seeded_scope_decisions_with_filters_and_median_tta() {
     assert!(stdout.contains("alpha"), "{stdout}");
     assert!(stdout.contains("beta"), "{stdout}");
     assert!(stdout.contains("TOTAL"), "{stdout}");
+    assert!(stdout.contains("alpha D 1 0 0 0"), "{stdout}");
+    assert!(stdout.contains("alpha A 0 1 0 0"), "{stdout}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -56,7 +56,7 @@ impl DesignDocSection {
 }
 
 /// A prior scope-gate decision on this PR (dropped, routed to separate work,
-/// or accepted in scope with its revision still pending).
+/// accepted in scope with work still pending, or awaiting a decision).
 ///
 /// Later reviewers and the consolidating supervisor see these as context and
 /// must not re-raise findings already dropped or routed to separate work.
@@ -88,7 +88,8 @@ pub struct ReviewBriefPacket {
     #[builder(default)]
     pub deferred_scope_declarations: Vec<String>,
     /// Findings a previous review round held as scope-expanding and the
-    /// repo owner then marked out of scope. Do not re-raise them.
+    /// repo owner dropped, routed to separate work, or accepted into pending work,
+    /// plus findings still awaiting a decision. Do not re-raise them.
     #[builder(default)]
     pub dropped_scope_findings: Vec<DroppedScopeFinding>,
     #[builder(default)]

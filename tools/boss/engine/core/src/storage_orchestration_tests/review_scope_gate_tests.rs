@@ -401,12 +401,6 @@ fn follow_up_scope_gate_answer_mints_separate_work() {
 #[test]
 fn per_finding_dispositions_partition_revision_followup_and_dropped_on_one_card() {
     let (_dir, db) = open_db();
-    let three_scoped_payload = |batch_id: &str, target_sha: &str| {
-        format!(
-            r#"{{"batch_id":"{batch_id}","verdict":{{"batch_id":"{batch_id}","pr_url":"{}","target_sha":"{target_sha}","phase":"pre_merge","summary":"Three scoped findings.","revision_warranted":true,"findings":[{{"id":"C1","severity":"high","category":"correctness","confidence":"high","file":"src/webhook.rs","title":"Add Slack webhook","detail":"Send webhook.","sources":["claude-1"],"scope_expanding":true,"scope_reason":"B"}},{{"id":"C2","severity":"high","category":"correctness","confidence":"high","file":"src/store.rs","title":"Stored repechage bouts would duplicate on re-sync","detail":"Reconcile stored bouts.","sources":["claude-1"],"scope_expanding":true,"scope_reason":"A+C"}},{{"id":"C3","severity":"medium","category":"architecture","confidence":"high","file":"src/big.rs","title":"Refactor adjacent pipeline","detail":"Large rewrite.","sources":["claude-1"],"scope_expanding":true,"scope_reason":"D"}}],"contradictions":[]}}}}"#,
-            super::PR_URL
-        )
-    };
     let (cycle_root_id, proposal_id) = stage_verdict(&db, "head-multi", three_scoped_payload, "multi-scoped");
     apply_verdict(&db, &proposal_id, &open_head("head-multi")).unwrap();
     let decision_id = live_scope_decision_id(&db, &cycle_root_id).expect("decision chore must exist");
@@ -601,5 +595,68 @@ fn followup_routed_finding_is_suppressed_and_reworded_finding_is_not_blindly_dro
     assert!(
         live_scope_decision_id(&db, &cycle_root_id).is_some(),
         "a reworded scope finding has a distinct identity key; brief context handles rephrasings"
+    );
+}
+
+fn three_scoped_payload(batch_id: &str, target_sha: &str) -> String {
+    format!(
+        r#"{{"batch_id":"{batch_id}","verdict":{{"batch_id":"{batch_id}","pr_url":"{}","target_sha":"{target_sha}","phase":"pre_merge","summary":"Three scoped findings.","revision_warranted":true,"findings":[{{"id":"C1","severity":"high","category":"correctness","confidence":"high","file":"src/webhook.rs","title":"Add Slack webhook","detail":"Send webhook.","sources":["claude-1"],"scope_expanding":true,"scope_reason":"B"}},{{"id":"C2","severity":"high","category":"correctness","confidence":"high","file":"src/store.rs","title":"Stored repechage bouts would duplicate on re-sync","detail":"Reconcile stored bouts.","sources":["claude-1"],"scope_expanding":true,"scope_reason":"A+C"}},{{"id":"C3","severity":"medium","category":"architecture","confidence":"high","file":"src/big.rs","title":"Refactor adjacent pipeline","detail":"Large rewrite.","sources":["claude-1"],"scope_expanding":true,"scope_reason":"D"}}],"contradictions":[]}}}}"#,
+        super::PR_URL
+    )
+}
+
+#[test]
+fn mixed_scope_answer_after_merge_preserves_both_work_sets() {
+    let (_dir, db) = open_db();
+    let (root, proposal) = stage_verdict(&db, "head-mixed", three_scoped_payload, "closed-mixed");
+    apply_verdict(&db, &proposal, &open_head("head-mixed")).unwrap();
+    let decision = live_scope_decision_id(&db, &root).unwrap();
+    db.answer_operator_question_with(
+        &decision,
+        OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([
+                ("C1".into(), CHOICE_IN_SCOPE.into()),
+                ("C2".into(), CHOICE_OUT_OF_SCOPE.into()),
+                ("C3".into(), CHOICE_FOLLOW_UP.into()),
+            ]),
+        },
+        &FakePrStateChecker::always(PrOpenState::Merged),
+    )
+    .unwrap();
+    let conn = raw(&db);
+    let descriptions: Vec<String> = conn
+        .prepare("SELECT description FROM tasks WHERE deleted_at IS NULL AND created_via IN (?1, ?2)")
+        .unwrap()
+        .query_map(
+            params![
+                format!("pr_review:scope-accepted:{proposal}"),
+                format!("pr_review:scope-followup:{proposal}")
+            ],
+            |row| row.get(0),
+        )
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(descriptions.len(), 2);
+    assert!(descriptions.iter().any(|d| d.contains("Add Slack webhook")));
+    assert!(descriptions.iter().any(|d| d.contains("Refactor adjacent pipeline")));
+    assert_eq!(db.dropped_review_scope_findings(&root).unwrap().len(), 3);
+}
+
+#[test]
+fn unanswered_scope_finding_keeps_one_card_across_rounds() {
+    let (_dir, db) = open_db();
+    let (root, first) = stage_verdict(&db, "head-a", scoped_only_verdict_payload, "pending-first");
+    apply_verdict(&db, &first, &open_head("head-a")).unwrap();
+    let decision = live_scope_decision_id(&db, &root).unwrap();
+    let prior = db.dropped_review_scope_findings(&root).unwrap();
+    assert_eq!(prior.len(), 1);
+    assert_eq!(prior[0].decision, "Awaiting decision");
+    let second = stage_verdict_on(&db, &root, "head-b", scoped_only_verdict_payload, "pending-second");
+    apply_verdict(&db, &second, &open_head("head-b")).unwrap();
+    assert_eq!(live_scope_decision_id(&db, &root).unwrap(), decision);
+    assert_eq!(
+        db.review_scope_stats(&Default::default()).unwrap().totals.findings_held,
+        1
     );
 }

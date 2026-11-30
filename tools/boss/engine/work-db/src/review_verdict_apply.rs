@@ -950,6 +950,10 @@ fn parent_no_longer_revisable(error: &anyhow::Error) -> bool {
 /// the orphan sweep and reconciler will not re-dispatch it.
 fn tombstone_orphaned_remediation_in_tx(tx: &rusqlite::Transaction<'_>, task_id: &str, now: &str) -> Result<()> {
     tx.execute(
+        "DELETE FROM pr_review_scope_decisions WHERE decision_task_id = ?1",
+        params![task_id],
+    )?;
+    tx.execute(
         "UPDATE tasks SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1 AND deleted_at IS NULL",
         params![task_id, now],
     )?;
@@ -1137,4 +1141,52 @@ pub fn advance_held_revision_after_verdict_in_tx(
     }
     super::review_batches::log_revisions_left_held_in(tx, cycle_root_id, target_sha, "verdict_applied")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod scope_tombstone_tests {
+    use super::*;
+    use crate::test_support::{create_test_chore_manual, create_test_product, open_db};
+
+    #[test]
+    fn orphaned_scope_decision_removes_metrics_and_suppression() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let root = create_test_chore_manual(&db, product.id, "review root");
+        let finding: boss_pr_review::ConsolidatedFinding = serde_json::from_value(serde_json::json!({
+            "id": "finding", "severity": "high", "category": "correctness", "confidence": "high",
+            "file": "src/store.rs", "title": "Backfill stored rows", "detail": "Reconcile old data",
+            "sources": ["claude-1"], "scope_expanding": true, "scope_reason": "A"
+        }))
+        .unwrap();
+        let decision = db
+            .raise_review_scope_gate_decision(&root, &root.id, "proposal-example", 42, &[finding])
+            .unwrap();
+        assert_eq!(
+            db.review_scope_stats(&Default::default())
+                .unwrap()
+                .totals
+                .by_answer
+                .unanswered,
+            1
+        );
+        let mut conn = db.connect().unwrap();
+        let tx = conn.transaction().unwrap();
+        tombstone_orphaned_remediation_in_tx(&tx, &decision.id, &now_string()).unwrap();
+        tx.commit().unwrap();
+        drop(conn);
+        assert_eq!(
+            db.review_scope_stats(&Default::default())
+                .unwrap()
+                .totals
+                .decisions_raised,
+            0
+        );
+        assert!(
+            crate::review_scope_gate::suppressed_keys_for_cycle(&db.connect().unwrap(), &root.id)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(db.dropped_review_scope_findings(&root.id).unwrap().is_empty());
+    }
 }

@@ -487,6 +487,24 @@ pub(crate) fn review_stats(
         t.by_answer.unanswered,
         format_median(t.median_time_to_answer_secs),
     );
+    println!("product trigger in_scope dropped follow_up unanswered");
+    for (product, stats) in report
+        .products
+        .iter()
+        .map(|row| (row.product_slug.as_str(), &row.stats))
+        .chain(std::iter::once(("TOTAL", &report.totals)))
+    {
+        for (trigger, counts) in &stats.by_trigger_answer {
+            println!(
+                "{product} {} {} {} {} {}",
+                trigger.to_uppercase(),
+                counts.in_scope,
+                counts.dropped,
+                counts.follow_up,
+                counts.unanswered
+            );
+        }
+    }
     Ok(())
 }
 
