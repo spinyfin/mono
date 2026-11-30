@@ -155,8 +155,10 @@ fn merge_queue_ground_truth(attempt: &ConflictResolution) -> String {
          head is evicted again.\n\n\
          **3. If the rebase leaves the branch exactly where it was** — it already contained the \
          latest {base} and nothing conflicted — there is nothing to push: the change this PR \
-         conflicts with is still waiting in the queue. Say so in your final response and quote \
-         the rebase result and the output of:\n\n\
+         conflicts with is still waiting in the queue. Finish with `\"$BOSS_BIN\" propose done \
+         --outcome no-changes-needed --summary \"<why nothing needs pushing>\"` — it is the only \
+         exit accepted for an unmoved head, and a plain stop or a `delivered` declaration is \
+         refused. Quote the rebase result and the output of:\n\n\
          ```\n\
          gh pr view {pr_url} --json mergeable,mergeStateStatus,headRefOid\n\
          ```\n\n\

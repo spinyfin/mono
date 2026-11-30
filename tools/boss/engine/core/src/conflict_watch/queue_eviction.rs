@@ -192,8 +192,17 @@ fn insert_attempt(
             // A churn-stopped row is freed too: the insert's own churn guard
             // decides afresh, so a stop from hours ago cannot pin this head.
             for row in key_holders(work_db, candidate, probe) {
+                // A failed attempt, or one whose revision could not be created,
+                // keeps its status and reason: the insert's churn guard counts
+                // the former and ignores the latter, so only the key is freed.
+                let create_failed = row
+                    .failure_reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.starts_with("revision_create_failed"));
                 let freed = match row.status.as_str() {
                     "succeeded" => work_db.invalidate_stale_succeeded_conflict_resolution(&row.id, SUPERSEDED_REASON),
+                    "failed" => work_db.release_conflict_resolution_key(&row.id),
+                    "abandoned" if create_failed => work_db.release_conflict_resolution_key(&row.id),
                     "abandoned" => work_db.abandon_conflict_resolution_for_supersede(&row.id, SUPERSEDED_REASON),
                     _ => continue,
                 };
@@ -206,9 +215,11 @@ fn insert_attempt(
                     );
                 }
             }
-            insert().map_err(record_failed)?.ok_or_else(|| {
-                retryable_failure("an earlier rebase attempt for this exact PR head could not be cleared")
-            })?
+            // Nothing that can clear on its own is left holding the key, so a
+            // second collision is durable, not a reason to retry forever.
+            insert()
+                .map_err(record_failed)?
+                .ok_or_else(|| not_started("an earlier rebase attempt for this exact PR head could not be cleared"))?
         }
     };
     if attempt.status == "abandoned" {

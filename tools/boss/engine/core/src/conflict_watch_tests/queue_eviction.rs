@@ -311,6 +311,71 @@ async fn a_transient_spawn_failure_returns_retryable_and_succeeds_on_retry() {
     assert_eq!(conflict_revisions(&db, &chore).len(), 1);
 }
 
+#[tokio::test]
+async fn repeated_transient_spawn_failures_do_not_exhaust_the_churn_budget() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/2091";
+    let (product, chore) = make_in_review(&db, "C-queue-evict-repeat-fail", pr);
+    let publisher = RecordingPublisher::default();
+
+    for round in 0..4 {
+        let handoff = on_queue_conflict_eviction(
+            &db,
+            &publisher,
+            &FailingPrChecker,
+            &candidate(&product, &chore, pr),
+            &mergeable_probe(pr),
+            None,
+        )
+        .await;
+        assert!(
+            matches!(handoff, QueueConflictHandoff::RetryableFailure { .. }),
+            "round {round}: got {handoff:?}",
+        );
+    }
+    assert!(conflict_revisions(&db, &chore).is_empty());
+
+    let recovered = evict(&db, &publisher, &product, &chore, pr).await;
+    assert_eq!(recovered, QueueConflictHandoff::RevisionSpawned);
+    assert_eq!(conflict_revisions(&db, &chore).len(), 1, "exactly one revision");
+    assert!(
+        !attempts(&db, &chore)
+            .iter()
+            .any(|a| a.failure_reason.as_deref() == Some(crate::work::CHURN_GUARD_REASON)),
+        "no attempt may be stopped by the churn guard",
+    );
+}
+
+#[tokio::test]
+async fn a_failed_attempt_holding_the_head_key_is_cleared_for_one_fresh_attempt() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/2093";
+    let (product, chore) = make_in_review(&db, "C-queue-evict-failed-key", pr);
+    let publisher = RecordingPublisher::default();
+    let probe = mergeable_probe(pr);
+    let seeded = db
+        .insert_conflict_resolution(crate::work::ConflictResolutionInsertInput {
+            product_id: product.clone(),
+            work_item_id: chore.clone(),
+            pr_url: pr.to_owned(),
+            pr_number: 2093,
+            head_branch: probe.head_ref_name.clone().unwrap_or_default(),
+            base_branch: probe.base_ref_name.clone().unwrap_or_default(),
+            base_sha_at_trigger: probe.base_ref_oid.clone(),
+            head_sha_before: probe.head_ref_oid.clone(),
+        })
+        .unwrap()
+        .expect("seed attempt");
+    db.mark_conflict_resolution_failed(&seeded.id, "earlier worker failed")
+        .unwrap();
+
+    let handoff = evict(&db, &publisher, &product, &chore, pr).await;
+    assert_eq!(handoff, QueueConflictHandoff::RevisionSpawned);
+    assert_eq!(conflict_revisions(&db, &chore).len(), 1);
+}
+
 struct CleanSweepProbe {
     probe: PrLifecycleProbe,
 }

@@ -202,7 +202,10 @@ impl WorkDb {
         // should eat into the churn budget that gates *real* conflict-resolution
         // cycles. Deferral records are excluded for the same reason: a
         // `deferred` row, open or ended, records a conflict nobody tried to
-        // resolve.
+        // resolve. So is a queue-eviction attempt whose revision could not be
+        // created (`revision_create_failed`): no fix was attempted, and
+        // counting infrastructure retries would exhaust the budget before
+        // the first real attempt.
         let churn_tripped = if is_ci_merge_rebase {
             false
         } else {
@@ -212,8 +215,16 @@ impl WorkDb {
                     AND CAST(created_at AS INTEGER) >= ?2
                     AND event_source NOT IN ('speculative_predicted', ?3)
                     AND status != 'deferred'
-                    AND deferral_end_reason IS NULL",
-                params![input.work_item_id, cutoff_secs, CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE],
+                    AND deferral_end_reason IS NULL
+                    AND NOT (event_source = ?4
+                             AND status = 'abandoned'
+                             AND failure_reason LIKE 'revision_create_failed%')",
+                params![
+                    input.work_item_id,
+                    cutoff_secs,
+                    CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE,
+                    CONFLICT_EVENT_SOURCE_TRUNK_QUEUE_EVICTION
+                ],
                 |row| row.get(0),
             )?;
             recent_count >= CHURN_GUARD_THRESHOLD
@@ -943,6 +954,25 @@ impl WorkDb {
                 crate::merge_conflict_merging::stop(&tx, &attempt.work_item_id, reason)?;
             }
         }
+        finish_attempt_update(tx, rows, attempt_id, query_conflict_resolution)
+    }
+
+    /// Free the `UNIQUE (work_item_id, base_sha_at_trigger, head_sha_before)`
+    /// slot held by a `failed` or `abandoned` attempt without touching its
+    /// status or `failure_reason`, so a fresh churn-guarded attempt can be
+    /// inserted at the same key while the old row keeps its history (and its
+    /// effect on the churn count). Returns `None` when the row is neither
+    /// `failed` nor `abandoned`.
+    pub fn release_conflict_resolution_key(&self, attempt_id: &str) -> Result<Option<ConflictResolution>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let rows = tx.execute(
+            "UPDATE conflict_resolutions
+                SET base_sha_at_trigger = NULL
+              WHERE id = ?1
+                AND status IN ('failed', 'abandoned')",
+            params![attempt_id],
+        )?;
         finish_attempt_update(tx, rows, attempt_id, query_conflict_resolution)
     }
 

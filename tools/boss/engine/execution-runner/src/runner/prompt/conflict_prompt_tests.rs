@@ -120,6 +120,18 @@ fn a_conflict_the_merge_queue_reported_is_not_settled_by_github_calling_the_pr_m
 }
 
 #[test]
+fn a_queue_conflict_with_nothing_to_push_is_finished_with_no_changes_needed() {
+    let mut attempt = sample_conflict_attempt();
+    attempt.event_source = crate::work::CONFLICT_EVENT_SOURCE_TRUNK_QUEUE_EVICTION.to_owned();
+    let prompt = conflict_prompt(&attempt);
+    let step_three = prompt
+        .split("**3. If the rebase leaves the branch exactly where it was**")
+        .nth(1)
+        .unwrap_or_else(|| panic!("step 3 must remain:\n{prompt}"));
+    assert!(step_three.contains("--outcome no-changes-needed"), "{prompt}");
+}
+
+#[test]
 fn a_conflict_github_reported_keeps_github_as_the_authority() {
     let prompt = conflict_prompt(&sample_conflict_attempt());
     assert!(

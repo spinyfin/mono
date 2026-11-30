@@ -154,24 +154,32 @@ fn queue_eviction_reconciliation_error(
     if head_moved {
         return None;
     }
+    let base_moved = matches!(
+        (
+            attempt
+                .base_sha_at_trigger
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            current_base.map(str::trim).filter(|s| !s.is_empty()),
+        ),
+        (Some(base_before), Some(base_now)) if base_now != base_before
+    );
     if is_no_op {
-        let base_moved = matches!(
-            (
-                attempt
-                    .base_sha_at_trigger
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty()),
-                current_base.map(str::trim).filter(|s| !s.is_empty()),
-            ),
-            (Some(base_before), Some(base_now)) if base_now != base_before
-        );
         if !base_moved {
             return None;
         }
         return Some(format!(
             "the merge queue evicted this PR at head {before}, and the base branch has since advanced, \
              but the PR head did not move; rebase onto the latest base and push before completing"
+        ));
+    }
+    if !base_moved {
+        return Some(format!(
+            "the merge queue evicted this PR at head {before}, GitHub still reports that same head, and the \
+             base branch has not advanced, so the change this PR conflicts with is likely still queued and \
+             there is nothing to push; finish with `propose done --outcome no-changes-needed` quoting the \
+             rebase result and the `gh pr view` output instead of declaring a delivery"
         ));
     }
     Some(format!(
