@@ -1284,13 +1284,15 @@ pub(super) fn run_workspace_with_process_table(
                             &workspace.workspace_path,
                             SweepPhase::SetupFailed,
                         );
-                        audit!(
-                            database_path,
-                            "workspace.processes_reaped",
-                            workspace_id = workspace.workspace_id,
-                            phase = "setup_failed",
-                            processes = sweep_json(&report)
-                        );
+                        if sweep_is_noteworthy(&report, SweepPhase::SetupFailed) {
+                            audit!(
+                                database_path,
+                                "workspace.processes_reaped",
+                                workspace_id = workspace.workspace_id,
+                                phase = "setup_failed",
+                                processes = sweep_json(&report)
+                            );
+                        }
                         let _ = store.release_workspace(&lease_id, Some("lease_setup_failed"));
                         if let Some(undo) = &lease_reclaim_undo {
                             undo.roll_back(&store, database_path, "reset_failed");
@@ -1405,13 +1407,15 @@ pub(super) fn run_workspace_with_process_table(
                         &workspace.workspace_path,
                         SweepPhase::SetupFailed,
                     );
-                    audit!(
-                        database_path,
-                        "workspace.processes_reaped",
-                        workspace_id = workspace.workspace_id,
-                        phase = "setup_failed",
-                        processes = sweep_json(&report)
-                    );
+                    if sweep_is_noteworthy(&report, SweepPhase::SetupFailed) {
+                        audit!(
+                            database_path,
+                            "workspace.processes_reaped",
+                            workspace_id = workspace.workspace_id,
+                            phase = "setup_failed",
+                            processes = sweep_json(&report)
+                        );
+                    }
                     let _ = store.release_workspace(&lease_id, Some("lease_setup_failed"));
                     return Err(error);
                 }
@@ -1472,14 +1476,16 @@ pub(super) fn run_workspace_with_process_table(
                         &workspace.workspace_path,
                         SweepPhase::SetupFailed,
                     );
-                    audit!(
-                        database_path,
-                        "workspace.processes_reaped",
-                        repo = workspace.repo,
-                        workspace_id = workspace.workspace_id,
-                        phase = "setup_failed",
-                        processes = sweep_json(&report)
-                    );
+                    if sweep_is_noteworthy(&report, SweepPhase::SetupFailed) {
+                        audit!(
+                            database_path,
+                            "workspace.processes_reaped",
+                            repo = workspace.repo,
+                            workspace_id = workspace.workspace_id,
+                            phase = "setup_failed",
+                            processes = sweep_json(&report)
+                        );
+                    }
                     match store.force_release_lease(&lease_id, Some("setup_failed")) {
                         Ok(_) => audit!(
                             database_path,
