@@ -1883,26 +1883,52 @@ pub fn mergeable_state_str(mergeability: OpenPrMergeability) -> &'static str {
     }
 }
 
-/// Build a compact JSON detail blob for failing CI checks (list of
-/// `{"name": "...", "conclusion": "..."}` objects). Returns `None`
-/// when the check list is empty so we don't write `"[]"` to the DB.
+/// Build a compact JSON detail blob for CI checks (list of
+/// `{"name": "...", "conclusion": "..."}` objects). Failing checks include
+/// GitHub's conclusion so existing failing-only consumers keep working.
+/// In-flight outstanding checks are stored as `{"name": "..."}` without a
+/// failure conclusion. Returns `None` when the check list is empty so we
+/// don't write `"[]"` to the DB.
+#[cfg(test)]
 pub(crate) fn ci_detail_json(ci: &OpenPrCiStatus) -> Option<String> {
-    let OpenPrCiStatus::Failing { failures } = ci else {
-        return None;
-    };
-    if failures.is_empty() {
-        return None;
+    poll_ci_detail(ci, &[])
+}
+
+/// Persist failing-check names, or the names of still-running required
+/// checks when CI is in flight. `outstanding` is ignored unless `ci` is
+/// [`OpenPrCiStatus::InFlight`].
+pub(crate) fn poll_ci_detail(ci: &OpenPrCiStatus, outstanding: &[String]) -> Option<String> {
+    match ci {
+        OpenPrCiStatus::Failing { failures } => {
+            if failures.is_empty() {
+                return None;
+            }
+            let items: Vec<serde_json::Value> = failures
+                .iter()
+                .map(|f| {
+                    serde_json::json!({
+                        "name": f.name,
+                        "conclusion": f.conclusion,
+                    })
+                })
+                .collect();
+            serde_json::to_string(&items).ok()
+        }
+        OpenPrCiStatus::InFlight => {
+            let items: Vec<serde_json::Value> = outstanding
+                .iter()
+                .map(|name| name.trim())
+                .filter(|name| !name.is_empty())
+                .map(|name| serde_json::json!({ "name": name }))
+                .collect();
+            if items.is_empty() {
+                None
+            } else {
+                serde_json::to_string(&items).ok()
+            }
+        }
+        OpenPrCiStatus::Clean => None,
     }
-    let items: Vec<serde_json::Value> = failures
-        .iter()
-        .map(|f| {
-            serde_json::json!({
-                "name": f.name,
-                "conclusion": f.conclusion,
-            })
-        })
-        .collect();
-    serde_json::to_string(&items).ok()
 }
 
 /// Build a compact JSON detail blob for reviewer logins. Returns `None`
@@ -1994,7 +2020,7 @@ pub async fn update_pr_poll_state(
     let mergeable_state = mergeable_state_str(open.mergeability);
     let ci_detail = active_queue_failure
         .map(|attempt| queue_failure_detail_json(&attempt.failed_checks))
-        .unwrap_or_else(|| ci_detail_json(&open.ci));
+        .unwrap_or_else(|| poll_ci_detail(&open.ci, &probe.outstanding_required_checks));
     let review_detail = review_detail_json(probe.review.reviewers());
     let raw_merge_queue_state = merge_queue_state_str(probe.in_merge_queue, probe.auto_merge_enabled);
     let raw_merge_queue_detail = merge_queue_detail_json(probe);

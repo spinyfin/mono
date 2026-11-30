@@ -39,6 +39,10 @@ pub(super) struct DispatchWait {
     /// executions and their start-failure events). Such a result is recomputed
     /// on every read and never retained by the board runtime cache.
     pub reads_other_items: bool,
+    /// The label is already a full card caption; queued display and the app
+    /// paint it as given instead of wrapping "Queued —".
+    #[builder(default)]
+    pub complete_caption: bool,
 }
 
 impl DispatchWait {
@@ -237,9 +241,16 @@ fn for_ready(conn: &Connection, execution: &WorkExecution, now: i64) -> Result<D
 /// names that hold (and outstanding CI) for the card.
 fn recorded_ready(conn: &Connection, execution: &WorkExecution, reason: &str) -> Result<DispatchWait> {
     if execution.kind == ExecutionKind::PrReview && reason == DISPATCH_WAIT_REASON_FOCUS_MODE {
+        let focus = super::dispatch_focus::load_dispatch_focus_on(conn)?;
+        if !focus.is_active() {
+            return Ok(recorded(reason));
+        }
         let task = query_task(conn, &execution.work_item_id)?;
-        let ci = task.as_ref().and_then(super::unscheduled_wait::ci_names_if_outstanding);
-        let names = super::dispatch_focus::focus_target_names_on(conn)?;
+        let ci = match task.as_ref() {
+            Some(task) => owner_ci_for(conn, task)?,
+            None => None,
+        };
+        let names = super::dispatch_focus::focus_target_names_for(conn, &focus)?;
         return Ok(DispatchWait {
             reason: Some(reason.to_owned()),
             label: Some(review_head_wait_label(
@@ -247,10 +258,24 @@ fn recorded_ready(conn: &Connection, execution: &WorkExecution, reason: &str) ->
                 ReviewHeadReview::FocusHeld { names },
             )),
             reads_other_items: true,
+            complete_caption: true,
             ..DispatchWait::default()
         });
     }
     Ok(recorded(reason))
+}
+
+/// CI names from the PR owner root, matching [`super::unscheduled_wait`]'s
+/// Review-lane classifier.
+fn owner_ci_for(conn: &Connection, task: &Task) -> Result<Option<Vec<String>>> {
+    let roots = chain_roots(conn, &[task.id.as_str()])?;
+    let owner_id = roots.get(&task.id).map(String::as_str).unwrap_or(task.id.as_str());
+    if owner_id == task.id {
+        return Ok(super::unscheduled_wait::ci_names_if_outstanding(task));
+    }
+    Ok(query_task(conn, owner_id)?
+        .as_ref()
+        .and_then(super::unscheduled_wait::ci_names_if_outstanding))
 }
 
 /// A hold the scheduler recorded. A code nobody gave a phrase is not shown as
@@ -528,6 +553,16 @@ pub(super) fn annotate_unscheduled_many<'a>(
     };
     for (task, runtime) in &mut cards {
         if let Some(wait) = waits.remove(&task.id) {
+            if wait.complete_caption
+                && runtime.queued_display.is_none()
+                && let Some(label) = wait.label.clone().filter(|label| !label.trim().is_empty())
+            {
+                runtime.queued_display = Some(boss_protocol::QueuedDisplay {
+                    text: label,
+                    next_up_text: None,
+                    tooltip_times: Vec::new(),
+                });
+            }
             runtime.dispatch_wait_reason = wait.reason;
             runtime.dispatch_wait_label = wait.label;
         }

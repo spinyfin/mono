@@ -258,11 +258,10 @@ fn comment_owner_on(conn: &Connection, comment_id: &str) -> Result<Option<String
     Ok(resolve_feedback_target_on(conn, &kind, &artifact_id)?.map(|target| target.owner_task_id().to_owned()))
 }
 
-/// Display names of the current focus set, projects first then products, in
-/// id order. Missing rows are skipped so a stale id does not become a blank
-/// name in the wait caption.
-pub(crate) fn focus_target_names_on(conn: &Connection) -> Result<Vec<String>> {
-    let focus = load_dispatch_focus_on(conn)?;
+/// Display names of `focus`, projects first then products, in id order.
+/// Missing rows are skipped so a stale id does not become a blank name in
+/// the wait caption.
+pub(crate) fn focus_target_names_for(conn: &Connection, focus: &DispatchFocus) -> Result<Vec<String>> {
     if !focus.is_active() {
         return Ok(Vec::new());
     }

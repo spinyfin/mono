@@ -26,16 +26,7 @@ extension WorkCardLiveStatus {
             return display.text
         }
         let status = queuedStatus(runtime: runtime, now: now)
-        if isEngineCompleteCaption(status.detail) {
-            return status.detail
-        }
         return "\(status.lead == queuedLead ? lead : status.lead) — \(status.detail)"
-    }
-
-    /// Captions the engine already composed as a full status line, including
-    /// review-head waits that start with "Waiting on".
-    private static func isEngineCompleteCaption(_ text: String) -> Bool {
-        text.hasPrefix("Waiting on ")
     }
 
     /// The first runnable main-pool card. A hold it still carries (a full

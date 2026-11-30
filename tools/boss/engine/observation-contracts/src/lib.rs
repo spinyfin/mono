@@ -120,6 +120,14 @@ pub struct PrLifecycleProbe {
     /// to `tasks.pr_updated_at` so the Review column can order its Pending
     /// section by recency. `None` when GitHub omitted the field.
     pub updated_at: Option<String>,
+    /// Names of required checks that are still queued or running when CI is
+    /// [`OpenPrCiStatus::InFlight`]. Empty when CI is Clean or Failing
+    /// (failing names live on [`OpenPrCiStatus::Failing`]) and when the
+    /// probe saw InFlight with no named leaves (legacy combined-status
+    /// pending). The merge poller persists these as `ci_required_detail`
+    /// so Review-lane captions can name the outstanding checks.
+    #[builder(default)]
+    pub outstanding_required_checks: Vec<String>,
 }
 
 /// Lifecycle states the poller reacts to. The split between

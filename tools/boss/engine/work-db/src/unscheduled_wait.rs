@@ -66,8 +66,9 @@ pub(crate) struct ClassifyCost {
     /// Items in review, or whose latest run is waiting for review.
     pub review: BranchCost,
     /// Open positioning-refusal lookup over the whole candidate set, plus the
-    /// items that wait was named from. Always one statement when the set is
-    /// non-empty, counted here so production traces match the statements run.
+    /// latest-execution-kind read used by [`branch_of`], plus the items that
+    /// wait was named from. Two statements when the set is non-empty, counted
+    /// here so production traces match the statements run.
     pub holds: BranchCost,
 }
 
@@ -96,15 +97,17 @@ enum Branch {
 
 /// Which branch names `task`'s wait, or `None` when it is not waiting with
 /// nothing pending.
-fn branch_of(task: &Task, latest: Option<&ExecutionStatus>) -> Option<Branch> {
+fn branch_of(task: &Task, latest: Option<&ExecutionStatus>, latest_kind: Option<&str>) -> Option<Branch> {
     if task.deleted_at.is_none() {
         match latest {
             Some(ExecutionStatus::WaitingReview) => return Some(Branch::Review),
             Some(ExecutionStatus::WaitingMerge) => return Some(Branch::AwaitingMerge),
-            // A live reviewer is attached to the PR, not doing the item's
-            // implementation. The Review-lane card still names the current
-            // head's outstanding blockers (CI, that review, a focus hold).
-            Some(ExecutionStatus::Running | ExecutionStatus::WaitingHuman) if task.status == TaskStatus::InReview => {
+            // A live PR-review execution is attached to the PR, not doing the
+            // item's implementation. Other live kinds on an in_review item
+            // (a CI-fix or conflict worker) are not a review of the head.
+            Some(ExecutionStatus::Running | ExecutionStatus::WaitingHuman)
+                if task.status == TaskStatus::InReview && latest_kind == Some("pr_review") =>
+            {
                 return Some(Branch::Review);
             }
             _ => {}
@@ -140,6 +143,8 @@ pub(super) fn classify(
     })?;
     let (mut queued, mut idle_active, mut review) = (Vec::new(), Vec::new(), Vec::new());
     let mut held_cards = 0;
+    let kinds = latest_execution_kinds_among(conn, &ids)?;
+    holds.statements += u64::from(!ids.is_empty());
     for candidate in candidates {
         // Deleted and terminal rows are not waiting to dispatch. Skip the hold
         // before `branch_of`: a leftover open attention on a done card would
@@ -171,7 +176,11 @@ pub(super) fn classify(
             waits.insert(candidate.task.id.clone(), wait);
             continue;
         }
-        match branch_of(candidate.task, candidate.latest) {
+        match branch_of(
+            candidate.task,
+            candidate.latest,
+            kinds.get(&candidate.task.id).map(String::as_str),
+        ) {
             Some(Branch::Queued) => queued.push(candidate),
             Some(Branch::IdleActive) => idle_active.push(candidate.task),
             Some(Branch::Review) => review.push(candidate.task),
@@ -304,22 +313,25 @@ fn name_composed(
             reason: Some(code.to_owned()),
             label: Some(label),
             reads_other_items,
+            complete_caption: true,
             ..DispatchWait::default()
         },
     );
 }
 
-/// Outstanding required CI at `task`'s last poll: `Some` with any stored
-/// check names when the rollup is not success, `None` when CI is green.
+/// Outstanding required CI a Review-lane card still waits on. Only a poll of
+/// `in_progress` or `pending` is that wait; `fail` belongs to CI-failure
+/// surfaces, and unpolled (`NULL`) or `unknown` is not treated as a wait so a
+/// clean current-head review can show as complete before the first poll.
 pub(super) fn ci_names_if_outstanding(task: &Task) -> Option<Vec<String>> {
     ci_names_if_outstanding_parts(task.ci_required_state.as_deref(), task.ci_required_detail.as_deref())
 }
 
 fn ci_names_if_outstanding_parts(state: Option<&str>, detail: Option<&str>) -> Option<Vec<String>> {
-    if state == Some("success") {
-        return None;
+    match state {
+        Some("in_progress" | "pending") => Some(ci_check_names(detail)),
+        _ => None,
     }
-    Some(ci_check_names(detail))
 }
 
 fn ci_check_names(detail: Option<&str>) -> Vec<String> {
@@ -783,8 +795,14 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
     let needs_focus_names = rest
         .iter()
         .any(|task| live_reviews.get(&roots[&task.id]).is_some_and(|live| live.focus_held()));
-    let focus_names = if needs_focus_names {
-        super::dispatch_focus::focus_target_names_on(conn)?
+    let focus = if needs_focus_names {
+        Some(super::dispatch_focus::load_dispatch_focus_on(conn)?)
+    } else {
+        None
+    };
+    let focus_active = focus.as_ref().is_some_and(|focus| focus.is_active());
+    let focus_names = if needs_focus_names && focus_active {
+        super::dispatch_focus::focus_target_names_for(conn, focus.as_ref().expect("loaded when names are needed"))?
     } else {
         Vec::new()
     };
@@ -796,7 +814,7 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
             .get(&roots[&task.id])
             .cloned()
             .unwrap_or_else(|| ci_names_if_outstanding(task));
-        let (code, review) = if live.focus_held() {
+        let (code, review) = if live.focus_held() && focus_active {
             (
                 DISPATCH_WAIT_REASON_FOCUS_MODE,
                 ReviewHeadReview::FocusHeld {
@@ -806,7 +824,7 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
         } else {
             (DISPATCH_WAIT_REASON_REVIEW_BATCH, ReviewHeadReview::Live)
         };
-        let compose = live.focus_held() || ci.is_some();
+        let compose = matches!(review, ReviewHeadReview::FocusHeld { .. }) || ci.is_some();
         if compose {
             name_composed(waits, task, code, review_head_wait_label(ci.as_deref(), review), true);
         } else {
@@ -815,7 +833,7 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
         false
     });
 
-    let batched = super::dispatch::live_pre_merge_batch_holds_among(conn, &ids_of(&rest), &roots)?;
+    let batched = live_current_head_batch_holds_among(conn, &ids_of(&rest), &roots)?;
     rest.retain(|task| {
         let batched = batched.contains(&task.id);
         if batched {
@@ -1051,11 +1069,96 @@ pub(crate) fn live_family_reviews_sql() -> String {
          SELECT f.root, e.status, e.dispatch_wait_reason
          FROM family f CROSS JOIN tasks t ON t.id = f.id
          CROSS JOIN work_executions e ON e.work_item_id = t.id
+         CROSS JOIN tasks owner ON owner.id = f.root
          WHERE t.deleted_at IS NULL
            AND e.kind = 'pr_review'
-           AND e.status IN ('ready', 'queued', 'claimed', 'running')",
+           AND e.status IN ('ready', 'queued', 'claimed', 'running')
+           AND (
+             EXISTS (
+                 SELECT 1 FROM pr_review_batch_members m
+                 JOIN pr_review_batches b ON b.id = m.batch_id
+                 WHERE m.execution_id = e.id
+                   AND b.phase = 'pre_merge'
+                   AND b.status NOT IN ('completed', 'failed')
+                   AND b.target_sha IS NOT NULL AND TRIM(b.target_sha) != ''
+                   AND b.target_sha = owner.pr_head_sha
+             )
+             OR (
+                 NOT EXISTS (
+                     SELECT 1 FROM pr_review_batch_members m WHERE m.execution_id = e.id
+                 )
+                 AND (
+                     owner.pr_head_sha IS NULL OR TRIM(owner.pr_head_sha) = ''
+                     OR COALESCE(NULLIF(TRIM(e.pr_head_before), ''), owner.pr_head_sha) = owner.pr_head_sha
+                 )
+             )
+           )",
         family = review_family_cte("SELECT value FROM json_each(?1)", ReviewKey::Owner),
     )
+}
+
+/// Latest execution kind for each work item, matching
+/// [`super::dispatch_helpers::query_latest_execution_for_work_item`].
+fn latest_execution_kinds_among(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, String>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT e.work_item_id, e.kind
+         FROM json_each(?1) j
+         CROSS JOIN work_executions e ON e.work_item_id = j.value
+         WHERE e.rowid = (
+             SELECT e2.rowid FROM work_executions e2
+             WHERE e2.work_item_id = j.value
+             ORDER BY e2.created_at DESC, e2.id DESC
+             LIMIT 1
+         )",
+    )?;
+    let rows = stmt.query_map([id_array(ids)], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut kinds = HashMap::new();
+    for row in rows {
+        let (id, kind) = row?;
+        kinds.insert(id, kind);
+    }
+    Ok(kinds)
+}
+
+/// Members of `ids` whose chain root has a live pre-merge batch at the
+/// owner's current `pr_head_sha`.
+fn live_current_head_batch_holds_among(
+    conn: &Connection,
+    ids: &[&str],
+    roots: &HashMap<String, String>,
+) -> Result<HashSet<String>> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let pairs: Vec<[&str; 2]> = ids
+        .iter()
+        .map(|id| [*id, roots.get(*id).map_or(*id, String::as_str)])
+        .collect();
+    let mut stmt = conn.prepare(
+        r#"SELECT pair.value ->> 0 FROM json_each(?1) pair
+           WHERE EXISTS (
+               SELECT 1 FROM pr_review_batches b
+               CROSS JOIN tasks owner ON owner.id = pair.value ->> 1
+               WHERE b.cycle_root_id = pair.value ->> 1 AND b.phase = 'pre_merge'
+                 AND b.status NOT IN ('completed', 'failed')
+                 AND (
+                     owner.pr_head_sha IS NULL OR TRIM(owner.pr_head_sha) = ''
+                     OR (
+                         b.target_sha IS NOT NULL AND TRIM(b.target_sha) != ''
+                         AND b.target_sha = owner.pr_head_sha
+                     )
+                 )
+           )"#,
+    )?;
+    let held = stmt
+        .query_map([serde_json::to_string(&pairs)?], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(held)
 }
 
 /// For each PR owner in `owners`, whether its family (the owner and every

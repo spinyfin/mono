@@ -722,6 +722,9 @@ fn undated_active_rerun_wins_in_either_order_over_completed_results() {
             let queued = check_run("ci/build", status, "");
             for leaves in [[old.clone(), queued.clone()], [queued, old]] {
                 assert_eq!(classify_ci(&leaves, None), OpenPrCiStatus::InFlight);
+                let classified = classify_ci_full(&leaves, None);
+                assert_eq!(classified.status, OpenPrCiStatus::InFlight);
+                assert_eq!(classified.outstanding_names, vec!["ci/build".to_owned()]);
             }
         }
     }

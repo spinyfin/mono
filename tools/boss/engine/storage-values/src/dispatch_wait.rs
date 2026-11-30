@@ -351,12 +351,6 @@ pub fn failure_backoff_wait_label(attempt: i64) -> String {
     format!("Retrying after error (attempt {attempt})")
 }
 
-/// A full card caption the app paints as given, without wrapping "Queued —"
-/// or "Waiting —" around it. Composed review-head waits use this shape.
-pub fn is_complete_wait_caption(label: &str) -> bool {
-    label.starts_with("Waiting on ")
-}
-
 /// Join display names for a dispatch-focus set. An empty list is a focus
 /// that has no resolvable project or product name.
 pub fn join_focus_names(names: &[String]) -> String {
@@ -594,10 +588,5 @@ mod tests {
             ),
             "Waiting on CI (bazel-build-test) — AI review held while focus is on Other Project"
         );
-        assert!(is_complete_wait_caption(
-            "Waiting on focus — AI review held while focus is on Other Project"
-        ));
-        assert!(!is_complete_wait_caption("outside the dispatch focus set"));
-        assert!(!is_complete_wait_caption("Waiting for an available worker (3 working)"));
     }
 }

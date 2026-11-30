@@ -275,7 +275,20 @@ fn leaf_timestamp(leaf: &serde_json::Value) -> &str {
 /// while capturing it there is what lets a Trunk eviction produce exactly one
 /// remediation — a `trunk_queue_eviction` one — instead of zero (the bug this
 /// exclusion used to cause for episodes Boss did not initiate) or two.
+#[cfg(test)]
 pub(crate) fn classify_ci(leaves: &[serde_json::Value], combined_state: Option<&str>) -> OpenPrCiStatus {
+    classify_ci_full(leaves, combined_state).status
+}
+
+/// CI rollup plus the names of required checks still queued or running.
+/// `outstanding_names` is non-empty only when [`status`] is
+/// [`OpenPrCiStatus::InFlight`] and the probe named those leaves.
+pub(crate) struct CiClassification {
+    pub status: OpenPrCiStatus,
+    pub outstanding_names: Vec<String>,
+}
+
+pub(crate) fn classify_ci_full(leaves: &[serde_json::Value], combined_state: Option<&str>) -> CiClassification {
     use std::collections::BTreeMap;
 
     // A historical failure can follow a newer success in the API array.
@@ -308,12 +321,14 @@ pub(crate) fn classify_ci(leaves: &[serde_json::Value], combined_state: Option<&
     }
 
     let mut failures: Vec<RequiredCheckFailure> = Vec::new();
+    let mut outstanding_names: Vec<String> = Vec::new();
     let mut any_in_flight = false;
     for (name, leaf) in by_name {
         match normalize_leaf(leaf) {
             LeafVerdict::Pass => {}
             LeafVerdict::InFlight => {
                 any_in_flight = true;
+                outstanding_names.push(name);
             }
             LeafVerdict::Fail { conclusion } => {
                 let target_url = leaf
@@ -342,11 +357,17 @@ pub(crate) fn classify_ci(leaves: &[serde_json::Value], combined_state: Option<&
     // pre-regression-fix behaviour). Anti-phantom protection lives in the
     // reconcile/withdraw path, not here — see `on_ci_in_flight_supersedes_failure`.
     if !failures.is_empty() {
-        return OpenPrCiStatus::Failing { failures };
+        return CiClassification {
+            status: OpenPrCiStatus::Failing { failures },
+            outstanding_names: Vec::new(),
+        };
     }
     // Only InFlight when no terminal failure has occurred yet.
     if any_in_flight {
-        return OpenPrCiStatus::InFlight;
+        return CiClassification {
+            status: OpenPrCiStatus::InFlight,
+            outstanding_names,
+        };
     }
     // No check-run data in the rollup. Consult the legacy commit-status
     // combined state when available: "pending" means required status
@@ -357,12 +378,18 @@ pub(crate) fn classify_ci(leaves: &[serde_json::Value], combined_state: Option<&
     if leaves.is_empty() {
         match combined_state.map(|s| s.to_ascii_lowercase()).as_deref() {
             Some("pending") | Some("failure") | Some("error") => {
-                return OpenPrCiStatus::InFlight;
+                return CiClassification {
+                    status: OpenPrCiStatus::InFlight,
+                    outstanding_names: Vec::new(),
+                };
             }
             _ => {}
         }
     }
-    OpenPrCiStatus::Clean
+    CiClassification {
+        status: OpenPrCiStatus::Clean,
+        outstanding_names: Vec::new(),
+    }
 }
 
 /// Name prefix of Trunk's own bookkeeping check run, posted by the

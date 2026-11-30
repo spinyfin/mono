@@ -463,7 +463,8 @@ final class QueuedWaitTests: XCTestCase {
         ]
         for caption in captions {
             for status in ["ready", "running"] {
-                let pending = runtime(reason: "focus_mode", label: caption, status: status)
+                var pending = runtime(reason: "focus_mode", label: caption, status: status)
+                pending.queuedDisplay = QueuedDisplay(["text": caption])
                 XCTAssertEqual(
                     WorkCardLiveStatus.queuedLabel(runtime: pending, now: Date(), lead: "Waiting"),
                     caption

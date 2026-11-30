@@ -62,11 +62,13 @@ fn classify_all(conn: &Connection) -> BTreeMap<String, String> {
                     let reason = wait.reason.clone().expect("a classified item carries a reason");
                     let phrase = boss_engine_storage_values::dispatch_wait::dispatch_wait_phrase(&reason);
                     let label = wait.label.as_deref().expect("a classified item carries a phrase");
-                    assert!(
-                        label == phrase || boss_engine_storage_values::dispatch_wait::is_complete_wait_caption(label),
-                        "{} carries the phrase of its reason or a composed head-wait caption, got {label}",
-                        task.id
-                    );
+                    if !wait.complete_caption {
+                        assert_eq!(
+                            label, phrase,
+                            "{} carries the phrase of its reason, got {label}",
+                            task.id
+                        );
+                    }
                     reason
                 }
                 None => "(none)".to_owned(),
@@ -719,18 +721,19 @@ fn board_and_heartbeat_statements_on_the_seeded_board() {
             percentile(&mut annotation_ms, 50),
         );
         if product == PRODUCT {
-            // 277 cards with nothing pending are named with 26 statements
-            // (positioning-hold lookup, live review-due read, live family
-            // reviews, owner CI); one card at a time they took 1,717.
+            // 277 cards with nothing pending are named with 27 statements
+            // (positioning-hold lookup, latest-kind read, live review-due
+            // read, live family reviews, owner CI); one card at a time they
+            // took 1,717.
             assert_eq!(annotated, 277, "cards named on the seeded board");
-            assert_eq!(annotation_statements, 26, "statements to name {annotated} cards");
+            assert_eq!(annotation_statements, 27, "statements to name {annotated} cards");
             // The epoch read, three point queries plus the queued-display
             // predecessor lookup for each of the 60 cards waiting on a
             // dependency (never cached), and the annotation.
-            assert_eq!(statements, 1 + 240 + 26);
+            assert_eq!(statements, 1 + 240 + 27);
         } else {
-            // 30 cards, 13 statements; one card at a time it was 141.
-            assert_eq!((annotated, annotation_statements, statements), (30, 12, 13));
+            // 30 cards, 14 statements; one card at a time it was 141.
+            assert_eq!((annotated, annotation_statements, statements), (30, 13, 14));
         }
     }
 
@@ -753,11 +756,12 @@ fn board_and_heartbeat_statements_on_the_seeded_board() {
     );
     assert_eq!(unexplained, 11, "the seed's unclassified queued cards");
     // 88 pending executions are projected one by one. The 239 items with
-    // nothing pending are read with one statement and named with 26
-    // (positioning-hold lookup, live review-due read, live family reviews,
-    // owner CI), where one item at a time the whole pass ran 2,606 statements.
+    // nothing pending are read with one statement and named with 27
+    // (positioning-hold lookup, latest-kind read, live review-due read, live
+    // family reviews, owner CI), where one item at a time the whole pass ran
+    // 2,606 statements.
     assert_eq!((cost.pending_executions, cost.unscheduled_items), (88, 239));
-    assert_eq!(cost.classified.statements(), 26, "{:?}", cost.classified);
+    assert_eq!(cost.classified.statements(), 27, "{:?}", cost.classified);
     assert!(cost.statements <= 300, "{} statements", cost.statements);
 }
 
@@ -885,12 +889,13 @@ fn board_runtime_and_queued_display_do_not_rescan_the_dependency_graph() {
     let queued_steps = steps.load(std::sync::atomic::Ordering::Relaxed);
     // Baseline: the same harness with gating done the pre-membership way (a
     // kind lookup plus the item's own `blocks` rows, no stored membership
-    // read), measured on the current board code: 5,083,015 / 41,237 steps.
-    // The stored-membership read adds about 0.03% to the board. Both
+    // read), then re-measured after live family reviews started matching the
+    // current PR head (batch membership at `pr_head_sha`, plus a legacy
+    // `pr_head_before` fallback): 5,397,343 / 42,437 steps. Both
     // measurements use the one-step progress interval above. Allow 5% for
     // membership reads; re-measure the baseline when other board work changes.
-    const BASELINE_BOARD_STEPS: usize = 5_083_015;
-    const BASELINE_QUEUED_STEPS: usize = 41_237;
+    const BASELINE_BOARD_STEPS: usize = 5_397_343;
+    const BASELINE_QUEUED_STEPS: usize = 42_437;
     println!("cycle-hot-path board_steps={board_steps} queued_steps={queued_steps}");
     assert!(
         board_steps <= BASELINE_BOARD_STEPS * 105 / 100,
