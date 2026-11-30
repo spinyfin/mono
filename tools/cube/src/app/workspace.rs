@@ -1292,11 +1292,9 @@ pub(super) fn run_workspace_with_process_table(
                         prior_holder,
                         ..
                     } => (prior_lease_id, prior_holder, DIRTY_RECLAIM_QUARANTINE_REASON.to_owned()),
-                    CubeError::WorkspaceOccupied { processes, .. } => (
-                        String::new(),
-                        String::new(),
-                        format!("live or uninspectable processes: {processes}"),
-                    ),
+                    CubeError::WorkspaceOccupied { processes, .. } => {
+                        (String::new(), String::new(), format!("live processes: {processes}"))
+                    }
                     error => {
                         let report = sweep_workspace_processes(
                             process_table,

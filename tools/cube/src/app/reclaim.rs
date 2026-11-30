@@ -561,16 +561,12 @@ fn trim_one_repo(
         // `auto_create_workspace` uses for the inverse operation. A rename is
         // one inode operation, so the lock still costs microseconds.
         //
-        // The process reap (SIGTERM, grace, SIGKILL, settle, three table
-        // scans) is therefore NOT inside it: it runs here, before the lock. A
-        // workspace that is free and survives the lock-held `still_free`
-        // re-check below was free throughout the reap, and anything that
-        // appears in it afterwards is caught by the staged-name sweep that
-        // precedes the unlink.
-        if let Err(e) = reap_before_staging(process_table, database_path, repo_record, record) {
+        // Reserve and rename under the lease lock before sending any signals.
+        // The staged-name sweep runs outside the lock, on an unleaseable tree.
+        if let Err(error) = reap_removal_leftover(process_table, database_path, repo_record, record) {
             eprintln!(
-                "cube: pool trim: {}: not removing it, a process verification failed: {e}",
-                record.workspace_id,
+                "cube: pool trim: {}: leftover not cleared: {error}",
+                record.workspace_id
             );
             continue;
         }
@@ -723,14 +719,12 @@ pub(super) fn stage_workspace_for_removal(
     record: &WorkspaceRecord,
     deadline: Option<Instant>,
 ) -> Result<PathBuf> {
-    reap_before_staging(process_table, database_path, repo_record, record)?;
+    reap_removal_leftover(process_table, database_path, repo_record, record)?;
     stage_prepared_workspace(runner, repo_record, record, deadline)
 }
 
-/// Clear a leftover staging directory and kill whatever still runs inside the
-/// workspace, refusing if anything survives or verification fails. The slow
-/// half of staging, so callers holding the repo lock run it beforehand.
-pub(super) fn reap_before_staging(
+/// Clear only the unleaseable staging name before a new rename.
+fn reap_removal_leftover(
     process_table: &dyn WorkspaceProcessTable,
     database_path: Option<&Path>,
     repo_record: &RepoRecord,
@@ -753,14 +747,6 @@ pub(super) fn reap_before_staging(
             source,
         })?;
     }
-    // A workspace is not taken out of circulation while anything is still
-    // running inside it. Kill what a finished run left behind; if something
-    // survives, refuse (loudly, with its pid) and leave the directory where a
-    // later pass — or an operator — can find it. See `process_guard`.
-    let sweep = ensure_no_live_processes_or(process_table, &record.workspace_id, &record.workspace_path, |refused| {
-        audit_processes_reaped(database_path, record, "remove", refused)
-    })?;
-    audit_processes_reaped(database_path, record, "remove", &sweep);
     Ok(())
 }
 
@@ -831,12 +817,13 @@ fn audit_processes_reaped(
         repo = record.repo,
         workspace_id = record.workspace_id,
         phase = phase,
+        refused = !sweep.is_clean(),
         processes = sweep_json(sweep),
     );
 }
 
 /// Unlink a workspace already staged out of circulation by
-/// [`stage_workspace_for_removal`], and clear up everything else it left
+/// [`stage_prepared_workspace`], and clear up everything else it left
 /// behind.
 ///
 /// Called with the repo lock **released**, which is safe precisely because

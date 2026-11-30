@@ -28,7 +28,7 @@ pub struct LiveProcess {
     /// Full argument vector when readable; empty when the OS refused it
     /// (another user's process, a zombie).
     pub argv: Vec<String>,
-    /// Current working directory when readable.
+    /// Current working directory when readable; None explicitly marks unknown ownership.
     pub cwd: Option<PathBuf>,
 }
 
@@ -77,7 +77,8 @@ impl Signal {
 /// Source of live process state. A seam so the scan and the reap ladder are
 /// testable against a fabricated process tree without signalling anything.
 pub trait WorkspaceProcessTable: Send + Sync {
-    /// Every process the caller may inspect.
+    /// Every process the caller may inspect, retaining unreadable entries with unknown cwd.
+    /// Err is reserved for failures to enumerate the process ids.
     fn list(&self) -> io::Result<Vec<LiveProcess>>;
 
     /// One process, fresh. `Err` with `NotFound` or raw `ESRCH` once it has exited.
@@ -139,15 +140,14 @@ impl WorkspaceProcessTable for SystemWorkspaceProcessTable {
 fn inspected_cwd(cwd: io::Result<PathBuf>, identity: impl FnOnce() -> io::Result<()>) -> io::Result<Option<PathBuf>> {
     match cwd {
         Ok(path) => Ok(Some(path)),
-        Err(error) => {
+        Err(_) => {
             identity()?;
-            Err(io::Error::other(format!("working directory unreadable: {error}")))
+            Ok(None)
         }
     }
 }
 
-/// Ignore only processes that exited during enumeration; every other failure
-/// makes verification inconclusive, including an unreadable working directory.
+/// Retain unreadable processes with unknown cwd; only confirmed exits disappear.
 fn collect_snapshots(
     pids: impl IntoIterator<Item = i32>,
     mut snapshot: impl FnMut(i32) -> io::Result<LiveProcess>,
@@ -158,10 +158,14 @@ fn collect_snapshots(
             Ok(process) => processes.push(process),
             Err(error) if error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH) => {}
             Err(error) => {
-                return Err(io::Error::new(
-                    error.kind(),
-                    format!("cannot inspect pid {pid}: {error}"),
-                ));
+                processes.push(LiveProcess {
+                    pid,
+                    ppid: 0,
+                    start_micros: 0,
+                    command: format!("uninspectable: {error}"),
+                    argv: Vec::new(),
+                    cwd: None,
+                });
             }
         }
     }
@@ -210,7 +214,12 @@ mod sys {
             let metadata = match entry.metadata() {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
+                Err(_) => {
+                    // Ownership cannot be established; retain an unknown entry
+                    // rather than discarding every readable process in the list.
+                    pids.push(pid);
+                    continue;
+                }
             };
             // Like Darwin, inspect only processes owned by this user.
             // SAFETY: geteuid has no preconditions.
@@ -339,10 +348,7 @@ mod tests {
     #[test]
     fn missing_cwd_requires_confirmed_process_exit() {
         let missing = || Err(io::Error::from(io::ErrorKind::NotFound));
-        assert_ne!(
-            inspected_cwd(missing(), || Ok(())).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
+        assert_eq!(inspected_cwd(missing(), || Ok(())).unwrap(), None);
         assert_eq!(
             inspected_cwd(missing(), || Err(io::Error::from(io::ErrorKind::NotFound)))
                 .unwrap_err()
@@ -363,9 +369,9 @@ mod tests {
         .unwrap();
         assert_eq!(processes.len(), 1);
         for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::InvalidData] {
-            let error =
-                collect_snapshots([10], |_| Err(io::Error::new(kind, "snapshot or cwd unreadable"))).unwrap_err();
-            assert!(error.to_string().contains("pid 10"));
+            let unknown = collect_snapshots([10], |_| Err(io::Error::new(kind, "snapshot or cwd unreadable"))).unwrap();
+            assert_eq!(unknown[0].pid, 10);
+            assert!(unknown[0].cwd.is_none());
         }
     }
 
@@ -409,7 +415,7 @@ mod tests {
         .unwrap();
         assert_eq!(report.killed_pids(), vec![10]);
         assert!(!report.is_clean());
-        assert!(report.error.unwrap().contains("cwd unreadable"));
+        assert!(report.error.unwrap().contains("unknown working directory"));
     }
 
     #[test]

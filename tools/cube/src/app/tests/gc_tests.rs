@@ -1013,6 +1013,7 @@ fn gc_keeps_an_aged_quarantined_workspace_with_a_surviving_occupant() {
         .collect();
     assert_eq!(reaped.len(), 1);
     assert_eq!(reaped[0]["phase"], "retention");
+    assert_eq!(reaped[0]["refused"], true);
     assert_eq!(reaped[0]["processes"]["survivors"][0]["pid"], 40);
 }
 
@@ -1790,11 +1791,12 @@ fn gc_bounds_the_reuse_probe_by_the_remaining_pass_deadline() {
     let fake_now = ws.unhealthy_since_epoch_s.unwrap() + 6 * 86_400;
 
     // A fetch that would take far longer than the whole pass is allowed.
-    // Comfortably above `MIN_SUBPROCESS_BUDGET` so the probe is still spawned
+    // Above both the four-second reap admission floor and `MIN_SUBPROCESS_BUDGET`
+    // so the probe is still spawned
     // (and clipped) rather than deferred outright before it ever starts —
     // that floor has its own coverage in
     // `gc_defers_a_probe_whose_remaining_budget_is_too_small_to_spawn`.
-    let budget = Duration::from_secs(2);
+    let budget = Duration::from_secs(5);
     let runner = FakeRunner::new(vec![
         ExpectedCommand::ok(ws_path.to_path_buf(), "jj", &["git", "fetch"], "").taking(Duration::from_secs(30)),
     ]);
@@ -1817,7 +1819,7 @@ fn gc_bounds_the_reuse_probe_by_the_remaining_pass_deadline() {
         "a candidate whose probe cannot finish in budget is deferred"
     );
     assert!(
-        elapsed < Duration::from_secs(5),
+        elapsed < budget + Duration::from_secs(3),
         "the pass must end near its own budget, not at the network timeout: took {elapsed:?}",
     );
 
@@ -1884,4 +1886,39 @@ fn gc_defers_a_probe_whose_remaining_budget_is_too_small_to_spawn() {
     // Untouched, and eligible again next pass.
     let ws_after = store.get_workspace_by_path(&ws_path).unwrap().unwrap();
     assert_eq!(ws_after.health_status, Some(crate::metadata::WorkspaceHealth::Dirty));
+}
+
+#[test]
+fn retention_leaves_occupants_alone_when_the_ladder_cannot_fit() {
+    use std::time::{Duration, Instant};
+    use workspace_procs_testing::{StaticProcessTable, fake_process};
+    let (tempdir, database) = with_database_path();
+    let (store, path) = setup_unhealthy_gc_scenario(&tempdir, &database);
+    store
+        .update_workspace_health("mono", "mono-agent-001", crate::metadata::WorkspaceHealth::Quarantined)
+        .unwrap();
+    let row = store.get_workspace_by_path(&path).unwrap().unwrap();
+    let now = row.unhealthy_since_epoch_s.unwrap() + 6 * 86_400;
+    let canonical = std::fs::canonicalize(&path).unwrap();
+    let table = StaticProcessTable::new(vec![fake_process(40, 1, "worker", canonical.to_str())], 900);
+    let runner = FakeRunner::default();
+    assert_eq!(
+        gc_aged_unhealthy_workspaces(
+            &runner,
+            &table,
+            &store,
+            Some(&database),
+            now,
+            5 * 86_400,
+            Some(Instant::now() + Duration::from_secs(1)),
+        ),
+        0
+    );
+    runner.assert_exhausted();
+    assert!(table.signals().is_empty());
+    assert!(table.is_alive(40));
+    assert_eq!(
+        store.get_workspace_by_path(&path).unwrap().unwrap().health_status,
+        row.health_status
+    );
 }

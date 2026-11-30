@@ -1396,6 +1396,7 @@ mod purge_verification {
             refused["processes"]["killed"][0]["pid"], 41,
             "partial signals are audited"
         );
+        assert_eq!(refused["refused"], true);
         assert_eq!(refused["processes"]["survivors"][0]["pid"], 41);
     }
 
@@ -1456,7 +1457,10 @@ mod purge_verification {
                 ]);
 
                 let table = StaticProcessTable::new(
-                    vec![fake_process(40, 1, "tool", Some(husk_path.to_str().unwrap()))],
+                    vec![
+                        fake_process(40, 1, "tool", Some(husk_path.to_str().unwrap())),
+                        fake_process(50, 1, "unreadable-cwd", None),
+                    ],
                     900,
                 );
                 table.immortal(40);
@@ -1493,7 +1497,7 @@ mod purge_verification {
 
                 // What the lease did about the occupant is a function of the
                 // injected table alone: an occupied husk is quarantined by the
-                // read-only preamble; an unreadable table
+                // read-only preamble even alongside an unknown cwd; an unreadable table
                 // says nothing about the husk and quarantines nothing.
                 let husk = rows.iter().find(|r| r.workspace_id == "mono-agent-004").unwrap();
                 let fresh = rows.iter().find(|r| r.workspace_id == "mono-agent-005").unwrap();

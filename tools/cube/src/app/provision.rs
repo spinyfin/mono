@@ -282,6 +282,7 @@ pub(super) fn gc_broken_empty_workspace(
                 repo = repo,
                 workspace_id = workspace_id,
                 phase = "remove",
+                refused = !removal_allowed,
                 processes = sweep_json(&sweep),
             );
         }
@@ -634,6 +635,7 @@ mod broken_empty_removal_tests {
         let events = audited(&tempdir);
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0]["phase"], "remove");
+        assert_eq!(events[0]["refused"], false);
         assert_eq!(events[0]["workspace_id"], "mono-agent-001");
         assert_eq!(events[0]["processes"]["killed"][0]["pid"], 40);
     }
@@ -650,6 +652,7 @@ mod broken_empty_removal_tests {
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0]["phase"], "remove");
         assert_eq!(events[0]["processes"]["killed"][0]["pid"], 40);
+        assert_eq!(events[0]["refused"], true);
         assert_eq!(events[0]["processes"]["survivors"][0]["pid"], 40);
 
         let tempdir = tempfile::tempdir().unwrap();
@@ -665,6 +668,7 @@ mod broken_empty_removal_tests {
         )
         .unwrap();
         let events = audited(&tempdir);
+        assert_eq!(events[0]["refused"], true);
         assert_eq!(events[0]["processes"]["error"], "process list unavailable");
     }
 }

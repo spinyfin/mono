@@ -141,6 +141,7 @@ pub(super) fn ensure_no_live_processes_or(
 pub(super) fn inspect_workspace_processes(table: &dyn WorkspaceProcessTable, workspace_path: &Path) -> ReapReport {
     match workspace_procs::scan(table, &Scope::for_workspace(workspace_path)) {
         Ok(scan) => ReapReport {
+            error: scan.verification_error(),
             survivors: scan.owned,
             spared: scan.spared,
             passes: 1,
@@ -176,6 +177,7 @@ impl<'a> ProcessSnapshot<'a> {
             Ok(processes) => {
                 match workspace_procs::scan_processes(self.table, processes, &Scope::for_workspace(workspace_path)) {
                     Ok(scan) => ReapReport {
+                        error: scan.verification_error(),
                         survivors: scan.owned,
                         spared: scan.spared,
                         passes: 1,
@@ -445,6 +447,28 @@ mod verification_tests {
         assert!(snapshot.inspect(Path::new("/pool/c")).is_clean());
         assert!(table.signals().is_empty());
     }
+    #[test]
+    fn unknown_cwd_preserves_named_occupancy_and_only_blocks_removal() {
+        let table = StaticProcessTable::new(
+            vec![
+                fake_process(40, 1, "holder", Some("/pool/a")),
+                fake_process(50, 1, "unreadable", None),
+            ],
+            900,
+        );
+        let snapshot = ProcessSnapshot::capture(&table);
+        let occupied = snapshot.inspect(Path::new("/pool/a"));
+        assert!(is_occupied(&occupied));
+        assert_eq!(occupied.survivor_summary(), "40 (holder)");
+        let free = snapshot.inspect(Path::new("/pool/b"));
+        assert!(!is_occupied(&free));
+        assert!(free.error.as_deref().unwrap().contains("50"));
+        assert!(table.signals().is_empty());
+        let refusal = ensure_no_live_processes(&table, "b", Path::new("/pool/b")).unwrap_err();
+        assert!(matches!(refusal.error, CubeError::WorkspaceUnverified { .. }));
+        assert!(table.signals().is_empty());
+    }
+
     #[test]
     fn an_unreadable_table_is_reported_but_is_not_occupancy() {
         let table = failing(0);

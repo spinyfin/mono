@@ -1164,3 +1164,50 @@ fn expired_live_holder_is_quarantined_without_signals_or_reset() {
     assert_eq!(quarantine["processes"]["survivors"][0]["pid"], holder.0.id());
     assert!(quarantine["processes"]["killed"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn trim_never_signals_a_workspace_claimed_during_the_probe() {
+    use crate::command_runner::{CommandInvocation, CommandRunner};
+    use workspace_procs_testing::{StaticProcessTable, fake_process};
+    struct ClaimDuringProbe<'a> {
+        inner: FakeRunner,
+        database: &'a Path,
+        claimed: std::cell::Cell<bool>,
+    }
+    impl CommandRunner for ClaimDuringProbe<'_> {
+        fn run(&self, invocation: &CommandInvocation) -> Result<String, CubeError> {
+            if !self.claimed.replace(true) {
+                let mut store = Store::open_at(self.database).unwrap();
+                let lock_path = crate::app::util::repo_lock_path("mono", Some(self.database)).unwrap();
+                let _lock = crate::lock::RepoLock::acquire(&lock_path).unwrap();
+                assert!(
+                    store
+                        .claim_specific_workspace("mono", "mono-agent-001", "worker", "work", "lease-race", NOW, None)
+                        .unwrap()
+                        .is_some()
+                );
+            }
+            self.inner.run(invocation)
+        }
+    }
+    let _config = ConfigGuard::new("[pool]\nmax-free-workspaces = 1\n");
+    let (tempdir, database) = with_database_path();
+    let (store, root) = seed_pool(&tempdir, &database, 2, None);
+    set_last_activity(&database, "mono-agent-001", NOW - 1000);
+    set_last_activity(&database, "mono-agent-002", NOW);
+    let ws = root.join("mono-agent-001");
+    let mut script = trim_probe_reusable(&ws);
+    script.extend(trim_probe_holds_work(&root.join("mono-agent-002")));
+    let runner = ClaimDuringProbe {
+        inner: FakeRunner::new(script),
+        database: &database,
+        claimed: std::cell::Cell::new(false),
+    };
+    let canonical = std::fs::canonicalize(&ws).unwrap();
+    let table = StaticProcessTable::new(vec![fake_process(40, 1, "worker", canonical.to_str())], 900);
+    let report = trim_free_workspaces_to_mark(&runner, &table, &store, Some(&database), NOW, None);
+    runner.inner.assert_exhausted();
+    assert_eq!(report.workspaces_removed, 0);
+    assert!(table.signals().is_empty());
+    assert!(ws.exists());
+}

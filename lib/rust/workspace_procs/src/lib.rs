@@ -112,14 +112,20 @@ pub struct SparedProcess {
 pub struct Scan {
     pub owned: Vec<OwnedProcess>,
     pub spared: Vec<SparedProcess>,
+    /// Live processes whose working directory could not be inspected.
+    pub unknown_cwd: Vec<i32>,
     /// The directories the working-directory rule matched against after
     /// canonicalisation and Bazel output-base discovery.
     pub paths: Vec<PathBuf>,
 }
 
 impl Scan {
+    pub fn verification_error(&self) -> Option<String> {
+        (!self.unknown_cwd.is_empty()).then(|| format!("unknown working directory for pids {:?}", self.unknown_cwd))
+    }
+
     pub fn is_clean(&self) -> bool {
-        self.owned.is_empty()
+        self.owned.is_empty() && self.unknown_cwd.is_empty()
     }
 }
 
@@ -264,7 +270,13 @@ pub fn scan_processes(table: &dyn WorkspaceProcessTable, processes: &[LiveProces
     }
     owned.sort_by_key(|o| o.process.pid);
     spared.sort_by_key(|s| s.process.pid);
-    Ok(Scan { owned, spared, paths })
+    let unknown_cwd = processes.iter().filter(|p| p.cwd.is_none()).map(|p| p.pid).collect();
+    Ok(Scan {
+        owned,
+        spared,
+        unknown_cwd,
+        paths,
+    })
 }
 
 /// Deliver `signal` to each of `owned`, skipping any whose pid now belongs to
@@ -321,6 +333,7 @@ pub fn reap(table: &dyn WorkspaceProcessTable, scope: &Scope, grace: Duration) -
     let first = scan(table, scope)?;
     let mut report = ReapReport {
         passes: 1,
+        error: first.verification_error(),
         ..ReapReport::default()
     };
     if first.owned.is_empty() {
@@ -363,6 +376,7 @@ pub fn reap(table: &dyn WorkspaceProcessTable, scope: &Scope, grace: Duration) -
         }
     };
     report.passes = 3;
+    report.error = third.verification_error();
     report.survivors = third.owned;
     report.spared = third.spared;
     Ok(report)

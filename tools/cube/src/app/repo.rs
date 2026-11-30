@@ -354,6 +354,7 @@ pub(super) fn purge_workspace_trees(
                 repo = repo,
                 workspace_id = workspace_id,
                 phase = "remove",
+                refused = !removal_allowed,
                 processes = sweep_json(&sweep),
             );
         }

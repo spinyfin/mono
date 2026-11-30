@@ -222,6 +222,7 @@ fn audit_retention_reap(database_path: Option<&Path>, record: &WorkspaceRecord, 
         repo = record.repo,
         workspace_id = record.workspace_id,
         phase = "retention",
+        refused = !sweep.is_clean(),
         processes = crate::app::process_guard::sweep_json(sweep),
     );
 }
@@ -821,6 +822,18 @@ pub(super) fn gc_aged_unhealthy_workspaces(
             continue;
         }
 
+        // Keep the lease lock through verification and reset: a Free row alone
+        // is not a reservation, including for allow-dirty claims.
+        let Ok(lock_path) = crate::app::util::repo_lock_path(&record.repo, database_path) else {
+            continue;
+        };
+        let Ok(_lock) = crate::lock::RepoLock::acquire(&lock_path) else {
+            continue;
+        };
+        // Leave enough time for both grace and kill-settle before signalling.
+        if deadline.is_some_and(|d| d.saturating_duration_since(Instant::now()) < Duration::from_secs(4)) {
+            break;
+        }
         // Re-check state: skip if the workspace was claimed between the list
         // and this point.
         let current_state = store
