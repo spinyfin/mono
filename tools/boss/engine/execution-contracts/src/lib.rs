@@ -1330,6 +1330,8 @@ pub enum DispatchAdmission {
     /// when [`DispatchPauseOrigin::Operator`] still holds; a breaker pause
     /// refuses it exactly as it would an ordinary [`Self::Queued`] row.
     PauseBypassOverride,
+    /// A board launch confirmed for exactly this operator-pause episode.
+    BoardPauseOverride { since_epoch_s: u64 },
     /// The row's work item is at the human-only `critical` priority
     /// (`work/critical_priority.rs`). `drain_ready_queue` keyed the row
     /// off `WorkDb::list_critical_ready_execution_ids` and skipped both
@@ -1350,6 +1352,7 @@ impl DispatchAdmission {
             DispatchAdmission::Queued => "queued",
             DispatchAdmission::OperatorForced => "operator_forced",
             DispatchAdmission::BreakerRecoveryProbe => "breaker_recovery_probe",
+            DispatchAdmission::BoardPauseOverride { .. } => "board_pause_override",
             DispatchAdmission::PauseBypassOverride => "pause_bypass_override",
             DispatchAdmission::Critical => "critical",
         }

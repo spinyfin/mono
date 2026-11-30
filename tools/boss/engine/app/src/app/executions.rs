@@ -223,11 +223,13 @@ pub(super) async fn handle_request_execution(ctx: Dispatch, req: FrontendRequest
     }
 }
 
-/// Read-only: `EvaluateDispatchAdmission`. See
-/// `ExecutionCoordinator::evaluate_dispatch_admission` — the same
-/// function `handle_request_execution`'s `bypass_dispatch_pause` path
-/// consults, so this preview can never promise something the mutating
-/// request doesn't also honor.
+/// Read-only: `EvaluateDispatchAdmission`. Calls
+/// `ExecutionCoordinator::evaluate_board_dispatch_admission` — the board
+/// variant (without `focus_mode` or `interactive_concurrency_cap` blockers)
+/// that `launch_from_board_move` consults, so the app's confirmation preview
+/// matches what a confirmed board drag honors. CLI `bossctl work start --force`
+/// consults `evaluate_dispatch_admission` directly via
+/// `dispatch_with_pause_bypass`.
 pub(super) async fn handle_evaluate_dispatch_admission(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         server_state,
@@ -247,7 +249,7 @@ pub(super) async fn handle_evaluate_dispatch_admission(ctx: Dispatch, req: Front
     };
     match server_state
         .execution_coordinator
-        .evaluate_dispatch_admission(&work_item_id)
+        .evaluate_board_dispatch_admission(&work_item_id)
         .await
     {
         Ok(admission) => {

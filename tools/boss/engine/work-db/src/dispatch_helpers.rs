@@ -1728,17 +1728,18 @@ pub(crate) fn request_execution_in_tx_as_actor<F: FnOnce(&str) -> bool>(
     // One operation for this request: stale-governing abandonment, status
     // clears, and flag writes share an `operation_id`.
     let operation = crate::task_status_audit::begin_operation_on(conn)?;
-    let execution = request_execution_in_tx_body(pending, conn, input, is_live, actor)?;
+    let execution = request_execution_in_tx_body(pending, conn, input, is_live, actor, false)?;
     operation.end()?;
     Ok(execution)
 }
 
-fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
+pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
     pending: &mut PendingEvents,
     conn: &Connection,
     input: RequestExecutionInput,
     is_live: F,
     actor: &str,
+    defer_start_effects: bool,
 ) -> Result<WorkExecution> {
     super::local_worker_quarantine_store::ensure_work_item_not_quarantined_in(conn, &input.work_item_id)?;
     let RequestExecutionInput {
@@ -1797,7 +1798,7 @@ fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
     // more restrictive — than an ordinary start on the status axis; only
     // the dispatch pause is allowed to differ. `in_review` is
     // deliberately not covered here — see `status_ineligibility`'s doc.
-    if work_item_id.starts_with("task_") {
+    if !defer_start_effects && work_item_id.starts_with("task_") {
         let row: Option<(String, Option<String>, i64)> = conn
             .query_row(
                 "SELECT status, archived_reason, deleted_at IS NOT NULL FROM tasks WHERE id = ?1",
@@ -1868,7 +1869,7 @@ fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
     // subsequent update, so the cascade skipped it), clear the block here
     // so start_execution_run can advance kanban status to `active`.
     // Only applies to task_ ids; projects don't carry blocked_reason.
-    if work_item_id.starts_with("task_") {
+    if !defer_start_effects && work_item_id.starts_with("task_") {
         let now = now_string();
         let rows_cleared = crate::task_status_audit::execute(
             conn,
@@ -2065,7 +2066,7 @@ fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
     // Keep the owner's launch intent for the lifetime of this item, including
     // review and repair work after its implementation execution completes.
     // This write shares the request transaction, so refusals roll it back.
-    if force {
+    if force && !defer_start_effects {
         super::dispatch_focus::record_explicit_launch_on(conn, &work_item_id)?;
     }
 
@@ -2203,12 +2204,13 @@ fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
                 // For the drag-to-Doing path the task is already `active`
                 // (the UI set it before firing RequestExecution), so the
                 // WHERE guard is a no-op.
-                let now = now_string();
-                let rows_cleared = crate::task_status_audit::execute(
-                    conn,
-                    "explicit_start_ci_failure_clear",
-                    actor,
-                    "UPDATE tasks
+                if !defer_start_effects {
+                    let now = now_string();
+                    let rows_cleared = crate::task_status_audit::execute(
+                        conn,
+                        "explicit_start_ci_failure_clear",
+                        actor,
+                        "UPDATE tasks
                      SET status             = 'todo',
                          blocked_reason     = NULL,
                          blocked_attempt_id = NULL,
@@ -2218,27 +2220,28 @@ fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
                        AND deleted_at       IS NULL
                        AND status           = 'blocked'
                        AND blocked_reason   IN ('ci_failure', 'ci_failure_exhausted')",
-                    params![work_item_id, now, actor],
-                )?;
-                if rows_cleared > 0 {
-                    // Clear matching task_blocked_signals rows and insert a
-                    // ci_failure_suppression so the CI watch does not
-                    // immediately re-flip the task before the worker pushes
-                    // a fix. Mirrors what update_work_item_as_actor does when
-                    // a human drags the card out of the Blocked column.
-                    conn.execute(
-                        "UPDATE task_blocked_signals
+                        params![work_item_id, now, actor],
+                    )?;
+                    if rows_cleared > 0 {
+                        // Clear matching task_blocked_signals rows and insert a
+                        // ci_failure_suppression so the CI watch does not
+                        // immediately re-flip the task before the worker pushes
+                        // a fix. Mirrors what update_work_item_as_actor does when
+                        // a human drags the card out of the Blocked column.
+                        conn.execute(
+                            "UPDATE task_blocked_signals
                          SET cleared_at = ?2
                          WHERE work_item_id = ?1
                            AND reason IN ('ci_failure', 'ci_failure_exhausted')
                            AND cleared_at IS NULL",
-                        params![work_item_id, now],
-                    )?;
-                    record_ci_failure_suppression_in_tx(conn, &work_item_id, &now)?;
-                    tracing::info!(
-                        work_item_id = %work_item_id,
-                        "RequestExecution: cleared ci_failure block for bossctl retry path",
-                    );
+                            params![work_item_id, now],
+                        )?;
+                        record_ci_failure_suppression_in_tx(conn, &work_item_id, &now)?;
+                        tracing::info!(
+                            work_item_id = %work_item_id,
+                            "RequestExecution: cleared ci_failure block for bossctl retry path",
+                        );
+                    }
                 }
                 // Re-queue: move the stale cube_workspace_id into
                 // preferred_workspace_id so the dispatcher can attempt to

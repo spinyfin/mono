@@ -1,13 +1,16 @@
 //! The pause-only forced-dispatch override: the read-only admission
-//! evaluator (`EvaluateDispatchAdmission`) and the mutating orchestration
-//! both `bossctl work start --force` and a confirmed macOS drag-to-Doing
-//! drive through `RequestExecutionInput::bypass_dispatch_pause`. See
+//! evaluators (`evaluate_dispatch_admission` for CLI,
+//! `evaluate_board_dispatch_admission` for the board preview/confirmed drag)
+//! and the mutating CLI orchestration (`dispatch_with_pause_bypass`).
+//! Confirmed macOS drag-to-Doing moves go through
+//! [`ExecutionCoordinator::launch_from_board_move`] using
+//! [`ExecutionCoordinator::evaluate_board_dispatch_admission`]. See
 //! `docs/designs/operator-forced-dispatch-while-dispatch-is-paused.md`.
 //!
 //! [`ExecutionCoordinator::evaluate_dispatch_admission`] is the ONE
-//! reason-producing function: both the read-only preview RPC and
+//! reason-producing function: both the board variant and
 //! [`ExecutionCoordinator::dispatch_with_pause_bypass`]'s mutating refusal
-//! path call it, so a confirmation the app renders can never promise
+//! path build on it, so a confirmation the app renders can never promise
 //! something the mutating request doesn't also honor.
 
 use std::collections::HashSet;
@@ -240,6 +243,19 @@ impl ExecutionCoordinator {
             .pause(pause)
             .blockers(blockers)
             .build())
+    }
+
+    /// Preview a board launch, which bypasses focus and the interactive cap.
+    pub async fn evaluate_board_dispatch_admission(&self, work_item_id: &str) -> Result<DispatchAdmission> {
+        let mut admission = self.evaluate_dispatch_admission(work_item_id).await?;
+        admission.blockers.retain(|blocker| {
+            !matches!(
+                blocker.code.as_str(),
+                ADMISSION_BLOCKER_FOCUS_MODE | ADMISSION_BLOCKER_INTERACTIVE_CONCURRENCY_CAP
+            )
+        });
+        admission.would_dispatch = !Self::has_hard_blocker(&admission.blockers) && !admission.pause.active;
+        Ok(admission)
     }
 
     fn has_hard_blocker(blockers: &[DispatchAdmissionBlocker]) -> bool {
@@ -493,7 +509,7 @@ impl ExecutionCoordinator {
     /// reservation table lock is held across DB calls elsewhere, so it must
     /// never block: a busy lock reads as "starting" (fail safe toward not
     /// abandoning the run).
-    fn starting_worker_nonblocking(&self, execution_id: &str) -> bool {
+    pub(super) fn starting_worker_nonblocking(&self, execution_id: &str) -> bool {
         self.inflight_dispatches
             .try_is_execution_dispatching(execution_id)
             .unwrap_or(true)

@@ -837,7 +837,7 @@ pub(super) async fn handle_move_work_item_on_board(ctx: Dispatch, req: FrontendR
                 let admission = match ctx
                     .server_state
                     .execution_coordinator
-                    .evaluate_dispatch_admission(&id)
+                    .evaluate_board_dispatch_admission(&id)
                     .await
                 {
                     Ok(admission) => admission,
@@ -896,10 +896,9 @@ fn board_row_for_id(work_db: &WorkDb, id: &str) -> Result<BoardRow> {
 /// [`handle_move_work_item_on_board`] (a drag whose meaning the engine just
 /// resolved).
 ///
-/// `pub(super)` so unit tests can drive the pause-bypass re-check refusal
-/// arm directly (the board-handler pre-check normally refuses before the
-/// status patch, so the in-request TOCTOU revert is unreachable over pure
-/// RPC without a concurrent mutation race).
+/// `pub(super)` so unit tests can drive `apply_work_item_patch_from` directly
+/// (skipping `handle_move_work_item_on_board`'s pre-check to exercise
+/// `launch_from_board_move`'s authoritative pause-generation re-check).
 pub(super) async fn apply_work_item_patch(
     ctx: Dispatch,
     id: String,
@@ -1081,6 +1080,80 @@ pub(super) async fn apply_work_item_patch_from(
                 return;
             }
         };
+        // Admit before changing status: that write withdraws open questions and
+        // clears CI holds, which a refused drag must leave untouched.
+        let board_launch = if board_gesture && intends_active_transition && !is_human_driven {
+            if let Err(err) = work_db.precheck_board_task_patch(&id, patch.clone(), actor) {
+                let refusal = BoardRefusal::from_update_error(&work_db, &id, &err);
+                send_refusal(&sink, &request_id, true, &id, refusal);
+                return;
+            }
+            let start_basis = resolve_write_basis(
+                &server_state,
+                peer_pid,
+                &session_id,
+                &request_id,
+                "board_drop:request_execution",
+            )
+            .await;
+            let input = RequestExecutionInput::builder()
+                .work_item_id(id.clone())
+                .explicit_start(true)
+                .bypass_dispatch_pause(pause_bypass.is_some())
+                .entry_point(DispatchAdmissionEntryPoint::AppDrag)
+                .maybe_observed_pause_since_epoch_s(pause_bypass.and_then(|b| b.observed_pause_since_epoch_s))
+                .audit_actor(actor)
+                .audit_basis(start_basis)
+                .build();
+            match server_state
+                .execution_coordinator
+                .launch_from_board_move(input, server_state.live_worker_states.clone())
+                .await
+            {
+                Ok(outcome) => Some(outcome),
+                Err(err) => {
+                    server_state
+                        .dispatch_events
+                        .emit(
+                            boss_dispatch_events::DispatchEvent::new(
+                                boss_dispatch_events::Stage::StatusTransition,
+                                boss_dispatch_events::Outcome::Skipped,
+                                &id,
+                            )
+                            .with_work_item(&id)
+                            .with_details(serde_json::json!({
+                                "from_status": previous_task_status,
+                                "to_status": previous_task_status,
+                                "did_dispatch": false,
+                                "reason_if_skipped": format!("{err:#}"),
+                                "dispatched_execution_id": null,
+                                "status_reverted": false,
+                                "dispatch_pause_hold": null,
+                            })),
+                        )
+                        .await;
+
+                    let refusal = board_dispatch_refusal(
+                        &server_state,
+                        &work_db,
+                        &id,
+                        &err,
+                        if pause_bypass.is_some() {
+                            BoardRefusalCode::PauseOverrideRefused
+                        } else {
+                            BoardRefusalCode::DispatchRefused
+                        },
+                        previous_task_status.clone(),
+                        true,
+                    )
+                    .await;
+                    send_refusal(&sink, &request_id, true, &id, refusal);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         // An un-park reports the rows it released, so the reconciliation
         // sequence's background steps can be scheduled from them below.
         let unparking = patch.parked == Some(false);
@@ -1099,14 +1172,9 @@ pub(super) async fn apply_work_item_patch_from(
                 // Dispatch refusals roll back the move and return the engine reason.
                 let mut dispatch_failure: Option<(anyhow::Error, BoardRefusalCode)> = None;
                 let mut dispatch_failure_response: Option<BoardRefusal> = None;
-                // Set only inside the pause-bypass arm's genuine claim branch
-                // (`dispatch_with_pause_bypass` actually claimed a `ready` row
-                // past an active pause). Distinct from `consented_override`
-                // (which only records that a bypass was *requested*): a
-                // bypass request that hit the "pause already lifted" ordinary
-                // path, or reused an already-live execution, never claimed
-                // anything past a pause, so `dispatch_pause_hold` must still
-                // be free to report a genuinely held row for those cases.
+                // Set when a confirmed pause-overriding board launch actually
+                // claimed a worker past an active pause: nothing is left queued
+                // for `dispatch_pause_hold` to report.
                 let mut claimed_past_pause = false;
                 // Set when this request claimed a worker for the item through
                 // the board launch below: nothing is left queued for a pause
@@ -1179,22 +1247,17 @@ pub(super) async fn apply_work_item_patch_from(
                 // up with `RequestExecution`: an `autostart=false` item
                 // parked in `todo` has no execution at all until then, and
                 // a status flip with no start leaves an `active` card with
-                // no worker. Three ways in, each with its own arm below:
+                // no worker. Two ways in, each with its own arm below:
                 //
-                // - A card moved to Doing on the board is the owner's
-                //   explicit start. It launches now through
+                // - A card moved to Doing on the board (with or without a
+                //   confirmed pause override) is the owner's explicit start.
+                //   It is admitted before the status write through
                 //   `launch_from_board_move`, as `bossctl agents launch`
                 //   does: past the focus set and the interactive cap, with
-                //   the launch recorded on the item. A real refusal (a
-                //   pause, a pool at its hard cap) reverts the move and is
-                //   answered with its reason.
-                // - The same move confirmed through the paused-dispatch
-                //   dialog is the pause-only override
-                //   (`dispatch_with_pause_bypass`). It is not gated on
-                //   `work_item_needs_dispatch`, which is false for the
-                //   `ready` row the pause is holding: the coordinator
-                //   reuses that row and returns early if the execution is
-                //   already live.
+                //   the launch recorded on the item. Any refusal (a pause,
+                //   a stale pause generation, a pool at its hard cap, or a
+                //   failed runtime preflight) returns before the status write
+                //   and leaves the card untouched.
                 // - Any other `UpdateWorkItem` that sets `active` (the
                 //   CLI, an agent) is an ordinary start: it queues a
                 //   `ready` execution and kicks the scheduler, and only
@@ -1231,96 +1294,11 @@ pub(super) async fn apply_work_item_patch_from(
                                     .to_owned(),
                             ),
                         )
-                    } else if let Some(bypass) = pause_bypass {
-                        // Do not gate this arm on `needs_dispatch`. A held
-                        // `ready` row is non-terminal, so that helper is
-                        // false — and `dispatch_with_pause_bypass` already
-                        // reuses it. Pre-checked in
-                        // `handle_move_work_item_on_board` before this
-                        // patch ever applied — this is the authoritative
-                        // re-check per the design's pause-generation race
-                        // handling, using the same
-                        // `RequestExecutionInput::bypass_dispatch_pause`
-                        // seam `bossctl work start --force` drives.
-                        let coordinator = server_state.execution_coordinator.clone();
-                        let live_states = server_state.live_worker_states.clone();
-                        let dispatch_input = RequestExecutionInput::builder()
-                            .work_item_id(work_item_id_for_event.clone())
-                            .bypass_dispatch_pause(true)
-                            .explicit_start(true)
-                            .entry_point(DispatchAdmissionEntryPoint::AppDrag)
-                            .maybe_observed_pause_since_epoch_s(bypass.observed_pause_since_epoch_s)
-                            .audit_actor(actor)
-                            .audit_basis(start_basis.clone())
-                            .build();
-                        match coordinator
-                            .dispatch_with_pause_bypass(dispatch_input, live_states)
-                            .await
-                        {
-                            Ok(outcome) if outcome.claimed => {
-                                claimed_past_pause = outcome.bypassed_active_pause;
-                                (Some(outcome.execution.id), true, None)
-                            }
-                            Ok(outcome) => {
-                                // Idempotent path: an already-live execution owns the
-                                // dispatch slot — this request did not claim or
-                                // dispatch anything, so it must not report a
-                                // dispatch it did not perform.
-                                let reason = format!(
-                                    "an execution already owns the dispatch slot for this work item \
-                                     (id={}, status={:?}); pause-bypass request reused it without \
-                                     dispatching",
-                                    outcome.execution.id, outcome.execution.status
-                                );
-                                (Some(outcome.execution.id), false, Some(reason))
-                            }
-                            Err(err) => {
-                                let reason = format!("{err:#}");
-                                dispatch_failure = Some((err, BoardRefusalCode::PauseOverrideRefused));
-                                (None, false, Some(reason))
-                            }
-                        }
-                    } else if board_gesture {
-                        // A card moved to Doing is the owner's explicit start,
-                        // so it launches the way `bossctl agents launch` does
-                        // instead of queueing behind the focus set and the
-                        // interactive cap. Not gated on `needs_dispatch`: the
-                        // request decides whether an execution already owns
-                        // the item, and it is the one reader that tells an
-                        // implementation run from the progression run of a
-                        // stuck item. A refusal (a pause, a pool at its hard
-                        // cap) comes back as an error and takes the revert
-                        // path below, so the card never stays in Doing with
-                        // nothing running and nothing said.
-                        let dispatch_input = RequestExecutionInput::builder()
-                            .work_item_id(work_item_id_for_event.clone())
-                            .explicit_start(true)
-                            .audit_actor(actor)
-                            .audit_basis(start_basis.clone())
-                            .build();
-                        match server_state
-                            .execution_coordinator
-                            .launch_from_board_move(dispatch_input, server_state.live_worker_states.clone())
-                            .await
-                        {
-                            Ok(outcome) if outcome.launched => {
-                                launched_now = true;
-                                (Some(outcome.execution.id), true, None)
-                            }
-                            Ok(outcome) => {
-                                let reason = format!(
-                                    "an execution already has a worker, or one being started, for this work item \
-                                     (id={}, status={:?}); nothing was launched",
-                                    outcome.execution.id, outcome.execution.status
-                                );
-                                (Some(outcome.execution.id), false, Some(reason))
-                            }
-                            Err(err) => {
-                                let reason = format!("{err:#}");
-                                dispatch_failure = Some((err, BoardRefusalCode::DispatchRefused));
-                                (None, false, Some(reason))
-                            }
-                        }
+                    } else if let Some(outcome) = board_launch {
+                        launched_now = outcome.launched;
+                        claimed_past_pause = pause_bypass.is_some() && outcome.launched;
+                        let reason = (!outcome.launched).then(|| format!("an execution already owns the dispatch slot for this work item (id={}, status={:?}); nothing was launched", outcome.execution.id, outcome.execution.status));
+                        (Some(outcome.execution.id), outcome.launched, reason)
                     } else if needs_dispatch {
                         let live_states = server_state.live_worker_states.clone();
                         let dispatch_input = RequestExecutionInput::builder()
@@ -1350,14 +1328,10 @@ pub(super) async fn apply_work_item_patch_from(
                             }
                         }
                     } else {
-                        // `pause_bypass` is `None` here: the `else if let
-                        // Some(bypass) = pause_bypass` arm above already
-                        // consumes the `Some` case, so a consented override
-                        // can never fall through to this arm.
-                        // Ordinary (no-bypass) drag: an existing
-                        // non-terminal execution already owns the
-                        // slot. Before this event existed the skip
-                        // was silent.
+                        // Ordinary non-board status update: an existing
+                        // non-terminal execution already owns the slot, so
+                        // nothing is dispatched; the status_transition event
+                        // records why.
                         (
                             None,
                             false,
@@ -1411,9 +1385,9 @@ pub(super) async fn apply_work_item_patch_from(
                     let exec_for_event = dispatched_execution_id
                         .clone()
                         .unwrap_or_else(|| work_item_id_for_event.clone());
-                    // When the pause-bypass re-check refused and we rolled
-                    // the row back, the surviving status is the previous
-                    // one — not `active`. Report that so engine-audit /
+                    // When an ordinary non-board start failed and its status
+                    // was reverted above, the surviving status is the previous
+                    // one, rather than `active`. Report that so engine-audit /
                     // dispatch-diagnosis do not claim a transition that
                     // did not survive the request.
                     let status_reverted = dispatch_failure_response.is_some();
@@ -1450,11 +1424,10 @@ pub(super) async fn apply_work_item_patch_from(
                     // Suppression keys off `claimed_past_pause` — whether
                     // this request actually claimed a row past an active
                     // pause — not `consented_override`, which only records
-                    // that a bypass was requested. A bypass request that hit
-                    // the "pause already lifted" ordinary path, or reused an
-                    // already-live execution, never claimed anything past a
-                    // pause, so a row it left genuinely `ready` and held
-                    // must still get a `dispatch_pause_hold` note.
+                    // that a bypass was requested. Reusing an already-live
+                    // execution does not claim a row past a pause, so any row
+                    // left `ready` and held must still get a
+                    // `dispatch_pause_hold` note.
                     let pause_hold = server_state
                         .execution_coordinator
                         .dispatch_pause()

@@ -878,48 +878,18 @@ impl WorkDb {
         // was minted while it sat in the queue.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut pending = PendingEvents::new();
-        if let Some(execution) = query_execution(&tx, execution_id)?
-            && execution.status == ExecutionStatus::Ready
-            && execution.kind == ExecutionKind::RevisionImplementation
-            && !super::revision_sequencing::queued_behind_conflict_fixes(&tx, &execution.work_item_id)?.is_empty()
-            && let Some(demoted) = update_execution_status(&tx, execution_id, ExecutionStatus::WaitingDependency)?
-        {
-            stage_execution_status_changed(&mut pending, &demoted);
-            commit_and_publish(tx, pending, self.event_bus())?;
-            return Ok(DispatchClaimOutcome::Rejected);
-        }
-        let updated = tx.execute(
-            "UPDATE work_executions SET status = 'claimed' WHERE id = ?1 AND status = 'ready'",
-            [execution_id],
-        )?;
-        if updated > 0 {
-            // Queued executions may predate a driver being set to zero.
-            // An allocation error rolls back the claim instead of spawning
-            // on an excluded driver or leaving a stranded claimed row. The
-            // failed-decision audit is committed without the claim so the
-            // row stays `ready` and still names the launch exclusions.
-            match crate::driver_allocation::dispatch::refresh_execution_driver_decision_conn(&tx, execution_id) {
-                Ok(_) => {}
-                Err(err) if err.downcast_ref::<crate::DriverAllocationRefused>().is_some() => {
-                    tx.execute(
-                        "UPDATE work_executions SET status = 'ready' WHERE id = ?1 AND status = 'claimed'",
-                        [execution_id],
-                    )?;
-                    tx.commit()?;
-                    return Err(err);
-                }
-                Err(err) => return Err(err),
+        let outcome = super::dispatch_claim::claim_execution_in_tx(&tx, &mut pending, execution_id);
+        match outcome {
+            Ok(outcome) => {
+                commit_and_publish(tx, pending, self.event_bus())?;
+                Ok(outcome)
             }
+            Err(err) if err.downcast_ref::<crate::DriverAllocationRefused>().is_some() => {
+                tx.commit()?;
+                Err(err)
+            }
+            Err(err) => Err(err),
         }
-        tx.commit()?;
-        if updated > 0 {
-            return Ok(DispatchClaimOutcome::Won);
-        }
-        let execution = query_execution(&conn, execution_id).require("execution", execution_id)?;
-        Ok(match execution.status {
-            ExecutionStatus::Claimed => DispatchClaimOutcome::AlreadyHeld,
-            _ => DispatchClaimOutcome::Rejected,
-        })
     }
 
     /// Revert `claimed → ready` when a drain path claimed the row and then

@@ -416,6 +416,25 @@ impl WorkDb {
         Ok(item)
     }
 
+    /// Validate a board status patch using the ordinary update rules, without
+    /// publishing events or persisting its question/hold side effects.
+    pub fn precheck_board_task_patch(&self, id: &str, patch: WorkItemPatch, actor: &str) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        self.update_task_in_tx(
+            &tx,
+            &mut PendingEvents::new(),
+            id,
+            patch,
+            crate::task_status_audit::WriteAttribution {
+                actor,
+                provenance: Some("board_launch_validation"),
+            },
+        )?;
+        tx.rollback()?;
+        Ok(())
+    }
+
     /// Apply the ordinary task lifecycle changes atomically with an owner answer.
     pub(crate) fn update_task_in_tx(
         &self,

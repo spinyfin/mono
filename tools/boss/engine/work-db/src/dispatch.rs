@@ -1,6 +1,46 @@
 use super::dispatch_admission::{delivered_or_completed, work_item_is_deliberately_parked};
 use super::*;
 
+/// How to undo a durable claim or newly created row from
+/// [`WorkDb::prepare_board_execution`] if board admission is subsequently
+/// refused.
+#[derive(Debug, Clone)]
+pub enum BoardExecutionRollback {
+    /// A newly created execution row that we hold `claimed`: cancel directly
+    /// while still `claimed`.
+    CancelNew,
+    /// A newly created execution row whose initial claim was rejected (for
+    /// example reparked to `waiting_dependency`): cancel if still never-started
+    /// and not `claimed` by another dispatch.
+    CancelUnclaimedNew,
+    /// A pre-existing `ready` row: release `claimed -> ready`.
+    ReleaseToReady,
+    /// A pre-existing `waiting_dependency` row promoted during preparation:
+    /// restore directly `claimed -> waiting_dependency`.
+    RestoreWaitingDependency,
+    /// A pre-existing stale `ci_remediation` row requeued in place during
+    /// preparation: restore its prior status and workspace fields directly
+    /// while still `claimed`.
+    RestoreStaleCiRemediation {
+        status: ExecutionStatus,
+        cube_lease_id: Option<String>,
+        cube_workspace_id: Option<String>,
+        workspace_path: Option<String>,
+        preferred_workspace_id: Option<String>,
+        finished_at: Option<String>,
+    },
+}
+
+/// Prepared board execution and its durable admission result. Allocation refusals
+/// retain their decision audit and row so the coordinator can report the failure.
+#[derive(Debug)]
+pub struct BoardExecutionPreparation {
+    pub execution: WorkExecution,
+    pub claimed: bool,
+    pub allocation_refusal: Option<DriverAllocationRefused>,
+    pub rollback: Option<BoardExecutionRollback>,
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Returns or creates a ready execution for `work_item_id`, applying any
@@ -69,6 +109,205 @@ impl WorkDb {
         let execution = request_execution_in_tx_with_live_check(&mut pending, &tx, input, is_live)?;
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(execution)
+    }
+
+    /// Prepare a board launch without acknowledging questions or clearing holds.
+    /// The durable claim prevents the drain from racing the subsequent admission.
+    pub fn prepare_board_execution<F: FnOnce(&str) -> bool>(
+        &self,
+        mut input: RequestExecutionInput,
+        is_live: F,
+    ) -> Result<BoardExecutionPreparation> {
+        let mut conn = self.connect()?;
+        if let Some(resolved) = resolve_friendly_work_item_id(&conn, &input.work_item_id)? {
+            input.work_item_id = resolved;
+        }
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut pending = PendingEvents::new();
+        let actor = input
+            .audit_actor
+            .clone()
+            .unwrap_or_else(|| boss_protocol::LAST_STATUS_ACTOR_ENGINE.to_owned());
+        let operation = crate::task_status_audit::begin_operation_on(&tx)?;
+        let prior_governing = query_live_execution_for_work_item(&tx, &input.work_item_id)?
+            .or(query_latest_execution_for_work_item(&tx, &input.work_item_id)?);
+        let execution = request_execution_in_tx_body(&mut pending, &tx, input, is_live, &actor, true)?;
+        let mut allocation_refusal = None;
+        let claimed = if execution.status == ExecutionStatus::Ready {
+            match super::dispatch_claim::claim_execution_in_tx(&tx, &mut pending, &execution.id) {
+                Ok(DispatchClaimOutcome::Won) => true,
+                Ok(_) => false,
+                Err(err) => {
+                    let Some(refusal) = err.downcast_ref::<DriverAllocationRefused>() else {
+                        return Err(err);
+                    };
+                    allocation_refusal = Some(refusal.clone());
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        let is_new = prior_governing.as_ref().map(|prior| prior.id.as_str()) != Some(execution.id.as_str());
+        let rollback = if claimed {
+            match prior_governing {
+                Some(prior) if prior.id == execution.id => match prior.status {
+                    ExecutionStatus::WaitingDependency => Some(BoardExecutionRollback::RestoreWaitingDependency),
+                    ExecutionStatus::Ready => Some(BoardExecutionRollback::ReleaseToReady),
+                    status if prior.kind == ExecutionKind::CiRemediation && !status.is_pre_run() => {
+                        Some(BoardExecutionRollback::RestoreStaleCiRemediation {
+                            status,
+                            cube_lease_id: prior.cube_lease_id,
+                            cube_workspace_id: prior.cube_workspace_id,
+                            workspace_path: prior.workspace_path,
+                            preferred_workspace_id: prior.preferred_workspace_id,
+                            finished_at: prior.finished_at,
+                        })
+                    }
+                    _ => Some(BoardExecutionRollback::ReleaseToReady),
+                },
+                _ => Some(BoardExecutionRollback::CancelNew),
+            }
+        } else if is_new && allocation_refusal.is_none() {
+            Some(BoardExecutionRollback::CancelUnclaimedNew)
+        } else {
+            None
+        };
+        let execution = query_execution(&tx, &execution.id).require("execution", &execution.id)?;
+        operation.end()?;
+        commit_and_publish(tx, pending, &self.event_bus)?;
+        Ok(BoardExecutionPreparation {
+            execution,
+            claimed,
+            allocation_refusal,
+            rollback,
+        })
+    }
+
+    /// Atomically undo a board launch's durable claim and preparation effects
+    /// while the execution is still `claimed`, without passing through `ready`
+    /// for cancelled or restored rows so a concurrent drain cannot steal them.
+    pub fn rollback_board_execution(
+        &self,
+        execution_id: &str,
+        rollback: BoardExecutionRollback,
+        cancel_reason: &str,
+    ) -> Result<bool> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(existing) = query_execution(&tx, execution_id)? else {
+            return Ok(false);
+        };
+        if matches!(rollback, BoardExecutionRollback::CancelUnclaimedNew) {
+            if existing.status.is_terminal() || existing.status == ExecutionStatus::Claimed {
+                return Ok(false);
+            }
+        } else if existing.status != ExecutionStatus::Claimed {
+            return Ok(false);
+        }
+        let mut pending = PendingEvents::new();
+        match rollback {
+            BoardExecutionRollback::CancelNew | BoardExecutionRollback::CancelUnclaimedNew => {
+                executions_runs::cancel_execution_in_tx(
+                    &tx,
+                    &mut pending,
+                    execution_id,
+                    CancelExecutionOpts {
+                        reason: Some(cancel_reason.to_owned()),
+                        queued_only: true,
+                        record_failure_reason: false,
+                    },
+                )?;
+            }
+            BoardExecutionRollback::ReleaseToReady => {
+                tx.execute(
+                    "UPDATE work_executions SET status = 'ready',
+                         dispatch_wait_reason = CASE WHEN dispatch_wait_reason IN
+                             ('dispatching', 'leasing_workspace', 'preparing_workspace') THEN NULL ELSE dispatch_wait_reason END,
+                         dispatch_wait_since = CASE WHEN dispatch_wait_reason IN
+                             ('dispatching', 'leasing_workspace', 'preparing_workspace') THEN NULL ELSE dispatch_wait_since END
+                     WHERE id = ?1 AND status = 'claimed'",
+                    [execution_id],
+                )?;
+            }
+            BoardExecutionRollback::RestoreWaitingDependency => {
+                tx.execute(
+                    "UPDATE work_executions
+                     SET status = 'waiting_dependency',
+                         dispatch_wait_reason = NULL,
+                         dispatch_wait_since = NULL
+                     WHERE id = ?1 AND status = 'claimed'",
+                    [execution_id],
+                )?;
+                if let Some(restored) = query_execution(&tx, execution_id)? {
+                    stage_execution_status_changed(&mut pending, &restored);
+                }
+            }
+            BoardExecutionRollback::RestoreStaleCiRemediation {
+                status,
+                cube_lease_id,
+                cube_workspace_id,
+                workspace_path,
+                preferred_workspace_id,
+                finished_at,
+            } => {
+                tx.execute(
+                    "UPDATE work_executions
+                     SET status                 = ?2,
+                         cube_lease_id          = ?3,
+                         cube_workspace_id      = ?4,
+                         workspace_path         = ?5,
+                         preferred_workspace_id = ?6,
+                         finished_at            = ?7,
+                         dispatch_wait_reason   = NULL,
+                         dispatch_wait_since    = NULL
+                     WHERE id = ?1 AND status = 'claimed'",
+                    params![
+                        execution_id,
+                        status.as_str(),
+                        cube_lease_id,
+                        cube_workspace_id,
+                        workspace_path,
+                        preferred_workspace_id,
+                        finished_at,
+                    ],
+                )?;
+                if let Some(restored) = query_execution(&tx, execution_id)? {
+                    stage_execution_status_changed(&mut pending, &restored);
+                }
+            }
+        }
+        commit_and_publish(tx, pending, &self.event_bus)?;
+        Ok(true)
+    }
+
+    /// Commit the accepted move and explicit-start effects together with launch
+    /// intent. A failed validation or intent write rolls every effect back.
+    pub fn commit_board_launch(&self, input: RequestExecutionInput, execution_id: &str) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut pending = PendingEvents::new();
+        let actor = input
+            .audit_actor
+            .as_deref()
+            .unwrap_or(boss_protocol::LAST_STATUS_ACTOR_ENGINE);
+        self.update_task_in_tx(
+            &tx,
+            &mut pending,
+            &input.work_item_id,
+            WorkItemPatch::builder().status("active").build(),
+            crate::task_status_audit::WriteAttribution {
+                actor,
+                provenance: input.audit_basis.as_deref(),
+            },
+        )?;
+        let execution = request_execution_in_tx_with_live_check(&mut pending, &tx, input, |_| true)?;
+        anyhow::ensure!(
+            execution.id == execution_id,
+            "board launch execution changed during admission"
+        );
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(())
     }
 
     /// Re-fire the automated review pipeline for `work_item_id`'s

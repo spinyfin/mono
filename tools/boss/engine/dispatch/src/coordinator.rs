@@ -912,6 +912,11 @@ pub struct ExecutionCoordinator {
     #[cfg(any(test, feature = "test-support"))]
     #[builder(default)]
     heartbeat_beats: AtomicU64,
+    /// Consumed by the next claimed-status lookup in a forced-dispatch wait.
+    /// Tests inject a read failure while the row is still `claimed`.
+    #[cfg(any(test, feature = "test-support"))]
+    #[builder(skip = Default::default())]
+    forced_execution_lookup_error: std::sync::Mutex<Option<String>>,
 }
 
 mod allocation_refusal;
