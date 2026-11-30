@@ -336,17 +336,18 @@ impl ServerState {
         })
     }
 
-    /// Push a fresh engine-health snapshot whenever a pre-start
-    /// spawn-failure streak alert is raised, updated or resolved.
+    /// Push a fresh engine-health snapshot whenever a pre-start or post-start
+    /// driver failure-streak alert is raised, updated or resolved.
     ///
     /// The companion of [`Self::spawn_pause_state_health_broadcaster`] for
-    /// [`boss_engine_runtime::pre_start_streak`], built the same way and for the same
-    /// reason: the alert is only worth anything if it reaches the app's
-    /// banner without a poll or RPC, so the push is keyed to the
-    /// tracker's own change notifier rather than to the code that happens
-    /// to record a failure. Every in-place update pushes too, so the banner
-    /// shows the live count and latest error rather than the values from
-    /// the moment the alert was first raised.
+    /// [`boss_engine_runtime::pre_start_streak`] and post-start streaks: the
+    /// alert is only worth anything if it reaches the app's banner without a
+    /// poll or RPC, so the push is keyed to both the in-memory pre-start
+    /// tracker's change notifier and `EventKind::ExecutionTerminal` on the
+    /// event bus (deduped against the last observed post-start alert snapshot
+    /// so ordinary completions do not broadcast). Every in-place update pushes
+    /// too, so the banner shows the live count and latest error rather than the
+    /// values from the moment the alert was first raised.
     ///
     /// Supervised, and each (re)start broadcasts once before waiting, so a
     /// change that landed across a panic/restart is still delivered.
@@ -359,18 +360,58 @@ impl ServerState {
                     return;
                 };
                 let mut alert_changes = state.execution_coordinator.pre_start_streaks().subscribe();
+                let mut terminal_events = state.event_bus.subscribe(boss_event_bus::TopicFilter::kind(
+                    boss_event_bus::EventKind::ExecutionTerminal,
+                ));
+                let mut last_post_start = state.work_db.active_post_start_failure_streaks().unwrap_or_default();
                 state.broadcast_engine_health().await;
                 drop(state);
-                while alert_changes.changed().await.is_ok() {
-                    let Some(state) = weak_state.upgrade() else {
-                        return;
-                    };
-                    tracing::debug!(
-                        active_alerts = state.execution_coordinator.pre_start_streaks().active_alerts().len(),
-                        "pre-start spawn failure streak changed — broadcasting engine health to \
-                         subscribed frontends",
-                    );
-                    state.broadcast_engine_health().await;
+                loop {
+                    tokio::select! {
+                        changed = alert_changes.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                            let Some(state) = weak_state.upgrade() else {
+                                return;
+                            };
+                            tracing::debug!(
+                                active_alerts = state.execution_coordinator.pre_start_streaks().active_alerts().len(),
+                                "pre-start spawn failure streak changed — broadcasting engine health to \
+                                 subscribed frontends",
+                            );
+                            state.broadcast_engine_health().await;
+                        }
+                        event = terminal_events.recv() => {
+                            if event.is_none() {
+                                break;
+                            }
+                            let Some(state) = weak_state.upgrade() else {
+                                return;
+                            };
+                            let db = Arc::clone(&state.work_db);
+                            let current = match tokio::task::spawn_blocking(move || db.active_post_start_failure_streaks()).await {
+                                Ok(Ok(alerts)) => alerts,
+                                Ok(Err(error)) => {
+                                    tracing::warn!(?error, "spawn-streak broadcaster: failed to read post-start streaks");
+                                    continue;
+                                }
+                                Err(error) => {
+                                    tracing::warn!(?error, "spawn-streak broadcaster: post-start streak task failed");
+                                    continue;
+                                }
+                            };
+                            if current != last_post_start {
+                                tracing::debug!(
+                                    active_post_start_alerts = current.len(),
+                                    "post-start failure streak changed — broadcasting engine health to \
+                                     subscribed frontends",
+                                );
+                                last_post_start = current;
+                                state.broadcast_engine_health().await;
+                            }
+                        }
+                    }
                 }
                 tracing::warn!(
                     "spawn-streak broadcaster: notifier closed, subscription ended; streak alert \

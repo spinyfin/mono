@@ -501,6 +501,31 @@ fn format_spawn_failure_streak_lines_shows_count_and_full_latest_error() {
     );
 }
 
+#[test]
+fn format_spawn_failure_streak_lines_shows_post_start_streak_with_work_items() {
+    let streak = boss_protocol::SpawnFailureStreak::builder()
+        .driver("agy")
+        .worker_kind("progression")
+        .consecutive_failures(23)
+        .first_failure_epoch_s(1_795_215_480)
+        .latest_failure_epoch_s(1_795_301_880)
+        .latest_error("no disposition")
+        .latest_execution_id("exec_prog_23")
+        .phase(boss_protocol::FailureStreakPhase::PostStart)
+        .distinct_work_items(9)
+        .build();
+    assert_eq!(
+        pause::format_spawn_failure_streak_lines(&[streak]),
+        vec![
+            "spawn alerts: 1 active",
+            "            agy progression: 23 consecutive post-start failures across 9 work items, none succeeded",
+            "              first failure: epoch 1795215480; latest: epoch 1795301880 (exec_prog_23)",
+            "              latest error:",
+            "                no disposition",
+        ]
+    );
+}
+
 // ── metrics github: rate arithmetic ──────────────────────────────────────
 //
 // The rate is the whole reason this subcommand exists — GitHub's budget is

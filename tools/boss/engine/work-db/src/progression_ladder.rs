@@ -216,12 +216,17 @@ pub struct LadderRun {
     /// on the item, so the infrastructure-failure rung does not count it.
     #[builder(default)]
     pub environment_failed: bool,
+    /// The run belonged to a cross-item post-start driver failure streak. The
+    /// fault is the driver, not the item, so the infrastructure-failure rung
+    /// does not count it.
+    #[builder(default)]
+    pub driver_streak_failed: bool,
 }
 
 impl LadderRun {
     /// True when this run is not evidence about the item.
     fn skipped_as_item_failure(&self) -> bool {
-        self.launch_failed || self.environment_failed
+        self.launch_failed || self.environment_failed || self.driver_streak_failed
     }
 
     fn infrastructure_failure(&self) -> bool {
@@ -435,7 +440,8 @@ fn runs_since(conn: &Connection, item_id: &str, since: Floor) -> Result<Vec<Ladd
                  ORDER BY p.created_at DESC, p.id DESC LIMIT 1),
                 NULLIF({error_sql}, ''),
                 CAST(x.created_at AS INTEGER),
-                {launch_failed}
+                {launch_failed},
+                (x.id IN (SELECT execution_id FROM progression_driver_streak_executions))
          FROM work_executions x
          WHERE x.work_item_id = ?1 AND x.kind = 'progression'
            AND x.status IN ('completed', 'failed', 'orphaned', 'abandoned')
@@ -463,6 +469,7 @@ fn runs_since(conn: &Connection, item_id: &str, since: Floor) -> Result<Vec<Ladd
             .created_at(row.get(7)?)
             .launch_failed(row.get(8)?)
             .environment_failed(environment_failed)
+            .driver_streak_failed(row.get(9)?)
             .build())
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)

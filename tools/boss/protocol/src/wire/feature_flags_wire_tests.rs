@@ -393,3 +393,40 @@ fn engine_health_report_without_streak_field_still_deserializes() {
     let report: EngineHealthReport = serde_json::from_str(r#"{"anthropic_api_key_present":true,"issues":[]}"#).unwrap();
     assert!(report.spawn_failure_streaks.is_empty());
 }
+
+#[test]
+fn post_start_failure_streak_round_trips_and_legacy_payload_defaults_to_pre_start() {
+    use crate::health_wire::FailureStreakPhase;
+
+    let legacy: SpawnFailureStreak = serde_json::from_str(
+        r#"{
+            "driver": "codex",
+            "worker_kind": "review-guide",
+            "consecutive_failures": 2,
+            "first_failure_epoch_s": 100,
+            "latest_failure_epoch_s": 200,
+            "latest_error": "refused",
+            "latest_execution_id": "exec_1"
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(legacy.phase, FailureStreakPhase::PreStart);
+    assert_eq!(legacy.distinct_work_items, None);
+
+    let post_start = SpawnFailureStreak::builder()
+        .driver("agy")
+        .worker_kind("progression")
+        .consecutive_failures(5)
+        .first_failure_epoch_s(1_000)
+        .latest_failure_epoch_s(1_500)
+        .latest_error("no disposition")
+        .latest_execution_id("exec_5")
+        .phase(FailureStreakPhase::PostStart)
+        .distinct_work_items(3)
+        .build();
+    let json = serde_json::to_string(&post_start).unwrap();
+    assert!(json.contains("\"phase\":\"post_start\""), "{json}");
+    assert!(json.contains("\"distinct_work_items\":3"), "{json}");
+    let parsed: SpawnFailureStreak = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed, post_start);
+}

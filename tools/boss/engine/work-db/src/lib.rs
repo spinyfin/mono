@@ -954,6 +954,7 @@ pub mod personas;
 mod pre_start_failure;
 mod recurring_read_indexes;
 pub use pre_start_failure::PositioningHold;
+mod post_start_streak;
 mod progression_candidates;
 mod progression_done;
 mod progression_events;

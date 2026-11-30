@@ -136,14 +136,26 @@ pub(super) fn build_engine_health_report(server_state: &Arc<ServerState>) -> bos
     let dispatch_paused = server_state.execution_coordinator.is_dispatch_paused();
     let mut issues: Vec<EngineHealthIssue> = Vec::new();
 
-    // Pre-start spawn-failure streaks: a (driver, worker kind) combination
-    // whose spawns keep failing before a pane exists, with no success in
-    // between. Listed first because the banner's headline is the first
-    // issue, and "a whole class of worker cannot start" is the one entry
-    // here that is actively losing work while it sits unread. The engine
-    // renders the text; the app shows it verbatim. See
+    // Driver failure streaks: a (driver, worker kind) combination whose spawns
+    // keep failing before start, or whose post-start runs keep ending in
+    // failure across work items, with no success in between. Listed first
+    // because the banner's headline is the first issue, and "a whole class of
+    // worker is failing" is actively losing work while it sits unread. The
+    // engine renders the text; the app shows it verbatim. See
     // [`boss_engine_runtime::pre_start_streak`].
-    let spawn_failure_streaks = server_state.execution_coordinator.pre_start_streaks().active_alerts();
+    let mut spawn_failure_streaks = server_state.execution_coordinator.pre_start_streaks().active_alerts();
+    match server_state.work_db.active_post_start_failure_streaks() {
+        Ok(post_start) => spawn_failure_streaks.extend(post_start),
+        Err(error) => {
+            tracing::warn!(
+                ?error,
+                "failed to read post-start driver failure streaks for health report"
+            );
+        }
+    }
+    spawn_failure_streaks.sort_by(|a, b| {
+        (a.driver.as_str(), a.worker_kind.as_str(), a.phase).cmp(&(b.driver.as_str(), b.worker_kind.as_str(), b.phase))
+    });
     let streak_now = boss_engine_utils::epoch_time::now_epoch_secs();
     issues.extend(
         spawn_failure_streaks

@@ -124,3 +124,35 @@ pub fn worker_kind_for_execution(kind: &ExecutionKind) -> WorkerKind {
         | ExecutionKind::TaskImplementation => WorkerKind::Standard,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boss_engine_storage_values::driver_failure_streak::worker_kind_label_for_execution;
+
+    #[test]
+    fn worker_kind_labels_match_storage_values_mapping() {
+        let all = [
+            ExecutionKind::AnswerAgent,
+            ExecutionKind::AutomationTriage,
+            ExecutionKind::ChoreImplementation,
+            ExecutionKind::CiRemediation,
+            ExecutionKind::ConflictResolution,
+            ExecutionKind::InvestigationImplementation,
+            ExecutionKind::PrReview,
+            ExecutionKind::PrReviewGuide,
+            ExecutionKind::ProductDesign,
+            ExecutionKind::ProjectDesign,
+            ExecutionKind::Progression,
+            ExecutionKind::RevisionImplementation,
+            ExecutionKind::TaskImplementation,
+        ];
+        for kind in all {
+            assert_eq!(
+                worker_kind_for_execution(&kind).label(),
+                worker_kind_label_for_execution(&kind),
+                "worker-kind label drifted for {kind:?}"
+            );
+        }
+    }
+}

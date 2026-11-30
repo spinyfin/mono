@@ -418,3 +418,133 @@ async fn streak_alert_changes_push_engine_health_to_a_running_app() {
         "a success must clear the banner issue: {cleared:?}"
     );
 }
+
+/// Post-start driver failure streaks surface through the exact same
+/// `spawn_failure_streaks` field and banner headline as pre-start streaks,
+/// push live on `ExecutionTerminal` when raised/updated/cleared, and do not
+/// broadcast for sub-threshold failures.
+#[tokio::test]
+async fn post_start_streak_alert_surfaces_in_health_report_and_pushes_on_terminal_events() {
+    use boss_engine_runtime::pre_start_streak::POST_START_FAILURE_STREAK_ISSUE_KIND;
+    use boss_protocol::{CreateExecutionInput, ExecutionKind, ExecutionStatus, FailureStreakPhase};
+
+    let (state, _dir) = test_server_state();
+    let product = boss_engine_runtime::test_support::create_test_product(&state.work_db).id;
+    let item_a = boss_engine_runtime::test_support::create_test_chore_manual(&state.work_db, &product, "Item A").id;
+    let item_b = boss_engine_runtime::test_support::create_test_chore_manual(&state.work_db, &product, "Item B").id;
+
+    let sink = subscribed_health_session(&state).await;
+    let _broadcaster = state.spawn_spawn_streak_health_broadcaster();
+    let initial = next_health_report(&sink).await;
+    assert!(initial.spawn_failure_streaks.is_empty(), "{initial:?}");
+
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let record_failed = |item: &str, error: &str| -> String {
+        let exec = state
+            .work_db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(item)
+                    .kind(ExecutionKind::Progression)
+                    .status(ExecutionStatus::Ready)
+                    .build(),
+            )
+            .unwrap();
+        state
+            .work_db
+            .start_progression_run_on_local_host(&exec.id, "progression-1", "/tmp/scratch", true)
+            .unwrap();
+        state
+            .work_db
+            .record_execution_launch_config(&exec.id, "agy", "gemini-4-carbon-low", None)
+            .unwrap();
+        state.work_db.fail_progression_execution(&exec.id, error).unwrap();
+        exec.id
+    };
+
+    // 4 failures: below threshold -> no alert yet.
+    for item in [&item_a, &item_b, &item_a, &item_b] {
+        record_failed(item, "no disposition");
+    }
+    assert!(
+        build_engine_health_report(&state).spawn_failure_streaks.is_empty(),
+        "4 post-start failures must remain below threshold"
+    );
+
+    // 5th failure: `fail_progression_execution` publishes `ExecutionTerminal`,
+    // waking the broadcaster and pushing the alert.
+    let fifth = record_failed(&item_a, "no disposition");
+    let raised = next_health_report(&sink).await;
+    assert_eq!(raised.spawn_failure_streaks.len(), 1, "{raised:?}");
+    let streak = &raised.spawn_failure_streaks[0];
+    assert_eq!(streak.driver, "agy");
+    assert_eq!(streak.worker_kind, "progression");
+    assert_eq!(streak.phase, FailureStreakPhase::PostStart);
+    assert_eq!(streak.consecutive_failures, 5);
+    assert_eq!(streak.distinct_work_items, Some(2));
+    assert_eq!(streak.latest_execution_id, fifth);
+    assert_eq!(streak.latest_error, "no disposition");
+    assert_eq!(raised.issues[0].kind, POST_START_FAILURE_STREAK_ISSUE_KIND);
+    assert_eq!(raised.issues[0].severity, "error");
+    assert!(
+        raised.issues[0].title.contains("agy progression"),
+        "{}",
+        raised.issues[0].title
+    );
+    assert!(
+        raised.issues[0].body.contains("no disposition"),
+        "{}",
+        raised.issues[0].body
+    );
+
+    // 6th failure pushes the updated count and newest error.
+    let sixth = record_failed(&item_b, "allowlist denied tool");
+    let updated = next_health_report(&sink).await;
+    assert_eq!(updated.spawn_failure_streaks[0].consecutive_failures, 6);
+    assert_eq!(updated.spawn_failure_streaks[0].latest_execution_id, sixth);
+    assert_eq!(updated.spawn_failure_streaks[0].latest_error, "allowlist denied tool");
+
+    // A successful run on `(agy, progression)` clears the alert and pushes.
+    let ok_exec = state
+        .work_db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&item_a)
+                .kind(ExecutionKind::Progression)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    state
+        .work_db
+        .start_progression_run_on_local_host(&ok_exec.id, "progression-1", "/tmp/scratch", true)
+        .unwrap();
+    state
+        .work_db
+        .record_execution_launch_config(&ok_exec.id, "agy", "gemini-4-carbon-low", None)
+        .unwrap();
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'completed', finished_at = ?2 WHERE id = ?1",
+            rusqlite::params![ok_exec.id, (now + 10).to_string()],
+        )
+        .unwrap();
+    state.event_bus.publish(boss_event_bus::Event::ExecutionTerminal {
+        execution_id: ok_exec.id,
+        task_id: item_a,
+        host_id: "local".to_owned(),
+        pool_claim: None,
+    });
+    let cleared = next_health_report(&sink).await;
+    assert!(cleared.spawn_failure_streaks.is_empty(), "{cleared:?}");
+    assert!(
+        !cleared
+            .issues
+            .iter()
+            .any(|issue| issue.kind == POST_START_FAILURE_STREAK_ISSUE_KIND),
+        "{cleared:?}"
+    );
+}
