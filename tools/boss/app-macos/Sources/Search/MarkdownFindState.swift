@@ -123,6 +123,12 @@ final class MarkdownFindState: ObservableObject {
             chunks: chunks,
             baseURL: baseURL
         )
+        updatePrepared(chunks: chunks, parsed: parsed)
+    }
+
+    /// Re-derives the search corpus from already-parsed chunks without
+    /// re-running the Markdown parser.
+    func updatePrepared(chunks: [MarkdownDocumentChunk], parsed: [AttributedString]) {
         chunkCorpora = zip(chunks, parsed).map { chunk, content in
             ChunkCorpus(chunk: chunk, plainText: String(content.characters))
         }

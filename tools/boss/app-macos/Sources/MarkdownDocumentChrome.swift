@@ -190,6 +190,11 @@ struct MarkdownDocumentChrome: View {
     /// header and its rule are dropped and the side padding is tightened to
     /// match the surrounding pane.
     var compact: Bool = false
+    /// Optional pre-parsed document prepared off-main or fetched from
+    /// `PreparedMarkdownCache`. When its key matches the current source,
+    /// collapsed headings, and base URL, `MarkdownDocumentColumn` renders it
+    /// directly without re-parsing on the main actor.
+    var preparedDocument: PreparedMarkdownDocument? = nil
 
     var body: some View {
         HStack(spacing: 0) {
@@ -217,7 +222,8 @@ struct MarkdownDocumentChrome: View {
             projectShortID: projectShortID,
             clickStartTime: clickStartTime,
             collapsedByDefaultHeadings: collapsedByDefaultHeadings,
-            compact: compact
+            compact: compact,
+            preparedDocument: preparedDocument
         )
     }
 
@@ -289,6 +295,7 @@ private struct MarkdownDocumentColumn: View {
     let clickStartTime: Date?
     let collapsedByDefaultHeadings: Set<String>
     var compact: Bool = false
+    var preparedDocument: PreparedMarkdownDocument? = nil
 
     @Environment(\.commentedAnchors) private var commentedAnchors
     @Environment(\.commentFlashAnchor) private var commentFlashAnchor
@@ -320,11 +327,25 @@ private struct MarkdownDocumentColumn: View {
     @State private var cachedChunkSource: String? = nil
     @State private var cachedChunkHeadings: Set<String>? = nil
     @State private var cachedDocumentMeasure: CGFloat? = nil
+    @State private var findCorpusKey: PreparedMarkdownKey? = nil
     @State private var parseStartTime: Date? = nil
     @State private var parseLogged = false
     /// Per-chunk comment-anchor partition, memoized across `body` evaluations.
     @State private var commentAnchorMapCache = MarkdownCommentAnchorMap.Cache()
     @State private var parsedDocumentCache = MarkdownParsedDocument.Cache()
+
+    private var currentPreparedKey: PreparedMarkdownKey {
+        PreparedMarkdownKey(
+            source: source,
+            collapsedHeadings: collapsedByDefaultHeadings,
+            baseURL: baseURL
+        )
+    }
+
+    private var matchingPrepared: PreparedMarkdownDocument? {
+        guard let preparedDocument, preparedDocument.key == currentPreparedKey else { return nil }
+        return preparedDocument
+    }
 
     /// Tokenized document ground, applied to the scrolling column only, so a
     /// sibling comment sidebar / questions panel keeps `windowBackgroundColor`.
@@ -396,7 +417,7 @@ private struct MarkdownDocumentColumn: View {
                 .scrollTargetLayout()
                 .padding(.horizontal, compact ? MarkdownDocumentLayout.compactHorizontalPadding : MarkdownDocumentLayout.horizontalPadding)
                 .padding(.vertical, compact ? MarkdownDocumentLayout.compactVerticalPadding : MarkdownDocumentLayout.verticalPadding)
-                .frame(maxWidth: cachedDocumentMeasure ?? MarkdownDocumentMeasure.forSource(source))
+                .frame(maxWidth: matchingPrepared?.documentMeasure ?? cachedDocumentMeasure ?? MarkdownDocumentMeasure.forSource(source))
                 .frame(maxWidth: .infinity)
                 .background(MarkdownScrollViewCapture(controller: scrollController))
             }
@@ -433,19 +454,36 @@ private struct MarkdownDocumentColumn: View {
         .onAppear {
             parseStartTime = Date()
             parseLogged = false
-            refreshCachedChunks(source: source, headings: collapsedByDefaultHeadings)
-            findState.updateSource(source, baseURL: baseURL, collapsibleHeadings: collapsedByDefaultHeadings)
+            if matchingPrepared == nil {
+                refreshCachedChunks(source: source, headings: collapsedByDefaultHeadings)
+            }
+            if findState.isActive {
+                syncFindState()
+            }
         }
         .onChange(of: source) { _, newSource in
-            refreshCachedChunks(source: newSource, headings: collapsedByDefaultHeadings)
-            findState.updateSource(newSource, baseURL: baseURL, collapsibleHeadings: collapsedByDefaultHeadings)
+            findCorpusKey = nil
+            if matchingPrepared == nil {
+                refreshCachedChunks(source: newSource, headings: collapsedByDefaultHeadings)
+            }
+            if findState.isActive {
+                syncFindState()
+            }
         }
         .onChange(of: collapsedByDefaultHeadings) { _, headings in
-            refreshCachedChunks(source: source, headings: headings)
-            findState.updateSource(source, baseURL: baseURL, collapsibleHeadings: headings)
+            findCorpusKey = nil
+            if matchingPrepared == nil {
+                refreshCachedChunks(source: source, headings: headings)
+            }
+            if findState.isActive {
+                syncFindState()
+            }
         }
-        .onChange(of: baseURL) { _, url in
-            findState.updateSource(source, baseURL: url, collapsibleHeadings: collapsedByDefaultHeadings)
+        .onChange(of: baseURL) { _, _ in
+            findCorpusKey = nil
+            if findState.isActive {
+                syncFindState()
+            }
         }
         .onChange(of: commentedAnchors) { _, _ in highlightGeneration &+= 1 }
         .onChange(of: commentFlashAnchor) { _, _ in highlightGeneration &+= 1 }
@@ -611,8 +649,18 @@ private struct MarkdownDocumentColumn: View {
     /// each chunk's parser around cached, document-scoped content. Highlight
     /// wrappers can be rebuilt without resolving Markdown again.
     private var renderedChunks: [RenderedMarkdownChunk] {
-        let chunks = documentChunks
-        let parsed = parsedDocumentCache.parse(source: source, chunks: chunks, baseURL: baseURL)
+        let chunks: [MarkdownDocumentChunk]
+        let parsed: [AttributedString]
+        let spacings: [CGFloat]?
+        if let prepared = matchingPrepared {
+            chunks = prepared.chunks
+            parsed = prepared.parsed
+            spacings = prepared.editorialTopSpacings
+        } else {
+            chunks = documentChunks
+            parsed = parsedDocumentCache.parse(source: source, chunks: chunks, baseURL: baseURL)
+            spacings = nil
+        }
         let anchorMap = commentAnchorMapCache.partition(
             source: source,
             headings: collapsedByDefaultHeadings,
@@ -626,7 +674,7 @@ private struct MarkdownDocumentColumn: View {
             RenderedMarkdownChunk(
                 id: index,
                 chunk: chunk,
-                editorialTopSpacing: MarkdownEditorialMetrics.chunkTopSpacing(for: parsed[index]),
+                editorialTopSpacing: spacings?[index] ?? MarkdownEditorialMetrics.chunkTopSpacing(for: parsed[index]),
                 parser: markdownParser(
                     forChunkAt: index,
                     content: parsed[index],
@@ -637,6 +685,9 @@ private struct MarkdownDocumentColumn: View {
     }
 
     private var documentChunks: [MarkdownDocumentChunk] {
+        if let prepared = matchingPrepared {
+            return prepared.chunks
+        }
         if let cachedChunks,
            cachedChunkSource == source,
            cachedChunkHeadings == collapsedByDefaultHeadings {
@@ -650,6 +701,22 @@ private struct MarkdownDocumentColumn: View {
         cachedChunkSource = source
         cachedChunkHeadings = headings
         cachedDocumentMeasure = MarkdownDocumentMeasure.forSource(source)
+    }
+
+    private func syncFindState() {
+        let key = currentPreparedKey
+        guard findCorpusKey != key else { return }
+        let chunks: [MarkdownDocumentChunk]
+        let parsed: [AttributedString]
+        if let prepared = matchingPrepared {
+            chunks = prepared.chunks
+            parsed = prepared.parsed
+        } else {
+            chunks = documentChunks
+            parsed = parsedDocumentCache.parse(source: source, chunks: chunks, baseURL: baseURL)
+        }
+        findState.updatePrepared(chunks: chunks, parsed: parsed)
+        findCorpusKey = key
     }
 
     /// Builds the parser for one rendered chunk: comment highlights already
@@ -681,6 +748,7 @@ private struct MarkdownDocumentColumn: View {
     }
 
     private func openFindBar() {
+        syncFindState()
         findState.open()
         findFieldFocused = true
     }
@@ -723,7 +791,8 @@ enum RevisionBriefCollapsibleHeadings {
     /// (a human-written chore, a revision with a rewritten description)
     /// renders exactly as it always has.
     static func collapsedByDefault(in markdown: String) -> Set<String> {
-        MarkdownHeadingSections.containsHeading(hardRule, in: markdown) ? [hardRule] : []
+        guard markdown.contains(hardRule) else { return [] }
+        return MarkdownHeadingSections.containsHeading(hardRule, in: markdown) ? [hardRule] : []
     }
 }
 
@@ -801,7 +870,18 @@ enum MarkdownHeadingSections {
         in source: String,
         collapsibleHeadings: Set<String>
     ) -> [(heading: String?, range: Range<String.Index>)] {
-        let headings = headingLines(in: source)
+        sections(
+            in: source,
+            headings: headingLines(in: source),
+            collapsibleHeadings: collapsibleHeadings
+        )
+    }
+
+    static func sections(
+        in source: String,
+        headings: [HeadingLine],
+        collapsibleHeadings: Set<String>
+    ) -> [(heading: String?, range: Range<String.Index>)] {
         guard !headings.isEmpty else { return [(nil, source.startIndex..<source.endIndex)] }
         var sections: [(heading: String?, range: Range<String.Index>)] = []
         if let first = headings.first, first.lineRange.lowerBound > source.startIndex {
@@ -868,6 +948,14 @@ enum MarkdownHeadingSections {
             markdown: source, options: .init(appliesSourcePositionAttributes: true)
         ) else { return [] }
         let starts = lineStarts(in: source)
+        return extractHeadingLines(from: document, in: source, lineStarts: starts)
+    }
+
+    static func extractHeadingLines(
+        from document: AttributedString,
+        in source: String,
+        lineStarts starts: [String.Index]
+    ) -> [HeadingLine] {
         var results: [HeadingLine] = []
         for (intent, range) in document.runs[\.presentationIntent] {
             guard let intent, intent.components.count == 1,
