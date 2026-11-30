@@ -1768,6 +1768,10 @@ mod floor_tests {
             candidate_closures::MIGRATION_ID,
             Box::new(|c| candidate_closures::migrate(c).unwrap()),
         ));
+        steps.push((
+            "20261130_1958_post_start_streak_state",
+            Box::new(|c| super::super::post_start_streak::migrate(c).unwrap()),
+        ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {
             apply(&expected);
