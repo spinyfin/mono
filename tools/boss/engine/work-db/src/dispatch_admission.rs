@@ -345,20 +345,46 @@ pub(crate) fn dispatch_admission_facts_on(conn: &Connection, work_item_id: &str)
                 is_critical: false,
             }
         } else {
-            let row: Option<(String, Option<String>, i64, i64, String)> = conn
+            struct TaskAdmissionRow {
+                status: String,
+                archived_reason: Option<String>,
+                autostart: i64,
+                deleted: i64,
+                priority: String,
+                dispatch_failed_reason: Option<String>,
+            }
+            let row = conn
                     .query_row(
-                        "SELECT status, archived_reason, autostart, deleted_at IS NOT NULL, priority FROM tasks WHERE id = ?1",
+                        "SELECT status, archived_reason, autostart, deleted_at IS NOT NULL, priority, dispatch_failed_reason FROM tasks WHERE id = ?1",
                         params![resolved_work_item_id],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                        |row| {
+                            Ok(TaskAdmissionRow {
+                                status: row.get(0)?,
+                                archived_reason: row.get(1)?,
+                                autostart: row.get(2)?,
+                                deleted: row.get(3)?,
+                                priority: row.get(4)?,
+                                dispatch_failed_reason: row.get(5)?,
+                            })
+                        },
                     )
                     .optional()?;
-            let Some((status_str, archived_reason, autostart, deleted, priority)) = row else {
+            let Some(TaskAdmissionRow {
+                status: status_str,
+                archived_reason,
+                autostart,
+                deleted,
+                priority,
+                dispatch_failed_reason,
+            }) = row
+            else {
                 return Ok(DispatchAdmissionFacts::builder()
                     .resolved_work_item_id(resolved_work_item_id.clone())
                     .ineligible_reason(format!("unknown work item: {resolved_work_item_id}"))
                     .build());
             };
             let status: TaskStatus = status_str.parse().map_err(|e: String| anyhow::anyhow!(e))?;
+            let bounced_todo_with_pr = status == TaskStatus::Todo && dispatch_failed_reason.is_some();
             // Shares `status_ineligibility` with
             // `request_execution_in_tx_with_live_check` (see its doc)
             // so this read-only evaluator can never diverge from what
@@ -381,7 +407,8 @@ pub(crate) fn dispatch_admission_facts_on(conn: &Connection, work_item_id: &str)
                     })
                 } else if let Some(refusal) = parking::unpark_first_refusal(conn, &resolved_work_item_id)? {
                     Some(refusal.to_string())
-                } else if primary_pr_awaits_review(conn, &resolved_work_item_id)?
+                } else if !bounced_todo_with_pr
+                    && primary_pr_awaits_review(conn, &resolved_work_item_id)?
                     && query_live_execution_for_work_item(conn, &resolved_work_item_id)?.is_none()
                     && query_latest_execution_for_work_item(conn, &resolved_work_item_id)?
                         .is_none_or(|execution| execution.status.is_terminal())

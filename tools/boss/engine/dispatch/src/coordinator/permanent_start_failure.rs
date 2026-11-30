@@ -138,6 +138,19 @@ impl ExecutionCoordinator {
 
         self.notify_review_guide_pre_start_failure(&execution);
 
+        if execution.kind == ExecutionKind::PrReview
+            && let Err(batch_err) =
+                self.work_db
+                    .fail_review_batch_for_dispatch_failure(&execution.id, attention_kind, error_text)
+        {
+            tracing::warn!(
+                ?batch_err,
+                execution_id = %execution.id,
+                work_item_id = %execution.work_item_id,
+                "failed to mark review batch failed after permanent pre-start dispatch failure",
+            );
+        }
+
         // Stop the silent claim → fail → release → re-queue loop
         // (the "waiting for a slot" vs. "failing to start"
         // ambiguity): bounce the work item to Backlog with

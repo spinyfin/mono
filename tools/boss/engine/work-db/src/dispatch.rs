@@ -1,4 +1,4 @@
-use super::dispatch_admission::{delivered_or_completed, work_item_is_deliberately_parked};
+use super::dispatch_admission::{delivered_or_completed, primary_pr_awaits_review, work_item_is_deliberately_parked};
 use super::*;
 
 /// How to undo a durable claim or newly created row from
@@ -295,16 +295,20 @@ impl WorkDb {
             .audit_actor
             .as_deref()
             .unwrap_or(boss_protocol::LAST_STATUS_ACTOR_ENGINE);
-        self.update_task_in_tx(
-            &tx,
-            &mut pending,
-            &input.work_item_id,
-            WorkItemPatch::builder().status("active").build(),
-            crate::task_status_audit::WriteAttribution {
-                actor,
-                provenance: input.audit_basis.as_deref(),
-            },
-        )?;
+        let is_pr_review =
+            query_execution(&tx, execution_id)?.is_some_and(|execution| execution.kind == ExecutionKind::PrReview);
+        if !is_pr_review {
+            self.update_task_in_tx(
+                &tx,
+                &mut pending,
+                &input.work_item_id,
+                WorkItemPatch::builder().status("active").build(),
+                crate::task_status_audit::WriteAttribution {
+                    actor,
+                    provenance: input.audit_basis.as_deref(),
+                },
+            )?;
+        }
         let execution = request_execution_in_tx_with_live_check(&mut pending, &tx, input, |_| true)?;
         anyhow::ensure!(
             execution.id == execution_id,
@@ -698,6 +702,31 @@ impl WorkDb {
     ) -> Result<bool> {
         let conn = self.connect()?;
         let now = now_string();
+        if primary_pr_awaits_review(&conn, work_item_id)? {
+            // PR-bound items must never be demoted to Backlog (`todo`) or
+            // have `autostart` cleared; keep/restore `in_review` and stamp
+            // the dispatch failure so the card surfaces it and the recovery
+            // sweep retries the review once dispatch capacity returns.
+            let updated = crate::task_status_audit::execute(
+                &conn,
+                reason,
+                "engine",
+                "UPDATE tasks
+                 SET status = 'in_review',
+                     last_status_actor = 'engine',
+                     dispatch_failed_reason = ?2,
+                     dispatch_failed_error = ?3,
+                     dispatch_failed_at = ?4,
+                     updated_at = ?4,
+                     progression_grace_waived_at = CASE WHEN ?2 = 'deliberate_park' THEN strftime('%s','now')
+                                                        ELSE progression_grace_waived_at END
+                 WHERE id = ?1
+                   AND status IN ('todo', 'active', 'in_review')
+                   AND deleted_at IS NULL",
+                params![work_item_id, reason, error_text, now],
+            )?;
+            return Ok(updated > 0);
+        }
         let updated = crate::task_status_audit::execute(
             &conn,
             reason,
@@ -725,6 +754,9 @@ impl WorkDb {
     /// failure exhausted its immediate retries), still schedulable, and
     /// whose `dispatch_failed_at` is older than `min_age_secs` — the
     /// candidate set for `boss_engine::dispatch_failure_recovery_sweep`.
+    /// Also includes `in_review` items with a bound primary PR whose review
+    /// dispatch failed and stamped `dispatch_failed_reason` without clearing
+    /// `autostart`.
     /// Mirrors [`Self::list_orphan_active_candidates`]'s shape for the
     /// pre-spawn side of the reconciliation story.
     pub fn list_dispatch_failed_recovery_candidates(&self, min_age_secs: i64) -> Result<Vec<String>> {
@@ -737,10 +769,13 @@ impl WorkDb {
         let upkeep = super::parking::upkeep_eligible_task_sql("t");
         let mut stmt = conn.prepare(&format!(
             "SELECT t.id FROM tasks t
-             WHERE t.status IN ('todo', 'active')
+             WHERE (
+                 (t.status IN ('todo', 'active') AND t.autostart = 0)
+                 OR (t.status = 'in_review' AND t.kind != 'revision'
+                     AND t.pr_url IS NOT NULL AND TRIM(t.pr_url) != '')
+             )
                AND t.deleted_at IS NULL
                AND t.dispatch_failed_reason IS NOT NULL
-               AND t.autostart = 0
                AND t.dispatch_failed_at IS NOT NULL
                AND CAST(t.dispatch_failed_at AS INTEGER) < ?1
                AND {upkeep}
@@ -761,6 +796,103 @@ impl WorkDb {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    /// True when `work_item_id` is a non-revision task/chore with a bound PR.
+    pub fn primary_pr_awaits_review(&self, work_item_id: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        primary_pr_awaits_review(&conn, work_item_id)
+    }
+
+    /// Retry a PR-bound `in_review` item after a pre-spawn review dispatch
+    /// failure: clears `dispatch_failed_*` and enqueues a fresh `pr_review`
+    /// execution in one transaction.
+    pub fn retry_pr_review_after_dispatch_failure(
+        &self,
+        work_item_id: &str,
+        pr_checker: &dyn PrStateChecker,
+    ) -> Result<Option<WorkExecution>> {
+        let mut conn = self.connect()?;
+        let resolved = resolve_friendly_work_item_id(&conn, work_item_id)?.unwrap_or_else(|| work_item_id.to_owned());
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !primary_pr_awaits_review(&tx, &resolved)? {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let cleared = crate::task_status_audit::execute(
+            &tx,
+            "dispatch_failure_recovery_pr_review",
+            "engine",
+            "UPDATE tasks
+             SET dispatch_failed_reason = NULL,
+                 dispatch_failed_error  = NULL,
+                 dispatch_failed_at     = NULL
+             WHERE id = ?1
+               AND status = 'in_review'
+               AND deleted_at IS NULL
+               AND dispatch_failed_reason IS NOT NULL",
+            params![resolved],
+        )?;
+        if cleared == 0 {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let execution = request_pr_review_in_tx(&tx, &resolved, pr_checker)?;
+        tx.commit()?;
+        Ok(Some(execution))
+    }
+
+    /// Fail a review batch and its member when a pre-start dispatch failure
+    /// exhausts retries for a batch member execution.
+    pub fn fail_review_batch_for_dispatch_failure(
+        &self,
+        execution_id: &str,
+        reason: &str,
+        error_text: &str,
+    ) -> Result<bool> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let member: Option<String> = tx
+            .query_row(
+                "SELECT batch_id FROM pr_review_batch_members WHERE execution_id = ?1",
+                params![execution_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(batch_id) = member else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        let batch = super::review_batches::review_batch_by_id_in(&tx, &batch_id)?;
+        let Some(batch) = batch else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        let now = now_string();
+        tx.execute(
+            "UPDATE pr_review_batch_members SET status = 'failed', terminal_at = ?1, updated_at = ?1
+             WHERE batch_id = ?2 AND status IN ('pending', 'running')",
+            params![now, batch.id],
+        )?;
+        let mut pending = PendingEvents::new();
+        if !matches!(
+            batch.status,
+            boss_protocol::ReviewBatchStatus::Completed | boss_protocol::ReviewBatchStatus::Failed
+        ) {
+            super::review_batches::fail_review_batch_with_attention(
+                &mut pending,
+                &tx,
+                &batch,
+                &now,
+                &format!("Automated reviewer: dispatch failed ({reason})"),
+                format!(
+                    "Review batch `{}` for {} failed to dispatch (`{reason}`): {error_text}",
+                    batch.id, batch.pr_url,
+                ),
+            )?;
+        }
+        commit_and_publish(tx, pending, &self.event_bus)?;
+        Ok(true)
     }
 
     /// Current `tasks.dispatch_failed_reason` for `work_item_id`, if any.
@@ -1614,10 +1746,27 @@ impl WorkDb {
     /// recorded, local included and overwriting an earlier retry's host, so the
     /// value always names the host of the most recent attempt.
     pub fn record_pre_start_host(&self, execution_id: &str, host_id: &str) -> Result<()> {
-        self.connect()?.execute(
+        let conn = self.connect()?;
+        let updated = conn.execute(
             "UPDATE work_executions SET host_id = ?2 WHERE id = ?1 AND started_at IS NULL",
             params![execution_id, host_id],
         )?;
+        if updated > 0 {
+            crate::task_status_audit::execute(
+                &conn,
+                "record_pre_start_host_dispatch_failure_clear",
+                "engine",
+                "UPDATE tasks
+                 SET dispatch_failed_reason = NULL,
+                     dispatch_failed_error  = NULL,
+                     dispatch_failed_at     = NULL
+                 WHERE id = (
+                     SELECT work_item_id FROM work_executions WHERE id = ?1 AND kind <> 'progression'
+                 )
+                   AND dispatch_failed_reason IS NOT NULL",
+                params![execution_id],
+            )?;
+        }
         Ok(())
     }
 

@@ -1797,6 +1797,11 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
     // more restrictive — than an ordinary start on the status axis; only
     // the dispatch pause is allowed to differ. `in_review` is
     // deliberately not covered here — see `status_ineligibility`'s doc.
+    let bounced_todo_with_pr = explicit_start
+        && primary_pr_awaits_review(conn, &work_item_id)?
+        && query_task(conn, &work_item_id)?
+            .is_some_and(|t| t.status == TaskStatus::Todo && t.dispatch_failed_reason.is_some());
+
     if !defer_start_effects && work_item_id.starts_with("task_") {
         let row: Option<(String, Option<String>, i64)> = conn
             .query_row(
@@ -2312,7 +2317,38 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
 
     // Existing live work, queued reviews and CI-remediation retries above
     // remain reusable. Only minting a fresh primary implementation is wrong.
+    // Exception: a legacy bounced `todo`-with-PR item (`bounced_todo_with_pr`)
+    // is restored to `in_review` and re-enqueued for review instead of refusing.
     if primary_pr_awaits_review(conn, &work_item_id)? {
+        if bounced_todo_with_pr {
+            let now = now_string();
+            crate::task_status_audit::execute(
+                conn,
+                "restore_bounced_todo_with_pr_to_in_review",
+                actor,
+                "UPDATE tasks
+                 SET status = 'in_review',
+                     last_status_actor = ?3,
+                     updated_at = ?2
+                 WHERE id = ?1
+                   AND status = 'todo'
+                   AND deleted_at IS NULL",
+                params![work_item_id, now, actor],
+            )?;
+            if let Some(existing) = existing_nonterminal_pr_review_execution(conn, &work_item_id)? {
+                return Ok(existing);
+            }
+            return insert_execution(
+                conn,
+                CreateExecutionInput::builder()
+                    .work_item_id(work_item_id)
+                    .kind(ExecutionKind::PrReview)
+                    .status(ExecutionStatus::Ready)
+                    .maybe_repo_remote_url(resolved_repo)
+                    .maybe_priority(priority)
+                    .build(),
+            );
+        }
         return Err(BoundPrRefusal.into());
     }
     let _ = product_id_for_work_item(conn, &work_item_id)?;

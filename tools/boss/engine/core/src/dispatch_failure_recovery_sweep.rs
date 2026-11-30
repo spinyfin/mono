@@ -139,6 +139,16 @@ pub async fn run_one_pass(
     coordinator: Arc<ExecutionCoordinator>,
     dispatch_events: &dyn DispatchEventSink,
 ) -> DispatchFailureRecoverySweepOutcome {
+    run_one_pass_with_pr_checker(work_db, coordinator, dispatch_events, &crate::work::GhPrStateChecker).await
+}
+
+/// Testable entry point allowing callers to inject a [`crate::work::PrStateChecker`].
+pub async fn run_one_pass_with_pr_checker(
+    work_db: &WorkDb,
+    coordinator: Arc<ExecutionCoordinator>,
+    dispatch_events: &dyn DispatchEventSink,
+    pr_checker: &dyn crate::work::PrStateChecker,
+) -> DispatchFailureRecoverySweepOutcome {
     let mut outcome = DispatchFailureRecoverySweepOutcome::default();
 
     // Fast-path: a fresh `ready` execution would just queue behind a
@@ -268,13 +278,19 @@ pub async fn run_one_pass(
         }
 
         let is_live = |exec_id: &str| claimed.contains(exec_id);
-        let new_execution = match work_db.reenable_and_request_execution_with_live_check(
-            &work_item_id,
-            RequestExecutionInput::builder()
-                .work_item_id(work_item_id.clone())
-                .build(),
-            is_live,
-        ) {
+        let is_pr_review_candidate = work_db.primary_pr_awaits_review(&work_item_id).unwrap_or(false);
+        let enqueued = if is_pr_review_candidate {
+            work_db.retry_pr_review_after_dispatch_failure(&work_item_id, pr_checker)
+        } else {
+            work_db.reenable_and_request_execution_with_live_check(
+                &work_item_id,
+                RequestExecutionInput::builder()
+                    .work_item_id(work_item_id.clone())
+                    .build(),
+                is_live,
+            )
+        };
+        let new_execution = match enqueued {
             Ok(Some(exec)) => exec,
             // Raced a human retry (or the row moved on) between listing
             // candidates and here — nothing left to do.
@@ -732,5 +748,127 @@ mod tests {
         assert_eq!(outcome.redispatched, 0);
         assert_eq!(outcome.no_worker_skipped, 1);
         assert!(sink.events().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pr_review_dispatch_failure_keeps_in_review_fails_batch_and_sweep_reenqueues() {
+        use crate::work::{PrOpenState, PrStateChecker, ReviewBatchCreateInput, ReviewBatchMemberCreateInput};
+        use boss_protocol::{
+            ExecutionKind, ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase, ReviewBatchStatus,
+            ReviewClassification, ReviewLanguageBucket, ReviewProfile, TaskStatus, WorkItemPatch,
+        };
+
+        struct OpenPrChecker;
+        impl PrStateChecker for OpenPrChecker {
+            fn check(&self, _pr_url: &str) -> anyhow::Result<PrOpenState> {
+                Ok(PrOpenState::Open)
+            }
+        }
+
+        let (_dir, db) = open_db();
+        let product_id = create_product(&db);
+        let chore = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(product_id)
+                    .name("pr-bound chore")
+                    .build(),
+            )
+            .unwrap();
+        let pr_url = "https://github.com/example/repo/pull/3983";
+        db.update_work_item(
+            &chore.id,
+            WorkItemPatch {
+                status: Some("in_review".to_owned()),
+                pr_url: Some(pr_url.to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let review_exec = db
+            .create_execution(
+                boss_protocol::CreateExecutionInput::builder()
+                    .work_item_id(chore.id.clone())
+                    .kind(ExecutionKind::PrReview)
+                    .status(ExecutionStatus::Failed)
+                    .repo_remote_url("git@example.com:example/repo.git")
+                    .build(),
+            )
+            .unwrap();
+        let (batch, _) = db
+            .create_review_batch(
+                ReviewBatchCreateInput::builder()
+                    .cycle_root_id(chore.id.clone())
+                    .pr_url(pr_url)
+                    .pr_number(3983)
+                    .phase(ReviewBatchPhase::PreMerge)
+                    .base_sha("base-sha")
+                    .target_sha("head-sha")
+                    .classification(
+                        ReviewClassification::builder()
+                            .changed_files(vec!["tools/boss/engine/core/src/lib.rs".to_owned()])
+                            .complexity_flags(vec![])
+                            .has_production_code(true)
+                            .metadata_missing(vec![])
+                            .production_languages(vec![ReviewLanguageBucket::Rust])
+                            .profile(ReviewProfile::Light)
+                            .subsystem_buckets(vec!["tools/boss/engine".to_owned()])
+                            .additions(1)
+                            .deletions(0)
+                            .build(),
+                    )
+                    .build(),
+                &[ReviewBatchMemberCreateInput::builder()
+                    .attempt(1)
+                    .provider_effort("high")
+                    .requested_driver("claude")
+                    .resolved_model("claude-opus")
+                    .role(ReviewBatchMemberRole::ClaudeReviewer)
+                    .status(ReviewBatchMemberStatus::Pending)
+                    .execution_id(review_exec.id.clone())
+                    .build()],
+            )
+            .unwrap();
+
+        assert!(
+            db.fail_review_batch_for_dispatch_failure(
+                &review_exec.id,
+                "no_eligible_host",
+                "local dispatch quarantined"
+            )
+            .unwrap()
+        );
+        assert!(
+            db.bounce_dispatch_failed_to_backlog(&chore.id, "no_eligible_host", "local dispatch quarantined")
+                .unwrap()
+        );
+
+        let after_bounce = get_task(&db, &chore.id);
+        assert_eq!(after_bounce.status, TaskStatus::InReview, "must stay in_review");
+        assert!(after_bounce.autostart, "autostart must not be cleared");
+        assert_eq!(after_bounce.dispatch_failed_reason.as_deref(), Some("no_eligible_host"));
+        let failed_batch = db.review_batch(&batch.id).unwrap().unwrap();
+        assert_eq!(failed_batch.status, ReviewBatchStatus::Failed);
+
+        make_failure_old(&db, &chore.id, DISPATCH_FAILURE_RECOVERY_MIN_AGE_SECS + 60);
+        let db = Arc::new(db);
+        let coordinator = make_coordinator(db.clone(), 1);
+        let sink = Arc::new(RecordingDispatchEventSink::new());
+
+        let outcome =
+            run_one_pass_with_pr_checker(db.as_ref(), coordinator.clone(), sink.as_ref(), &OpenPrChecker).await;
+        assert_eq!(outcome.redispatched, 1);
+
+        let recovered = get_task(&db, &chore.id);
+        assert_eq!(recovered.status, TaskStatus::InReview);
+        assert!(recovered.dispatch_failed_reason.is_none());
+        let executions = db.list_executions(Some(&chore.id)).unwrap();
+        assert!(
+            executions
+                .iter()
+                .any(|e| e.kind == ExecutionKind::PrReview && e.status == ExecutionStatus::Ready),
+            "sweep must re-enqueue a ready PrReview execution"
+        );
     }
 }

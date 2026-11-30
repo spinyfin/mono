@@ -433,3 +433,47 @@ async fn rejected_reorder_is_refused_with_code_on_the_moved_card() {
         other => panic!("expected WorkError for a non-board caller, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn board_drag_on_bounced_todo_with_pr_restores_in_review_and_starts_review() {
+    let (state, _dir) = test_server_state_with_fakes();
+    let product = create_test_product_with_repo(
+        &state.work_db,
+        "BouncedBoard",
+        Some("git@example.com:board/bounced.git"),
+    );
+    let chore = create_test_chore_manual(&state.work_db, product.id.clone(), "Bounced with PR");
+    bind_pr(&state, &chore.id, Some("todo"));
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET autostart = 0, dispatch_failed_reason = 'no_eligible_host',
+                              dispatch_failed_error = 'local quarantined', dispatch_failed_at = '1000'
+             WHERE id = ?1",
+            [&chore.id],
+        )
+        .unwrap();
+
+    let sink = make_session_sink();
+    handle_move_work_item_on_board(dispatch(&state, &sink), drop_on(&chore.id, BoardColumn::Doing)).await;
+    match sole_response(&sink).await {
+        FrontendEvent::WorkItemUpdated { item } => {
+            let boss_protocol::WorkItem::Chore(task) = item else {
+                panic!("expected chore");
+            };
+            assert_eq!(task.status, boss_protocol::TaskStatus::InReview);
+            assert!(task.dispatch_failed_reason.is_none());
+        }
+        other => panic!("expected WorkItemUpdated, got {other:?}"),
+    }
+
+    let executions = state.work_db.list_executions(Some(&chore.id)).unwrap();
+    assert!(
+        executions
+            .iter()
+            .any(|e| e.kind == boss_protocol::ExecutionKind::PrReview && !e.status.is_terminal()),
+        "expected a non-terminal PrReview execution, got {executions:#?}"
+    );
+}

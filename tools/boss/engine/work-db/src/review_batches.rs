@@ -675,7 +675,7 @@ fn batch_executions_in_tx(tx: &rusqlite::Transaction<'_>, batch_id: &str) -> Res
 /// Look up a batch by its durable id, against any open connection or
 /// transaction. Shared by [`WorkDb::review_batch`] and
 /// [`try_advance_review_batch_quorum_in_tx`].
-fn review_batch_by_id_in(conn: &rusqlite::Connection, batch_id: &str) -> Result<Option<ReviewBatch>> {
+pub(super) fn review_batch_by_id_in(conn: &rusqlite::Connection, batch_id: &str) -> Result<Option<ReviewBatch>> {
     conn.query_row(
         "SELECT id, cycle_root_id, base_sha, classification_json, created_at,
                 phase, pr_number, pr_url, status, target_sha, updated_at,
