@@ -530,6 +530,81 @@ final class UpdateCheckerTests: XCTestCase {
         XCTAssertEqual(calls.value, 3)
     }
 
+    func testPersistentTimeoutSurfacesNetworkErrorAfterBound() async {
+        let calls = Counter()
+        let fetcher = HTTPFetcher { _ in
+            _ = calls.next()
+            throw URLError(.timedOut)
+        }
+        let checker = UpdateChecker(
+            currentVersionString: "1.0.27", fullVersionString: "1.0.27",
+            fetcher: fetcher, retryBackoff: [0, 0])
+        let result = await checker.checkForUpdates()
+        guard case .networkError = result else {
+            return XCTFail("expected .networkError, got \(result)")
+        }
+        XCTAssertEqual(calls.value, 3)
+    }
+
+    func testIfNoneMatchSurvives504RetryAndReturnsCachedResultOn304() async {
+        let recorder = RequestRecorder()
+        let calls = Counter()
+        let data = jsonData([release(tag: "boss-v1.0.28")])
+        let fetcher = HTTPFetcher { request in
+            recorder.record(request)
+            switch calls.next() {
+            case 1:
+                return (data, self.response200(headers: ["ETag": "\"etag-retry\""]))
+            case 2:
+                return (Data(), self.makeHTTPResponse(statusCode: 504))
+            default:
+                return (Data(), self.makeHTTPResponse(statusCode: 304))
+            }
+        }
+        let checker = UpdateChecker(
+            currentVersionString: "1.0.27", fullVersionString: "1.0.27",
+            fetcher: fetcher, retryBackoff: [0, 0])
+
+        let first = await checker.checkForUpdates()
+        let second = await checker.checkForUpdates()
+
+        guard case .available(let u1) = first, case .available(let u2) = second else {
+            return XCTFail("expected .available for both calls, got \(first) and \(second)")
+        }
+        XCTAssertEqual(u1.tagName, "boss-v1.0.28")
+        XCTAssertEqual(u2.tagName, "boss-v1.0.28")
+        XCTAssertEqual(recorder.all.count, 3)
+        XCTAssertNil(recorder.all[0].value(forHTTPHeaderField: "If-None-Match"))
+        XCTAssertEqual(recorder.all[1].value(forHTTPHeaderField: "If-None-Match"), "\"etag-retry\"")
+        XCTAssertEqual(recorder.all[2].value(forHTTPHeaderField: "If-None-Match"), "\"etag-retry\"")
+    }
+
+    func testCancellationDuringRetryBackoffStopsRetrying() async {
+        let calls = Counter()
+        let firstAttemptDone = AsyncStream<Void>.makeStream()
+        let fetcher = HTTPFetcher { _ in
+            let n = calls.next()
+            if n == 1 {
+                firstAttemptDone.continuation.yield()
+                firstAttemptDone.continuation.finish()
+            }
+            return (Data(), self.makeHTTPResponse(statusCode: 504))
+        }
+        let checker = UpdateChecker(
+            currentVersionString: "1.0.27", fullVersionString: "1.0.27",
+            fetcher: fetcher, retryBackoff: [30, 30])
+
+        let task = Task { await checker.checkForUpdates() }
+        for await _ in firstAttemptDone.stream { break }
+        task.cancel()
+
+        let result = await task.value
+        guard case .networkError = result else {
+            return XCTFail("expected .networkError on cancellation, got \(result)")
+        }
+        XCTAssertEqual(calls.value, 1, "cancelled check must not execute subsequent retries")
+    }
+
     func testRateLimitIsNotRetried() async {
         let calls = Counter()
         let fetcher = HTTPFetcher { _ in
@@ -573,11 +648,156 @@ final class UpdateCheckerTests: XCTestCase {
         XCTAssertEqual(update.tagName, "boss-v1.0.30")
         XCTAssertEqual(update.changelog.map(\.version.patch), [30, 29])
     }
+
+    // MARK: Multi-page discovery
+
+    /// When the first 20 entries contain only non-Boss or assetless releases and the
+    /// qualifying Boss release sits at position 21 (page 2), the checker fetches page 2
+    /// without forwarding page 1's ETag and still discovers the update.
+    func testFetchesNextPageWhenFirstPageHasNoQualifyingBossRelease() async {
+        // 19 non-Boss releases + 1 assetless Boss release on page 1 (20 entries),
+        // then qualifying boss-v1.0.30 at position 21 (first entry of page 2).
+        var feed: [[String: Any]] = (1...19).map { i in
+            release(tag: "checkleft-v0.1.0-alpha.\(200 - i)")
+        }
+        feed.append(releaseWithoutAsset(tag: "boss-v1.0.31"))
+        feed.append(release(tag: "boss-v1.0.30"))
+        feed.append(release(tag: "boss-v1.0.29"))
+
+        let recorder = RequestRecorder()
+        let firstCheck = Counter()
+        let paginatedPages = paginatedJSONPages(from: feed, pageSize: UpdateChecker.pageSize)
+        let seedData = jsonData([release(tag: "boss-v1.0.28")])
+        let fetcher = HTTPFetcher { request in
+            recorder.record(request)
+            if firstCheck.next() == 1 {
+                // Seed storedETag on an initial check so we can verify page 2 omits If-None-Match.
+                return (seedData, self.response200(headers: ["ETag": "\"etag-p1\""]))
+            }
+            let page = Self.queryInt(request, name: "page") ?? 1
+            let pageData = page <= paginatedPages.count ? paginatedPages[page - 1] : Data("[]".utf8)
+            let headers = page == 1 ? ["ETag": "\"etag-p1-new\""] : [:]
+            return (pageData, self.response200(headers: headers))
+        }
+        let checker = UpdateChecker(
+            currentVersionString: "1.0.28", fullVersionString: "1.0.28",
+            fetcher: fetcher, retryBackoff: [0, 0])
+
+        _ = await checker.checkForUpdates()
+        let result = await checker.checkForUpdates()
+
+        guard case .available(let update) = result else {
+            return XCTFail("expected .available for boss-v1.0.30 on page 2, got \(result)")
+        }
+        XCTAssertEqual(update.tagName, "boss-v1.0.30")
+        XCTAssertEqual(update.changelog.map(\.version.patch), [30, 29])
+        XCTAssertEqual(recorder.all.count, 3)
+        // Second check's page 1 carries stored ETag; page 2 does not.
+        XCTAssertEqual(recorder.all[1].url?.query, "per_page=20")
+        XCTAssertEqual(recorder.all[1].value(forHTTPHeaderField: "If-None-Match"), "\"etag-p1\"")
+        XCTAssertEqual(recorder.all[2].url?.query, "per_page=20&page=2")
+        XCTAssertNil(recorder.all[2].value(forHTTPHeaderField: "If-None-Match"))
+    }
+
+    /// If `maxPages` full pages contain no qualifying Boss release, discovery is
+    /// incomplete and must surface `.networkError` rather than falsely claiming `.upToDate`.
+    func testIncompleteDiscoveryAfterMaxPagesReturnsNetworkErrorNotUpToDate() async {
+        let total = UpdateChecker.maxPages * UpdateChecker.pageSize
+        let feed: [[String: Any]] = (1...total).map { i in
+            release(tag: "checkleft-v0.1.0-alpha.\(total + 1 - i)")
+        }
+        let recorder = RequestRecorder()
+        let paginatedPages = paginatedJSONPages(from: feed, pageSize: UpdateChecker.pageSize)
+        let fetcher = HTTPFetcher { request in
+            recorder.record(request)
+            let page = Self.queryInt(request, name: "page") ?? 1
+            let pageData = page <= paginatedPages.count ? paginatedPages[page - 1] : Data("[]".utf8)
+            return (pageData, self.response200())
+        }
+        let checker = UpdateChecker(
+            currentVersionString: "1.0.28", fullVersionString: "1.0.28",
+            fetcher: fetcher, retryBackoff: [0, 0])
+
+        let result = await checker.checkForUpdates()
+        guard case .networkError = result else {
+            return XCTFail("expected .networkError when discovery hits page cap, got \(result)")
+        }
+        XCTAssertEqual(recorder.all.count, UpdateChecker.maxPages)
+    }
+
+    /// When a follow-up page is short (< pageSize) and still has no qualifying release,
+    /// the entire feed has been inspected so `.upToDate` is accurate.
+    func testShortFollowUpPageWithNoQualifyingReleaseReturnsUpToDate() async {
+        let feed: [[String: Any]] = (1...25).map { i in
+            release(tag: "repobin-v0.1.0-alpha.\(26 - i)")
+        }
+        let recorder = RequestRecorder()
+        let paginatedPages = paginatedJSONPages(from: feed, pageSize: UpdateChecker.pageSize)
+        let fetcher = HTTPFetcher { request in
+            recorder.record(request)
+            let page = Self.queryInt(request, name: "page") ?? 1
+            let pageData = page <= paginatedPages.count ? paginatedPages[page - 1] : Data("[]".utf8)
+            return (pageData, self.response200())
+        }
+        let checker = UpdateChecker(
+            currentVersionString: "1.0.28", fullVersionString: "1.0.28",
+            fetcher: fetcher, retryBackoff: [0, 0])
+
+        let result = await checker.checkForUpdates()
+        XCTAssertEqual(result, .upToDate)
+        XCTAssertEqual(recorder.all.count, 2)
+    }
+
+    /// Follow-up pages reuse the same transient-failure retry path as page 1.
+    func testFollowUpPageRetriesTransientFailure() async {
+        var feed: [[String: Any]] = (1...20).map { i in
+            release(tag: "checkleft-v0.1.0-alpha.\(21 - i)")
+        }
+        feed.append(release(tag: "boss-v1.0.30"))
+
+        let calls = Counter()
+        let paginatedPages = paginatedJSONPages(from: feed, pageSize: UpdateChecker.pageSize)
+        let fetcher = HTTPFetcher { request in
+            let call = calls.next()
+            let page = Self.queryInt(request, name: "page") ?? 1
+            if page == 2 && call == 2 {
+                return (Data(), self.makeHTTPResponse(statusCode: 504))
+            }
+            let pageData = page <= paginatedPages.count ? paginatedPages[page - 1] : Data("[]".utf8)
+            return (pageData, self.response200())
+        }
+        let checker = UpdateChecker(
+            currentVersionString: "1.0.28", fullVersionString: "1.0.28",
+            fetcher: fetcher, retryBackoff: [0, 0])
+
+        let result = await checker.checkForUpdates()
+        guard case .available(let update) = result else {
+            return XCTFail("expected .available after page 2 retry, got \(result)")
+        }
+        XCTAssertEqual(update.tagName, "boss-v1.0.30")
+        XCTAssertEqual(calls.value, 3)
+    }
 }
 
 // MARK: - Test helpers
 
 extension UpdateCheckerTests {
+
+    private func paginatedJSONPages(from feed: [[String: Any]], pageSize: Int) -> [Data] {
+        stride(from: 0, to: feed.count, by: pageSize).map { start in
+            let end = min(start + pageSize, feed.count)
+            return jsonData(Array(feed[start..<end]))
+        }
+    }
+
+    private static func queryInt(_ request: URLRequest, name: String) -> Int? {
+        guard let url = request.url,
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+              let value = items.first(where: { $0.name == name })?.value else {
+            return nil
+        }
+        return Int(value)
+    }
 
     /// Builds an `UpdateChecker` backed by a stub fetcher serving `releases` as JSON.
     private func makeChecker(

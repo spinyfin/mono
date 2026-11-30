@@ -163,6 +163,13 @@ actor UpdateChecker {
     private var storedETag: String?
     private var lastResult: UpdateCheckResult = .upToDate
 
+    static let pageSize = 20
+
+    /// Maximum number of `pageSize`-entry pages to scan when no qualifying `boss-v*`
+    /// release appears on earlier pages (5 × 20 = 100 entries, matching the former
+    /// single-request window while keeping each individual response small).
+    static let maxPages = 5
+
     /// The page must hold every `boss-v*` release between the running version and the
     /// newest one (the changelog lists them all), and the feed also carries other tools'
     /// releases (about 87 of the last 100 were Boss). A user further behind than the page
@@ -171,14 +178,29 @@ actor UpdateChecker {
     /// cache, right at the API gateway timeout; 20 is ~140 KB. `releases/latest` can't
     /// be used because it returns the newest release of *any* tool in the repo.
     static let releasesURL = URL(
-        string: "https://api.github.com/repos/spinyfin/mono/releases?per_page=20"
+        string: "https://api.github.com/repos/spinyfin/mono/releases?per_page=\(pageSize)"
     )!
 
+    static func releasesURL(page: Int) -> URL {
+        guard page > 1 else { return releasesURL }
+        return URL(
+            string: "https://api.github.com/repos/spinyfin/mono/releases?per_page=\(pageSize)&page=\(page)"
+        )!
+    }
+
     /// Delays before each retry of a transient failure (502/503/504 or a transport
-    /// timeout), so a check makes at most `retryBackoff.count + 1` requests. A cold-cache
-    /// 504 was observed to be followed by a warm 0.5–1.6 s success, so two retries cover it.
+    /// timeout), so each page fetch makes at most `retryBackoff.count + 1` requests.
+    /// A cold-cache 504 was observed to be followed by a warm 0.5–1.6 s success, so
+    /// two retries cover it.
+    ///
+    /// Worst-case latency tradeoff: with `requestTimeout = 15` s and `[1, 2]` s
+    /// backoff, a single page that times out on every attempt takes up to
+    /// `3 × 15 + 1 + 2 = 48` s before surfacing `.networkError`. Fifteen seconds is
+    /// generous for a ~140 KB `per_page=20` payload (warm responses complete in
+    /// 0.5–1.6 s) while bounding manual-check wait time compared to the default 60 s
+    /// URLRequest timeout.
     private let retryBackoff: [TimeInterval]
-    private static let requestTimeout: TimeInterval = 25
+    private static let requestTimeout: TimeInterval = 15
 
     // Regex is not Sendable but is immutable after compilation; nonisolated(unsafe)
     // is correct here — we never mutate this value after first use.
@@ -222,91 +244,152 @@ actor UpdateChecker {
             "update check: current=\(self.currentVersion.description, privacy: .public) url=\(Self.releasesURL.absoluteString, privacy: .public) conditionalRequest=\(usingETag, privacy: .public)"
         )
 
-        var request = URLRequest(url: Self.releasesURL)
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
-        request.setValue("Boss/\(userAgentVersion)", forHTTPHeaderField: "User-Agent")
-        if let etag = storedETag {
-            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
-        }
+        var page1ETag: String?
+        var accumulatedReleases: [GitHubRelease] = []
 
-        request.timeoutInterval = Self.requestTimeout
+        for page in 1...Self.maxPages {
+            let request = buildRequest(page: page, etag: page == 1 ? storedETag : nil)
+            let data: Data
+            let response: HTTPURLResponse
+            switch await fetchWithRetry(request) {
+            case .response(let d, let r):
+                (data, response) = (d, r)
+            case .failure(let result):
+                return result
+            }
 
-        let data: Data
-        let response: HTTPURLResponse
-        var attempt = 0
-        while true {
-            do {
-                let (d, r) = try await fetcher.fetch(request)
-                if Self.isTransient(status: r.statusCode), attempt < retryBackoff.count {
-                    checkerLog.warning(
-                        "update check: HTTP \(r.statusCode, privacy: .public) request-id=\(r.value(forHTTPHeaderField: "x-github-request-id") ?? "none", privacy: .public) — retry \(attempt + 1, privacy: .public)/\(self.retryBackoff.count, privacy: .public)"
-                    )
-                } else {
-                    (data, response) = (d, r)
-                    break
+            switch response.statusCode {
+            case 200:
+                if page == 1 {
+                    page1ETag = response.value(forHTTPHeaderField: "ETag")
                 }
-            } catch let error as URLError where error.code == .timedOut && attempt < retryBackoff.count {
-                checkerLog.warning("update check: timed out — retry \(attempt + 1, privacy: .public)/\(self.retryBackoff.count, privacy: .public)")
-            } catch {
-                checkerLog.error("update check: network error — \(error.localizedDescription, privacy: .public)")
-                return .networkError(error.localizedDescription)
+                checkerLog.info("update check: HTTP 200 (page \(page, privacy: .public)) — parsing release feed")
+                let pageReleases: [GitHubRelease]
+                do {
+                    let decoder = JSONDecoder()
+                    decoder.dateDecodingStrategy = .iso8601
+                    pageReleases = try decoder.decode([GitHubRelease].self, from: data)
+                } catch {
+                    checkerLog.error("update check: JSON decode failed — \(error.localizedDescription, privacy: .public)")
+                    return .networkError("JSON decode failed: \(error.localizedDescription)")
+                }
+
+                checkerLog.info(
+                    "update check: parsed \(pageReleases.count, privacy: .public) releases from page \(page, privacy: .public)"
+                )
+                accumulatedReleases.append(contentsOf: pageReleases)
+
+                if let result = evaluateReleases(accumulatedReleases) {
+                    if case .networkError = result {
+                        return result
+                    }
+                    if let etag = page1ETag {
+                        storedETag = etag
+                    }
+                    lastResult = result
+                    return result
+                }
+
+                if pageReleases.count < Self.pageSize {
+                    checkerLog.info("update check: no qualifying boss-v* release found (end of feed) — up-to-date")
+                    if let etag = page1ETag {
+                        storedETag = etag
+                    }
+                    lastResult = .upToDate
+                    return .upToDate
+                }
+
+                checkerLog.info(
+                    "update check: no qualifying boss-v* release on page \(page, privacy: .public)/\(Self.maxPages, privacy: .public) — fetching next page"
+                )
+
+            case 304 where page == 1:
+                checkerLog.info("update check: HTTP 304 (cache hit, feed unchanged since last check)")
+                return lastResult
+
+            case 403, 429:
+                let retryAfter = parseRateLimitReset(from: response)
+                checkerLog.warning(
+                    "update check: rate limited (HTTP \(response.statusCode, privacy: .public)) request-id=\(response.value(forHTTPHeaderField: "x-github-request-id") ?? "none", privacy: .public) — retry after \(retryAfter.description, privacy: .public)"
+                )
+                return .rateLimited(retryAfter: retryAfter)
+
+            default:
+                checkerLog.error(
+                    "update check: unexpected HTTP \(response.statusCode, privacy: .public) request-id=\(response.value(forHTTPHeaderField: "x-github-request-id") ?? "none", privacy: .public)"
+                )
+                return .networkError("HTTP \(response.statusCode)")
             }
-            try? await Task.sleep(for: .seconds(retryBackoff[attempt]))
-            attempt += 1
         }
 
-        switch response.statusCode {
-        case 200:
-            if let etag = response.value(forHTTPHeaderField: "ETag") {
-                storedETag = etag
-            }
-            checkerLog.info("update check: HTTP 200 — parsing release feed")
-            let result = parseReleases(from: data)
-            lastResult = result
-            return result
-
-        case 304:
-            checkerLog.info("update check: HTTP 304 (cache hit, feed unchanged since last check)")
-            return lastResult
-
-        case 403, 429:
-            let retryAfter = parseRateLimitReset(from: response)
-            checkerLog.warning(
-                "update check: rate limited (HTTP \(response.statusCode, privacy: .public)) request-id=\(response.value(forHTTPHeaderField: "x-github-request-id") ?? "none", privacy: .public) — retry after \(retryAfter.description, privacy: .public)"
-            )
-            return .rateLimited(retryAfter: retryAfter)
-
-        default:
-            checkerLog.error(
-                "update check: unexpected HTTP \(response.statusCode, privacy: .public) request-id=\(response.value(forHTTPHeaderField: "x-github-request-id") ?? "none", privacy: .public)"
-            )
-            return .networkError("HTTP \(response.statusCode)")
-        }
+        let scannedCount = Self.maxPages * Self.pageSize
+        checkerLog.error(
+            "update check: no qualifying boss-v* release found in first \(scannedCount, privacy: .public) releases (discovery incomplete)"
+        )
+        return .networkError("No qualifying boss-v* release found in first \(scannedCount) releases")
     }
 
     // MARK: - Private helpers
+
+    private enum FetchOutcome {
+        case response(Data, HTTPURLResponse)
+        case failure(UpdateCheckResult)
+    }
+
+    private func buildRequest(page: Int, etag: String?) -> URLRequest {
+        var request = URLRequest(url: Self.releasesURL(page: page))
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+        request.setValue("Boss/\(userAgentVersion)", forHTTPHeaderField: "User-Agent")
+        if let etag {
+            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        }
+        request.timeoutInterval = Self.requestTimeout
+        return request
+    }
+
+    private func fetchWithRetry(_ request: URLRequest) async -> FetchOutcome {
+        var attempt = 0
+        while true {
+            if Task.isCancelled {
+                checkerLog.info("update check: cancelled before attempt \(attempt + 1, privacy: .public)")
+                return .failure(.networkError("Cancelled"))
+            }
+            do {
+                let (data, response) = try await fetcher.fetch(request)
+                if Self.isTransient(status: response.statusCode), attempt < retryBackoff.count {
+                    checkerLog.warning(
+                        "update check: HTTP \(response.statusCode, privacy: .public) request-id=\(response.value(forHTTPHeaderField: "x-github-request-id") ?? "none", privacy: .public) — retry \(attempt + 1, privacy: .public)/\(self.retryBackoff.count, privacy: .public)"
+                    )
+                } else {
+                    return .response(data, response)
+                }
+            } catch let error as URLError where error.code == .timedOut && attempt < retryBackoff.count {
+                checkerLog.warning(
+                    "update check: timed out — retry \(attempt + 1, privacy: .public)/\(self.retryBackoff.count, privacy: .public)"
+                )
+            } catch {
+                checkerLog.error("update check: network error — \(error.localizedDescription, privacy: .public)")
+                return .failure(.networkError(error.localizedDescription))
+            }
+
+            do {
+                try await Task.sleep(for: .seconds(retryBackoff[attempt]))
+            } catch {
+                checkerLog.info("update check: cancelled during retry backoff")
+                return .failure(.networkError("Cancelled"))
+            }
+            attempt += 1
+        }
+    }
 
     private static func isTransient(status: Int) -> Bool {
         status == 502 || status == 503 || status == 504
     }
 
-    private func parseReleases(from data: Data) -> UpdateCheckResult {
-        let releases: [GitHubRelease]
-        do {
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            releases = try decoder.decode([GitHubRelease].self, from: data)
-        } catch {
-            checkerLog.error("update check: JSON decode failed — \(error.localizedDescription, privacy: .public)")
-            return .networkError("JSON decode failed: \(error.localizedDescription)")
-        }
-
-        checkerLog.info("update check: parsed \(releases.count, privacy: .public) releases from feed")
-
+    private func evaluateReleases(_ releases: [GitHubRelease]) -> UpdateCheckResult? {
         guard let (latestVersion, release, asset) = selectBestRelease(from: releases) else {
-            checkerLog.info("update check: no qualifying boss-v* release found — up-to-date")
-            return .upToDate
+            return nil
         }
         guard latestVersion > currentVersion else {
             checkerLog.info(
