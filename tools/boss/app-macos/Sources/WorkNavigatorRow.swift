@@ -72,6 +72,7 @@ struct NavigatorRowPresentation {
         var parts: [String] = [
             row.projection.knownSection?.title, row.task.kindLabel, row.task.name,
             row.projection.reasonLabel, project,
+            row.task.shortID.map { "ID T\($0)" },
             row.projection.knownSection == .working ? (isWorkerActive ? "Worker active" : "Worker idle") : nil,
             "\(row.projection.questionCount) questions or input requests",
             "\(row.projection.revisions.open) open revisions",
@@ -119,10 +120,10 @@ struct WorkNavigatorRow: View {
             // The status-dot column is always reserved so kind icons and titles
             // share one left edge across every section.
             ZStack {
-                if row.projection.knownSection == .working {
+                if row.projection.knownSection == .working && isWorkerActive {
                     Image(systemName: "circle.fill").font(.system(size: 5))
-                        .foregroundStyle(isWorkerActive ? Color.green : Color(nsColor: .tertiaryLabelColor))
-                        .symbolEffect(.pulse, options: .repeating, isActive: isWorkerActive && !reduceMotion)
+                        .foregroundStyle(Color.green)
+                        .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
                 }
             }
             .frame(width: 8)
