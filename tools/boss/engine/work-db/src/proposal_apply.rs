@@ -106,6 +106,7 @@ pub fn apply_policy(kind: ProposalKind) -> ProposalApplyPolicy {
         | ProposalKind::PrCreated
         | ProposalKind::ReviewGuide
         | ProposalKind::ReviewReport
+        | ProposalKind::FindingDisposition
         | ProposalKind::RunDone
         | ProposalKind::Wait => ProposalApplyPolicy::AutoApply,
         // Staged at submission (member reported, batch → applying) but the
@@ -222,6 +223,9 @@ pub(super) fn apply_in_transaction(
             ctx.prepared_guide.context("missing prepared guide")?,
         ),
         ProposalKind::ReviewReport => apply_review_report(tx, execution_id, payload_json, proposal_id),
+        ProposalKind::FindingDisposition => {
+            super::finding_dispositions::apply_finding_disposition(tx, execution_id, payload_json, proposal_id)
+        }
         ProposalKind::RunDone => apply_run_done(tx, execution_id, payload_json, proposal_id, ctx.question_worker),
         ProposalKind::Wait => apply_wait(payload_json).map(ApplyDecision::Applied),
         ProposalKind::ReviewVerdict => apply_review_verdict(tx, execution_id, payload_json, proposal_id),

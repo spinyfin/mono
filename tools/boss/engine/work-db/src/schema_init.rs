@@ -1268,6 +1268,10 @@ mod floor_tests {
             super::super::coordinator_usage::FACTS_TYPED_AND_INDEXES_MIGRATION_ID,
             Box::new(|c| super::super::coordinator_usage::migrate_facts_typed_and_indexes(c).unwrap()),
         ));
+        steps.push((
+            super::super::finding_dispositions::MIGRATION_ID,
+            Box::new(|c| super::super::finding_dispositions::migrate(c).unwrap()),
+        ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {
             apply(&expected);

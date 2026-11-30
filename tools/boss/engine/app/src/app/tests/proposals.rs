@@ -1895,6 +1895,11 @@ async fn every_kind_can_be_submitted() {
                     "contradictions": [],
                 },
             }),
+            ProposalKind::FindingDisposition => json!({
+                "finding_id": "f_1",
+                "disposition": "rejected_premise",
+                "evidence": "src/lib.rs:42 already guards null",
+            }),
             ProposalKind::RunDone => json!({"outcome": "delivered", "summary": "S"}),
             ProposalKind::Wait => json!({"reason": "bazel test", "duration_secs": 60}),
             ProposalKind::Revise => json!({"brief": "Fix it"}),
@@ -1926,6 +1931,19 @@ async fn every_kind_can_be_submitted() {
             assert_eq!(error.code, ProposalErrorCode::NotAccepted);
             assert!(
                 error.message.contains("no running review-guide attempt"),
+                "{}",
+                error.message
+            );
+            continue;
+        }
+        if kind == ProposalKind::FindingDisposition {
+            // The fixture is a plain chore run whose description lists no
+            // review findings; an unknown finding id is refused synchronously
+            // without storing a row.
+            let error = rejected(response);
+            assert_eq!(error.code, ProposalErrorCode::NotAccepted);
+            assert!(
+                error.message.contains("not listed in this revision's description"),
                 "{}",
                 error.message
             );
@@ -2915,49 +2933,6 @@ async fn review_guide_invented_link_is_rejected_and_a_corrected_resubmission_pub
     assert_eq!(proposal.state, ProposalState::Applied);
     let summary = db.get_pr_review_guide_summary_for_root(&root).unwrap().unwrap();
     assert_eq!(summary.lifecycle, "ready");
-}
-
-#[tokio::test]
-async fn review_guide_submission_cannot_bind_to_another_execution_or_a_chore() {
-    let fx = WorkerFixture::new();
-    let mismatched = call_with_peer(
-        &fx.server_state,
-        Some(fx.peer_pid),
-        submit_request(
-            "exec_other",
-            ProposalKind::ReviewGuide,
-            json!({"body_markdown": "# Guide"}),
-        ),
-    )
-    .await;
-    assert!(matches!(mismatched, FrontendEvent::ProposalRejected { .. }));
-    let response = call_with_peer(
-        &fx.server_state,
-        Some(fx.peer_pid),
-        submit_request(
-            &fx.execution_id,
-            ProposalKind::ReviewGuide,
-            json!({"body_markdown": "# Guide"}),
-        ),
-    )
-    .await;
-    let FrontendEvent::ProposalRejected { error } = response else {
-        panic!("{response:?}")
-    };
-    assert_eq!(error.code, ProposalErrorCode::NotAccepted);
-    assert!(
-        error.message.contains("no running review-guide attempt"),
-        "{}",
-        error.message
-    );
-    assert!(
-        fx.server_state
-            .work_db
-            .list_worker_proposals_for_execution(&fx.execution_id, ProposalKind::ReviewGuide)
-            .unwrap()
-            .is_empty(),
-        "a refused guide must not leave a stored proposal row behind",
-    );
 }
 
 /// A declared wait must reach every consumer of the live-state snapshot

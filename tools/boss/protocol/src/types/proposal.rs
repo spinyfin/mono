@@ -36,6 +36,7 @@ pub enum ProposalKind {
     ReviewGuide,
     ReviewReport,
     ReviewVerdict,
+    FindingDisposition,
     RunDone,
     /// Worker-declared, time-bounded wait: the calling execution is
     /// deliberately idle on a long-running job and the produce-a-PR nudge
@@ -78,6 +79,7 @@ impl ProposalKind {
         ProposalKind::ReviewGuide,
         ProposalKind::ReviewReport,
         ProposalKind::ReviewVerdict,
+        ProposalKind::FindingDisposition,
         ProposalKind::RunDone,
         ProposalKind::Wait,
         ProposalKind::Revise,
@@ -126,6 +128,7 @@ impl ProposalKind {
             | ProposalKind::ReviewGuide
             | ProposalKind::ReviewReport
             | ProposalKind::ReviewVerdict
+            | ProposalKind::FindingDisposition
             | ProposalKind::RunDone
             | ProposalKind::Wait => false,
         }
@@ -143,6 +146,7 @@ impl ProposalKind {
             ProposalKind::ReviewGuide => "review_guide",
             ProposalKind::ReviewReport => "review_report",
             ProposalKind::ReviewVerdict => "review_verdict",
+            ProposalKind::FindingDisposition => "finding_disposition",
             ProposalKind::RunDone => "run_done",
             ProposalKind::Wait => "wait",
             ProposalKind::Revise => "revise",
@@ -177,6 +181,7 @@ impl std::str::FromStr for ProposalKind {
             "review_guide" => Ok(ProposalKind::ReviewGuide),
             "review_report" => Ok(ProposalKind::ReviewReport),
             "review_verdict" => Ok(ProposalKind::ReviewVerdict),
+            "finding_disposition" => Ok(ProposalKind::FindingDisposition),
             "run_done" => Ok(ProposalKind::RunDone),
             "wait" => Ok(ProposalKind::Wait),
             "revise" => Ok(ProposalKind::Revise),
@@ -190,7 +195,7 @@ impl std::str::FromStr for ProposalKind {
             other => Err(format!(
                 "unknown proposal kind `{other}`; expected one of: attention, effort_escalation, \
                  blocked, deferred_scope, followup_task, automation_outcome, pr_created, review_guide, review_report, \
-                 review_verdict, run_done, wait, revise, precursor, depend, undepend, redispatch, clear_signal, \
+                 review_verdict, finding_disposition, run_done, wait, revise, precursor, depend, undepend, redispatch, clear_signal, \
                  archive_revision, unblock"
             )),
         }
@@ -473,6 +478,66 @@ pub struct ReviewReportProposalPayload {
 pub struct ReviewVerdictProposalPayload {
     pub batch_id: String,
     pub verdict: serde_json::Value,
+}
+
+/// Closed vocabulary for a revision worker's disposition of an automated-review
+/// finding whose premise it rejects rather than fixing in code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingDisposition {
+    /// The finding's factual premise is false.
+    RejectedPremise,
+    /// The reported defect could not be reproduced.
+    NotReproducible,
+    /// The finding is already addressed by existing code or behaviour.
+    AlreadyHandled,
+}
+
+impl FindingDisposition {
+    pub const ALL: &'static [FindingDisposition] = &[
+        FindingDisposition::RejectedPremise,
+        FindingDisposition::NotReproducible,
+        FindingDisposition::AlreadyHandled,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FindingDisposition::RejectedPremise => "rejected_premise",
+            FindingDisposition::NotReproducible => "not_reproducible",
+            FindingDisposition::AlreadyHandled => "already_handled",
+        }
+    }
+}
+
+impl std::fmt::Display for FindingDisposition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for FindingDisposition {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "rejected_premise" => Ok(FindingDisposition::RejectedPremise),
+            "not_reproducible" => Ok(FindingDisposition::NotReproducible),
+            "already_handled" => Ok(FindingDisposition::AlreadyHandled),
+            other => Err(format!(
+                "unknown finding disposition `{other}`; expected one of: \
+                 rejected_premise, not_reproducible, already_handled"
+            )),
+        }
+    }
+}
+
+/// Payload for [`ProposalKind::FindingDisposition`]: a revision worker's
+/// evidence-backed rejection of an automated-review finding listed in its
+/// revision description.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FindingDispositionProposalPayload {
+    pub finding_id: String,
+    pub disposition: FindingDisposition,
+    pub evidence: String,
 }
 
 /// How a run ended, as the worker itself states it in a

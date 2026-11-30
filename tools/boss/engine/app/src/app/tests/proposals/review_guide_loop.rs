@@ -256,3 +256,46 @@ async fn revision_delivery_automatically_regenerates_guide_and_preserves_feedbac
     assert_eq!(preserved.guide_context, Some(original_context));
     assert_eq!(preserved.revise_task_id.as_deref(), Some(task_id.as_str()));
 }
+
+#[tokio::test]
+async fn review_guide_submission_cannot_bind_to_another_execution_or_a_chore() {
+    let fx = WorkerFixture::new();
+    let mismatched = call_with_peer(
+        &fx.server_state,
+        Some(fx.peer_pid),
+        submit_request(
+            "exec_other",
+            ProposalKind::ReviewGuide,
+            json!({"body_markdown": "# Guide"}),
+        ),
+    )
+    .await;
+    assert!(matches!(mismatched, FrontendEvent::ProposalRejected { .. }));
+    let response = call_with_peer(
+        &fx.server_state,
+        Some(fx.peer_pid),
+        submit_request(
+            &fx.execution_id,
+            ProposalKind::ReviewGuide,
+            json!({"body_markdown": "# Guide"}),
+        ),
+    )
+    .await;
+    let FrontendEvent::ProposalRejected { error } = response else {
+        panic!("{response:?}")
+    };
+    assert_eq!(error.code, ProposalErrorCode::NotAccepted);
+    assert!(
+        error.message.contains("no running review-guide attempt"),
+        "{}",
+        error.message
+    );
+    assert!(
+        fx.server_state
+            .work_db
+            .list_worker_proposals_for_execution(&fx.execution_id, ProposalKind::ReviewGuide)
+            .unwrap()
+            .is_empty(),
+        "a refused guide must not leave a stored proposal row behind",
+    );
+}

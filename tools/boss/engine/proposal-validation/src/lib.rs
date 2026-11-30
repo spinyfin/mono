@@ -34,12 +34,12 @@ use std::str::FromStr;
 use boss_protocol::{
     ArchiveRevisionProposalPayload, AttentionProposalPayload, AutomationOutcomeProposalPayload, BlockedProposalPayload,
     CLEARABLE_BLOCK_REASONS, ClearSignalProposalPayload, DeferredScopeProposalPayload, DependProposalPayload,
-    EffortEscalationProposalPayload, FollowupTaskProposalPayload, PROPOSAL_CAP_PER_KIND_PER_EXECUTION,
-    PROPOSAL_CAP_TOTAL_PER_EXECUTION, PrCreatedProposalPayload, PrecursorProposalPayload, ProgressionQuestionCriterion,
-    ProposalErrorCode, ProposalFieldError, ProposalKind, ProposalSubmissionError, RedispatchProposalPayload,
-    ReviewReportProposalPayload, ReviewVerdictProposalPayload, ReviseProposalPayload, RunDoneOutcome,
-    RunDoneProposalPayload, UnblockProposalPayload, UndependProposalPayload, WAIT_MAX_DURATION_SECS,
-    WaitProposalPayload,
+    EffortEscalationProposalPayload, FindingDisposition, FindingDispositionProposalPayload,
+    FollowupTaskProposalPayload, PROPOSAL_CAP_PER_KIND_PER_EXECUTION, PROPOSAL_CAP_TOTAL_PER_EXECUTION,
+    PrCreatedProposalPayload, PrecursorProposalPayload, ProgressionQuestionCriterion, ProposalErrorCode,
+    ProposalFieldError, ProposalKind, ProposalSubmissionError, RedispatchProposalPayload, ReviewReportProposalPayload,
+    ReviewVerdictProposalPayload, ReviseProposalPayload, RunDoneOutcome, RunDoneProposalPayload,
+    UnblockProposalPayload, UndependProposalPayload, WAIT_MAX_DURATION_SECS, WaitProposalPayload,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -274,6 +274,27 @@ pub fn validate_payload(kind: ProposalKind, payload: &Value) -> Result<Validated
             to_json(&ReviewVerdictProposalPayload {
                 batch_id: batch_id.unwrap_or_default(),
                 verdict: verdict.unwrap_or_default(),
+            })
+        }
+        ProposalKind::FindingDisposition => {
+            let finding_id = reader.required_text("finding_id", MAX_SHORT_FIELD_CHARS);
+            let disposition = reader.required_enum::<FindingDisposition>("disposition");
+            let evidence = reader.required_text("evidence", MAX_LONG_FIELD_CHARS);
+            if let Some(evidence) = evidence.as_deref()
+                && !evidence_cites_checkable_fact(evidence)
+            {
+                reader.error(
+                    "evidence",
+                    "evidence must cite something checkable: a `file:line` reference, a \
+                     backticked test/command/symbol (e.g. `` `fn foo` `` or `` `bazel test ...` ``), \
+                     or a quoted passage from the brief (\"...\")",
+                );
+            }
+            reader.finish()?;
+            to_json(&FindingDispositionProposalPayload {
+                finding_id: finding_id.unwrap_or_default(),
+                disposition: disposition.unwrap_or(FindingDisposition::RejectedPremise),
+                evidence: evidence.unwrap_or_default(),
             })
         }
         ProposalKind::RunDone => {
@@ -575,6 +596,78 @@ fn quoted_marker_field_problem(text: &str) -> Option<String> {
         return Some("must not contain a newline — this field is embedded in a single-line marker".to_owned());
     }
     None
+}
+
+/// Returns `true` when `evidence` cites at least one concrete, checkable fact:
+/// - a `file:line` reference (e.g. `src/lib.rs:42` or `a/b/foo:12`),
+/// - a non-empty backticked test, command, or symbol (`` `...` ``), or
+/// - a quoted passage from the brief (`"..."` or `“...”`).
+fn evidence_cites_checkable_fact(evidence: &str) -> bool {
+    has_file_line_reference(evidence) || has_backticked_citation(evidence) || has_quoted_passage(evidence)
+}
+
+fn has_file_line_reference(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (colon_idx, &b) in bytes.iter().enumerate() {
+        if b != b':' || colon_idx == 0 || colon_idx + 1 >= bytes.len() {
+            continue;
+        }
+        if !bytes[colon_idx + 1].is_ascii_digit() {
+            continue;
+        }
+        // Walk backward over the path token preceding `:`.
+        let mut start = colon_idx;
+        while start > 0 {
+            let prev = bytes[start - 1];
+            if prev.is_ascii_alphanumeric() || matches!(prev, b'.' | b'/' | b'_' | b'-') {
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+        let path_part = &text[start..colon_idx];
+        // Require a path/file separator (`.` or `/`) and at least one letter so
+        // wall-clock times like `10:30` or bare ratios like `1:2` do not match.
+        if (path_part.contains('.') || path_part.contains('/')) && path_part.bytes().any(|c| c.is_ascii_alphabetic()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_backticked_citation(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(open) = rest.find('`') {
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('`') else {
+            break;
+        };
+        let inner = after_open[..close].trim();
+        if !inner.is_empty() && inner.chars().any(|c| c.is_ascii_alphanumeric()) {
+            return true;
+        }
+        rest = &after_open[close + 1..];
+    }
+    false
+}
+
+fn has_quoted_passage(text: &str) -> bool {
+    fn has_delimited_quote(text: &str, open_ch: char, close_ch: char) -> bool {
+        let mut rest = text;
+        while let Some(open) = rest.find(open_ch) {
+            let after_open = &rest[open + open_ch.len_utf8()..];
+            let Some(close) = after_open.find(close_ch) else {
+                break;
+            };
+            let inner = after_open[..close].trim();
+            if inner.chars().count() >= 4 && inner.chars().any(|c| c.is_alphanumeric()) {
+                return true;
+            }
+            rest = &after_open[close + close_ch.len_utf8()..];
+        }
+        false
+    }
+    has_delimited_quote(text, '"', '"') || has_delimited_quote(text, '\u{201c}', '\u{201d}')
 }
 
 fn json_type_name(value: &Value) -> &'static str {
