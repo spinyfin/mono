@@ -1279,6 +1279,8 @@ pub use trunk_merge_intents::{ActiveTrunkMergeIntent, TrunkMergeIntent, TrunkMer
 
 mod legacy_store_cleanup;
 pub use legacy_store_cleanup::{LegacyStoreCleanup, LegacyStoreCleanupStatus};
+mod finding_dispositions;
+pub use finding_dispositions::FindingDispositionRecord;
 mod preserved_cleanup;
 mod preserved_work;
 mod teardown_preservation_attention;

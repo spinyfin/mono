@@ -175,6 +175,10 @@ pub mod proposal {
             assert_eq!(back, envelope);
             assert_eq!(wire_kind(ProposalKind::RunDone), v1::ProposalKind::RunDone);
             assert_eq!(wire_kind(ProposalKind::Blocked), v1::ProposalKind::OtherValidated);
+            assert_eq!(
+                wire_kind(ProposalKind::FindingDisposition),
+                v1::ProposalKind::OtherValidated
+            );
             assert!(is_run_write_contract(GUIDE_OUTCOME));
             assert!(!is_run_write_contract(PROPOSAL_JSON));
         }

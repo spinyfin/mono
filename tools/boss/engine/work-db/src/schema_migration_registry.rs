@@ -533,6 +533,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: family_outcomes::migrate,
         },
         Migration {
+            id: finding_dispositions::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: finding_dispositions::migrate,
+        },
+        Migration {
             id: "20261109_1930_preserved_archive_cleanup".into(),
             legacy_version: None,
             apply: preserved_cleanup::migrate_archive_cleanup,

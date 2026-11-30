@@ -104,6 +104,11 @@ boss_metrics::register_counter!(
     "SubmitProposal accepted a proposal of kind `review_verdict`.",
 );
 boss_metrics::register_counter!(
+    PROPOSAL_SUBMITTED_FINDING_DISPOSITION,
+    "worker_proposals.submitted.finding_disposition",
+    "SubmitProposal accepted a proposal of kind `finding_disposition`.",
+);
+boss_metrics::register_counter!(
     PROPOSAL_SUBMITTED_RUN_DONE,
     "worker_proposals.submitted.run_done",
     "SubmitProposal accepted a proposal of kind `run_done` — a worker declared its run finished.",
@@ -183,6 +188,7 @@ pub fn register_metrics(registry: &Registry) {
     registry.register_counter(&PROPOSAL_SUBMITTED_REVIEW_GUIDE);
     registry.register_counter(&PROPOSAL_SUBMITTED_REVIEW_REPORT);
     registry.register_counter(&PROPOSAL_SUBMITTED_REVIEW_VERDICT);
+    registry.register_counter(&PROPOSAL_SUBMITTED_FINDING_DISPOSITION);
     registry.register_counter(&PROPOSAL_SUBMITTED_RUN_DONE);
     registry.register_counter(&PROPOSAL_SUBMITTED_WAIT);
     registry.register_counter(&PROPOSAL_SUBMITTED_REVISE);
@@ -210,6 +216,7 @@ fn record_proposal_submitted(metrics: &Registry, kind: ProposalKind) {
         ProposalKind::ReviewGuide => PROPOSAL_SUBMITTED_REVIEW_GUIDE.inc(metrics),
         ProposalKind::ReviewReport => PROPOSAL_SUBMITTED_REVIEW_REPORT.inc(metrics),
         ProposalKind::ReviewVerdict => PROPOSAL_SUBMITTED_REVIEW_VERDICT.inc(metrics),
+        ProposalKind::FindingDisposition => PROPOSAL_SUBMITTED_FINDING_DISPOSITION.inc(metrics),
         ProposalKind::RunDone => PROPOSAL_SUBMITTED_RUN_DONE.inc(metrics),
         ProposalKind::Wait => PROPOSAL_SUBMITTED_WAIT.inc(metrics),
         ProposalKind::Revise => PROPOSAL_SUBMITTED_REVISE.inc(metrics),

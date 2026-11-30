@@ -177,6 +177,18 @@ pub fn render_revision_instructions(result: &ReviewResult, origin: ReviewOrigin)
          state which finding you are not fixing and exactly why (technical blocker,\n\
          out-of-scope dependency, requires a decision from the repo owner, etc.). Do NOT silently\n\
          file a follow-up or leave a TODO. The default is to do the work.\n\
+         \n\
+         **Rejecting a finding whose premise is false is a valid outcome** — when you\n\
+         have concrete, checkable evidence that a finding's premise is factually wrong,\n\
+         not reproducible, or already handled, record it explicitly with:\n\
+         \n\
+         ```sh\n\
+         \"$BOSS_BIN\" propose finding-disposition --finding <id> --disposition rejected_premise|not_reproducible|already_handled --evidence \"<checkable evidence>\"\n\
+         ```\n\
+         \n\
+         Cite something checkable in `--evidence` (a `file:line` reference, a backticked\n\
+         test/command/symbol, or a quoted passage from the task description). Never reject or skip\n\
+         a finding silently.\n\
          \n",
         origin.describe(),
         findings.len()
@@ -234,6 +246,110 @@ pub fn render_revision_instructions(result: &ReviewResult, origin: ReviewOrigin)
 
     out.push_str(&format!("**Review summary:** {}\n", result.summary));
     out
+}
+
+/// A finding entry parsed from a revision description produced by
+/// [`render_revision_instructions`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedRevisionFinding {
+    pub id: String,
+    pub severity: ReviewFindingSeverity,
+    pub sources: Vec<String>,
+}
+
+/// Parse finding ids, severities, and reviewer sources from a revision
+/// description rendered by [`render_revision_instructions`].
+///
+/// Only finding sections that carry a `**Finding id:** \`<id>\`` line are
+/// returned. Severity is read from the enclosing `### [<severity>] ...`
+/// heading, and optional `**Sources:** \`a\`, \`b\`` lines are collected as
+/// reviewer source names.
+pub fn parse_revision_findings(description: &str) -> Vec<ParsedRevisionFinding> {
+    let mut findings = Vec::new();
+    let mut current_severity: Option<ReviewFindingSeverity> = None;
+    let mut current_id: Option<String> = None;
+    let mut current_sources: Vec<String> = Vec::new();
+    let mut in_header = false;
+
+    let flush = |findings: &mut Vec<ParsedRevisionFinding>,
+                 severity: &mut Option<ReviewFindingSeverity>,
+                 id: &mut Option<String>,
+                 sources: &mut Vec<String>| {
+        if let (Some(sev), Some(finding_id)) = (severity.take(), id.take()) {
+            findings.push(ParsedRevisionFinding {
+                id: finding_id,
+                severity: sev,
+                sources: std::mem::take(sources),
+            });
+        } else {
+            *severity = None;
+            *id = None;
+            sources.clear();
+        }
+    };
+
+    for raw_line in description.lines() {
+        let line = raw_line.trim_end();
+        if let Some(rest) = line.strip_prefix("### [") {
+            flush(
+                &mut findings,
+                &mut current_severity,
+                &mut current_id,
+                &mut current_sources,
+            );
+            if let Some(end) = rest.find(']') {
+                current_severity = match &rest[..end] {
+                    "critical" => Some(ReviewFindingSeverity::Critical),
+                    "high" => Some(ReviewFindingSeverity::High),
+                    "medium" => Some(ReviewFindingSeverity::Medium),
+                    "low" => Some(ReviewFindingSeverity::Low),
+                    _ => None,
+                };
+                in_header = current_severity.is_some();
+            } else {
+                in_header = false;
+            }
+            continue;
+        }
+        if !in_header {
+            continue;
+        }
+        if line.is_empty() {
+            in_header = false;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("**Finding id:**") {
+            if let Some(id) = rest
+                .trim()
+                .strip_prefix('`')
+                .and_then(|s| s.strip_suffix('`'))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                current_id = Some(id.to_owned());
+            }
+        } else if let Some(rest) = line.strip_prefix("**Sources:**") {
+            current_sources = rest
+                .split(',')
+                .filter_map(|item| {
+                    item.trim()
+                        .strip_prefix('`')
+                        .and_then(|s| s.strip_suffix('`'))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .collect();
+        }
+    }
+
+    flush(
+        &mut findings,
+        &mut current_severity,
+        &mut current_id,
+        &mut current_sources,
+    );
+    findings
 }
 
 /// Shared CLAUDE.md body for every read-only review worker — the leaf
@@ -2251,6 +2367,81 @@ mod tests {
         assert!(
             instructions.contains("EXPLICITLY SURFACE"),
             "instructions must require explicit surfacing when a finding cannot be fixed: {instructions}"
+        );
+        // Rejecting a finding whose premise is false with evidence is a valid outcome,
+        // recorded through the typed command rather than silently.
+        assert!(
+            instructions.contains("propose finding-disposition"),
+            "instructions must name the finding-disposition command: {instructions}"
+        );
+        assert!(
+            instructions.contains("rejected_premise|not_reproducible|already_handled"),
+            "instructions must list the finding-disposition values: {instructions}"
+        );
+        assert!(
+            instructions.contains("Never reject or skip\na finding silently."),
+            "instructions must forbid silent rejection: {instructions}"
+        );
+    }
+
+    #[test]
+    fn parse_revision_findings_round_trips_ids_severities_and_sources() {
+        let result = ReviewResult {
+            pr_url: "https://github.com/org/repo/pull/5".to_owned(),
+            head_sha: String::new(),
+            summary: "Summary.".to_owned(),
+            revision_warranted: true,
+            findings: vec![
+                ReviewFinding::builder()
+                    .id("f_low")
+                    .sources(vec!["grok_reviewer".into()])
+                    .severity(ReviewFindingSeverity::Low)
+                    .category(ReviewFindingCategory::Readability)
+                    .file("a.rs")
+                    .title("Minor style")
+                    .detail("Details mentioning **Finding id:** `f_fake` in the body.")
+                    .confidence(ReviewFindingConfidence::Low)
+                    .build(),
+                ReviewFinding::builder()
+                    .id("f_crit")
+                    .sources(vec!["claude_reviewer".into(), "codex_reviewer".into()])
+                    .severity(ReviewFindingSeverity::Critical)
+                    .category(ReviewFindingCategory::Correctness)
+                    .file("b.rs")
+                    .title("Critical bug")
+                    .detail("Fix it.")
+                    .confidence(ReviewFindingConfidence::High)
+                    .build(),
+                ReviewFinding::builder()
+                    .severity(ReviewFindingSeverity::High)
+                    .category(ReviewFindingCategory::Tests)
+                    .file("c.rs")
+                    .title("Finding without id")
+                    .detail("No id line rendered.")
+                    .confidence(ReviewFindingConfidence::Medium)
+                    .build(),
+            ],
+            regression_check: RegressionCheck {
+                performed: true,
+                suspected_deletions: vec![],
+            },
+        };
+        let instructions = render_revision_instructions(&result, test_origin());
+        let parsed = parse_revision_findings(&instructions);
+        assert_eq!(
+            parsed,
+            vec![
+                ParsedRevisionFinding {
+                    id: "f_crit".into(),
+                    severity: ReviewFindingSeverity::Critical,
+                    sources: vec!["claude_reviewer".into(), "codex_reviewer".into()],
+                },
+                ParsedRevisionFinding {
+                    id: "f_low".into(),
+                    severity: ReviewFindingSeverity::Low,
+                    sources: vec!["grok_reviewer".into()],
+                },
+            ]
         );
     }
 

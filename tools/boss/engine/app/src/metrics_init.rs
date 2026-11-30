@@ -237,6 +237,7 @@ mod tests {
                 "worker_proposals.submitted.deferred_scope",
                 "worker_proposals.submitted.depend",
                 "worker_proposals.submitted.effort_escalation",
+                "worker_proposals.submitted.finding_disposition",
                 "worker_proposals.submitted.followup_task",
                 "worker_proposals.submitted.pr_created",
                 "worker_proposals.submitted.precursor",

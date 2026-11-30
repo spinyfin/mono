@@ -142,6 +142,13 @@ pub(crate) enum ProposeCommand {
     /// Example: `boss propose review-verdict --batch-id rvb_abc --verdict-file
     /// verdict.json`
     ReviewVerdict(ReviewVerdictArgs),
+    /// Revision workers only: reject an automated-review finding listed in your
+    /// revision description with checkable evidence showing its premise is
+    /// false, not reproducible, or already handled.
+    ///
+    /// Example: `boss propose finding-disposition --finding f_1 --disposition
+    /// rejected_premise --evidence "src/lib.rs:42 already guards null"`
+    FindingDisposition(FindingDispositionArgs),
     /// Declare that this run is finished — your terminal statement to the
     /// engine, and the only one that applies to every execution kind
     /// (a revision, a reviewer pass, a CI fix and a chore all end the same
@@ -317,6 +324,43 @@ pub(crate) struct ReviewGuideArgs {
     /// Finished Markdown guide. Use a single-quoted shell argument.
     #[arg(long)]
     body: String,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+#[value(rename_all = "snake_case")]
+pub(crate) enum FindingDispositionArg {
+    RejectedPremise,
+    NotReproducible,
+    AlreadyHandled,
+}
+
+impl From<FindingDispositionArg> for boss_protocol::FindingDisposition {
+    fn from(value: FindingDispositionArg) -> Self {
+        match value {
+            FindingDispositionArg::RejectedPremise => boss_protocol::FindingDisposition::RejectedPremise,
+            FindingDispositionArg::NotReproducible => boss_protocol::FindingDisposition::NotReproducible,
+            FindingDispositionArg::AlreadyHandled => boss_protocol::FindingDisposition::AlreadyHandled,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Args)]
+pub(crate) struct FindingDispositionArgs {
+    /// Finding id from this revision's description (e.g. `f_1`).
+    #[arg(long = "finding", value_name = "ID")]
+    finding: String,
+
+    /// Why the finding is being rejected rather than fixed in code.
+    #[arg(long, value_enum)]
+    disposition: FindingDispositionArg,
+
+    /// Checkable evidence supporting the disposition (file:line, backticked
+    /// test/command/symbol, or a quoted passage from the task description).
+    #[arg(long)]
+    evidence: String,
+
+    #[command(flatten)]
+    common: IdempotencyArgs,
 }
 
 /// Shared `--idempotency-key` override, flattened into every kind's args.
@@ -744,6 +788,7 @@ pub(crate) enum ProposalKindArg {
     ReviewGuide,
     ReviewReport,
     ReviewVerdict,
+    FindingDisposition,
     RunDone,
     Wait,
     Revise,
@@ -769,6 +814,7 @@ impl From<ProposalKindArg> for ProposalKind {
             ProposalKindArg::ReviewGuide => ProposalKind::ReviewGuide,
             ProposalKindArg::ReviewReport => ProposalKind::ReviewReport,
             ProposalKindArg::ReviewVerdict => ProposalKind::ReviewVerdict,
+            ProposalKindArg::FindingDisposition => ProposalKind::FindingDisposition,
             ProposalKindArg::RunDone => ProposalKind::RunDone,
             ProposalKindArg::Wait => ProposalKind::Wait,
             ProposalKindArg::Revise => ProposalKind::Revise,
@@ -1032,6 +1078,16 @@ fn payload_for(command: ProposeCommand) -> Result<(ProposalKind, serde_json::Val
             serde_json::to_value(ReviewVerdictProposalPayload {
                 batch_id: args.batch,
                 verdict: read_json_object_file("verdict", args.verdict_file)?,
+            })
+            .map_err(CliError::internal)?,
+            args.common.idempotency_key,
+        ),
+        ProposeCommand::FindingDisposition(args) => (
+            ProposalKind::FindingDisposition,
+            serde_json::to_value(boss_protocol::FindingDispositionProposalPayload {
+                finding_id: args.finding,
+                disposition: boss_protocol::FindingDisposition::from(args.disposition),
+                evidence: args.evidence,
             })
             .map_err(CliError::internal)?,
             args.common.idempotency_key,
@@ -2761,6 +2817,31 @@ mod tests {
             payload,
             serde_json::json!({"batch_id":"rvb_1","verdict":{"outcome":"approved"}})
         );
+    }
+
+    #[test]
+    fn payload_for_finding_disposition_pins_wire_shapes() {
+        for disposition in ["rejected_premise", "not_reproducible", "already_handled"] {
+            let (kind, payload, _) = payload_for(command_for(&[
+                "finding-disposition",
+                "--finding",
+                "f_1",
+                "--disposition",
+                disposition,
+                "--evidence",
+                "src/lib.rs:42 already guards null",
+            ]))
+            .unwrap();
+            assert_eq!(kind, ProposalKind::FindingDisposition);
+            assert_eq!(
+                payload,
+                serde_json::json!({
+                    "finding_id": "f_1",
+                    "disposition": disposition,
+                    "evidence": "src/lib.rs:42 already guards null",
+                })
+            );
+        }
     }
 
     #[test]

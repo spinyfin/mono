@@ -82,6 +82,11 @@ fn valid_payload_for(kind: ProposalKind) -> Value {
                 "contradictions": [],
             },
         }),
+        ProposalKind::FindingDisposition => json!({
+            "finding_id": "f_1",
+            "disposition": "rejected_premise",
+            "evidence": "src/lib.rs:42 already guards null",
+        }),
         ProposalKind::RunDone => json!({"outcome": "delivered", "summary": "opened the PR"}),
         ProposalKind::Wait => json!({"reason": "bazel test still compiling", "duration_secs": 1800}),
         ProposalKind::Revise => json!({"brief": "Fix the flaky retention fixture"}),
@@ -958,4 +963,87 @@ fn run_done_superseded_by_accepts_pr_references_only_on_delivered() {
     );
     let parsed: RunDoneProposalPayload = serde_json::from_str(&blocked_canonical).unwrap();
     assert_eq!(parsed.superseded_by.as_deref(), Some("#2977"));
+}
+
+#[test]
+fn finding_disposition_accepts_checkable_evidence_and_rejects_uncheckable_or_missing() {
+    for (disposition, evidence) in [
+        (
+            "rejected_premise",
+            "src/lib.rs:42 already returns early when input is None",
+        ),
+        (
+            "not_reproducible",
+            "Ran `bazel test //tools/boss/engine/work-db:...` and it passed",
+        ),
+        (
+            "already_handled",
+            "The brief explicitly says \"left unused here\" for this column",
+        ),
+        ("rejected_premise", "Guard is already present in `apply_in_transaction`"),
+    ] {
+        let canonical = ok(
+            ProposalKind::FindingDisposition,
+            json!({
+                "finding_id": "f_1",
+                "disposition": disposition,
+                "evidence": evidence,
+            }),
+        );
+        let parsed: boss_protocol::FindingDispositionProposalPayload = serde_json::from_str(&canonical).unwrap();
+        assert_eq!(parsed.finding_id, "f_1");
+        assert_eq!(parsed.disposition.as_str(), disposition);
+        assert_eq!(parsed.evidence, evidence);
+    }
+
+    // Missing evidence
+    let missing_errs = errs(
+        ProposalKind::FindingDisposition,
+        json!({
+            "finding_id": "f_1",
+            "disposition": "rejected_premise",
+        }),
+    );
+    assert!(
+        missing_errs.iter().any(|e| e.field == "evidence"),
+        "expected evidence error when omitted, got {missing_errs:?}"
+    );
+
+    // Blank or uncheckable evidence
+    for bad_evidence in [
+        "",
+        "   ",
+        "I checked the code and it is already fine.",
+        "This finding is wrong and does not apply here.",
+        "Checked at 10:30 and could not see the issue.",
+        "Empty backticks `` are not checkable.",
+        "Tiny quote \"ab\" is not a passage.",
+    ] {
+        let bad_errs = errs(
+            ProposalKind::FindingDisposition,
+            json!({
+                "finding_id": "f_1",
+                "disposition": "rejected_premise",
+                "evidence": bad_evidence,
+            }),
+        );
+        assert!(
+            bad_errs.iter().any(|e| e.field == "evidence"),
+            "expected evidence error for {bad_evidence:?}, got {bad_errs:?}"
+        );
+    }
+
+    // Invalid disposition
+    let bad_disp = errs(
+        ProposalKind::FindingDisposition,
+        json!({
+            "finding_id": "f_1",
+            "disposition": "wont_fix",
+            "evidence": "src/lib.rs:10",
+        }),
+    );
+    assert!(
+        bad_disp.iter().any(|e| e.field == "disposition"),
+        "expected disposition error, got {bad_disp:?}"
+    );
 }

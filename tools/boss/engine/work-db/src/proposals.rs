@@ -199,7 +199,8 @@ impl WorkDb {
                        UNION SELECT source_proposal_id FROM attentions
                            WHERE source_proposal_id IS NOT NULL
                        UNION SELECT proposal_id FROM operator_questions
-                       UNION SELECT proposal_id FROM progression_actions)"
+                       UNION SELECT proposal_id FROM progression_actions
+                       UNION SELECT proposal_id FROM pr_review_finding_dispositions)"
             ),
             params![cutoff],
         )?)
@@ -472,7 +473,7 @@ impl WorkDb {
             // before the insert so nothing is stored and the transaction rolls
             // back; the worker's retry is then judged on the engine's state at
             // that moment.
-            if input.kind == ProposalKind::ReviewGuide
+            if matches!(input.kind, ProposalKind::ReviewGuide | ProposalKind::FindingDisposition)
                 && let Some(ApplyDecision::Rejected(reason)) = &apply_decision
             {
                 return Ok(Err(ProposalSubmissionError::new(
@@ -1450,6 +1451,9 @@ mod tests {
             }
             ProposalKind::ReviewVerdict => {
                 format!(r#"{{"batch_id":"rvb_missing","verdict":{{"outcome":"approved_{i}"}}}}"#)
+            }
+            ProposalKind::FindingDisposition => {
+                format!(r#"{{"finding_id":"f_{i}","disposition":"rejected_premise","evidence":"src/lib.rs:42"}}"#)
             }
             ProposalKind::RunDone => format!(r#"{{"outcome":"delivered","summary":"S{i}"}}"#),
             ProposalKind::Wait => format!(r#"{{"reason":"wait {i}","duration_secs":60}}"#),
