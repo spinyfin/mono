@@ -403,3 +403,173 @@ fn fail_batch_as_reaped(db: &WorkDb, batch_id: &str, executions: &[WorkExecution
     )
     .unwrap();
 }
+
+#[test]
+fn legacy_dispatch_restore_refuses_live_batch_and_remints_failed_batch_with_members() {
+    let db = WorkDb::open(temp_db_path("review-dispatch-restore"))
+        .unwrap()
+        .with_pr_state_checker(std::sync::Arc::new(FakePrStateChecker::always(PrOpenState::Open)));
+    let product = create_test_product(&db);
+    let root = create_test_chore_manual(&db, product.id, "interrupted batch");
+    db.update_work_item(
+        &root.id,
+        WorkItemPatch::builder()
+            .pr_url("https://github.com/example/repo/pull/42")
+            .build(),
+    )
+    .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET dispatch_failed_reason = 'no_eligible_host',
+         dispatch_failed_error = 'unavailable', dispatch_failed_at = '1' WHERE id = ?1",
+            [&root.id],
+        )
+        .unwrap();
+    let ReviewBatchDispatch::Created { batch, executions } = db
+        .create_pre_merge_review_batch(
+            batch_input(root.id.clone(), "head", ReviewBatchPhase::PreMerge),
+            "https://github.com/example/repo",
+        )
+        .unwrap()
+    else {
+        panic!("expected batch")
+    };
+    let start = || {
+        RequestExecutionInput::builder()
+            .work_item_id(&root.id)
+            .explicit_start(true)
+            .build()
+    };
+    let error = db.request_execution(start()).unwrap_err();
+    assert!(error.downcast_ref::<LiveReviewBatchOwnsCycle>().is_some(), "{error:#}");
+    assert_eq!(
+        query_task(&db.connect().unwrap(), &root.id).unwrap().unwrap().status,
+        TaskStatus::Todo
+    );
+    db.fail_review_batch_for_dispatch_failure(&executions[0].id, "no_eligible_host", "unavailable")
+        .unwrap();
+    assert!(
+        executions
+            .iter()
+            .all(|e| db.get_execution(&e.id).unwrap().status.is_terminal())
+    );
+    let retry = db.request_execution(start()).unwrap();
+    let member = db
+        .review_batch_member_for_execution(&retry.id)
+        .unwrap()
+        .expect("batch membership");
+    assert_ne!(member.batch_id, batch.id);
+    let replacement = db.review_batch(&member.batch_id).unwrap().unwrap();
+    assert_eq!(replacement.target_sha, batch.target_sha);
+    assert_eq!(replacement.generation, batch.generation + 1);
+    assert_eq!(
+        db.review_batch_members(&member.batch_id).unwrap().len(),
+        executions.len()
+    );
+    let after = query_task(&db.connect().unwrap(), &root.id).unwrap().unwrap();
+    assert_eq!(after.status, TaskStatus::InReview);
+    assert!(after.dispatch_failed_reason.is_none());
+    // A failed second generation remains batch-owned, so automatic recovery
+    // cannot evade its generation limit by creating a legacy reviewer.
+    db.fail_review_batch_for_dispatch_failure(&retry.id, "no_eligible_host", "unavailable")
+        .unwrap();
+    db.bounce_dispatch_failed_to_backlog(&root.id, "no_eligible_host", "unavailable")
+        .unwrap();
+    assert!(
+        db.retry_pr_review_after_dispatch_failure(&root.id, &FakePrStateChecker::always(PrOpenState::Open))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(db.review_batches_for_cycle_root(&root.id).unwrap().len(), 2);
+    assert!(
+        db.list_executions(Some(&root.id))
+            .unwrap()
+            .iter()
+            .all(|e| e.status.is_terminal())
+    );
+}
+
+#[test]
+fn refused_board_launch_retains_the_automatically_admitted_batch_for_recovery() {
+    let db = WorkDb::open(temp_db_path("review-batch-board-refusal"))
+        .unwrap()
+        .with_pr_state_checker(std::sync::Arc::new(FakePrStateChecker::always(PrOpenState::Open)));
+    let root = create_test_chore_manual(&db, create_test_product(&db).id, "batch board refusal");
+    db.update_work_item(
+        &root.id,
+        WorkItemPatch::builder()
+            .pr_url("https://github.com/example/repo/pull/42")
+            .build(),
+    )
+    .unwrap();
+    let ReviewBatchDispatch::Created { executions, .. } = db
+        .create_pre_merge_review_batch(
+            batch_input(root.id.clone(), "head", ReviewBatchPhase::PreMerge),
+            "https://github.com/example/repo",
+        )
+        .unwrap()
+    else {
+        panic!("expected batch")
+    };
+    db.fail_review_batch_for_dispatch_failure(&executions[0].id, "no_eligible_host", "unavailable")
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET dispatch_failed_reason = 'no_eligible_host',
+         dispatch_failed_error = 'unavailable', dispatch_failed_at = '1' WHERE id = ?1",
+            [&root.id],
+        )
+        .unwrap();
+    let prepared = db
+        .prepare_board_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(&root.id)
+                .explicit_start(true)
+                .build(),
+            |_| false,
+        )
+        .unwrap();
+    assert!(prepared.claimed);
+    assert!(matches!(
+        prepared.rollback,
+        Some(BoardExecutionRollback::ReleaseToReady)
+    ));
+    db.rollback_board_execution(&prepared.execution.id, prepared.rollback.unwrap(), "review pool full")
+        .unwrap();
+    let still_bounced = query_task(&db.connect().unwrap(), &root.id).unwrap().unwrap();
+    assert_eq!(still_bounced.status, TaskStatus::Todo);
+    assert_eq!(
+        still_bounced.dispatch_failed_reason.as_deref(),
+        Some("no_eligible_host")
+    );
+    let batch = db.review_batches_for_cycle_root(&root.id).unwrap().remove(0);
+    assert_eq!(batch.generation, 2);
+    for member in db.review_batch_members(&batch.id).unwrap() {
+        assert_eq!(
+            db.get_execution(member.execution_id.as_deref().unwrap())
+                .unwrap()
+                .status,
+            ExecutionStatus::Ready
+        );
+    }
+    // A later automatic pass reuses the admitted batch and restores Review
+    // without consuming another generation or creating a standalone reviewer.
+    let retried = db
+        .retry_pr_review_after_dispatch_failure(&root.id, &FakePrStateChecker::always(PrOpenState::Open))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        db.review_batch_member_for_execution(&retried.id)
+            .unwrap()
+            .unwrap()
+            .batch_id,
+        batch.id
+    );
+    assert_eq!(db.review_batches_for_cycle_root(&root.id).unwrap().len(), 2);
+    assert_eq!(
+        query_task(&db.connect().unwrap(), &root.id).unwrap().unwrap().status,
+        TaskStatus::InReview
+    );
+}

@@ -1047,6 +1047,60 @@ impl WorkDb {
         running_build: &str,
         pr_checker: &dyn PrStateChecker,
     ) -> Result<ReviewGuideReenqueueReport> {
+        self.reenqueue_failed_review_guides(running_build, None, pr_checker)
+    }
+
+    /// Same-build recovery after the dispatch sweep's cooldown and churn gates.
+    pub(super) fn retry_dispatch_failed_review_guide(
+        &self,
+        root_id: &str,
+        checker: &dyn PrStateChecker,
+    ) -> Result<(bool, Option<WorkExecution>)> {
+        let owns_recovery: bool = self.connect()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pr_review_guide_attempts a
+             JOIN pr_review_guide_source_series s ON s.id = a.series_id
+             JOIN tasks t ON t.id = s.root_task_id AND t.pr_url = s.canonical_pr_url
+             JOIN pr_review_guide_source_comparisons c ON c.id = a.comparison_id
+             WHERE s.root_task_id = ?1 AND s.selected_comparison_id = a.comparison_id
+               AND a.failed_pre_start = 1
+               AND NOT EXISTS (SELECT 1 FROM pr_review_guide_attempts n
+                   WHERE n.series_id = a.series_id AND n.request_epoch > a.request_epoch
+                     AND n.status NOT IN ('queued', 'running'))
+               AND NOT EXISTS (
+                   SELECT 1 FROM pr_review_guide_versions v
+                   JOIN pr_review_guide_source_comparisons p ON p.id = v.comparison_id
+                   WHERE v.series_id = s.id AND p.head_sha = c.head_sha))",
+            [root_id],
+            |row| row.get(0),
+        )?;
+        if !owns_recovery {
+            return Ok((false, None));
+        }
+        let report = self.reenqueue_failed_review_guides("", Some(root_id), checker)?;
+        let Some(retry) = report.reenqueued.first() else {
+            return Ok((true, None));
+        };
+        let conn = self.connect()?;
+        let execution_id: Option<String> = conn.query_row(
+            "SELECT execution_id FROM pr_review_guide_attempts WHERE id = ?1",
+            [&retry.new_attempt_id],
+            |row| row.get(0),
+        )?;
+        Ok((
+            true,
+            execution_id
+                .map(|id| query_execution(&conn, &id))
+                .transpose()?
+                .flatten(),
+        ))
+    }
+
+    fn reenqueue_failed_review_guides(
+        &self,
+        running_build: &str,
+        root_id: Option<&str>,
+        pr_checker: &dyn PrStateChecker,
+    ) -> Result<ReviewGuideReenqueueReport> {
         struct Candidate {
             attempt_id: String,
             root_task_id: String,
@@ -1062,7 +1116,8 @@ impl WorkDb {
                  JOIN pr_review_guide_source_comparisons c ON c.id = a.comparison_id
                  WHERE a.status = 'failed'
                    AND a.failed_pre_start = 1
-                   AND a.failed_by_build IS NOT NULL AND a.failed_by_build != ?1
+                   AND ((?2 IS NULL AND a.failed_by_build IS NOT NULL AND a.failed_by_build != ?1)
+                        OR (?2 IS NOT NULL AND s.root_task_id = ?2))
                    AND s.selected_comparison_id = a.comparison_id
                    AND t.deleted_at IS NULL AND t.status NOT IN ('done', 'archived')
                    AND t.pr_url = s.canonical_pr_url
@@ -1077,7 +1132,7 @@ impl WorkDb {
                    )
                  ORDER BY a.finished_at, a.id",
             )?;
-            stmt.query_map([running_build], |row| {
+            stmt.query_map(params![running_build, root_id], |row| {
                 Ok(Candidate {
                     attempt_id: row.get(0)?,
                     root_task_id: row.get(1)?,

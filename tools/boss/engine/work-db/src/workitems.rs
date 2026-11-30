@@ -456,8 +456,9 @@ impl WorkDb {
     ///
     /// `boss_engine::pr_review_recovery` keeps filing the attention-item form
     /// via [`Self::file_churn_guard_parked_attention`]: its target task
-    /// stays `in_review`, and `bounce_dispatch_failed_to_backlog` only
-    /// applies to `todo`/`active` rows — Backlog is not a meaningful
+    /// stays `in_review`, and the churn-park branch of
+    /// `bounce_dispatch_failed_to_backlog` only applies to `todo`/`active`
+    /// rows — Backlog is not a meaningful
     /// destination for a task with an open PR under review.
     ///
     /// Best-effort like its attention-item sibling: the caller has already

@@ -1167,9 +1167,10 @@ pub(super) async fn apply_work_item_patch_from(
         // `launch_from_board_move` must not have `patch.status = "active"`
         // overwrite `in_review` back to `active`.
         let mut patch = patch;
-        if board_launch
-            .as_ref()
-            .is_some_and(|outcome| outcome.execution.kind == boss_protocol::ExecutionKind::PrReview)
+        if previous_task_status == Some(boss_protocol::TaskStatus::Todo)
+            && board_launch
+                .as_ref()
+                .is_some_and(|outcome| outcome.execution.kind == boss_protocol::ExecutionKind::PrReview)
         {
             patch.status = None;
         }

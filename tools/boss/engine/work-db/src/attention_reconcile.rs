@@ -299,7 +299,7 @@ impl WorkDb {
 /// and would do so only on the sweep path, leaving the same logical
 /// operation with two different row outcomes depending on which path ran.
 fn clear_stale_dispatch_failures(conn: &Connection) -> Result<usize> {
-    let mut rows = crate::task_status_audit::execute(
+    let rows = crate::task_status_audit::execute(
         conn,
         "clear_stale_dispatch_failures",
         "engine",
@@ -322,39 +322,6 @@ fn clear_stale_dispatch_failures(conn: &Connection) -> Result<usize> {
         ),
         [],
     )?;
-    // Clear `no_eligible_host` once local dispatch quarantine is lifted and an
-    // enabled host exists, provided the item is not still waiting on
-    // `dispatch_failure_recovery_sweep` (i.e. not `todo`/`active` with
-    // `autostart = 0`, and not `in_review` with a failed review batch awaiting
-    // automatic recovery).
-    let quarantine_active = super::local_worker_quarantine_store::work_item_is_quarantined_in(conn, "")?;
-    if !quarantine_active {
-        rows += crate::task_status_audit::execute(
-            conn,
-            "clear_stale_dispatch_failures_no_eligible_host",
-            "engine",
-            "UPDATE tasks INDEXED BY tasks_dispatch_failed_idx
-             SET dispatch_failed_reason = NULL,
-                 dispatch_failed_error  = NULL,
-                 dispatch_failed_at     = NULL
-             WHERE dispatch_failed_reason = 'no_eligible_host'
-               AND EXISTS (SELECT 1 FROM hosts WHERE enabled = 1)
-               AND NOT (status IN ('todo', 'active') AND autostart = 0)
-               AND NOT (
-                   status = 'in_review'
-                   AND EXISTS (
-                       SELECT 1 FROM pr_review_batches b
-                       WHERE b.cycle_root_id = tasks.id AND b.status = 'failed'
-                   )
-                   AND NOT EXISTS (
-                       SELECT 1 FROM work_executions we
-                       WHERE we.work_item_id = tasks.id
-                         AND we.status IN ('ready', 'running', 'waiting_human', 'waiting_dependency')
-                   )
-               )",
-            [],
-        )?;
-    }
     if rows > 0 {
         tracing::info!(
             cleared = rows,

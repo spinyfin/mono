@@ -106,6 +106,7 @@ impl WorkDb {
         let conn = Self::open_raw_connection(&path, None)?;
         Ok(Self {
             ingress_writer: Default::default(),
+            pr_state_checker: Arc::new(GhPrStateChecker),
             path,
             memory: None,
             conn: Arc::new(Mutex::new(conn)),
@@ -136,6 +137,7 @@ impl WorkDb {
         let conn = Self::open_raw_connection(&PathBuf::from(":memory:"), Some(&anchor))?;
         Ok(Self {
             ingress_writer: Default::default(),
+            pr_state_checker: Arc::new(GhPrStateChecker),
             path: PathBuf::from(":memory:"),
             memory: Some(anchor),
             conn: Arc::new(Mutex::new(conn)),
@@ -146,6 +148,12 @@ impl WorkDb {
             engine_build_identity: None,
             token_generator: super::default_token_generator(),
         })
+    }
+
+    /// Use the same lifecycle oracle for explicit dispatch and review admission.
+    pub fn with_pr_state_checker(mut self, checker: Arc<dyn PrStateChecker>) -> Self {
+        self.pr_state_checker = checker;
+        self
     }
 
     /// Replace this handle's event bus with `bus`, so every clone shares

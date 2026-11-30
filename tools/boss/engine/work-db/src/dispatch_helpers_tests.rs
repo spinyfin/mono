@@ -1317,7 +1317,7 @@ fn bounce_dispatch_failed_to_backlog_never_demotes_pr_bound_item_to_todo() {
 
 #[test]
 fn work_start_on_bounced_todo_with_pr_restores_in_review_and_enqueues_review() {
-    let db = open_db();
+    let db = open_db().with_pr_state_checker(Arc::new(FakePrStateChecker::always(PrOpenState::Open)));
     let product = product_with_repo(&db, Some("https://github.com/test/repo"));
     let chore = db
         .create_chore(
@@ -1396,7 +1396,7 @@ fn record_pre_start_host_and_reconcile_clear_stale_dispatch_banners() {
     };
     assert!(after1.dispatch_failed_reason.is_none());
 
-    // 2. Reconcile clears `no_eligible_host` once quarantine is gone and an enabled host exists.
+    // 2. An enabled host alone does not prove eligibility or replace recovery.
     let chore2 = db
         .create_chore(
             CreateChoreInput::builder()
@@ -1424,9 +1424,9 @@ fn record_pre_start_host_and_reconcile_clear_stale_dispatch_banners() {
         )
         .unwrap();
     let outcome = db.reconcile_stale_attention_signals().unwrap();
-    assert!(outcome.dispatch_banners_cleared >= 1);
+    assert_eq!(outcome.dispatch_banners_cleared, 0);
     let WorkItem::Chore(after2) = db.get_work_item(&chore2.id).unwrap() else {
         panic!("expected chore");
     };
-    assert!(after2.dispatch_failed_reason.is_none());
+    assert_eq!(after2.dispatch_failed_reason.as_deref(), Some("no_eligible_host"));
 }

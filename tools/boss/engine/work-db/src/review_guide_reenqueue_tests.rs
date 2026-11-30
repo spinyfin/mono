@@ -9,6 +9,88 @@ const OLD_BUILD: &str = "build-old";
 const NEW_BUILD: &str = "build-new";
 
 #[test]
+fn dispatch_recovery_retries_guide_on_the_same_build_and_preserves_its_owner() {
+    let (_dir, db) = open_db();
+    let (root, series, comparison) = seeded_open_pr(&db);
+    let failed = failed_attempt(&db, &series, &comparison, true, OLD_BUILD);
+    db.bounce_dispatch_failed_to_backlog(&root, "no_eligible_host", "host unavailable")
+        .unwrap();
+    let sibling = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&root)
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    db.record_pre_start_host(&sibling.id, "local").unwrap();
+    assert!(
+        query_task(&db.connect().unwrap(), &root)
+            .unwrap()
+            .unwrap()
+            .dispatch_failed_reason
+            .is_none()
+    );
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE pr_review_guide_attempts SET finished_at = '1' WHERE id = ?1",
+            [&failed.id],
+        )
+        .unwrap();
+    assert!(
+        db.list_dispatch_failed_recovery_candidates(1).unwrap().contains(&root),
+        "guide failure must remain discoverable after a sibling clears the banner"
+    );
+    let execution = db
+        .retry_pr_review_after_dispatch_failure(&root, &FakePrStateChecker::always(PrOpenState::Open))
+        .unwrap()
+        .unwrap();
+    assert_eq!(execution.kind, ExecutionKind::PrReviewGuide);
+    let attempt = db
+        .pr_review_guide_attempt_for_execution(&execution.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(attempt.series_id, series);
+    assert_eq!(attempt.comparison_id, comparison);
+    assert_ne!(attempt.id, failed.id);
+    let owner = query_task(&db.connect().unwrap(), &root).unwrap().unwrap();
+    assert_eq!(owner.status, TaskStatus::InReview);
+    assert!(owner.dispatch_failed_reason.is_none());
+    assert!(
+        db.retry_pr_review_after_dispatch_failure(&root, &FakePrStateChecker::always(PrOpenState::Open))
+            .unwrap()
+            .is_none()
+    );
+    // A racing sweep that still sees the old stamp must leave ownership with
+    // the queued guide rather than creating a memberless PR reviewer.
+    db.bounce_dispatch_failed_to_backlog(&root, "no_eligible_host", "host unavailable")
+        .unwrap();
+    assert!(
+        db.retry_pr_review_after_dispatch_failure(&root, &FakePrStateChecker::always(PrOpenState::Open))
+            .unwrap()
+            .is_none()
+    );
+    let root_executions = db.list_executions(Some(&root)).unwrap();
+    assert_eq!(
+        root_executions.len(),
+        2,
+        "owner history includes the sibling and its guide"
+    );
+    assert!(
+        root_executions
+            .iter()
+            .any(|e| e.id == sibling.id && e.kind == ExecutionKind::PrReview)
+    );
+    assert!(
+        root_executions
+            .iter()
+            .any(|e| e.id == execution.id && e.kind == ExecutionKind::PrReviewGuide && e.work_item_id == comparison)
+    );
+}
+
+#[test]
 fn live_pr_state_is_required_even_when_the_task_is_still_in_review() {
     for state in [PrOpenState::Merged, PrOpenState::ClosedUnmerged, PrOpenState::Open] {
         let (_dir, db) = open_db();

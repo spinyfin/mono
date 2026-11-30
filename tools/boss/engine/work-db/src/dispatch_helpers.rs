@@ -1725,10 +1725,27 @@ pub(crate) fn request_execution_in_tx_as_actor<F: FnOnce(&str) -> bool>(
     is_live: F,
     actor: &str,
 ) -> Result<WorkExecution> {
+    request_execution_in_tx_with_pr_checker(pending, conn, input, is_live, actor, &GhPrStateChecker)
+}
+
+pub(crate) fn request_execution_in_tx_with_pr_checker<F: FnOnce(&str) -> bool>(
+    pending: &mut PendingEvents,
+    conn: &Connection,
+    input: RequestExecutionInput,
+    is_live: F,
+    actor: &str,
+    pr_checker: &dyn PrStateChecker,
+) -> Result<WorkExecution> {
     // One operation for this request: stale-governing abandonment, status
     // clears, and flag writes share an `operation_id`.
     let operation = crate::task_status_audit::begin_operation_on(conn)?;
-    let execution = request_execution_in_tx_body(pending, conn, input, is_live, actor, false)?;
+    let restore_review =
+        input.explicit_start && super::dispatch_review_recovery::is_bounced_review_in(conn, &input.work_item_id)?;
+    let work_item_id = input.work_item_id.clone();
+    let execution = request_execution_in_tx_body(pending, conn, input, is_live, actor, false, pr_checker)?;
+    if restore_review && execution.kind == ExecutionKind::PrReview {
+        super::dispatch_review_recovery::restore_review_in(conn, &work_item_id, actor)?;
+    }
     operation.end()?;
     Ok(execution)
 }
@@ -1740,6 +1757,7 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
     is_live: F,
     actor: &str,
     defer_start_effects: bool,
+    pr_checker: &dyn PrStateChecker,
 ) -> Result<WorkExecution> {
     let RequestExecutionInput {
         work_item_id,
@@ -1780,6 +1798,10 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
     }
     let kind = execution_kind_for_work_item(conn, &work_item_id)?;
 
+    // Remember the legacy state before explicit-start effects clear its stamp.
+    let bounced_todo_with_pr =
+        explicit_start && super::dispatch_review_recovery::is_bounced_review_in(conn, &work_item_id)?;
+
     // Every successful request can clear blocks or change revision readiness.
     // Failed transactions drop this event together with their writes.
     stage_task_board_change(pending, conn, &work_item_id)?;
@@ -1797,11 +1819,6 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
     // more restrictive — than an ordinary start on the status axis; only
     // the dispatch pause is allowed to differ. `in_review` is
     // deliberately not covered here — see `status_ineligibility`'s doc.
-    let bounced_todo_with_pr = explicit_start
-        && primary_pr_awaits_review(conn, &work_item_id)?
-        && query_task(conn, &work_item_id)?
-            .is_some_and(|t| t.status == TaskStatus::Todo && t.dispatch_failed_reason.is_some());
-
     if !defer_start_effects && work_item_id.starts_with("task_") {
         let row: Option<(String, Option<String>, i64)> = conn
             .query_row(
@@ -2317,37 +2334,19 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
 
     // Existing live work, queued reviews and CI-remediation retries above
     // remain reusable. Only minting a fresh primary implementation is wrong.
-    // Exception: a legacy bounced `todo`-with-PR item (`bounced_todo_with_pr`)
-    // is restored to `in_review` and re-enqueued for review instead of refusing.
     if primary_pr_awaits_review(conn, &work_item_id)? {
         if bounced_todo_with_pr {
-            let now = now_string();
-            crate::task_status_audit::execute(
-                conn,
-                "restore_bounced_todo_with_pr_to_in_review",
-                actor,
-                "UPDATE tasks
-                 SET status = 'in_review',
-                     last_status_actor = ?3,
-                     updated_at = ?2
-                 WHERE id = ?1
-                   AND status = 'todo'
-                   AND deleted_at IS NULL",
-                params![work_item_id, now, actor],
+            let batch_owns_recovery: bool = conn.query_row(
+                &format!(
+                    "SELECT {}",
+                    super::review_batches::pre_merge_batch_owns_review_recovery_sql("?1")
+                ),
+                [&work_item_id],
+                |row| row.get(0),
             )?;
-            if let Some(existing) = existing_nonterminal_pr_review_execution(conn, &work_item_id)? {
-                return Ok(existing);
+            if !batch_owns_recovery {
+                return request_pr_review_in_tx_body(conn, &work_item_id, pr_checker, defer_start_effects);
             }
-            return insert_execution(
-                conn,
-                CreateExecutionInput::builder()
-                    .work_item_id(work_item_id)
-                    .kind(ExecutionKind::PrReview)
-                    .status(ExecutionStatus::Ready)
-                    .maybe_repo_remote_url(resolved_repo)
-                    .maybe_priority(priority)
-                    .build(),
-            );
         }
         return Err(BoundPrRefusal.into());
     }
@@ -2452,6 +2451,17 @@ pub(crate) fn request_pr_review_in_tx(
     work_item_id: &str,
     pr_checker: &dyn PrStateChecker,
 ) -> Result<WorkExecution> {
+    request_pr_review_in_tx_body(conn, work_item_id, pr_checker, false)
+}
+
+/// Board preparation shares review validation and deduplication while leaving
+/// attention resolution to the accepted launch transaction.
+pub(crate) fn request_pr_review_in_tx_body(
+    conn: &Connection,
+    work_item_id: &str,
+    pr_checker: &dyn PrStateChecker,
+    defer_start_effects: bool,
+) -> Result<WorkExecution> {
     let task = query_task(conn, work_item_id)?
         .filter(|t| t.deleted_at.is_none())
         .with_context(|| format!("unknown task: {work_item_id}"))?;
@@ -2520,7 +2530,9 @@ pub(crate) fn request_pr_review_in_tx(
     // solved by the Review-lane card reading `ai_reviewing`/`ai_review_state`
     // (`attach_ai_reviewing_flag` / `attach_ai_review_state` in
     // `revision_helpers.rs`), not by rewriting the canonical status.
-    resolve_attention_kind_in_tx(conn, work_item_id, CHURN_GUARD_PARKED_ATTENTION_KIND)?;
+    if !defer_start_effects {
+        resolve_attention_kind_in_tx(conn, work_item_id, CHURN_GUARD_PARKED_ATTENTION_KIND)?;
+    }
     Ok(execution)
 }
 

@@ -1,75 +1,10 @@
-//! Periodic reconciler that re-enqueues work items whose dispatch
-//! failed terminally *before* a worker ever spawned.
-//!
-//! `record_pre_start_failure` already retries a pre-spawn dispatch
-//! failure (cube repo ensure, workspace lease, host selection, change
-//! create, run start) with backoff — `PRE_START_RETRY_DELAYS`, ~65s
-//! total across 3 retries. When those are exhausted,
-//! `WorkDb::bounce_dispatch_failed_to_backlog` parks the work item in
-//! Backlog (`autostart = 0`, `dispatch_failed_reason` stamped) and
-//! raises a `WorkAttentionItem` quoting the underlying error. That is
-//! deliberately terminal from the scheduler's point of view: as
-//! `request_execution_in_tx_with_live_check` documents, "automatic
-//! re-dispatch sweeps (reconcile/rescan) never reach a work item
-//! bounced by `bounce_dispatch_failed_to_backlog`... a human must
-//! retry deliberately" — no periodic sweep ever revisited a bounced
-//! row. That is fine for a genuinely broken dispatch target (bad repo
-//! config, cancelled work), but it strands a work item whose failure
-//! was merely transient (a flaky host, a momentary cube error) with no
-//! self-healing story: `orphan_active_redispatch` / `cube_lease_auto_reap`
-//! already provide that for failures *after* `run_started`, but nothing
-//! played that role pre-spawn (2026-07-03 incident: a dispatch
-//! failed pre-spawn, exhausted its retries, and sat parked for 45+
-//! minutes with free worker slots available, until a human ran
-//! `bossctl work start`).
-//!
-//! This sweep closes that gap. Every [`DISPATCH_FAILURE_RECOVERY_MIN_AGE_SECS`]
-//! it looks for work items still bounced in Backlog and gives them
-//! another shot via `WorkDb::reenable_and_request_execution_with_live_check`,
-//! which re-enables autostart and requests a fresh execution atomically
-//! in one transaction — the same round trip a human's own retry already
-//! performs, but with no window where a `request_execution` failure can
-//! strand the item with autostart flipped back on and no execution. A
-//! churn guard
-//! ([`DISPATCH_FAILURE_RECOVERY_CHURN_GUARD_THRESHOLD`] terminal
-//! executions inside [`DISPATCH_FAILURE_RECOVERY_CHURN_GUARD_WINDOW_SECS`])
-//! stops the automatic retries once a work item keeps failing. From
-//! then on it stays parked for the human, and the attention item raised
-//! at the original bounce remains the escalation; this sweep does not
-//! raise a second one on every skip.
-//!
-//! `crate::orphan_sweep`'s own churn guard also parks a work item through
-//! this same `dispatch_failed_reason` representation
-//! ([`crate::work::CHURN_GUARD_DISPATCH_FAILED_REASON`]), which makes such a
-//! row a candidate here too. Applying this sweep's own looser 5-in-24h guard
-//! to it would silently weaken the 3-in-1h contract that parked it in the
-//! first place — this sweep would retry it after its 10-minute cooldown,
-//! long before orphan_sweep's 1-hour trailing window has drained. So this
-//! sweep reads each candidate's `dispatch_failed_reason` and, for a
-//! churn-park row, applies orphan_sweep's own
-//! [`crate::work::ORPHAN_REDISPATCH_CHURN_GUARD_THRESHOLD`]/
-//! [`crate::work::ORPHAN_REDISPATCH_CHURN_GUARD_WINDOW_SECS`] instead of its
-//! own — the 3-in-1h contract carries over unchanged rather than being
-//! diluted by the representation change. For the same reason it also
-//! re-applies orphan_sweep's time-independent
-//! [`crate::work::ORPHAN_REDISPATCH_CHURN_GUARD_CONSECUTIVE_THRESHOLD`] to
-//! such a row: that half exists because a slow failure loop outruns any
-//! trailing window, and a 10-minute cooldown here would un-park a row the
-//! moment it elapsed, re-creating the loop one cooldown at a time.
-//!
-//! `orphan_sweep` also parks a work item through this same representation
-//! for a *deliberate* engine park
-//! ([`crate::work::DELIBERATE_PARK_DISPATCH_FAILED_REASON`] — the worker
-//! declared itself blocked, or the auto-nudge breaker gave up). Unlike a
-//! churn park, that condition never eases on its own: it is a human decision
-//! the worker explicitly asked for, not a dispatch-health signal this sweep
-//! could plausibly re-evaluate. So a `deliberate_park` row is excluded from
-//! this sweep's candidates entirely, with no churn-style cooldown or
-//! threshold — only an explicit `bossctl work start` / kanban drag-to-Doing
-//! may resume it, exactly the contract its underlying attention item already
-//! carries. Retrying it here regardless of any churn count would silently
-//! turn "wait for a human" back into "retry automatically", undoing the
-//! whole point of the park.
+//! Cooldown recovery for dispatch failures before worker start.
+//! Implementation failures park in Backlog with autostart disabled. PR-bound
+//! primary items remain in Review and retry through batch admission, legacy
+//! review admission, or the selected review-guide attempt as appropriate.
+//! Failure stamps remain until a retry is admitted, a host is selected, or a
+//! run starts. Deliberate parks require human action; churn parks retain the
+//! orphan sweep window and consecutive-failure limits.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -151,9 +86,11 @@ pub async fn run_one_pass_with_pr_checker(
 ) -> DispatchFailureRecoverySweepOutcome {
     let mut outcome = DispatchFailureRecoverySweepOutcome::default();
 
-    // Fast-path: a fresh `ready` execution would just queue behind a
-    // full pool, so skip the DB scan entirely when nothing is idle.
-    if !coordinator.worker_pool().has_idle_worker().await {
+    // Reviews use their own pool, so a busy main pool must not prevent
+    // recovery of a reviewer or guide when review capacity is available.
+    let main_idle = coordinator.worker_pool().has_idle_worker().await;
+    let review_idle = coordinator.review_worker_pool().has_idle_worker().await;
+    if !main_idle && !review_idle {
         outcome.no_worker_skipped = 1;
         return outcome;
     }
@@ -279,6 +216,10 @@ pub async fn run_one_pass_with_pr_checker(
 
         let is_live = |exec_id: &str| claimed.contains(exec_id);
         let is_pr_review_candidate = work_db.primary_pr_awaits_review(&work_item_id).unwrap_or(false);
+        if (is_pr_review_candidate && !review_idle) || (!is_pr_review_candidate && !main_idle) {
+            outcome.no_worker_skipped += 1;
+            continue;
+        }
         let enqueued = if is_pr_review_candidate {
             work_db.retry_pr_review_after_dispatch_failure(&work_item_id, pr_checker)
         } else {
@@ -345,6 +286,13 @@ mod tests {
     use crate::work::{CreateChoreInput, ExecutionStatus, WorkDb};
 
     // `NoopCube` and `NoopRunner` come from `crate::test_support::*`.
+
+    struct UnavailableReviewCube;
+    crate::stub_cube_client! { UnavailableReviewCube {
+        async fn ensure_repo(&self, _origin: &str) -> anyhow::Result<boss_host_execution::types::CubeRepoHandle> {
+            anyhow::bail!("repository host unavailable")
+        }
+    }}
 
     fn create_bounced_chore(db: &WorkDb, product_id: &str) -> String {
         let chore = db
@@ -751,11 +699,162 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn guide_retry_exhaustion_stamps_owner_and_sweep_recovers_on_same_build() {
+        use crate::work::{FakePrStateChecker, PrOpenState};
+        let (_dir, db) = open_db();
+        let root = create_active_chore(&db, &create_product(&db), "guide host outage");
+        db.update_work_item(
+            &root,
+            boss_protocol::WorkItemPatch::builder()
+                .status("in_review")
+                .pr_url("https://github.com/acme/widget/pull/9")
+                .build(),
+        )
+        .unwrap();
+        let (series, comparison) = seed_review_guide_series(&db, &root);
+        let attempt = db
+            .create_pr_review_guide_attempt(&series, &comparison, "review-guide-v1")
+            .unwrap();
+        let execution = db
+            .create_pr_review_guide_execution(&comparison, TEST_REPO_REMOTE_URL)
+            .unwrap();
+        db.bind_pr_review_guide_attempt_execution(&attempt.id, &execution.id)
+            .unwrap();
+        insert_host_capability(&db, "local", "driver=claude", "auto");
+        let db = Arc::new(db);
+        let failing = Arc::new(
+            ExecutionCoordinator::new(
+                db.clone(),
+                boss_execution_contracts::WorkerPool::new(1),
+                Arc::new(UnavailableReviewCube),
+                Arc::new(NoopRunner),
+            )
+            .with_pre_start_retry_delays(vec![]),
+        );
+        let worker = failing
+            .review_worker_pool()
+            .claim_worker(&execution.id, None)
+            .await
+            .unwrap();
+        assert!(
+            failing
+                .schedule_execution_for_test(&execution, &worker, crate::coordinator::DispatchAdmission::Queued)
+                .await
+                .is_err()
+        );
+        let owner = get_task(&db, &root);
+        assert_eq!(owner.status, boss_protocol::TaskStatus::InReview);
+        assert!(owner.dispatch_failed_reason.is_some());
+        assert_eq!(
+            db.count_recent_terminal_executions(&root, 0, None).unwrap(),
+            1,
+            "comparison-owned guide failures must count against the owner's churn limit"
+        );
+        assert!(
+            db.pr_review_guide_attempt_for_execution(&execution.id)
+                .unwrap()
+                .unwrap()
+                .failed_pre_start
+        );
+        make_failure_old(&db, &root, DISPATCH_FAILURE_RECOVERY_MIN_AGE_SECS + 60);
+        let sink = RecordingDispatchEventSink::new();
+        let coordinator = make_coordinator(db.clone(), 1);
+        coordinator
+            .worker_pool()
+            .claim_worker("main-slot-occupied", None)
+            .await
+            .unwrap();
+        let outcome =
+            run_one_pass_with_pr_checker(&db, coordinator, &sink, &FakePrStateChecker::always(PrOpenState::Open)).await;
+        assert_eq!(outcome.redispatched, 1);
+        let guides: Vec<_> = db
+            .list_executions(Some(&root))
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == boss_protocol::ExecutionKind::PrReviewGuide && e.status == ExecutionStatus::Ready)
+            .collect();
+        assert_eq!(guides.len(), 1);
+        assert_ne!(guides[0].id, execution.id);
+        assert_eq!(guides[0].kind, boss_protocol::ExecutionKind::PrReviewGuide);
+        assert_eq!(guides[0].work_item_id, comparison);
+        assert!(get_task(&db, &root).dispatch_failed_reason.is_none());
+    }
+
+    #[tokio::test]
+    async fn closed_pr_recovery_retires_candidate_instead_of_retrying_every_pass() {
+        use crate::work::{FakePrStateChecker, PrOpenState};
+        for state in [PrOpenState::Merged, PrOpenState::ClosedUnmerged] {
+            let (_dir, db) = open_db();
+            let id = create_bounced_chore(&db, &create_product(&db));
+            db.update_work_item(
+                &id,
+                boss_protocol::WorkItemPatch::builder()
+                    .status("in_review")
+                    .pr_url("https://github.com/acme/widget/pull/9")
+                    .build(),
+            )
+            .unwrap();
+            make_failure_old(&db, &id, DISPATCH_FAILURE_RECOVERY_MIN_AGE_SECS + 60);
+            let db = Arc::new(db);
+            let coordinator = make_coordinator(db.clone(), 1);
+            let sink = RecordingDispatchEventSink::new();
+            for _ in 0..2 {
+                let outcome = run_one_pass_with_pr_checker(
+                    &db,
+                    coordinator.clone(),
+                    &sink,
+                    &FakePrStateChecker::always(state.clone()),
+                )
+                .await;
+                assert_eq!(outcome.redispatched, 0);
+            }
+            assert!(db.list_executions(Some(&id)).unwrap().is_empty());
+            assert!(get_task(&db, &id).dispatch_failed_reason.is_none());
+            assert!(!db.list_dispatch_failed_recovery_candidates(0).unwrap().contains(&id));
+        }
+    }
+
+    #[tokio::test]
+    async fn review_recovery_waits_for_the_review_pool_even_when_main_is_idle() {
+        use crate::work::{FakePrStateChecker, PrOpenState};
+        let (_dir, db) = open_db();
+        let id = create_bounced_chore(&db, &create_product(&db));
+        db.update_work_item(
+            &id,
+            boss_protocol::WorkItemPatch::builder()
+                .status("in_review")
+                .pr_url("https://github.com/acme/widget/pull/9")
+                .build(),
+        )
+        .unwrap();
+        make_failure_old(&db, &id, DISPATCH_FAILURE_RECOVERY_MIN_AGE_SECS + 60);
+        let db = Arc::new(db);
+        let coordinator = make_coordinator(db.clone(), 1);
+        let pool = coordinator.review_worker_pool();
+        let mut occupied = 0;
+        while pool
+            .claim_worker(&format!("busy-review-{occupied}"), None)
+            .await
+            .is_some()
+        {
+            occupied += 1;
+        }
+        assert!(occupied > 0);
+        let sink = RecordingDispatchEventSink::new();
+        let outcome =
+            run_one_pass_with_pr_checker(&db, coordinator, &sink, &FakePrStateChecker::always(PrOpenState::Open)).await;
+        assert_eq!(outcome.redispatched, 0);
+        assert_eq!(outcome.no_worker_skipped, 1);
+        assert!(db.list_executions(Some(&id)).unwrap().is_empty());
+        assert!(get_task(&db, &id).dispatch_failed_reason.is_some());
+    }
+
+    #[tokio::test]
     async fn pr_review_dispatch_failure_keeps_in_review_fails_batch_and_sweep_reenqueues() {
-        use crate::work::{PrOpenState, PrStateChecker, ReviewBatchCreateInput, ReviewBatchMemberCreateInput};
+        use crate::work::{PrOpenState, PrStateChecker, ReviewBatchCreateInput, ReviewBatchDispatch};
         use boss_protocol::{
-            ExecutionKind, ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase, ReviewBatchStatus,
-            ReviewClassification, ReviewLanguageBucket, ReviewProfile, TaskStatus, WorkItemPatch,
+            ExecutionKind, ReviewBatchMemberRole, ReviewBatchPhase, ReviewBatchStatus, ReviewClassification,
+            ReviewLanguageBucket, ReviewProfile, TaskStatus, WorkItemPatch,
         };
 
         struct OpenPrChecker;
@@ -786,18 +885,8 @@ mod tests {
         )
         .unwrap();
 
-        let review_exec = db
-            .create_execution(
-                boss_protocol::CreateExecutionInput::builder()
-                    .work_item_id(chore.id.clone())
-                    .kind(ExecutionKind::PrReview)
-                    .status(ExecutionStatus::Failed)
-                    .repo_remote_url("git@example.com:example/repo.git")
-                    .build(),
-            )
-            .unwrap();
-        let (batch, _) = db
-            .create_review_batch(
+        let dispatch = db
+            .create_pre_merge_review_batch(
                 ReviewBatchCreateInput::builder()
                     .cycle_root_id(chore.id.clone())
                     .pr_url(pr_url)
@@ -819,40 +908,60 @@ mod tests {
                             .build(),
                     )
                     .build(),
-                &[ReviewBatchMemberCreateInput::builder()
-                    .attempt(1)
-                    .provider_effort("high")
-                    .requested_driver("claude")
-                    .resolved_model("claude-opus")
-                    .role(ReviewBatchMemberRole::ClaudeReviewer)
-                    .status(ReviewBatchMemberStatus::Pending)
-                    .execution_id(review_exec.id.clone())
-                    .build()],
+                "git@github.com:spinyfin/mono.git",
             )
             .unwrap();
+        let ReviewBatchDispatch::Created {
+            batch,
+            executions: original,
+        } = dispatch
+        else {
+            panic!("expected initial batch");
+        };
+        let review_exec = &original[0];
+        assert!(original.len() > 1, "test must exercise sibling reviewers");
+        insert_host_capability(&db, "local", "driver=claude", "auto");
+        insert_host_capability(&db, "local", "driver=codex", "auto");
 
-        assert!(
-            db.fail_review_batch_for_dispatch_failure(
-                &review_exec.id,
-                "no_eligible_host",
-                "local dispatch quarantined"
+        let db = Arc::new(db);
+        let failing = Arc::new(
+            ExecutionCoordinator::new(
+                db.clone(),
+                boss_execution_contracts::WorkerPool::new(1),
+                Arc::new(UnavailableReviewCube),
+                Arc::new(NoopRunner),
             )
-            .unwrap()
+            .with_pre_start_retry_delays(vec![]),
         );
+        let worker = failing
+            .review_worker_pool()
+            .claim_worker(&review_exec.id, None)
+            .await
+            .unwrap();
         assert!(
-            db.bounce_dispatch_failed_to_backlog(&chore.id, "no_eligible_host", "local dispatch quarantined")
-                .unwrap()
+            failing
+                .schedule_execution_for_test(review_exec, &worker, crate::coordinator::DispatchAdmission::Queued)
+                .await
+                .is_err()
         );
+        for execution in &original {
+            assert!(
+                db.get_execution(&execution.id).unwrap().status.is_terminal(),
+                "failed batch must settle every never-started sibling"
+            );
+        }
 
         let after_bounce = get_task(&db, &chore.id);
         assert_eq!(after_bounce.status, TaskStatus::InReview, "must stay in_review");
         assert!(after_bounce.autostart, "autostart must not be cleared");
-        assert_eq!(after_bounce.dispatch_failed_reason.as_deref(), Some("no_eligible_host"));
+        assert_eq!(
+            after_bounce.dispatch_failed_reason.as_deref(),
+            Some("cube_repo_ensure_failed")
+        );
         let failed_batch = db.review_batch(&batch.id).unwrap().unwrap();
         assert_eq!(failed_batch.status, ReviewBatchStatus::Failed);
 
         make_failure_old(&db, &chore.id, DISPATCH_FAILURE_RECOVERY_MIN_AGE_SECS + 60);
-        let db = Arc::new(db);
         let coordinator = make_coordinator(db.clone(), 1);
         let sink = Arc::new(RecordingDispatchEventSink::new());
 
@@ -869,6 +978,47 @@ mod tests {
                 .iter()
                 .any(|e| e.kind == ExecutionKind::PrReview && e.status == ExecutionStatus::Ready),
             "sweep must re-enqueue a ready PrReview execution"
+        );
+        let batches = db.review_batches_for_cycle_root(&chore.id).unwrap();
+        assert_eq!(batches.len(), 2);
+        let replacement = &batches[0];
+        assert_eq!(replacement.generation, batch.generation + 1);
+        assert_eq!(replacement.target_sha, batch.target_sha);
+        assert_eq!(replacement.base_sha, batch.base_sha);
+        let members = db.review_batch_members(&replacement.id).unwrap();
+        assert_eq!(members.len(), original.len());
+        assert!(members.iter().all(|m| m.execution_id.is_some()));
+        assert!(
+            !members.iter().any(|m| m.role == ReviewBatchMemberRole::Supervisor),
+            "supervisor must wait for reviewer quorum"
+        );
+        assert_eq!(replacement.status, ReviewBatchStatus::Collecting);
+        for member in members {
+            let execution_id = member.execution_id.unwrap();
+            let payload = serde_json::json!({
+                "batch_id": replacement.id, "target_sha": replacement.target_sha,
+                "report": {"batch_id": replacement.id, "pr_url": pr_url,
+                    "target_sha": replacement.target_sha, "phase": "pre_merge", "summary": "Clean",
+                    "coverage": {"files_inspected": [], "files_omitted": [], "limitations": []},
+                    "findings": []}
+            })
+            .to_string();
+            db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+                execution_id: &execution_id,
+                work_item_id: &chore.id,
+                kind: boss_protocol::ProposalKind::ReviewReport,
+                payload_json: &payload,
+                idempotency_key: &execution_id,
+            })
+            .unwrap()
+            .unwrap();
+        }
+        assert!(
+            db.review_batch_members(&replacement.id)
+                .unwrap()
+                .iter()
+                .any(|m| m.role == ReviewBatchMemberRole::Supervisor && m.execution_id.is_some()),
+            "replacement reports must consolidate through a supervisor after quorum"
         );
     }
 }
