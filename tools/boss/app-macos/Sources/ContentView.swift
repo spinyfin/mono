@@ -909,7 +909,7 @@ struct ContentView: View {
             Text("Coordinator running on chat backend")
                 .font(.callout.weight(.medium))
             Text(
-                "The native coordinator chat panel is not yet wired to send messages or answer permission requests. Disable `coordinator_native_chat` and reset the coordinator to return to the terminal pane."
+                "The native coordinator chat panel is not yet wired to send messages or answer permission requests. Reset the coordinator to return to the terminal pane."
             )
             .font(.caption)
             .foregroundStyle(.secondary)

@@ -92,8 +92,8 @@ pub enum CoordinatorBackend {
     /// terminal viewer in the app.
     #[default]
     Terminal,
-    /// `boss-agent-host` and an ACP adapter running in the tmux pane, driven
-    /// by the engine's `coordinator_chat` RPC and `coordinator.chat` topic.
+    /// Non-interactive agent host running in the tmux pane rather than an
+    /// interactive terminal session; the app must not attach a terminal viewer.
     Chat,
 }
 

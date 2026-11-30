@@ -68,6 +68,67 @@ final class CoordinatorBackendAttachTests: XCTestCase {
     }
 
     @MainActor
+    func testPendingTerminalReattachDoesNotResurrectViewerAfterChatAttach() async {
+        let model = BossPaneModel(reattachBaseBackoffSeconds: 0.05)
+
+        let terminalRequest = EngineCoordinatorAttachRequest(
+            sessionName: "boss-coordinator",
+            spawnToken: "tok-term-reattach",
+            model: "opus",
+            tmuxProgram: "/opt/homebrew/bin/tmux",
+            tmuxSocketPath: "/tmp/boss-test.tmux.sock",
+            newerInstalledClaudeVersion: nil,
+            backend: .terminal
+        )
+        guard case .success = model.attach(terminalRequest) else {
+            return XCTFail("expected initial terminal attach to succeed")
+        }
+        guard let initialSession = model.session else {
+            return XCTFail("expected initial terminal session")
+        }
+
+        // First verify that onChildExited actually schedules and completes a
+        // terminal viewer reattach within the backoff window when staying on
+        // the terminal backend.
+        initialSession.onChildExited?()
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        guard let rebuiltSession = model.session else {
+            return XCTFail("expected terminal viewer to reattach after child exit")
+        }
+        XCTAssertNotEqual(rebuiltSession.id, initialSession.id)
+
+        // Now trigger another viewer exit, yield so the delayed reattach Task
+        // is scheduled, and switch to .chat before the backoff elapses.
+        rebuiltSession.onChildExited?()
+        try? await Task.sleep(nanoseconds: 10_000_000)
+
+        let chatRequest = EngineCoordinatorAttachRequest(
+            sessionName: "boss-coordinator",
+            spawnToken: "tok-chat-after-exit",
+            model: "opus",
+            tmuxProgram: "/opt/homebrew/bin/tmux",
+            tmuxSocketPath: "/tmp/boss-test.tmux.sock",
+            newerInstalledClaudeVersion: nil,
+            backend: .chat
+        )
+        guard case .success = model.attach(chatRequest) else {
+            return XCTFail("expected chat attach to succeed")
+        }
+        XCTAssertEqual(model.activeBackend, .chat)
+        XCTAssertNil(model.session)
+
+        // Wait past the backoff window (second exit uses 2x = 0.10s) and also
+        // fire a stale exit callback from the old terminal session. Neither
+        // the cancelled delayed Task nor a late exit callback may install a
+        // terminal viewer over the chat backend.
+        rebuiltSession.onChildExited?()
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        XCTAssertEqual(model.activeBackend, .chat)
+        XCTAssertNil(model.session)
+        XCTAssertNil(model.retainedTerminalReattachRequestForTesting)
+    }
+
+    @MainActor
     func testInvalidTerminalAttachDoesNotRetainRequestOrCorruptExistingSession() {
         let model = BossPaneModel()
 

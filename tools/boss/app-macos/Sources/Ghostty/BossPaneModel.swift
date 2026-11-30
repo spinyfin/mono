@@ -30,9 +30,11 @@ final class BossPaneModel: ObservableObject {
     private static let maxConsecutiveImmediateExits = 8
     private static let baseBackoffSeconds: TimeInterval = 1
     private static let maxBackoffSeconds: TimeInterval = 30
+    private let reattachBaseBackoffSeconds: TimeInterval
 
-    init() {
+    init(reattachBaseBackoffSeconds: TimeInterval = BossPaneModel.baseBackoffSeconds) {
         self.runtime = GhosttyRuntime.shared
+        self.reattachBaseBackoffSeconds = reattachBaseBackoffSeconds
         // The engine creates only after the app has registered. Preparing the
         // isolated prompt directory here keeps that creation race-free while
         // leaving this model a viewer rather than a lifecycle owner.
@@ -129,7 +131,7 @@ final class BossPaneModel: ObservableObject {
 
         let exponent = min(consecutiveImmediateExits - 1, 5)
         let delay = min(
-            Self.baseBackoffSeconds * pow(2.0, Double(exponent)),
+            reattachBaseBackoffSeconds * pow(2.0, Double(exponent)),
             Self.maxBackoffSeconds
         )
         reattachTask?.cancel()
