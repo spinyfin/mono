@@ -258,6 +258,36 @@ fn comment_owner_on(conn: &Connection, comment_id: &str) -> Result<Option<String
     Ok(resolve_feedback_target_on(conn, &kind, &artifact_id)?.map(|target| target.owner_task_id().to_owned()))
 }
 
+/// Display names of the current focus set, projects first then products, in
+/// id order. Missing rows are skipped so a stale id does not become a blank
+/// name in the wait caption.
+pub(crate) fn focus_target_names_on(conn: &Connection) -> Result<Vec<String>> {
+    let focus = load_dispatch_focus_on(conn)?;
+    if !focus.is_active() {
+        return Ok(Vec::new());
+    }
+    let project_ids = serde_json::to_string(&focus.project_ids.iter().collect::<Vec<_>>())?;
+    let product_ids = serde_json::to_string(&focus.product_ids.iter().collect::<Vec<_>>())?;
+    let mut stmt = conn.prepare(
+        "SELECT name FROM (
+             SELECT 0 AS ord, p.id AS sort_id, p.name AS name
+             FROM projects p
+             WHERE p.id IN (SELECT value FROM json_each(?1))
+               AND TRIM(p.name) != ''
+             UNION ALL
+             SELECT 1, pr.id, COALESCE(NULLIF(TRIM(pr.name), ''), pr.slug)
+             FROM products pr
+             WHERE pr.id IN (SELECT value FROM json_each(?2))
+         )
+         WHERE name IS NOT NULL AND TRIM(name) != ''
+         ORDER BY ord, sort_id",
+    )?;
+    let names = stmt
+        .query_map(params![project_ids, product_ids], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(names)
+}
+
 /// The persisted focus set against an open connection or transaction.
 pub(crate) fn load_dispatch_focus_on(conn: &Connection) -> Result<DispatchFocus> {
     let raw: Option<String> = conn

@@ -4,7 +4,7 @@ use super::queued_wait::ReviewNaming;
 use super::*;
 use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_AWAITING_DISPATCH, DISPATCH_WAIT_REASON_FAILURE_BACKOFF, DISPATCH_WAIT_REASON_NOT_BEFORE,
-    DISPATCH_WAIT_REASON_UNCLASSIFIED,
+    DISPATCH_WAIT_REASON_UNCLASSIFIED, is_complete_wait_caption,
 };
 use boss_engine_utils::iso8601::format_elapsed_ago;
 use boss_protocol::{QueuedDisplay, QueuedTooltipTime};
@@ -82,6 +82,7 @@ pub(super) fn for_execution(
             {
                 format!("Unexpected state — {label}")
             }
+            Some(label) if is_complete_wait_caption(label) => label.to_owned(),
             Some(label) => format!("Queued — {label}"),
         };
         if execution.status == ExecutionStatus::Ready

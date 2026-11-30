@@ -123,7 +123,10 @@ fn assert_named(state: &str, runtime: &TaskRuntime, code: &str) -> String {
         } else {
             dispatch_wait_phrase(code)
         };
-        assert_eq!(label, phrase, "{state}");
+        assert!(
+            label == phrase || is_complete_wait_caption(label),
+            "{state}: expected `{phrase}` or a composed head-wait caption, got {label}"
+        );
     }
     code.to_owned()
 }

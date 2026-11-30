@@ -15,9 +15,10 @@ use super::unscheduled_wait::{self, Candidate, ClassifyCost};
 use super::*;
 use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_AUTOSTART_OFF, DISPATCH_WAIT_REASON_AWAITING_DISPATCH, DISPATCH_WAIT_REASON_AWAITING_MERGE,
-    DISPATCH_WAIT_REASON_FAILURE_BACKOFF, DISPATCH_WAIT_REASON_HOST_LEASE_PARK, DISPATCH_WAIT_REASON_NOT_BEFORE,
-    DISPATCH_WAIT_REASON_PROJECT_ORDER, DISPATCH_WAIT_REASON_UNCLASSIFIED, DISPATCH_WAIT_REASON_WAITING_DEPENDENCY,
-    UnexplainedWait, dispatch_wait_phrase, failure_backoff_wait_label, is_unlabelled_wait_code,
+    DISPATCH_WAIT_REASON_FAILURE_BACKOFF, DISPATCH_WAIT_REASON_FOCUS_MODE, DISPATCH_WAIT_REASON_HOST_LEASE_PARK,
+    DISPATCH_WAIT_REASON_NOT_BEFORE, DISPATCH_WAIT_REASON_PROJECT_ORDER, DISPATCH_WAIT_REASON_UNCLASSIFIED,
+    DISPATCH_WAIT_REASON_WAITING_DEPENDENCY, ReviewHeadReview, UnexplainedWait, dispatch_wait_phrase,
+    failure_backoff_wait_label, is_unlabelled_wait_code, review_head_wait_label,
 };
 use boss_protocol::{DispatchFailureAttempt, DispatchWaitBlocker};
 
@@ -225,10 +226,31 @@ fn for_ready(conn: &Connection, execution: &WorkExecution, now: i64) -> Result<D
                 wait.reads_other_items = true;
                 return Ok(wait);
             }
-            None => return Ok(recorded(reason)),
+            None => return recorded_ready(conn, execution, reason),
         }
     }
     Ok(unheld(execution))
+}
+
+/// A recorded hold, with a composed caption when a pending PR review is held
+/// by dispatch focus. The reason stays the scheduler's own code; the phrase
+/// names that hold (and outstanding CI) for the card.
+fn recorded_ready(conn: &Connection, execution: &WorkExecution, reason: &str) -> Result<DispatchWait> {
+    if execution.kind == ExecutionKind::PrReview && reason == DISPATCH_WAIT_REASON_FOCUS_MODE {
+        let task = query_task(conn, &execution.work_item_id)?;
+        let ci = task.as_ref().and_then(super::unscheduled_wait::ci_names_if_outstanding);
+        let names = super::dispatch_focus::focus_target_names_on(conn)?;
+        return Ok(DispatchWait {
+            reason: Some(reason.to_owned()),
+            label: Some(review_head_wait_label(
+                ci.as_deref(),
+                ReviewHeadReview::FocusHeld { names },
+            )),
+            reads_other_items: true,
+            ..DispatchWait::default()
+        });
+    }
+    Ok(recorded(reason))
 }
 
 /// A hold the scheduler recorded. A code nobody gave a phrase is not shown as

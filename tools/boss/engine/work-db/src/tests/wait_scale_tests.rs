@@ -60,10 +60,11 @@ fn classify_all(conn: &Connection) -> BTreeMap<String, String> {
             let reason = match classified.get(&task.id) {
                 Some(wait) => {
                     let reason = wait.reason.clone().expect("a classified item carries a reason");
-                    assert_eq!(
-                        wait.label.as_deref(),
-                        Some(boss_engine_storage_values::dispatch_wait::dispatch_wait_phrase(&reason).as_str()),
-                        "{} carries the phrase of its reason",
+                    let phrase = boss_engine_storage_values::dispatch_wait::dispatch_wait_phrase(&reason);
+                    let label = wait.label.as_deref().expect("a classified item carries a phrase");
+                    assert!(
+                        label == phrase || boss_engine_storage_values::dispatch_wait::is_complete_wait_caption(label),
+                        "{} carries the phrase of its reason or a composed head-wait caption, got {label}",
                         task.id
                     );
                     reason
@@ -158,7 +159,7 @@ const VARIANT_REASONS: &[(&str, &str)] = &[
     ("task_ws04108", "review_reservation"),
     ("task_ws04118", "review_reservation"),
     ("task_ws04126", "review_batch"),
-    ("task_ws04127", "(none)"),
+    ("task_ws04127", "review_batch"),
     ("task_ws04140", "human_driven"),
     ("task_ws04147", "unclassified"),
     ("task_ws04150", "human_review"),
@@ -205,7 +206,7 @@ fn every_item_keeps_the_reason_the_per_item_rules_gave_it() {
     // Whatever the pause, only the items the orphan sweep would redispatch
     // change: eleven of them, one of which is critical main-pool work.
     let unpaused = BTreeMap::from([
-        ("(none)", 6997),
+        ("(none)", 6996),
         ("awaiting_merge", 52),
         ("awaiting_parent_pr", 3),
         ("awaiting_redispatch", 11),
@@ -219,7 +220,7 @@ fn every_item_keeps_the_reason_the_per_item_rules_gave_it() {
         ("pr_open", 11),
         ("recovery_attention", 14),
         ("repo_unresolved", 1),
-        ("review_batch", 9),
+        ("review_batch", 10),
         ("review_complete", 26),
         ("review_reservation", 2),
         ("revision_pending", 2),
@@ -324,7 +325,7 @@ fn classification_statements_do_not_grow_with_the_cards_classified() {
     for (branch, whole, half, cards, bound) in [
         ("queued", whole.queued, half.queued, 87, 5),
         ("idle active", whole.idle_active, half.idle_active, 60, 9),
-        ("review", whole.review, half.review, 130, 9),
+        ("review", whole.review, half.review, 130, 11),
     ] {
         assert_eq!(
             whole.cards, cards,
@@ -581,6 +582,11 @@ fn assert_seeking_plans(conn: &Connection, by_primary_key: &str, statistics: boo
             unscheduled_wait::family_work_sql(),
             vec!["SCAN t", "SCAN e"],
         ),
+        (
+            "live family reviews",
+            unscheduled_wait::live_family_reviews_sql(),
+            vec!["SCAN t", "SCAN e"],
+        ),
     ] {
         let plan = plan_of(conn, &sql);
         println!(
@@ -599,12 +605,17 @@ fn assert_seeking_plans(conn: &Connection, by_primary_key: &str, statistics: boo
             "{name} (statistics={statistics}): tasks must be sought by primary key: {plan:#?}"
         );
     }
-    let plan = plan_of(conn, &unscheduled_wait::family_work_sql());
-    assert!(
-        plan.iter()
-            .any(|step| step.starts_with("SEARCH e USING") && step.contains("(work_item_id=?")),
-        "family work (statistics={statistics}): review runs must be sought by item: {plan:#?}"
-    );
+    for sql in [
+        unscheduled_wait::family_work_sql(),
+        unscheduled_wait::live_family_reviews_sql(),
+    ] {
+        let plan = plan_of(conn, &sql);
+        assert!(
+            plan.iter()
+                .any(|step| step.starts_with("SEARCH e USING") && step.contains("(work_item_id=?")),
+            "family review executions (statistics={statistics}): review runs must be sought by item: {plan:#?}"
+        );
+    }
 }
 
 fn percentile(values: &mut [f64], p: usize) -> f64 {
@@ -708,19 +719,18 @@ fn board_and_heartbeat_statements_on_the_seeded_board() {
             percentile(&mut annotation_ms, 50),
         );
         if product == PRODUCT {
-            // 277 cards with nothing pending are named with 24 statements
-            // (one is the positioning-hold lookup, one the live review-due
-            // read that the board review cache cannot version); one card at a
-            // time they took 1,717.
+            // 277 cards with nothing pending are named with 26 statements
+            // (positioning-hold lookup, live review-due read, live family
+            // reviews, owner CI); one card at a time they took 1,717.
             assert_eq!(annotated, 277, "cards named on the seeded board");
-            assert_eq!(annotation_statements, 24, "statements to name {annotated} cards");
+            assert_eq!(annotation_statements, 26, "statements to name {annotated} cards");
             // The epoch read, three point queries plus the queued-display
             // predecessor lookup for each of the 60 cards waiting on a
-            // dependency (never cached), and the annotation: 265 statements.
-            assert_eq!(statements, 1 + 240 + 24);
+            // dependency (never cached), and the annotation.
+            assert_eq!(statements, 1 + 240 + 26);
         } else {
-            // 30 cards, 11 statements; one card at a time it was 141.
-            assert_eq!((annotated, annotation_statements, statements), (30, 10, 11));
+            // 30 cards, 13 statements; one card at a time it was 141.
+            assert_eq!((annotated, annotation_statements, statements), (30, 12, 13));
         }
     }
 
@@ -743,12 +753,11 @@ fn board_and_heartbeat_statements_on_the_seeded_board() {
     );
     assert_eq!(unexplained, 11, "the seed's unclassified queued cards");
     // 88 pending executions are projected one by one. The 239 items with
-    // nothing pending are read with one statement and named with 24
-    // (the extras are the positioning-hold lookup and the live review-due
-    // read), where one item at a
-    // time the whole pass ran 2,606 statements.
+    // nothing pending are read with one statement and named with 26
+    // (positioning-hold lookup, live review-due read, live family reviews,
+    // owner CI), where one item at a time the whole pass ran 2,606 statements.
     assert_eq!((cost.pending_executions, cost.unscheduled_items), (88, 239));
-    assert_eq!(cost.classified.statements(), 24, "{:?}", cost.classified);
+    assert_eq!(cost.classified.statements(), 26, "{:?}", cost.classified);
     assert!(cost.statements <= 300, "{} statements", cost.statements);
 }
 

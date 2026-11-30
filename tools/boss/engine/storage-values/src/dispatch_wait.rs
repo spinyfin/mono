@@ -351,6 +351,73 @@ pub fn failure_backoff_wait_label(attempt: i64) -> String {
     format!("Retrying after error (attempt {attempt})")
 }
 
+/// A full card caption the app paints as given, without wrapping "Queued —"
+/// or "Waiting —" around it. Composed review-head waits use this shape.
+pub fn is_complete_wait_caption(label: &str) -> bool {
+    label.starts_with("Waiting on ")
+}
+
+/// Join display names for a dispatch-focus set. An empty list is a focus
+/// that has no resolvable project or product name.
+pub fn join_focus_names(names: &[String]) -> String {
+    match names {
+        [] => "another project".to_owned(),
+        [one] => one.clone(),
+        [a, b] => format!("{a} and {b}"),
+        rest => {
+            let last = &rest[rest.len() - 1];
+            format!("{} and {last}", rest[..rest.len() - 1].join(", "))
+        }
+    }
+}
+
+/// Outstanding required CI at the current PR head. `check_names` is empty
+/// when the engine knows CI is not green but has no check names yet.
+pub fn waiting_on_ci_label(check_names: &[String]) -> String {
+    if check_names.is_empty() {
+        "Waiting on CI".to_owned()
+    } else {
+        format!("Waiting on CI ({})", check_names.join(", "))
+    }
+}
+
+/// What still has to happen for the current PR head besides CI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewHeadReview {
+    /// The current head's review is complete.
+    Complete,
+    /// A review of the current head is queued or running.
+    Live,
+    /// A review of the current head is ready but held by dispatch focus.
+    FocusHeld { names: Vec<String> },
+}
+
+/// Caption listing the outstanding blockers for the current PR head. The
+/// engine owns this sentence; the app renders it as given.
+pub fn review_head_wait_label(ci_names: Option<&[String]>, review: ReviewHeadReview) -> String {
+    match (ci_names, review) {
+        (None, ReviewHeadReview::Complete) => dispatch_wait_phrase(DISPATCH_WAIT_REASON_REVIEW_COMPLETE),
+        (Some(ci), ReviewHeadReview::Complete) => waiting_on_ci_label(ci),
+        (None, ReviewHeadReview::Live) => "Waiting on an AI review of the latest push".to_owned(),
+        (Some(ci), ReviewHeadReview::Live) => {
+            format!("{} and an AI review of the latest push", waiting_on_ci_label(ci))
+        }
+        (None, ReviewHeadReview::FocusHeld { names }) => {
+            format!(
+                "Waiting on focus — AI review held while focus is on {}",
+                join_focus_names(&names)
+            )
+        }
+        (Some(ci), ReviewHeadReview::FocusHeld { names }) => {
+            format!(
+                "{} — AI review held while focus is on {}",
+                waiting_on_ci_label(ci),
+                join_focus_names(&names)
+            )
+        }
+    }
+}
+
 /// User-visible interactive-cap hold text. Lease-pending slots are
 /// never called "working".
 pub fn interactive_cap_wait_reason(working: usize, lease_pending: usize) -> String {
@@ -475,5 +542,62 @@ mod tests {
     #[test]
     fn failure_backoff_label_names_the_upcoming_attempt() {
         assert_eq!(failure_backoff_wait_label(4), "Retrying after error (attempt 4)");
+    }
+
+    #[test]
+    fn review_head_captions_name_each_blocker_combination() {
+        assert_eq!(join_focus_names(&[]), "another project");
+        assert_eq!(join_focus_names(&["Alpha".into()]), "Alpha");
+        assert_eq!(join_focus_names(&["Alpha".into(), "Beta".into()]), "Alpha and Beta");
+        assert_eq!(
+            join_focus_names(&["Alpha".into(), "Beta".into(), "Gamma".into()]),
+            "Alpha, Beta and Gamma"
+        );
+
+        assert_eq!(waiting_on_ci_label(&[]), "Waiting on CI");
+        assert_eq!(
+            waiting_on_ci_label(&["bazel-build-test".into()]),
+            "Waiting on CI (bazel-build-test)"
+        );
+
+        assert_eq!(
+            review_head_wait_label(None, ReviewHeadReview::Complete),
+            "review complete; waiting for checks and merge handling"
+        );
+        assert_eq!(
+            review_head_wait_label(Some(&["bazel-build-test".into()]), ReviewHeadReview::Complete),
+            "Waiting on CI (bazel-build-test)"
+        );
+        assert_eq!(
+            review_head_wait_label(None, ReviewHeadReview::Live),
+            "Waiting on an AI review of the latest push"
+        );
+        assert_eq!(
+            review_head_wait_label(Some(&[]), ReviewHeadReview::Live),
+            "Waiting on CI and an AI review of the latest push"
+        );
+        assert_eq!(
+            review_head_wait_label(
+                None,
+                ReviewHeadReview::FocusHeld {
+                    names: vec!["Other Project".into()]
+                }
+            ),
+            "Waiting on focus — AI review held while focus is on Other Project"
+        );
+        assert_eq!(
+            review_head_wait_label(
+                Some(&["bazel-build-test".into()]),
+                ReviewHeadReview::FocusHeld {
+                    names: vec!["Other Project".into()]
+                }
+            ),
+            "Waiting on CI (bazel-build-test) — AI review held while focus is on Other Project"
+        );
+        assert!(is_complete_wait_caption(
+            "Waiting on focus — AI review held while focus is on Other Project"
+        ));
+        assert!(!is_complete_wait_caption("outside the dispatch focus set"));
+        assert!(!is_complete_wait_caption("Waiting for an available worker (3 working)"));
     }
 }

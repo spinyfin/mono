@@ -7,10 +7,12 @@ extension WorkCardLiveStatus {
 
     static func isQueued(task: WorkTask, runtime: WorkTaskRuntime?) -> Bool {
         if task.humanDriven && task.status == "active" { return false }
-        if ["running", "waiting_human"].contains(runtime?.executionStatus ?? "") {
-            return false
-        }
         let hasWait = !(runtime?.dispatchWaitReason?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        if ["running", "waiting_human"].contains(runtime?.executionStatus ?? "") {
+            // A Review-lane card still names the current head's blockers
+            // while a reviewer is attached; the engine owns that caption.
+            return task.status == "in_review" && hasWait
+        }
         return isPendingExecution(runtime) || (task.status == "todo" && task.autostart)
             || (["active", "in_review"].contains(task.status) && hasWait)
     }
@@ -20,11 +22,20 @@ extension WorkCardLiveStatus {
     /// of its own; it formats the two deadlines the engine sends and renders
     /// the engine's phrase for everything else.
     static func queuedLabel(runtime: WorkTaskRuntime?, now: Date, lead: String = "Queued") -> String {
-        if let display = runtime?.queuedDisplay, lead == queuedLead {
+        if let display = runtime?.queuedDisplay {
             return display.text
         }
         let status = queuedStatus(runtime: runtime, now: now)
+        if isEngineCompleteCaption(status.detail) {
+            return status.detail
+        }
         return "\(status.lead == queuedLead ? lead : status.lead) — \(status.detail)"
+    }
+
+    /// Captions the engine already composed as a full status line, including
+    /// review-head waits that start with "Waiting on".
+    private static func isEngineCompleteCaption(_ text: String) -> Bool {
+        text.hasPrefix("Waiting on ")
     }
 
     /// The first runnable main-pool card. A hold it still carries (a full

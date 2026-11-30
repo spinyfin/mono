@@ -29,11 +29,12 @@ use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_AWAITING_PARENT_PR, DISPATCH_WAIT_REASON_AWAITING_REDISPATCH,
     DISPATCH_WAIT_REASON_AWAITING_REVIEW, DISPATCH_WAIT_REASON_CONFLICT_DEFERRED, DISPATCH_WAIT_REASON_DEFERRED,
     DISPATCH_WAIT_REASON_DELIBERATE_PARK, DISPATCH_WAIT_REASON_DISPATCH_FAILED, DISPATCH_WAIT_REASON_DISPATCH_PAUSED,
-    DISPATCH_WAIT_REASON_HUMAN_DRIVEN, DISPATCH_WAIT_REASON_HUMAN_REVIEW, DISPATCH_WAIT_REASON_PARKED,
-    DISPATCH_WAIT_REASON_PR_OPEN, DISPATCH_WAIT_REASON_RECOVERY_ATTENTION, DISPATCH_WAIT_REASON_REPO_UNRESOLVED,
-    DISPATCH_WAIT_REASON_REVIEW_BATCH, DISPATCH_WAIT_REASON_REVIEW_COMPLETE, DISPATCH_WAIT_REASON_REVIEW_RESERVATION,
-    DISPATCH_WAIT_REASON_REVISION_PENDING, DISPATCH_WAIT_REASON_RUN_ENDED, DISPATCH_WAIT_REASON_UNCLASSIFIED,
-    DISPATCH_WAIT_REASON_WORKSPACE_POSITIONING_REFUSED,
+    DISPATCH_WAIT_REASON_FOCUS_MODE, DISPATCH_WAIT_REASON_HUMAN_DRIVEN, DISPATCH_WAIT_REASON_HUMAN_REVIEW,
+    DISPATCH_WAIT_REASON_PARKED, DISPATCH_WAIT_REASON_PR_OPEN, DISPATCH_WAIT_REASON_RECOVERY_ATTENTION,
+    DISPATCH_WAIT_REASON_REPO_UNRESOLVED, DISPATCH_WAIT_REASON_REVIEW_BATCH, DISPATCH_WAIT_REASON_REVIEW_COMPLETE,
+    DISPATCH_WAIT_REASON_REVIEW_RESERVATION, DISPATCH_WAIT_REASON_REVISION_PENDING, DISPATCH_WAIT_REASON_RUN_ENDED,
+    DISPATCH_WAIT_REASON_UNCLASSIFIED, DISPATCH_WAIT_REASON_WORKSPACE_POSITIONING_REFUSED, ReviewHeadReview,
+    review_head_wait_label,
 };
 
 /// An item to classify: its row and the status of its most recent execution.
@@ -100,6 +101,12 @@ fn branch_of(task: &Task, latest: Option<&ExecutionStatus>) -> Option<Branch> {
         match latest {
             Some(ExecutionStatus::WaitingReview) => return Some(Branch::Review),
             Some(ExecutionStatus::WaitingMerge) => return Some(Branch::AwaitingMerge),
+            // A live reviewer is attached to the PR, not doing the item's
+            // implementation. The Review-lane card still names the current
+            // head's outstanding blockers (CI, that review, a focus hold).
+            Some(ExecutionStatus::Running | ExecutionStatus::WaitingHuman) if task.status == TaskStatus::InReview => {
+                return Some(Branch::Review);
+            }
             _ => {}
         }
     }
@@ -282,6 +289,54 @@ fn measured(
 
 fn name(waits: &mut HashMap<String, DispatchWait>, task: &Task, code: &str) {
     waits.insert(task.id.clone(), DispatchWait::named(code));
+}
+
+fn name_composed(
+    waits: &mut HashMap<String, DispatchWait>,
+    task: &Task,
+    code: &str,
+    label: String,
+    reads_other_items: bool,
+) {
+    waits.insert(
+        task.id.clone(),
+        DispatchWait {
+            reason: Some(code.to_owned()),
+            label: Some(label),
+            reads_other_items,
+            ..DispatchWait::default()
+        },
+    );
+}
+
+/// Outstanding required CI at `task`'s last poll: `Some` with any stored
+/// check names when the rollup is not success, `None` when CI is green.
+pub(super) fn ci_names_if_outstanding(task: &Task) -> Option<Vec<String>> {
+    ci_names_if_outstanding_parts(task.ci_required_state.as_deref(), task.ci_required_detail.as_deref())
+}
+
+fn ci_names_if_outstanding_parts(state: Option<&str>, detail: Option<&str>) -> Option<Vec<String>> {
+    if state == Some("success") {
+        return None;
+    }
+    Some(ci_check_names(detail))
+}
+
+fn ci_check_names(detail: Option<&str>) -> Vec<String> {
+    let Some(raw) = detail.filter(|text| !text.trim().is_empty()) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| item.get("name")?.as_str().map(str::to_owned))
+        .filter(|name| !name.trim().is_empty())
+        .collect()
 }
 
 fn ids_of<'a>(tasks: &[&'a Task]) -> Vec<&'a str> {
@@ -717,11 +772,68 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
         !human
     });
 
+    // A live family `pr_review` (ready / claimed / running) is the current
+    // head's review. Match it before the batch-at-producer-head probe, which
+    // can miss a new-head review while an older batch is still recorded.
+    let mut live_owners: Vec<&str> = rest.iter().map(|task| roots[&task.id].as_str()).collect();
+    live_owners.sort_unstable();
+    live_owners.dedup();
+    let live_reviews = live_family_reviews_among(conn, &live_owners)?;
+    let owner_ci = owner_ci_among(conn, &live_owners)?;
+    let needs_focus_names = rest
+        .iter()
+        .any(|task| live_reviews.get(&roots[&task.id]).is_some_and(|live| live.focus_held()));
+    let focus_names = if needs_focus_names {
+        super::dispatch_focus::focus_target_names_on(conn)?
+    } else {
+        Vec::new()
+    };
+    rest.retain(|task| {
+        let Some(live) = live_reviews.get(&roots[&task.id]) else {
+            return true;
+        };
+        let ci = owner_ci
+            .get(&roots[&task.id])
+            .cloned()
+            .unwrap_or_else(|| ci_names_if_outstanding(task));
+        let (code, review) = if live.focus_held() {
+            (
+                DISPATCH_WAIT_REASON_FOCUS_MODE,
+                ReviewHeadReview::FocusHeld {
+                    names: focus_names.clone(),
+                },
+            )
+        } else {
+            (DISPATCH_WAIT_REASON_REVIEW_BATCH, ReviewHeadReview::Live)
+        };
+        let compose = live.focus_held() || ci.is_some();
+        if compose {
+            name_composed(waits, task, code, review_head_wait_label(ci.as_deref(), review), true);
+        } else {
+            name(waits, task, DISPATCH_WAIT_REASON_REVIEW_BATCH);
+        }
+        false
+    });
+
     let batched = super::dispatch::live_pre_merge_batch_holds_among(conn, &ids_of(&rest), &roots)?;
     rest.retain(|task| {
         let batched = batched.contains(&task.id);
         if batched {
-            name(waits, task, DISPATCH_WAIT_REASON_REVIEW_BATCH);
+            let ci = owner_ci
+                .get(&roots[&task.id])
+                .cloned()
+                .unwrap_or_else(|| ci_names_if_outstanding(task));
+            if let Some(ci) = ci {
+                name_composed(
+                    waits,
+                    task,
+                    DISPATCH_WAIT_REASON_REVIEW_BATCH,
+                    review_head_wait_label(Some(&ci), ReviewHeadReview::Live),
+                    true,
+                );
+            } else {
+                name(waits, task, DISPATCH_WAIT_REASON_REVIEW_BATCH);
+            }
         }
         !batched
     });
@@ -771,7 +883,21 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
                 AI_REVIEW_STATE_REVIEWED_CLEAN_PENDING | AI_REVIEW_STATE_REVIEWED_ALL_CLEAR
             )
         }) {
-            name(waits, task, DISPATCH_WAIT_REASON_REVIEW_COMPLETE);
+            let ci = owner_ci
+                .get(&roots[&task.id])
+                .cloned()
+                .unwrap_or_else(|| ci_names_if_outstanding(task));
+            if let Some(ci) = ci {
+                name_composed(
+                    waits,
+                    task,
+                    DISPATCH_WAIT_REASON_REVIEW_COMPLETE,
+                    review_head_wait_label(Some(&ci), ReviewHeadReview::Complete),
+                    true,
+                );
+            } else {
+                name(waits, task, DISPATCH_WAIT_REASON_REVIEW_COMPLETE);
+            }
         } else {
             undecided.push(task);
         }
@@ -840,6 +966,96 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
         );
     }
     Ok(())
+}
+
+/// A live `pr_review` execution on a PR owner's family.
+struct LiveFamilyReview {
+    status: String,
+    wait_reason: Option<String>,
+}
+
+impl LiveFamilyReview {
+    fn focus_held(&self) -> bool {
+        self.wait_reason.as_deref() == Some(DISPATCH_WAIT_REASON_FOCUS_MODE)
+            && matches!(self.status.as_str(), "ready" | "queued")
+    }
+}
+
+/// For each PR owner, the most blocking live family `pr_review` (focus-held
+/// ready rows beat running/claimed, which beat other ready rows).
+fn live_family_reviews_among(conn: &Connection, owners: &[&str]) -> Result<HashMap<String, LiveFamilyReview>> {
+    if owners.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut stmt = conn.prepare(&live_family_reviews_sql())?;
+    let rows = stmt.query_map([id_array(owners)], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    let mut live = HashMap::new();
+    for row in rows {
+        let (owner, status, wait_reason) = row?;
+        let candidate = LiveFamilyReview { status, wait_reason };
+        match live.get(&owner) {
+            Some(existing) if rank_live_review(existing) >= rank_live_review(&candidate) => {}
+            _ => {
+                live.insert(owner, candidate);
+            }
+        }
+    }
+    Ok(live)
+}
+
+fn rank_live_review(live: &LiveFamilyReview) -> u8 {
+    if live.focus_held() {
+        2
+    } else if matches!(live.status.as_str(), "running" | "claimed") {
+        1
+    } else {
+        0
+    }
+}
+
+/// Outstanding CI names for each owner. Absent when the rollup is success.
+fn owner_ci_among(conn: &Connection, owners: &[&str]) -> Result<HashMap<String, Option<Vec<String>>>> {
+    if owners.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, ci_required_state, ci_required_detail
+         FROM tasks WHERE id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let rows = stmt.query_map([id_array(owners)], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    let mut ci = HashMap::new();
+    for row in rows {
+        let (id, state, detail) = row?;
+        ci.insert(id, ci_names_if_outstanding_parts(state.as_deref(), detail.as_deref()));
+    }
+    Ok(ci)
+}
+
+/// Production SQL for [`live_family_reviews_among`]. Exposed so the query-plan
+/// test can `EXPLAIN` the statement the classifier runs.
+pub(crate) fn live_family_reviews_sql() -> String {
+    format!(
+        "{family}
+         SELECT f.root, e.status, e.dispatch_wait_reason
+         FROM family f CROSS JOIN tasks t ON t.id = f.id
+         CROSS JOIN work_executions e ON e.work_item_id = t.id
+         WHERE t.deleted_at IS NULL
+           AND e.kind = 'pr_review'
+           AND e.status IN ('ready', 'queued', 'claimed', 'running')",
+        family = review_family_cte("SELECT value FROM json_each(?1)", ReviewKey::Owner),
+    )
 }
 
 /// For each PR owner in `owners`, whether its family (the owner and every

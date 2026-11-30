@@ -454,6 +454,36 @@ final class QueuedWaitTests: XCTestCase {
         }
     }
 
+    func testReviewHeadBlockerCaptionsPaintAsGiven() {
+        let captions = [
+            "Waiting on CI (bazel-build-test)",
+            "Waiting on CI and an AI review of the latest push",
+            "Waiting on focus — AI review held while focus is on Other Project",
+            "Waiting on CI (bazel-build-test) — AI review held while focus is on Other Project"
+        ]
+        for caption in captions {
+            for status in ["ready", "running"] {
+                let pending = runtime(reason: "focus_mode", label: caption, status: status)
+                XCTAssertEqual(
+                    WorkCardLiveStatus.queuedLabel(runtime: pending, now: Date(), lead: "Waiting"),
+                    caption
+                )
+                XCTAssertEqual(
+                    WorkCardLiveStatus.resolve(
+                        task: task(status: "in_review"), column: .review, runtime: pending, liveState: nil
+                    ),
+                    caption
+                )
+            }
+            var withDisplay = runtime(reason: "focus_mode", label: caption, status: "ready")
+            withDisplay.queuedDisplay = QueuedDisplay(["text": caption])
+            XCTAssertEqual(
+                WorkCardLiveStatus.queuedLabel(runtime: withDisplay, now: Date(), lead: "Queued"),
+                caption
+            )
+        }
+    }
+
     func testReviewRuntimeReachesBoardSnapshot() {
         let model = ChatViewModel(socketPath: "/tmp/review-snapshot-\(UUID().uuidString).sock")
         let item = task(status: "in_review")
