@@ -29,6 +29,13 @@ pub struct FindingDispositionFilter {
     /// Only findings this reviewer source raised.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// When `work_item_id` is set, also include dispositions (and sent
+    /// findings) on revisions in that item's chain. Used by `boss task show`
+    /// on a PR's chain-root task or chore so rejections recorded on its
+    /// revisions are visible on the PR's own work item.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[builder(default)]
+    pub include_chain_revisions: bool,
 }
 
 /// One recorded disposition, with the work item it came from.
@@ -66,9 +73,9 @@ pub struct FindingDispositionRow {
 pub struct FindingRejectionGroup {
     /// The product id, severity, disposition or reviewer source the bucket is for.
     pub key: String,
-    /// Findings sent to revision workers in the bucket. `None` for a grouping
-    /// the findings were not counted under (a disposition is only recorded for
-    /// a finding that was rejected).
+    /// Findings sent to revision workers in the bucket (or in the matching
+    /// cohort for `by_disposition`, where each disposition's rate is its share
+    /// of reviewed findings). `None` only when no denominator is available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub findings: Option<i64>,
     pub rejected: i64,

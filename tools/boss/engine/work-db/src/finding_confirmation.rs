@@ -17,7 +17,7 @@
 
 use super::*;
 use boss_pr_review::ReviewFindingSeverity;
-use boss_protocol::{ExecutionKind, OperatorAnswerType, OperatorQuestion};
+use boss_protocol::{ExecutionKind, OperatorAnswerType, OperatorChoiceOption, OperatorQuestion, RunDoneOutcome};
 
 pub(crate) const MIGRATION_ID: &str = "20261130_1900_finding_disposition_confirmation_question";
 
@@ -53,12 +53,14 @@ pub(crate) fn is_majority(rejected: usize, total: usize) -> bool {
     total > 0 && rejected * 2 > total
 }
 
-/// After a rejection of a finding of `severity` is stored: mark the work item's
-/// rejections as needing the owner when the threshold is crossed.
+/// After a rejection of a finding of `severity` is stored: mark uncovered
+/// rejections as needing the owner when this rejection crosses the threshold
+/// (high/critical severity, or non-overturned rejections exceed half of the
+/// revision's findings) or when an unraised decision is already owed.
 ///
-/// One decision per revision. Once one has been marked, a later rejection joins
-/// it only while it has not been raised yet; after that, rejections are
-/// recorded without asking again.
+/// Rejections already linked to a pending or answered decision are untouched,
+/// so a later rejection after a prior Confirm or Overturn raises a fresh
+/// decision covering only the new uncovered rejections.
 pub(crate) fn evaluate_trigger(
     tx: &Connection,
     work_item_id: &str,
@@ -66,22 +68,24 @@ pub(crate) fn evaluate_trigger(
     severity: &ReviewFindingSeverity,
 ) -> Result<()> {
     let rejected: i64 = tx.query_row(
-        "SELECT COUNT(DISTINCT finding_id) FROM pr_review_finding_dispositions WHERE work_item_id = ?1",
+        "SELECT COUNT(DISTINCT finding_id) FROM pr_review_finding_dispositions
+         WHERE work_item_id = ?1 AND (owner_answer IS NULL OR owner_answer != ?2)",
+        params![work_item_id, ANSWER_OVERTURNED],
+        |row| row.get(0),
+    )?;
+    let has_owed: bool = tx.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM pr_review_finding_dispositions WHERE work_item_id = ?1 AND {OWED})"),
         [work_item_id],
         |row| row.get(0),
     )?;
-    let (flagged, unraised): (bool, bool) = tx.query_row(
-        "SELECT COALESCE(MAX(triggered_confirmation), 0),
-                COALESCE(MAX(triggered_confirmation = 1 AND confirmation_question_id IS NULL), 0)
-         FROM pr_review_finding_dispositions WHERE work_item_id = ?1",
-        [work_item_id],
-        |row| Ok((row.get::<_, i64>(0)? != 0, row.get::<_, i64>(1)? != 0)),
-    )?;
     let crossed = is_high_severity(severity) || is_majority(usize::try_from(rejected)?, findings_total);
-    if (!flagged && crossed) || (flagged && unraised) {
+    if crossed || has_owed {
         tx.execute(
             "UPDATE pr_review_finding_dispositions SET triggered_confirmation = 1, updated_at = ?2
-             WHERE work_item_id = ?1 AND triggered_confirmation = 0",
+             WHERE work_item_id = ?1
+               AND triggered_confirmation = 0
+               AND confirmation_question_id IS NULL
+               AND owner_answer IS NULL",
             params![work_item_id, now_string()],
         )?;
     }
@@ -124,14 +128,58 @@ fn owed_rejections(conn: &Connection, work_item_id: &str) -> Result<Vec<OwedReje
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// The refusal for a revision run that declares itself finished while the
-/// owner has a decision to make, or `None` when nothing is owed. The text is
-/// the worker's instructions for raising the decision.
+/// Whether `question` is the recognised confirm/overturn multiple-choice
+/// decision whose answers [`record_answer`] can map back onto rejections.
+pub(crate) fn is_confirmation_decision(question: &OperatorQuestion) -> bool {
+    let OperatorAnswerType::MultipleChoice { choices, .. } = &question.answer_type else {
+        return false;
+    };
+    choices.len() == 2
+        && choices.iter().any(|c| c == CONFIRM_REJECTIONS)
+        && choices.iter().any(|c| c == OVERTURN_REJECTIONS)
+}
+
+fn format_owed_list(owed: &[OwedRejection]) -> String {
+    owed.iter()
+        .map(|r| format!("- {} ({}, {})", r.finding_id, r.severity, r.disposition))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Build the engine-owned confirm/overturn decision covering `owed`.
+fn build_decision_question(owed: &[OwedRejection]) -> OperatorQuestion {
+    let list = format_owed_list(owed);
+    OperatorQuestion {
+        text: "Confirm that these review findings were wrongly raised?".into(),
+        answer_type: OperatorAnswerType::multiple_choice(vec![
+            OperatorChoiceOption::resume(CONFIRM_REJECTIONS),
+            OperatorChoiceOption::resume(OVERTURN_REJECTIONS),
+        ]),
+        explanation: format!(
+            "Context:\nThis revision rejected review findings as wrong, with evidence, and the repo owner \
+             has to confirm that. The rejections are listed under Details.\n\
+             {CONFIRM_REJECTIONS}: the rejections stand and the revision is finished without changing code for them.\n\
+             {OVERTURN_REJECTIONS}: the revision is restarted and fixes those findings.\n\
+             Recommendation:\nI recommend Confirm because the evidence recorded with each rejection shows the \
+             finding's premise is false.\n\
+             Details:\n{list}"
+        ),
+    }
+}
+
+/// The refusal for a revision run that declares itself done or blocked without
+/// the recognised confirm/overturn decision while the owner has a decision to
+/// make, or `None` when nothing is owed (or when `outcome` is `Blocked` with
+/// the recognised decision).
 pub(crate) fn refuse_unconfirmed_finish(
     conn: &Connection,
     execution_id: &str,
-    outcome: &str,
+    outcome: RunDoneOutcome,
+    question: Option<&OperatorQuestion>,
 ) -> Result<Option<String>> {
+    if outcome == RunDoneOutcome::Blocked && question.is_some_and(is_confirmation_decision) {
+        return Ok(None);
+    }
     let Some(execution) = query_execution(conn, execution_id)? else {
         return Ok(None);
     };
@@ -142,16 +190,26 @@ pub(crate) fn refuse_unconfirmed_finish(
     if owed.is_empty() {
         return Ok(None);
     }
-    let list = owed
-        .iter()
-        .map(|r| format!("- {} ({}, {})", r.finding_id, r.severity, r.disposition))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let list = format_owed_list(&owed);
+    let lead = match (outcome, question) {
+        (RunDoneOutcome::Blocked, Some(_)) => {
+            "the blocked question's choices do not match the required confirm/overturn decision \
+             for rejected review findings (the exact choice labels are required so the owner's \
+             answer is recorded). Submit the exact decision instead"
+        }
+        (RunDoneOutcome::Blocked, None) => {
+            "you rejected review findings that need the repo owner to confirm or overturn them \
+             (more than half of this revision's findings, or a critical or high one), so this run \
+             cannot declare `blocked` without raising that decision"
+        }
+        _ => {
+            "you rejected review findings that need the repo owner to confirm or overturn them \
+             (more than half of this revision's findings, or a critical or high one), so this run \
+             cannot finish yet. Declare it blocked with the decision instead"
+        }
+    };
     Ok(Some(format!(
-        "you rejected review findings that need the repo owner to confirm or overturn them \
-         (more than half of this revision's findings, or a critical or high one), so this run cannot \
-         finish as `{outcome}` yet. Declare it blocked with the decision instead — write the explanation \
-         to a file first:\n\n\
+        "{lead} — write the explanation to a file first:\n\n\
          Context:\nThis revision rejected review findings as wrong, with evidence, and the repo owner \
          has to confirm that. The rejections are listed under Details.\n\
          {CONFIRM_REJECTIONS}: the rejections stand and the revision is finished without changing code for them.\n\
@@ -168,27 +226,16 @@ pub(crate) fn refuse_unconfirmed_finish(
 
 /// After the worker's `blocked` declaration stored its question: when it is the
 /// decision, link it to the rejections it covers.
-pub(crate) fn link_question(tx: &Connection, execution_id: &str, question: &OperatorQuestion) -> Result<()> {
-    let OperatorAnswerType::MultipleChoice { choices, .. } = &question.answer_type else {
-        return Ok(());
-    };
-    let is_decision = choices.len() == 2
-        && choices.iter().any(|c| c == CONFIRM_REJECTIONS)
-        && choices.iter().any(|c| c == OVERTURN_REJECTIONS);
-    if !is_decision {
+pub(crate) fn link_question(
+    tx: &Connection,
+    execution_id: &str,
+    question_id: &str,
+    question: &OperatorQuestion,
+) -> Result<()> {
+    if !is_confirmation_decision(question) {
         return Ok(());
     }
     let Some(execution) = query_execution(tx, execution_id)? else {
-        return Ok(());
-    };
-    let Some(question_id) = tx
-        .query_row(
-            "SELECT id FROM operator_questions WHERE execution_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
-            [execution_id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-    else {
         return Ok(());
     };
     tx.execute(
@@ -199,6 +246,47 @@ pub(crate) fn link_question(tx: &Connection, execution_id: &str, question: &Oper
         params![question_id, execution.work_item_id, now_string()],
     )?;
     Ok(())
+}
+
+/// Build and insert the engine-owned confirm/overturn `OperatorQuestion` when
+/// `execution_id` ends without having raised it (e.g. crash, reap, nudge
+/// breaker) while rejections are still owed, and link it to every owed row.
+///
+/// Returns `Some(question)` when a parkable question was opened so the caller
+/// parks the work item as `blocked: awaiting_operator_answer`.
+pub(crate) fn raise_engine_decision_in_tx(
+    tx: &Connection,
+    execution_id: &str,
+    proposal_id: &str,
+    question_worker: Option<&super::stuck_report::QuestionWorkerObservation>,
+) -> Result<Option<OperatorQuestion>> {
+    let Some(execution) = query_execution(tx, execution_id)? else {
+        return Ok(None);
+    };
+    if execution.kind != ExecutionKind::RevisionImplementation {
+        return Ok(None);
+    }
+    let owed = owed_rejections(tx, &execution.work_item_id)?;
+    if owed.is_empty() {
+        return Ok(None);
+    }
+    // Withdraw any stale open question on this item so the one-open-per-item
+    // index never blocks raising the required confirmation decision.
+    super::pr_flow::withdraw_questions(tx, &execution.work_item_id, "superseded_by_finding_confirmation")?;
+    let question = build_decision_question(&owed);
+    let Some(question_id) =
+        super::pr_flow::insert_question_with_liveness(tx, execution_id, proposal_id, &question, question_worker)?
+    else {
+        return Ok(None);
+    };
+    tx.execute(
+        &format!(
+            "UPDATE pr_review_finding_dispositions SET confirmation_question_id = ?1, updated_at = ?3
+             WHERE work_item_id = ?2 AND {OWED}"
+        ),
+        params![question_id, execution.work_item_id, now_string()],
+    )?;
+    Ok(Some(question))
 }
 
 /// Store the owner's answer to a decision on every rejection it covers. Any
@@ -443,5 +531,259 @@ mod tests {
             .unwrap()
             .expect_err("an overturned rejection cannot be repeated");
         assert!(err.message.contains("overturned"), "{}", err.message);
+    }
+
+    fn run_done_with_key(
+        db: &WorkDb,
+        revision_id: &str,
+        execution_id: &str,
+        outcome: RunDoneOutcome,
+        question: Option<OperatorQuestion>,
+        key: &str,
+    ) -> std::result::Result<(), String> {
+        let payload = serde_json::to_string(&RunDoneProposalPayload {
+            outcome,
+            summary: "Rejected the findings with evidence.".into(),
+            question,
+            queue_ci_evidence: None,
+            superseded_by: None,
+        })
+        .unwrap();
+        db.submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id,
+            work_item_id: revision_id,
+            kind: ProposalKind::RunDone,
+            payload_json: &payload,
+            idempotency_key: key,
+        })
+        .unwrap()
+        .map_err(|err| err.message)
+        .and_then(|outcome| match outcome.proposal.state {
+            ProposalState::Rejected => Err(outcome.proposal.decision_reason.unwrap_or_default()),
+            _ => Ok(()),
+        })
+    }
+
+    #[test]
+    fn threshold_crossed_then_worker_ends_without_done_raises_engine_decision_and_records_answer() {
+        let (db, revision_id, execution_id, _) = fixture_with_revision("crash-raises");
+        reject(&db, &revision_id, &execution_id, "f_1");
+
+        // Worker crashes / is reaped without ever submitting `propose done`.
+        db.record_worker_failure_with_basis(
+            &execution_id,
+            "worker exited unexpectedly",
+            boss_protocol::WorkerFailureBasis::NudgeBreaker,
+        )
+        .unwrap();
+
+        let WorkItem::Task(task) = db.get_work_item(&revision_id).unwrap() else {
+            panic!("expected revision task");
+        };
+        assert_eq!(task.status, TaskStatus::Blocked);
+        assert_eq!(task.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+
+        let questions = db.list_operator_questions(&revision_id).unwrap();
+        assert_eq!(questions.len(), 1, "engine must raise one open decision: {questions:?}");
+        assert_eq!(questions[0].status, boss_protocol::OperatorQuestionStatus::Open);
+        let stored_q = db
+            .execution_operator_question(&execution_id)
+            .unwrap()
+            .expect("execution_operator_question must surface the engine-raised decision");
+        assert!(is_confirmation_decision(&stored_q));
+
+        let rows = db.list_finding_dispositions_for_work_item(&revision_id).unwrap();
+        assert_eq!(
+            rows[0].confirmation_question_id.as_deref(),
+            Some(questions[0].question.id.as_str())
+        );
+
+        db.answer_operator_question(
+            &questions[0].question.id,
+            OperatorAnswer::MultipleChoice {
+                value: CONFIRM_REJECTIONS.into(),
+            },
+        )
+        .unwrap();
+        let answered = db.list_finding_dispositions_for_work_item(&revision_id).unwrap();
+        assert_eq!(answered[0].owner_answer.as_deref(), Some(ANSWER_CONFIRMED));
+        assert!(answered[0].owner_answered_at.is_some());
+    }
+
+    #[test]
+    fn unrelated_blocked_declaration_and_mismatched_choice_labels_are_refused() {
+        let (db, revision_id, execution_id, _) = fixture_with_revision("refuse-bad-blocked");
+        reject(&db, &revision_id, &execution_id, "f_1");
+
+        // Bare `blocked` with no question is refused.
+        let bare = run_done_with_key(
+            &db,
+            &revision_id,
+            &execution_id,
+            RunDoneOutcome::Blocked,
+            None,
+            "blocked-bare",
+        )
+        .expect_err("unrelated blocked without question must be refused while rejections are owed");
+        assert!(bare.contains(CONFIRM_REJECTIONS), "{bare}");
+
+        // `blocked` with an unrelated Yes/No question is refused.
+        let unrelated_q = OperatorQuestion {
+            text: "Should I bump the timeout?".into(),
+            answer_type: OperatorAnswerType::YesNo,
+            explanation: "Context:\nTimeout hit.\nYes:\nBump it.\nNo:\nLeave it.\nRecommendation:\nYes.".into(),
+        };
+        let unrelated = run_done_with_key(
+            &db,
+            &revision_id,
+            &execution_id,
+            RunDoneOutcome::Blocked,
+            Some(unrelated_q),
+            "blocked-unrelated",
+        )
+        .expect_err("unrelated question must be refused while rejections are owed");
+        assert!(unrelated.contains(CONFIRM_REJECTIONS), "{unrelated}");
+
+        // `blocked` with paraphrased / mismatched choice labels is refused so the answer cannot be lost.
+        let paraphrased_q = OperatorQuestion {
+            text: "Confirm rejections?".into(),
+            answer_type: OperatorAnswerType::multiple_choice(vec![
+                OperatorChoiceOption::resume("Accept rejections"),
+                OperatorChoiceOption::resume("Fix them instead"),
+            ]),
+            explanation: "Context:\nParaphrased.\nRecommendation:\nAccept.".into(),
+        };
+        let mismatched = run_done_with_key(
+            &db,
+            &revision_id,
+            &execution_id,
+            RunDoneOutcome::Blocked,
+            Some(paraphrased_q),
+            "blocked-paraphrased",
+        )
+        .expect_err("mismatched choice labels must be refused");
+        assert!(mismatched.contains(CONFIRM_REJECTIONS), "{mismatched}");
+        assert!(db.list_operator_questions(&revision_id).unwrap().is_empty());
+
+        // Exact decision is accepted and linked.
+        run_done_with_key(
+            &db,
+            &revision_id,
+            &execution_id,
+            RunDoneOutcome::Blocked,
+            Some(decision()),
+            "blocked-exact",
+        )
+        .expect("exact decision must be accepted");
+        assert_eq!(db.list_operator_questions(&revision_id).unwrap().len(), 1);
+    }
+
+    fn two_high_findings() -> ReviewResult {
+        ReviewResult {
+            pr_url: "https://github.com/org/repo/pull/42".into(),
+            head_sha: "cafebabe".into(),
+            summary: "Two high issues.".into(),
+            revision_warranted: true,
+            findings: ["f_1", "f_2"]
+                .into_iter()
+                .map(|id| {
+                    ReviewFinding::builder()
+                        .id(id)
+                        .sources(vec!["claude_reviewer".into()])
+                        .severity(ReviewFindingSeverity::High)
+                        .category(ReviewFindingCategory::Correctness)
+                        .file("src/lib.rs")
+                        .title(format!("High {id}"))
+                        .detail("Detail.")
+                        .confidence(ReviewFindingConfidence::High)
+                        .build()
+                })
+                .collect(),
+            regression_check: RegressionCheck {
+                performed: true,
+                suspected_deletions: vec![],
+            },
+        }
+    }
+
+    #[test]
+    fn new_high_rejection_after_confirm_or_overturn_triggers_a_fresh_decision() {
+        for (tag, first_choice, expected_first_answer) in [
+            ("after-confirm", CONFIRM_REJECTIONS, ANSWER_CONFIRMED),
+            ("after-overturn", OVERTURN_REJECTIONS, ANSWER_OVERTURNED),
+        ] {
+            let (db, revision_id, exec1, _) = fixture_for_review(tag, &two_high_findings());
+            reject(&db, &revision_id, &exec1, "f_1");
+            run_done_with_key(
+                &db,
+                &revision_id,
+                &exec1,
+                RunDoneOutcome::Blocked,
+                Some(decision()),
+                "done-1",
+            )
+            .unwrap();
+            db.record_worker_awaiting_operator_answer(&exec1, "needs owner", &decision())
+                .unwrap();
+            let q1 = db.list_operator_questions(&revision_id).unwrap()[0].question.id.clone();
+            db.answer_operator_question(
+                &q1,
+                OperatorAnswer::MultipleChoice {
+                    value: first_choice.into(),
+                },
+            )
+            .unwrap();
+
+            // Simulate the resumed revision execution running and rejecting a second high finding.
+            let exec2 = next_id("exec");
+            {
+                let conn = db.connect().unwrap();
+                conn.execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [&revision_id])
+                    .unwrap();
+                conn.execute(
+                    "INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at)
+                     VALUES (?1, ?2, 'revision_implementation', 'running', 'https://github.com/org/repo', ?3)",
+                    params![&exec2, &revision_id, now_string()],
+                )
+                .unwrap();
+            }
+
+            reject(&db, &revision_id, &exec2, "f_2");
+            let refusal = run_done_with_key(
+                &db,
+                &revision_id,
+                &exec2,
+                RunDoneOutcome::Delivered,
+                None,
+                "done-2-delivered",
+            )
+            .expect_err("a new high rejection after prior decision must still require owner confirmation");
+            assert!(refusal.contains("f_2"), "{refusal}");
+            assert!(
+                !refusal.contains("f_1"),
+                "already-answered f_1 must not be re-asked: {refusal}"
+            );
+
+            run_done_with_key(
+                &db,
+                &revision_id,
+                &exec2,
+                RunDoneOutcome::Blocked,
+                Some(decision()),
+                "done-2-blocked",
+            )
+            .unwrap();
+            let questions = db.list_operator_questions(&revision_id).unwrap();
+            assert_eq!(questions.len(), 2, "must have two distinct decisions");
+            let q2 = &questions[1].question.id;
+            let rows = db.list_finding_dispositions_for_work_item(&revision_id).unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].finding_id, "f_1");
+            assert_eq!(rows[0].confirmation_question_id.as_deref(), Some(q1.as_str()));
+            assert_eq!(rows[0].owner_answer.as_deref(), Some(expected_first_answer));
+            assert_eq!(rows[1].finding_id, "f_2");
+            assert_eq!(rows[1].confirmation_question_id.as_deref(), Some(q2.as_str()));
+            assert_eq!(rows[1].owner_answer, None);
+        }
     }
 }

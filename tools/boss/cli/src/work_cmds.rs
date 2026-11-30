@@ -1562,16 +1562,19 @@ pub(crate) async fn run_show_leaf(
             .await,
     );
     // Review findings the worker rejected with evidence, and how the owner ruled.
-    let finding_dispositions = boss_client::finding_disposition_report::fetch(
-        client,
-        boss_protocol::FindingDispositionFilter {
-            work_item_id: Some(item.id.clone()),
-            ..Default::default()
-        },
-    )
-    .await
-    .map_err(CliError::internal)?
-    .rows;
+    // Additive like `field_audit`: degrade to empty + stderr warning on error
+    // (for example, talking to an older engine).
+    let finding_dispositions = finding_dispositions_from_reply(
+        boss_client::finding_disposition_report::fetch(
+            client,
+            boss_protocol::FindingDispositionFilter {
+                work_item_id: Some(item.id.clone()),
+                include_chain_revisions: true,
+                ..Default::default()
+            },
+        )
+        .await,
+    );
     let mut task_json = task_json_with_runtime(&item, &runtime)?;
     // These keys share a namespace with `Task`'s own serialized fields, so a
     // future `Task` field named `dependencies`/`executions`/`attention_items`/
@@ -1653,6 +1656,20 @@ pub(crate) fn field_audit_from_reply(
         }
         Err(err) => {
             eprintln!("warning: task flag history unavailable ({err})");
+            Vec::new()
+        }
+    }
+}
+
+/// Rejected review findings are additive: an older engine or a failed read
+/// must not fail `boss task show`. Treat errors as no dispositions and warn.
+pub(crate) fn finding_dispositions_from_reply(
+    reply: anyhow::Result<boss_protocol::FindingDispositionReport>,
+) -> Vec<boss_protocol::FindingDispositionRow> {
+    match reply {
+        Ok(report) => report.rows,
+        Err(err) => {
+            eprintln!("warning: rejected review findings unavailable ({err})");
             Vec::new()
         }
     }
@@ -2450,6 +2467,7 @@ mod field_audit_show_tests {
             .is_empty()
         );
         assert!(field_audit_from_reply(Err(anyhow::anyhow!("engine closed"))).is_empty());
+        assert!(finding_dispositions_from_reply(Err(anyhow::anyhow!("engine closed"))).is_empty());
     }
 }
 

@@ -16,24 +16,50 @@ fn rate(numerator: i64, denominator: i64) -> Option<f64> {
     (denominator > 0).then(|| numerator as f64 / denominator as f64)
 }
 
-fn rows_matching(conn: &Connection, filter: &FindingDispositionFilter) -> Result<Vec<FindingDispositionRow>> {
+fn resolve_work_item_scope(conn: &Connection, filter: &FindingDispositionFilter) -> Result<Option<Vec<String>>> {
+    let Some(work_item_id) = &filter.work_item_id else {
+        return Ok(None);
+    };
+    let mut ids = vec![work_item_id.clone()];
+    if filter.include_chain_revisions {
+        ids.extend(chain_helpers::collect_chain_revision_ids(conn, work_item_id)?);
+        ids.sort();
+        ids.dedup();
+    }
+    Ok(Some(ids))
+}
+
+fn single_work_item_id(scope: Option<&[String]>) -> Option<&str> {
+    match scope {
+        Some([only]) => Some(only.as_str()),
+        _ => None,
+    }
+}
+
+fn rows_matching(
+    conn: &Connection,
+    filter: &FindingDispositionFilter,
+    scope: Option<&[String]>,
+) -> Result<Vec<FindingDispositionRow>> {
+    let single_id = single_work_item_id(scope);
     let mut stmt = conn.prepare(
         "SELECT d.id, d.work_item_id, t.short_id, t.name, t.product_id, d.pr_url, d.review_round,
                 d.finding_id, d.severity, d.reviewer_sources_json, d.disposition, d.evidence,
                 d.triggered_confirmation, d.confirmation_question_id, d.owner_answer,
                 d.owner_answered_at, d.created_at
          FROM pr_review_finding_dispositions d JOIN tasks t ON t.id = d.work_item_id
-         WHERE (?1 IS NULL OR d.work_item_id = ?1)
+         WHERE t.deleted_at IS NULL
+           AND (?1 IS NULL OR d.work_item_id = ?1)
            AND (?2 IS NULL OR t.product_id = ?2)
-           AND (?3 IS NULL OR CAST(d.created_at AS INTEGER) >= ?3)
-           AND (?4 IS NULL OR CAST(d.created_at AS INTEGER) < ?4)
+           AND (?3 IS NULL OR CAST(t.created_at AS INTEGER) >= ?3)
+           AND (?4 IS NULL OR CAST(t.created_at AS INTEGER) < ?4)
            AND (?5 IS NULL OR d.severity = ?5)
            AND (?6 IS NULL OR d.disposition = ?6)
          ORDER BY CAST(d.created_at AS INTEGER), d.id",
     )?;
     let rows = stmt.query_map(
         params![
-            filter.work_item_id,
+            single_id,
             filter.product_id,
             filter.since_epoch_secs,
             filter.until_epoch_secs,
@@ -66,6 +92,11 @@ fn rows_matching(conn: &Connection, filter: &FindingDispositionFilter) -> Result
         },
     )?;
     let mut rows: Vec<FindingDispositionRow> = rows.collect::<rusqlite::Result<_>>()?;
+    if let Some(ids) = scope
+        && single_id.is_none()
+    {
+        rows.retain(|row| ids.iter().any(|id| id == &row.work_item_id));
+    }
     if let Some(source) = &filter.source {
         rows.retain(|row| row.reviewer_sources.contains(source));
     }
@@ -82,9 +113,14 @@ struct FindingsSent {
     total: i64,
 }
 
-fn findings_sent(conn: &Connection, filter: &FindingDispositionFilter) -> Result<FindingsSent> {
+fn findings_sent(
+    conn: &Connection,
+    filter: &FindingDispositionFilter,
+    scope: Option<&[String]>,
+) -> Result<FindingsSent> {
+    let single_id = single_work_item_id(scope);
     let mut stmt = conn.prepare(
-        "SELECT product_id, description FROM tasks
+        "SELECT id, product_id, description FROM tasks
          WHERE kind = 'revision' AND created_via LIKE 'pr_review:%' AND deleted_at IS NULL
            AND (?1 IS NULL OR id = ?1)
            AND (?2 IS NULL OR product_id = ?2)
@@ -93,12 +129,18 @@ fn findings_sent(conn: &Connection, filter: &FindingDispositionFilter) -> Result
     )?;
     let revisions = stmt.query_map(
         params![
-            filter.work_item_id,
+            single_id,
             filter.product_id,
             filter.since_epoch_secs,
             filter.until_epoch_secs
         ],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        },
     )?;
     let mut sent = FindingsSent {
         by_product: BTreeMap::new(),
@@ -107,7 +149,13 @@ fn findings_sent(conn: &Connection, filter: &FindingDispositionFilter) -> Result
         total: 0,
     };
     for revision in revisions {
-        let (product_id, description) = revision?;
+        let (task_id, product_id, description) = revision?;
+        if let Some(ids) = scope
+            && single_id.is_none()
+            && !ids.iter().any(|id| id == &task_id)
+        {
+            continue;
+        }
         for finding in parse_revision_findings(&description) {
             let severity = finding.severity.as_str();
             if filter.severity.as_deref().is_some_and(|wanted| wanted != severity)
@@ -151,11 +199,46 @@ fn groups(sent: Option<&BTreeMap<String, i64>>, rejected: &BTreeMap<String, i64>
         .collect()
 }
 
+/// One group per disposition seen in the cohort, using the cohort's total sent
+/// findings as the denominator so each disposition's rate is its share of
+/// reviewed findings.
+fn disposition_groups(total_sent: i64, rejected: &BTreeMap<String, i64>) -> Vec<FindingRejectionGroup> {
+    rejected
+        .iter()
+        .map(|(key, &rejected)| FindingRejectionGroup {
+            key: key.clone(),
+            findings: Some(total_sent),
+            rejected,
+            rejection_rate: rate(rejected, total_sent),
+        })
+        .collect()
+}
+
+/// Collapse repeated proposals for the same `(work_item_id, review_round,
+/// finding_id)` to the latest (canonical effective) disposition so counts and
+/// rates count each distinct rejected finding once while `rows` keeps history.
+fn canonical_effective_rows(rows: &[FindingDispositionRow]) -> Vec<&FindingDispositionRow> {
+    let mut by_finding: BTreeMap<(&str, i64, &str), &FindingDispositionRow> = BTreeMap::new();
+    for row in rows {
+        by_finding.insert(
+            (row.work_item_id.as_str(), row.review_round, row.finding_id.as_str()),
+            row,
+        );
+    }
+    by_finding.into_values().collect()
+}
+
 fn confirmation_stats(rows: &[FindingDispositionRow]) -> FindingConfirmationStats {
-    // One decision per work item; every rejection it covers carries the same answer.
+    // Count only decisions that were actually raised (linked to an operator
+    // question), grouped by question id so a revision with multiple sequential
+    // decisions counts each one accurately and unlinked flags do not inflate
+    // `raised` or `pending`.
     let mut decisions: BTreeMap<&str, Option<&str>> = BTreeMap::new();
-    for row in rows.iter().filter(|row| row.triggered_confirmation) {
-        let answer = decisions.entry(row.work_item_id.as_str()).or_insert(None);
+    for row in rows {
+        let Some(question_id) = row.confirmation_question_id.as_deref() else {
+            continue;
+        };
+        let answer = decisions.entry(question_id).or_insert(None);
         if answer.is_none() {
             *answer = row.owner_answer.as_deref();
         }
@@ -171,9 +254,9 @@ fn confirmation_stats(rows: &[FindingDispositionRow]) -> FindingConfirmationStat
     }
 }
 
-/// Count `key_of` over the rows, one count per (row, key).
+/// Count `key_of` over the canonical effective rows, one count per (finding, key).
 fn count_rejections<'a, K: Iterator<Item = String>>(
-    rows: &'a [FindingDispositionRow],
+    rows: &[&'a FindingDispositionRow],
     key_of: impl Fn(&'a FindingDispositionRow) -> K,
 ) -> BTreeMap<String, i64> {
     let mut counts = BTreeMap::new();
@@ -190,27 +273,28 @@ impl WorkDb {
     /// The recorded dispositions matching `filter`, oldest first, and the
     /// rejection statistics over them.
     ///
-    /// Rates divide by the findings sent to revision workers in the same
-    /// window (read from the review revisions' descriptions), so a source or
-    /// product with many findings and few rejections reads as low. Dispositions
-    /// carry no such denominator: they are only recorded for a rejected
-    /// finding.
+    /// Both numerator (distinct rejected findings) and denominator (findings
+    /// sent to revision workers) select the same non-deleted revision cohort
+    /// created in the requested window. Each disposition bucket's rate divides
+    /// by the cohort's total sent findings (its share of reviewed findings).
     pub fn finding_disposition_report(&self, filter: &FindingDispositionFilter) -> Result<FindingDispositionReport> {
         let conn = self.connect()?;
-        let rows = rows_matching(&conn, filter)?;
-        let sent = findings_sent(&conn, filter)?;
-        let rejected_total = i64::try_from(rows.len())?;
-        let by_product = count_rejections(&rows, |row| std::iter::once(row.product_id.clone()));
-        let by_severity = count_rejections(&rows, |row| std::iter::once(row.severity.clone()));
-        let by_disposition = count_rejections(&rows, |row| std::iter::once(row.disposition.clone()));
-        let by_source = count_rejections(&rows, |row| row.reviewer_sources.iter().cloned());
+        let scope = resolve_work_item_scope(&conn, filter)?;
+        let rows = rows_matching(&conn, filter, scope.as_deref())?;
+        let sent = findings_sent(&conn, filter, scope.as_deref())?;
+        let effective = canonical_effective_rows(&rows);
+        let rejected_total = i64::try_from(effective.len())?;
+        let by_product = count_rejections(&effective, |row| std::iter::once(row.product_id.clone()));
+        let by_severity = count_rejections(&effective, |row| std::iter::once(row.severity.clone()));
+        let by_disposition = count_rejections(&effective, |row| std::iter::once(row.disposition.clone()));
+        let by_source = count_rejections(&effective, |row| row.reviewer_sources.iter().cloned());
         let stats = FindingDispositionStats {
             findings_total: sent.total,
             rejected_total,
             rejection_rate: rate(rejected_total, sent.total),
             by_product: groups(Some(&sent.by_product), &by_product),
             by_severity: groups(Some(&sent.by_severity), &by_severity),
-            by_disposition: groups(None, &by_disposition),
+            by_disposition: disposition_groups(sent.total, &by_disposition),
             by_source: groups(Some(&sent.by_source), &by_source),
             confirmations: confirmation_stats(&rows),
         };
@@ -229,13 +313,12 @@ impl WorkDb {
         let conn = self.connect()?;
         let mut out = Vec::new();
         for work_item_id in work_item_ids {
-            let rows = rows_matching(
-                &conn,
-                &FindingDispositionFilter {
-                    work_item_id: Some(work_item_id.clone()),
-                    ..FindingDispositionFilter::default()
-                },
-            )?;
+            let filter = FindingDispositionFilter {
+                work_item_id: Some(work_item_id.clone()),
+                ..FindingDispositionFilter::default()
+            };
+            let scope = vec![work_item_id.clone()];
+            let rows = rows_matching(&conn, &filter, Some(&scope))?;
             if rows.is_empty() {
                 continue;
             }
@@ -335,17 +418,21 @@ mod tests {
         assert_eq!(group(&stats.by_severity, "high").rejected, 1);
         assert_eq!(group(&stats.by_severity, "medium").findings, Some(1));
         assert_eq!(group(&stats.by_disposition, "already_handled").rejected, 1);
-        assert_eq!(group(&stats.by_disposition, "already_handled").findings, None);
+        assert_eq!(group(&stats.by_disposition, "already_handled").findings, Some(2));
+        assert_eq!(
+            group(&stats.by_disposition, "already_handled").rejection_rate,
+            Some(0.5)
+        );
         assert_eq!(group(&stats.by_source, "claude_reviewer").rejection_rate, Some(1.0));
         assert_eq!(group(&stats.by_source, "grok_reviewer").rejected, 1);
-        // The high-severity rejection raised a decision that no one has answered.
+        // No confirmation question has been linked yet, so raised/pending stay 0.
         assert_eq!(
             stats.confirmations,
             FindingConfirmationStats {
-                raised: 1,
+                raised: 0,
                 confirmed: 0,
                 overturned: 0,
-                pending: 1,
+                pending: 0,
                 overturn_rate: None,
             }
         );
@@ -416,7 +503,8 @@ mod tests {
         db.connect()
             .unwrap()
             .execute(
-                "UPDATE pr_review_finding_dispositions SET owner_answer = ?1, owner_answered_at = '1700000000'",
+                "UPDATE pr_review_finding_dispositions
+                 SET confirmation_question_id = 'oq_1', owner_answer = ?1, owner_answered_at = '1700000000'",
                 [ANSWER_OVERTURNED],
             )
             .unwrap();
@@ -431,6 +519,159 @@ mod tests {
             (1, 1, 0)
         );
         assert_eq!(confirmations.overturn_rate, Some(1.0));
+    }
+
+    #[test]
+    fn repeated_proposals_for_same_finding_are_counted_once_while_keeping_history() {
+        let (db, revision_id, execution_id, _) = fixture_with_revision("dedup");
+        let submit = |key: &str, disposition: FindingDisposition, evidence: &str| {
+            let payload = serde_json::to_string(&FindingDispositionProposalPayload {
+                finding_id: "f_1".into(),
+                disposition,
+                evidence: evidence.into(),
+            })
+            .unwrap();
+            db.submit_worker_proposal(SubmitWorkerProposalInput {
+                execution_id: &execution_id,
+                work_item_id: &revision_id,
+                kind: ProposalKind::FindingDisposition,
+                payload_json: &payload,
+                idempotency_key: key,
+            })
+            .unwrap()
+            .unwrap();
+        };
+        submit("try-1", FindingDisposition::RejectedPremise, "first evidence");
+        submit("try-2", FindingDisposition::AlreadyHandled, "amended evidence");
+
+        let report = db
+            .finding_disposition_report(&FindingDispositionFilter::default())
+            .unwrap();
+        assert_eq!(report.rows.len(), 2, "history keeps both proposal rows");
+        assert_eq!(report.stats.findings_total, 2);
+        assert_eq!(report.stats.rejected_total, 1, "distinct finding counted once");
+        assert_eq!(report.stats.rejection_rate, Some(0.5));
+        assert_eq!(group(&report.stats.by_severity, "high").rejected, 1);
+        assert_eq!(report.stats.by_disposition.len(), 1);
+        assert_eq!(report.stats.by_disposition[0].key, "already_handled");
+        assert_eq!(report.stats.by_disposition[0].rejected, 1);
+        assert_eq!(report.stats.by_disposition[0].findings, Some(2));
+        assert_eq!(report.stats.by_disposition[0].rejection_rate, Some(0.5));
+    }
+
+    #[test]
+    fn time_window_and_soft_delete_apply_to_both_numerator_and_denominator() {
+        let (db, revision_id, execution_id, _) = fixture_with_revision("window-cohort");
+        reject(
+            &db,
+            &revision_id,
+            &execution_id,
+            "f_1",
+            FindingDisposition::RejectedPremise,
+        );
+        // Revision created at t=1000, disposition created at t=2000.
+        {
+            let conn = db.connect().unwrap();
+            conn.execute("UPDATE tasks SET created_at = '1000' WHERE id = ?1", [&revision_id])
+                .unwrap();
+            conn.execute(
+                "UPDATE pr_review_finding_dispositions SET created_at = '2000' WHERE work_item_id = ?1",
+                [&revision_id],
+            )
+            .unwrap();
+        }
+
+        // Window [1500, 2500): revision was created before the window, so both
+        // numerator and denominator exclude it (rate does not exceed 1.0).
+        let after_start = db
+            .finding_disposition_report(&FindingDispositionFilter {
+                since_epoch_secs: Some(1500),
+                until_epoch_secs: Some(2500),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(after_start.rows.is_empty());
+        assert_eq!(
+            (after_start.stats.findings_total, after_start.stats.rejected_total),
+            (0, 0)
+        );
+
+        // Window [500, 1500): revision was created inside the window, so both
+        // numerator and denominator include it even though the disposition landed later.
+        let matching_cohort = db
+            .finding_disposition_report(&FindingDispositionFilter {
+                since_epoch_secs: Some(500),
+                until_epoch_secs: Some(1500),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(matching_cohort.rows.len(), 1);
+        assert_eq!(
+            (
+                matching_cohort.stats.findings_total,
+                matching_cohort.stats.rejected_total
+            ),
+            (2, 1)
+        );
+        assert_eq!(matching_cohort.stats.rejection_rate, Some(0.5));
+
+        // Soft-deleting the revision excludes it from both numerator and denominator.
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET deleted_at = '2100' WHERE id = ?1", [&revision_id])
+            .unwrap();
+        let after_delete = db
+            .finding_disposition_report(&FindingDispositionFilter::default())
+            .unwrap();
+        assert!(after_delete.rows.is_empty());
+        assert_eq!(
+            (after_delete.stats.findings_total, after_delete.stats.rejected_total),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn include_chain_revisions_returns_rejections_from_revisions_under_chain_root() {
+        let (db, revision_id, execution_id, _) = fixture_with_revision("chain-root");
+        reject(
+            &db,
+            &revision_id,
+            &execution_id,
+            "f_1",
+            FindingDisposition::RejectedPremise,
+        );
+        let parent_id: String = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT parent_task_id FROM tasks WHERE id = ?1",
+                [&revision_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        let exact = db
+            .finding_disposition_report(&FindingDispositionFilter {
+                work_item_id: Some(parent_id.clone()),
+                include_chain_revisions: false,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(exact.rows.is_empty());
+
+        let with_chain = db
+            .finding_disposition_report(&FindingDispositionFilter {
+                work_item_id: Some(parent_id),
+                include_chain_revisions: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(with_chain.rows.len(), 1);
+        assert_eq!(with_chain.rows[0].finding_id, "f_1");
+        assert_eq!(
+            (with_chain.stats.findings_total, with_chain.stats.rejected_total),
+            (2, 1)
+        );
     }
 
     #[test]

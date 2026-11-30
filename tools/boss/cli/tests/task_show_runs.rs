@@ -214,12 +214,12 @@ async fn report_findings_reports_seeded_dispositions_and_task_show_lists_them() 
                  '{chore_id}', 'pr_review:prp_1', '{now}', '{now}');
          INSERT INTO pr_review_finding_dispositions
              (id, proposal_id, work_item_id, review_round, finding_id, severity, reviewer_sources_json,
-              disposition, evidence, triggered_confirmation, owner_answer, owner_answered_at, created_at, updated_at)
+              disposition, evidence, triggered_confirmation, confirmation_question_id, owner_answer, owner_answered_at, created_at, updated_at)
          VALUES
              ('fdp_1', 'prp_1', 'task_rev', 1, 'f_1', 'high', '[\"claude_reviewer\",\"codex_reviewer\"]',
-              'rejected_premise', 'src/lib.rs:42 already returns early on None', 1, 'overturned', '{now}', '{now}', '{now}'),
+              'rejected_premise', 'src/lib.rs:42 already returns early on None', 1, 'oq_1', 'overturned', '{now}', '{now}', '{now}'),
              ('fdp_2', 'prp_2', 'task_rev', 1, 'f_2', 'medium', '[\"grok_reviewer\"]',
-              'already_handled', 'src/lib.rs:80 has the edge test', 1, 'overturned', '{now}', '{now}', '{now}');",
+              'already_handled', 'src/lib.rs:80 has the edge test', 1, 'oq_1', 'overturned', '{now}', '{now}', '{now}');",
         product_id = product.id,
         chore_id = chore.id,
     ))?;
@@ -237,7 +237,16 @@ async fn report_findings_reports_seeded_dispositions_and_task_show_lists_them() 
     };
     assert_eq!(group("by_severity", "high")?["rejected"], 1);
     assert_eq!(group("by_severity", "high")?["findings"], 1);
-    assert_eq!(group("by_disposition", "already_handled")?["rejected"], 1);
+    let already_handled = group("by_disposition", "already_handled")?;
+    assert_eq!(already_handled["rejected"], 1);
+    assert_eq!(already_handled["findings"], 3);
+    let disposition_rate = already_handled["rejection_rate"]
+        .as_f64()
+        .ok_or_else(|| anyhow!("missing rejection_rate on by_disposition: {already_handled}"))?;
+    assert!(
+        (disposition_rate - (1.0 / 3.0)).abs() < 1e-9,
+        "expected 1/3 disposition rate, got {disposition_rate}"
+    );
     assert_eq!(group("by_source", "grok_reviewer")?["findings"], 2);
     assert_eq!(group("by_source", "grok_reviewer")?["rejected"], 1);
     assert_eq!(group("by_source", "grok_reviewer")?["rejection_rate"], 0.5);
@@ -255,6 +264,10 @@ async fn report_findings_reports_seeded_dispositions_and_task_show_lists_them() 
 
     let human = run_boss_human(engine.socket_str(), &["report", "findings"])?;
     assert!(human.contains("By reviewer source"), "{human}");
+    assert!(
+        human.contains("already_handled  rejected 1 of 3 findings (33%)"),
+        "{human}"
+    );
     assert!(human.contains("overturn rate 100%"), "{human}");
     assert!(human.contains("src/lib.rs:42 already returns early on None"), "{human}");
 
@@ -268,5 +281,78 @@ async fn report_findings_reports_seeded_dispositions_and_task_show_lists_them() 
     let shown_human = run_boss_human(engine.socket_str(), &["task", "show", "task_rev"])?;
     assert!(shown_human.contains("Rejected review findings:"), "{shown_human}");
     assert!(shown_human.contains("src/lib.rs:80 has the edge test"), "{shown_human}");
+
+    // Showing the chain-root chore that owns the PR also lists rejections
+    // recorded on its revisions.
+    let shown_parent = run_boss(engine.socket_str(), &["task", "show", &chore.id])?;
+    assert_eq!(
+        shown_parent["finding_dispositions"].as_array().map(Vec::len),
+        Some(2),
+        "chain-root chore must surface its revisions' rejections: {shown_parent}"
+    );
+    let shown_parent_human = run_boss_human(engine.socket_str(), &["task", "show", &chore.id])?;
+    assert!(
+        shown_parent_human.contains("Rejected review findings:")
+            && shown_parent_human.contains("src/lib.rs:42 already returns early on None"),
+        "{shown_parent_human}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_show_succeeds_over_worker_tier_connection_while_aggregate_report_is_denied() -> Result<()> {
+    let engine = TestEngine::spawn().await?;
+    let mut client = BossClient::connect_socket(engine.socket_str()).await?;
+    let product = create_product(&mut client, "WorkerShow").await?;
+    let chore = create_chore(&mut client, &product.id, "Worker-readable chore").await?;
+    let db = engine.db()?;
+    let execution = db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(&chore.id)
+            .kind(ExecutionKind::ChoreImplementation)
+            .status(ExecutionStatus::Running)
+            .build(),
+    )?;
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    db.connect()?.execute_batch(&format!(
+        "INSERT INTO tasks (id, product_id, kind, name, description, status, parent_task_id, created_via, created_at, updated_at)
+         VALUES ('task_worker_rev', '{product_id}', 'revision', 'PR #9 review: 1 finding(s)', '{REVISION_DESCRIPTION}', 'active',
+                 '{chore_id}', 'pr_review:prp_w1', '{now}', '{now}');
+         INSERT INTO pr_review_finding_dispositions
+             (id, proposal_id, work_item_id, review_round, finding_id, severity, reviewer_sources_json,
+              disposition, evidence, triggered_confirmation, confirmation_question_id, created_at, updated_at)
+         VALUES
+             ('fdp_w1', 'prp_w1', 'task_worker_rev', 1, 'f_1', 'high', '[\"claude_reviewer\"]',
+              'rejected_premise', 'src/lib.rs:42 guards None', 1, 'oq_w1', '{now}', '{now}');",
+        product_id = product.id,
+        chore_id = chore.id,
+    ))?;
+
+    // Ensure worker RPC tier enforcement is active before registering this process as a worker.
+    let _ = client
+        .send_request(&boss_protocol::FrontendRequest::SetFeatureFlag {
+            name: "worker_rpc_tier".into(),
+            enabled: true,
+        })
+        .await?;
+    engine.register_worker(std::process::id(), execution.id.clone());
+
+    let shown = run_boss(engine.socket_str(), &["task", "show", &chore.id])?;
+    assert_eq!(shown["id"], chore.id, "{shown}");
+    assert_eq!(
+        shown["finding_dispositions"].as_array().map(Vec::len),
+        Some(1),
+        "worker-tier task show must return work-item-scoped finding dispositions: {shown}"
+    );
+    assert_eq!(shown["finding_dispositions"][0]["finding_id"], "f_1");
+
+    let denied = common::run_boss_expect_failure(engine.socket_str(), &["report", "findings"])?;
+    assert!(
+        denied.contains("GetFindingDispositionReport") || denied.contains("coordinator"),
+        "aggregate report must remain coordinator-only for workers: {denied}"
+    );
     Ok(())
 }
