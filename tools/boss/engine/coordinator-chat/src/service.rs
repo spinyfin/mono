@@ -12,8 +12,9 @@
 //! What it does not do: start or restart the coordinator, set up the ACP
 //! session (`initialize`, `session/new`, model and mode), or deliver the
 //! handoff. A service over a host whose session is not yet established accepts
-//! and queues messages and sends none until the reducer sees a session. Nothing
-//! in the engine creates a service yet.
+//! and queues messages and sends none until the reducer sees a session. The
+//! runtime coordinator lifecycle (`coordinator_tmux::chat_backend`) creates
+//! and adopts services after completing ACP setup.
 //!
 //! # Wire contract with the app
 //!

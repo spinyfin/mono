@@ -34,7 +34,6 @@ pub(super) fn spawn_coordinator_supervisor(coordinator_supervisor_state: Arc<Ser
             };
             let legacy_tmux = boss_tmux::Tmux::for_legacy_label_server(tmux.program().to_path_buf()).ok();
             let desired_backend = coordinator_supervisor_state.coordinator_desired_backend();
-            let chat_ctx = coordinator_supervisor_state.coordinator_chat_launch_context();
             let existing_is_chat = coordinator_supervisor_state
                 .work_db
                 .coordinator_tmux_record()
@@ -43,6 +42,7 @@ pub(super) fn spawn_coordinator_supervisor(coordinator_supervisor_state: Arc<Ser
                 .is_some_and(|rec| rec.backend == boss_protocol::CoordinatorBackend::Chat);
             let (restart, active_tmux) = {
                 let _guard = coordinator_supervisor_state.coordinator_tmux_lock.lock().await;
+                let chat_ctx = coordinator_supervisor_state.coordinator_chat_launch_context(&_guard);
                 let working_directory = match coordinator_supervisor_state.coordinator_session_directory() {
                     Ok(path) => Some(path),
                     Err(error) => {
@@ -81,6 +81,33 @@ pub(super) fn spawn_coordinator_supervisor(coordinator_supervisor_state: Arc<Ser
                     ),
                     None => None,
                 };
+                use boss_engine_runtime::coordinator_tmux::CoordinatorSupervisorOutcome;
+                match &restart {
+                    Some(Ok(CoordinatorSupervisorOutcome::Recreated(outcome))) => match outcome.chat_service.clone() {
+                        Some(service) => {
+                            coordinator_supervisor_state
+                                .install_coordinator_chat_service(service, &_guard)
+                                .await
+                        }
+                        None => coordinator_supervisor_state.clear_coordinator_chat_service().await,
+                    },
+                    Some(Ok(CoordinatorSupervisorOutcome::AdoptedChat { chat_service, .. })) => {
+                        coordinator_supervisor_state
+                            .install_coordinator_chat_service(chat_service.clone(), &_guard)
+                            .await;
+                    }
+                    Some(Err(error))
+                        if desired_backend == boss_protocol::CoordinatorBackend::Chat || existing_is_chat =>
+                    {
+                        coordinator_supervisor_state
+                            .record_coordinator_chat_failure(
+                                format!("{error:#}"),
+                                boss_engine_runtime::coordinator_tmux::chat_backend::failure_auth_state(error),
+                            )
+                            .await;
+                    }
+                    _ => {}
+                }
                 (restart, active_tmux)
             };
             match restart {
@@ -89,16 +116,6 @@ pub(super) fn spawn_coordinator_supervisor(coordinator_supervisor_state: Arc<Ser
                         note_coordinator_restart_failure(&mut restart_failures, &coordinator_supervisor_state).await;
                 }
                 Some(Ok(boss_engine_runtime::coordinator_tmux::CoordinatorSupervisorOutcome::Recreated(outcome))) => {
-                    match outcome.chat_service {
-                        Some(service) => {
-                            coordinator_supervisor_state
-                                .install_coordinator_chat_service(service)
-                                .await;
-                        }
-                        None => {
-                            coordinator_supervisor_state.clear_coordinator_chat_service().await;
-                        }
-                    }
                     let churn = restart_failures.record_restart();
                     if churn.notify {
                         raise_coordinator_restart_churn_attention(&coordinator_supervisor_state).await;
@@ -119,11 +136,8 @@ pub(super) fn spawn_coordinator_supervisor(coordinator_supervisor_state: Arc<Ser
                 }
                 Some(Ok(boss_engine_runtime::coordinator_tmux::CoordinatorSupervisorOutcome::AdoptedChat {
                     record,
-                    chat_service,
+                    chat_service: _,
                 })) => {
-                    coordinator_supervisor_state
-                        .install_coordinator_chat_service(chat_service)
-                        .await;
                     restart_failures.record_success();
                     delay = Duration::from_secs(10);
                     crate::app::sessions::refresh_coordinator_pid(&coordinator_supervisor_state, &active_tmux, &record)
@@ -194,11 +208,6 @@ pub(super) fn spawn_coordinator_supervisor(coordinator_supervisor_state: Arc<Ser
                 Some(Err(error)) => {
                     let reason = format!("{error:#}");
                     tracing::warn!(error = %reason, "coordinator tmux supervisor pass failed");
-                    if desired_backend == boss_protocol::CoordinatorBackend::Chat || existing_is_chat {
-                        coordinator_supervisor_state
-                            .record_coordinator_chat_failure(reason)
-                            .await;
-                    }
                     delay =
                         note_coordinator_restart_failure(&mut restart_failures, &coordinator_supervisor_state).await;
                 }

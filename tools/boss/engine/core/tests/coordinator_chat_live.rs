@@ -1,43 +1,200 @@
-//! Opt-in live test of the coordinator chat backend against the real
-//! `boss-agent-host`, the real `@agentclientprotocol/claude-agent-acp` adapter,
-//! the real `claude` CLI, and a private isolated tmux server.
-//!
-//! Tagged `manual` and `requires-credentials` in `BUILD.bazel` because it
-//! requires a logged-in Claude session and an installed ACP adapter
-//! (`BOSS_COORDINATOR_ACP_ADAPTER_CMD` or `claude-agent-acp` on `PATH`).
-//!
-//! Run explicitly with:
-//! ```sh
-//! bazel test --test_env=BOSS_COORDINATOR_ACP_ADAPTER_CMD \
-//!   --test_output=streamed //tools/boss/engine/core:coordinator_chat_live_test
-//! ```
+//! Real isolated-engine acceptance test, requiring an installed
+//! `claude-agent-acp` >= 0.110.0, Node and authenticated Claude access.
+//! Run: `bazel test --remote_download_outputs=minimal
+//! --test_env=CLAUDE_CODE_OAUTH_TOKEN --test_output=streamed
+//! //tools/boss/engine/core:coordinator_chat_live_test`.
+//! All executables are declared runfiles; credentials must be supplied
+//! explicitly because the test sandbox gives the engine a private HOME.
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use boss_engine::config::WorkConfig;
-use boss_engine::coordinator_tmux::chat_backend::{
-    ChatHealth, ChatLaunchContext, inspect_chat_health, reject_claude_temp_session_dir,
-};
-use boss_engine::coordinator_tmux::{
-    CoordinatorSpawn, CoordinatorSupervisorOutcome, RealClaudeVersionProbe, ensure_for_attach_with_chat,
-    restart_if_dead_with_chat,
-};
-use boss_engine::work::WorkDb;
 use boss_protocol::{
-    CoordinatorBackend, CoordinatorChatConnectionPhase, CoordinatorChatItemKind, CoordinatorChatMessageRole,
+    AttachCoordinatorPaneInput, AttachCoordinatorPaneResult, CoordinatorBackend, CoordinatorChatItemKind,
+    CoordinatorChatMessageRole, CoordinatorChatOperation, CoordinatorChatOutcome, EngineToAppRequest,
+    EngineToAppResponse, FrontendEvent, FrontendEventEnvelope, FrontendRequest, FrontendRequestEnvelope,
 };
-use boss_tmux::Tmux;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
-fn configured_adapter_cmd(temp_dir: &std::path::Path) -> Option<Vec<String>> {
-    let db_path = temp_dir.join("state.db");
-    WorkConfig::load_from(|key| match key {
-        "BOSS_DB_PATH" => Some(db_path.clone().into_os_string()),
-        other => std::env::var_os(other),
-    })
-    .ok()
-    .and_then(|cfg| cfg.coordinator_acp_adapter_cmd)
+fn runfile(key: &str) -> PathBuf {
+    std::fs::canonicalize(std::env::var(key).unwrap()).unwrap()
+}
+
+struct Engine(std::process::Child);
+
+impl Engine {
+    fn start(root: &Path, tmux: &Path) -> Self {
+        let adapter = [runfile("BOSS_CHAT_TEST_NODE"), runfile("BOSS_CHAT_TEST_ADAPTER")]
+            .iter()
+            .map(|path| boss_tmux::quote_for_shell(path.to_str().unwrap()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let path = std::env::join_paths(
+            [tmux.parent().unwrap().to_path_buf()]
+                .into_iter()
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let mut command = std::process::Command::new(runfile("BOSS_CHAT_TEST_ENGINE"));
+        command
+            .env_clear()
+            .env("HOME", std::env::var_os("HOME").unwrap())
+            .env("PATH", path)
+            .env("BOSS_DB_PATH", root.join("state.db"))
+            .env("BOSS_ENGINE_CONTROL_TOKEN_PATH", root.join("control.json"))
+            .env("BOSS_AGENT_HOST_BIN", runfile("BOSS_AGENT_HOST_BIN"))
+            .env("CLAUDE_CODE_EXECUTABLE", runfile("CLAUDE_CODE_EXECUTABLE"))
+            .env("BOSS_COORDINATOR_ACP_ADAPTER_CMD", adapter)
+            .arg("--socket-path")
+            .arg(root.join("engine.sock"))
+            .current_dir(root)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(root.join("engine-stderr.log")).unwrap());
+        if let Some(token) = std::env::var_os("CLAUDE_CODE_OAUTH_TOKEN") {
+            command.env("CLAUDE_CODE_OAUTH_TOKEN", token);
+        }
+        Self(command.spawn().unwrap())
+    }
+
+    async fn shutdown(&mut self, app: &mut App, root: &Path) {
+        let token: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("control.json")).unwrap()).unwrap();
+        assert!(matches!(
+            app.request(FrontendRequest::Shutdown {
+                token: token["token"].as_str().unwrap().to_owned(),
+            })
+            .await,
+            FrontendEvent::ShutdownAccepted
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                assert!(status.success(), "engine shutdown failed: {status}");
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "engine did not shut down");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct App {
+    reader: BufReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
+    next_id: u64,
+    attachments: Vec<AttachCoordinatorPaneInput>,
+}
+
+impl App {
+    async fn connect(root: &Path) -> Self {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let stream = loop {
+            if let Ok(stream) = UnixStream::connect(root.join("engine.sock")).await {
+                break stream;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "engine did not bind isolated socket"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let (reader, writer) = stream.into_split();
+        Self {
+            reader: BufReader::new(reader),
+            writer,
+            next_id: 0,
+            attachments: Vec::new(),
+        }
+    }
+
+    async fn send(&mut self, payload: FrontendRequest) -> String {
+        self.next_id += 1;
+        let request_id = self.next_id.to_string();
+        let mut line = serde_json::to_vec(&FrontendRequestEnvelope {
+            request_id: request_id.clone(),
+            payload,
+        })
+        .unwrap();
+        line.push(b'\n');
+        self.writer.write_all(&line).await.unwrap();
+        request_id
+    }
+
+    async fn receive(&mut self) -> FrontendEventEnvelope {
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(90), self.reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0, "engine connection closed");
+        let envelope: FrontendEventEnvelope = serde_json::from_str(&line).unwrap();
+        if let FrontendEvent::EngineRequest {
+            request_id,
+            request: EngineToAppRequest::AttachCoordinatorPane(input),
+        } = &envelope.payload
+        {
+            assert_eq!(input.backend, CoordinatorBackend::Chat);
+            self.attachments.push(input.clone());
+            self.send(FrontendRequest::EngineResponse {
+                request_id: request_id.clone(),
+                response: EngineToAppResponse::AttachCoordinatorPane {
+                    result: Ok(AttachCoordinatorPaneResult {}),
+                },
+            })
+            .await;
+        }
+        envelope
+    }
+
+    async fn request(&mut self, payload: FrontendRequest) -> FrontendEvent {
+        let id = self.send(payload).await;
+        loop {
+            let reply = self.receive().await;
+            if reply.request_id.as_deref() == Some(&id) {
+                return reply.payload;
+            }
+        }
+    }
+
+    async fn attach(&mut self) -> AttachCoordinatorPaneInput {
+        self.request(FrontendRequest::RegisterAppSession).await;
+        while self.attachments.is_empty() {
+            self.receive().await;
+        }
+        self.attachments.last().unwrap().clone()
+    }
+
+    async fn wait_for_reply(&mut self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+        loop {
+            let reply = self
+                .request(FrontendRequest::CoordinatorChat {
+                    operation: CoordinatorChatOperation::Fetch { after_seq: 0 },
+                })
+                .await;
+            if let FrontendEvent::CoordinatorChatResult {
+                outcome: CoordinatorChatOutcome::Fetch(snapshot),
+            } = reply
+                && snapshot.items.iter().any(|item| {
+                    matches!(&item.kind, CoordinatorChatItemKind::Message(message)
+                    if message.role == CoordinatorChatMessageRole::Coordinator && !message.text.trim().is_empty())
+                })
+            {
+                return;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "no coordinator reply");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
 }
 
 fn find_child_claude_pid(pane_pid: i32) -> Option<i32> {
@@ -76,164 +233,69 @@ fn find_child_claude_pid(pane_pid: i32) -> Option<i32> {
 #[tokio::test]
 async fn live_chat_backend_launch_adopt_and_s16_recovery() {
     let temp = tempfile::Builder::new()
-        .prefix("boss-chat-live-")
+        .prefix("chat-live-")
         .tempdir_in("/tmp")
-        .expect("create isolated temp dir under /tmp");
-    let session_dir = temp.path().join("boss-session");
-    std::fs::create_dir_all(&session_dir).unwrap();
-    reject_claude_temp_session_dir(&session_dir).expect("session dir must be outside /private/tmp/claude-<uid>/");
-    std::fs::write(
-        session_dir.join("CLAUDE.md"),
-        "Reply briefly with one short sentence confirming you received the brief.\n",
-    )
-    .unwrap();
-
-    let tmux_bin = tmux_fixture::declared_tmux_binary().expect("host tmux runfile must be present");
-    let tmux_socket = temp.path().join("tmux.sock");
-    let _tmux_guard = tmux_fixture::TmuxServerGuard::new(tmux_bin.clone(), tmux_socket.clone());
-    let tmux = Tmux::from_path_with_socket(tmux_bin, tmux_socket).expect("create isolated tmux handle");
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
-    let docs = Arc::new(boss_engine_design_docs::DesignDocsService::new(
-        temp.path().join("docs-cache"),
+        .unwrap();
+    let root = temp.path();
+    let tmux_bin = tmux_fixture::declared_tmux_binary().unwrap();
+    let _tmux_guard = tmux_fixture::TmuxServerGuard::new(tmux_bin.clone(), root.join("engine.tmux.sock"));
+    let mut engine = Engine::start(root, &tmux_bin);
+    let mut app = App::connect(root).await;
+    assert!(matches!(
+        app.request(FrontendRequest::SetFeatureFlag {
+            name: "coordinator_native_chat".to_owned(),
+            enabled: true,
+        })
+        .await,
+        FrontendEvent::FeatureFlagSet { .. }
     ));
-    let adapter_cmd = configured_adapter_cmd(temp.path());
-    let chat_ctx = ChatLaunchContext::builder()
-        .maybe_adapter_cmd(adapter_cmd)
-        .setup_timeout(Duration::from_secs(45))
-        .service_live_timeout(Duration::from_secs(20))
-        .build();
+    let initial = app.attach().await;
+    app.wait_for_reply().await;
+    engine.shutdown(&mut app, root).await;
+    drop(app);
+    drop(engine);
 
-    // 1. Launch on the chat backend: preflight -> boss-agent-host -> initialize
-    //    (version >= 0.110.0 + Air capabilities) -> session/new
-    //    (allowDangerouslySkipPermissions: false, verifying bypassPermissions
-    //    is absent) -> model -> auto -> brief queued from private input home.
-    let started = ensure_for_attach_with_chat(
-        &CoordinatorSpawn::builder()
-            .work_db(&db)
-            .tmux(&tmux)
-            .create_tmux(&tmux)
-            .model("opus")
-            .working_directory(&session_dir)
-            .version_probe(&RealClaudeVersionProbe)
-            .design_docs(&docs)
-            .backend(CoordinatorBackend::Chat)
-            .chat(&chat_ctx)
-            .build(),
-    )
-    .await
-    .expect("chat backend launch must succeed against the real adapter");
+    // Boot a new engine process against the same isolated state. Registration
+    // and the supervisor both use the production adoption path.
+    let mut engine = Engine::start(root, &tmux_bin);
+    let mut app = App::connect(root).await;
+    let adopted = app.attach().await;
+    assert_eq!(adopted.spawn_token, initial.spawn_token);
+    app.wait_for_reply().await;
 
-    assert_eq!(started.record.backend, CoordinatorBackend::Chat);
-    let service = started.chat_service.expect("live ChatService");
-
-    // Wait for the session-start brief turn to produce an assistant message.
+    let tmux = boss_tmux::Tmux::from_path_with_socket(&tmux_bin, &adopted.tmux_socket_path).unwrap();
+    let pane_pid: i32 = tmux
+        .display_message(&adopted.session_name, boss_tmux::DisplayField::PanePid)
+        .await
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let claude_pid =
+        find_child_claude_pid(pane_pid).expect("S16 must locate the real Claude child; skipping is not a pass");
+    assert!(
+        std::process::Command::new("kill")
+            .args(["-9", &claude_pid.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    app.request(FrontendRequest::CoordinatorChat {
+        operation: CoordinatorChatOperation::Send {
+            text: "Reply briefly after the crash".to_owned(),
+            client_message_id: "s16-probe".to_owned(),
+            attachments: vec![],
+        },
+    })
+    .await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
-    loop {
-        let snapshot = service.fetch(0).await.unwrap();
-        let has_reply = snapshot.items.iter().any(|item| {
-            matches!(
-                &item.kind,
-                CoordinatorChatItemKind::Message(msg) if msg.role == CoordinatorChatMessageRole::Coordinator && !msg.text.trim().is_empty()
-            )
-        });
-        if has_reply {
-            break;
-        }
+    while app.attachments.last().unwrap().spawn_token == initial.spawn_token {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timed out waiting for assistant reply to session-start brief; state={:?}",
-            snapshot.state
+            "supervisor did not replace the failed generation"
         );
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        app.receive().await;
     }
-
-    // 2. Simulate an engine restart: shut down ChatService while the tmux pane
-    //    and boss-agent-host keep running, then adopt via restart_if_dead_with_chat.
-    service.shutdown().await;
-    let adopted = match restart_if_dead_with_chat(
-        &CoordinatorSpawn::builder()
-            .work_db(&db)
-            .tmux(&tmux)
-            .create_tmux(&tmux)
-            .model("opus")
-            .working_directory(&session_dir)
-            .version_probe(&RealClaudeVersionProbe)
-            .design_docs(&docs)
-            .backend(CoordinatorBackend::Chat)
-            .chat(&chat_ctx)
-            .build(),
-        0,
-    )
-    .await
-    .expect("adoption must succeed")
-    {
-        CoordinatorSupervisorOutcome::AdoptedChat { record, chat_service } => {
-            assert_eq!(record.spawn_token, started.record.spawn_token);
-            chat_service
-        }
-        other => panic!("expected AdoptedChat, got {other:?}"),
-    };
-    assert_eq!(inspect_chat_health(&adopted).await, ChatHealth::Healthy);
-
-    // 3. Spike S16: kill the Claude Code child process under the live adapter,
-    //    send a prompt so the adapter surfaces the dead-child error, and verify
-    //    the supervisor kills and recreates a fresh generation.
-    let pane_pid = boss_engine::coordinator_tmux::pane_pid(&tmux, &started.record)
-        .await
-        .expect("read coordinator pane pid");
-    if let Some(claude_pid) = find_child_claude_pid(pane_pid) {
-        let _ = std::process::Command::new("kill")
-            .args(["-9", &claude_pid.to_string()])
-            .status();
-        let _ = adopted
-            .send_operator_message("ping after claude crash".to_owned(), "s16-probe-1".to_owned())
-            .await;
-        let fail_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            let fetched = adopted.fetch(0).await.unwrap();
-            if matches!(fetched.state.phase, CoordinatorChatConnectionPhase::Failed { .. }) {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < fail_deadline,
-                "dead Claude child did not transition phase to Failed: {:?}",
-                fetched.state
-            );
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        let mut supervisor_ctx = chat_ctx.clone();
-        supervisor_ctx.live_service = Some(adopted);
-        let recreated = match restart_if_dead_with_chat(
-            &CoordinatorSpawn::builder()
-                .work_db(&db)
-                .tmux(&tmux)
-                .create_tmux(&tmux)
-                .model("opus")
-                .working_directory(&session_dir)
-                .version_probe(&RealClaudeVersionProbe)
-                .design_docs(&docs)
-                .backend(CoordinatorBackend::Chat)
-                .chat(&supervisor_ctx)
-                .build(),
-            0,
-        )
-        .await
-        .expect("supervisor recreate after S16 must succeed")
-        {
-            CoordinatorSupervisorOutcome::Recreated(outcome) => outcome,
-            other => panic!("expected Recreated after S16 failure, got {other:?}"),
-        };
-        assert_ne!(recreated.record.spawn_token, started.record.spawn_token);
-        if let Some(svc) = recreated.chat_service {
-            svc.shutdown().await;
-        }
-        let _ = tmux
-            .kill_session_verified(&recreated.record.session_name, &recreated.record.spawn_token)
-            .await;
-    } else {
-        adopted.shutdown().await;
-        let _ = tmux
-            .kill_session_verified(&started.record.session_name, &started.record.spawn_token)
-            .await;
-    }
+    app.wait_for_reply().await;
+    engine.shutdown(&mut app, root).await;
 }

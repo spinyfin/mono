@@ -68,12 +68,10 @@ Done in the UI.
 
 The single coordinating Claude Code session. Runs in its own
 libghostty pane by default, or behind the default-off
-`coordinator_native_chat` flag over an ACP adapter (`boss-agent-host`
-
-- Claude ACP adapter) while keeping tool execution inside unmodified
-  Claude Code; uses `bossctl` to plan, decompose, dispatch, and
-  probe workers. Bootstrapped with a contract that forbids it from doing
-  implementation work directly.
+`coordinator_native_chat` flag over an ACP adapter (`boss-agent-host` and the Claude ACP adapter) while keeping tool execution inside unmodified
+Claude Code; uses `bossctl` to plan, decompose, dispatch, and
+probe workers. Bootstrapped with a contract that forbids it from doing
+implementation work directly.
 
 ### Worker session
 

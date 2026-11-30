@@ -680,19 +680,27 @@ rust_test(
 # Excluded from wildcard `bazel test //...` (`manual`) and worker pre-push
 # gates (`requires-credentials`) because it needs a live Claude login and an
 # installed ACP adapter (`BOSS_COORDINATOR_ACP_ADAPTER_CMD` or PATH).
-rust_test(
+network_enabled_rust_test(
     name = "coordinator_chat_live_test",
     size = "medium",
     timeout = "moderate",
     srcs = ["tests/coordinator_chat_live.rs"],
     crate_root = "tests/coordinator_chat_live.rs",
     data = [
+        ":engine",
         "//tools/boss/agent-host:boss-agent-host",
+        "@coordinator_chat_live_tools//:adapter_entry",
+        "@coordinator_chat_live_tools//:node",
+        "@coordinator_chat_live_tools//:runtime",
         "@host_claude//:claude",
         "@host_tmux//:tmux",
     ],
     edition = "2024",
     env = {
+        "BOSS_CHAT_TEST_ENGINE": "$(rootpath :engine)",
+        "BOSS_CHAT_TEST_NODE": "$(rootpath @coordinator_chat_live_tools//:node)",
+        "BOSS_CHAT_TEST_ADAPTER": "$(rootpath @coordinator_chat_live_tools//:adapter_entry)",
+        "CLAUDE_CODE_EXECUTABLE": "$(rootpath @host_claude//:claude)",
         "BOSS_AGENT_HOST_BIN": "$(rootpath //tools/boss/agent-host:boss-agent-host)",
     },
     tags = [
@@ -700,9 +708,7 @@ rust_test(
         "requires-credentials",
     ],
     deps = [
-        ":engine_lib",
         ":tmux_fixture",
-        "//tools/boss/engine/design-docs",
         "//tools/boss/protocol",
         "//tools/boss/tmux",
     ] + all_crate_deps(

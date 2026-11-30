@@ -189,7 +189,6 @@ pub(super) async fn attach_coordinator_to_registered_app(server_state: Arc<Serve
         }
     };
     let desired_backend = server_state.coordinator_desired_backend();
-    let chat_ctx = server_state.coordinator_chat_launch_context();
     let existing_is_chat = server_state
         .work_db
         .coordinator_tmux_record()
@@ -198,6 +197,7 @@ pub(super) async fn attach_coordinator_to_registered_app(server_state: Arc<Serve
         .is_some_and(|rec| rec.backend == boss_protocol::CoordinatorBackend::Chat);
     let (outcome, active_tmux) = {
         let _guard = server_state.coordinator_tmux_lock.lock().await;
+        let chat_ctx = server_state.coordinator_chat_launch_context(&_guard);
         let active_tmux = boss_engine_runtime::coordinator_tmux::resolve_active_handle(&tmux, legacy_tmux.as_ref())
             .await
             .clone();
@@ -224,17 +224,22 @@ pub(super) async fn attach_coordinator_to_registered_app(server_state: Arc<Serve
                 let reason = format!("{error:#}");
                 tracing::error!(error = %reason, "failed to create or recover coordinator tmux session");
                 if desired_backend == boss_protocol::CoordinatorBackend::Chat || existing_is_chat {
-                    server_state.record_coordinator_chat_failure(reason).await;
+                    server_state
+                        .record_coordinator_chat_failure(
+                            reason,
+                            boss_engine_runtime::coordinator_tmux::chat_backend::failure_auth_state(&error),
+                        )
+                        .await;
                 }
                 return;
             }
         };
+        match outcome.chat_service.clone() {
+            Some(service) => server_state.install_coordinator_chat_service(service, &_guard).await,
+            None => server_state.clear_coordinator_chat_service().await,
+        }
         (outcome, active_tmux)
     };
-    match outcome.chat_service {
-        Some(service) => server_state.install_coordinator_chat_service(service).await,
-        None => server_state.clear_coordinator_chat_service().await,
-    }
     let record = outcome.record;
     brief_adopted_coordinator_with_authorization(&server_state, &record);
     request_coordinator_attachment(server_state, &active_tmux, record).await;
@@ -872,8 +877,8 @@ impl CoordinatorReset {
                 boss_engine_runtime::coordinator_tmux::resolve_active_handle(&tmux, legacy_tmux.as_ref()).await;
             let experiment_arms = coordinator_experiment_arms(&server_state.feature_flags);
             let desired_backend = server_state.coordinator_desired_backend();
-            let chat_ctx = server_state.coordinator_chat_launch_context();
-            boss_engine_runtime::coordinator_tmux::recreate_after_confirmation_with_chat(
+            let chat_ctx = server_state.coordinator_chat_launch_context(&_guard);
+            let result = boss_engine_runtime::coordinator_tmux::recreate_after_confirmation_with_chat(
                 &boss_engine_runtime::coordinator_tmux::CoordinatorSpawn::builder()
                     .work_db(server_state.work_db.as_ref())
                     .tmux(active_tmux)
@@ -891,7 +896,24 @@ impl CoordinatorReset {
                 reason,
                 !fresh_handoff,
             )
-            .await
+            .await;
+            if let Ok(outcome) = &result {
+                match outcome.chat_service.clone() {
+                    Some(service) => server_state.install_coordinator_chat_service(service, &_guard).await,
+                    None => server_state.clear_coordinator_chat_service().await,
+                }
+            }
+            if let Err(error) = &result
+                && desired_backend == boss_protocol::CoordinatorBackend::Chat
+            {
+                server_state
+                    .record_coordinator_chat_failure(
+                        format!("{error:#}"),
+                        boss_engine_runtime::coordinator_tmux::chat_backend::failure_auth_state(error),
+                    )
+                    .await;
+            }
+            result
         };
         match replacement {
             // The replacement is always freshly created on the durable socket
@@ -899,19 +921,12 @@ impl CoordinatorReset {
             // it never lands on the legacy `-L boss` server, even when the old
             // session being replaced did, so this attach always targets `tmux`.
             Ok(outcome) => {
-                match outcome.chat_service {
-                    Some(service) => server_state.install_coordinator_chat_service(service).await,
-                    None => server_state.clear_coordinator_chat_service().await,
-                }
                 // Correlated completion so the app settles its retry ledger.
                 send_response(&sink, &request_id, FrontendEvent::CoordinatorRecreated);
                 request_coordinator_attachment(server_state, &tmux, outcome.record).await
             }
             Err(error) => {
                 let reason = format!("{error:#}");
-                if server_state.coordinator_desired_backend() == boss_protocol::CoordinatorBackend::Chat {
-                    server_state.record_coordinator_chat_failure(reason.clone()).await;
-                }
                 send_response(
                     &sink,
                     &request_id,

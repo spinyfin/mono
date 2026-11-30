@@ -1881,7 +1881,8 @@ fn is_auto_mode_denial(non_execution_kind: Option<&str>) -> bool {
     lower.contains("auto") || lower.contains("classifier")
 }
 
-fn is_login_required_error(code: Option<i64>, message: &str) -> bool {
+/// Classify ACP authentication errors consistently across setup and replay.
+pub fn is_login_required_error(code: Option<i64>, message: &str) -> bool {
     if code == Some(-32000) {
         return true;
     }

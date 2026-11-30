@@ -45,7 +45,8 @@ pub use intent::{
 pub use queue::{InFlightPrompt, PromptContent, PromptImageRef, PromptOrigin, QueuedPrompt, StopOutcome, TurnQueue};
 pub use redact::{CredentialRedactor, REDACTED_PLACEHOLDER, StreamingRedactor};
 pub use reducer::{
-    ConversationReducer, DEFAULT_TOOL_TEXT_LIMIT, ReduceDelta, replay_reader, replay_records, replay_with_intent_log,
+    ConversationReducer, DEFAULT_TOOL_TEXT_LIMIT, ReduceDelta, is_login_required_error, replay_reader, replay_records,
+    replay_with_intent_log,
 };
 pub use retention::{
     DEFAULT_MAX_AGE, DEFAULT_MAX_TOTAL_BYTES, Generation, GenerationStore, PruneReason, PruneReport, PrunedGeneration,

@@ -40,6 +40,19 @@ pub(super) struct CoordinatorChatSlot {
     pub(super) failure_reason: Option<String>,
 }
 
+struct AppChatReplacementObserver(std::sync::Weak<ServerState>);
+
+#[async_trait::async_trait]
+impl boss_engine_runtime::coordinator_tmux::chat_backend::ChatReplacementObserver for AppChatReplacementObserver {
+    async fn replacing(&self, reason: String) {
+        if let Some(state) = self.0.upgrade() {
+            state
+                .record_coordinator_chat_failure(reason, CoordinatorChatAuthState::Unknown)
+                .await;
+        }
+    }
+}
+
 impl ServerState {
     /// Backend selected for the next freshly created coordinator session.
     pub(super) fn coordinator_desired_backend(&self) -> CoordinatorBackend {
@@ -55,7 +68,10 @@ impl ServerState {
 
     /// Build the [`ChatLaunchContext`] for the current coordinator lifecycle
     /// pass (adapter command from config + any currently attached live service).
-    pub(super) fn coordinator_chat_launch_context(&self) -> ChatLaunchContext {
+    pub(super) fn coordinator_chat_launch_context(
+        self: &Arc<Self>,
+        _lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> ChatLaunchContext {
         let live_service = self
             .coordinator_chat
             .lock()
@@ -65,6 +81,7 @@ impl ServerState {
         ChatLaunchContext::builder()
             .maybe_adapter_cmd(self.coordinator_acp_adapter_cmd.clone())
             .maybe_live_service(live_service)
+            .replacement_observer(Arc::new(AppChatReplacementObserver(Arc::downgrade(self))))
             .build()
     }
 
@@ -79,7 +96,11 @@ impl ServerState {
 
     /// Install a newly started or adopted [`ChatService`], wiring its live push
     /// stream and status watcher onto [`TOPIC_COORDINATOR_CHAT`].
-    pub(super) async fn install_coordinator_chat_service(self: &Arc<Self>, service: ChatService) {
+    pub(super) async fn install_coordinator_chat_service(
+        self: &Arc<Self>,
+        service: ChatService,
+        _lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
+    ) {
         let generation_id = service.generation_id().to_owned();
         let (previous_service, previous_forwarder) = {
             let mut slot = self.coordinator_chat.lock().expect("coordinator_chat lock");
@@ -146,7 +167,7 @@ impl ServerState {
     /// `session/new`, `login_required`, or runtime failure) and publish a
     /// [`CoordinatorChatConnectionPhase::Failed`] state update on
     /// [`TOPIC_COORDINATOR_CHAT`].
-    pub(super) async fn record_coordinator_chat_failure(&self, reason: String) {
+    pub(super) async fn record_coordinator_chat_failure(&self, reason: String, auth_state: CoordinatorChatAuthState) {
         let (generation, previous_service, previous_forwarder) = {
             let mut slot = self.coordinator_chat.lock().expect("coordinator_chat lock");
             let generation = slot
@@ -167,7 +188,7 @@ impl ServerState {
         self.publish_coordinator_chat_payload(TopicEventPayload::CoordinatorChat {
             generation,
             update: CoordinatorChatTopicUpdate::State {
-                state: failed_connection_state(reason),
+                state: failed_connection_state(reason, auth_state),
             },
         })
         .await;
@@ -211,7 +232,7 @@ async fn forward_chat_service_events(server_state: Arc<ServerState>, service: Ch
 
     // Publish the current connection state once so any already-subscribed app
     // sees the newly attached generation without waiting for the next record.
-    if let Ok(snapshot) = service.fetch(0).await {
+    if let Ok(snapshot) = service.fetch(u64::MAX).await {
         server_state
             .publish_coordinator_chat_payload(TopicEventPayload::CoordinatorChat {
                 generation: generation_id.clone(),
@@ -258,7 +279,7 @@ async fn forward_chat_service_events(server_state: Arc<ServerState>, service: Ch
                                     .publish_coordinator_chat_payload(TopicEventPayload::CoordinatorChat {
                                         generation: generation_id.clone(),
                                         update: CoordinatorChatTopicUpdate::State {
-                                            state: failed_connection_state(reason),
+                                            state: failed_connection_state(reason, CoordinatorChatAuthState::Unknown),
                                         },
                                     })
                                     .await;
@@ -273,13 +294,7 @@ async fn forward_chat_service_events(server_state: Arc<ServerState>, service: Ch
     }
 }
 
-fn failed_connection_state(reason: String) -> CoordinatorChatConnectionState {
-    let lower = reason.to_ascii_lowercase();
-    let auth_state = if lower.contains("login required") || lower.contains("unauthenticated") {
-        CoordinatorChatAuthState::Unauthenticated
-    } else {
-        CoordinatorChatAuthState::Unknown
-    };
+fn failed_connection_state(reason: String, auth_state: CoordinatorChatAuthState) -> CoordinatorChatConnectionState {
     CoordinatorChatConnectionState::builder()
         .phase(CoordinatorChatConnectionPhase::Failed { reason })
         .auth_state(auth_state)
@@ -351,6 +366,75 @@ mod failure_publication_tests {
     use super::*;
     use boss_protocol::CoordinatorChatOperation;
 
+    #[tokio::test]
+    async fn concurrent_attach_and_supervisor_share_one_installed_generation() {
+        use boss_engine_coordinator_chat::{
+            CredentialRedactor, GenerationStore, HostEndpoint, ServiceConfig, ServiceTuning,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (state, dir) = test_server_state();
+        let generation = GenerationStore::new(dir.path().join("chat")).create().unwrap();
+        let starts = Arc::new(AtomicUsize::new(0));
+        let (snapshot_taken, snapshot_received) = tokio::sync::oneshot::channel();
+        let (finish_start, finish_received) = tokio::sync::oneshot::channel();
+        let attach = {
+            let state = state.clone();
+            let starts = starts.clone();
+            let generation = generation.clone();
+            tokio::spawn(async move {
+                let guard = state.coordinator_tmux_lock.lock().await;
+                assert!(state.coordinator_chat_launch_context(&guard).live_service.is_none());
+                snapshot_taken.send(()).unwrap();
+                finish_received.await.unwrap();
+                starts.fetch_add(1, Ordering::SeqCst);
+                let service = ChatService::start(ServiceConfig {
+                    endpoint: HostEndpoint {
+                        socket_path: generation.dir().join("absent.sock"),
+                        peer_pid: std::process::id() as i32,
+                    },
+                    generation,
+                    redactor: CredentialRedactor::none(),
+                    tuning: ServiceTuning::default(),
+                })
+                .await
+                .unwrap();
+                state.install_coordinator_chat_service(service, &guard).await;
+            })
+        };
+        snapshot_received.await.unwrap();
+        // The supervisor is deterministically queued while attach owns a
+        // snapshot with no service; it cannot take that same stale snapshot.
+        assert!(state.coordinator_tmux_lock.try_lock().is_err());
+        let supervisor = {
+            let state = state.clone();
+            let expected = generation.id().to_owned();
+            tokio::spawn(async move {
+                let guard = state.coordinator_tmux_lock.lock().await;
+                let context = state.coordinator_chat_launch_context(&guard);
+                assert_eq!(context.live_service.unwrap().generation_id(), expected);
+            })
+        };
+        finish_start.send(()).unwrap();
+        attach.await.unwrap();
+        supervisor.await.unwrap();
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        let guard = state.coordinator_tmux_lock.lock().await;
+        let context = state.coordinator_chat_launch_context(&guard);
+        context
+            .replacement_observer
+            .unwrap()
+            .replacing("Claude child exited unexpectedly".to_owned())
+            .await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            state.coordinator_chat_failure_reason().as_deref(),
+            Some("Claude child exited unexpectedly")
+        );
+        assert!(state.coordinator_chat_launch_context(&guard).live_service.is_none());
+        state.clear_coordinator_chat_service().await;
+    }
+
     fn dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>, session_id: &str) -> Dispatch {
         Dispatch::builder()
             .server_state(state.clone())
@@ -386,7 +470,10 @@ mod failure_publication_tests {
         assert!(matches!(sub_ack, FrontendEvent::Subscribed { .. }), "{sub_ack:?}");
 
         server_state
-            .record_coordinator_chat_failure("Claude login required: run claude login".to_owned())
+            .record_coordinator_chat_failure(
+                "Claude login required: run claude login".to_owned(),
+                CoordinatorChatAuthState::Unauthenticated,
+            )
             .await;
 
         let pushed = app_sink.next().await.expect("topic failure push").payload;

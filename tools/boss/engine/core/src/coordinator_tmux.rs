@@ -158,6 +158,11 @@ async fn recreate_and_record(
     context: CoordinatorRecreateContext<'_>,
     reason: CoordinatorStartReason,
 ) -> Result<CoordinatorLifecycleOutcome> {
+    if context.old_record.backend == CoordinatorBackend::Chat
+        && let Some(observer) = spawn.chat.and_then(|ctx| ctx.replacement_observer.as_ref())
+    {
+        observer.replacing(context.liveness.observed.clone()).await;
+    }
     if let Some(live_service) = spawn.chat.and_then(|ctx| ctx.live_service.as_ref()) {
         live_service.shutdown().await;
     }
@@ -342,6 +347,14 @@ pub async fn restart_if_dead_with_chat(
                         confirm_existing_intent(spawn.work_db, spawn.tmux, &record).await?;
                         record.spawn_state = "created".to_owned();
                     }
+                    maybe_nudge_prompt_change_with_chat(
+                        spawn.work_db,
+                        spawn.tmux,
+                        &record,
+                        spawn.working_directory,
+                        Some(&chat_service),
+                    )
+                    .await;
                     return Ok(CoordinatorSupervisorOutcome::AdoptedChat { record, chat_service });
                 }
                 chat_backend::LiveChatCheck::NeedsRecreate {
@@ -789,9 +802,14 @@ async fn reconcile_existing(
     }
     record_live_pane_observation(spawn, &mut record).await;
     seed_claude_version_baseline_if_missing(spawn.work_db, &mut record, spawn.version_probe).await;
-    if record.backend == CoordinatorBackend::Terminal {
-        maybe_nudge_prompt_change(spawn.work_db, spawn.tmux, &record, spawn.working_directory).await;
-    }
+    maybe_nudge_prompt_change_with_chat(
+        spawn.work_db,
+        spawn.tmux,
+        &record,
+        spawn.working_directory,
+        chat_service.as_ref(),
+    )
+    .await;
     Ok(CoordinatorLifecycleOutcome { record, chat_service })
 }
 
@@ -989,11 +1007,12 @@ fn seed_prompt_nudge_baseline(work_db: &WorkDb, working_directory: &Path) {
 /// dropping the change. `send_keys` succeeding only proves tmux accepted
 /// the bytes into the pane pty — not that the coordinator treated them as
 /// a pending prompt — so audit/log outcomes use `"sent"`, not `"delivered"`.
-async fn maybe_nudge_prompt_change(
+async fn maybe_nudge_prompt_change_with_chat(
     work_db: &WorkDb,
     tmux: &Tmux,
     record: &CoordinatorTmuxRecord,
     working_directory: &Path,
+    service: Option<&ChatService>,
 ) {
     let current_hash = match hash_rendered_prompt(working_directory) {
         Ok(hash) => hash,
@@ -1059,7 +1078,16 @@ async fn maybe_nudge_prompt_change(
         .expect("the coordinator driver is registered")
         .blocking_dialog_markers();
     let tmux = tmux.clone().with_blocking_dialog_markers(markers);
-    match tmux.send_keys(&record.session_name, &message).await {
+    let sent = if let Some(service) = service {
+        service
+            .queue_engine_prompt(message)
+            .await
+            .map(|_| ())
+            .map_err(anyhow::Error::from)
+    } else {
+        tmux.send_keys(&record.session_name, &message).await
+    };
+    match sent {
         Ok(()) => {
             if let Err(error) = work_db.set_metadata(PROMPT_NUDGE_HASH_KEY, &current_hash) {
                 // Sent but couldn't persist: leave this to the next
@@ -1136,20 +1164,27 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
         );
     }
 
+    // Persist the requested launch before preflight so failed first starts are
+    // retried by the supervisor, without creating unsolicited coordinators.
+    let previous = work_db
+        .coordinator_tmux_record()?
+        .map(|record| PreviousSession::from(&record));
+    let spawn_token = generate_token();
+    if backend == CoordinatorBackend::Chat {
+        work_db.record_coordinator_tmux_spawn_intent_with_backend(
+            COORDINATOR_SESSION_NAME,
+            &spawn_token,
+            model,
+            None,
+            backend,
+            None,
+        )?;
+    }
     let chat_plan = if backend == CoordinatorBackend::Chat {
         Some(chat_backend::prepare_chat_launch(tmux, working_directory, chat).await?)
     } else {
         None
     };
-
-    // Capture the identity of the session being replaced *before* the new
-    // spawn intent overwrites the metadata record: the session-start brief
-    // needs it to tell the incoming session whether the outgoing one ever
-    // wrote a handoff after it started.
-    let previous = work_db
-        .coordinator_tmux_record()?
-        .map(|record| PreviousSession::from(&record));
-    let spawn_token = generate_token();
     let claude_version = match chat_plan
         .as_ref()
         .and_then(|plan| plan.preflight.claude_version.clone())
