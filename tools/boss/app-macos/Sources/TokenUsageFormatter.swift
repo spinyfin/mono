@@ -181,6 +181,48 @@ enum TokenUsageFormatter {
         return .known("\(calls.runsCompacted)/\(calls.runsWithCompactionsRecorded)")
     }
 
+    /// Peak context for a coordinator row or session summary; `nil` is unknown,
+    /// never zero or a partial max.
+    static func coordinatorPeakContext(_ context: CoordinatorContextFigures) -> Figure {
+        guard let peak = context.peakContextTokens else {
+            return .unknown("not recorded")
+        }
+        return .known("max \(grouped(peak))")
+    }
+
+    /// Table cell figure for the Peak ctx column, consulting run fields,
+    /// coordinator context summaries, and worker call stats in that order.
+    static func peakContextCell(for node: TokenUsageTableNode) -> Figure? {
+        if node.kind == .run {
+            return recordedCount(node.peakContextTokens)
+        }
+        if let context = node.coordinatorContext {
+            return coordinatorPeakContext(context)
+        }
+        guard let calls = node.calls else { return nil }
+        return maxPeakContext(calls)
+    }
+
+    /// Table cell figure for the Compact column, consulting run fields,
+    /// coordinator context summaries, and worker call stats in that order.
+    static func compactionsCell(for node: TokenUsageTableNode) -> Figure? {
+        if node.kind == .run {
+            return recordedCount(node.compactions)
+        }
+        if let context = node.coordinatorContext {
+            return recordedCount(context.compactions)
+        }
+        guard let calls = node.calls else { return nil }
+        return compactedRuns(calls)
+    }
+
+    /// Table cell figure for the Inbound column (coordinator rows, sessions
+    /// and slices only; blank for worker rows).
+    static func inboundTurnsCell(for node: TokenUsageTableNode) -> Figure? {
+        guard let context = node.coordinatorContext else { return nil }
+        return recordedCount(context.inboundTurns)
+    }
+
     /// Compact footer summary of `overall_calls`, omitting absent figures.
     static func overallCallsSummary(_ calls: CallStats) -> String? {
         var parts: [String] = []

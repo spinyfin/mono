@@ -833,6 +833,10 @@ struct TokenUsageWindow: View {
             callStatCell(compactFigure(node), node: node)
         }
         .width(min: 70, ideal: 90)
+        TableColumn("Inbound", value: \.sortInboundTurns) { node in
+            callStatCell(inboundTurnsFigure(node), node: node)
+        }
+        .width(min: 65, ideal: 80)
     }
 
     @TableColumnBuilder<TokenUsageTableNode, KeyPathComparator<TokenUsageTableNode>>
@@ -1454,19 +1458,15 @@ struct TokenUsageWindow: View {
     }
 
     private func peakContextFigure(_ node: TokenUsageTableNode) -> TokenUsageFormatter.Figure? {
-        if node.kind == .run {
-            return TokenUsageFormatter.recordedCount(node.peakContextTokens)
-        }
-        guard let calls = node.calls else { return nil }
-        return TokenUsageFormatter.maxPeakContext(calls)
+        TokenUsageFormatter.peakContextCell(for: node)
     }
 
     private func compactFigure(_ node: TokenUsageTableNode) -> TokenUsageFormatter.Figure? {
-        if node.kind == .run {
-            return TokenUsageFormatter.recordedCount(node.compactions)
-        }
-        guard let calls = node.calls else { return nil }
-        return TokenUsageFormatter.compactedRuns(calls)
+        TokenUsageFormatter.compactionsCell(for: node)
+    }
+
+    private func inboundTurnsFigure(_ node: TokenUsageTableNode) -> TokenUsageFormatter.Figure? {
+        TokenUsageFormatter.inboundTurnsCell(for: node)
     }
 
     @ViewBuilder
@@ -1605,14 +1605,13 @@ struct TokenUsageInspector: View {
             if let sessions = context.sessions {
                 labeled("Sessions", "\(sessions)")
             }
-            if context.sessions != nil {
+            if node.kind != .run {
                 labeled("Peak context", TokenUsageFormatter.peakContext(context.peakContextTokens))
                 labeled("Compactions", TokenUsageFormatter.contextCount(context.compactions))
             }
-            // A run's own peak and compactions are already shown by the run
-            // inspector; only the inbound-turn count is specific to coordinator
-            // slices.
-            labeled("Inbound-message turns", TokenUsageFormatter.contextCount(context.inboundTurns))
+            if let inboundTurns = context.inboundTurns {
+                labeled("Inbound-message turns", TokenUsageFormatter.contextCount(inboundTurns))
+            }
             if !context.days.isEmpty {
                 ForEach(context.days) { day in
                     VStack(alignment: .leading, spacing: 2) {

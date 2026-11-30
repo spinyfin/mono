@@ -109,12 +109,17 @@ struct TokenUsageTableNode: Identifiable, Hashable {
     }
     var sortPeakContext: Int64 {
         if kind == .run { return peakContextTokens ?? Int64.min }
+        if let context = coordinatorContext { return context.peakContextTokens ?? Int64.min }
         return calls?.maxPeakContext ?? Int64.min
     }
     var sortCompactions: Double {
         if kind == .run { return compactions.map(Double.init) ?? -1 }
+        if let context = coordinatorContext { return context.compactions.map(Double.init) ?? -1 }
         guard let calls, calls.runsWithCompactionsRecorded > 0 else { return -1 }
         return Double(calls.runsCompacted) / Double(calls.runsWithCompactionsRecorded)
+    }
+    var sortInboundTurns: Int64 {
+        coordinatorContext?.inboundTurns ?? Int64.min
     }
 }
 
@@ -336,7 +341,16 @@ enum TokenUsageTree {
 
     private static func executionNode(_ execution: ExecutionUsageNode, path: String) -> TokenUsageTableNode {
         var node = baseExecutionNode(execution, path: path)
-        if let days = execution.coordinatorDays, !days.isEmpty {
+        let days = execution.coordinatorDays ?? []
+        if let summary = execution.coordinatorContext {
+            node.coordinatorContext = CoordinatorContextFigures(
+                peakContextTokens: summary.peakContextTokens,
+                compactions: summary.compactions,
+                inboundTurns: summary.inboundTurns,
+                sessions: nil,
+                days: days
+            )
+        } else if !days.isEmpty {
             node.coordinatorContext = CoordinatorContextFigures(
                 peakContextTokens: nil,
                 compactions: nil,

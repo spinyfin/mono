@@ -709,6 +709,26 @@ mod tests {
     }
 
     #[test]
+    fn coordinator_lane_experiments_are_always_all_or_nothing_never_split() {
+        let split_coord = ExperimentSpec {
+            key: "coord_split",
+            lane: Some(ExperimentLane::CoordinatorContext),
+            requires: &[],
+            splits: true,
+        };
+        let specs = [split_coord];
+        let on = [TOKEN_EXPERIMENTS_FLAG, "coord_split", "coord_split_ab_split"];
+        let flag = |name: &str| on.contains(&name);
+        assert_eq!(
+            experiment_state(&specs, "coord_split", &flag),
+            ExperimentState::All,
+            "coordinator experiments cannot A/B split because there is no concurrent control"
+        );
+        let resolved = resolve_coordinator_arms(&specs, &flag);
+        assert_eq!(resolved.get("coord_split"), Some(ExperimentArm::Treatment));
+    }
+
+    #[test]
     fn nothing_runs_until_an_experiment_is_switched_on() {
         // Even with the master switch and every split flag on, as their defaults are.
         let defaults = [
@@ -1069,6 +1089,13 @@ mod tests {
             assert!(!own.default_enabled, "{} ships inert", spec.key);
             assert_eq!(own.category, EXPERIMENT_FLAG_CATEGORY, "{}", spec.key);
             expected.push(spec.key.to_owned());
+            if spec.lane == Some(ExperimentLane::CoordinatorContext) {
+                assert!(
+                    !spec.splits,
+                    "coordinator experiment {} must not declare splits: true",
+                    spec.key
+                );
+            }
             if spec.splits {
                 let split_name = ab_split_flag_name(spec.key);
                 let split = flag(&split_name);

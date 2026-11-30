@@ -349,6 +349,8 @@ struct ExecutionUsageNode: Codable, Equatable, Hashable, Sendable, Identifiable 
     var experimentArms: String? = nil
     /// A coordinator session's per-day context shape; absent for other executions.
     var coordinatorDays: [CoordinatorDayUsage]? = nil
+    /// A coordinator session's rolled-up context shape; absent for other executions.
+    var coordinatorContext: CoordinatorContextSummary? = nil
 
     var id: String { executionId }
 }

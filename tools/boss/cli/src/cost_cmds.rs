@@ -1078,12 +1078,12 @@ fn usage_tree_rows(
         depth: UsageDepth,
         usd: bool,
     ) {
-        let [rounds, peak, compacted] = if execution.coordinator_days.is_empty() {
-            node_call_cells(&execution.calls)
-        } else {
+        let [rounds, peak, compacted] = if let Some(context) = &execution.coordinator_context {
             let [rounds, ..] = node_call_cells(&execution.calls);
-            let [peak, compacted] = coordinator_context_cells(&execution.coordinator_days);
+            let [peak, compacted] = coordinator_context_cells(context);
             [rounds, peak, compacted]
+        } else {
+            node_call_cells(&execution.calls)
         };
         let [tools_total, read_search, poll_wait_ci] = node_tool_call_cells(&execution.tool_calls);
         let mut row = vec![
@@ -1189,20 +1189,21 @@ fn run_call_cells(run: &boss_protocol::RunUsageRow) -> [String; 3] {
     ]
 }
 
-/// The peak and compactions columns of a coordinator session row, reduced from
-/// its per-day figures: the largest day peak, and the compactions over every
-/// day with the inbound-message turns beside them. A figure unknown for any day
-/// is a dash, never a partial sum.
-fn coordinator_context_cells(days: &[boss_protocol::CoordinatorDayUsage]) -> [String; 2] {
-    let known_sum =
-        |figure: fn(&boss_protocol::CoordinatorDayUsage) -> Option<i64>| days.iter().map(figure).sum::<Option<i64>>();
-    let peak = days
-        .iter()
-        .filter_map(|day| day.peak_context_tokens)
-        .max()
+/// The peak and compactions columns of a coordinator session row, printed
+/// directly from the engine's per-session summary: the largest peak across
+/// every slice, and the compactions with inbound-message turns beside them.
+/// Any figure unknown for any contributing slice is `None` and renders as a
+/// dash, never a partial max or sum.
+fn coordinator_context_cells(summary: &boss_protocol::CoordinatorContextSummary) -> [String; 2] {
+    let peak = summary
+        .peak_context_tokens
         .map_or_else(|| NO_FIGURE.to_owned(), |peak| format!("max {}", format_tokens(peak)));
-    let compactions = known_sum(|day| day.compactions).map_or_else(|| NO_FIGURE.to_owned(), |sum| sum.to_string());
-    let inbound = known_sum(|day| day.inbound_turns).map_or_else(|| NO_FIGURE.to_owned(), |sum| sum.to_string());
+    let compactions = summary
+        .compactions
+        .map_or_else(|| NO_FIGURE.to_owned(), |sum| sum.to_string());
+    let inbound = summary
+        .inbound_turns
+        .map_or_else(|| NO_FIGURE.to_owned(), |sum| sum.to_string());
     [peak, format!("{compactions}, {inbound} inbound")]
 }
 
@@ -2138,25 +2139,25 @@ mod tests {
 
     #[test]
     fn coordinator_rows_show_peak_compactions_and_inbound_turns_and_never_a_partial_sum() {
-        let day = |peak, compactions, inbound| {
-            boss_protocol::CoordinatorDayUsage::builder()
-                .day_start_epoch_s(0)
-                .maybe_peak_context_tokens(peak)
-                .maybe_compactions(compactions)
-                .maybe_inbound_turns(inbound)
-                .build()
+        let summary = |peak, compactions, inbound| boss_protocol::CoordinatorContextSummary {
+            peak_context_tokens: peak,
+            compactions,
+            inbound_turns: inbound,
+            sessions: 1,
         };
         assert_eq!(
-            coordinator_context_cells(&[
-                day(Some(90_000), Some(1), Some(4)),
-                day(Some(173_801), Some(2), Some(1))
-            ]),
+            coordinator_context_cells(&summary(Some(173_801), Some(3), Some(5))),
             ["max 173,801", "3, 5 inbound"]
         );
         assert_eq!(
-            coordinator_context_cells(&[day(None, Some(1), None), day(Some(50_000), None, Some(2))]),
-            ["max 50,000", "—, — inbound"],
-            "a count unknown for any day is a dash, never the sum of the days that know it"
+            coordinator_context_cells(&summary(None, None, None)),
+            ["—", "—, — inbound"],
+            "a peak or count unknown for any slice is a dash, never a partial max or sum"
+        );
+        assert_eq!(
+            coordinator_context_cells(&summary(None, Some(2), Some(4))),
+            ["—", "2, 4 inbound"],
+            "an unknown peak renders as a dash even when counts are known"
         );
         let slice = boss_protocol::RunUsageRow::builder()
             .run_id("slice")

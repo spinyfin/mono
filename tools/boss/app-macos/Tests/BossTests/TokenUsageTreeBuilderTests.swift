@@ -1160,6 +1160,12 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
                 experimentArms: "{}"
             ),
         ]
+        coordExec.coordinatorContext = CoordinatorContextSummary(
+            peakContextTokens: 173_801,
+            compactions: 2,
+            inboundTurns: nil,
+            sessions: 1
+        )
         var report = sampleReport(tasks: [], taskless: [coordExec])
         report.coordinatorMeasurement = measurement(measured: 1, totalTokens: 120_000)
         report.coordinatorContext = CoordinatorContextSummary(
@@ -1175,15 +1181,39 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
         XCTAssertNil(summary.compactions, "a count the engine could not total stays unknown, not zero")
         XCTAssertEqual(summary.inboundTurns, 5)
         XCTAssertEqual(summary.sessions, 1)
+        XCTAssertEqual(TokenUsageFormatter.peakContextCell(for: coordNode)?.display, "max 173,801")
+        XCTAssertEqual(TokenUsageFormatter.compactionsCell(for: coordNode)?.display, "— not recorded")
+        XCTAssertEqual(TokenUsageFormatter.inboundTurnsCell(for: coordNode)?.display, "5")
+        XCTAssertEqual(coordNode.sortPeakContext, 173_801)
+        XCTAssertEqual(coordNode.sortCompactions, -1)
+        XCTAssertEqual(coordNode.sortInboundTurns, 5)
 
         let session = try XCTUnwrap(coordNode.children?.first)
         XCTAssertEqual(session.coordinatorContext?.days.count, 1)
-        XCTAssertNil(session.coordinatorContext?.peakContextTokens, "the app does not reduce days itself")
+        XCTAssertEqual(session.coordinatorContext?.peakContextTokens, 173_801)
+        XCTAssertEqual(session.coordinatorContext?.compactions, 2)
+        XCTAssertNil(session.coordinatorContext?.inboundTurns)
+        XCTAssertEqual(TokenUsageFormatter.peakContextCell(for: session)?.display, "max 173,801")
+        XCTAssertEqual(TokenUsageFormatter.compactionsCell(for: session)?.display, "2")
+        XCTAssertEqual(TokenUsageFormatter.inboundTurnsCell(for: session)?.display, "— not recorded")
+        XCTAssertEqual(session.sortPeakContext, 173_801)
+        XCTAssertEqual(session.sortCompactions, 2)
+        XCTAssertEqual(session.sortInboundTurns, Int64.min)
 
         let run = try XCTUnwrap(session.children?.first)
         XCTAssertEqual(run.coordinatorContext?.peakContextTokens, 173_801)
         XCTAssertEqual(run.coordinatorContext?.compactions, 2)
         XCTAssertEqual(run.coordinatorContext?.inboundTurns, 5)
+        XCTAssertEqual(TokenUsageFormatter.peakContextCell(for: run)?.display, "173,801")
+        XCTAssertEqual(TokenUsageFormatter.compactionsCell(for: run)?.display, "2")
+        XCTAssertEqual(TokenUsageFormatter.inboundTurnsCell(for: run)?.display, "5")
+        XCTAssertEqual(run.sortInboundTurns, 5)
+
+        // Worker rows leave the Inbound column blank rather than showing "not recorded".
+        let workerReport = sampleReport(tasks: [sampleGrokLikeTask(id: "t1", driver: "claude")], taskless: [])
+        let workerTask = try XCTUnwrap(TokenUsageTree.build(workerReport).first)
+        XCTAssertNil(TokenUsageFormatter.inboundTurnsCell(for: workerTask))
+        XCTAssertEqual(workerTask.sortInboundTurns, Int64.min)
     }
 
     func testCoordinatorContextDecodesFromTheEngineReplyAndOlderRepliesStillDecode() throws {

@@ -54,7 +54,8 @@ fn a_days_figures_follow_the_worker_definitions() {
         ),
     );
 
-    let days = &coordinator_session(&report, SESSION_A).coordinator_days;
+    let session = coordinator_session(&report, SESSION_A);
+    let days = &session.coordinator_days;
     assert_eq!(days.len(), 2);
     assert_eq!(days[0].day_start_epoch_s, day0);
     assert_eq!(
@@ -72,6 +73,18 @@ fn a_days_figures_follow_the_worker_definitions() {
     );
     assert_eq!(days[1].compactions, Some(0), "a measured zero stays zero");
     assert_eq!(days[1].inbound_turns, Some(5));
+
+    let session_ctx = session
+        .coordinator_context
+        .as_ref()
+        .expect("coordinator session carries per-session context summary");
+    assert_eq!(
+        session_ctx.peak_context_tokens, None,
+        "an unknown call on day 2 leaves the session peak unknown rather than reporting day 1's peak"
+    );
+    assert_eq!(session_ctx.compactions, Some(2));
+    assert_eq!(session_ctx.inbound_turns, Some(7));
+    assert_eq!(session_ctx.sessions, 1);
 }
 
 #[test]

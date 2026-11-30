@@ -1297,6 +1297,12 @@ fn upsert_facts_snapshot(
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let has_missing_fact = bucket_facts.iter().any(|f| f.source_missing);
+            let mut compactions_unknown = bucket_facts
+                .iter()
+                .any(|f| f.rounds.unwrap_or(0) > 0 && f.compactions.is_none());
+            let mut inbound_turns_unknown = bucket_facts
+                .iter()
+                .any(|f| f.rounds.unwrap_or(0) > 0 && f.inbound_turns.is_none());
             let mut summed: Option<CoordinatorUsageSlice> = None;
             for fact in bucket_facts {
                 let slice = fact.into_slice(&snapshot.session_id, &meta, &effective_status);
@@ -1311,7 +1317,18 @@ fn upsert_facts_snapshot(
                 .copied();
             let has_legacy_floor = legacy_floor.is_some();
             if let Some(old) = legacy_floor {
+                if old.rounds.unwrap_or(0) > 0 {
+                    if old.compactions.is_none() {
+                        compactions_unknown = true;
+                    }
+                    if old.inbound_turns.is_none() {
+                        inbound_turns_unknown = true;
+                    }
+                }
                 if let Some(total) = summed.as_mut() {
+                    if old.rounds.unwrap_or(0) > 0 && old.peak_context_tokens.is_none() {
+                        total.context_unknown = true;
+                    }
                     retain_counts(total, old);
                 } else {
                     let mut slice = old.clone();
@@ -1322,7 +1339,7 @@ fn upsert_facts_snapshot(
                 }
             }
             if let Some(mut slice) = summed {
-                finish_context(&mut slice);
+                finish_context(&mut slice, compactions_unknown, inbound_turns_unknown);
                 slice.usage_unavailable = if has_legacy_floor {
                     Some(LEGACY_FLOOR_GAP.to_owned())
                 } else if let Some(gap) = &snapshot.capture_gap {
@@ -1555,12 +1572,21 @@ fn sum_fact(total: &mut CoordinatorUsageSlice, fact: &CoordinatorUsageSlice) {
     };
 }
 
-/// Settles a summed slice's context figure once every fact is in: a single call
-/// whose prompt size is unknown leaves the peak unknown, because the unseen
-/// call could be the largest. The marker is fact-level and is not stored.
-fn finish_context(slice: &mut CoordinatorUsageSlice) {
+/// Settles a summed slice's context figures once every fact is in: a single
+/// call whose prompt size is unknown leaves the peak unknown, because the
+/// unseen call could be the largest; a single call fact that predates event
+/// counting (NULL compactions or inbound turns) leaves the corresponding
+/// bucket count unknown rather than reporting a partial sum. The marker is
+/// fact-level and is not stored.
+fn finish_context(slice: &mut CoordinatorUsageSlice, compactions_unknown: bool, inbound_turns_unknown: bool) {
     if slice.context_unknown {
         slice.peak_context_tokens = None;
+    }
+    if compactions_unknown {
+        slice.compactions = None;
+    }
+    if inbound_turns_unknown {
+        slice.inbound_turns = None;
     }
     slice.context_unknown = false;
 }
@@ -2238,6 +2264,61 @@ mod tests {
         );
         assert_eq!(runs[0].compactions, None);
         assert_eq!(runs[0].inbound_turns, None);
+        drop(dir);
+    }
+
+    #[test]
+    fn kept_legacy_fact_in_same_bucket_keeps_peak_compactions_and_inbound_unknown() {
+        let (dir, db) = open_db();
+        let path = db.path().to_path_buf();
+        db.upsert_coordinator_session_usage(&facts_snapshot(
+            vec![("message:legacy", call_fact(3_600, Some(100), 10))],
+            None,
+        ))
+        .unwrap();
+        {
+            let conn = db.connect().unwrap();
+            conn.execute_batch(&format!(
+                "UPDATE coordinator_usage_facts
+                    SET peak_context_tokens = NULL, context_unknown = 0, compactions = NULL, inbound_turns = NULL;
+                 UPDATE coordinator_usage_slices
+                    SET peak_context_tokens = NULL, compactions = NULL, inbound_turns = NULL;
+                 DELETE FROM schema_migrations WHERE id = '{CONTEXT_EVENTS_MIGRATION_ID}';"
+            ))
+            .unwrap();
+        }
+        drop(db);
+        let upgraded = WorkDb::open(path).unwrap();
+        // A later incremental snapshot adds a newly scanned call and event fact
+        // in the same hour bucket while the legacy fact is missing from the
+        // reread and kept. Its unknown state must not be overwritten by the new
+        // facts' known values.
+        let mut event = call_fact(3_600, None, 20);
+        event.rounds = None;
+        event.peak_context_tokens = None;
+        event.context_unknown = false;
+        event.compactions = Some(1);
+        event.inbound_turns = Some(2);
+        upgraded
+            .upsert_coordinator_session_usage(&facts_snapshot(
+                vec![("message:new", call_fact(3_600, Some(50_000), 15)), ("event:c1", event)],
+                None,
+            ))
+            .unwrap();
+        let runs = coordinator_runs(&upgraded);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0].peak_context_tokens, None,
+            "a kept legacy fact with unknown prompt size keeps the bucket peak unknown"
+        );
+        assert_eq!(
+            runs[0].compactions, None,
+            "a kept legacy fact predating event counts keeps bucket compactions unknown"
+        );
+        assert_eq!(
+            runs[0].inbound_turns, None,
+            "a kept legacy fact predating event counts keeps bucket inbound turns unknown"
+        );
         drop(dir);
     }
 }

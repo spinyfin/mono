@@ -644,6 +644,11 @@ fn execution_nodes(runs: &[&RunFacts<'_>]) -> Vec<ExecutionUsageNode> {
                 } else {
                     Vec::new()
                 })
+                .maybe_coordinator_context(
+                    (rec.execution_kind == COORDINATOR_USAGE_KIND)
+                        .then(|| coordinator_context(&members))
+                        .flatten(),
+                )
                 .maybe_driver(first.driver.map(str::to_owned))
                 .maybe_effort_launched(rec.execution_effort.clone())
                 .maybe_finished_at_epoch_s(rec.execution_finished_at_epoch_s)

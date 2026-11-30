@@ -723,6 +723,12 @@ pub struct ExecutionUsageNode {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
     pub coordinator_days: Vec<CoordinatorDayUsage>,
+    /// Peak context, compactions and inbound-message turns for this coordinator
+    /// session, folded over all of its slices in the window (`None` per figure
+    /// when any contributing slice lacks it). `None` for non-coordinator
+    /// executions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_context: Option<CoordinatorContextSummary>,
 }
 
 /// The context shape of one coordinator session on one UTC day, reduced from
