@@ -608,6 +608,44 @@ fn not_review_ready_review_actions_stay_needs_attention() {
     assert_eq!(section(&f), Section::NeedsAttention);
 }
 
+/// Kanban Ready still includes deferred-conflict PRs; Navigator Ready does
+/// not. A Review or Merge attention must not pull the card into Ready or
+/// Needs attention — GitHub still reports CONFLICTING.
+#[test]
+fn review_ready_merge_conflict_stays_backlog_without_review_or_merge() {
+    for conflict in [
+        Conflict::Detected,
+        Conflict::Deferred {
+            blocker: "sibling".into(),
+        },
+    ] {
+        for kind in [HumanAction::Review, HumanAction::Merge] {
+            let mut f = family();
+            let mut p = ready_pr();
+            p.health.conflict = conflict.clone();
+            f.pr = Some(p);
+            f.root.attentions = vec![attention(kind)];
+            assert_eq!(section(&f), Section::Backlog, "{conflict:?} {kind:?}");
+            assert!(projection(&f).actions.is_empty(), "no {kind:?} action on {conflict:?}");
+            match &conflict {
+                Conflict::Deferred { blocker } => assert_eq!(
+                    reason(&f),
+                    Reason::Waiting(Wait::DeferredConflict {
+                        blocker: blocker.clone()
+                    })
+                ),
+                Conflict::Detected => assert_eq!(reason(&f), Reason::Waiting(Wait::WaitingReview)),
+                Conflict::None => unreachable!(),
+            }
+        }
+        let mut f = family();
+        let mut p = ready_pr();
+        p.health.conflict = conflict.clone();
+        f.pr = Some(p);
+        assert_eq!(section(&f), Section::Backlog, "{conflict:?} without attention");
+    }
+}
+
 #[test]
 fn automatic_review_holds_suppress_stale_review_actions_but_keep_questions() {
     for ai_review in [

@@ -269,6 +269,8 @@ pub struct PullRequest {
     /// Copied from the Review column's Ready section (`classify_review_section`
     /// → `ReviewSection::Ready`). The adapter shares that fact; this crate does
     /// not re-derive CI, mergeability, AI-review or in-flight revision.
+    /// `ready_for_owner` still refuses a Deferred or Detected conflict: kanban
+    /// Ready includes deferred-conflict PRs and Navigator Ready does not.
     pub review_ready: bool,
 }
 
@@ -401,12 +403,15 @@ pub fn classify(family: &Family) -> Option<Projection> {
     for member in &members {
         for attention in &member.attentions {
             if matches!(attention.state, AttentionState::Open | AttentionState::PartlyAnswered) {
-                // Review controls cannot override ongoing automatic work or a merge.
-                // A Review-column Ready card is already past those holds: keep
-                // the review/merge action so the owner can act from Ready.
+                // Review controls cannot override ongoing automatic work, a
+                // merge, or a merge conflict. Kanban Ready still includes
+                // deferred-conflict PRs; Navigator Ready does not, and a
+                // Review/Merge action must not pull those cards into Needs
+                // attention.
                 if matches!(attention.kind, HumanAction::Review | HumanAction::Merge)
                     && (progressing.is_some()
                         || evidence.is_some()
+                        || merge_conflict(family)
                         || (!review_ready(family) && review_pending(family)))
                 {
                     continue;
@@ -523,12 +528,22 @@ fn review_ready(family: &Family) -> bool {
     family.pr.as_ref().is_some_and(|pr| pr.review_ready)
 }
 
-/// The Review column's Ready fact, minus open questions, input waits and
-/// interventions: those stay in Needs attention even when the PR itself is
-/// mergeable. CI, conflicts, in-flight revisions and AI review are already
-/// inside `review_ready`.
+fn merge_conflict(family: &Family) -> bool {
+    family
+        .pr
+        .as_ref()
+        .is_some_and(|pr| matches!(pr.health.conflict, Conflict::Deferred { .. } | Conflict::Detected))
+}
+
+/// Navigator Ready is the Review column's Ready fact, minus open questions,
+/// input waits, interventions, and merge conflicts (Deferred or Detected).
+/// Kanban Ready still admits a deferred-conflict PR so merge-intent settle
+/// can keep a standing request; Navigator Ready does not — GitHub still
+/// reports CONFLICTING, so the card stays Backlog. CI, in-flight revisions
+/// and AI review are already inside `review_ready`.
 fn ready_for_owner(family: &Family, human: &[(HumanAction, Timestamp, Action)]) -> bool {
     review_ready(family)
+        && !merge_conflict(family)
         && !human.iter().any(|(kind, _, _)| {
             matches!(
                 kind,

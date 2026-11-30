@@ -652,13 +652,16 @@ fn intervention_reason(reason: Option<&str>) -> Option<&'static str> {
 }
 
 /// A human review or merge decision on the root's PR, offered only when the
-/// Review column would put the card in Ready (`classify_review_section`).
-/// That fact already requires an open PR, green required checks, no conflict,
-/// no block and no revision that can still change it. The classifier further
-/// withholds it while automatic review, repair or a merge is in flight, except
-/// on a Ready card where the owner can act now.
+/// Review column would put the card in Ready (`classify_review_section`) and
+/// the PR has no merge conflict. Kanban Ready includes deferred-conflict PRs
+/// (GitHub still reports CONFLICTING) so merge-intent settle can keep a
+/// standing request; Navigator Ready does not. Those cards stay Backlog with
+/// `DeferredConflict` and must not grow a Review or Merge action.
 fn review_attention(root: &Task) -> Option<nav::Attention> {
     if root.review_section != Some(ReviewSection::Ready) {
+        return None;
+    }
+    if root.conflict_resolution_deferred || root.pr_mergeable_state.as_deref() == Some("conflicting") {
         return None;
     }
     let (kind, label) = if root.review_required_state.as_deref() == Some("approved") {
@@ -860,6 +863,7 @@ fn pull_request(
             _ => nav::MergeFlow::None,
         },
         // Share the Review column's Ready fact; do not re-derive it here.
+        // Navigator Ready still refuses a conflict in `ready_for_owner`.
         review_ready: root.review_section == Some(ReviewSection::Ready),
     })
 }

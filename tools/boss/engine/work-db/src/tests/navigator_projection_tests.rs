@@ -1032,6 +1032,93 @@ fn navigator_ready_shares_the_kanban_ready_predicate() {
     assert_eq!(row(&model, &ready).section, NavigatorSection::Ready);
 }
 
+/// Kanban Ready includes a deferred-conflict PR that is otherwise reviewable
+/// (merge-intent settle keeps the standing request). Navigator Ready does
+/// not: GitHub still reports CONFLICTING, so the card stays Backlog with
+/// `DeferredConflict` and no Review or Merge action.
+#[test]
+fn deferred_conflict_on_a_reviewed_clean_head_is_kanban_ready_and_navigator_backlog() {
+    let db = WorkDb::open(temp_db_path("navigator-deferred-conflict-ready")).unwrap();
+    let product = make_revision_product(&db, "navigator-deferred-conflict-ready");
+    let review = in_review_named(
+        &db,
+        &product,
+        "deferred-review",
+        "https://github.com/spinyfin/mono/pull/21",
+    );
+    let merge = in_review_named(
+        &db,
+        &product,
+        "deferred-merge",
+        "https://github.com/spinyfin/mono/pull/22",
+    );
+    reviewed_clean_pr(&db, &review);
+    reviewed_clean_pr(&db, &merge);
+    for id in [&review, &merge] {
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_mergeable_state = 'conflicting' WHERE id = ?1",
+                [id],
+            )
+            .unwrap();
+    }
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET review_required_state = 'approved' WHERE id = ?1",
+            [&merge],
+        )
+        .unwrap();
+    for (id, pr_url, number) in [
+        (&review, "https://github.com/spinyfin/mono/pull/21", 21),
+        (&merge, "https://github.com/spinyfin/mono/pull/22", 22),
+    ] {
+        db.record_conflict_deferral(
+            ConflictResolutionInsertInput::builder()
+                .product_id(&product)
+                .work_item_id(id)
+                .pr_url(pr_url)
+                .pr_number(number)
+                .head_branch("feature")
+                .base_branch("main")
+                .base_sha_at_trigger("base-1")
+                .head_sha_before(HEAD)
+                .build(),
+        )
+        .unwrap();
+    }
+
+    let mut model = None;
+    step(&db, &product, &mut model);
+
+    for id in [&review, &merge] {
+        assert_eq!(
+            card(&model, id).review_section,
+            Some(ReviewSection::Ready),
+            "{id} stays kanban Ready so merge-intent settle can keep the request"
+        );
+        assert!(card(&model, id).conflict_resolution_deferred, "{id}");
+        assert_eq!(
+            card(&model, id).pr_mergeable_state.as_deref(),
+            Some("conflicting"),
+            "{id}"
+        );
+        assert_eq!(row(&model, id).section, NavigatorSection::Backlog, "{id}");
+        assert_eq!(
+            waiting(&model, id),
+            NavigatorWait::DeferredConflict { blocker: None },
+            "{id}"
+        );
+        assert!(
+            actions(&model, id)
+                .iter()
+                .all(|(kind, _)| !matches!(kind, NavigatorHumanAction::Review | NavigatorHumanAction::Merge)),
+            "{id} must not offer Review or Merge while GitHub reports CONFLICTING"
+        );
+    }
+}
+
 fn skip_head(db: &WorkDb, root: &str, sha: &str, outcome: &'static str) {
     let execution = db
         .create_execution(
