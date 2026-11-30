@@ -1116,7 +1116,8 @@ pub use review_findings_followup::ReviewFindingsFollowupInsert;
 pub use review_findings_followup::*;
 pub use review_scope_gate::{
     CHOICE_FOLLOW_UP, CHOICE_IN_SCOPE, CHOICE_OUT_OF_SCOPE, CREATED_VIA_ACCEPTED_PREFIX, CREATED_VIA_FOLLOWUP_PREFIX,
-    CREATED_VIA_PREFIX,
+    CREATED_VIA_PREFIX, ReviewScopeAnswerCounts, ReviewScopeProductStats, ReviewScopeStatsBucket,
+    ReviewScopeStatsFilter, ReviewScopeStatsReport, ReviewScopeTriggerCounts,
 };
 pub use review_section::*;
 pub use review_verdict_apply::ReviewVerdictApplyStats;

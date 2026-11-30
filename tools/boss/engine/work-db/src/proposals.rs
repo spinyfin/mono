@@ -1179,7 +1179,9 @@ pub(super) fn choice_block(question: &OperatorQuestionView, choice: &str, timest
 The operator recorded this choice on the kanban. Proceed with the chosen option. It decides exactly the question above and nothing broader: it does not authorize bypassing any check or exceeding any limit.\n",
         question.text,
         match &question.answer_type {
-            OperatorAnswerType::MultipleChoice { choices, .. } => choices.join(" / "),
+            OperatorAnswerType::MultipleChoice { choices, .. } | OperatorAnswerType::PerItemChoice { choices, .. } => {
+                choices.join(" / ")
+            }
             _ => String::new(),
         },
         question.explanation,

@@ -18,7 +18,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use boss_engine::pr_review::SupervisorVerdict;
-use boss_engine::work::{ReviewVerdict, is_informative_gate_outcome};
+use boss_engine::work::{ReviewScopeStatsFilter, ReviewVerdict, is_informative_gate_outcome};
 use boss_protocol::{FrontendEvent, FrontendRequest, ReviewBatch, ReviewBatchMember, ReviewVerdictProposalPayload};
 use clap::Subcommand;
 
@@ -90,6 +90,25 @@ pub(crate) enum ReviewAction {
         /// Maximum number of batches to return.
         #[arg(long, default_value_t = 25)]
         limit: u32,
+        /// Override the Boss state-root directory.
+        #[arg(long)]
+        state_root: Option<PathBuf>,
+    },
+    /// Report durable scope-gate decision metrics per product and time window:
+    /// trigger counts (A–D), decisions raised, answer breakdown (including
+    /// unanswered), and median time to answer.
+    Stats {
+        /// Optional product id or slug filter.
+        #[arg(long)]
+        product: Option<String>,
+        /// Inclusive start of the time window: relative duration (`7d`, `24h`,
+        /// `30m`) or Unix epoch seconds.
+        #[arg(long)]
+        since: Option<String>,
+        /// Inclusive end of the time window: relative duration or Unix epoch
+        /// seconds.
+        #[arg(long)]
+        until: Option<String>,
         /// Override the Boss state-root directory.
         #[arg(long)]
         state_root: Option<PathBuf>,
@@ -357,6 +376,117 @@ pub(crate) fn review_live_batches(json: bool, state_root: Option<PathBuf>, limit
     for (batch, members, verdict) in &rendered {
         print_batch(batch, members, verdict, Some(batch.cycle_root_id.as_str()));
     }
+    Ok(())
+}
+
+fn parse_window_bound(flag: &str, raw: &str, now_secs: i64) -> Result<i64> {
+    let trimmed = raw.trim();
+    if let Ok(epoch) = trimmed.parse::<i64>() {
+        return Ok(epoch);
+    }
+    let duration_ms = crate::dispatch_stats::parse_duration_ms(flag, trimmed)?;
+    let duration_secs = i64::try_from(duration_ms / 1_000).context("duration out of range")?;
+    Ok(now_secs.saturating_sub(duration_secs))
+}
+
+fn format_median(secs: Option<i64>) -> String {
+    match secs {
+        None => "-".to_owned(),
+        Some(s) if s < 60 => format!("{s}s"),
+        Some(s) if s < 3600 => format!("{}m{}s", s / 60, s % 60),
+        Some(s) => format!("{}h{}m", s / 3600, (s % 3600) / 60),
+    }
+}
+
+/// `bossctl review stats` — see [`ReviewAction::Stats`].
+pub(crate) fn review_stats(
+    json: bool,
+    state_root: Option<PathBuf>,
+    product: Option<String>,
+    since: Option<String>,
+    until: Option<String>,
+) -> Result<()> {
+    let now_secs = i64::try_from(super::now_epoch_ms() / 1_000).unwrap_or(i64::MAX);
+    let since_epoch_s = since
+        .as_deref()
+        .map(|raw| parse_window_bound("--since", raw, now_secs))
+        .transpose()?;
+    let until_epoch_s = until
+        .as_deref()
+        .map(|raw| parse_window_bound("--until", raw, now_secs))
+        .transpose()?;
+    if let (Some(s), Some(u)) = (since_epoch_s, until_epoch_s)
+        && s > u
+    {
+        bail!("--since ({s}) must not be after --until ({u})");
+    }
+    let db = super::open_state_db_read_only(state_root)?;
+    let report = db
+        .review_scope_stats(&ReviewScopeStatsFilter {
+            product,
+            since_epoch_s,
+            until_epoch_s,
+        })
+        .context("reading review scope-gate stats")?;
+
+    if json {
+        println!("{}", serde_json::to_string(&report)?);
+        return Ok(());
+    }
+
+    if report.products.is_empty() {
+        println!("no review scope-gate decisions recorded in window");
+        return Ok(());
+    }
+    println!(
+        "{:<24} {:>9} {:>8} {:>3} {:>3} {:>3} {:>3} {:>8} {:>7} {:>9} {:>10} {:>10}",
+        "product",
+        "decisions",
+        "findings",
+        "A",
+        "B",
+        "C",
+        "D",
+        "in_scope",
+        "dropped",
+        "follow_up",
+        "unanswered",
+        "median_tta"
+    );
+    for row in &report.products {
+        let s = &row.stats;
+        println!(
+            "{:<24} {:>9} {:>8} {:>3} {:>3} {:>3} {:>3} {:>8} {:>7} {:>9} {:>10} {:>10}",
+            row.product_slug,
+            s.decisions_raised,
+            s.findings_held,
+            s.by_trigger.a,
+            s.by_trigger.b,
+            s.by_trigger.c,
+            s.by_trigger.d,
+            s.by_answer.in_scope,
+            s.by_answer.dropped,
+            s.by_answer.follow_up,
+            s.by_answer.unanswered,
+            format_median(s.median_time_to_answer_secs),
+        );
+    }
+    let t = &report.totals;
+    println!(
+        "{:<24} {:>9} {:>8} {:>3} {:>3} {:>3} {:>3} {:>8} {:>7} {:>9} {:>10} {:>10}",
+        "TOTAL",
+        t.decisions_raised,
+        t.findings_held,
+        t.by_trigger.a,
+        t.by_trigger.b,
+        t.by_trigger.c,
+        t.by_trigger.d,
+        t.by_answer.in_scope,
+        t.by_answer.dropped,
+        t.by_answer.follow_up,
+        t.by_answer.unanswered,
+        format_median(t.median_time_to_answer_secs),
+    );
     Ok(())
 }
 

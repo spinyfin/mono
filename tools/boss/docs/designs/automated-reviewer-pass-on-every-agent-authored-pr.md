@@ -400,12 +400,19 @@ fixing it would (A) change stored data that already existed before the PR,
 missing tests, docs, and refactors inside code the PR itself adds or
 changes are never scope-expanding. Ordinary findings still mint the
 revision above. Scope-expanding findings are omitted from that revision
-and raised together as one Needs Attention multiple-choice card for the
-round (in scope / out of scope / separate follow-up). An unanswered card
-does not block the rest of the revision or the PR. A finding the repo
-owner marked out of scope is not re-raised on later rounds of the same
-PR; later reviewers see it as dropped-scope context. The decision and
-its outcome are appended to the producing work item's description.
+and raised together as one Needs Attention per-item choice card for the
+round, with independent options per finding (in scope / out of scope /
+separate follow-up). An unanswered card does not block the rest of the
+revision or the PR. Findings the repo owner marked out of scope or routed
+to separate work are not re-raised on later rounds of the same PR (keyed
+by `(file, title)` and never suppressing ordinary `scope_expanding = false`
+findings); later reviewers see prior scope decisions (dropped, follow-up,
+and pending in-scope) as brief context. Each held finding is also stored
+durably in `pr_review_scope_decisions` (work item, PR, round, finding id,
+severity, triggers A–D, answer, raised/answered timestamps) and queried
+via `bossctl review stats [--product <slug-or-id>] [--since <window>]
+[--until <window>] [--json]`. The decision and its outcome are appended
+to the producing work item's description.
 
 _Divergence:_ the plan had the revision "explicitly inherit" the parent's
 `pr_url` as T955 belt-and-suspenders. As built, revision rows carry

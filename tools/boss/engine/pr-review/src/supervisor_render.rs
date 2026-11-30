@@ -252,11 +252,30 @@ pub fn render_supervisor_initial_prompt(
             `scope_expanding: true` with `scope_reason: \"A+C\"` — do not \
             treat it as an ordinary must-fix.\n\
             \n\
+            Example (B): a PR updates an in-memory retry helper and never \
+            touches the database or external integrations, but a finding asks \
+            to persist retry history in a new database column or emit a Slack \
+            webhook notification. That adds a new persisted surface or \
+            integration the PR did not introduce: mark it \
+            `scope_expanding: true` with `scope_reason: \"B\"`. By contrast, \
+            if the PR itself introduced that table, column, or webhook, a bug \
+            or missing index on it is inside the PR's own scope and is NOT \
+            scope-expanding.\n\
+            \n\
+            Example (D): a 200-line PR has a size threshold of \
+            `max(300, 25% of 200 = 50) = 300` changed lines, and a finding \
+            asks for a ~450-line refactor of an adjacent subsystem; or a \
+            2,000-line PR has a threshold of \
+            `max(300, 25% of 2,000 = 500) = 500` changed lines, and a finding \
+            requires a ~650-line redesign. Both exceed the threshold: mark \
+            them `scope_expanding: true` with `scope_reason: \"D\"`.\n\
+            \n\
             The engine files ordinary findings as a revision and holds \
             scope-expanding findings for a human decision. Do not set \
             `scope_expanding` as a way to punt a real bug in the PR's own \
-            code. If this brief lists dropped scope findings, do not \
-            re-raise them.\n\
+            code. If this brief lists prior scope decisions (dropped or \
+            routed to separate work), do not re-raise them, including \
+            rephrasings.\n\
          \n\
          {verdict_submission_block}\
          \n\
@@ -434,6 +453,11 @@ mod tests {
         assert!(prompt.contains("Example (A+C)"));
         assert!(prompt.contains("FencingTimeLive repechage-parser"));
         assert!(prompt.contains("scope_reason: \"A+C\""));
+        assert!(prompt.contains("Example (B)"));
+        assert!(prompt.contains("scope_reason: \"B\""));
+        assert!(prompt.contains("Example (D)"));
+        assert!(prompt.contains("max(300, 25% of 2,000 = 500) = 500"));
+        assert!(prompt.contains("scope_reason: \"D\""));
         assert!(!prompt.contains("grok"));
         assert!(!prompt.contains("did not report"));
 

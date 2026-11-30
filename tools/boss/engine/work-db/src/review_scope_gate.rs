@@ -2,15 +2,19 @@
 //!
 //! Ordinary findings still mint a revision. Findings the supervisor marked
 //! `scope_expanding` are held on a child decision chore with a Needs Attention
-//! card so a human can add them to a revision, drop them, or file follow-up
-//! work. An unanswered card does not block the rest of the revision or the PR.
+//! card so a human can choose per finding: add to a revision, drop, or file
+//! follow-up work. An unanswered card does not block the rest of the revision
+//! or the PR.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::*;
 use boss_pr_review::{ConsolidatedFinding, DroppedScopeFinding, ReviewOrigin};
 use boss_protocol::{
-    CreateRevisionInput, ExecutionStatus, OperatorAnswer, OperatorAnswerType, OperatorChoiceOption, OperatorQuestion,
+    CreateRevisionInput, ExecutionStatus, OperatorAnswerType, OperatorChoiceItem, OperatorQuestion,
     OperatorQuestionView, ReasoningMode,
 };
+use serde::Serialize;
 
 /// `created_via` prefix for the child decision chore. Exact
 /// `pr_review:<proposal_id>` lookups for ordinary remediations do not match.
@@ -24,13 +28,105 @@ pub const CHOICE_IN_SCOPE: &str = "In scope: add to a revision";
 pub const CHOICE_OUT_OF_SCOPE: &str = "Out of scope: drop";
 pub const CHOICE_FOLLOW_UP: &str = "Separate work: propose a follow-up";
 
+const ANSWER_UNANSWERED: &str = "unanswered";
+const ANSWER_IN_SCOPE: &str = "in_scope";
+const ANSWER_DROPPED: &str = "dropped";
+const ANSWER_FOLLOW_UP: &str = "follow_up";
+
 const FINDINGS_JSON_MARKER: &str = "FINDINGS_JSON:\n";
-const QUESTION_TEXT: &str = "Review findings would expand this PR's scope. How should they be handled?";
+const QUESTION_TEXT: &str = "Review findings would expand this PR's scope. Choose how to handle each finding:";
+
+const MIGRATE_REVIEW_SCOPE_DECISIONS_SQL: &str = "
+CREATE TABLE IF NOT EXISTS pr_review_scope_decisions (
+    id TEXT PRIMARY KEY,
+    product_id TEXT NOT NULL,
+    work_item_id TEXT NOT NULL,
+    decision_task_id TEXT NOT NULL,
+    proposal_id TEXT NOT NULL,
+    pr_number INTEGER NOT NULL,
+    review_round INTEGER NOT NULL,
+    finding_id TEXT NOT NULL,
+    finding_file TEXT NOT NULL,
+    finding_title TEXT NOT NULL,
+    finding_key TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    scope_reason TEXT NOT NULL,
+    trigger_a INTEGER NOT NULL DEFAULT 0,
+    trigger_b INTEGER NOT NULL DEFAULT 0,
+    trigger_c INTEGER NOT NULL DEFAULT 0,
+    trigger_d INTEGER NOT NULL DEFAULT 0,
+    answer TEXT NOT NULL DEFAULT 'unanswered',
+    raised_at INTEGER NOT NULL,
+    answered_at INTEGER,
+    UNIQUE(proposal_id, finding_id)
+);
+CREATE INDEX IF NOT EXISTS idx_pr_review_scope_decisions_cycle
+    ON pr_review_scope_decisions (work_item_id, answer);
+CREATE INDEX IF NOT EXISTS idx_pr_review_scope_decisions_stats
+    ON pr_review_scope_decisions (product_id, raised_at);
+";
+
+pub(crate) fn migrate_review_scope_decisions(conn: &Connection) -> Result<()> {
+    conn.execute_batch(MIGRATE_REVIEW_SCOPE_DECISIONS_SQL)?;
+    Ok(())
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct PartitionedFindings {
     pub ordinary: Vec<ConsolidatedFinding>,
     pub scoped: Vec<ConsolidatedFinding>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ReviewScopeStatsFilter {
+    /// Optional product id or slug filter.
+    pub product: Option<String>,
+    /// Inclusive lower bound on `raised_at` (Unix epoch seconds).
+    pub since_epoch_s: Option<i64>,
+    /// Inclusive upper bound on `raised_at` (Unix epoch seconds).
+    pub until_epoch_s: Option<i64>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ReviewScopeTriggerCounts {
+    pub a: u64,
+    pub b: u64,
+    pub c: u64,
+    pub d: u64,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ReviewScopeAnswerCounts {
+    pub in_scope: u64,
+    pub dropped: u64,
+    pub follow_up: u64,
+    pub unanswered: u64,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub struct ReviewScopeStatsBucket {
+    pub decisions_raised: u64,
+    pub findings_held: u64,
+    pub by_trigger: ReviewScopeTriggerCounts,
+    pub by_answer: ReviewScopeAnswerCounts,
+    pub median_time_to_answer_secs: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReviewScopeProductStats {
+    pub product_id: String,
+    pub product_name: String,
+    pub product_slug: String,
+    #[serde(flatten)]
+    pub stats: ReviewScopeStatsBucket,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReviewScopeStatsReport {
+    pub since_epoch_s: Option<i64>,
+    pub until_epoch_s: Option<i64>,
+    pub products: Vec<ReviewScopeProductStats>,
+    pub totals: ReviewScopeStatsBucket,
 }
 
 pub(crate) fn created_via_for_decision(cycle_root_id: &str, proposal_id: &str) -> String {
@@ -49,54 +145,89 @@ pub(crate) fn normalize_title(title: &str) -> String {
         .to_ascii_lowercase()
 }
 
-pub(crate) fn titles_match(left: &str, right: &str) -> bool {
-    normalize_title(left) == normalize_title(right)
+pub(crate) fn normalize_file(file: &str) -> String {
+    file.trim().trim_start_matches("./").to_ascii_lowercase()
 }
 
-pub(crate) fn partition_findings(findings: &[ConsolidatedFinding], dropped_titles: &[String]) -> PartitionedFindings {
+/// Stable suppression key combining normalized file path and normalized title.
+pub(crate) fn finding_identity_key(file: &str, title: &str) -> String {
+    format!("{}\0{}", normalize_file(file), normalize_title(title))
+}
+
+/// Partition consolidated findings into ordinary must-fix items and held
+/// scope-expanding items.
+///
+/// Ordinary (`scope_expanding == false`) findings are NEVER suppressed by prior
+/// scope decisions. Only `scope_expanding == true` findings whose stable
+/// `(file, title)` identity was already dropped or routed to separate work are
+/// omitted.
+pub(crate) fn partition_findings(
+    findings: &[ConsolidatedFinding],
+    suppressed_keys: &HashSet<String>,
+) -> PartitionedFindings {
     let mut ordinary = Vec::new();
     let mut scoped = Vec::new();
     for finding in findings {
-        if dropped_titles.iter().any(|title| titles_match(title, &finding.title)) {
+        if !finding.scope_expanding {
+            ordinary.push(finding.clone());
             continue;
         }
-        if finding.scope_expanding {
-            scoped.push(finding.clone());
-        } else {
-            ordinary.push(finding.clone());
+        if suppressed_keys.contains(&finding_identity_key(&finding.file, &finding.title)) {
+            continue;
         }
+        scoped.push(finding.clone());
     }
     PartitionedFindings { ordinary, scoped }
 }
 
-fn parse_finding_line(line: &str) -> Option<(String, String, String)> {
-    let (id, rest) = line.trim().split_once(" [")?;
-    let (reason, title) = rest.split_once("] ")?;
-    if id.is_empty() || title.trim().is_empty() {
-        return None;
-    }
-    if !boss_pr_review::scope_reason_is_well_formed(reason) {
-        return None;
-    }
-    Some((id.to_owned(), reason.to_owned(), title.trim().to_owned()))
+fn canonical_finding_ids(findings: &[ConsolidatedFinding]) -> Vec<String> {
+    let mut used = HashSet::new();
+    findings
+        .iter()
+        .enumerate()
+        .map(|(index, finding)| {
+            let base = finding
+                .id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty() && !id.contains(['\n', '\r']))
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("F{}", index + 1));
+            if used.insert(base.clone()) {
+                base
+            } else {
+                let mut suffix = 2usize;
+                loop {
+                    let candidate = format!("{base}-{suffix}");
+                    if used.insert(candidate.clone()) {
+                        break candidate;
+                    }
+                    suffix += 1;
+                }
+            }
+        })
+        .collect()
 }
 
-fn finding_line(finding: &ConsolidatedFinding) -> String {
-    let id = finding.id.as_deref().unwrap_or("finding");
+fn finding_line_with_id(id: &str, finding: &ConsolidatedFinding) -> String {
     let reason = finding.scope_reason.as_deref().unwrap_or("A");
-    format!("{id} [{reason}] {}", finding.title)
+    if finding.file.trim().is_empty() {
+        format!("{id} [{reason}] {}", finding.title)
+    } else {
+        format!("{id} [{reason}] ({}) {}", finding.file.trim(), finding.title)
+    }
 }
 
-fn question_explanation(findings: &[ConsolidatedFinding]) -> String {
+fn question_explanation(findings: &[ConsolidatedFinding], ids: &[String]) -> String {
     let mut lines = vec![
         "These review findings would expand the PR's scope. They were left out of the revision. \
-         Choose one action for all listed findings. An unanswered decision does not block the rest \
+         Choose an action for each finding below. An unanswered decision does not block the rest \
          of the revision or the PR."
             .to_owned(),
         String::new(),
     ];
-    for finding in findings {
-        lines.push(finding_line(finding));
+    for (id, finding) in ids.iter().zip(findings) {
+        lines.push(finding_line_with_id(id, finding));
     }
     lines.join("\n")
 }
@@ -121,12 +252,58 @@ fn parse_cycle_root_from_created_via(created_via: &str) -> Option<&str> {
     rest.rsplit_once(':').map(|(cycle_root_id, _)| cycle_root_id)
 }
 
-fn scope_answer_type() -> OperatorAnswerType {
-    OperatorAnswerType::multiple_choice(vec![
-        OperatorChoiceOption::resume(CHOICE_IN_SCOPE),
-        OperatorChoiceOption::resume(CHOICE_OUT_OF_SCOPE),
-        OperatorChoiceOption::resume(CHOICE_FOLLOW_UP),
-    ])
+fn scope_answer_type(findings: &[ConsolidatedFinding], ids: &[String]) -> OperatorAnswerType {
+    let items = ids
+        .iter()
+        .zip(findings)
+        .map(|(id, finding)| OperatorChoiceItem {
+            id: id.clone(),
+            label: finding_line_with_id(id, finding),
+        })
+        .collect();
+    OperatorAnswerType::PerItemChoice {
+        items,
+        choices: vec![
+            CHOICE_IN_SCOPE.to_owned(),
+            CHOICE_OUT_OF_SCOPE.to_owned(),
+            CHOICE_FOLLOW_UP.to_owned(),
+        ],
+    }
+}
+
+fn trigger_flags(scope_reason: &str) -> (i64, i64, i64, i64) {
+    let mut a = 0;
+    let mut b = 0;
+    let mut c = 0;
+    let mut d = 0;
+    for part in scope_reason.split('+') {
+        match part.trim() {
+            "A" => a = 1,
+            "B" => b = 1,
+            "C" => c = 1,
+            "D" => d = 1,
+            _ => {}
+        }
+    }
+    (a, b, c, d)
+}
+
+fn answer_code_for_choice(choice: &str) -> Result<&'static str> {
+    match choice {
+        CHOICE_IN_SCOPE => Ok(ANSWER_IN_SCOPE),
+        CHOICE_OUT_OF_SCOPE => Ok(ANSWER_DROPPED),
+        CHOICE_FOLLOW_UP => Ok(ANSWER_FOLLOW_UP),
+        other => anyhow::bail!("unknown review scope-gate choice `{other}`"),
+    }
+}
+
+fn decision_label_for_answer(answer: &str) -> &'static str {
+    match answer {
+        ANSWER_DROPPED => CHOICE_OUT_OF_SCOPE,
+        ANSWER_FOLLOW_UP => CHOICE_FOLLOW_UP,
+        ANSWER_IN_SCOPE => "In scope: revision pending",
+        _ => "Unanswered",
+    }
 }
 
 fn live_task_for_created_via(conn: &Connection, created_via: &str) -> Result<Option<Task>> {
@@ -198,69 +375,171 @@ fn origin_not_revisable(error: &anyhow::Error) -> bool {
     })
 }
 
-fn recorded_decision_block(question: &OperatorQuestionView, choice: &str, timestamp: &str) -> String {
+fn recorded_decision_block(
+    question: &OperatorQuestionView,
+    findings: &[ConsolidatedFinding],
+    ids: &[String],
+    choices: &BTreeMap<String, String>,
+    timestamp: &str,
+) -> String {
+    let lines = ids
+        .iter()
+        .zip(findings)
+        .map(|(id, finding)| {
+            let reason = finding.scope_reason.as_deref().unwrap_or("A");
+            let choice = choices.get(id).map(String::as_str).unwrap_or(CHOICE_OUT_OF_SCOPE);
+            let file_suffix = if finding.file.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" (`{}`)", finding.file.trim())
+            };
+            format!("  - `{id}` [{reason}]{file_suffix} {} — **{choice}**", finding.title)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     format!(
         "\n\n---\n\n## Review scope decision ({timestamp})\n\n\
 - **Question:** {}\n\
-- **Operator chose:** {choice}\n\
-- **Findings:**\n{}\n\
+- **Decisions:**\n{lines}\n\
 An unanswered scope decision does not block the rest of the revision or the PR. \
-This choice applies to the listed findings only.\n",
+These choices apply to the listed findings only.\n",
         question.text,
-        question
-            .explanation
-            .lines()
-            .filter_map(parse_finding_line)
-            .map(|(id, reason, title)| format!("  - `{id}` [{reason}] {title}"))
-            .collect::<Vec<_>>()
-            .join("\n"),
     )
 }
 
-pub(crate) fn load_dropped_scope_findings(conn: &Connection, cycle_root_id: &str) -> Result<Vec<DroppedScopeFinding>> {
-    let prefix = format!("{CREATED_VIA_PREFIX}{cycle_root_id}:%");
+/// Stable `(file, title)` keys already dropped or routed to separate work for
+/// this review cycle.
+pub(crate) fn suppressed_keys_for_cycle(conn: &Connection, cycle_root_id: &str) -> Result<HashSet<String>> {
     let mut stmt = conn.prepare(
-        "SELECT oq.question_json, oq.answer_json
-         FROM tasks t
-         JOIN operator_questions oq ON oq.work_item_id = t.id
-         WHERE t.created_via LIKE ?1
-           AND oq.status = 'answered'
-         ORDER BY oq.created_at ASC, oq.id ASC",
+        "SELECT finding_key
+         FROM pr_review_scope_decisions
+         WHERE work_item_id = ?1
+           AND answer IN ('dropped', 'follow_up')",
     )?;
-    let rows = stmt.query_map(params![prefix], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-    })?;
-    let mut dropped = Vec::new();
+    let rows = stmt.query_map(params![cycle_root_id], |row| row.get::<_, String>(0))?;
+    let mut keys = HashSet::new();
     for row in rows {
-        let (question_json, answer_json) = row?;
-        let Some(answer_json) = answer_json else {
-            continue;
-        };
-        let question: OperatorQuestion = serde_json::from_str(&question_json)?;
-        let answer: OperatorAnswer = serde_json::from_str(&answer_json)?;
-        let OperatorAnswer::MultipleChoice { value } = answer else {
-            continue;
-        };
-        if value != CHOICE_OUT_OF_SCOPE {
-            continue;
-        }
-        for (id, reason, title) in question.explanation.lines().filter_map(parse_finding_line) {
-            dropped.push(DroppedScopeFinding {
-                id: Some(id),
-                title,
-                scope_reason: reason,
-                decision: value.clone(),
-            });
-        }
+        keys.insert(row?);
     }
-    Ok(dropped)
+    Ok(keys)
 }
 
-pub(crate) fn dropped_titles_for_cycle(conn: &Connection, cycle_root_id: &str) -> Result<Vec<String>> {
-    Ok(load_dropped_scope_findings(conn, cycle_root_id)?
-        .into_iter()
-        .map(|finding| finding.title)
-        .collect())
+/// Prior scope-gate decisions to inject into later review briefs for this PR:
+/// - every finding marked out of scope (`dropped`),
+/// - every finding routed to separate work (`follow_up`), and
+/// - every finding marked `in_scope` whose accepted revision/follow-up is still
+///   open (non-terminal).
+pub(crate) fn load_prior_scope_decisions(conn: &Connection, cycle_root_id: &str) -> Result<Vec<DroppedScopeFinding>> {
+    let mut stmt = conn.prepare(
+        "SELECT d.finding_id, d.finding_file, d.finding_title, d.scope_reason, d.answer
+         FROM pr_review_scope_decisions d
+         WHERE d.work_item_id = ?1
+           AND (
+               d.answer IN ('dropped', 'follow_up')
+               OR (
+                   d.answer = 'in_scope'
+                   AND EXISTS (
+                       SELECT 1 FROM tasks t
+                       WHERE t.created_via = ('pr_review:scope-accepted:' || d.proposal_id)
+                         AND t.deleted_at IS NULL
+                         AND t.status NOT IN ('done', 'archived')
+                   )
+               )
+           )
+         ORDER BY d.raised_at ASC, d.id ASC",
+    )?;
+    let rows = stmt.query_map(params![cycle_root_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+        ))
+    })?;
+    let mut decisions = Vec::new();
+    for row in rows {
+        let (finding_id, finding_file, finding_title, scope_reason, answer) = row?;
+        decisions.push(DroppedScopeFinding {
+            id: Some(finding_id),
+            file: (!finding_file.trim().is_empty()).then_some(finding_file),
+            title: finding_title,
+            scope_reason,
+            decision: decision_label_for_answer(&answer).to_owned(),
+        });
+    }
+    Ok(decisions)
+}
+
+struct StatsRow {
+    decision_task_id: String,
+    triggers: [i64; 4],
+    answer: String,
+    raised_at: i64,
+    answered_at: Option<i64>,
+}
+
+#[derive(Default)]
+struct BucketAccumulator {
+    decision_tasks: BTreeSet<String>,
+    findings_held: u64,
+    by_trigger: ReviewScopeTriggerCounts,
+    by_answer: ReviewScopeAnswerCounts,
+    answer_latencies_secs: Vec<i64>,
+}
+
+impl BucketAccumulator {
+    fn record(&mut self, row: &StatsRow) {
+        self.decision_tasks.insert(row.decision_task_id.clone());
+        self.findings_held += 1;
+        if row.triggers[0] != 0 {
+            self.by_trigger.a += 1;
+        }
+        if row.triggers[1] != 0 {
+            self.by_trigger.b += 1;
+        }
+        if row.triggers[2] != 0 {
+            self.by_trigger.c += 1;
+        }
+        if row.triggers[3] != 0 {
+            self.by_trigger.d += 1;
+        }
+        match row.answer.as_str() {
+            ANSWER_IN_SCOPE => self.by_answer.in_scope += 1,
+            ANSWER_DROPPED => self.by_answer.dropped += 1,
+            ANSWER_FOLLOW_UP => self.by_answer.follow_up += 1,
+            _ => self.by_answer.unanswered += 1,
+        }
+        if row.answer != ANSWER_UNANSWERED
+            && let Some(answered_at) = row.answered_at
+        {
+            self.answer_latencies_secs
+                .push(answered_at.saturating_sub(row.raised_at).max(0));
+        }
+    }
+
+    fn finish(mut self) -> ReviewScopeStatsBucket {
+        ReviewScopeStatsBucket {
+            decisions_raised: self.decision_tasks.len() as u64,
+            findings_held: self.findings_held,
+            by_trigger: self.by_trigger,
+            by_answer: self.by_answer,
+            median_time_to_answer_secs: compute_median(&mut self.answer_latencies_secs),
+        }
+    }
+}
+
+pub(crate) fn compute_median(values: &mut [i64]) -> Option<i64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable();
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        Some(values[mid])
+    } else {
+        Some((values[mid - 1] + values[mid]) / 2)
+    }
 }
 
 /// Shared transaction pieces for answering a scope-gate card. Bundled so the
@@ -274,10 +553,95 @@ pub(crate) struct ScopeGateTx<'a, 'tx> {
 
 #[work_db_boundary::instrument]
 impl WorkDb {
-    /// Findings the repo owner already marked out of scope on this PR.
+    /// Prior scope decisions on this PR (dropped, follow-up, and pending
+    /// in-scope) for later-round brief context.
     pub fn dropped_review_scope_findings(&self, cycle_root_id: &str) -> Result<Vec<DroppedScopeFinding>> {
         let conn = self.connect()?;
-        load_dropped_scope_findings(&conn, cycle_root_id)
+        load_prior_scope_decisions(&conn, cycle_root_id)
+    }
+
+    /// Aggregate query over durable `pr_review_scope_decisions` rows, grouped
+    /// by product with overall totals.
+    pub fn review_scope_stats(&self, filter: &ReviewScopeStatsFilter) -> Result<ReviewScopeStatsReport> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT d.product_id, COALESCE(p.name, d.product_id), COALESCE(p.slug, d.product_id),
+                    d.decision_task_id, d.trigger_a, d.trigger_b, d.trigger_c, d.trigger_d,
+                    d.answer, d.raised_at, d.answered_at
+             FROM pr_review_scope_decisions d
+             LEFT JOIN products p ON p.id = d.product_id
+             WHERE (?1 IS NULL OR d.product_id = ?1 OR p.slug = ?1)
+               AND (?2 IS NULL OR d.raised_at >= ?2)
+               AND (?3 IS NULL OR d.raised_at <= ?3)
+             ORDER BY COALESCE(p.slug, d.product_id) ASC, d.raised_at ASC, d.id ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![filter.product, filter.since_epoch_s, filter.until_epoch_s],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, i64>(9)?,
+                    row.get::<_, Option<i64>>(10)?,
+                ))
+            },
+        )?;
+
+        let mut per_product: BTreeMap<(String, String, String), BucketAccumulator> = BTreeMap::new();
+        let mut totals = BucketAccumulator::default();
+        for row in rows {
+            let (
+                product_id,
+                product_name,
+                product_slug,
+                decision_task_id,
+                trigger_a,
+                trigger_b,
+                trigger_c,
+                trigger_d,
+                answer,
+                raised_at,
+                answered_at,
+            ) = row?;
+            let stats_row = StatsRow {
+                decision_task_id,
+                triggers: [trigger_a, trigger_b, trigger_c, trigger_d],
+                answer,
+                raised_at,
+                answered_at,
+            };
+            per_product
+                .entry((product_slug, product_id, product_name))
+                .or_default()
+                .record(&stats_row);
+            totals.record(&stats_row);
+        }
+
+        let products = per_product
+            .into_iter()
+            .map(
+                |((product_slug, product_id, product_name), acc)| ReviewScopeProductStats {
+                    product_id,
+                    product_name,
+                    product_slug,
+                    stats: acc.finish(),
+                },
+            )
+            .collect();
+
+        Ok(ReviewScopeStatsReport {
+            since_epoch_s: filter.since_epoch_s,
+            until_epoch_s: filter.until_epoch_s,
+            products,
+            totals: totals.finish(),
+        })
     }
 
     /// File one Needs Attention decision for this round's scope-expanding findings.
@@ -300,6 +664,7 @@ impl WorkDb {
         if let Some(existing) = live_task_for_created_via(&tx, &created_via)? {
             return Ok(existing);
         }
+        let ids = canonical_finding_ids(findings);
         let name = if findings.len() == 1 {
             format!("Review scope: {}", findings[0].title)
         } else {
@@ -321,6 +686,40 @@ impl WorkDb {
             origin.project_id.as_deref(),
         )?;
         let now = now_string();
+        let raised_at = now.parse::<i64>().unwrap_or(0);
+        let review_round = origin.review_cycle.saturating_add(1);
+        for (finding_id, finding) in ids.iter().zip(findings) {
+            let scope_reason = finding.scope_reason.as_deref().unwrap_or("A");
+            let (trigger_a, trigger_b, trigger_c, trigger_d) = trigger_flags(scope_reason);
+            tx.execute(
+                "INSERT OR IGNORE INTO pr_review_scope_decisions
+                 (id, product_id, work_item_id, decision_task_id, proposal_id, pr_number, review_round,
+                  finding_id, finding_file, finding_title, finding_key, severity, scope_reason,
+                  trigger_a, trigger_b, trigger_c, trigger_d, answer, raised_at, answered_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, NULL)",
+                params![
+                    next_id("rsd"),
+                    origin.product_id,
+                    cycle_root_id,
+                    chore.id,
+                    proposal_id,
+                    pr_number,
+                    review_round,
+                    finding_id,
+                    finding.file.trim(),
+                    finding.title.trim(),
+                    finding_identity_key(&finding.file, &finding.title),
+                    finding.severity.as_str(),
+                    scope_reason,
+                    trigger_a,
+                    trigger_b,
+                    trigger_c,
+                    trigger_d,
+                    ANSWER_UNANSWERED,
+                    raised_at,
+                ],
+            )?;
+        }
         let execution = insert_execution(
             &tx,
             CreateExecutionInput::builder()
@@ -332,8 +731,8 @@ impl WorkDb {
         )?;
         let question = OperatorQuestion {
             text: QUESTION_TEXT.to_owned(),
-            answer_type: scope_answer_type(),
-            explanation: question_explanation(findings),
+            answer_type: scope_answer_type(findings, &ids),
+            explanation: question_explanation(findings, &ids),
         };
         insert_scope_question(&tx, &chore.id, &execution.id, proposal_id, &question)?;
         park_decision_chore(&tx, &chore.id, QUESTION_TEXT)?;
@@ -342,7 +741,9 @@ impl WorkDb {
         Ok(parked)
     }
 
-    pub(crate) fn answer_review_scope_gate_in_tx(
+    /// Answer a legacy round-wide scope-gate card by applying the single choice
+    /// to every listed finding.
+    pub(crate) fn answer_review_scope_gate_single_in_tx(
         &self,
         ctx: &mut ScopeGateTx<'_, '_>,
         task: &Task,
@@ -351,10 +752,21 @@ impl WorkDb {
         now: &str,
         answered_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<()> {
-        anyhow::ensure!(
-            choice == CHOICE_IN_SCOPE || choice == CHOICE_OUT_OF_SCOPE || choice == CHOICE_FOLLOW_UP,
-            "unknown review scope-gate choice `{choice}`"
-        );
+        let findings = findings_from_decision_description(&task.description)?;
+        let ids = canonical_finding_ids(&findings);
+        let choices: BTreeMap<String, String> = ids.into_iter().map(|id| (id, choice.to_owned())).collect();
+        self.answer_review_scope_gate_in_tx(ctx, task, question, &choices, now, answered_at)
+    }
+
+    pub(crate) fn answer_review_scope_gate_in_tx(
+        &self,
+        ctx: &mut ScopeGateTx<'_, '_>,
+        task: &Task,
+        question: &OperatorQuestionView,
+        choices: &BTreeMap<String, String>,
+        now: &str,
+        answered_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<()> {
         let created_via = task.created_via.as_str();
         let cycle_root_id = parse_cycle_root_from_created_via(created_via)
             .ok_or_else(|| anyhow::anyhow!("scope-gate chore is missing cycle-root provenance"))?;
@@ -365,8 +777,33 @@ impl WorkDb {
             .ok_or_else(|| anyhow::anyhow!("scope-gate chore is missing proposal provenance"))?;
         let parent = query_task(ctx.tx, cycle_root_id)?
             .ok_or_else(|| anyhow::anyhow!("scope-gate cycle root {cycle_root_id} is missing"))?;
+        let findings = findings_from_decision_description(&task.description)?;
+        let ids = canonical_finding_ids(&findings);
+
+        let mut in_scope_findings = Vec::new();
+        let mut follow_up_findings = Vec::new();
+        let answered_epoch = answered_at.timestamp();
+        for (finding_id, finding) in ids.iter().zip(&findings) {
+            let choice = choices
+                .get(finding_id)
+                .ok_or_else(|| anyhow::anyhow!("missing review scope-gate choice for `{finding_id}`"))?;
+            let answer_code = answer_code_for_choice(choice)?;
+            ctx.tx.execute(
+                "UPDATE pr_review_scope_decisions
+                 SET answer = ?1, answered_at = ?2
+                 WHERE proposal_id = ?3 AND finding_id = ?4",
+                params![answer_code, answered_epoch, proposal_id, finding_id],
+            )?;
+            match answer_code {
+                ANSWER_IN_SCOPE => in_scope_findings.push(finding.clone()),
+                ANSWER_FOLLOW_UP => follow_up_findings.push(finding.clone()),
+                ANSWER_DROPPED => {}
+                _ => unreachable!(),
+            }
+        }
+
         let timestamp = answered_at.format("%Y-%m-%d %H:%M UTC").to_string();
-        let block = recorded_decision_block(question, choice, &timestamp);
+        let block = recorded_decision_block(question, &findings, &ids, choices, &timestamp);
         let description = format!("{}{block}", parent.description);
         crate::description_guard::validate_description_update(&parent.description, &description, false)?;
         ctx.tx.execute(
@@ -374,11 +811,27 @@ impl WorkDb {
             params![parent.id, description, now],
         )?;
 
-        if choice != CHOICE_OUT_OF_SCOPE {
-            let findings = findings_from_decision_description(&task.description)?;
-            let mut ordinary = parent.clone();
-            ordinary.description = description.clone();
-            self.materialize_held_scope_findings(ctx, &ordinary, cycle_root_id, proposal_id, choice, &findings)?;
+        let mut updated_parent = parent.clone();
+        updated_parent.description = description;
+        if !in_scope_findings.is_empty() {
+            self.materialize_held_scope_findings(
+                ctx,
+                &updated_parent,
+                cycle_root_id,
+                proposal_id,
+                CHOICE_IN_SCOPE,
+                &in_scope_findings,
+            )?;
+        }
+        if !follow_up_findings.is_empty() {
+            self.materialize_held_scope_findings(
+                ctx,
+                &updated_parent,
+                cycle_root_id,
+                proposal_id,
+                CHOICE_FOLLOW_UP,
+                &follow_up_findings,
+            )?;
         }
         Ok(())
     }
@@ -514,13 +967,13 @@ mod tests {
     use super::*;
     use boss_pr_review::{ReviewFindingCategory, ReviewFindingConfidence, ReviewFindingSeverity};
 
-    fn finding(id: &str, title: &str, expanding: bool, reason: Option<&str>) -> ConsolidatedFinding {
+    fn finding(id: &str, file: &str, title: &str, expanding: bool, reason: Option<&str>) -> ConsolidatedFinding {
         ConsolidatedFinding::builder()
             .id(id)
             .severity(ReviewFindingSeverity::High)
             .category(ReviewFindingCategory::Correctness)
             .confidence(ReviewFindingConfidence::High)
-            .file("src/lib.rs")
+            .file(file)
             .title(title)
             .detail("detail")
             .sources(vec!["claude-1".to_owned()])
@@ -530,32 +983,28 @@ mod tests {
     }
 
     #[test]
-    fn mixed_findings_split_and_dropped_titles_are_omitted() {
+    fn mixed_findings_split_and_never_suppress_ordinary_findings() {
         let findings = vec![
-            finding("C1", "Unchecked index", false, None),
-            finding("C2", "Stored bouts would duplicate", true, Some("A+C")),
-            finding("C3", "Dropped already", true, Some("B")),
+            finding("C1", "src/store.rs", "Dropped already", false, None),
+            finding("C2", "src/store.rs", "Stored bouts would duplicate", true, Some("A+C")),
+            finding("C3", "src/store.rs", "Dropped already", true, Some("B")),
+            finding("C4", "src/other.rs", "Dropped already", true, Some("B")),
         ];
-        let partitioned = partition_findings(&findings, &["dropped already".to_owned()]);
+        let suppressed = HashSet::from([finding_identity_key("src/store.rs", "dropped   already")]);
+        let partitioned = partition_findings(&findings, &suppressed);
         assert_eq!(partitioned.ordinary.len(), 1);
         assert_eq!(partitioned.ordinary[0].id.as_deref(), Some("C1"));
-        assert_eq!(partitioned.scoped.len(), 1);
+        assert_eq!(partitioned.scoped.len(), 2);
         assert_eq!(partitioned.scoped[0].id.as_deref(), Some("C2"));
+        assert_eq!(partitioned.scoped[1].id.as_deref(), Some("C4"));
     }
 
     #[test]
-    fn finding_lines_round_trip_id_reason_and_title() {
-        let finding = finding(
-            "C2",
-            "Stored repechage bouts would duplicate on re-sync",
-            true,
-            Some("A+C"),
-        );
-        let line = finding_line(&finding);
-        let parsed = parse_finding_line(&line).expect("parseable");
-        assert_eq!(parsed.0, "C2");
-        assert_eq!(parsed.1, "A+C");
-        assert_eq!(parsed.2, "Stored repechage bouts would duplicate on re-sync");
+    fn median_handles_empty_odd_and_even_inputs() {
+        assert_eq!(compute_median(&mut []), None);
+        assert_eq!(compute_median(&mut [42]), Some(42));
+        assert_eq!(compute_median(&mut [300, 10, 100]), Some(100));
+        assert_eq!(compute_median(&mut [400, 10, 100, 200]), Some(150));
     }
 
     #[test]

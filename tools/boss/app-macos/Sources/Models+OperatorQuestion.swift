@@ -18,6 +18,9 @@ struct OperatorQuestion: Hashable {
         /// One button per entry of [[OperatorQuestion.choices]]; the answer is
         /// the chosen string, verbatim.
         case multipleChoice = "multiple_choice"
+        /// One picker per entry of [[OperatorQuestion.choiceItems]], each
+        /// independently choosing from [[OperatorQuestion.choices]].
+        case perItemChoice = "per_item_choice"
         /// The worker proposes a task that must land before it can proceed;
         /// the proposal rides on [[OperatorQuestion.prerequisiteTask]].
         case createPrerequisiteTask = "create_prerequisite_task"
@@ -39,9 +42,12 @@ struct OperatorQuestion: Hashable {
     /// `.createPrerequisiteTask` or `.linkPrerequisiteTask`. The card
     /// shows it behind "Why?".
     var prerequisiteTask: PrerequisiteTaskProposal? = nil
-    /// The options of a `.multipleChoice` question, in the worker's order;
-    /// empty for every other answer type.
+    /// The options of a `.multipleChoice` or `.perItemChoice` question, in
+    /// the engine's order; empty for every other answer type.
     var choices: [String] = []
+    /// Items on a `.perItemChoice` question, each independently choosing one
+    /// of `choices`; empty for every other answer type.
+    var choiceItems: [OperatorChoiceItem] = []
     /// What the engine calls the two answers of a prerequisite question whose
     /// answers are distinct actions (Split / Bypass limit). `nil` for a genuine
     /// Yes/No question and for any question stored before options were named,
@@ -91,7 +97,8 @@ struct OperatorQuestion: Hashable {
             optionLabels = AnswerOptionLabels.parse(answerTypeDict["option_labels"])
         }
         var choices: [String] = []
-        if answerType == .multipleChoice {
+        var choiceItems: [OperatorChoiceItem] = []
+        if answerType == .multipleChoice || answerType == .perItemChoice {
             // Options the card cannot render as distinct buttons make a
             // question nobody can answer; fall back to the plain blocked card.
             guard let wireChoices = answerTypeDict["choices"] as? [String],
@@ -104,6 +111,21 @@ struct OperatorQuestion: Hashable {
             else { return nil }
             choices = wireChoices
         }
+        if answerType == .perItemChoice {
+            guard let wireItems = answerTypeDict["items"] as? [[String: Any]], !wireItems.isEmpty else {
+                return nil
+            }
+            var parsedItems: [OperatorChoiceItem] = []
+            var seenIds = Set<String>()
+            for item in wireItems {
+                guard let itemId = item["id"] as? String, !itemId.isEmpty,
+                      let label = item["label"] as? String, !label.isEmpty,
+                      seenIds.insert(itemId).inserted
+                else { return nil }
+                parsedItems.append(OperatorChoiceItem(id: itemId, label: label))
+            }
+            choiceItems = parsedItems
+        }
         return OperatorQuestion(
             id: id,
             text: text,
@@ -114,9 +136,16 @@ struct OperatorQuestion: Hashable {
             runSummary: dict["run_summary"] as? String,
             prerequisiteTask: prerequisiteTask,
             choices: choices,
+            choiceItems: choiceItems,
             optionLabels: optionLabels
         )
     }
+}
+
+/// One selectable item on a `.perItemChoice` card (`OperatorChoiceItem` on the wire).
+struct OperatorChoiceItem: Hashable {
+    let id: String
+    let label: String
 }
 
 /// What the engine calls the two answers of a two-path question
@@ -155,6 +184,8 @@ enum OperatorAnswer: Equatable {
     case yesNo(Bool)
     /// The chosen option of a multiple-choice question, exactly as offered.
     case multipleChoice(String)
+    /// One chosen option per item id on a per-item choice question.
+    case perItemChoice([String: String])
 
     var wirePayload: [String: Any] {
         switch self {
@@ -162,6 +193,8 @@ enum OperatorAnswer: Equatable {
             return ["kind": "yes_no", "value": value]
         case .multipleChoice(let value):
             return ["kind": "multiple_choice", "value": value]
+        case .perItemChoice(let choices):
+            return ["kind": "per_item_choice", "choices": choices]
         }
     }
 }
@@ -185,9 +218,11 @@ struct OperatorQuestionPresentation: Equatable {
     /// Set for a "create a prerequisite task" question; the details popover
     /// shows the proposed task's name and brief.
     var prerequisiteTask: PrerequisiteTaskProposal? = nil
-    /// The options of a multiple-choice question, one button each; empty for
+    /// The options of a multiple-choice or per-item choice question; empty for
     /// a Yes/No question, which keeps its Yes / No buttons.
     var choices: [String] = []
+    /// Items on a per-item choice question; empty for other question types.
+    var choiceItems: [OperatorChoiceItem] = []
     /// Names for the two buttons of a prerequisite question whose answers are
     /// distinct actions; `nil` keeps Yes / No.
     var optionLabels: AnswerOptionLabels? = nil
@@ -210,6 +245,7 @@ extension OperatorQuestionPresentation {
             runSummary: question.runSummary,
             prerequisiteTask: question.prerequisiteTask,
             choices: question.choices,
+            choiceItems: question.choiceItems,
             optionLabels: question.optionLabels
         )
     }

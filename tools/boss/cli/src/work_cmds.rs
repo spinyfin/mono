@@ -2250,13 +2250,51 @@ async fn request_critical(
     )
 }
 
+/// Parse `--choice` into either a per-item choice map (`{"C1":"..."}` or
+/// `C1=<option>;C2=<option>`) or a single multiple-choice string.
+fn parse_choice_answer(value: String) -> boss_protocol::OperatorAnswer {
+    let trimmed = value.trim();
+    if trimmed.starts_with('{')
+        && let Ok(choices) = serde_json::from_str::<std::collections::BTreeMap<String, String>>(trimmed)
+        && !choices.is_empty()
+    {
+        return boss_protocol::OperatorAnswer::PerItemChoice { choices };
+    }
+    if trimmed.contains('=') {
+        let mut choices = std::collections::BTreeMap::new();
+        let mut all_valid = true;
+        for segment in trimmed.split(';') {
+            let segment = segment.trim();
+            if segment.is_empty() {
+                all_valid = false;
+                break;
+            }
+            let Some((key, choice)) = segment.split_once('=') else {
+                all_valid = false;
+                break;
+            };
+            let key = key.trim();
+            let choice = choice.trim();
+            if key.is_empty() || key.chars().any(char::is_whitespace) || choice.is_empty() {
+                all_valid = false;
+                break;
+            }
+            choices.insert(key.to_owned(), choice.to_owned());
+        }
+        if all_valid && !choices.is_empty() {
+            return boss_protocol::OperatorAnswer::PerItemChoice { choices };
+        }
+    }
+    boss_protocol::OperatorAnswer::MultipleChoice { value }
+}
+
 /// The wire request for `boss task answer`. `--no-autostart` records the answer
 /// but asks the engine not to request an explicit start for the task.
 pub(crate) fn answer_request(args: TaskAnswerArgs, no_autostart: bool) -> FrontendRequest {
     FrontendRequest::AnswerOperatorQuestion {
         id: args.id,
         answer: match args.choice {
-            Some(value) => boss_protocol::OperatorAnswer::MultipleChoice { value },
+            Some(value) => parse_choice_answer(value),
             None => boss_protocol::OperatorAnswer::YesNo { value: args.yes },
         },
         suppress_start: no_autostart,

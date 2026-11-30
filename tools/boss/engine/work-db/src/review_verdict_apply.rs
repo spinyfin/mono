@@ -94,19 +94,19 @@ impl WorkDb {
             return Ok(None);
         };
 
-        let dropped_titles = {
+        let suppressed_keys = {
             let conn = self.connect()?;
-            crate::review_scope_gate::dropped_titles_for_cycle(&conn, &batch.cycle_root_id)?
+            crate::review_scope_gate::suppressed_keys_for_cycle(&conn, &batch.cycle_root_id)?
         };
-        let partitioned = crate::review_scope_gate::partition_findings(&verdict.findings, &dropped_titles);
+        let partitioned = crate::review_scope_gate::partition_findings(&verdict.findings, &suppressed_keys);
         let mut ordinary_verdict = verdict.clone();
-        ordinary_verdict.findings = partitioned.ordinary;
+        ordinary_verdict.findings = partitioned.ordinary.clone();
         let mut remaining_verdict = verdict.clone();
-        remaining_verdict.findings.retain(|finding| {
-            !dropped_titles
-                .iter()
-                .any(|title| crate::review_scope_gate::titles_match(title, &finding.title))
-        });
+        remaining_verdict.findings = partitioned
+            .ordinary
+            .into_iter()
+            .chain(partitioned.scoped.iter().cloned())
+            .collect();
         let review_result = ordinary_verdict.to_review_result();
         let remaining_result = remaining_verdict.to_review_result();
         // The engine gate is authoritative: the supervisor's

@@ -1234,6 +1234,21 @@ pub enum OperatorAnswerType {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         options: Vec<OperatorChoiceOption>,
     },
+    /// One decision card listing multiple items that each independently select
+    /// one of `choices`. The answer is [`OperatorAnswer::PerItemChoice`]
+    /// mapping every item `id` to its chosen string verbatim from `choices`.
+    PerItemChoice {
+        items: Vec<OperatorChoiceItem>,
+        choices: Vec<String>,
+    },
+}
+
+/// One selectable item on a [`OperatorAnswerType::PerItemChoice`] card.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OperatorChoiceItem {
+    pub id: String,
+    pub label: String,
 }
 
 /// Closed set of engine-executable item dispositions for a multiple-choice option.
@@ -1425,24 +1440,48 @@ impl OperatorAnswerType {
     }
 
     /// Validate a question at card-creation time: every multiple-choice option
-    /// must carry an explicit executable disposition and match `choices`.
+    /// must carry an explicit executable disposition and match `choices`; every
+    /// per-item choice question must list at least one unique item and valid choices.
     pub fn validate_for_creation(&self) -> Result<(), String> {
-        if let Self::MultipleChoice { choices, options } = self {
-            if options.is_empty() {
-                return Err(
-                    "every multiple-choice option must declare an explicit disposition (resume, archive, or park)"
-                        .into(),
-                );
+        match self {
+            Self::MultipleChoice { choices, options } => {
+                if options.is_empty() {
+                    return Err(
+                        "every multiple-choice option must declare an explicit disposition (resume, archive, or park)"
+                            .into(),
+                    );
+                }
+                Self::validate_options(options)?;
+                if choices.len() != options.len()
+                    || choices
+                        .iter()
+                        .zip(options)
+                        .any(|(choice, option)| choice != &option.label)
+                {
+                    return Err("multiple-choice `choices` must match `options` labels in order".into());
+                }
             }
-            Self::validate_options(options)?;
-            if choices.len() != options.len()
-                || choices
-                    .iter()
-                    .zip(options)
-                    .any(|(choice, option)| choice != &option.label)
-            {
-                return Err("multiple-choice `choices` must match `options` labels in order".into());
+            Self::PerItemChoice { items, choices } => {
+                if items.is_empty() {
+                    return Err("a per-item choice question needs at least one item".into());
+                }
+                Self::validate_choices(choices)?;
+                for (index, item) in items.iter().enumerate() {
+                    if item.id.trim().is_empty() {
+                        return Err(format!("item {} has an empty id", index + 1));
+                    }
+                    if item.id.trim() != item.id || item.id.contains(['\n', '\r']) {
+                        return Err(format!("item {} id must be a trimmed single line", index + 1));
+                    }
+                    if item.label.trim().is_empty() {
+                        return Err(format!("item `{}` has an empty label", item.id));
+                    }
+                    if items[..index].iter().any(|prev| prev.id == item.id) {
+                        return Err(format!("item id `{}` is listed more than once", item.id));
+                    }
+                }
             }
+            Self::YesNo | Self::CreatePrerequisiteTask { .. } | Self::LinkPrerequisiteTask { .. } => {}
         }
         Ok(())
     }
@@ -1501,6 +1540,29 @@ impl OperatorAnswerType {
                     Err(format!("`{value}` is not one of the offered choices"))
                 }
             }
+            (Self::PerItemChoice { items, choices }, OperatorAnswer::PerItemChoice { choices: selected }) => {
+                for item in items {
+                    let Some(value) = selected.get(&item.id) else {
+                        return Err(format!("missing choice for item `{}`", item.id));
+                    };
+                    if !choices.contains(value) {
+                        return Err(format!(
+                            "`{value}` for item `{}` is not one of the offered choices",
+                            item.id
+                        ));
+                    }
+                }
+                for key in selected.keys() {
+                    if !items.iter().any(|item| &item.id == key) {
+                        return Err(format!("unknown item id `{key}`"));
+                    }
+                }
+                Ok(())
+            }
+            (Self::PerItemChoice { .. }, _) => {
+                Err("this question is answered by choosing an option for each listed item".into())
+            }
+            (_, OperatorAnswer::PerItemChoice { .. }) => Err("this question does not accept per-item choices".into()),
             (Self::MultipleChoice { .. }, OperatorAnswer::YesNo { .. }) => {
                 Err("this question is answered by choosing one of its options, not Yes/No".into())
             }
@@ -1572,7 +1634,10 @@ impl OperatorAnswerType {
     pub fn file_count_bypass(&self) -> Option<FileCountBypassSpec> {
         match self {
             Self::CreatePrerequisiteTask { file_count_bypass, .. } => *file_count_bypass,
-            Self::YesNo | Self::LinkPrerequisiteTask { .. } | Self::MultipleChoice { .. } => None,
+            Self::YesNo
+            | Self::LinkPrerequisiteTask { .. }
+            | Self::MultipleChoice { .. }
+            | Self::PerItemChoice { .. } => None,
         }
     }
 }
@@ -1588,6 +1653,11 @@ pub enum OperatorAnswer {
     /// the string; whatever consumes the answer interprets it.
     MultipleChoice {
         value: String,
+    },
+    /// One chosen option per item id, verbatim from the question's
+    /// [`OperatorAnswerType::PerItemChoice`] `choices`.
+    PerItemChoice {
+        choices: std::collections::BTreeMap<String, String>,
     },
 }
 
@@ -1675,6 +1745,14 @@ impl std::fmt::Display for OperatorQuestionError {
                         write!(f, ", recorded answer: {}", if *value { "yes" } else { "no" })?;
                     }
                     Some(OperatorAnswer::MultipleChoice { value }) => write!(f, ", recorded answer: {value}")?,
+                    Some(OperatorAnswer::PerItemChoice { choices }) => {
+                        let summary = choices
+                            .iter()
+                            .map(|(id, value)| format!("{id}={value}"))
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        write!(f, ", recorded answer: {summary}")?;
+                    }
                     None => {}
                 }
                 write!(f, ")")

@@ -245,13 +245,15 @@ fn mixed_verdict_files_ordinary_revision_and_one_scope_decision() {
     assert_eq!(questions.len(), 1);
     assert_eq!(questions[0].status, boss_protocol::OperatorQuestionStatus::Open);
     match &questions[0].question.answer_type {
-        boss_protocol::OperatorAnswerType::MultipleChoice { choices, .. } => {
+        boss_protocol::OperatorAnswerType::PerItemChoice { items, choices } => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].id, "C2");
             assert_eq!(
                 choices.iter().map(String::as_str).collect::<Vec<_>>(),
                 vec![CHOICE_IN_SCOPE, CHOICE_OUT_OF_SCOPE, CHOICE_FOLLOW_UP]
             );
         }
-        other => panic!("expected multiple choice, got {other:?}"),
+        other => panic!("expected per-item choice, got {other:?}"),
     }
     let verdict = db
         .latest_review_verdict(&root_id)
@@ -309,8 +311,8 @@ fn dropped_scope_finding_is_not_reraised_on_the_next_round() {
     let decision_id = live_scope_decision_id(&db, &cycle_root_id).expect("first round files a decision");
     db.answer_operator_question(
         &decision_id,
-        OperatorAnswer::MultipleChoice {
-            value: CHOICE_OUT_OF_SCOPE.to_owned(),
+        OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([("C2".to_owned(), CHOICE_OUT_OF_SCOPE.to_owned())]),
         },
     )
     .unwrap();
@@ -348,8 +350,8 @@ fn in_scope_scope_gate_answer_mints_a_revision() {
     let decision_id = live_scope_decision_id(&db, &cycle_root_id).unwrap();
     db.answer_operator_question_with(
         &decision_id,
-        OperatorAnswer::MultipleChoice {
-            value: CHOICE_IN_SCOPE.to_owned(),
+        OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([("C2".to_owned(), CHOICE_IN_SCOPE.to_owned())]),
         },
         &open_head("head-sha"),
     )
@@ -379,8 +381,8 @@ fn follow_up_scope_gate_answer_mints_separate_work() {
     let decision_id = live_scope_decision_id(&db, &cycle_root_id).unwrap();
     db.answer_operator_question_with(
         &decision_id,
-        OperatorAnswer::MultipleChoice {
-            value: CHOICE_FOLLOW_UP.to_owned(),
+        OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([("C2".to_owned(), CHOICE_FOLLOW_UP.to_owned())]),
         },
         &open_head("head-sha"),
     )
@@ -394,4 +396,210 @@ fn follow_up_scope_gate_answer_mints_separate_work() {
         )
         .unwrap();
     assert_ne!(followup_id, decision_id);
+}
+
+#[test]
+fn per_finding_dispositions_partition_revision_followup_and_dropped_on_one_card() {
+    let (_dir, db) = open_db();
+    let three_scoped_payload = |batch_id: &str, target_sha: &str| {
+        format!(
+            r#"{{"batch_id":"{batch_id}","verdict":{{"batch_id":"{batch_id}","pr_url":"{}","target_sha":"{target_sha}","phase":"pre_merge","summary":"Three scoped findings.","revision_warranted":true,"findings":[{{"id":"C1","severity":"high","category":"correctness","confidence":"high","file":"src/webhook.rs","title":"Add Slack webhook","detail":"Send webhook.","sources":["claude-1"],"scope_expanding":true,"scope_reason":"B"}},{{"id":"C2","severity":"high","category":"correctness","confidence":"high","file":"src/store.rs","title":"Stored repechage bouts would duplicate on re-sync","detail":"Reconcile stored bouts.","sources":["claude-1"],"scope_expanding":true,"scope_reason":"A+C"}},{{"id":"C3","severity":"medium","category":"architecture","confidence":"high","file":"src/big.rs","title":"Refactor adjacent pipeline","detail":"Large rewrite.","sources":["claude-1"],"scope_expanding":true,"scope_reason":"D"}}],"contradictions":[]}}}}"#,
+            super::PR_URL
+        )
+    };
+    let (cycle_root_id, proposal_id) = stage_verdict(&db, "head-multi", three_scoped_payload, "multi-scoped");
+    apply_verdict(&db, &proposal_id, &open_head("head-multi")).unwrap();
+    let decision_id = live_scope_decision_id(&db, &cycle_root_id).expect("decision chore must exist");
+
+    // Before answering, all three findings appear as unanswered in durable metrics.
+    let before = db
+        .review_scope_stats(&crate::work::ReviewScopeStatsFilter::default())
+        .unwrap();
+    assert_eq!(before.totals.decisions_raised, 1);
+    assert_eq!(before.totals.findings_held, 3);
+    assert_eq!(before.totals.by_answer.unanswered, 3);
+    assert_eq!(before.totals.by_trigger.a, 1);
+    assert_eq!(before.totals.by_trigger.b, 1);
+    assert_eq!(before.totals.by_trigger.c, 1);
+    assert_eq!(before.totals.by_trigger.d, 1);
+
+    db.answer_operator_question_with(
+        &decision_id,
+        OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([
+                ("C1".to_owned(), CHOICE_IN_SCOPE.to_owned()),
+                ("C2".to_owned(), CHOICE_OUT_OF_SCOPE.to_owned()),
+                ("C3".to_owned(), CHOICE_FOLLOW_UP.to_owned()),
+            ]),
+        },
+        &open_head("head-multi"),
+    )
+    .unwrap();
+
+    // Revision contains ONLY C1.
+    let revision_id: String = raw(&db)
+        .query_row(
+            "SELECT id FROM tasks WHERE kind = 'revision' AND deleted_at IS NULL AND parent_task_id = ?1",
+            params![cycle_root_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let revision = read_task(&db, &revision_id);
+    assert!(
+        revision.description.contains("Add Slack webhook"),
+        "{}",
+        revision.description
+    );
+    assert!(
+        !revision.description.contains("Stored repechage bouts"),
+        "{}",
+        revision.description
+    );
+    assert!(
+        !revision.description.contains("Refactor adjacent pipeline"),
+        "{}",
+        revision.description
+    );
+
+    // Follow-up contains ONLY C3.
+    let followup_id: String = raw(&db)
+        .query_row(
+            "SELECT id FROM tasks WHERE deleted_at IS NULL AND created_via LIKE 'pr_review:scope-followup:%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let followup = read_task(&db, &followup_id);
+    assert!(
+        followup.description.contains("Refactor adjacent pipeline"),
+        "{}",
+        followup.description
+    );
+    assert!(
+        !followup.description.contains("Add Slack webhook"),
+        "{}",
+        followup.description
+    );
+    assert!(
+        !followup.description.contains("Stored repechage bouts"),
+        "{}",
+        followup.description
+    );
+
+    // Metrics reflect all three individual dispositions and a non-null median TTA.
+    let after = db
+        .review_scope_stats(&crate::work::ReviewScopeStatsFilter::default())
+        .unwrap();
+    assert_eq!(after.totals.by_answer.in_scope, 1);
+    assert_eq!(after.totals.by_answer.dropped, 1);
+    assert_eq!(after.totals.by_answer.follow_up, 1);
+    assert_eq!(after.totals.by_answer.unanswered, 0);
+    assert!(after.totals.median_time_to_answer_secs.is_some());
+
+    // Later-round brief context includes dropped (C2), follow-up (C3), and pending in-scope (C1).
+    let prior = db.dropped_review_scope_findings(&cycle_root_id).unwrap();
+    assert_eq!(
+        prior.len(),
+        3,
+        "expected all three prior decisions in context: {prior:?}"
+    );
+}
+
+#[test]
+fn ordinary_high_finding_sharing_dropped_title_is_never_suppressed() {
+    let (_dir, db) = open_db();
+    let cycle_root_id = open_review_root(&db);
+    let first_proposal = stage_verdict_on(
+        &db,
+        &cycle_root_id,
+        "head-1",
+        scoped_only_verdict_payload,
+        "drop-title-round-1",
+    );
+    apply_verdict(&db, &first_proposal, &open_head("head-1")).unwrap();
+    let decision_id = live_scope_decision_id(&db, &cycle_root_id).unwrap();
+    db.answer_operator_question(
+        &decision_id,
+        OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([("C2".to_owned(), CHOICE_OUT_OF_SCOPE.to_owned())]),
+        },
+    )
+    .unwrap();
+
+    // Round 2 has an ORDINARY (scope_expanding=false) high finding with the exact same file and title.
+    let ordinary_same_title = |batch_id: &str, target_sha: &str| {
+        format!(
+            r#"{{"batch_id":"{batch_id}","verdict":{{"batch_id":"{batch_id}","pr_url":"{}","target_sha":"{target_sha}","phase":"pre_merge","summary":"Ordinary high bug.","revision_warranted":true,"findings":[{{"id":"C1","severity":"high","category":"correctness","confidence":"high","file":"src/store.rs","title":"Stored repechage bouts would duplicate on re-sync","detail":"Real bug in PR code.","sources":["claude-1"],"scope_expanding":false}}],"contradictions":[]}}}}"#,
+            super::PR_URL
+        )
+    };
+    let second_proposal = stage_verdict_on(&db, &cycle_root_id, "head-2", ordinary_same_title, "drop-title-round-2");
+    let created = apply_verdict(&db, &second_proposal, &open_head("head-2"))
+        .unwrap()
+        .expect("ordinary high finding must never be suppressed by a dropped scope title");
+    let revision = read_task(&db, &created);
+    assert!(
+        revision
+            .description
+            .contains("Stored repechage bouts would duplicate on re-sync")
+    );
+    let verdict = db.latest_review_verdict(&cycle_root_id).unwrap().unwrap();
+    assert_eq!(verdict.findings_count, 1);
+    assert_eq!(verdict.gate_outcome, REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS);
+}
+
+#[test]
+fn followup_routed_finding_is_suppressed_and_reworded_finding_is_not_blindly_dropped() {
+    let (_dir, db) = open_db();
+    let cycle_root_id = open_review_root(&db);
+    let first_proposal = stage_verdict_on(
+        &db,
+        &cycle_root_id,
+        "head-a",
+        scoped_only_verdict_payload,
+        "followup-round-1",
+    );
+    apply_verdict(&db, &first_proposal, &open_head("head-a")).unwrap();
+    let decision_id = live_scope_decision_id(&db, &cycle_root_id).unwrap();
+    db.answer_operator_question_with(
+        &decision_id,
+        OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([("C2".to_owned(), CHOICE_FOLLOW_UP.to_owned())]),
+        },
+        &open_head("head-a"),
+    )
+    .unwrap();
+
+    // Round 2 repeats the same follow-up finding: must be suppressed (no new card).
+    let second_proposal = stage_verdict_on(
+        &db,
+        &cycle_root_id,
+        "head-b",
+        scoped_only_verdict_payload,
+        "followup-round-2",
+    );
+    apply_verdict(&db, &second_proposal, &open_head("head-b")).unwrap();
+    assert!(
+        live_scope_decision_id(&db, &cycle_root_id).is_none(),
+        "a finding already routed to follow-up must not raise a duplicate card"
+    );
+    let prior = db.dropped_review_scope_findings(&cycle_root_id).unwrap();
+    assert_eq!(prior.len(), 1);
+    assert_eq!(prior[0].decision, CHOICE_FOLLOW_UP);
+    assert_eq!(prior[0].file.as_deref(), Some("src/store.rs"));
+
+    // Round 3 emits a reworded scope finding: engine does not blindly suppress by
+    // loose title matching (rephrasings are prevented via the brief context above).
+    let reworded_payload = |batch_id: &str, target_sha: &str| {
+        format!(
+            r#"{{"batch_id":"{batch_id}","verdict":{{"batch_id":"{batch_id}","pr_url":"{}","target_sha":"{target_sha}","phase":"pre_merge","summary":"Reworded scope finding.","revision_warranted":true,"findings":[{{"id":"C2","severity":"high","category":"correctness","confidence":"high","file":"src/store.rs","title":"Re-sync could duplicate persisted repechage bouts","detail":"Reconcile stored bouts.","sources":["claude-1"],"scope_expanding":true,"scope_reason":"A+C"}}],"contradictions":[]}}}}"#,
+            super::PR_URL
+        )
+    };
+    let third_proposal = stage_verdict_on(&db, &cycle_root_id, "head-c", reworded_payload, "followup-round-3");
+    apply_verdict(&db, &third_proposal, &open_head("head-c")).unwrap();
+    assert!(
+        live_scope_decision_id(&db, &cycle_root_id).is_some(),
+        "a reworded scope finding has a distinct identity key; brief context handles rephrasings"
+    );
 }

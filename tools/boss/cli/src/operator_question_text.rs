@@ -18,6 +18,7 @@ pub(crate) fn operator_question_lines(record: &OperatorQuestionRecord) -> Vec<St
         OperatorAnswerType::CreatePrerequisiteTask { .. } => "create_prerequisite_task",
         OperatorAnswerType::LinkPrerequisiteTask { .. } => "link_prerequisite_task",
         OperatorAnswerType::MultipleChoice { .. } => "multiple_choice",
+        OperatorAnswerType::PerItemChoice { .. } => "per_item_choice",
     };
     lines.push(format!(
         "  Answer type: {answer_type}; asked: {}; execution: {}",
@@ -69,6 +70,13 @@ pub(crate) fn operator_question_lines(record: &OperatorQuestionRecord) -> Vec<St
         } else {
             lines.extend(choices.iter().map(|choice| format!("    {choice}")));
         }
+    }
+    if let OperatorAnswerType::PerItemChoice { items, choices } = &q.answer_type {
+        lines.push("  Items:".into());
+        lines.extend(items.iter().map(|item| format!("    {}: {}", item.id, item.label)));
+        lines.push("  Options per item:".into());
+        lines.extend(choices.iter().map(|choice| format!("    {choice}")));
+        lines.push("  Answer with: --choice \"<id>=<option>;<id>=<option>\" (or JSON object)".into());
     }
     if let Some(answer) = &record.answer {
         lines.push(format!(

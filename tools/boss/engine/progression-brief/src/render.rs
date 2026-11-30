@@ -512,6 +512,11 @@ fn render_answer(answer: &OperatorAnswer) -> String {
         OperatorAnswer::YesNo { value: true } => "Yes".to_owned(),
         OperatorAnswer::YesNo { value: false } => "No".to_owned(),
         OperatorAnswer::MultipleChoice { value } => value.clone(),
+        OperatorAnswer::PerItemChoice { choices } => choices
+            .iter()
+            .map(|(id, value)| format!("{id}={value}"))
+            .collect::<Vec<_>>()
+            .join("; "),
     }
 }
 

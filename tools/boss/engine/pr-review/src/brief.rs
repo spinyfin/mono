@@ -55,12 +55,15 @@ impl DesignDocSection {
     }
 }
 
-/// A review finding the repo owner already marked out of scope for this PR.
+/// A prior scope-gate decision on this PR (dropped, routed to separate work,
+/// or accepted in scope with its revision still pending).
 ///
-/// Later reviewers and the consolidating supervisor must not re-raise it.
+/// Later reviewers and the consolidating supervisor see these as context and
+/// must not re-raise findings already dropped or routed to separate work.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DroppedScopeFinding {
     pub id: Option<String>,
+    pub file: Option<String>,
     pub title: String,
     pub scope_reason: String,
     pub decision: String,
@@ -343,13 +346,20 @@ pub fn render_brief_packet_block(packet: &ReviewBriefPacket) -> String {
 
     if !packet.dropped_scope_findings.is_empty() {
         out.push_str(
-            "**Dropped scope findings** (the repo owner marked these out of scope for this PR; \
-             do not re-raise them):\n",
+            "**Prior scope decisions** (do not re-raise findings marked out of scope or routed \
+             to separate work, including rephrasings; findings marked in scope are already queued \
+             for revision):\n",
         );
         for finding in &packet.dropped_scope_findings {
             let id = finding.id.as_deref().unwrap_or("?");
+            let file_prefix = finding
+                .file
+                .as_deref()
+                .filter(|f| !f.is_empty())
+                .map(|f| format!(" (`{f}`)"))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "- `{id}` [{}] {} — {}\n",
+                "- `{id}` [{}]{file_prefix} {} — {}\n",
                 finding.scope_reason, finding.title, finding.decision
             ));
         }
@@ -547,6 +557,7 @@ mod tests {
             deferred_scope_declarations: Vec::new(),
             dropped_scope_findings: vec![DroppedScopeFinding {
                 id: Some("C2".to_owned()),
+                file: Some("src/store.rs".to_owned()),
                 title: "Stored repechage bouts would duplicate on re-sync".to_owned(),
                 scope_reason: "A+C".to_owned(),
                 decision: "Out of scope: drop".to_owned(),
@@ -554,8 +565,8 @@ mod tests {
             unresolved: Vec::new(),
         };
         let block = render_brief_packet_block(&packet);
-        assert!(block.contains("Dropped scope findings"));
-        assert!(block.contains("`C2` [A+C]"));
+        assert!(block.contains("Prior scope decisions"));
+        assert!(block.contains("`C2` [A+C] (`src/store.rs`)"));
         assert!(block.contains("Stored repechage bouts would duplicate on re-sync"));
         assert!(block.contains("do not re-raise"));
     }

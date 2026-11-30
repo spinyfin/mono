@@ -2833,10 +2833,28 @@ impl WorkDb {
             {
                 archive_reason = Some("the owner chose to archive this item in an operator question");
             }
-            (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
+            (OperatorAnswer::PerItemChoice { choices }, OperatorAnswerType::PerItemChoice { .. })
                 if crate::review_scope_gate::is_scope_gate_item(&task) =>
             {
                 self.answer_review_scope_gate_in_tx(
+                    &mut crate::review_scope_gate::ScopeGateTx {
+                        pending: &mut pending,
+                        tx: &tx,
+                        pr_checker,
+                        attribution: crate::task_status_audit::WriteAttribution { actor, provenance },
+                    },
+                    &task,
+                    &question.question,
+                    &choices,
+                    &now,
+                    answered_at,
+                )?;
+                archive_reason = Some("review scope-gate decision recorded");
+            }
+            (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
+                if crate::review_scope_gate::is_scope_gate_item(&task) =>
+            {
+                self.answer_review_scope_gate_single_in_tx(
                     &mut crate::review_scope_gate::ScopeGateTx {
                         pending: &mut pending,
                         tx: &tx,
