@@ -100,14 +100,22 @@ pub fn classify_review_section(task: &Task) -> Option<ReviewSection> {
     Some(ReviewSection::Pending)
 }
 
-fn is_deferred_conflict_ready(task: &Task) -> bool {
-    task.conflict_resolution_deferred
-        && task.pr_mergeable_state.as_deref() == Some("conflicting")
-        && task.status == TaskStatus::InReview
+/// Shared "otherwise ready" checks that both `ready_for_review` and the
+/// deferred-conflict Ready section use. Mergeability is left to the caller
+/// so `attach_ready_for_review_flag` can require `mergeable` while
+/// [`classify_review_section`] can accept a deferred conflict.
+pub(crate) fn is_ready_ignoring_mergeability(task: &Task) -> bool {
+    task.status == TaskStatus::InReview
         && task.pr_url.is_some()
         && task.blocked_reason.is_none()
         && !task.has_in_progress_revision
         && task.ci_required_state.as_deref() == Some("success")
+}
+
+fn is_deferred_conflict_ready(task: &Task) -> bool {
+    task.conflict_resolution_deferred
+        && task.pr_mergeable_state.as_deref() == Some("conflicting")
+        && is_ready_ignoring_mergeability(task)
 }
 
 /// Set `review_section` on every task and chore. Called by `get_work_tree`
@@ -254,6 +262,7 @@ mod tests {
         t.pr_mergeable_state = Some("conflicting".to_owned());
         t.conflict_resolution_deferred = true;
         t.ready_for_review = false;
+        assert!(is_ready_ignoring_mergeability(&t));
         assert_eq!(classify_review_section(&t), Some(ReviewSection::Ready));
     }
 

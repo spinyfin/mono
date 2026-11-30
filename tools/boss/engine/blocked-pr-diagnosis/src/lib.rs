@@ -329,6 +329,11 @@ pub struct BlockedFacts {
     pub blocked_detail: Option<String>,
     pub ci_required_state: Option<String>,
     pub pr_mergeable_state: Option<String>,
+    /// Open conflict-deferral ledger row: GitHub reports conflicting, but
+    /// resolution is held until a merge is requested. Same fact as
+    /// `Task::conflict_resolution_deferred`.
+    #[builder(default)]
+    pub conflict_resolution_deferred: bool,
     pub revisions: Vec<RevisionFacts>,
     /// Dead-revision re-dispatches already recorded for this PR head, across
     /// every revision of the card.
@@ -472,7 +477,7 @@ pub fn is_review_blocked(f: &BlockedFacts) -> bool {
     f.is_blocked()
         || f.blocked_reason.is_some()
         || f.ci_required_state.as_deref() == Some("fail")
-        || f.pr_mergeable_state.as_deref() == Some("conflicting")
+        || (f.pr_mergeable_state.as_deref() == Some("conflicting") && !f.conflict_resolution_deferred)
         || in_revision_blocked_only
 }
 
@@ -484,8 +489,8 @@ pub fn diagnose(f: &BlockedFacts) -> Option<Diagnosis> {
             "a reviewer requested changes; address the review and push",
         ));
     }
-    let conflicting =
-        f.pr_mergeable_state.as_deref() == Some("conflicting") || f.blocked_reason.as_deref() == Some("merge_conflict");
+    let conflicting = (f.pr_mergeable_state.as_deref() == Some("conflicting") && !f.conflict_resolution_deferred)
+        || f.blocked_reason.as_deref() == Some("merge_conflict");
     if conflicting {
         return Some(diagnose_conflict(f));
     }
@@ -1030,6 +1035,18 @@ mod tests {
             !is_review_blocked(&f),
             "one running revision is In Revision, not Blocked"
         );
+    }
+
+    #[test]
+    fn deferred_conflict_is_not_review_blocked() {
+        let mut f = in_review();
+        f.pr_mergeable_state = Some("conflicting".into());
+        f.conflict_resolution_deferred = true;
+        assert!(!is_review_blocked(&f));
+        assert_eq!(diagnose(&f), None);
+        f.ci_required_state = Some("fail".into());
+        f.ci.failing_checks = vec!["checks".into()];
+        assert!(is_review_blocked(&f), "failing CI still blocks a deferred conflict");
     }
 
     #[test]

@@ -116,11 +116,14 @@ fn decide(intent: &MergeIntent, current_head: Option<&str>, remediation: MergeIn
 }
 
 /// Settle the standing merge request for `candidate`, if it has one and its
-/// card is back in Review's Ready section with no merge attempt and no fix
-/// in flight. Called on a definitive clean probe of an item that is not
-/// parked. Ready is the engine's own definition of "could be merged right
-/// now" (`classify_review_section`): in review, not blocked, no revision
-/// queued or running, no AI review pending, required CI green, mergeable.
+/// card is back in Review's Ready section with a mergeable PR, no merge
+/// attempt and no fix in flight. Called on a definitive clean probe of an
+/// item that is not parked. Ready is the engine's grouping of reviewable
+/// cards (`classify_review_section`): in review, not blocked, no revision
+/// queued or running, no AI review pending, required CI green. Ready can
+/// also hold a deferred-conflict card that is otherwise reviewable;
+/// settling still requires `pr_mergeable_state == mergeable`, so those
+/// cards wait.
 pub async fn settle_after_clean_probe(db: &WorkDb, publisher: &dyn ExecutionPublisher, candidate: &PendingMergeCheck) {
     match settle(db, candidate) {
         Ok(Some(end)) => {
@@ -156,6 +159,11 @@ fn settle(db: &WorkDb, candidate: &PendingMergeCheck) -> anyhow::Result<Option<M
     if task.review_section != Some(ReviewSection::Ready) {
         return Ok(None);
     }
+    // Ready also holds deferred-conflict cards that are otherwise reviewable.
+    // Settling a merge request still requires the PR to actually be mergeable.
+    if task.pr_mergeable_state.as_deref() != Some("mergeable") {
+        return Ok(None);
+    }
     // A submission that is still live owns what happens next: GitHub's
     // queue or armed auto-merge, or Trunk's resubmit after an eviction fix.
     if db
@@ -187,7 +195,10 @@ fn settle(db: &WorkDb, candidate: &PendingMergeCheck) -> anyhow::Result<Option<M
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::work::{CiRemediationInsertInput, GithubMergeIntentInsertInput, PrPollStateInput, WorkItemPatch};
+    use crate::work::{
+        CiRemediationInsertInput, ConflictResolutionInsertInput, GithubMergeIntentInsertInput, PrPollStateInput,
+        WorkItemPatch,
+    };
     use boss_execution_contracts::NoopExecutionPublisher;
     use boss_protocol::{MERGE_INTENT_ACTIVE, MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE};
 
@@ -371,6 +382,50 @@ mod tests {
                 other => panic!("expected a chore, got {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_deferred_conflict_ready_card_does_not_settle() {
+        let f = fixture(APPROVED);
+        let id = &f.candidate.work_item_id;
+        f.db.record_merge_intent(id, PR, Some(APPROVED)).unwrap();
+        f.db.update_task_pr_poll_state(
+            id,
+            PrPollStateInput {
+                caller: "merge_intent_test",
+                ci_required_state: "success",
+                review_required_state: "approved",
+                pr_mergeable_state: "conflicting",
+                pr_head_sha: Some(APPROVED),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        f.db.record_conflict_deferral(
+            ConflictResolutionInsertInput::builder()
+                .product_id(&f.candidate.product_id)
+                .work_item_id(id)
+                .pr_url(PR)
+                .pr_number(42)
+                .head_branch("feature")
+                .base_branch("main")
+                .head_sha_before(APPROVED)
+                .build(),
+        )
+        .unwrap();
+        match f.db.get_work_item(id).unwrap() {
+            WorkItem::Task(task) | WorkItem::Chore(task) => {
+                assert_eq!(task.review_section, Some(ReviewSection::Ready));
+                assert!(task.conflict_resolution_deferred);
+                assert!(!task.ready_for_review);
+            }
+            other => panic!("expected a chore, got {other:?}"),
+        }
+        f.settle().await;
+        assert!(
+            f.standing().is_some(),
+            "a deferred conflict in Ready is not mergeable, so the request stays standing"
+        );
     }
 
     #[tokio::test]
