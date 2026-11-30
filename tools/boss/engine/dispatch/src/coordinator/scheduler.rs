@@ -938,8 +938,8 @@ impl ExecutionCoordinator {
     ///
     /// # Preemption: mainline's last resort
     ///
-    /// When a *mainline* row misses its claim and the interactive pool is
-    /// full across all pages, the drain may stop one in-progress spilled
+    /// When a *mainline* row misses its claim and either no interactive
+    /// slot is free on any page or the live-worker cap is reached, the drain may stop one in-progress spilled
     /// automation run and requeue its work to free a slot — see
     /// [`Self::try_preempt_automation_for`]. Never for a review or
     /// automation row, never against a mainline or review victim, and at
@@ -2118,7 +2118,8 @@ impl ExecutionCoordinator {
     /// uses, where teardown failure is recoverable) would instead strand
     /// a cancelled-but-still-alive worker here.
     async fn try_preempt_automation_for(self: &Arc<Self>, execution: &WorkExecution) -> PreemptionAttempt {
-        // Re-check fullness under the current pool state. The claim that
+        // Re-check the trigger (no free interactive slot on any page, or the
+        // live-worker cap reached) under the current pool state. The claim that
         // just failed is strong evidence, but a slot may have freed in
         // between — and preemption is destructive enough to be worth
         // proving the precondition rather than inferring it.
@@ -2242,6 +2243,8 @@ impl ExecutionCoordinator {
                     .with_work_item(&victim.work_item_id)
                     .with_worker(&victim.worker_id)
                     .with_details(serde_json::json!({
+                        // Stable for dispatch-diagnose consumers; also covers
+                        // cap-held starvation with idle slots.
                         "reason": "mainline_starved_no_free_interactive_slot",
                         "preempting_execution_id": execution.id,
                         "preempting_work_item_id": execution.work_item_id,

@@ -719,8 +719,8 @@ async fn mainline_preempts_spilled_automation_when_every_interactive_slot_is_bus
 /// held by the cap must still preempt a spilled run instead of starving.
 #[tokio::test]
 async fn mainline_preempts_spilled_automation_when_held_by_cap_with_idle_slots() {
-    const MAIN_POOL: usize = WORKER_PAGE_SIZE * 3; // pool is far larger than the cap
-    const CAP: usize = WORKER_PAGE_SIZE;
+    const MAIN_POOL: usize = MAX_WORKER_POOL_SIZE; // full-size pool, far larger than the cap
+    const CAP: usize = WORKER_PAGE_SIZE * 2; // 16 live workers
 
     let dir = tempdir().unwrap();
     let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
@@ -747,11 +747,24 @@ async fn mainline_preempts_spilled_automation_when_held_by_cap_with_idle_slots()
     coordinator.kick();
     // 1 in the automation pool + CAP spilled onto the main pool.
     wait_for_running_count(&db, CAP + 1).await;
+    let main_pool_automation = coordinator
+        .worker_pool()
+        .claims()
+        .await
+        .into_iter()
+        .filter(|c| {
+            let work_item = db.get_execution(&c.execution_id).unwrap().work_item_id;
+            auto_chores.contains(&work_item)
+        })
+        .count();
+    assert_eq!(
+        main_pool_automation, CAP,
+        "test precondition: {CAP} automation runs must have spilled onto the main pool"
+    );
     assert!(
         coordinator.worker_pool().idle_count().await > 0,
         "test precondition: interactive slots must still be idle"
     );
-    assert!(!auto_chores.is_empty());
 
     let late = create_test_chore(&db, product.id.clone(), "Late mainline chore");
     db.request_execution(
@@ -773,6 +786,22 @@ async fn mainline_preempts_spilled_automation_when_held_by_cap_with_idle_slots()
         1,
         "a cap-held mainline row must preempt one spilled automation run"
     );
+
+    // The mainline row must actually obtain the freed worker, and the live
+    // count must stay within the cap.
+    for _ in 0..300 {
+        if !claimed_worker_ids_for(&coordinator, &db, &late.id).await.is_empty() {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        claimed_worker_ids_for(&coordinator, &db, &late.id).await.len(),
+        1,
+        "the cap-held mainline row must claim a worker after the preemption"
+    );
+    let live = coordinator.worker_pool().claims().await.len();
+    assert!(live <= CAP, "live main-pool workers {live} must stay <= cap {CAP}");
 }
 
 /// A capped mainline row must hold its per-repo lease permit BEFORE it

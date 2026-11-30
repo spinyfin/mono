@@ -26,7 +26,7 @@
 //!    mainline work currently wants.
 //!
 //! 2. **Preemption.** When a mainline item is ready and there is NO free
-//!    interactive slot on either page, one in-progress *spilled*
+//!    interactive slot on any page, or the live-worker cap is reached, one in-progress *spilled*
 //!    automation run may be stopped and requeued to make room. Last
 //!    resort, mainline only, never for another automation item, and at
 //!    most one per drain pass.
@@ -63,7 +63,9 @@ pub(crate) struct PreemptionCandidate {
 /// `true` when a mainline item may preempt to obtain an interactive slot:
 /// every interactive slot (all pages) is occupied.
 ///
-/// This is the "last resort" gate. Callers must ALSO have established
+/// This is one of two preconditions for preemption; the other is the
+/// live-worker cap being reached while slots are still idle (the scheduler
+/// checks it separately). Either one makes preemption a last resort. Callers must ALSO have established
 /// that the item being dispatched is mainline — never automation, never
 /// review (see the module docs). Deliberately keyed on the pool being
 /// literally full rather than on a claim having failed, so the intent
