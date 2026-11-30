@@ -187,7 +187,7 @@ pub fn render_revision_instructions(result: &ReviewResult, origin: ReviewOrigin)
          ```\n\
          \n\
          Cite something checkable in `--evidence` (a `file:line` reference, a backticked\n\
-         test/command/symbol, or a quoted passage from the brief). Never reject or skip\n\
+         test/command/symbol, or a quoted passage from the task description). Never reject or skip\n\
          a finding silently.\n\
          \n",
         origin.describe(),
