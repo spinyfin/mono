@@ -200,8 +200,12 @@ build:dev-remote --workspace_status_command=tools/remote-execution/dev-remote-wo
 # also pay ~185-226s of sleeps per exhausted retry sequence. Two sequential
 # failing RPCs can pay twice; this is not a whole-action bound. Execution has
 # no remote_timeout deadline, so a silent execution stream needs the watchdog.
-# Accept this trade to cover >=3m DNS outages without shortening cache-transfer
-# deadlines. dev-local opts out immediately. Source: bazelbuild/bazel@9.3.3,
+# Because retries are per call, Bazel has no circuit breaker by default, and
+# the watchdog ignores unreachable/refused endpoints, a mid-build hub death or
+# network drop stalls roughly with remaining remote actions divided by
+# concurrency; Ctrl-C and re-run with --config=dev-local when the hub is known
+# to be down. Accept this trade to cover >=3m DNS outages without shortening
+# cache-transfer deadlines. Source: bazelbuild/bazel@9.3.3,
 # remote/options/RemoteOptions.java (remote_timeout), RemoteGrpcServiceConfig.java
 # (capabilities/cache deadlines), RemoteRetrier.java (backoff). See
 # tools/remote-execution/README.md for the derivation and watchdog interaction.
