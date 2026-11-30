@@ -19,7 +19,7 @@
 //!   it. It never overrides a pause the owner has not confirmed: a paused
 //!   engine refuses the gesture with the pause's reason.
 use boss_engine_storage_values::dispatch_pause::exempts_work;
-use boss_protocol::RequestExecutionInput;
+use boss_protocol::{DispatchAdmissionEntryPoint, RequestExecutionInput};
 
 use super::lease_limiter::LeaseAttemptGuard;
 use super::scheduler::DrainDispatchClaim;
@@ -135,7 +135,7 @@ struct ForcedDispatchClaim {
     execution: WorkExecution,
     worker_id: String,
     // Declared so the permit is released before the reservation.
-    _lease_attempt: Option<LeaseAttemptGuard>,
+    lease_attempt: Option<LeaseAttemptGuard>,
     _reservation: DispatchReservation,
 }
 
@@ -443,7 +443,7 @@ impl ExecutionCoordinator {
         Ok(ForcedDispatchClaim {
             execution,
             worker_id,
-            _lease_attempt: lease_attempt,
+            lease_attempt,
             _reservation: reservation,
         })
     }
@@ -551,13 +551,38 @@ impl ExecutionCoordinator {
             self.recover_failed_dispatch(execution, worker_id, &err).await;
             return Err(err);
         }
-        if claim._lease_attempt.is_none() && !self.spoke_lease_retry_skips_repo_bound(execution) {
-            claim._lease_attempt = Some(
-                self.repo_lease_limiter
-                    .begin(&execution.repo_remote_url, &execution.id)
-                    .await
-                    .with_kick(Arc::clone(self)),
-            );
+        if claim.lease_attempt.is_none() && !self.spoke_lease_retry_skips_repo_bound(execution) {
+            if let Some(guard) = self
+                .repo_lease_limiter
+                .try_begin(&execution.repo_remote_url, &execution.id)
+            {
+                claim.lease_attempt = Some(guard.with_kick(Arc::clone(self)));
+            } else {
+                if let Some(updated) = self.record_dispatch_wait_reason(execution, WAITING_FOR_WORKSPACE_REASON, None) {
+                    self.publish_dispatch_runtime_changed(&[updated], "board_launch_repo_lease_wait")
+                        .await;
+                }
+                let begin_fut = self.repo_lease_limiter.begin(&execution.repo_remote_url, &execution.id);
+                tokio::pin!(begin_fut);
+                let mut cancel_poll = tokio::time::interval(Duration::from_millis(100));
+                cancel_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                // We just checked `abort_if_no_longer_claimed` above; wait one tick before re-checking.
+                cancel_poll.tick().await;
+                let guard = loop {
+                    tokio::select! {
+                        guard = &mut begin_fut => break guard,
+                        _ = cancel_poll.tick() => {
+                            if let Some(finish) = self
+                                .abort_if_no_longer_claimed(execution, worker_id, &mut spawn_claim)
+                                .await?
+                            {
+                                return Ok(finish);
+                            }
+                        }
+                    }
+                };
+                claim.lease_attempt = Some(guard.with_kick(Arc::clone(self)));
+            }
             if let Some(finish) = self
                 .abort_if_no_longer_claimed(execution, worker_id, &mut spawn_claim)
                 .await?
@@ -657,60 +682,84 @@ impl ExecutionCoordinator {
     /// merge-conflict work the engine mints for it stays admitted while focus
     /// mode excludes it.
     ///
-    /// The gesture is not a pause override. While a pause holds this item the
-    /// request is refused before anything is written. A confirmed override
-    /// admits only the observed operator-pause generation. A `critical` item keeps the
-    /// exemption the drain gives it from a default-scope operator pause.
+    /// Without confirmation the gesture never overrides a pause; a confirmed
+    /// override admits only the observed operator-pause generation. A
+    /// `critical` item keeps the exemption the drain gives it from a
+    /// default-scope operator pause.
     ///
-    /// A refusal records no launch intent. A newly created execution is
-    /// cancelled unless allocation refusal already failed it visibly. A
-    /// reused queued or stale CI-remediation execution retains its prior state.
-    /// The caller owns reverting the status move. For an already-active worker,
-    /// an intent-write failure is logged without refusing the move.
+    /// Refusal happens before any task status write and records no launch
+    /// intent. On acceptance, `commit_board_launch` commits the move to
+    /// `active`, the explicit-start effects and launch intent together. A
+    /// newly created execution is cancelled on refusal unless allocation
+    /// refusal already failed it visibly; a reused queued or stale
+    /// CI-remediation execution retains its prior state. For an
+    /// already-active worker, an intent-write failure is logged without
+    /// refusing the move.
     pub async fn launch_from_board_move(
         self: &Arc<Self>,
         mut input: RequestExecutionInput,
         live_states: Arc<dyn LiveWorkerLiveness>,
     ) -> Result<BoardLaunchOutcome> {
+        let entry_point = input.entry_point.unwrap_or(DispatchAdmissionEntryPoint::AppDrag);
         if let Some(reason) = self.runtime_dispatch_preflight_block_reason() {
+            if input.bypass_dispatch_pause {
+                let pause = self.dispatch_pause_snapshot();
+                if pause.active {
+                    let work_item_id = self
+                        .work_db
+                        .resolve_work_item_ref(&input.work_item_id)
+                        .unwrap_or_else(|_| input.work_item_id.clone());
+                    self.emit_pause_override_refused(&work_item_id, entry_point, &pause, &reason)
+                        .await;
+                }
+            }
             return Err(ForcedDispatchRefusal::DispatchUnavailable(reason).into());
         }
         let confirmed_pause = if input.bypass_dispatch_pause {
             let preview = self.evaluate_board_dispatch_admission(&input.work_item_id).await?;
-            let bypass =
-                pause_bypass_decision(&preview, input.observed_pause_since_epoch_s).map_err(anyhow::Error::msg)?;
-            if bypass {
-                preview.pause.paused_since_epoch_s
-            } else {
-                None
+            match pause_bypass_decision(&preview, input.observed_pause_since_epoch_s) {
+                Ok(true) => Some(preview.pause),
+                Ok(false) => None,
+                Err(reason) => {
+                    self.emit_pause_override_refused(&preview.work_item_id, entry_point, &preview.pause, &reason)
+                        .await;
+                    return Err(anyhow::Error::msg(reason));
+                }
             }
         } else {
             None
         };
+        let confirmed_since = confirmed_pause.as_ref().and_then(|pause| pause.paused_since_epoch_s);
         let facts = self.work_db.dispatch_admission_facts(&input.work_item_id)?;
         let work_item_id = facts.resolved_work_item_id.clone();
         input.work_item_id = work_item_id.clone();
         let critical_main = facts.targets_main_pool && facts.is_critical;
         if let Some(pause) = self.dispatch_pause()
-            && confirmed_pause != Some(pause.since_epoch_s)
+            && confirmed_since != Some(pause.since_epoch_s)
             && !exempts_work(
                 pause.accepts_pause_bypass(),
                 facts.exempt_from_operator_pause,
                 critical_main,
             )
         {
+            let detail = format!(
+                "dispatch is paused ({origin}, scope {scope}): {reason}",
+                origin = pause.origin.as_metadata_str(),
+                scope = pause.scope.as_str(),
+                reason = pause.reason,
+            );
+            if input.bypass_dispatch_pause {
+                let snapshot = self.dispatch_pause_snapshot();
+                self.emit_pause_override_refused(&work_item_id, entry_point, &snapshot, &detail)
+                    .await;
+            }
             return Err(ForcedDispatchRefusal::Paused {
-                detail: format!(
-                    "dispatch is paused ({origin}, scope {scope}): {reason}",
-                    origin = pause.origin.as_metadata_str(),
-                    scope = pause.scope.as_str(),
-                    reason = pause.reason,
-                ),
+                detail,
                 reason: pause.reason.to_string(),
             }
             .into());
         }
-        let admission = if let Some(since_epoch_s) = confirmed_pause {
+        let admission = if let Some(since_epoch_s) = confirmed_since {
             DispatchAdmission::BoardPauseOverride { since_epoch_s }
         } else if critical_main {
             DispatchAdmission::Critical
@@ -718,14 +767,24 @@ impl ExecutionCoordinator {
             DispatchAdmission::Queued
         };
 
+        let has_worker = self.live_worker_predicate(live_states);
         let mut stale = None;
-        let prepared = self.work_db.prepare_board_execution(input.clone(), |id| {
-            let live = live_states.is_run_live(id) || self.starting_worker_nonblocking(id);
+        let prepared = match self.work_db.prepare_board_execution(input.clone(), |id| {
+            let live = has_worker(id);
             if !live {
                 stale = Some(id.to_owned());
             }
             live
-        })?;
+        }) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                if let Some(pause) = confirmed_pause.as_ref() {
+                    self.emit_pause_override_refused(&work_item_id, entry_point, pause, &format!("{err:#}"))
+                        .await;
+                }
+                return Err(err);
+            }
+        };
         let execution = prepared.execution;
         let claimed = prepared.claimed;
         // A rollback plan exists for a claimed row and for a newly created row
@@ -739,6 +798,10 @@ impl ExecutionCoordinator {
         if let Some(refusal) = prepared.allocation_refusal {
             let err = anyhow::Error::new(refusal);
             self.fail_execution_if_allocation_refused(&execution, &err).await;
+            if let Some(pause) = confirmed_pause.as_ref() {
+                self.emit_pause_override_refused(&work_item_id, entry_point, pause, &format!("{err:#}"))
+                    .await;
+            }
             return Err(err);
         }
         if !claimed
@@ -761,16 +824,8 @@ impl ExecutionCoordinator {
                 if let Some(guard) = board_claim.as_mut() {
                     guard.disarm();
                 }
-                if confirmed_pause.is_some() {
-                    self.dispatch_events
-                        .emit(
-                            DispatchEvent::new(Stage::DispatchPauseOverride, DispatchOutcome::Ok, &execution.id)
-                                .with_work_item(&work_item_id)
-                                .with_details(serde_json::json!({
-                                    "entry_point": "app_drag",
-                                    "paused_since_epoch_s": confirmed_pause,
-                                })),
-                        )
+                if let Some(pause) = confirmed_pause.as_ref() {
+                    self.emit_pause_override(&execution.id, &work_item_id, entry_point, pause)
                         .await;
                 }
                 Ok(BoardLaunchOutcome {
@@ -781,6 +836,12 @@ impl ExecutionCoordinator {
             Err(err) => {
                 if let Some(guard) = board_claim.as_mut() {
                     guard.rollback_now(&format!("start from the board refused: {err:#}"));
+                }
+                if let Some(pause) = confirmed_pause.as_ref() {
+                    let current_pause = self.dispatch_pause_snapshot();
+                    let snapshot = if current_pause.active { &current_pause } else { pause };
+                    self.emit_pause_override_refused(&work_item_id, entry_point, snapshot, &format!("{err:#}"))
+                        .await;
                 }
                 Err(err)
             }
@@ -893,6 +954,43 @@ mod board_claim_guard_tests {
         assert_eq!(
             db.get_execution(&execution_id).unwrap().status,
             ExecutionStatus::Claimed
+        );
+    }
+
+    #[test]
+    fn prepare_board_execution_checks_repo_resolvable_and_files_attention() {
+        let (_dir, db) = open_db();
+        let product_id = create_product(&db);
+        let chore = create_test_chore_manual(&db, product_id.clone(), "missing repo");
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE products SET repo_remote_url = NULL WHERE id = ?1",
+                [&product_id],
+            )
+            .unwrap();
+        let err = db
+            .prepare_board_execution(
+                RequestExecutionInput::builder()
+                    .work_item_id(chore.id.clone())
+                    .explicit_start(true)
+                    .build(),
+                |_| true,
+            )
+            .expect_err("missing repo must refuse prepare_board_execution");
+        assert!(err.to_string().contains("no repo resolution"), "{err:#}");
+        let open_repo_attention: i64 = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM work_attention_items WHERE work_item_id = ?1 AND kind = 'repo_unresolved' AND status = 'open'",
+                [&chore.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            open_repo_attention, 1,
+            "prepare_board_execution must file the sticky repo-unresolved attention item"
         );
     }
 }

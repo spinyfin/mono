@@ -417,7 +417,33 @@ async fn cancelled_board_launch_aborts_cleanly_while_waiting_on_repo_permit() {
     );
     assert_eq!(state.execution_coordinator.worker_pool().claims().await.len(), 1);
 
-    // Cancel the claimed execution while the detached task is waiting on the repo permit.
+    // The waiting launch records the workspace-wait reason on the row while parked.
+    let expected_wait = boss_engine_storage_values::dispatch_wait::WAITING_FOR_WORKSPACE_REASON;
+    for _ in 0..100 {
+        if state
+            .work_db
+            .get_execution(&execution)
+            .unwrap()
+            .dispatch_wait_reason
+            .as_deref()
+            == Some(expected_wait)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        state
+            .work_db
+            .get_execution(&execution)
+            .unwrap()
+            .dispatch_wait_reason
+            .as_deref(),
+        Some(expected_wait),
+        "board launch waiting on repo permit must record workspace-wait reason"
+    );
+
+    // Cancel the claimed execution while both repo permits are still held.
     state
         .work_db
         .cancel_execution_with(
@@ -429,11 +455,22 @@ async fn cancelled_board_launch_aborts_cleanly_while_waiting_on_repo_permit() {
             },
         )
         .expect("cancel waiting claimed execution");
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'todo' WHERE id = ?1", [&seeded.task.id])
+        .unwrap();
 
-    // Release one permit so the waiting task wakes up and observes cancellation.
-    drop(first);
+    // Without releasing any repo permit, the waiting task must observe
+    // cancellation and release its worker slot and in-flight reservation.
     for _ in 0..100 {
-        if state.execution_coordinator.worker_pool().claims().await.is_empty() {
+        if state.execution_coordinator.worker_pool().claims().await.is_empty()
+            && !state
+                .execution_coordinator
+                .inflight_dispatches()
+                .is_work_item_dispatching(&seeded.task.id)
+        {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -441,7 +478,7 @@ async fn cancelled_board_launch_aborts_cleanly_while_waiting_on_repo_permit() {
 
     assert!(
         state.execution_coordinator.worker_pool().claims().await.is_empty(),
-        "worker slot must be released when a waiting board launch is cancelled"
+        "worker slot must be released before any repo permit frees"
     );
     assert_eq!(
         state.work_db.get_execution(&execution).unwrap().status,
@@ -453,19 +490,187 @@ async fn cancelled_board_launch_aborts_cleanly_while_waiting_on_repo_permit() {
             .execution_coordinator
             .inflight_dispatches()
             .is_work_item_dispatching(&seeded.task.id),
-        "in-flight reservation must be released"
+        "in-flight reservation must be released before any repo permit frees"
     );
-    let permit_after = limiter.try_begin(repo, "after-cancel");
-    assert!(
-        permit_after.is_some(),
-        "repo permit must be released back to the limiter"
+
+    // A new drag of the same card is accepted while both permits are still held.
+    assert_moved_to_active(drop_on_doing(&state, &seeded.task.id).await);
+    let replacement = dispatched_by_the_move(&state, &seeded.task.id);
+    assert_ne!(replacement, execution);
+    assert_eq!(
+        state.work_db.get_execution(&replacement).unwrap().status,
+        ExecutionStatus::Claimed
     );
+
+    // Release one permit so the replacement launch proceeds to start.
+    drop(first);
+    wait_until_started(&state, &replacement).await;
+
     let started = boss_dispatch_reader::read_current(&state.dispatch_event_root)
         .expect("read dispatch events")
         .events
         .into_iter()
         .any(|event| event.stage == "run_started" && event.execution_id == execution);
     assert!(!started, "cancelled waiting execution must never emit run_started");
-    drop(permit_after);
     drop(second);
+}
+
+#[tokio::test]
+async fn confirmed_board_override_emits_audit_events_on_refusal_and_acceptance() {
+    // 1. Stale generation refusal emits dispatch_pause_override_refused.
+    {
+        let (state, _dir) = test_server_state_with_fakes();
+        let seeded = seed(&state);
+        state.execution_coordinator.pause_dispatch(
+            123,
+            DispatchPauseOrigin::Operator,
+            PauseReason::new("inspection").unwrap(),
+        );
+        let sink = make_session_sink();
+        handle_move_work_item_on_board(
+            dispatch(&state, &sink),
+            FrontendRequest::MoveWorkItemOnBoard {
+                id: seeded.task.id.clone(),
+                target: BoardDropTarget::new(BoardColumn::Doing, None),
+                bypass_dispatch_pause: true,
+                observed_pause_since_epoch_s: Some(999),
+                explicit_status: None,
+            },
+        )
+        .await;
+        sink.close();
+        match sink.next().await.unwrap().payload {
+            FrontendEvent::WorkItemRefused {
+                id,
+                code: BoardRefusalCode::PauseOverrideRefused,
+                ..
+            } => assert_eq!(id, seeded.task.id),
+            other => panic!("expected PauseOverrideRefused, got {other:?}"),
+        }
+
+        let events = boss_dispatch_reader::read_current(&state.dispatch_event_root)
+            .expect("read dispatch events")
+            .events;
+        let refused = events
+            .iter()
+            .find(|e| {
+                e.stage == "dispatch_pause_override_refused" && e.work_item_id.as_deref() == Some(&seeded.task.id)
+            })
+            .expect("stale generation must emit dispatch_pause_override_refused");
+        assert_eq!(refused.details["entry_point"], "app_drag");
+        assert_eq!(refused.details["pause_origin"], "operator");
+        assert_eq!(refused.details["pause_reason"], "inspection");
+        assert_eq!(refused.details["paused_since_epoch_s"], 123);
+        assert!(
+            refused.details["reason"].as_str().is_some_and(|r| !r.is_empty()),
+            "refused event must carry a reason: {:?}",
+            refused.details
+        );
+        assert!(
+            !events.iter().any(|e| e.stage == "dispatch_pause_override"),
+            "refused override must not emit dispatch_pause_override"
+        );
+    }
+
+    // 2. Hard-cap refusal emits dispatch_pause_override_refused.
+    {
+        let (state, _dir) = test_server_state_with_fakes();
+        let seeded = seed(&state);
+        fill_pool_to_its_hard_cap(&state).await;
+        state.execution_coordinator.pause_dispatch(
+            456,
+            DispatchPauseOrigin::Operator,
+            PauseReason::new("maintenance").unwrap(),
+        );
+        let sink = make_session_sink();
+        handle_move_work_item_on_board(
+            dispatch(&state, &sink),
+            FrontendRequest::MoveWorkItemOnBoard {
+                id: seeded.task.id.clone(),
+                target: BoardDropTarget::new(BoardColumn::Doing, None),
+                bypass_dispatch_pause: true,
+                observed_pause_since_epoch_s: Some(456),
+                explicit_status: None,
+            },
+        )
+        .await;
+        sink.close();
+        match sink.next().await.unwrap().payload {
+            FrontendEvent::WorkItemRefused {
+                id,
+                code: BoardRefusalCode::PauseOverrideRefused,
+                ..
+            } => assert_eq!(id, seeded.task.id),
+            other => panic!("expected PauseOverrideRefused, got {other:?}"),
+        }
+
+        let events = boss_dispatch_reader::read_current(&state.dispatch_event_root)
+            .expect("read dispatch events")
+            .events;
+        let refused = events
+            .iter()
+            .find(|e| {
+                e.stage == "dispatch_pause_override_refused" && e.work_item_id.as_deref() == Some(&seeded.task.id)
+            })
+            .expect("hard cap refusal must emit dispatch_pause_override_refused");
+        assert_eq!(refused.details["entry_point"], "app_drag");
+        assert_eq!(refused.details["pause_origin"], "operator");
+        assert_eq!(refused.details["pause_reason"], "maintenance");
+        assert_eq!(refused.details["paused_since_epoch_s"], 456);
+        assert!(
+            refused.details["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("hard cap") || r.contains("slots")),
+            "refused event must carry hard-cap reason: {:?}",
+            refused.details
+        );
+        assert!(
+            !events.iter().any(|e| e.stage == "dispatch_pause_override"),
+            "hard-cap refused override must not emit dispatch_pause_override"
+        );
+    }
+
+    // 3. Accepted override emits dispatch_pause_override with origin, reason, and timestamp.
+    {
+        let (state, _dir) = test_server_state_with_fakes();
+        let seeded = seed(&state);
+        state.execution_coordinator.pause_dispatch(
+            789,
+            DispatchPauseOrigin::Operator,
+            PauseReason::new("release window").unwrap(),
+        );
+        let sink = make_session_sink();
+        handle_move_work_item_on_board(
+            dispatch(&state, &sink),
+            FrontendRequest::MoveWorkItemOnBoard {
+                id: seeded.task.id.clone(),
+                target: BoardDropTarget::new(BoardColumn::Doing, None),
+                bypass_dispatch_pause: true,
+                observed_pause_since_epoch_s: Some(789),
+                explicit_status: None,
+            },
+        )
+        .await;
+        sink.close();
+        assert_moved_to_active(sink.next().await.unwrap().payload);
+        let execution = dispatched_by_the_move(&state, &seeded.task.id);
+        wait_until_started(&state, &execution).await;
+
+        let events = boss_dispatch_reader::read_current(&state.dispatch_event_root)
+            .expect("read dispatch events")
+            .events;
+        let accepted = events
+            .iter()
+            .find(|e| e.stage == "dispatch_pause_override" && e.execution_id == execution)
+            .expect("accepted confirmed drag must emit dispatch_pause_override");
+        assert_eq!(accepted.work_item_id.as_deref(), Some(seeded.task.id.as_str()));
+        assert_eq!(accepted.details["entry_point"], "app_drag");
+        assert_eq!(accepted.details["pause_origin"], "operator");
+        assert_eq!(accepted.details["pause_reason"], "release window");
+        assert_eq!(accepted.details["paused_since_epoch_s"], 789);
+        assert!(
+            !events.iter().any(|e| e.stage == "dispatch_pause_override_refused"),
+            "accepted override must not emit dispatch_pause_override_refused"
+        );
+    }
 }
