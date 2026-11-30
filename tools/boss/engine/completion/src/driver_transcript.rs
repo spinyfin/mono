@@ -193,29 +193,13 @@ pub fn driver_or_default(driver: Option<&dyn AgentDriver>) -> &dyn AgentDriver {
     driver.unwrap_or(&CLAUDE_FALLBACK)
 }
 
-/// The driver slug that actually governed `execution_id`'s run: a review-batch
-/// member's persisted `requested_driver` first (so a Codex or Antigravity leaf
-/// on a `review-N` slot is not relabelled Claude), then the pool's fixed
-/// driver for a review/automation-pool worker (via
-/// [`pool_override_driver_slug`]), else the reviewed row's own
-/// `tasks.driver` → `products.default_driver` → engine-default chain (via
-/// `WorkDb::get_execution_driver_slug`).
+/// The driver slug that actually governed `execution_id`'s run, as resolved by
+/// `WorkDb::get_execution_driver_slug`: a review-batch member's persisted
+/// `requested_driver` first (so a Codex or Antigravity leaf on a `review-N`
+/// slot is not relabelled Claude), then the pool's fixed driver for a
+/// review/automation-pool worker, else the reviewed row's own `tasks.driver` →
+/// `products.default_driver` → engine-default chain.
 pub fn resolve_execution_driver_slug(work_db: &WorkDb, execution_id: &str) -> Option<String> {
-    match work_db.review_batch_member_for_execution(execution_id) {
-        Ok(Some(member)) => return Some(member.requested_driver),
-        Ok(None) => {}
-        Err(err) => {
-            tracing::warn!(
-                execution_id,
-                error = %format!("{err:#}"),
-                "driver transcript: review-batch member lookup failed; \
-                 falling through to pool override",
-            );
-        }
-    }
-    if let Some(slug) = pool_override_driver_slug(work_db, execution_id) {
-        return Some(slug);
-    }
     match work_db.get_execution_driver_slug(execution_id) {
         Ok(Some(slug)) => Some(slug),
         Ok(None) => {
@@ -232,25 +216,6 @@ pub fn resolve_execution_driver_slug(work_db: &WorkDb, execution_id: &str) -> Op
                 error = %format!("{err:#}"),
                 "driver transcript: driver slug lookup failed; reading the transcript \
                  without driver normalization",
-            );
-            None
-        }
-    }
-}
-
-/// The pool's fixed driver slug when `execution_id`'s latest run's worker id
-/// is a review/automation-pool worker, else `None` (main-pool workers fall
-/// through to the row's own driver, unchanged).
-fn pool_override_driver_slug(work_db: &WorkDb, execution_id: &str) -> Option<String> {
-    match work_db.latest_run_agent_id_for_execution(execution_id) {
-        Ok(Some(worker_id)) => boss_execution_contracts::pool_dispatch_policy_for_worker_id(&worker_id)
-            .map(|policy| policy.driver.to_owned()),
-        Ok(None) => None,
-        Err(err) => {
-            tracing::warn!(
-                execution_id,
-                error = %format!("{err:#}"),
-                "driver transcript: worker id lookup failed; skipping pool-dispatch override",
             );
             None
         }
