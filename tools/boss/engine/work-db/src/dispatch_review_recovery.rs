@@ -23,6 +23,20 @@ pub(super) fn restore_review_in(conn: &Connection, id: &str, actor: &str) -> Res
     Ok(())
 }
 
+/// Clear the failure stamp without touching status (an active owner whose
+/// guide failed keeps running).
+fn clear_dispatch_failed_stamp(conn: &Connection, id: &str) -> Result<()> {
+    crate::task_status_audit::execute(
+        conn,
+        "clear_dispatch_failed_stamp",
+        "engine",
+        "UPDATE tasks SET dispatch_failed_reason = NULL, dispatch_failed_error = NULL, dispatch_failed_at = NULL
+         WHERE id = ?1 AND dispatch_failed_reason IS NOT NULL",
+        [id],
+    )?;
+    Ok(())
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Prepare batch-owned legacy retries through batch admission, never by
@@ -55,16 +69,35 @@ impl WorkDb {
             id
         };
         if self.pre_merge_batch_owns_review_recovery(&id)? {
+            // A human gesture mints through the explicit path: generations are
+            // not capped, capacity failures name themselves, and the launch
+            // intent is recorded.
             anyhow::ensure!(
-                self.retry_failed_review_batch(&id, self.pr_state_checker.as_ref())?
+                self.retry_failed_review_batch(&id, self.pr_state_checker.as_ref(), true)?
                     .is_some(),
-                "review batch admission deferred or automatic generation limit reached"
+                "review batch admission deferred"
             );
+            // The new generation is already committed and its reviewers are
+            // dispatchable, so the row must say so now: if the board then
+            // refuses the launch (pool full), the item stays in review with
+            // reviewers queued instead of a todo row with reviewers running.
+            // The trade-off is that a refused launch no longer leaves the item
+            // visibly bounced; the queued reviewers carry the retry instead.
+            let conn = self.connect()?;
+            restore_review_in(&conn, &id, input.audit_actor.as_deref().unwrap_or("engine"))?;
         }
         Ok(())
     }
 
-    fn retry_failed_review_batch(&self, id: &str, checker: &dyn PrStateChecker) -> Result<Option<WorkExecution>> {
+    /// Replace the newest failed pre-merge batch. `explicit` is a human
+    /// gesture (unbounded generations, records launch intent); otherwise the
+    /// sweep recovers it outside the automatic generation budget.
+    fn retry_failed_review_batch(
+        &self,
+        id: &str,
+        checker: &dyn PrStateChecker,
+        explicit: bool,
+    ) -> Result<Option<WorkExecution>> {
         let Some(batch) = self
             .review_batches_for_cycle_root(id)?
             .into_iter()
@@ -100,7 +133,12 @@ impl WorkDb {
             .maybe_delta_rereview_arm(batch.delta_rereview_arm)
             .maybe_legacy_task_id(batch.producing_work_item_id)
             .build();
-        match self.create_pre_merge_review_batch(input, &repo)? {
+        let dispatch = if explicit {
+            self.request_pre_merge_review_batch_for_pool(input, self.review_pool_size)?
+        } else {
+            self.recover_pre_merge_review_batch_for_pool(input, &repo, self.review_pool_size)?
+        };
+        match dispatch {
             ReviewBatchDispatch::Created { executions, .. } => Ok(executions.into_iter().next()),
             ReviewBatchDispatch::ExistingBatch { batch, executions }
                 if !matches!(
@@ -115,14 +153,17 @@ impl WorkDb {
     }
 
     /// Retry legacy and batch-owned reviews without bypassing batch admission.
-    /// Closed PRs retire the recovery stamp; probe failures preserve it.
+    /// Guide recovery and review recovery are independent: neither blocks the
+    /// other, and the failure stamp clears only once the review it describes
+    /// has been re-admitted. Closed PRs retire the recovery stamp and any
+    /// guide candidacy; probe failures preserve both.
     pub fn retry_pr_review_after_dispatch_failure(
         &self,
         work_item_id: &str,
         checker: &dyn PrStateChecker,
     ) -> Result<Option<WorkExecution>> {
-        let (id, has_dispatch_failure) = {
-            let conn = self.connect()?;
+        let (id, has_dispatch_failure, bounced_to_todo) = {
+            let mut conn = self.connect()?;
             let id = resolve_friendly_work_item_id(&conn, work_item_id)?.unwrap_or_else(|| work_item_id.to_owned());
             let Some(task) = query_task(&conn, &id)? else {
                 return Ok(None);
@@ -132,40 +173,84 @@ impl WorkDb {
                 return Ok(None);
             }
             if checker.check(task.pr_url.as_deref().context("review PR disappeared")?)? != PrOpenState::Open {
-                conn.execute(
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let mut pending = PendingEvents::new();
+                crate::task_status_audit::execute(
+                    &tx,
+                    "retire_dispatch_failed_review",
+                    "engine",
                     "UPDATE tasks SET dispatch_failed_reason = NULL, dispatch_failed_error = NULL,
-                    dispatch_failed_at = NULL WHERE id = ?1",
+                     dispatch_failed_at = NULL WHERE id = ?1 AND dispatch_failed_reason IS NOT NULL",
                     [&id],
                 )?;
+                // The failed attempts stay as history; only their automatic
+                // retry eligibility ends with the PR.
+                super::review_guide_jobs::retire_pre_start_failed_guide_attempts_in(&tx, &id)?;
+                stage_task_board_change(&mut pending, &tx, &id)?;
+                commit_and_publish(tx, pending, &self.event_bus)?;
                 return Ok(None);
             }
-            (id, task.dispatch_failed_reason.is_some())
+            (
+                id,
+                task.dispatch_failed_reason.is_some(),
+                task.status == TaskStatus::Todo,
+            )
         };
-        let (guide_owns_recovery, guide_execution) = self.retry_dispatch_failed_review_guide(&id, checker)?;
-        if guide_owns_recovery {
-            if guide_execution.is_some() {
+        let (guide_owned, guide_execution) = self.retry_dispatch_failed_review_guide(&id, checker)?;
+        if !has_dispatch_failure {
+            return Ok(guide_execution);
+        }
+        let review = if self.pre_merge_batch_owns_review_recovery(&id)? {
+            let admitted = self.retry_failed_review_batch(&id, checker, false)?;
+            if admitted.is_some() {
                 let conn = self.connect()?;
                 restore_review_in(&conn, &id, "engine")?;
             }
-            return Ok(guide_execution);
-        }
-        if !has_dispatch_failure {
-            return Ok(None);
-        }
-        let execution = if self.pre_merge_batch_owns_review_recovery(&id)? {
-            self.retry_failed_review_batch(&id, checker)?
+            Ok(admitted)
+        } else if (guide_owned && !bounced_to_todo) || self.review_guide_is_live(&id)? {
+            // Only the guide failed (or a racing sweep still sees a stale
+            // stamp while its replacement guide is live); the legacy reviewer
+            // is untouched, and minting another would duplicate it. The stamp
+            // is owed only to the guide, so it clears once that is re-admitted.
+            if guide_execution.is_some() {
+                let conn = self.connect()?;
+                restore_review_in(&conn, &id, "engine")?;
+                clear_dispatch_failed_stamp(&conn, &id)?;
+            }
+            Ok(None)
         } else {
-            let mut conn = self.connect()?;
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let exec = request_pr_review_in_tx(&tx, &id, checker)?;
-            restore_review_in(&tx, &id, "engine")?;
-            tx.commit()?;
-            Some(exec)
+            self.retry_legacy_review(&id, checker).map(Some)
         };
-        if execution.is_some() {
-            let conn = self.connect()?;
-            restore_review_in(&conn, &id, "engine")?;
+        let review: Result<Option<WorkExecution>> = review;
+        match review {
+            Ok(execution) => Ok(execution.or(guide_execution)),
+            // The guide retry already committed; do not lose it to the
+            // review half's error, which the next pass retries.
+            Err(err) if guide_execution.is_some() => {
+                tracing::warn!(work_item_id = %id, ?err, "review retry failed after the review guide was re-enqueued");
+                Ok(guide_execution)
+            }
+            Err(err) => Err(err),
         }
-        Ok(execution)
+    }
+
+    fn review_guide_is_live(&self, root_id: &str) -> Result<bool> {
+        Ok(self.connect()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pr_review_guide_attempts a
+             JOIN pr_review_guide_source_series s ON s.id = a.series_id
+             WHERE s.root_task_id = ?1 AND a.status IN ('queued', 'running'))",
+            [root_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Mint the legacy single reviewer and restore Review in one transaction.
+    fn retry_legacy_review(&self, id: &str, checker: &dyn PrStateChecker) -> Result<WorkExecution> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exec = request_pr_review_in_tx(&tx, id, checker)?;
+        restore_review_in(&tx, id, "engine")?;
+        tx.commit()?;
+        Ok(exec)
     }
 }

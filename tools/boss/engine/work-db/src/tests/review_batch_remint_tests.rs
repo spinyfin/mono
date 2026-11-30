@@ -470,28 +470,24 @@ fn legacy_dispatch_restore_refuses_live_batch_and_remints_failed_batch_with_memb
     let after = query_task(&db.connect().unwrap(), &root.id).unwrap().unwrap();
     assert_eq!(after.status, TaskStatus::InReview);
     assert!(after.dispatch_failed_reason.is_none());
-    // A failed second generation remains batch-owned, so automatic recovery
-    // cannot evade its generation limit by creating a legacy reviewer.
+    // A failed second generation stays batch-owned: recovery replaces it
+    // through batch admission (never a memberless legacy reviewer). Failures
+    // before any reviewer started do not consume the automatic budget, so
+    // recovery outlives it instead of dead-ending.
     db.fail_review_batch_for_dispatch_failure(&retry.id, "no_eligible_host", "unavailable")
         .unwrap();
     db.bounce_dispatch_failed_to_backlog(&root.id, "no_eligible_host", "unavailable")
         .unwrap();
-    assert!(
-        db.retry_pr_review_after_dispatch_failure(&root.id, &FakePrStateChecker::always(PrOpenState::Open))
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(db.review_batches_for_cycle_root(&root.id).unwrap().len(), 2);
-    assert!(
-        db.list_executions(Some(&root.id))
-            .unwrap()
-            .iter()
-            .all(|e| e.status.is_terminal())
-    );
+    let third = db
+        .retry_pr_review_after_dispatch_failure(&root.id, &FakePrStateChecker::always(PrOpenState::Open))
+        .unwrap()
+        .expect("recovery admits generation three");
+    assert!(db.review_batch_member_for_execution(&third.id).unwrap().is_some());
+    assert_eq!(db.review_batches_for_cycle_root(&root.id).unwrap().len(), 3);
 }
 
 #[test]
-fn refused_board_launch_retains_the_automatically_admitted_batch_for_recovery() {
+fn refused_board_launch_keeps_the_admitted_batch_with_the_item_in_review() {
     let db = WorkDb::open(temp_db_path("review-batch-board-refusal"))
         .unwrap()
         .with_pr_state_checker(std::sync::Arc::new(FakePrStateChecker::always(PrOpenState::Open)));
@@ -538,12 +534,12 @@ fn refused_board_launch_retains_the_automatically_admitted_batch_for_recovery() 
     ));
     db.rollback_board_execution(&prepared.execution.id, prepared.rollback.unwrap(), "review pool full")
         .unwrap();
-    let still_bounced = query_task(&db.connect().unwrap(), &root.id).unwrap().unwrap();
-    assert_eq!(still_bounced.status, TaskStatus::Todo);
-    assert_eq!(
-        still_bounced.dispatch_failed_reason.as_deref(),
-        Some("no_eligible_host")
-    );
+    // The new generation was admitted before the board decided, so the row
+    // already says in_review: a refused launch leaves queued reviewers behind
+    // an in_review item, never running reviewers behind a todo row.
+    let restored = query_task(&db.connect().unwrap(), &root.id).unwrap().unwrap();
+    assert_eq!(restored.status, TaskStatus::InReview);
+    assert!(restored.dispatch_failed_reason.is_none());
     let batch = db.review_batches_for_cycle_root(&root.id).unwrap().remove(0);
     assert_eq!(batch.generation, 2);
     for member in db.review_batch_members(&batch.id).unwrap() {
@@ -554,22 +550,12 @@ fn refused_board_launch_retains_the_automatically_admitted_batch_for_recovery() 
             ExecutionStatus::Ready
         );
     }
-    // A later automatic pass reuses the admitted batch and restores Review
-    // without consuming another generation or creating a standalone reviewer.
-    let retried = db
-        .retry_pr_review_after_dispatch_failure(&root.id, &FakePrStateChecker::always(PrOpenState::Open))
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        db.review_batch_member_for_execution(&retried.id)
+    // The item already stays in review, so a later sweep has nothing to
+    // retry and the admitted batch is untouched.
+    assert!(
+        db.retry_pr_review_after_dispatch_failure(&root.id, &FakePrStateChecker::always(PrOpenState::Open))
             .unwrap()
-            .unwrap()
-            .batch_id,
-        batch.id
+            .is_none()
     );
     assert_eq!(db.review_batches_for_cycle_root(&root.id).unwrap().len(), 2);
-    assert_eq!(
-        query_task(&db.connect().unwrap(), &root.id).unwrap().unwrap().status,
-        TaskStatus::InReview
-    );
 }

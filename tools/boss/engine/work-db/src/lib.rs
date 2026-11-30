@@ -754,6 +754,10 @@ pub struct WorkDb {
     path: PathBuf,
     #[builder(default = Arc::new(GhPrStateChecker))]
     pr_state_checker: Arc<dyn PrStateChecker>,
+    /// Review-pool size review recovery admits against (the configured
+    /// `BOSS_REVIEW_POOL_SIZE`); defaults to the compile-time pool size.
+    #[builder(default = boss_engine_storage_values::pool_policy::DEFAULT_REVIEW_POOL_SIZE)]
+    review_pool_size: usize,
     engine_build_identity: Option<String>,
     /// Present only when the database is in-memory (path == ":memory:").
     memory: Option<InMemoryAnchor>,
@@ -805,6 +809,7 @@ impl Clone for WorkDb {
         Self {
             path: self.path.clone(),
             pr_state_checker: Arc::clone(&self.pr_state_checker),
+            review_pool_size: self.review_pool_size,
             engine_build_identity: self.engine_build_identity.clone(),
             memory: self.memory.clone(),
             conn: Arc::clone(&self.conn),

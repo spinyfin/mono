@@ -402,3 +402,43 @@ fn orphaned_execution_is_not_treated_as_a_pre_start_failure() {
         .unwrap();
     assert!(report.reenqueued.is_empty(), "{report:?}");
 }
+
+#[test]
+fn closed_pr_retires_the_failed_guide_candidacy_in_one_pass_and_keeps_history() {
+    let (_dir, db) = open_db();
+    let (root, series, comparison) = seeded_open_pr(&db);
+    let failed = failed_attempt(&db, &series, &comparison, true, OLD_BUILD);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE pr_review_guide_attempts SET finished_at = '1' WHERE id = ?1",
+            [&failed.id],
+        )
+        .unwrap();
+    db.bounce_dispatch_failed_to_backlog(&root, "no_eligible_host", "host unavailable")
+        .unwrap();
+    assert!(db.list_dispatch_failed_recovery_candidates(1).unwrap().contains(&root));
+    assert!(
+        db.retry_pr_review_after_dispatch_failure(&root, &FakePrStateChecker::always(PrOpenState::ClosedUnmerged))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !db.list_dispatch_failed_recovery_candidates(1).unwrap().contains(&root),
+        "a closed PR must leave the candidate set after one pass"
+    );
+    let owner = query_task(&db.connect().unwrap(), &root).unwrap().unwrap();
+    assert!(owner.dispatch_failed_reason.is_none());
+    // The failed attempt itself is preserved as history.
+    assert_eq!(
+        db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT status FROM pr_review_guide_attempts WHERE id = ?1",
+                [&failed.id],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+        "failed"
+    );
+}

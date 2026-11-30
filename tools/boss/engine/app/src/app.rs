@@ -1473,6 +1473,7 @@ impl ServerState {
                         .clone()
                         .unwrap_or_else(|| Arc::new(GhPrStateChecker)),
                 )
+                .with_review_pool_size(cfg.work.review_pool_size)
                 .with_persona_metrics(metrics_registry.clone())
                 .with_token_generator(std::sync::Arc::new(boss_engine_runtime::engine_control::generate_token))
                 .with_engine_build_identity(boss_engine_runtime::build_info::build_identity()),

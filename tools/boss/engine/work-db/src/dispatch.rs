@@ -732,6 +732,28 @@ impl WorkDb {
         Ok(updated > 0)
     }
 
+    /// Stamp a dispatch failure on a review guide's owning item without
+    /// touching its status. A guide failing before start says nothing about
+    /// the owner's implementation or review: an active (or dragged-back)
+    /// owner must stay where it is, and the stamp exists only to surface the
+    /// failure and schedule the guide's retry.
+    pub fn stamp_dispatch_failed_preserving_status(
+        &self,
+        work_item_id: &str,
+        reason: &str,
+        error_text: &str,
+    ) -> Result<bool> {
+        let conn = self.connect()?;
+        let now = now_string();
+        let updated = conn.execute(
+            "UPDATE tasks
+             SET dispatch_failed_reason = ?2, dispatch_failed_error = ?3, dispatch_failed_at = ?4
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![work_item_id, reason, error_text, now],
+        )?;
+        Ok(updated > 0)
+    }
+
     /// Work items previously bounced to Backlog by
     /// [`Self::bounce_dispatch_failed_to_backlog`] (a pre-spawn dispatch
     /// failure exhausted its immediate retries), still schedulable, and
@@ -1420,6 +1442,34 @@ impl WorkDb {
                 AND status IN ('orphaned', 'abandoned', 'failed', 'cancelled')
                 AND CAST(created_at AS INTEGER) >= ?3",
             params![work_item_id, kind.map(|k| k.as_str()), since_epoch_secs],
+            |row| row.get(0),
+        )
+        .map_err(Into::into)
+    }
+
+    /// Churn count for a PR-bound review owner: one per recently failed
+    /// pre-merge batch generation plus any terminal execution that is not a
+    /// batch member. A failed generation owns two or three leaf executions
+    /// plus cancelled siblings, so counting executions would trip the sweep's
+    /// churn guard after a couple of generations of one outage.
+    pub fn count_recent_review_dispatch_failures(&self, work_item_id: &str, since_epoch_secs: i64) -> Result<i64> {
+        let conn = self.connect()?;
+        conn.query_row(
+            "SELECT
+               (SELECT COUNT(*) FROM pr_review_batches
+                 WHERE cycle_root_id = ?1 AND phase = 'pre_merge' AND status = 'failed'
+                   AND CAST(created_at AS INTEGER) >= ?2)
+             + (SELECT COUNT(*) FROM work_executions
+                 WHERE id IN (
+                       SELECT id FROM work_executions WHERE work_item_id = ?1
+                       UNION SELECT a.execution_id FROM pr_review_guide_attempts a
+                       JOIN pr_review_guide_source_series s ON s.id = a.series_id
+                       WHERE s.root_task_id = ?1)
+                   AND kind <> 'progression'
+                   AND id NOT IN (SELECT execution_id FROM pr_review_batch_members WHERE execution_id IS NOT NULL)
+                   AND status IN ('orphaned', 'abandoned', 'failed', 'cancelled')
+                   AND CAST(created_at AS INTEGER) >= ?2)",
+            params![work_item_id, since_epoch_secs],
             |row| row.get(0),
         )
         .map_err(Into::into)

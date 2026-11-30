@@ -1062,10 +1062,9 @@ impl WorkDb {
              JOIN tasks t ON t.id = s.root_task_id AND t.pr_url = s.canonical_pr_url
              JOIN pr_review_guide_source_comparisons c ON c.id = a.comparison_id
              WHERE s.root_task_id = ?1 AND s.selected_comparison_id = a.comparison_id
-               AND a.failed_pre_start = 1
+               AND a.status = 'failed' AND a.failed_pre_start = 1
                AND NOT EXISTS (SELECT 1 FROM pr_review_guide_attempts n
-                   WHERE n.series_id = a.series_id AND n.request_epoch > a.request_epoch
-                     AND n.status NOT IN ('queued', 'running'))
+                   WHERE n.series_id = a.series_id AND n.request_epoch > a.request_epoch)
                AND NOT EXISTS (
                    SELECT 1 FROM pr_review_guide_versions v
                    JOIN pr_review_guide_source_comparisons p ON p.id = v.comparison_id
@@ -1177,7 +1176,13 @@ impl WorkDb {
                         new_attempt_id: attempt.id,
                     });
                 }
-                Ok(RetryReviewGuideOutcome::AlreadyRequested(_) | RetryReviewGuideOutcome::NoComparison) => {}
+                Ok(RetryReviewGuideOutcome::AlreadyRequested(_)) => {}
+                // Nothing to compare means a retry can never succeed; stop
+                // offering this attempt as a recovery candidate.
+                Ok(RetryReviewGuideOutcome::NoComparison) => {
+                    let conn = self.connect()?;
+                    retire_pre_start_failed_guide_attempts_in(&conn, &candidate.root_task_id)?;
+                }
                 Err(err) => tracing::warn!(
                     attempt_id = %candidate.attempt_id,
                     root_task_id = %candidate.root_task_id,
@@ -1575,6 +1580,15 @@ pub(super) fn publish_pr_review_guide_version_in_tx(
 /// series has moved on stands as recorded.
 ///
 /// Returns the reopened attempt id.
+pub(super) fn retire_pre_start_failed_guide_attempts_in(conn: &Connection, root_task_id: &str) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE pr_review_guide_attempts SET failed_pre_start = 0
+         WHERE failed_pre_start = 1 AND status = 'failed'
+           AND series_id IN (SELECT id FROM pr_review_guide_source_series WHERE root_task_id = ?1)",
+        [root_task_id],
+    )?)
+}
+
 pub(super) fn reopen_review_guide_attempt_for_readoption(
     tx: &Connection,
     execution_id: &str,

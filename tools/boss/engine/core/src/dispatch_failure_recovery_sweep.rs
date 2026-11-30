@@ -31,11 +31,14 @@ pub struct DispatchFailureRecoverySweepOutcome {
     /// a human decision this sweep never auto-retries, regardless of churn
     /// count or cooldown. See the module doc.
     pub deliberate_park_excluded: usize,
+    /// PR-review candidates whose retry admitted nothing (deferred by focus
+    /// or capacity, or the PR head moved). They stay stamped and are retried.
+    pub review_not_admitted: usize,
 }
 
 impl crate::sweep_loop::SweepOutcome for DispatchFailureRecoverySweepOutcome {
     fn has_activity(&self) -> bool {
-        self.redispatched > 0 || self.churn_skipped > 0
+        self.redispatched > 0 || self.churn_skipped > 0 || self.review_not_admitted > 0
     }
 
     fn log(&self) {
@@ -44,6 +47,7 @@ impl crate::sweep_loop::SweepOutcome for DispatchFailureRecoverySweepOutcome {
             churn_skipped = self.churn_skipped,
             no_worker_skipped = self.no_worker_skipped,
             deliberate_park_excluded = self.deliberate_park_excluded,
+            review_not_admitted = self.review_not_admitted,
             "dispatch-failure recovery sweep: pass complete",
         );
     }
@@ -162,7 +166,13 @@ pub async fn run_one_pass_with_pr_checker(
         };
         let churn_cutoff = now_epoch_secs - churn_window_secs;
 
-        let recent_terminal = match work_db.count_recent_terminal_executions(&work_item_id, churn_cutoff, None) {
+        let is_pr_review_candidate = work_db.primary_pr_awaits_review(&work_item_id).unwrap_or(false);
+        let recent_count = if is_pr_review_candidate {
+            work_db.count_recent_review_dispatch_failures(&work_item_id, churn_cutoff)
+        } else {
+            work_db.count_recent_terminal_executions(&work_item_id, churn_cutoff, None)
+        };
+        let recent_terminal = match recent_count {
             Ok(n) => n,
             Err(err) => {
                 tracing::warn!(
@@ -215,7 +225,6 @@ pub async fn run_one_pass_with_pr_checker(
         }
 
         let is_live = |exec_id: &str| claimed.contains(exec_id);
-        let is_pr_review_candidate = work_db.primary_pr_awaits_review(&work_item_id).unwrap_or(false);
         if (is_pr_review_candidate && !review_idle) || (!is_pr_review_candidate && !main_idle) {
             outcome.no_worker_skipped += 1;
             continue;
@@ -234,8 +243,20 @@ pub async fn run_one_pass_with_pr_checker(
         let new_execution = match enqueued {
             Ok(Some(exec)) => exec,
             // Raced a human retry (or the row moved on) between listing
-            // candidates and here — nothing left to do.
-            Ok(None) => continue,
+            // candidates and here, or a review's admission was deferred
+            // (focus hold, capacity) or its PR head moved on. The stamp
+            // stays, so the next pass retries; surface it rather than
+            // continuing silently.
+            Ok(None) => {
+                if is_pr_review_candidate {
+                    tracing::info!(
+                        work_item_id = %work_item_id,
+                        "dispatch-failure recovery sweep: review retry admitted nothing; leaving stamped for next pass",
+                    );
+                    outcome.review_not_admitted += 1;
+                }
+                continue;
+            }
             Err(err) => {
                 // The autostart re-enable and `request_execution` ran in
                 // one transaction, so this rolled back together — the
@@ -1020,5 +1041,96 @@ mod tests {
                 .any(|m| m.role == ReviewBatchMemberRole::Supervisor && m.execution_id.is_some()),
             "replacement reports must consolidate through a supervisor after quorum"
         );
+    }
+
+    #[tokio::test]
+    async fn outage_across_the_automatic_generation_budget_still_gets_a_review_after_hosts_return() {
+        use crate::work::{FakePrStateChecker, PrOpenState, ReviewBatchCreateInput, ReviewBatchDispatch};
+        use boss_protocol::{
+            ReviewBatchPhase, ReviewBatchStatus, ReviewClassification, ReviewLanguageBucket, ReviewProfile, TaskStatus,
+            WorkItemPatch,
+        };
+
+        let (_dir, db) = open_db();
+        let chore = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(create_product(&db))
+                    .name("outage chore")
+                    .build(),
+            )
+            .unwrap();
+        let pr_url = "https://github.com/example/repo/pull/4001";
+        db.update_work_item(
+            &chore.id,
+            WorkItemPatch {
+                status: Some("in_review".to_owned()),
+                pr_url: Some(pr_url.to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let input = ReviewBatchCreateInput::builder()
+            .cycle_root_id(chore.id.clone())
+            .pr_url(pr_url)
+            .pr_number(4001)
+            .phase(ReviewBatchPhase::PreMerge)
+            .base_sha("base-sha")
+            .target_sha("head-sha")
+            .classification(
+                ReviewClassification::builder()
+                    .changed_files(vec!["tools/boss/engine/core/src/lib.rs".to_owned()])
+                    .complexity_flags(vec![])
+                    .has_production_code(true)
+                    .metadata_missing(vec![])
+                    .production_languages(vec![ReviewLanguageBucket::Rust])
+                    .profile(ReviewProfile::Light)
+                    .subsystem_buckets(vec!["tools/boss/engine".to_owned()])
+                    .additions(1)
+                    .deletions(0)
+                    .build(),
+            )
+            .build();
+        let ReviewBatchDispatch::Created { executions, .. } = db
+            .create_pre_merge_review_batch(input, "git@github.com:spinyfin/mono.git")
+            .unwrap()
+        else {
+            panic!("expected initial batch");
+        };
+        insert_host_capability(&db, "local", "driver=claude", "auto");
+        insert_host_capability(&db, "local", "driver=codex", "auto");
+        let fail = |db: &WorkDb, execution_id: &str| {
+            db.fail_review_batch_for_dispatch_failure(execution_id, "no_eligible_host", "down")
+                .unwrap();
+            db.bounce_dispatch_failed_to_backlog(&chore.id, "no_eligible_host", "down")
+                .unwrap();
+            make_failure_old(db, &chore.id, DISPATCH_FAILURE_RECOVERY_MIN_AGE_SECS + 60);
+        };
+        // Generation one fails; the deferred-admission poller leaves the
+        // stamped root to the sweep.
+        fail(&db, &executions[0].id);
+        let db = Arc::new(db);
+        let checker = FakePrStateChecker::always(PrOpenState::Open);
+        let sink = RecordingDispatchEventSink::new();
+        // The outage continues through generations two and three, which is
+        // past the automatic budget of two.
+        for generation in 2..=3 {
+            let coordinator = make_coordinator(db.clone(), 1);
+            let outcome = run_one_pass_with_pr_checker(&db, coordinator, &sink, &checker).await;
+            assert_eq!(outcome.redispatched, 1, "generation {generation} must be admitted");
+            let newest = db.review_batches_for_cycle_root(&chore.id).unwrap().remove(0);
+            assert_eq!(newest.generation, generation);
+            let member = db.review_batch_members(&newest.id).unwrap().remove(0);
+            fail(&db, member.execution_id.as_deref().unwrap());
+        }
+        // Hosts return: the next pass admits a review that can run.
+        let coordinator = make_coordinator(db.clone(), 1);
+        let outcome = run_one_pass_with_pr_checker(&db, coordinator, &sink, &checker).await;
+        assert_eq!(outcome.redispatched, 1);
+        let newest = db.review_batches_for_cycle_root(&chore.id).unwrap().remove(0);
+        assert_eq!(newest.generation, 4);
+        assert_ne!(newest.status, ReviewBatchStatus::Failed);
+        assert_eq!(get_task(&db, &chore.id).status, TaskStatus::InReview);
+        assert!(get_task(&db, &chore.id).dispatch_failed_reason.is_none());
     }
 }

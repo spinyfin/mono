@@ -169,6 +169,10 @@ impl ExecutionCoordinator {
         };
         let bounced_result = if !positioning_refused && execution.kind.holds_cube_lease() {
             owner_id.and_then(|id| match id {
+                // A guide's failure stamps its owner but never moves it.
+                Some(id) if execution.kind == ExecutionKind::PrReviewGuide => self
+                    .work_db
+                    .stamp_dispatch_failed_preserving_status(&id, attention_kind, error_text),
                 Some(id) => self
                     .work_db
                     .bounce_dispatch_failed_to_backlog(&id, attention_kind, error_text),

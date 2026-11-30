@@ -107,6 +107,7 @@ impl WorkDb {
         Ok(Self {
             ingress_writer: Default::default(),
             pr_state_checker: Arc::new(GhPrStateChecker),
+            review_pool_size: boss_engine_storage_values::pool_policy::DEFAULT_REVIEW_POOL_SIZE,
             path,
             memory: None,
             conn: Arc::new(Mutex::new(conn)),
@@ -138,6 +139,7 @@ impl WorkDb {
         Ok(Self {
             ingress_writer: Default::default(),
             pr_state_checker: Arc::new(GhPrStateChecker),
+            review_pool_size: boss_engine_storage_values::pool_policy::DEFAULT_REVIEW_POOL_SIZE,
             path: PathBuf::from(":memory:"),
             memory: Some(anchor),
             conn: Arc::new(Mutex::new(conn)),
@@ -153,6 +155,13 @@ impl WorkDb {
     /// Use the same lifecycle oracle for explicit dispatch and review admission.
     pub fn with_pr_state_checker(mut self, checker: Arc<dyn PrStateChecker>) -> Self {
         self.pr_state_checker = checker;
+        self
+    }
+
+    /// Admit recovered and explicitly restored reviews against the configured
+    /// review pool size instead of the compile-time default.
+    pub fn with_review_pool_size(mut self, review_pool_size: usize) -> Self {
+        self.review_pool_size = review_pool_size;
         self
     }
 
