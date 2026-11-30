@@ -296,10 +296,6 @@ async fn reconcile_batch_unlocked(
     let stranded_blocked = &lists.stranded_blocked;
     let held_active = &lists.held_active;
     let orphaned_chains = &lists.orphaned_chains;
-    let awaiting_answer = candidates_for_pr_urls(
-        work_db.list_chores_awaiting_operator_answer_with_active_ci_fix(),
-        &wanted,
-    );
 
     // Probe only the requested URLs that still have a live candidate row.
     // A URL that has dropped off every list costs nothing here and is
@@ -312,7 +308,6 @@ async fn reconcile_batch_unlocked(
         .chain(blocked_other.iter())
         .chain(stranded_blocked.iter())
         .chain(held_active.iter())
-        .chain(awaiting_answer.iter())
         .map(|candidate| candidate.pr_url.clone())
         .chain(orphaned_chains.iter().map(|chain| chain.pr_url.clone()))
         .filter(|url| probe_seen.insert(url.clone()))
@@ -465,10 +460,6 @@ async fn reconcile_batch_unlocked(
             &mut outcome,
         )
         .await;
-    }
-    for candidate in &awaiting_answer {
-        observe_awaiting_answer_for_moot_ci_fix(work_db, publisher, host, candidate, &probe_results, "adaptive_batch")
-            .await;
     }
     // On sub-sweep adaptive / shared-CI wakes, only query merge-queue dequeue
     // timelines for `in_review` rows that actually have a merge request/queue
@@ -1646,12 +1637,7 @@ async fn sweep_one_inner(
                 "merge poller: failed to clear terminal review-guide observation for reopened PR",
             );
         }
-        if retire_moot_revisions(work_db, publisher, host, candidate, &probe_result, open).await {
-            // The reaper's snapshot may be the attempt that just ended; a
-            // merge-queue one would pin the stored CI state to failing for
-            // another pass. Let the poll-state write read the truth.
-            known_active_queue_failure = None;
-        }
+        retire_moot_revisions(work_db, publisher, host, candidate, &probe_result, open).await;
         update_pr_poll_state(
             work_db,
             publisher,
@@ -2074,9 +2060,8 @@ pub(crate) async fn retire_moot_revisions(
     candidate: &PendingMergeCheck,
     probe_result: &PrLifecycleProbe,
     open: &OpenPrStatus,
-) -> bool {
+) {
     let mut closed = 0;
-    let mut attempts_retired = 0;
     if open.mergeability == OpenPrMergeability::Clean
         && let Some(host) = host
     {
@@ -2084,20 +2069,12 @@ pub(crate) async fn retire_moot_revisions(
     }
     if matches!(open.ci, OpenPrCiStatus::Clean) {
         closed += ci_watch::retire_moot_ci_fix_revisions(work_db, candidate, &probe_result.labels);
-        attempts_retired = ci_watch::retire_moot_pending_ci_fixes(
-            work_db,
-            publisher,
-            candidate,
-            open.mergeability == OpenPrMergeability::Conflict,
-        )
-        .await;
     }
-    if closed + attempts_retired > 0 {
+    if closed > 0 {
         publisher
             .publish_work_item_changed(&candidate.product_id, &candidate.work_item_id, "moot_revisions_closed")
             .await;
     }
-    attempts_retired > 0
 }
 
 /// Polymorphic retire dispatch (design §Q5 / Phase 10 #31).
