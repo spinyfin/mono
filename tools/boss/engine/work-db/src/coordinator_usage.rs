@@ -1655,6 +1655,7 @@ fn map_cost_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
         cache_read_tokens: row.get(10)?,
         agent_active_ms: row.get(11)?,
         started_at_epoch_s: row.get(4)?,
+        finished_at_epoch_s: None,
         driver: row.get(6)?,
         usage_unavailable: row.get(12)?,
         pipeline_stage: None,

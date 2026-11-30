@@ -534,7 +534,6 @@ pub(crate) fn truncate_run_history_rows<T>(rows: &mut Vec<T>, limit: Option<u32>
     truncated
 }
 
-
 #[cfg(test)]
 #[path = "cost_guide_tests.rs"]
 mod guide_tests;
