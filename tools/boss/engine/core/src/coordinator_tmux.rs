@@ -1235,7 +1235,7 @@ fn prepare_session_start_brief(
     match work_db.coordinator_handoff_authorization() {
         Ok(Some(authorization)) => {
             delivered.push_str(&format!(
-                "\nPrivate handoff write authorization: {authorization}\nUse `boss handoff write --authorization {authorization} -`. Never share this credential with subagents or store it in shared files. After compaction, run `boss handoff show --redeliver` to request delivery to the main session inbox.\n"
+                "\nPrivate handoff write authorization: {authorization}\nUse `boss handoff write --authorization {authorization} -`. Never share this credential with subagents or store it in shared files. After compaction, run `boss handoff show --redeliver` to request delivery to this main session.\n"
             ));
             // The brief is the fresh session's first prompt, so adoption
             // after a later engine restart must not redeliver the credential.

@@ -1053,6 +1053,24 @@ final class EngineClient: @unchecked Sendable {
                     ))
                 ))
             case "attach_coordinator_pane":
+                let backend: CoordinatorBackend
+                if let rawBackend = request["backend"] {
+                    guard
+                        let rawBackendString = rawBackend as? String,
+                        let parsedBackend = CoordinatorBackend(rawValue: rawBackendString)
+                    else {
+                        let message = "attach_coordinator_pane: unknown coordinator backend \(String(describing: rawBackend))"
+                        sendAttachCoordinatorPaneResponse(
+                            requestId: requestId,
+                            result: .failure(.internalFailure(message))
+                        )
+                        emit(.error(message: message))
+                        break
+                    }
+                    backend = parsedBackend
+                } else {
+                    backend = .terminal
+                }
                 let sessionName = request["session_name"] as? String ?? ""
                 let spawnToken = request["spawn_token"] as? String ?? ""
                 let model = request["model"] as? String ?? ""
@@ -1067,7 +1085,8 @@ final class EngineClient: @unchecked Sendable {
                         model: model,
                         tmuxProgram: tmuxProgram,
                         tmuxSocketPath: tmuxSocketPath,
-                        newerInstalledClaudeVersion: newerInstalledClaudeVersion
+                        newerInstalledClaudeVersion: newerInstalledClaudeVersion,
+                        backend: backend
                     ))
                 ))
             case "detach_worker_pane":

@@ -819,28 +819,36 @@ struct ContentView: View {
                 //      mangled. Pinning the terminal's frame to the
                 //      expanded width and clipping the outer panel
                 //      keeps the surface size stable across collapse.
-                #if canImport(GhosttyKit)
-                BossPaneTerminalView(boss: bossPane)
+                if bossPane.activeBackend == .chat {
+                    coordinatorChatBackendPlaceholder
+                        .frame(width: expandedWidth)
+                        .frame(maxHeight: .infinity, alignment: .topLeading)
+                        .opacity(isCollapsed ? 0 : 1)
+                        .allowsHitTesting(!isCollapsed)
+                } else {
+                    #if canImport(GhosttyKit)
+                    BossPaneTerminalView(boss: bossPane)
+                        .frame(width: expandedWidth)
+                        .frame(maxHeight: .infinity)
+                        .opacity(isCollapsed ? 0 : 1)
+                        .allowsHitTesting(!isCollapsed)
+                    #else
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Boss pane requires GhosttyKit.")
+                            .font(.callout.weight(.medium))
+                        Text("Run `tools/boss/app-macos/scripts/bootstrap-ghosttykit.sh` and rebuild with SwiftPM.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                    }
+                    .padding(14)
                     .frame(width: expandedWidth)
-                    .frame(maxHeight: .infinity)
+                    .frame(maxHeight: .infinity, alignment: .topLeading)
                     .opacity(isCollapsed ? 0 : 1)
                     .allowsHitTesting(!isCollapsed)
-                #else
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Boss pane requires GhosttyKit.")
-                        .font(.callout.weight(.medium))
-                    Text("Run `tools/boss/app-macos/scripts/bootstrap-ghosttykit.sh` and rebuild with SwiftPM.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer()
+                    #endif
                 }
-                .padding(14)
-                .frame(width: expandedWidth)
-                .frame(maxHeight: .infinity, alignment: .topLeading)
-                .opacity(isCollapsed ? 0 : 1)
-                .allowsHitTesting(!isCollapsed)
-                #endif
 
                 if isCollapsed {
                     VStack {
@@ -894,6 +902,21 @@ struct ContentView: View {
             }
         }
         .animation(.snappy(duration: 0.18), value: model.isBossPanelCollapsed)
+    }
+
+    private var coordinatorChatBackendPlaceholder: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Coordinator running on chat backend")
+                .font(.callout.weight(.medium))
+            Text(
+                "The native coordinator chat panel is not yet wired to send messages or answer permission requests. Reset the coordinator to return to the terminal pane."
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer()
+        }
+        .padding(14)
     }
 
     @ViewBuilder
