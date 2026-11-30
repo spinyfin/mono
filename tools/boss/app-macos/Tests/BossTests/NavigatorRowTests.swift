@@ -124,6 +124,16 @@ final class NavigatorRowTests: XCTestCase {
         XCTAssertTrue(active.accessibilityLabel.contains("Worker active"))
     }
 
+    func testAccessibilityLabelIncludesShortIDOnlyWhenPresent() throws {
+        var task = NavigatorTestFixture.task()
+        task.shortID = 42
+        var row = NavigatorRow(task: task, projection: try XCTUnwrap(task.navigator?.root), matchingAskID: nil)
+        XCTAssertTrue(NavigatorRowPresentation(row: row, project: nil, width: 260).accessibilityLabel.contains("ID T42"))
+        task.shortID = nil
+        row = NavigatorRow(task: task, projection: try XCTUnwrap(task.navigator?.root), matchingAskID: nil)
+        XCTAssertFalse(NavigatorRowPresentation(row: row, project: nil, width: 260).accessibilityLabel.contains("ID T"))
+    }
+
     func testRevealRepublishesNavigatorChromeWhenSelectionIsAlreadyVisible() {
         let model = NavigatorTestFixture.model([NavigatorTestFixture.task()])
         model.setWorkViewMode(.navigator)
