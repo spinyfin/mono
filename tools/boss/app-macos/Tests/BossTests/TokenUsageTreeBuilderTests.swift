@@ -20,15 +20,193 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
             ["dimension": "future_dimension", "values": [["future_shape": true]]],
             ["dimension": "driver", "values": [["value": "claude", "label": "Claude", "runs": 1]]],
             ["dimension": "experiment_arm", "values": []],
+            ["dimension": "pipeline_stage", "values": [["value": "filed_work", "label": "filed_work", "runs": 2]]],
         ]
-        json["group_by"] = ["future_dimension", "driver"]
+        json["group_by"] = ["future_dimension", "driver", "pipeline_stage"]
         let report = try XCTUnwrap(TokenUsageRowsReport.parse(json))
-        XCTAssertEqual(report.dimensionValues.map(\.dimension), [.driver])
-        XCTAssertEqual(report.groupBy, [.driver])
+        XCTAssertEqual(report.dimensionValues.map(\.dimension), [.driver, .experimentArm, .pipelineStage])
+        XCTAssertEqual(report.groupBy, [.driver, .pipelineStage])
         XCTAssertEqual(report.tasks, original.tasks)
         XCTAssertEqual(report.overall, original.overall)
         json["dimension_values"] = [["dimension": "driver", "values": [["runs": "broken"]]]]
         XCTAssertNil(TokenUsageRowsReport.parse(json), "known malformed data must still fail")
+    }
+
+    func testObservedExperimentsAndCallStatsDecodeAndReachTheTree() throws {
+        let original = sampleReport(tasks: [sampleChainRoot()])
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(original)) as? [String: Any])
+        json["observed_experiments"] = [
+            [
+                "experiment": "batched_search",
+                "arms": [
+                    ["arm": "treatment", "runs": 4, "families": 2],
+                    ["arm": "control", "runs": 3, "families": 2],
+                ],
+            ],
+        ]
+        json["overall_calls"] = [
+            "runs_with_rounds": 2,
+            "rounds": 10,
+            "rounds_per_run": 5.0,
+            "tokens_per_round": 100.0,
+            "runs_with_first_call_context": 2,
+            "median_first_call_context": 1_200.0,
+            "runs_with_peak_context": 2,
+            "median_peak_context": 8_000.0,
+            "max_peak_context": 12_000,
+            "runs_with_compactions_recorded": 2,
+            "runs_compacted": 1,
+        ]
+        var tasks = try XCTUnwrap(json["tasks"] as? [[String: Any]])
+        var task = tasks[0]
+        task["calls"] = json["overall_calls"]
+        var executions = try XCTUnwrap(task["executions"] as? [[String: Any]])
+        var execution = executions[0]
+        execution["experiment_arms"] = "{\"batched_search\":\"treatment\"}"
+        execution["calls"] = json["overall_calls"]
+        var runs = try XCTUnwrap(execution["runs"] as? [[String: Any]])
+        var run = runs[0]
+        run["peak_context_tokens"] = 12_000
+        run["first_call_context_tokens"] = 1_200
+        run["compactions"] = 1
+        runs[0] = run
+        execution["runs"] = runs
+        executions[0] = execution
+        task["executions"] = executions
+        tasks[0] = task
+        json["tasks"] = tasks
+
+        let report = try XCTUnwrap(TokenUsageRowsReport.parse(json))
+        XCTAssertEqual(report.observedExperiments.map(\.experiment), ["batched_search"])
+        XCTAssertEqual(report.observedExperiments[0].arms.map(\.arm), ["treatment", "control"])
+        XCTAssertEqual(report.overallCalls.roundsPerRun, 5.0)
+        XCTAssertEqual(report.overallCalls.maxPeakContext, 12_000)
+        XCTAssertEqual(report.overallCalls.runsCompacted, 1)
+
+        let nodes = TokenUsageTree.build(report)
+        let taskNode = try XCTUnwrap(nodes.first)
+        XCTAssertEqual(taskNode.calls?.roundsPerRun, 5.0)
+        let execNode = try XCTUnwrap(taskNode.children?.first { $0.kind == .execution })
+        XCTAssertEqual(execNode.experimentArms, "{\"batched_search\":\"treatment\"}")
+        let runNode = try XCTUnwrap(execNode.children?.first)
+        XCTAssertEqual(runNode.peakContextTokens, 12_000)
+        XCTAssertEqual(runNode.compactions, 1)
+        XCTAssertEqual(runNode.experimentArms, "{\"batched_search\":\"treatment\"}")
+        XCTAssertEqual(TokenUsageFormatter.experimentArms(runNode.experimentArms), "{\"batched_search\":\"treatment\"}")
+    }
+
+    func testMissingCallStatsDecodeAsEmpty() throws {
+        let original = sampleReport(tasks: [sampleChainRoot()])
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(original)) as? [String: Any])
+        json.removeValue(forKey: "overall_calls")
+        json.removeValue(forKey: "observed_experiments")
+        let report = try XCTUnwrap(TokenUsageRowsReport.parse(json))
+        XCTAssertEqual(report.overallCalls, .empty)
+        XCTAssertEqual(report.observedExperiments, [])
+    }
+
+    func testGroupedTreeCarriesEngineCallStatsOnTheGroupNode() throws {
+        var group = sampleGroup(dimension: .experimentArm, value: "treatment", label: "treatment", tasks: [sampleChainRoot()])
+        group.calls = CallStats(
+            runsWithRounds: 2,
+            rounds: 8,
+            roundsPerRun: 4.0,
+            tokensPerRound: 1_500.0,
+            runsWithFirstCallContext: 2,
+            medianFirstCallContext: 18_000.0,
+            runsWithPeakContext: 2,
+            medianPeakContext: 7_500.0,
+            maxPeakContext: 9_000,
+            runsWithCompactionsRecorded: 2,
+            runsCompacted: 1
+        )
+        let report = sampleReport(tasks: [], groups: [group])
+        let nodes = TokenUsageTree.build(report)
+        XCTAssertEqual(nodes.map(\.name), ["treatment"])
+        XCTAssertEqual(nodes[0].kindLabel, "Experiment arm")
+        let calls = try XCTUnwrap(nodes[0].calls)
+        XCTAssertEqual(calls.roundsPerRun, 4.0)
+        XCTAssertEqual(calls.maxPeakContext, 9_000)
+        XCTAssertEqual(TokenUsageFormatter.roundsPerRun(calls).text, "4.0/run")
+        XCTAssertEqual(TokenUsageFormatter.tokensPerRound(calls).text, "1,500")
+        XCTAssertEqual(TokenUsageFormatter.medianFirstCallContext(calls).text, "med 18,000")
+        XCTAssertEqual(TokenUsageFormatter.medianPeakContext(calls).text, "med 7,500")
+        XCTAssertEqual(TokenUsageFormatter.maxPeakContext(calls).text, "max 9,000")
+        XCTAssertEqual(TokenUsageFormatter.compactedRuns(calls).text, "1/2")
+    }
+
+    func testCallStatSortingMatchesDisplayedValues() {
+        // High total rounds (100) / low rounds per run (1.0), high raw compactions (2) / low fraction (2/10 = 0.2)
+        var manyRuns = sampleGroup(dimension: .experimentArm, value: "control", label: "control", tasks: [sampleChainRoot()])
+        manyRuns.calls = CallStats(
+            runsWithRounds: 100,
+            rounds: 100,
+            roundsPerRun: 1.0,
+            tokensPerRound: 3_000.0,
+            runsWithFirstCallContext: 10,
+            medianFirstCallContext: 25_000.0,
+            runsWithPeakContext: 10,
+            medianPeakContext: 40_000.0,
+            maxPeakContext: 80_000,
+            runsWithCompactionsRecorded: 10,
+            runsCompacted: 2
+        )
+        // Low total rounds (20) / high rounds per run (10.0), low raw compactions (1) / high fraction (1/2 = 0.5)
+        var fewRuns = sampleGroup(dimension: .experimentArm, value: "treatment", label: "treatment", tasks: [sampleChainRoot()])
+        fewRuns.calls = CallStats(
+            runsWithRounds: 2,
+            rounds: 20,
+            roundsPerRun: 10.0,
+            tokensPerRound: 1_200.0,
+            runsWithFirstCallContext: 2,
+            medianFirstCallContext: 15_000.0,
+            runsWithPeakContext: 2,
+            medianPeakContext: 90_000.0,
+            maxPeakContext: 120_000,
+            runsWithCompactionsRecorded: 2,
+            runsCompacted: 1
+        )
+        // Missing call stats sort below recorded values.
+        let unrecorded = sampleGroup(dimension: .experimentArm, value: "not_recorded", label: "not_recorded", tasks: [sampleChainRoot()])
+
+        let nodes = TokenUsageTree.build(sampleReport(tasks: [], groups: [manyRuns, fewRuns, unrecorded]))
+
+        let byRoundsDesc = TokenUsageTree.sort(nodes, by: [KeyPathComparator(\.sortRounds, order: .reverse)])
+        XCTAssertEqual(byRoundsDesc.map(\.name), ["treatment", "control", "not_recorded"])
+
+        let byCompactDesc = TokenUsageTree.sort(nodes, by: [KeyPathComparator(\.sortCompactions, order: .reverse)])
+        XCTAssertEqual(byCompactDesc.map(\.name), ["treatment", "control", "not_recorded"])
+
+        let byTokensPerRoundDesc = TokenUsageTree.sort(nodes, by: [KeyPathComparator(\.sortTokensPerRound, order: .reverse)])
+        XCTAssertEqual(byTokensPerRoundDesc.map(\.name), ["control", "treatment", "not_recorded"])
+
+        let byFirstCtxDesc = TokenUsageTree.sort(nodes, by: [KeyPathComparator(\.sortFirstCallContext, order: .reverse)])
+        XCTAssertEqual(byFirstCtxDesc.map(\.name), ["control", "treatment", "not_recorded"])
+
+        let byMedPeakDesc = TokenUsageTree.sort(nodes, by: [KeyPathComparator(\.sortMedianPeakContext, order: .reverse)])
+        XCTAssertEqual(byMedPeakDesc.map(\.name), ["treatment", "control", "not_recorded"])
+    }
+
+    func testExperimentSelectionReconcilesAndClearsArmFilterOnChange() {
+        let alpha = UsageObservedExperiment(experiment: "alpha", arms: [])
+        let beta = UsageObservedExperiment(experiment: "beta", arms: [])
+
+        XCTAssertEqual(TokenUsageTree.reconciledExperiment(selected: "alpha", observed: [alpha, beta]), "alpha")
+        XCTAssertNil(TokenUsageTree.reconciledExperiment(selected: "alpha", observed: [beta]))
+        XCTAssertNil(TokenUsageTree.reconciledExperiment(selected: "alpha", observed: []))
+        XCTAssertNil(TokenUsageTree.reconciledExperiment(selected: nil, observed: [alpha]))
+
+        let filters: [UsageDimension: Set<String>] = [
+            .experimentArm: ["treatment"],
+            .driver: ["claude"],
+        ]
+        let cleared = TokenUsageTree.filtersAfterExperimentChange(filters)
+        XCTAssertNil(cleared[.experimentArm])
+        XCTAssertEqual(cleared[.driver], ["claude"])
     }
 
     func testUngroupedTreeNestsRevisionsUnderTheRootAndTasklessUnderOverhead() {

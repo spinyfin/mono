@@ -110,6 +110,7 @@ struct TokenUsageSeriesQuery: Equatable, Sendable {
     var filters: [UsageFilter]
     var groupBy: UsageDimension?
     var estimateUsd: Bool
+    var experiment: String? = nil
 }
 
 typealias TokenUsageSeriesSessionState = UsageRequestState<TokenUsageSeriesReport>

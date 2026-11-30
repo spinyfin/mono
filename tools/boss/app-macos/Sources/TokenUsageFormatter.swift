@@ -112,6 +112,108 @@ enum TokenUsageFormatter {
         return .known(grouped(measurement.totalTokens), annotation: annotation)
     }
 
+    // MARK: - Call statistics (engine-computed; the app never divides)
+
+    /// A run's own recorded count. `nil` is unknown, never a displayed zero.
+    static func recordedCount(_ value: Int64?) -> Figure {
+        guard let value else {
+            return .unknown("not recorded")
+        }
+        return .known(grouped(value))
+    }
+
+    /// `rounds_per_run` from the engine. Absent when no run recorded rounds.
+    static func roundsPerRun(_ calls: CallStats) -> Figure {
+        guard let average = calls.roundsPerRun else {
+            return .unknown("not recorded")
+        }
+        return .known(
+            String(format: "%.1f/run", average),
+            annotation: runsOver(calls.runsWithRounds)
+        )
+    }
+
+    /// `tokens_per_round` from the engine. Absent when no run contributes both
+    /// tokens and rounds, or total rounds is zero.
+    static func tokensPerRound(_ calls: CallStats) -> Figure {
+        guard let rate = calls.tokensPerRound else {
+            return .unknown("not recorded")
+        }
+        return .known(grouped(Int64(rate.rounded())))
+    }
+
+    /// `median_first_call_context` from the engine. Absent when no run recorded a first call.
+    static func medianFirstCallContext(_ calls: CallStats) -> Figure {
+        guard let median = calls.medianFirstCallContext else {
+            return .unknown("not recorded")
+        }
+        return .known(
+            "med \(grouped(Int64(median.rounded())))",
+            annotation: runsOver(calls.runsWithFirstCallContext)
+        )
+    }
+
+    /// `median_peak_context` from the engine. Absent when no run recorded a peak.
+    static func medianPeakContext(_ calls: CallStats) -> Figure {
+        guard let median = calls.medianPeakContext else {
+            return .unknown("not recorded")
+        }
+        return .known(
+            "med \(grouped(Int64(median.rounded())))",
+            annotation: runsOver(calls.runsWithPeakContext)
+        )
+    }
+
+    /// `max_peak_context` from the engine. Absent when no run recorded a peak.
+    static func maxPeakContext(_ calls: CallStats) -> Figure {
+        guard let peak = calls.maxPeakContext else {
+            return .unknown("not recorded")
+        }
+        return .known("max \(grouped(peak))", annotation: runsOver(calls.runsWithPeakContext))
+    }
+
+    /// Compacted runs over runs that recorded a compaction count.
+    /// `0/n` is a recorded zero, not unknown.
+    static func compactedRuns(_ calls: CallStats) -> Figure {
+        guard calls.runsWithCompactionsRecorded > 0 else {
+            return .unknown("not recorded")
+        }
+        return .known("\(calls.runsCompacted)/\(calls.runsWithCompactionsRecorded)")
+    }
+
+    /// Compact footer summary of `overall_calls`, omitting absent figures.
+    static func overallCallsSummary(_ calls: CallStats) -> String? {
+        var parts: [String] = []
+        if calls.roundsPerRun != nil {
+            parts.append("Rounds: \(roundsPerRun(calls).display)")
+        }
+        if calls.tokensPerRound != nil {
+            parts.append("Tok/round: \(tokensPerRound(calls).display)")
+        }
+        if calls.medianFirstCallContext != nil {
+            parts.append("First ctx: \(medianFirstCallContext(calls).display)")
+        }
+        if calls.medianPeakContext != nil {
+            parts.append("Med peak: \(medianPeakContext(calls).display)")
+        }
+        if calls.maxPeakContext != nil {
+            parts.append("Peak ctx: \(maxPeakContext(calls).display)")
+        }
+        if calls.runsWithCompactionsRecorded > 0 {
+            parts.append("Compact: \(compactedRuns(calls).display)")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    /// Canonical launch-record arm set. The app does not parse or rewrite it.
+    static func experimentArms(_ recorded: String?) -> String {
+        switch recorded {
+        case nil: return "not recorded"
+        case "{}": return "none running"
+        case let text?: return text
+        }
+    }
+
     // MARK: - USD
 
     /// Grok and Antigravity are unpriced by driver (subscription), never
@@ -446,5 +548,9 @@ enum TokenUsageFormatter {
             return "\(existing) \(extra)"
         }
         return extra
+    }
+
+    private static func runsOver(_ count: UInt32) -> String {
+        count == 1 ? "1 run" : "\(count) runs"
     }
 }

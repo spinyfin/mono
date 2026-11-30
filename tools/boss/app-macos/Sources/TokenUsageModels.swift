@@ -26,6 +26,8 @@ enum UsageDimension: String, Codable, CaseIterable, Identifiable, Hashable, Send
     case endReason = "end_reason"
     case coverage
     case host
+    case experimentArm = "experiment_arm"
+    case pipelineStage = "pipeline_stage"
 
     var id: String { rawValue }
 
@@ -46,6 +48,8 @@ enum UsageDimension: String, Codable, CaseIterable, Identifiable, Hashable, Send
         case .endReason: return "End reason"
         case .coverage: return "Coverage"
         case .host: return "Host"
+        case .experimentArm: return "Experiment arm"
+        case .pipelineStage: return "Pipeline stage"
         }
     }
 }
@@ -117,6 +121,66 @@ struct UsageCaveat: Codable, Equatable, Hashable, Sendable {
     var detail: String?
 }
 
+/// Engine-computed call statistics over one set of runs. Every figure is
+/// taken only over the runs that recorded it; a ratio is `nil` when no run
+/// contributes, never zero.
+struct CallStats: Codable, Equatable, Hashable, Sendable {
+    var runsWithRounds: UInt32 = 0
+    var rounds: Int64 = 0
+    var roundsPerRun: Double?
+    var tokensPerRound: Double?
+    var runsWithFirstCallContext: UInt32 = 0
+    var medianFirstCallContext: Double?
+    var runsWithPeakContext: UInt32 = 0
+    var medianPeakContext: Double?
+    var maxPeakContext: Int64?
+    var runsWithCompactionsRecorded: UInt32 = 0
+    var runsCompacted: UInt32 = 0
+
+    static let empty = CallStats()
+
+    init(
+        runsWithRounds: UInt32 = 0,
+        rounds: Int64 = 0,
+        roundsPerRun: Double? = nil,
+        tokensPerRound: Double? = nil,
+        runsWithFirstCallContext: UInt32 = 0,
+        medianFirstCallContext: Double? = nil,
+        runsWithPeakContext: UInt32 = 0,
+        medianPeakContext: Double? = nil,
+        maxPeakContext: Int64? = nil,
+        runsWithCompactionsRecorded: UInt32 = 0,
+        runsCompacted: UInt32 = 0
+    ) {
+        self.runsWithRounds = runsWithRounds
+        self.rounds = rounds
+        self.roundsPerRun = roundsPerRun
+        self.tokensPerRound = tokensPerRound
+        self.runsWithFirstCallContext = runsWithFirstCallContext
+        self.medianFirstCallContext = medianFirstCallContext
+        self.runsWithPeakContext = runsWithPeakContext
+        self.medianPeakContext = medianPeakContext
+        self.maxPeakContext = maxPeakContext
+        self.runsWithCompactionsRecorded = runsWithCompactionsRecorded
+        self.runsCompacted = runsCompacted
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        runsWithRounds = try c.decodeIfPresent(UInt32.self, forKey: .runsWithRounds) ?? 0
+        rounds = try c.decodeIfPresent(Int64.self, forKey: .rounds) ?? 0
+        roundsPerRun = try c.decodeIfPresent(Double.self, forKey: .roundsPerRun)
+        tokensPerRound = try c.decodeIfPresent(Double.self, forKey: .tokensPerRound)
+        runsWithFirstCallContext = try c.decodeIfPresent(UInt32.self, forKey: .runsWithFirstCallContext) ?? 0
+        medianFirstCallContext = try c.decodeIfPresent(Double.self, forKey: .medianFirstCallContext)
+        runsWithPeakContext = try c.decodeIfPresent(UInt32.self, forKey: .runsWithPeakContext) ?? 0
+        medianPeakContext = try c.decodeIfPresent(Double.self, forKey: .medianPeakContext)
+        maxPeakContext = try c.decodeIfPresent(Int64.self, forKey: .maxPeakContext)
+        runsWithCompactionsRecorded = try c.decodeIfPresent(UInt32.self, forKey: .runsWithCompactionsRecorded) ?? 0
+        runsCompacted = try c.decodeIfPresent(UInt32.self, forKey: .runsCompacted) ?? 0
+    }
+}
+
 struct CostMeasurement: Codable, Equatable, Hashable, Sendable {
     var usageUnavailable: [String]
     var tokensPartial: Bool
@@ -175,6 +239,10 @@ struct RunUsageRow: Codable, Equatable, Hashable, Sendable, Identifiable {
     var usageUnavailable: String?
     var estimatedUsd: Double?
     var unpriceableCause: String?
+    var firstCallContextTokens: Int64? = nil
+    var firstCallCacheWriteTokens: Int64? = nil
+    var peakContextTokens: Int64? = nil
+    var compactions: Int64? = nil
 
     var id: String { runId }
 }
@@ -197,7 +265,9 @@ struct ExecutionUsageNode: Codable, Equatable, Hashable, Sendable, Identifiable 
     var prUrl: String?
     var startedAtEpochS: Int64?
     /// Engine-supplied name for a non-worker execution (a coordinator session).
-    var displayLabel: String?
+    var displayLabel: String? = nil
+    var calls: CallStats? = nil
+    var experimentArms: String? = nil
 
     var id: String { executionId }
 }
@@ -222,6 +292,7 @@ struct TaskUsageNode: Codable, Equatable, Hashable, Sendable, Identifiable {
     var projectId: String?
     var reasoningCurrent: String?
     var shortId: Int64?
+    var calls: CallStats? = nil
 
     var id: String { taskId }
 }
@@ -239,6 +310,7 @@ struct UsageGroup: Codable, Equatable, Hashable, Sendable {
     var tasks: [TaskUsageNode]
     var taskless: [ExecutionUsageNode]
     var coordinatorMeasurement: CostMeasurement? = nil
+    var calls: CallStats = .empty
 }
 
 struct UsageDimensionValue: Codable, Equatable, Hashable, Sendable, Identifiable {
@@ -264,6 +336,23 @@ struct UsageCaveatCount: Codable, Equatable, Hashable, Sendable {
 struct UsageNote: Codable, Equatable, Hashable, Sendable {
     var code: String
     var detail: String
+}
+
+/// Counts of runs and distinct launch families in one recorded arm.
+struct UsageExperimentArm: Codable, Equatable, Hashable, Sendable, Identifiable {
+    var arm: String
+    var runs: UInt32
+    var families: UInt32
+
+    var id: String { arm }
+}
+
+/// Experiment observed in the requested window, before filters and the row cap.
+struct UsageObservedExperiment: Codable, Equatable, Hashable, Sendable, Identifiable {
+    var experiment: String
+    var arms: [UsageExperimentArm]
+
+    var id: String { experiment }
 }
 
 struct UsageCoverage: Codable, Equatable, Hashable, Sendable {
@@ -294,6 +383,8 @@ struct TokenUsageRowsReport: Codable, Equatable, Hashable, Sendable {
     var taskless: [ExecutionUsageNode]
     var tasks: [TaskUsageNode]
     var coordinatorMeasurement: CostMeasurement? = nil
+    var observedExperiments: [UsageObservedExperiment] = []
+    var overallCalls: CallStats = .empty
 
     static func parse(_ value: Any) -> TokenUsageRowsReport? {
         guard JSONSerialization.isValidJSONObject(value),
@@ -317,6 +408,7 @@ struct TokenUsageQuery: Equatable, Sendable {
     var groupBy: [UsageDimension]
     var rollUpRevisions: Bool
     var estimateUsd: Bool
+    var experiment: String? = nil
 }
 
 /// Request/reply bookkeeping shared by the rows and series requests: one
@@ -453,6 +545,8 @@ extension TokenUsageRowsReport {
         pricingGaps = try c.decode([String].self, forKey: .pricingGaps)
         taskless = try c.decode([ExecutionUsageNode].self, forKey: .taskless)
         tasks = try c.decode([TaskUsageNode].self, forKey: .tasks)
+        observedExperiments = try c.decodeIfPresent([UsageObservedExperiment].self, forKey: .observedExperiments) ?? []
+        overallCalls = try c.decodeIfPresent(CallStats.self, forKey: .overallCalls) ?? .empty
     }
 }
 
@@ -464,5 +558,6 @@ extension UsageGroup {
         subgroups = try c.decode([UsageGroup].self, forKey: .subgroups)
         tasks = try c.decode([TaskUsageNode].self, forKey: .tasks)
         taskless = try c.decode([ExecutionUsageNode].self, forKey: .taskless)
+        calls = try c.decodeIfPresent(CallStats.self, forKey: .calls) ?? .empty
     }
 }

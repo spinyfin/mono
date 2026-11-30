@@ -4,6 +4,7 @@ import SwiftUI
 /// Capture the Token Usage window after the isolated app's cold connection.
 /// Requires `--capture-to`, `--capture-token-usage`, and an isolated socket.
 /// Optional `--capture-token-usage-scene=tree|grouped|end-reason|capture-boundary|inspector|
+/// by-arm|arm-then-stage|no-experiments|
 /// over-time|over-time-grouped|over-time-by-kind|over-time-all|over-time-hover`
 /// selects which screenshot to take; default is `tree`. The Over time scenes use
 /// a taller window so all five cards fit without scrolling.
