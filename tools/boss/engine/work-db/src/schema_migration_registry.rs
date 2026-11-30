@@ -868,7 +868,7 @@ pub(super) fn all() -> Vec<Migration> {
             apply: cost_report_db::migrate_usage_window_index,
         },
         Migration {
-            id: "20261123_1415_work_runs_created_at_idx".into(),
+            id: recurring_read_indexes::WORK_RUNS_CREATED_AT_INDEX_MIGRATION_ID.into(),
             legacy_version: None,
             apply: recurring_read_indexes::migrate_work_runs_created_at_index,
         },

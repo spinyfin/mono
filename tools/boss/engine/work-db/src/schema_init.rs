@@ -1379,7 +1379,7 @@ mod floor_tests {
             Box::new(|c| super::super::question_dedup::migrate(c).unwrap()),
         ));
         steps.push((
-            "20261123_1415_work_runs_created_at_idx",
+            super::super::recurring_read_indexes::WORK_RUNS_CREATED_AT_INDEX_MIGRATION_ID,
             Box::new(|c| {
                 super::super::recurring_read_indexes::migrate_work_runs_created_at_index(c).unwrap();
             }),

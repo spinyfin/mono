@@ -616,8 +616,12 @@ fn resolve_runs_list_window(
             Ok((Some(since_s), Some(until_s)))
         }
         (None, u) if !has_work_item => {
-            let (since_s, until_s) = resolve_window("24h", u)?;
-            Ok((Some(since_s), Some(until_s)))
+            let now = boss_engine_utils::epoch_time::now_epoch_secs();
+            let until_s = match u {
+                Some(u) => parse_epoch_bound(u, now)?,
+                None => now,
+            };
+            Ok((Some(until_s.saturating_sub(86_400)), Some(until_s)))
         }
         (None, Some(u)) => {
             let now = boss_engine_utils::epoch_time::now_epoch_secs();
@@ -3196,9 +3200,12 @@ mod coordinator_tests {
     }
 
     #[test]
-    fn resolve_runs_list_window_until_only_without_work_item_still_starts_24h_ago() {
+    fn resolve_runs_list_window_until_only_without_work_item_anchors_24h_to_until() {
         let (since, until) = resolve_runs_list_window(None, Some("1h"), false).unwrap();
-        assert_eq!(until.unwrap() - since.unwrap(), 23 * 3_600);
+        assert_eq!(until.unwrap() - since.unwrap(), 86_400);
+
+        let (since_older, until_older) = resolve_runs_list_window(None, Some("2d"), false).unwrap();
+        assert_eq!(until_older.unwrap() - since_older.unwrap(), 86_400);
     }
 
     #[test]
