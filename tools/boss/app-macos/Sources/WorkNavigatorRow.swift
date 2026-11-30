@@ -116,11 +116,17 @@ struct WorkNavigatorRow: View {
     var body: some View {
         let presentation = NavigatorRowPresentation(row: row, project: project, width: width, isWorkerActive: isWorkerActive)
         HStack(spacing: 6) {
-            if row.projection.knownSection == .working {
-                Image(systemName: "circle.fill").font(.system(size: 5))
-                    .foregroundStyle(isWorkerActive ? Color.green : Color(nsColor: .tertiaryLabelColor))
-                    .symbolEffect(.pulse, options: .repeating, isActive: isWorkerActive && !reduceMotion)
+            // The status-dot column is always reserved so kind icons and titles
+            // share one left edge across every section.
+            ZStack {
+                if row.projection.knownSection == .working {
+                    Image(systemName: "circle.fill").font(.system(size: 5))
+                        .foregroundStyle(isWorkerActive ? Color.green : Color(nsColor: .tertiaryLabelColor))
+                        .symbolEffect(.pulse, options: .repeating, isActive: isWorkerActive && !reduceMotion)
+                }
             }
+            .frame(width: 8)
+            .accessibilityHidden(true)
             Image(systemName: presentation.symbol).frame(width: 18)
             VStack(alignment: .leading, spacing: 2) {
                 Text(row.task.name).font(.system(size: textSize.isAccessibilitySize ? 17 : 13)).lineLimit(1)
@@ -136,6 +142,13 @@ struct WorkNavigatorRow: View {
             }
             if presentation.showsSecondaryIndicators, row.projection.revisions.open > 0 {
                 Text("↻ \(row.projection.revisions.open)").font(.caption).fixedSize()
+            }
+            if let shortID = row.task.shortID {
+                Text("T" + String(shortID))
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .fixedSize()
             }
             if let health = presentation.health {
                 Image(systemName: health.symbol)

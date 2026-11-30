@@ -46,6 +46,14 @@ struct WorkNavigatorDetail: View {
                             .fixedSize()
                             .accessibilityIdentifier("navigator-status-pill")
                     }
+                    if let shortID = root.shortID {
+                        Text("T" + String(shortID))
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .fixedSize()
+                            .accessibilityIdentifier("navigator-task-id")
+                    }
                 }
                 if let project = model.projectName(for: root.projectID), !project.isEmpty {
                     Text(project).font(.caption).foregroundStyle(.secondary)
