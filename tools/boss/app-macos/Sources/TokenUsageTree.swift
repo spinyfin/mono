@@ -510,7 +510,13 @@ enum TokenUsageTree {
                 spendClass: .overhead,
                 rounds: nil,
                 models: [],
-                tokens: nil
+                tokens: nil,
+                calls: nil,
+                peakContextTokens: nil,
+                firstCallContextTokens: nil,
+                firstCallCacheWriteTokens: nil,
+                compactions: nil,
+                experimentArms: nil
             ),
         ]
     }
