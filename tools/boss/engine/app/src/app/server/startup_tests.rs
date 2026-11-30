@@ -354,3 +354,240 @@ mod hub_startup_tests {
         }
     }
 }
+
+mod unverified_local_worker_adoption_tests {
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use boss_engine_runtime::config::{RuntimeConfig, WorkConfig};
+    use boss_engine_runtime::spawn_flow::TMUX_SESSION_SCHEMA;
+    use boss_engine_runtime::worker_registry::WorkerRegistry;
+    use boss_protocol::{CreateChoreInput, CreateProductInput, ExecutionStatus, RequestExecutionInput};
+    use boss_tmux::{CommandOutput, CommandRunner, Tmux};
+    use boss_work_db::{INTERRUPTED_SPAWN_REASON, WorkDb};
+
+    use super::super::{ServeOverrides, serve_with_overrides};
+
+    struct AdoptionTestTmuxRunner {
+        session_name: String,
+        spawn_token: String,
+        pane_pid: i32,
+    }
+
+    #[async_trait::async_trait]
+    impl CommandRunner for AdoptionTestTmuxRunner {
+        async fn run(&self, _program: &Path, args: &[OsString], _cwd: Option<&Path>) -> std::io::Result<CommandOutput> {
+            let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            let ok = |stdout: String| CommandOutput {
+                success: true,
+                code: Some(0),
+                stdout,
+                stderr: String::new(),
+            };
+            let fail = |stderr: &str| CommandOutput {
+                success: false,
+                code: Some(1),
+                stdout: String::new(),
+                stderr: stderr.to_owned(),
+            };
+            match args.get(2).map(String::as_str) {
+                Some("list-sessions") => Ok(ok(format!("{}\t\n", self.session_name))),
+                Some("show-environment") => {
+                    let var = args.get(5).map(String::as_str).unwrap_or("");
+                    match var {
+                        "BOSS_SPAWN_TOKEN" => Ok(ok(format!("BOSS_SPAWN_TOKEN={}\n", self.spawn_token))),
+                        "BOSS_SESSION_SCHEMA" => Ok(ok(format!("BOSS_SESSION_SCHEMA={TMUX_SESSION_SCHEMA}\n"))),
+                        _ => Ok(fail("unknown variable")),
+                    }
+                }
+                Some("display-message") => {
+                    let field = args.get(6).map(String::as_str).unwrap_or("");
+                    let value = match field {
+                        "#{pane_pid}" => self.pane_pid.to_string(),
+                        "#{pane_dead}" => "0".to_owned(),
+                        "#{pane_dead_status}" => String::new(),
+                        _ => String::new(),
+                    };
+                    Ok(ok(format!("{value}\n")))
+                }
+                Some("capture-pane") => Ok(ok(String::new())),
+                Some("show-options") => Ok(fail("unknown option")),
+                Some("set-option") => Ok(ok(String::new())),
+                _ => Ok(fail("unsupported tmux command in test")),
+            }
+        }
+
+        async fn run_with_stdin(
+            &self,
+            program: &Path,
+            args: &[OsString],
+            cwd: Option<&Path>,
+            _stdin: &[u8],
+        ) -> std::io::Result<CommandOutput> {
+            self.run(program, args, cwd).await
+        }
+    }
+
+    /// Regression test for startup ordering between boot-time tmux adoption
+    /// and unverified-local-worker reaping:
+    ///
+    /// A worker caught mid-spawn (spawn token recorded, session/server_label
+    /// NULL, shell_pid NULL) whose live tmux session is present must have its
+    /// identity repaired and be adopted into `WorkerRegistry` — never orphaned
+    /// by the interrupted-spawn reaper — while a sibling with no tmux session
+    /// and no pid is still orphaned as an interrupted spawn.
+    #[tokio::test]
+    async fn serve_adopts_token_matched_incomplete_identity_worker_and_does_not_orphan_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket_path = temp.path().join("engine.sock");
+        let tmux_socket_path = temp.path().join("tmux.sock");
+        let db_path = temp.path().join("state.db");
+        let db = WorkDb::open(db_path.clone()).unwrap();
+        let product = db
+            .create_product(
+                CreateProductInput::builder()
+                    .name("Mid-spawn adoption")
+                    .repo_remote_url("https://example.invalid/mid-spawn.git")
+                    .build(),
+            )
+            .unwrap();
+
+        let adopted_chore = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(product.id.clone())
+                    .name("mid-spawn-live")
+                    .build(),
+            )
+            .unwrap();
+        let adopted_exec = db
+            .request_execution(RequestExecutionInput::builder().work_item_id(adopted_chore.id).build())
+            .unwrap();
+        db.start_execution_run(
+            &adopted_exec.id,
+            "worker-1",
+            "mid-spawn-repo",
+            "lease-adopted",
+            "ws-adopted",
+            temp.path().to_str().unwrap(),
+        )
+        .unwrap();
+        // Simulate restart-mid-spawn: spawn token written, but session name,
+        // server label, and shell_pid are still NULL.
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_runs SET tmux_spawn_token = 'tok-mid-spawn' WHERE execution_id = ?1",
+                [&adopted_exec.id],
+            )
+            .unwrap();
+
+        let interrupted_chore = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(product.id)
+                    .name("mid-spawn-dead")
+                    .build(),
+            )
+            .unwrap();
+        let interrupted_exec = db
+            .request_execution(
+                RequestExecutionInput::builder()
+                    .work_item_id(interrupted_chore.id)
+                    .build(),
+            )
+            .unwrap();
+        db.start_execution_run(
+            &interrupted_exec.id,
+            "worker-2",
+            "mid-spawn-repo",
+            "lease-interrupted",
+            "ws-interrupted",
+            temp.path().to_str().unwrap(),
+        )
+        .unwrap();
+
+        let live_pid = std::process::id() as i32;
+        let fake_tmux = Tmux::with_runner_and_socket(
+            PathBuf::from("/nonexistent/tmux"),
+            Arc::new(AdoptionTestTmuxRunner {
+                session_name: "boss-worker-1".to_owned(),
+                spawn_token: "tok-mid-spawn".to_owned(),
+                pane_pid: live_pid,
+            }),
+            tmux_socket_path.clone(),
+        )
+        .unwrap();
+        let registry = WorkerRegistry::new();
+
+        let work = WorkConfig::builder()
+            .cwd(temp.path().to_path_buf())
+            .db_path(db_path)
+            .tmux_socket_path(tmux_socket_path)
+            .build();
+        let cfg = Arc::new(RuntimeConfig::from_parts(work, None));
+        let bound_socket = socket_path.clone();
+        let reg_for_server = registry.clone();
+        let join = tokio::spawn(async move {
+            serve_with_overrides(
+                cfg,
+                bound_socket,
+                None,
+                None,
+                None,
+                None,
+                ServeOverrides {
+                    worker_registry: Some(reg_for_server),
+                    tmux: Some(fake_tmux),
+                    ..Default::default()
+                },
+            )
+            .await
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let recovered = loop {
+            if let Ok(row) = db.get_execution(&interrupted_exec.id)
+                && row.status == ExecutionStatus::Orphaned
+            {
+                break Ok(());
+            }
+            if Instant::now() >= deadline {
+                break Err("startup did not finish orphan_reap for the interrupted local spawn");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+
+        join.abort();
+        let _ = join.await;
+        recovered.unwrap();
+
+        let interrupted_row = db.get_execution(&interrupted_exec.id).unwrap();
+        assert_eq!(interrupted_row.status, ExecutionStatus::Orphaned);
+        assert_eq!(interrupted_row.last_error.as_deref(), Some(INTERRUPTED_SPAWN_REASON));
+
+        let adopted_row = db.get_execution(&adopted_exec.id).unwrap();
+        assert_eq!(
+            adopted_row.status,
+            ExecutionStatus::Running,
+            "an execution adopted by tmux boot-time recovery must not be orphaned as an interrupted spawn"
+        );
+        let repaired = db
+            .tmux_run_handle_for_spawn_token("tok-mid-spawn")
+            .unwrap()
+            .expect("boot-time adoption must repair the incomplete durable tmux identity");
+        assert_eq!(repaired.execution_id, adopted_exec.id);
+        assert_eq!(repaired.tmux_session_name, "boss-worker-1");
+        assert!(
+            registry.slot_for_run(&adopted_exec.id).is_some(),
+            "adopted worker must be registered in WorkerRegistry with an active slot"
+        );
+        assert_eq!(
+            registry.lookup_with_ancestor_walk(live_pid).as_deref(),
+            Some(adopted_exec.id.as_str()),
+            "adopted worker's live pid must resolve to its execution in WorkerRegistry"
+        );
+    }
+}

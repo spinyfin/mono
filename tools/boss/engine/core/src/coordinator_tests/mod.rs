@@ -37,3 +37,4 @@ mod review_pause;
 mod revision_gating;
 mod spawn_failures;
 mod stacked_restore_retry;
+mod unverified_local_workers;

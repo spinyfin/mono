@@ -593,6 +593,9 @@ struct ServerStateOverrides {
     /// Coordinator-reset handoff wait. `None` uses the production timeout.
     coordinator_handoff_timeout: Option<std::time::Duration>,
     coordinator_handoff_delivery: Option<Arc<dyn boss_engine_runtime::coordinator_tmux::inbox::HandoffDelivery>>,
+    /// Tmux handle used for worker tmux operations (boot-time adoption,
+    /// teardown, live inspection). `None` resolves the system `tmux` binary.
+    tmux: Option<boss_tmux::Tmux>,
     /// Tmux handle used for every coordinator lifecycle path (app-registration
     /// attach, supervisor, UI-confirmed reset). `None` resolves the preflighted
     /// executable.
@@ -810,6 +813,10 @@ struct ServerState {
     #[builder(default)]
     coordinator_authorization_delivery_pending:
         Arc<std::sync::Mutex<Option<coordinator_handoff::PendingAuthorizationDelivery>>>,
+    /// Test seam for worker tmux operations: when set,
+    /// [`ServerState::resolve_tmux`] returns it instead of resolving `tmux`
+    /// from PATH.
+    resolved_tmux_override: Option<boss_tmux::Tmux>,
     /// Test seam for the coordinator lifecycle (app-registration attach, the
     /// child-exit supervisor, and UI-confirmed reset): when set,
     /// [`ServerState::tmux_from_program`] returns it instead of building a
@@ -1291,6 +1298,9 @@ impl ServerState {
     }
 
     fn resolve_tmux(&self) -> anyhow::Result<boss_tmux::Tmux> {
+        if let Some(tmux) = self.resolved_tmux_override.clone() {
+            return Ok(tmux);
+        }
         boss_tmux::Tmux::resolve(&self.tmux_socket_path)
     }
 
@@ -1424,6 +1434,7 @@ impl ServerState {
             pr_state_checker: pr_state_checker_override,
             coordinator_handoff_timeout: coordinator_handoff_timeout_override,
             coordinator_handoff_delivery: coordinator_handoff_delivery_override,
+            tmux: tmux_override,
             coordinator_tmux: coordinator_tmux_override,
             coordinator_working_directory: coordinator_working_directory_override,
             skip_hub_installation,
@@ -1973,6 +1984,7 @@ impl ServerState {
                 ))
                 .maybe_coordinator_handoff_timeout(coordinator_handoff_timeout_override)
                 .maybe_coordinator_handoff_delivery(coordinator_handoff_delivery_override)
+                .maybe_resolved_tmux_override(tmux_override)
                 .maybe_coordinator_tmux_override(coordinator_tmux_override)
                 .maybe_coordinator_working_directory_override(coordinator_working_directory_override)
                 .tmux_socket_path(cfg.work.resolved_tmux_socket_path())
