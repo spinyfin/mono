@@ -185,6 +185,33 @@ build:dev-remote --disk_cache=~/.cache/bazelcache-remote
 build:dev-remote --grpc_keepalive_time=30s
 build:dev-remote --grpc_keepalive_timeout=20s
 build:dev-remote --workspace_status_command=tools/remote-execution/dev-remote-workspace-status.sh
+# Ride out transient post-wake DNS/network blips (~60s measured after Mac wake)
+# before falling back to local execution. Bazel 9.3.3's defaults (5 retries,
+# 5s max delay, 100ms initial, 2x backoff) sleep for ~3.1s in total. Once the
+# command-start GetCapabilities check exhausts those retries,
+# GoogleChannelConnectionFactory latches RemoteExecutionCapabilitiesException
+# for the whole command and --remote_local_fallback runs every action locally.
+# 20 retries with a 15s cap gives 185s-226s (205.5s nominal, >= 3m even at -10%
+# jitter) of sleeps, with zero overhead on healthy builds. Fast-failing DNS or
+# refused connections take ~185-226s plus attempt time. A silent capabilities
+# call takes up to (20 + 1) * remote_timeout + sleeps: ~1445-1486s (24-25m)
+# at 60s per attempt, before local fallback. Pin that timeout explicitly.
+# These are global retriers: mid-build cache and Execute/WaitExecution RPCs
+# also pay ~185-226s of sleeps per exhausted retry sequence. Two sequential
+# failing RPCs can pay twice; this is not a whole-action bound. Execution has
+# no remote_timeout deadline, so a silent execution stream needs the watchdog.
+# Because retries are per call, Bazel has no circuit breaker by default, and
+# the watchdog ignores unreachable/refused endpoints, a mid-build hub death or
+# network drop stalls roughly with remaining remote actions divided by
+# concurrency; Ctrl-C and re-run with --config=dev-local when the hub is known
+# to be down. Accept this trade to cover >=3m DNS outages without shortening
+# cache-transfer deadlines. Source: bazelbuild/bazel@9.3.3,
+# remote/options/RemoteOptions.java (remote_timeout), RemoteGrpcServiceConfig.java
+# (capabilities/cache deadlines), RemoteRetrier.java (backoff). See
+# tools/remote-execution/README.md for the derivation and watchdog interaction.
+build:dev-remote --remote_retries=20
+build:dev-remote --remote_retry_max_delay=15s
+build:dev-remote --remote_timeout=60s
 build:dev-remote --remote_local_fallback
 # Results of actions this machine ran itself (after a fallback, or because the
 # action cannot run remotely) stay on this machine and are not uploaded. The
