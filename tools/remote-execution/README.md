@@ -47,6 +47,60 @@ The Linux workers are the hosts in [`.buildkite/linux-agents-runbook.md`](../../
 
 The slot counts are the numbers the workers ran with before this change. They are sized by cores, and about four concurrent Rust compiles was the RAM-safe figure measured for a 16 GB host in September ([investigation](../../docs/investigations/nativelink-macos-remote-execution.md)), so expect memory pressure on a worker; the scheduler's `worker_timeout_s` is set with that in mind.
 
+## Mac worker volume stalls
+
+A removable-volume privacy prompt can block filesystem calls in the kernel, including NativeLink uploads and Bazel's repository cache, while the host still answers SSH. Full Disk Access has not reliably prevented this. Look for **NativeLink Mac worker volume stalled** in Grafana and the **Volume response age** panel repeated per host in NativeLink Workers. The alert includes the host and path. **NativeLink Mac volume monitoring unavailable** means the probe cannot be trusted; Buildkite also fails closed when the probe is unavailable.
+
+`nativelink/volume_exporter.py` runs as `com.brianduff.nativelink-volume` on each Mac. Every ten seconds it starts concurrent `stat` children for the configured worker directory, cache directories, and their external volume roots. Each child has a two-second deadline. A timed-out child receives SIGKILL, but the supervisor never waits for its death: a kernel-blocked child is retained and polled, without spawning replacements until it exits. The HTTP server serves the last completed snapshot without touching those volumes. All probe code, configuration, working directories and logs reside on the internal disk. No NativeLink settings or timeouts are changed.
+
+The probe exposes `nativelink_volume_up`, `nativelink_volume_seconds_since_success`, `nativelink_volume_last_success_timestamp_seconds`, `nativelink_volume_probe_duration_seconds` and `nativelink_volume_last_check_timestamp_seconds`. A path that has never succeeded ages from probe startup, while its last-success timestamp remains zero. The freshness alert also detects a probe loop that stops updating while HTTP still answers.
+
+**Threshold evidence (2026-12-01 UTC).** On anaplian, 100 sweeps of four configured paths (400 samples) measured median 9.1 ms, p99 18.1 ms, maximum 19.0 ms. Another 400 samples requested through the running launchd exporter during CI load measured median 25.5 ms, p99 304.1 ms, maximum 326.9 ms. The two-second child deadline is over six times the loaded maximum. Alerting after 60 seconds without success allows several ten-second sweeps and 15-second scrapes; Grafana evaluates every 30 seconds. Monitoring loss persists for one minute before firing. Buildkite rejects a failed fresh sweep immediately, without waiting for the alert threshold.
+
+### Install and update
+
+Deployment is manual. Copy `volume_probe.py`, `volume_exporter.py`, `volume_agent_hook.py` and `install-volume-probe.py` from `nativelink/` to a staging directory on the Mac's internal disk, then run the installer as the logged-in Buildkite user:
+
+```sh
+/usr/bin/python3 /internal/staging/install-volume-probe.py \
+  --worker-plist "$HOME/Library/LaunchAgents/com.brianduff.nativelink.plist" \
+  --bazelrc /absolute/checkout/mono/.ci.bazelrc \
+  --bazelrc /absolute/checkout/another-repo/.ci.bazelrc \
+  --listen-address "$TAILSCALE_IPV4"
+```
+
+Supply each agent repository's `.ci.bazelrc` (repeat `--bazelrc`); active checkouts are under the `build-path` in `/opt/homebrew/etc/buildkite-agent/*.cfg`. The installer reads `NL_WORKER_DATA` from the existing worker plist and Darwin `--repository_cache` / `--disk_cache` assignments from those files. It snapshots the union in `~/.local/lib/nativelink-volume/volume-health.json`; rerun it whenever those configured paths change. Runtime probes never read configuration from a potentially stalled checkout. Relative cache paths are rejected. The default hooks directory and agent binary can be overridden with `--hooks-dir` and `--agent-binary`. Integrate any existing pre-checkout/pre-command hook before installing: the installer refuses to overwrite different content.
+
+The installer creates `~/Library/LaunchAgents/com.brianduff.nativelink-volume.plist`, explicitly starts the new probe, verifies a healthy `/check`, then installs executable pre-checkout and pre-command hooks. It only restarts this probe. Test one Mac before installing the others. The initial rollout tested anaplian first, then installed arbitrary, determinist, rascal, skaffen and zakalwe on 2026-12-01 UTC.
+
+The Macs already run node_exporter, scraped over Tailscale. The volume exporter adds port 9111 bound to loopback and the configured Tailscale IPv4, with no new credentials. `/metrics` is read-only; `/check` accepts POST only from loopback. On headcrash, `nativelink/volume-scrape-config.py` reuses the existing `node` job's Mac target inventory to prepare the `nativelink-volume` job. It preserves unrelated jobs and replaces its own job on subsequent runs:
+
+```sh
+python3 /absolute/staging/volume-scrape-config.py \
+  /etc/prometheus/prometheus.yml /tmp/prometheus-volumes.yml
+/usr/local/bin/promtool check config /tmp/prometheus-volumes.yml
+sudo install -m 644 /tmp/prometheus-volumes.yml /etc/prometheus/prometheus.yml
+sudo systemctl reload prometheus
+```
+
+Copy `grafana/dashboards/nativelink-workers.json` to `/var/lib/grafana/dashboards/` (grafana:grafana, 0644) and `grafana/alerting/nativelink-volumes.yaml` to `/etc/grafana/provisioning/alerting/` (root:grafana, 0640). The existing dashboard provider picks up the dashboard. Alert provisioning requires an administrator reload or an authorized Grafana restart; the repo owner approved a controlled restart for this deployment. Verify `/api/health`, `/api/v1/provisioning/alert-rules`, and `/api/prometheus/grafana/api/v1/rules`. The rules reuse the NativeLink folder, Prometheus datasource and existing `service: nativelink-hub` routing. The existing default receiver is `empty`: alerts appear in Grafana, and no external notification destination is configured.
+
+### Diagnose and recover
+
+On the first failed sweep of an incident, the exporter captures the previous ten minutes of `com.apple.TCC` unified logs to `~/Library/Logs/nativelink-volume/tcc-<UTC timestamp>.log`. `~/Library/Logs/nativelink-volume/probe.log` prints the exact filename alongside the host and failing paths. Capture runs in another bounded subprocess (ten seconds); a stuck capture cannot stall the probes. Read the capture from the internal disk for the requesting process, attribution chain and grant/denial decision. macOS can redact private fields; an injected stall proves capture and timeout behavior, not that a real privacy prompt will expose every process name.
+
+1. Open the affected Mac's screen and answer the removable-volume privacy prompt for the intended process. A browser remote action can be the requester. Do not repeatedly restart NativeLink or move its data as a recovery shortcut.
+2. On that Mac run `curl --max-time 8 -fsS -X POST http://127.0.0.1:9111/check`. Require `"ok": true` and every configured path healthy. Read the saved TCC log before removing the incident evidence.
+3. Re-enable each Buildkite label listed in `~/.local/lib/nativelink-volume/volume-health.json`: `launchctl enable "gui/$(id -u)/<label>"`, then `launchctl kickstart "gui/$(id -u)/<label>"` for a stopped service. Do not use `-k` to terminate an agent with an active job. Confirm the agents reconnect in Buildkite and retry the rejected job.
+
+The hook disables launchd respawn for this host's configured Buildkite services, requests `buildkite-agent stop` for its current agent, and exits 1. Stop is graceful, not `--force`; it permits the job to report failure. Other agents on the host reject their next job through the same hook and disconnect then; jobs already running are not killed. Disabling labels persists until manually re-enabled. If disabling or disconnecting fails, the hook logs that fact and continues rejecting jobs; pause the host's agents manually in Buildkite. Neither hook nor exporter can rescue a job already stuck in a kernel filesystem call before a stall is detected.
+
+### Safe fault injection
+
+For a separate fixture exporter, copy the internal JSON config, choose a different port (for example 19111), an internal fixture log directory and an empty `agent_labels` list. Run `volume_exporter.py <fixture-config> --simulate-stall-path /simulated-stalled-volume`. This substitutes a sleeping subprocess for that additional path; it does not touch the real volume or change the production probe. Injection is refused on the production port or with real agent labels. Temporarily scrape the fixture under a distinct instance in the same Prometheus job to observe the deployed stall rule firing, then remove that target and stop only the fixture exporter. Keep its log capture as evidence.
+
+To exercise hook rejection without stopping a production agent, point the fixture config's `agent_binary` at a recording stub and invoke the unchanged `volume_agent_hook.py` from a diagnostic Buildkite job. A failing exit and the log's host/path/TCC filename demonstrate rejection; the stub is not evidence of a real agent disconnect. Unit tests verify the graceful stop command and launchd disable requests. `grafana/preview-volume-alerts.py <rules-file> http://localhost:3000` also verifies the committed thresholds and missing-monitor branches through Grafana's evaluator without changing provisioning or delivering notifications.
+
 ## Routing
 
 One scheduler serves the macOS and the Linux workers, and one CAS and action cache serve both kinds of build. What keeps a macOS action off a Linux worker, and the reverse, is the `OSFamily` platform property:

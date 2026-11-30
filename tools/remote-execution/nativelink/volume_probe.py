@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Bounded filesystem probes; never wait for a killed, kernel-blocked child."""
+
+import json
+import os
+import signal
+import subprocess
+import time
+
+
+class Probe:
+    def __init__(self, path, timeout=2, command=None):
+        self.path = path
+        self.timeout = timeout
+        self.command = command or ["/usr/bin/stat", "-f", "%i", path]
+        self.child = None
+        self.started = 0
+        self.last_success = 0
+        self.created = time.time()
+        self.up = False
+        self.duration = 0
+        self.pending = False
+
+    def start(self):
+        # A SIGKILL may remain pending in the kernel. Retain that child and
+        # never accumulate replacements while it is still alive.
+        if self.child is not None:
+            if self.child.poll() is None:
+                self.up = False
+                return
+            self.child = None
+        self.started = time.monotonic()
+        self.pending = True
+        try:
+            self.child = subprocess.Popen(
+                self.command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True, cwd="/",
+            )
+        except OSError:
+            self.up = False
+            self.pending = False
+
+    def poll(self):
+        if not self.pending:
+            return
+        result = self.child.poll()
+        self.duration = time.monotonic() - self.started
+        if result is not None:
+            self.up = result == 0
+            if self.up:
+                self.last_success = time.time()
+            self.child = None
+            self.pending = False
+        elif self.duration >= self.timeout:
+            self.up = False
+            self.pending = False
+            try:
+                os.killpg(self.child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            # No wait(), communicate(), or Popen context manager here.
+
+    def status(self):
+        return dict(path=self.path, up=self.up, last_success=self.last_success,
+                    observed_since=self.created,
+                    duration=self.duration)
+
+
+def sweep(probes):
+    for probe in probes:
+        probe.start()
+    while any(probe.pending for probe in probes):
+        for probe in probes:
+            probe.poll()
+        time.sleep(0.01)
+
+
+def metric_labels(**labels):
+    return ",".join(f"{key}={json.dumps(str(value))}" for key, value in labels.items())

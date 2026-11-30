@@ -10,6 +10,22 @@ exports_files(
     visibility = ["//.buildkite/steps/tests:__pkg__"],
 )
 
+sh_test(
+    name = "volume_probe_test",
+    size = "small",
+    srcs = ["tests/volume_probe_test.sh"],
+    data = [
+        "grafana/alerting/nativelink-volumes.yaml",
+        "grafana/dashboards/nativelink-workers.json",
+        "nativelink/install-volume-probe.py",
+        "nativelink/volume-scrape-config.py",
+        "nativelink/volume_agent_hook.py",
+        "nativelink/volume_exporter.py",
+        "nativelink/volume_probe.py",
+        "tests/volume_probe_test.py",
+    ],
+)
+
 # The hub's health check against a stub hub: a scheduling hub is healthy, and
 # the eviction loop, missing workers, a queue that does not move and a hub that
 # does not answer are each reported.
