@@ -1343,3 +1343,542 @@ fn reconcile_followups_dedupe_on_proposed_name() {
     assert_eq!(group2.id, group.id);
     assert!(created2.is_empty());
 }
+
+// ── Follow-up source-PR dependency gating ───────────────────────────────────
+
+struct FailingPrStateChecker;
+
+impl PrStateChecker for FailingPrStateChecker {
+    fn check(&self, pr_url: &str) -> Result<PrOpenState> {
+        anyhow::bail!("simulated gh failure for {pr_url}");
+    }
+}
+
+fn prereqs_of(db: &WorkDb, work_item_id: &str) -> Vec<WorkItemDependency> {
+    db.list_dependencies(boss_protocol::ListDependenciesInput {
+        work_item: work_item_id.to_owned(),
+        direction: Some(boss_protocol::DependencyDirection::Prereqs),
+    })
+    .unwrap()
+    .prerequisites
+}
+
+fn complete_project_design_tasks(db: &WorkDb, project_id: &str) {
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE tasks SET status = 'done' WHERE project_id = ?1 AND kind = 'design'",
+        [project_id],
+    )
+    .unwrap();
+}
+
+/// Follow-up actioned from a project task whose PR is open and unmerged must
+/// get a `blocks` dependency on the source task, stay blocked (`waiting_dependency`)
+/// instead of dispatching, and unblock to `ready` once the source task reaches
+/// `done`.
+#[test]
+fn action_followup_from_open_pr_adds_blocks_edge_and_holds_dispatch_until_done() {
+    let (db, product_id, project_id, source_task_id) = fixture();
+    complete_project_design_tasks(&db, &project_id);
+    set_task_pr(
+        &db,
+        &source_task_id,
+        "https://github.com/spinyfin/mono/pull/3908",
+        "in_review",
+    );
+
+    let (a, _g) = db
+        .create_attention(followup(&source_task_id, "share one token accumulator"))
+        .unwrap();
+    let g = db.answer_attention(&a.id, None, false, false).unwrap();
+
+    let checker = FakePrStateChecker::always(PrOpenState::Open);
+    let actioned = db
+        .action_attention_group(&g.id, false, &Default::default(), &checker)
+        .unwrap();
+    let followup_id = &actioned.produced_work_item_ids[0];
+
+    let created = read_task(&db, followup_id);
+    assert_eq!(created.status, TaskStatus::Blocked);
+    assert_eq!(created.blocked_reason.as_deref(), Some("dependency"));
+    assert!(created.autostart);
+
+    let prereqs = prereqs_of(&db, followup_id);
+    assert_eq!(prereqs.len(), 1);
+    assert_eq!(prereqs[0].prerequisite_id, source_task_id);
+    assert_eq!(prereqs[0].relation, "blocks");
+
+    // Reconciling product executions must NOT produce a `ready` execution.
+    db.reconcile_product_executions(&product_id).unwrap();
+    let exec = db
+        .latest_execution_for_work_item(followup_id)
+        .unwrap()
+        .expect("gated followup should have a waiting_dependency execution");
+    assert_eq!(
+        exec.status,
+        ExecutionStatus::WaitingDependency,
+        "follow-up on an unmerged source PR must wait on dependency, not dispatch"
+    );
+
+    // Once the source task reaches `done` (PR merged), the dependency cascade
+    // unblocks the follow-up and promotes its execution to `ready`.
+    db.update_work_item(
+        &source_task_id,
+        WorkItemPatch {
+            status: Some("done".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let unblocked = read_task(&db, followup_id);
+    assert_eq!(unblocked.status, TaskStatus::Todo);
+    assert!(unblocked.blocked_reason.is_none());
+    let promoted = db
+        .latest_execution_for_work_item(followup_id)
+        .unwrap()
+        .expect("unblocked followup should have a ready execution");
+    assert_eq!(promoted.status, ExecutionStatus::Ready);
+}
+
+/// Same-product follow-up materialized as a standalone chore (from an open-PR
+/// source item) also gets the `blocks` edge and does not dispatch.
+#[test]
+fn action_followup_chore_from_open_pr_adds_blocks_edge_and_does_not_dispatch() {
+    let (db, product_id, _project_id, source_task_id) = fixture();
+    set_task_pr(
+        &db,
+        &source_task_id,
+        "https://github.com/spinyfin/mono/pull/3909",
+        "in_review",
+    );
+
+    let mut input = followup(&source_task_id, "clean up helper");
+    input.proposed_work_kind = Some("chore".to_owned());
+    let (a, _g) = db.create_attention(input).unwrap();
+    let g = db.answer_attention(&a.id, None, false, false).unwrap();
+
+    let checker = FakePrStateChecker::always(PrOpenState::Open);
+    let actioned = db
+        .action_attention_group(&g.id, false, &Default::default(), &checker)
+        .unwrap();
+    let followup_id = &actioned.produced_work_item_ids[0];
+
+    let created = read_task(&db, followup_id);
+    assert_eq!(created.kind, TaskKind::Chore);
+    assert_eq!(created.status, TaskStatus::Blocked);
+    assert_eq!(created.blocked_reason.as_deref(), Some("dependency"));
+
+    let prereqs = prereqs_of(&db, followup_id);
+    assert_eq!(prereqs.len(), 1);
+    assert_eq!(prereqs[0].prerequisite_id, source_task_id);
+    assert_eq!(prereqs[0].relation, "blocks");
+
+    db.reconcile_product_executions(&product_id).unwrap();
+    let exec = db
+        .latest_execution_for_work_item(followup_id)
+        .unwrap()
+        .expect("gated chore should have a waiting_dependency execution");
+    assert_eq!(exec.status, ExecutionStatus::WaitingDependency);
+}
+
+/// Follow-up raised on a revision task inherits the chain root's PR state and
+/// depends on the chain root (which owns `pr_url` and flips to `done` on merge).
+#[test]
+fn action_followup_from_revision_with_open_root_pr_depends_on_chain_root() {
+    let (db, product_id, project_id, root_task_id) = fixture();
+    complete_project_design_tasks(&db, &project_id);
+    set_task_pr(
+        &db,
+        &root_task_id,
+        "https://github.com/spinyfin/mono/pull/3910",
+        "in_review",
+    );
+    let checker = FakePrStateChecker::always(PrOpenState::Open);
+    let revision = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(root_task_id.clone())
+                .description("address review")
+                .build(),
+            &checker,
+        )
+        .unwrap();
+
+    let (a, _g) = db
+        .create_attention(followup(&revision.id, "followup from revision"))
+        .unwrap();
+    let g = db.answer_attention(&a.id, None, false, false).unwrap();
+
+    let actioned = db
+        .action_attention_group(&g.id, false, &Default::default(), &checker)
+        .unwrap();
+    let followup_id = &actioned.produced_work_item_ids[0];
+
+    let prereqs = prereqs_of(&db, followup_id);
+    assert_eq!(prereqs.len(), 1);
+    assert_eq!(prereqs[0].prerequisite_id, root_task_id);
+    assert_eq!(prereqs[0].relation, "blocks");
+
+    db.reconcile_product_executions(&product_id).unwrap();
+    let exec = db
+        .latest_execution_for_work_item(followup_id)
+        .unwrap()
+        .expect("revision-origin followup should wait on chain root");
+    assert_eq!(exec.status, ExecutionStatus::WaitingDependency);
+}
+
+/// Follow-up from an item whose PR is already merged (`status = done`) adds no
+/// dependency edge and dispatches normally.
+#[test]
+fn action_followup_from_done_source_adds_no_edge_and_dispatches_normally() {
+    let (db, product_id, project_id, source_task_id) = fixture();
+    complete_project_design_tasks(&db, &project_id);
+    set_task_pr(
+        &db,
+        &source_task_id,
+        "https://github.com/spinyfin/mono/pull/3911",
+        "done",
+    );
+
+    let (a, _g) = db
+        .create_attention(followup(&source_task_id, "merged source followup"))
+        .unwrap();
+    let g = db.answer_attention(&a.id, None, false, false).unwrap();
+
+    // Even a failing live checker is skipped when local status is already `done`.
+    let actioned = db
+        .action_attention_group(&g.id, false, &Default::default(), &FailingPrStateChecker)
+        .unwrap();
+    let followup_id = &actioned.produced_work_item_ids[0];
+
+    let created = read_task(&db, followup_id);
+    assert_eq!(created.status, TaskStatus::Todo);
+    assert!(created.autostart);
+    assert!(prereqs_of(&db, followup_id).is_empty());
+
+    db.reconcile_product_executions(&product_id).unwrap();
+    let exec = db
+        .latest_execution_for_work_item(followup_id)
+        .unwrap()
+        .expect("ungated followup should mint an execution");
+    assert_eq!(exec.status, ExecutionStatus::Ready);
+}
+
+/// Follow-up from an item whose local status is still `in_review`, but whose
+/// PR is confirmed `Merged` by the live checker, adds no edge and dispatches
+/// normally.
+#[test]
+fn action_followup_from_live_merged_pr_adds_no_edge_and_dispatches_normally() {
+    let (db, product_id, project_id, source_task_id) = fixture();
+    complete_project_design_tasks(&db, &project_id);
+    set_task_pr(
+        &db,
+        &source_task_id,
+        "https://github.com/spinyfin/mono/pull/3912",
+        "in_review",
+    );
+
+    let (a, _g) = db
+        .create_attention(followup(&source_task_id, "live merged followup"))
+        .unwrap();
+    let g = db.answer_attention(&a.id, None, false, false).unwrap();
+
+    let checker = FakePrStateChecker::always(PrOpenState::Merged);
+    let actioned = db
+        .action_attention_group(&g.id, false, &Default::default(), &checker)
+        .unwrap();
+    let followup_id = &actioned.produced_work_item_ids[0];
+
+    let created = read_task(&db, followup_id);
+    assert_eq!(created.status, TaskStatus::Todo);
+    assert!(created.autostart);
+    assert!(prereqs_of(&db, followup_id).is_empty());
+
+    db.reconcile_product_executions(&product_id).unwrap();
+    let exec = db
+        .latest_execution_for_work_item(followup_id)
+        .unwrap()
+        .expect("merged-PR followup should mint a ready execution");
+    assert_eq!(exec.status, ExecutionStatus::Ready);
+}
+
+/// Follow-up from an archived source task (even with a recorded `pr_url`) does
+/// not attempt to add an invalid archived-prerequisite edge and dispatches
+/// normally.
+#[test]
+fn action_followup_from_archived_source_with_pr_adds_no_edge() {
+    let (db, product_id, project_id, source_task_id) = fixture();
+    complete_project_design_tasks(&db, &project_id);
+    set_task_pr(
+        &db,
+        &source_task_id,
+        "https://github.com/spinyfin/mono/pull/3913",
+        "archived",
+    );
+
+    let (a, _g) = db
+        .create_attention(followup(&source_task_id, "archived source followup"))
+        .unwrap();
+    let g = db.answer_attention(&a.id, None, false, false).unwrap();
+
+    let checker = FakePrStateChecker::always(PrOpenState::Open);
+    let actioned = db
+        .action_attention_group(&g.id, false, &Default::default(), &checker)
+        .unwrap();
+    let followup_id = &actioned.produced_work_item_ids[0];
+
+    let created = read_task(&db, followup_id);
+    assert_eq!(created.status, TaskStatus::Todo);
+    assert!(prereqs_of(&db, followup_id).is_empty());
+
+    db.reconcile_product_executions(&product_id).unwrap();
+    let exec = db
+        .latest_execution_for_work_item(followup_id)
+        .unwrap()
+        .expect("followup from archived source should mint a ready execution");
+    assert_eq!(exec.status, ExecutionStatus::Ready);
+}
+
+/// When the live PR probe errors while the source task is locally `in_review`
+/// with a `pr_url`, the action succeeds and gates the follow-up conservatively.
+#[test]
+fn action_followup_falls_back_to_gating_when_live_pr_probe_errors() {
+    let (db, product_id, project_id, source_task_id) = fixture();
+    complete_project_design_tasks(&db, &project_id);
+    set_task_pr(
+        &db,
+        &source_task_id,
+        "https://github.com/spinyfin/mono/pull/3914",
+        "in_review",
+    );
+
+    let (a, _g) = db
+        .create_attention(followup(&source_task_id, "offline probe followup"))
+        .unwrap();
+    let g = db.answer_attention(&a.id, None, false, false).unwrap();
+
+    let actioned = db
+        .action_attention_group(&g.id, false, &Default::default(), &FailingPrStateChecker)
+        .unwrap();
+    let followup_id = &actioned.produced_work_item_ids[0];
+
+    let created = read_task(&db, followup_id);
+    assert_eq!(created.status, TaskStatus::Blocked);
+    assert_eq!(created.blocked_reason.as_deref(), Some("dependency"));
+    assert_eq!(prereqs_of(&db, followup_id).len(), 1);
+
+    db.reconcile_product_executions(&product_id).unwrap();
+    let exec = db.latest_execution_for_work_item(followup_id).unwrap().unwrap();
+    assert_eq!(exec.status, ExecutionStatus::WaitingDependency);
+}
+
+/// Cross-product follow-up from an item with an open PR cannot carry a
+/// cross-product dependency edge: it must be created with `autostart = false`,
+/// a clear description note referencing the source PR, no edge, and stay held
+/// (not dispatched) when the target product reconciles.
+#[test]
+fn action_followup_cross_product_from_open_pr_disables_autostart_and_adds_wait_note() {
+    let (db, _product_id, _project_id, source_task_id) = fixture();
+    let pr_url = "https://github.com/spinyfin/mono/pull/3915";
+    set_task_pr(&db, &source_task_id, pr_url, "in_review");
+    let other_product = create_test_product_named(&db, "Other Product");
+
+    let (a, _g) = db
+        .create_attention(followup(&source_task_id, "cross-product followup"))
+        .unwrap();
+    let g = db.answer_attention(&a.id, None, false, false).unwrap();
+
+    let mut overrides = std::collections::HashMap::new();
+    overrides.insert(
+        a.id.clone(),
+        FollowupMemberOverride {
+            product_id: Some(other_product.id.clone()),
+            ..Default::default()
+        },
+    );
+
+    let checker = FakePrStateChecker::always(PrOpenState::Open);
+    let actioned = db.action_attention_group(&g.id, false, &overrides, &checker).unwrap();
+    let followup_id = &actioned.produced_work_item_ids[0];
+
+    let created = read_task(&db, followup_id);
+    assert_eq!(created.product_id, other_product.id);
+    assert_eq!(created.status, TaskStatus::Todo);
+    assert!(!created.autostart, "cross-product follow-up must disable autostart");
+    assert!(
+        created.description.contains("do the thing"),
+        "original description must be preserved: {}",
+        created.description
+    );
+    assert!(
+        created.description.contains(pr_url) && created.description.contains("merge"),
+        "description must explain that it must wait for the source PR to merge: {}",
+        created.description
+    );
+    assert!(
+        prereqs_of(&db, followup_id).is_empty(),
+        "cross-product follow-up must not attempt a dependency edge"
+    );
+
+    // Reconciling the target product must hold the item — no execution minted.
+    db.reconcile_product_executions(&other_product.id).unwrap();
+    assert!(
+        db.latest_execution_for_work_item(followup_id).unwrap().is_none(),
+        "cross-product follow-up with autostart=false must not dispatch"
+    );
+}
+
+/// Cross-product follow-up re-parented into a project in another product also
+/// disables autostart and appends the wait note when the source PR is unmerged.
+#[test]
+fn action_followup_cross_product_project_task_from_open_pr_is_held() {
+    let (db, _product_id, _project_id, source_task_id) = fixture();
+    let pr_url = "https://github.com/spinyfin/mono/pull/3916";
+    set_task_pr(&db, &source_task_id, pr_url, "in_review");
+    let other_product = create_test_product_named(&db, "Other Product Project");
+    let other_project = db
+        .create_project(
+            CreateProjectInput::builder()
+                .product_id(other_product.id.clone())
+                .name("Target Project")
+                .goal("goal")
+                .build(),
+        )
+        .unwrap();
+    complete_project_design_tasks(&db, &other_project.id);
+
+    let (a, _g) = db
+        .create_attention(followup(&source_task_id, "cross-product project task"))
+        .unwrap();
+    let g = db.answer_attention(&a.id, None, false, false).unwrap();
+
+    let mut overrides = std::collections::HashMap::new();
+    overrides.insert(
+        a.id.clone(),
+        FollowupMemberOverride {
+            product_id: Some(other_product.id.clone()),
+            project_id: Some(other_project.id.clone()),
+            ..Default::default()
+        },
+    );
+
+    let checker = FakePrStateChecker::always(PrOpenState::Open);
+    let actioned = db.action_attention_group(&g.id, false, &overrides, &checker).unwrap();
+    let followup_id = &actioned.produced_work_item_ids[0];
+
+    let created = read_task(&db, followup_id);
+    assert_eq!(created.product_id, other_product.id);
+    assert_eq!(created.project_id.as_deref(), Some(other_project.id.as_str()));
+    assert_eq!(created.kind, TaskKind::ProjectTask);
+    assert!(!created.autostart);
+    assert!(created.description.contains(pr_url));
+    assert!(prereqs_of(&db, followup_id).is_empty());
+
+    db.reconcile_product_executions(&other_product.id).unwrap();
+    assert!(
+        db.latest_execution_for_work_item(followup_id).unwrap().is_none(),
+        "cross-product project task with autostart=false must not dispatch"
+    );
+}
+
+/// Cross-product follow-up from an item whose PR is already merged keeps
+/// autostart enabled, adds no wait note, and dispatches normally.
+#[test]
+fn action_followup_cross_product_from_merged_pr_dispatches_normally() {
+    let (db, _product_id, _project_id, source_task_id) = fixture();
+    let pr_url = "https://github.com/spinyfin/mono/pull/3917";
+    set_task_pr(&db, &source_task_id, pr_url, "done");
+    let other_product = create_test_product_named(&db, "Other Product Merged");
+
+    let (a, _g) = db
+        .create_attention(followup(&source_task_id, "cross-product merged followup"))
+        .unwrap();
+    let g = db.answer_attention(&a.id, None, false, false).unwrap();
+
+    let mut overrides = std::collections::HashMap::new();
+    overrides.insert(
+        a.id.clone(),
+        FollowupMemberOverride {
+            product_id: Some(other_product.id.clone()),
+            ..Default::default()
+        },
+    );
+
+    let checker = FakePrStateChecker::always(PrOpenState::Merged);
+    let actioned = db.action_attention_group(&g.id, false, &overrides, &checker).unwrap();
+    let followup_id = &actioned.produced_work_item_ids[0];
+
+    let created = read_task(&db, followup_id);
+    assert_eq!(created.product_id, other_product.id);
+    assert!(created.autostart);
+    assert!(!created.description.contains("Wait for source PR"));
+    assert!(prereqs_of(&db, followup_id).is_empty());
+
+    db.reconcile_product_executions(&other_product.id).unwrap();
+    let exec = db
+        .latest_execution_for_work_item(followup_id)
+        .unwrap()
+        .expect("cross-product follow-up from merged PR should dispatch");
+    assert_eq!(exec.status, ExecutionStatus::Ready);
+}
+
+/// Follow-up from an item with no PR adds no dependency edge and dispatches
+/// normally (as a chore, independent of the source task's project ordinal).
+#[test]
+fn action_followup_from_source_without_pr_adds_no_edge_and_dispatches_normally() {
+    let (db, product_id, _project_id, source_task_id) = fixture();
+
+    let mut input = followup(&source_task_id, "no-pr source followup");
+    input.proposed_work_kind = Some("chore".to_owned());
+    let (a, _g) = db.create_attention(input).unwrap();
+    let g = db.answer_attention(&a.id, None, false, false).unwrap();
+
+    // Source has no PR, so the live checker is never invoked.
+    let actioned = db
+        .action_attention_group(&g.id, false, &Default::default(), &FailingPrStateChecker)
+        .unwrap();
+    let followup_id = &actioned.produced_work_item_ids[0];
+
+    let created = read_task(&db, followup_id);
+    assert_eq!(created.status, TaskStatus::Todo);
+    assert!(created.autostart);
+    assert!(prereqs_of(&db, followup_id).is_empty());
+
+    db.reconcile_product_executions(&product_id).unwrap();
+    let exec = db
+        .latest_execution_for_work_item(followup_id)
+        .unwrap()
+        .expect("follow-up from a source without a PR should dispatch");
+    assert_eq!(exec.status, ExecutionStatus::Ready);
+}
+
+/// Cross-product follow-up with an empty proposed description still receives a
+/// clean wait note without leading blank lines.
+#[test]
+fn action_followup_cross_product_with_empty_description_sets_wait_note_cleanly() {
+    let (db, _product_id, _project_id, source_task_id) = fixture();
+    let pr_url = "https://github.com/spinyfin/mono/pull/3918";
+    set_task_pr(&db, &source_task_id, pr_url, "in_review");
+    let other_product = create_test_product_named(&db, "Other Product Empty Desc");
+
+    let mut input = followup(&source_task_id, "empty desc cross-product");
+    input.proposed_description = None;
+    let (a, _g) = db.create_attention(input).unwrap();
+    let g = db.answer_attention(&a.id, None, false, false).unwrap();
+
+    let mut overrides = std::collections::HashMap::new();
+    overrides.insert(
+        a.id.clone(),
+        FollowupMemberOverride {
+            product_id: Some(other_product.id.clone()),
+            ..Default::default()
+        },
+    );
+
+    let checker = FakePrStateChecker::always(PrOpenState::Open);
+    let actioned = db.action_attention_group(&g.id, false, &overrides, &checker).unwrap();
+    let created = read_task(&db, &actioned.produced_work_item_ids[0]);
+    assert!(!created.autostart);
+    assert!(created.description.starts_with("**Wait for source PR:**"));
+    assert!(created.description.contains(pr_url));
+}

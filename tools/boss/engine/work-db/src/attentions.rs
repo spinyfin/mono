@@ -1095,6 +1095,89 @@ fn describe_followup_override(
     }
 }
 
+/// Source work item with an unmerged PR that an actioned follow-up must wait
+/// for before dispatching.
+struct UnmergedSourcePr {
+    prerequisite_task_id: String,
+    product_id: String,
+    task_name: String,
+    pr_url: String,
+}
+
+/// Inspect the originating work item (walking to the chain root when it is a
+/// revision, since only the chain root carries `pr_url` and transitions to
+/// `done` on merge) and return its PR metadata when that PR exists and is not
+/// yet merged.
+///
+/// Returns `None` when:
+/// - the source item has no `pr_url`,
+/// - the source item is deleted, `done` (merged), or `archived` (satisfied, and
+///   refused as a `blocks` prerequisite), or
+/// - the live `pr_checker` confirms `PrOpenState::Merged`.
+///
+/// If `pr_checker.check` fails while the local row still carries a non-empty
+/// `pr_url` in a non-terminal status, falls back conservatively to treating
+/// the PR as unmerged so a transient GitHub failure never lets a follow-up
+/// dispatch ahead of unmerged code.
+fn resolve_unmerged_source_pr(
+    conn: &Connection,
+    origin: &Task,
+    pr_checker: &dyn PrStateChecker,
+) -> Result<Option<UnmergedSourcePr>> {
+    let pr_owner = if origin.kind == TaskKind::Revision {
+        let root_id = chain_root(conn, &origin.id)?;
+        match query_task(conn, &root_id)? {
+            Some(root) => root,
+            None => origin.clone(),
+        }
+    } else {
+        origin.clone()
+    };
+    if pr_owner.deleted_at.is_some() || matches!(pr_owner.status, TaskStatus::Done | TaskStatus::Archived) {
+        return Ok(None);
+    }
+    let Some(pr_url) = pr_owner.pr_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match pr_checker.check(pr_url) {
+        Ok(PrOpenState::Merged) => return Ok(None),
+        Ok(PrOpenState::Open | PrOpenState::ClosedUnmerged) => {}
+        Err(err) => {
+            tracing::warn!(
+                source_task_id = %pr_owner.id,
+                pr_url,
+                "failed to check source PR state while actioning followup group; \
+                 gating followup conservatively based on local non-terminal status: {err}"
+            );
+        }
+    }
+    Ok(Some(UnmergedSourcePr {
+        prerequisite_task_id: pr_owner.id,
+        product_id: pr_owner.product_id,
+        task_name: pr_owner.name,
+        pr_url: pr_url.to_owned(),
+    }))
+}
+
+/// Note appended to a cross-product follow-up's description when its source PR
+/// is unmerged. Cross-product `blocks` edges are rejected, so the follow-up is
+/// created with `autostart = false` and this explicit hold note.
+fn format_cross_product_wait_note(source_task_name: &str, pr_url: &str) -> String {
+    format!(
+        "**Wait for source PR:** Autostart is disabled because this follow-up belongs \
+         to a different product than its source work item (\"{source_task_name}\") and \
+         cannot carry a cross-product dependency edge. Wait for {pr_url} to merge before \
+         starting this work."
+    )
+}
+
+fn append_description_note(existing: Option<String>, note: &str) -> String {
+    match existing.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(body) => format!("{body}\n\n{note}"),
+        None => note.to_owned(),
+    }
+}
+
 /// Produce the downstream artifact for a **followup** group: one task/chore
 /// per accepted (answered) member, created in the originating task's
 /// product/project unless `overrides` re-parents it elsewhere. Skipped/
@@ -1111,11 +1194,20 @@ fn describe_followup_override(
 /// An explicit chore kind from the proposal or human override creates a
 /// standalone product-level chore. Otherwise, the followup becomes a task in
 /// the effective project, or a chore when there is no project.
+///
+/// When the source work item has an unmerged PR, same-product follow-ups gain
+/// an atomic `blocks` edge onto the PR-owning task so they wait for it to reach
+/// a satisfied status (`done` / `archived`). Cross-product follow-ups (where
+/// dependency edges are forbidden) are created with `autostart = false` and a
+/// description note instructing the operator to wait for the source PR to merge.
 fn action_followup_group(
     conn: &Connection,
     group: &AttentionGroup,
     members: &[Attention],
     overrides: &std::collections::HashMap<String, FollowupMemberOverride>,
+    pr_checker: &dyn PrStateChecker,
+    actor: &str,
+    provenance: Option<&str>,
 ) -> Result<(String, String, Vec<String>)> {
     let empty_override = FollowupMemberOverride::default();
     let accepted: Vec<&Attention> = members.iter().filter(|m| m.answer_state == "answered").collect();
@@ -1132,11 +1224,12 @@ fn action_followup_group(
     let origin_id = group
         .association_task_id
         .as_deref()
-        .or(group.source_task_id.as_deref())
         .filter(|s| !s.is_empty())
+        .or_else(|| group.source_task_id.as_deref().filter(|s| !s.is_empty()))
         .with_context(|| format!("followup group {} has no originating task", group.id))?;
     let origin = query_task(conn, origin_id)?
         .with_context(|| format!("followup group {} references a missing task {origin_id}", group.id))?;
+    let unmerged_source_pr = resolve_unmerged_source_pr(conn, &origin, pr_checker)?;
 
     let mut created_ids = Vec::with_capacity(accepted.len());
     let mut created_refs = Vec::with_capacity(accepted.len());
@@ -1151,7 +1244,7 @@ fn action_followup_group(
             .or_else(|| m.proposed_name.as_deref().map(str::trim).filter(|s| !s.is_empty()))
             .with_context(|| format!("accepted followup {} has no proposed_name and no override name", m.id))?
             .to_owned();
-        let description = override_.description.clone().or_else(|| m.proposed_description.clone());
+        let mut description = override_.description.clone().or_else(|| m.proposed_description.clone());
         let effort = parse_effort(override_.effort.as_deref().or(m.proposed_effort.as_deref()));
         let work_kind = override_.work_kind.as_deref().or(m.proposed_work_kind.as_deref());
 
@@ -1188,27 +1281,43 @@ fn action_followup_group(
             None => origin.project_id.clone(),
         };
 
+        let mut depends_on = Vec::new();
+        let mut autostart = true;
+        if let Some(source_pr) = &unmerged_source_pr {
+            if product_id == source_pr.product_id {
+                depends_on.push(source_pr.prerequisite_task_id.clone());
+            } else {
+                autostart = false;
+                let note = format_cross_product_wait_note(&source_pr.task_name, &source_pr.pr_url);
+                description = Some(append_description_note(description, &note));
+            }
+        }
+
         // Honor an explicit chore kind from the proposal or human override.
         // Actioning is an explicit human gesture, so allow duplicates.
         let as_chore = work_kind == Some("chore") || project_id.is_none();
 
         let created = if as_chore {
-            insert_chore_in_tx(
+            insert_chore_in_tx_as_actor_with_provenance(
                 conn,
                 CreateChoreInput::builder()
                     .product_id(product_id.clone())
                     .name(name.as_str())
                     .maybe_description(description)
                     .maybe_effort_level(effort)
+                    .autostart(autostart)
+                    .depends_on(depends_on)
                     .created_via(CREATED_VIA_ATTENTION)
                     .force_duplicate(true)
                     .build(),
+                actor,
+                provenance,
             )?
         } else {
             let project_id = project_id
                 .clone()
                 .expect("project_id is present when as_chore is false");
-            insert_task_in_tx(
+            insert_task_in_tx_as_actor_with_provenance(
                 conn,
                 CreateTaskInput::builder()
                     .product_id(product_id.clone())
@@ -1216,9 +1325,13 @@ fn action_followup_group(
                     .name(name.as_str())
                     .maybe_description(description)
                     .maybe_effort_level(effort)
+                    .autostart(autostart)
+                    .depends_on(depends_on)
                     .created_via(CREATED_VIA_ATTENTION)
                     .force_duplicate(true)
                     .build(),
+                actor,
+                provenance,
             )?
         };
         created_refs.push(serde_json::json!({
@@ -1409,7 +1522,8 @@ impl WorkDb {
                     }
                 }
                 "followup" => {
-                    let (kind, reference, ids) = action_followup_group(&tx, &group, &members, member_overrides)?;
+                    let (kind, reference, ids) =
+                        action_followup_group(&tx, &group, &members, member_overrides, pr_checker, actor, provenance)?;
                     (kind, reference, ids, false, worker_questions::QuestionSuccessor::NoPr)
                 }
                 other => bail!("cannot action attention group {} of kind {other:?}", group.id),
