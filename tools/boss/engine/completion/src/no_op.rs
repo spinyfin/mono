@@ -410,9 +410,10 @@ impl WorkerCompletionHandler {
              **Driver-reported error:**\n\n{detail}\n\n\
              The execution's cube lease and worker slot have been released."
         );
+        let diagnostic = format!("driver reported terminal error: {detail}");
         self.finalize_pane_parked_failure(
             execution,
-            detail,
+            &diagnostic,
             PaneParkedFailure::builder()
                 .teardown_reason("driver_terminal_error")
                 .attention_kind(DRIVER_TERMINAL_ERROR_ATTENTION_KIND)

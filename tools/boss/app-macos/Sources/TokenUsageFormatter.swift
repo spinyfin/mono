@@ -284,6 +284,42 @@ enum TokenUsageFormatter {
         return text
     }
 
+    /// Footer sentence summarizing overlapping live implementation executions,
+    /// when any run in the report carries the `overlapping_execution` caveat.
+    static func overlappingExecutionFooterSentence(for coverage: UsageCoverage) -> String? {
+        guard let count = coverage.byCaveat.first(where: { $0.code == "overlapping_execution" })?.runs,
+              count > 0
+        else {
+            return nil
+        }
+        if count == 1 {
+            return "1 run belonged to an implementation execution whose active interval overlapped another live implementation execution on the same work item."
+        }
+        return "\(count) runs belonged to implementation executions whose active intervals overlapped another live implementation execution on the same work item."
+    }
+
+    /// Deduplicate caveats by code (preserving first detail per code, sorted by
+    /// code) and format them as readable sentences for the Caveats column tooltip.
+    static func uniqueCaveats(_ caveats: [UsageCaveat]) -> [UsageCaveat] {
+        var byCode: [String: UsageCaveat] = [:]
+        for caveat in caveats {
+            if let existing = byCode[caveat.code] {
+                if (existing.detail == nil || existing.detail?.isEmpty == true),
+                   let detail = caveat.detail, !detail.isEmpty
+                {
+                    byCode[caveat.code] = caveat
+                }
+            } else {
+                byCode[caveat.code] = caveat
+            }
+        }
+        return byCode.keys.sorted().compactMap { byCode[$0] }
+    }
+
+    static func caveatColumnTooltip(for caveats: [UsageCaveat]) -> String {
+        uniqueCaveats(caveats).map(caveatSentence).joined(separator: "\n")
+    }
+
     static func caveatLabel(code: String, detail: String?) -> String {
         switch code {
         case "pre_capture": return "not instrumented"
@@ -296,6 +332,8 @@ enum TokenUsageFormatter {
         case "usage_unavailable": return detail ?? "not recorded"
         case "unpriced_model": return "unpriced model"
         case "estimate_only": return "estimate"
+        case "unsplit_cache_write": return "unsplit cache write"
+        case "overlapping_execution": return detail.map { "overlapped \($0)" } ?? "overlapping execution"
         default: return detail.map { "\(code): \($0)" } ?? code
         }
     }
@@ -325,6 +363,13 @@ enum TokenUsageFormatter {
             return "No complete price exists for this model in the estimate table."
         case "estimate_only":
             return "USD is an estimate against an uncited rate table, not billing truth."
+        case "unsplit_cache_write":
+            return "Cache-write tokens were priced at the single 5-minute rate because no 5m/1h split or 1h rate was available."
+        case "overlapping_execution":
+            if let detail = caveat.detail, !detail.isEmpty {
+                return "This implementation execution overlapped another live implementation execution on the same work item (\(detail))."
+            }
+            return "This implementation execution overlapped another live implementation execution on the same work item."
         default:
             if let detail = caveat.detail, !detail.isEmpty {
                 return "\(caveat.code): \(detail)"

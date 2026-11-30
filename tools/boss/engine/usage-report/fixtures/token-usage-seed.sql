@@ -32,12 +32,13 @@
 -- task is done, so the engine has nothing to dispatch or recover.
 --
 -- Expected result over the whole history (also pinned by a test in the work
--- database): 28 runs = 21 measured, 2 partial (Grok, Antigravity: no cache
+-- database): 32 runs = 25 measured, 2 partial (Grok, Antigravity: no cache
 -- creation), 1 zero, 4 unmeasured (one pre-capture, one with a recorded
 -- `usage_unavailable` reason, one with no resolvable driver, one unreadable
 -- coordinator session); 6 taskless executions (3 worker overhead + 3
--- coordinator sessions). The review guide run counts toward "Fix cursor
--- flicker (seed)".
+-- coordinator sessions); 2 runs with the `overlapping_execution` caveat
+-- (`exec_seed_l1` and `exec_seed_l2` on `task_seed_l_waste`). The review guide
+-- run counts toward "Fix cursor flicker (seed)".
 
 CREATE TEMP TABLE seed_clock (now INTEGER NOT NULL);
 INSERT INTO seed_clock VALUES (CAST(strftime('%s', 'now') AS INTEGER));
@@ -65,7 +66,8 @@ INSERT INTO tasks (id, product_id, project_id, kind, name, status, created_at, u
   ('task_seed_h_precapture', 'prod_seed_boss',  NULL,              'chore',    'Old chore from before capture (seed)','done','1784000000', '1784000000', '1784000100',                                     'https://github.com/example/boss/pull/11',  'standard', 'medium', 111, NULL),
   ('task_seed_i_zero_synth', 'prod_seed_boss',  NULL,              'chore',    'Failed start and a synthetic run (seed)','done','1784000000','1784000000', (SELECT now - 3 * 3600 FROM seed_clock),   NULL,                                       'standard', 'medium', 112, NULL),
   ('task_seed_j_design',     'prod_seed_boss',  'proj_seed_usage', 'design',   'Design the usage window (seed)',     'done', '1784000000', '1784000000', (SELECT now - 36 * 3600 FROM seed_clock),  NULL,                                       'high',     'xhigh',  113, NULL),
-  ('task_seed_k_future_source','prod_seed_boss',  NULL,              'chore',    'Work from a newer source (seed)',    'done', '1784000000', '1784000000', NULL,                                       NULL,                                       'standard', 'medium', 114, NULL);
+  ('task_seed_k_future_source','prod_seed_boss',  NULL,              'chore',    'Work from a newer source (seed)',    'done', '1784000000', '1784000000', NULL,                                       NULL,                                       'standard', 'medium', 114, NULL),
+  ('task_seed_l_waste',      'prod_seed_boss',  'proj_seed_usage', 'chore',    'Overlapping and non-completed runs (seed)', 'done', '1784000000', '1784000000', (SELECT now - 9 * 3600 FROM seed_clock), NULL, 'standard', 'medium', 115, NULL);
 
 -- Executions. driver / model / effort_level are the launch tuple; the
 -- pre-capture execution predates it, so those columns are NULL and its driver
@@ -105,7 +107,16 @@ INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, cr
   ('exec_seed_t3', 'automation_seed_1',      'automation_triage',           'completed', 'https://github.com/example/boss',  (SELECT now - 1 * 3600 FROM seed_clock),   (SELECT now - 1 * 3600 FROM seed_clock),   (SELECT now - 1 * 3600 FROM seed_clock),   'claude', 'haiku',         'low',    'local', NULL),
   -- Taskless, not a pool-bound kind, NULL launch tuple: resolution returns
   -- nothing, so driver_source stays unknown ("not recorded").
-  ('exec_seed_unresolved', 'not_a_task_seed', 'progression',                'completed', 'https://github.com/example/boss',  (SELECT now - 4 * 3600 FROM seed_clock),   (SELECT now - 4 * 3600 FROM seed_clock),   (SELECT now - 4 * 3600 FROM seed_clock),   NULL,     NULL,            NULL,     'local', NULL);
+  ('exec_seed_unresolved', 'not_a_task_seed', 'progression',                'completed', 'https://github.com/example/boss',  (SELECT now - 4 * 3600 FROM seed_clock),   (SELECT now - 4 * 3600 FROM seed_clock),   (SELECT now - 4 * 3600 FROM seed_clock),   NULL,     NULL,            NULL,     'local', NULL),
+  -- End-reason and overlapping-execution coverage on `task_seed_l_waste`:
+  -- `exec_seed_l1` ([now-15h, now-13h)) and `exec_seed_l2` ([now-14h, now-12h))
+  -- overlap as live implementation executions on the same work item.
+  -- `exec_seed_l3` and `exec_seed_l4` are sequential (no overlap) and cover
+  -- cancelled and abandoned end reasons.
+  ('exec_seed_l1', 'task_seed_l_waste',       'chore_implementation',       'orphaned',  'https://github.com/example/boss',  (SELECT now - 15 * 3600 FROM seed_clock),  (SELECT now - 15 * 3600 FROM seed_clock),  (SELECT now - 13 * 3600 FROM seed_clock),  'claude', 'opus',          'medium', 'local', NULL),
+  ('exec_seed_l2', 'task_seed_l_waste',       'chore_implementation',       'failed',    'https://github.com/example/boss',  (SELECT now - 14 * 3600 FROM seed_clock),  (SELECT now - 14 * 3600 FROM seed_clock),  (SELECT now - 12 * 3600 FROM seed_clock),  'claude', 'opus',          'medium', 'local', NULL),
+  ('exec_seed_l3', 'task_seed_l_waste',       'chore_implementation',       'cancelled', 'https://github.com/example/boss',  (SELECT now - 11 * 3600 FROM seed_clock),  (SELECT now - 11 * 3600 FROM seed_clock),  (SELECT now - 10 * 3600 FROM seed_clock),  'claude', 'sonnet',        'medium', 'local', NULL),
+  ('exec_seed_l4', 'task_seed_l_waste',       'chore_implementation',       'abandoned', 'https://github.com/example/boss',  (SELECT now - 10 * 3600 FROM seed_clock),  (SELECT now - 10 * 3600 FROM seed_clock),  (SELECT now - 9 * 3600 FROM seed_clock),   'claude', 'sonnet',        'medium', 'local', NULL);
 
 -- The review guide's source comparison and the series that names the task
 -- owning the PR: `exec_seed_t2` -> `comparison_seed_1` -> `series_seed_1` ->
@@ -158,7 +169,33 @@ INSERT INTO work_runs (id, execution_id, agent_id, status, created_at, started_a
   ('run_seed_t1_1', 'exec_seed_t1', 'answer-1', 'completed', (SELECT now - 3 * 3600 FROM seed_clock),   (SELECT now - 3 * 3600 FROM seed_clock),   (SELECT now - 3 * 3600 FROM seed_clock),   'local', 'claude-sonnet-5-5', 400,    900,   3000,  3000,  0,     60000,  4,  60000,    NULL, 12000, 11500, 20000, 0),
   ('run_seed_t2_1', 'exec_seed_t2', 'guide-1',  'completed', (SELECT now - 2 * 3600 FROM seed_clock),   (SELECT now - 2 * 3600 FROM seed_clock),   (SELECT now - 2 * 3600 FROM seed_clock),   'local', 'gpt-6-astra',       40000,  1800,  0,     NULL,  NULL,  30000,  6,  90000,    NULL, 14000, 0, 32000, 0),
   ('run_seed_t3_1', 'exec_seed_t3', 'triage-1', 'completed', (SELECT now - 1 * 3600 FROM seed_clock),   (SELECT now - 1 * 3600 FROM seed_clock),   (SELECT now - 1 * 3600 FROM seed_clock),   'local', 'claude-haiku-5-5',  200,    300,   1000,  1000,  0,     20000,  2,  20000,    NULL, 6000, 5500, 8000, 0),
-  ('run_seed_unresolved_1', 'exec_seed_unresolved', 'worker-0', 'completed', (SELECT now - 4 * 3600 FROM seed_clock), (SELECT now - 4 * 3600 FROM seed_clock), (SELECT now - 4 * 3600 FROM seed_clock), 'local', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'No provider token usage observed', NULL, NULL, NULL, NULL);
+  ('run_seed_unresolved_1', 'exec_seed_unresolved', 'worker-0', 'completed', (SELECT now - 4 * 3600 FROM seed_clock), (SELECT now - 4 * 3600 FROM seed_clock), (SELECT now - 4 * 3600 FROM seed_clock), 'local', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'No provider token usage observed', NULL, NULL, NULL, NULL),
+  ('run_seed_l1_1', 'exec_seed_l1', 'worker-1', 'orphaned',  (SELECT now - 15 * 3600 FROM seed_clock),  (SELECT now - 15 * 3600 FROM seed_clock),  (SELECT now - 13 * 3600 FROM seed_clock),  'local', 'claude-opus-5-5',   950,    4200,  28000, 20000, 8000,  410000, 19, 620000,  NULL, 19200, 18700, 96000, 0),
+  ('run_seed_l2_1', 'exec_seed_l2', 'worker-2', 'failed',    (SELECT now - 14 * 3600 FROM seed_clock),  (SELECT now - 14 * 3600 FROM seed_clock),  (SELECT now - 12 * 3600 FROM seed_clock),  'local', 'claude-opus-5-5',   1100,   5100,  31000, 22000, 9000,  490000, 23, 740000,  NULL, 19500, 19000, 112000, 1),
+  ('run_seed_l3_1', 'exec_seed_l3', 'worker-3', 'completed', (SELECT now - 11 * 3600 FROM seed_clock),  (SELECT now - 11 * 3600 FROM seed_clock),  (SELECT now - 10 * 3600 FROM seed_clock),  'local', 'claude-sonnet-5-5', 450,    1400,  6000,  6000,  0,     85000,  6,  150000,  NULL, 18400, 18000, 34000, 0),
+  ('run_seed_l4_1', 'exec_seed_l4', 'worker-4', 'completed', (SELECT now - 10 * 3600 FROM seed_clock),  (SELECT now - 10 * 3600 FROM seed_clock),  (SELECT now - 9 * 3600 FROM seed_clock),   'local', 'claude-sonnet-5-5', 320,    950,   4500,  4500,  0,     52000,  4,  95000,   NULL, 18100, 17800, 26000, 0);
+
+-- End-reason provenance: done-declaration outcomes, engine error text, and
+-- abandonment audit cause.
+UPDATE work_executions SET run_done_outcome = 'delivered'
+ WHERE id IN ('exec_seed_a1', 'exec_seed_b0', 'exec_seed_b1', 'exec_seed_d1');
+UPDATE work_executions SET run_done_outcome = 'no_changes_needed'
+ WHERE id = 'exec_seed_b2';
+UPDATE work_executions SET last_error = 'cube workspace lease failed: pool exhausted'
+ WHERE id = 'exec_seed_i1';
+UPDATE work_executions SET last_error = 'stale-worker-reconcile: no hook event since 2026-11-28T00:00:00Z (> 1800s) while working with no tool in flight'
+ WHERE id = 'exec_seed_l1';
+UPDATE work_executions SET run_done_outcome = 'blocked', last_error = 'Execution `exec_seed_l2` failed: worker declared it could not complete.'
+ WHERE id = 'exec_seed_l2';
+UPDATE work_runs SET error_text = 'parent PR merged'
+ WHERE id = 'run_seed_l3_1';
+INSERT INTO task_status_audit (
+  work_item_id, property, old_value, new_value, actor, changed_at, basis, reason_code, detail, execution_id
+) VALUES (
+  'task_seed_l_waste', 'execution_abandoned', 'running', 'abandoned', 'engine',
+  (SELECT now - 9 * 3600 FROM seed_clock), 'mark_execution_redundant', 'redundant_duplicate',
+  'double-spawn guard discarded a redundant execution', 'exec_seed_l4'
+);
 
 -- Per-run tool-call classes (Claude and Codex worker runs only; Grok,
 -- Antigravity, pre-capture, zero, synthetic, unmeasured, and coordinator rows

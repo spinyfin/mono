@@ -58,8 +58,10 @@ use boss_protocol::{
 
 use crate::classify::{
     ClassifyContext, DimensionSource, RunFacts, UsdEstimator, classify, dimension_value, dimension_value_of,
-    for_each_caveat_code, has_recorded_dimension, known_total, latest_run, price_if_requested, spend_class,
+    for_each_caveat_code, has_recorded_dimension, known_total, latest_run, mark_overlapping_executions,
+    price_if_requested, spend_class,
 };
+use crate::end_reason::{EndReasonInput, classify_end_reason};
 use crate::fold::RunFold;
 use crate::record::{UsageExecutionRecord, UsageSeriesRecords, UsageTaskRecord};
 use crate::rows::{compile_filters, note, passes_filters, pricing_gaps};
@@ -202,7 +204,7 @@ pub fn build_usage_series_report(
     // 1. Classify every run once (deduped by run_id). `records.runs` carries
     //    both in-window runs and out-of-window chain runs of completed tasks.
     let mut seen_runs: HashSet<&str> = HashSet::with_capacity(records.runs.len());
-    let classified_runs: Vec<RunFacts<'_>> = records
+    let mut classified_runs: Vec<RunFacts<'_>> = records
         .runs
         .iter()
         .filter(|run| seen_runs.insert(run.run_id.as_str()))
@@ -213,6 +215,7 @@ pub fn build_usage_series_report(
             facts
         })
         .collect();
+    mark_overlapping_executions(&mut classified_runs);
 
     let mut runs_by_execution: HashMap<&str, Vec<&RunFacts<'_>>> = HashMap::new();
     let mut chain_runs_by_root: HashMap<&str, Vec<&RunFacts<'_>>> = HashMap::new();
@@ -502,6 +505,14 @@ impl<'a> ExecFact<'a> {
 
     fn dimension_source(&self) -> DimensionSource<'_> {
         let latest = self.latest_run();
+        let end_reason = classify_end_reason(EndReasonInput {
+            execution_status: &self.exec.execution_status,
+            run_done_outcome: self.exec.execution_run_done_outcome.as_deref(),
+            error_text: self.exec.execution_error_text.as_deref(),
+            abandon_reason: self.exec.execution_abandon_reason.as_deref(),
+            execution_started: self.exec.execution_started_at_epoch_s.is_some(),
+            launch_failed: self.exec.execution_launch_failed,
+        });
         DimensionSource {
             experiment_arm: Some(&self.experiment_arm),
             pipeline_stage: Some(crate::dimensions::pipeline_stage(
@@ -509,6 +520,7 @@ impl<'a> ExecFact<'a> {
                 self.exec.review_member_role.as_deref(),
                 self.task,
             )),
+            end_reason: Some(end_reason),
             task: self.task,
             execution_kind: Some(self.exec.execution_kind.as_str()),
             execution_status: Some(self.exec.execution_status.as_str()),
@@ -559,6 +571,7 @@ impl<'a> CompletedTaskFact<'a> {
             None => DimensionSource {
                 experiment_arm: None,
                 pipeline_stage: None,
+                end_reason: None,
                 task: Some(self.task),
                 execution_kind: None,
                 execution_status: None,

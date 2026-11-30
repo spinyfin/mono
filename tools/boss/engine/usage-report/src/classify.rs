@@ -5,11 +5,14 @@
 //! task), so each rule has a one-case unit test and the tree builder never has
 //! to re-derive one.
 
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
 use boss_protocol::{
     COORDINATOR_USAGE_KIND, DRIVER_SLUG_AGY, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DriverSource,
     ExecutionKind, InputConvention, RunCoverage, RunToolCalls, SpendClass, TokenClasses, UsageCaveat, UsageDimension,
 };
 
+use crate::end_reason::{EndReason, EndReasonInput, classify_end_reason};
 pub(crate) use crate::fold::UsdOutcome;
 use crate::fold::{RunCalls, RunSample, RunTokens};
 use crate::record::{UsageRunRecord, UsageTaskRecord};
@@ -48,6 +51,10 @@ pub mod caveat {
     /// rate rather than distinct 5m/1h rates — either because the run recorded
     /// no 5m/1h split, or because the model entry has no separate 1h rate.
     pub const UNSPLIT_CACHE_WRITE: &str = "unsplit_cache_write";
+    /// An implementation execution whose active interval overlapped another
+    /// live implementation execution on the same work item. Detail lists the
+    /// overlapping execution id(s).
+    pub const OVERLAPPING_EXECUTION: &str = "overlapping_execution";
 }
 
 /// Why a run has no USD estimate. Closed for this engine build.
@@ -126,6 +133,7 @@ pub(crate) struct RunFacts<'a> {
     pub experiment_arms: Option<boss_feature_flags::ExperimentArmSet>,
     pub experiment_arm: String,
     pub pipeline_stage: &'static str,
+    pub end_reason: EndReason,
     pub rec: &'a UsageRunRecord,
     pub coverage: RunCoverage,
     pub convention: InputConvention,
@@ -133,6 +141,10 @@ pub(crate) struct RunFacts<'a> {
     pub usd: UsdOutcome,
     #[builder(default)]
     pub caveats: Vec<UsageCaveat>,
+    /// Distinct implementation execution ids on the same work item whose active
+    /// interval overlapped this execution's active interval.
+    #[builder(default)]
+    pub overlapping_executions: Vec<String>,
     pub task: Option<&'a UsageTaskRecord>,
     pub driver: Option<&'a str>,
     pub tool_calls: Option<RunToolCalls>,
@@ -192,6 +204,14 @@ pub(crate) fn classify<'a>(rec: &'a UsageRunRecord, task: Option<&'a UsageTaskRe
         .as_deref()
         .and_then(|s| boss_feature_flags::ExperimentArmSet::decode(s).ok());
     let tool_calls = rec.tool_calls_json.as_deref().and_then(RunToolCalls::decode_json);
+    let end_reason = classify_end_reason(EndReasonInput {
+        execution_status: &rec.execution_status,
+        run_done_outcome: rec.execution_run_done_outcome.as_deref(),
+        error_text: rec.execution_error_text.as_deref(),
+        abandon_reason: rec.execution_abandon_reason.as_deref(),
+        execution_started: rec.execution_started_at_epoch_s.is_some(),
+        launch_failed: rec.execution_launch_failed,
+    });
     RunFacts::builder()
         .experiment_arm(arms.as_ref().map_or_else(|| "not_recorded".to_owned(), |a| a.encode()))
         .maybe_experiment_arms(arms)
@@ -200,6 +220,7 @@ pub(crate) fn classify<'a>(rec: &'a UsageRunRecord, task: Option<&'a UsageTaskRe
             rec.review_member_role.as_deref(),
             task,
         ))
+        .end_reason(end_reason)
         .rec(rec)
         .coverage(coverage)
         .convention(convention)
@@ -209,6 +230,87 @@ pub(crate) fn classify<'a>(rec: &'a UsageRunRecord, task: Option<&'a UsageTaskRe
         .maybe_driver(driver)
         .maybe_tool_calls(tool_calls)
         .build()
+}
+
+/// Detect implementation executions whose active interval `[started_at, finished_at)`
+/// overlaps another live implementation execution on the same `work_item_id`,
+/// and annotate every run of each overlapping execution.
+///
+/// Never-started executions (`execution_started_at_epoch_s == None`) and
+/// non-implementation execution kinds (reviews, guides, design, overhead) are
+/// excluded. Only live statuses with no finish time are open-ended (`+∞`). Back-to-back sequential executions where one finishes at the
+/// exact second another starts do not overlap (`start_a < end_b && start_b < end_a`).
+pub(crate) fn mark_overlapping_executions(runs: &mut [RunFacts<'_>]) {
+    #[derive(Clone, Copy)]
+    struct Interval {
+        start: i64,
+        end: Option<i64>,
+    }
+
+    let mut by_work_item: HashMap<&str, BTreeMap<&str, Interval>> = HashMap::new();
+    for facts in runs.iter() {
+        if facts.spend_class != SpendClass::Implementation {
+            continue;
+        }
+        let item = by_work_item.entry(facts.rec.work_item_id.as_str()).or_default();
+        for peer in &facts.rec.execution_peers {
+            if peer
+                .finished_at_epoch_s
+                .is_none_or(|end| end >= peer.started_at_epoch_s)
+            {
+                item.insert(
+                    peer.execution_id.as_str(),
+                    Interval {
+                        start: peer.started_at_epoch_s,
+                        end: peer.finished_at_epoch_s,
+                    },
+                );
+            }
+        }
+        let Some(start) = facts.rec.execution_started_at_epoch_s else {
+            continue;
+        };
+        let end = facts.rec.execution_finished_at_epoch_s;
+        if end.is_none() && !matches!(facts.rec.execution_status.as_str(), "running" | "waiting_human") {
+            continue;
+        }
+        if end.is_some_and(|finish| finish < start) {
+            continue;
+        }
+        by_work_item
+            .entry(facts.rec.work_item_id.as_str())
+            .or_default()
+            .entry(facts.rec.execution_id.as_str())
+            .or_insert(Interval { start, end });
+    }
+
+    let mut overlaps: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for executions in by_work_item.values() {
+        if executions.len() < 2 {
+            continue;
+        }
+        let entries: Vec<(&str, Interval)> = executions.iter().map(|(&id, &iv)| (id, iv)).collect();
+        for i in 0..entries.len() {
+            let (id_a, a) = entries[i];
+            for &(id_b, b) in &entries[(i + 1)..] {
+                let a_before_b_end = b.end.is_none_or(|end_b| a.start < end_b);
+                let b_before_a_end = a.end.is_none_or(|end_a| b.start < end_a);
+                if a_before_b_end && b_before_a_end {
+                    overlaps.entry(id_a.to_owned()).or_default().insert(id_b.to_owned());
+                    overlaps.entry(id_b.to_owned()).or_default().insert(id_a.to_owned());
+                }
+            }
+        }
+    }
+
+    if overlaps.is_empty() {
+        return;
+    }
+    for facts in runs.iter_mut() {
+        if let Some(peers) = overlaps.get(facts.rec.execution_id.as_str()) {
+            facts.overlapping_executions = peers.iter().cloned().collect();
+        }
+    }
 }
 
 /// Populates pricing and caveats on a run that survived filtering and the cap.
@@ -414,6 +516,11 @@ fn visit_caveats(
     if let Some(reason) = &rec.usage_unavailable {
         visit(caveat::USAGE_UNAVAILABLE, &|| Some(reason.clone()));
     }
+    if !facts.overlapping_executions.is_empty() {
+        visit(caveat::OVERLAPPING_EXECUTION, &|| {
+            Some(facts.overlapping_executions.join(", "))
+        });
+    }
     match facts.usd {
         UsdOutcome::Estimate {
             unsplit_cache_write, ..
@@ -456,6 +563,7 @@ pub(crate) fn model_label(rec: &UsageRunRecord) -> String {
 pub(crate) struct DimensionSource<'a> {
     pub experiment_arm: Option<&'a str>,
     pub pipeline_stage: Option<&'a str>,
+    pub end_reason: Option<EndReason>,
     pub task: Option<&'a UsageTaskRecord>,
     pub execution_kind: Option<&'a str>,
     pub execution_status: Option<&'a str>,
@@ -474,6 +582,7 @@ impl<'a> DimensionSource<'a> {
         Self {
             experiment_arm: Some(&facts.experiment_arm),
             pipeline_stage: Some(facts.pipeline_stage),
+            end_reason: Some(facts.end_reason),
             task: facts.task,
             execution_kind: Some(facts.rec.execution_kind.as_str()),
             execution_status: Some(facts.rec.execution_status.as_str()),
@@ -545,6 +654,9 @@ pub(crate) fn dimension_value_of<'a>(src: &DimensionSource<'a>, dimension: Usage
             .execution_status
             .filter(|status| !status.is_empty())
             .map_or_else(|| none("(none)"), same),
+        UsageDimension::EndReason => src
+            .end_reason
+            .map_or_else(|| none("(none)"), |reason| (reason.value, reason.label)),
         UsageDimension::Coverage => src
             .coverage
             .map_or_else(|| none("(no runs)"), |coverage| same(coverage.as_str())),
@@ -671,6 +783,9 @@ mod tests {
         let mut seen_codes = std::collections::BTreeSet::new();
         for rec in &runs {
             let mut facts = classify(rec, None);
+            if rec.run_id == "r_claude_priced" {
+                facts.overlapping_executions = vec!["e2".to_owned()];
+            }
             price_if_requested(&mut facts, &ctx);
             let from_caveats: Vec<String> = caveats(&facts, &ctx).into_iter().map(|c| c.code).collect();
             let from_codes: Vec<String> = count_caveat_codes(&facts, &ctx)
@@ -693,6 +808,7 @@ mod tests {
             caveat::ESTIMATE_ONLY,
             caveat::UNSPLIT_CACHE_WRITE,
             caveat::UNPRICED_MODEL,
+            caveat::OVERLAPPING_EXECUTION,
         ]
         .into_iter()
         .map(str::to_owned)

@@ -75,8 +75,9 @@ impl WorkDb {
         let cancelled = if !execution.status.is_terminal() {
             let affected = tx.execute(
                 "UPDATE work_executions
-                 SET status      = 'cancelled',
-                     finished_at = COALESCE(finished_at, ?2)
+                 SET status        = 'cancelled',
+                     finished_at   = COALESCE(finished_at, ?2),
+                     cancel_reason = 'task changed'
                  WHERE id = ?1",
                 params![execution_id, now],
             )?;
@@ -101,8 +102,9 @@ impl WorkDb {
         let exec_cancelled = if !execution.status.is_terminal() {
             let affected = tx.execute(
                 "UPDATE work_executions
-                 SET status     = 'cancelled',
-                     finished_at = COALESCE(finished_at, ?2)
+                 SET status        = 'cancelled',
+                     finished_at   = COALESCE(finished_at, ?2),
+                     cancel_reason = 'explicit stop'
                  WHERE id = ?1",
                 params![execution_id, now],
             )?;

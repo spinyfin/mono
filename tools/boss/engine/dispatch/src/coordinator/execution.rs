@@ -745,7 +745,9 @@ impl ExecutionCoordinator {
                 // Non-fatal: if the DB check fails, proceed with the
                 // spawn rather than blocking all dispatches. The worst
                 // case is the double-spawn race we're trying to prevent,
-                // which is the pre-existing behaviour.
+                // which is the pre-existing behaviour. Count each fail-open
+                // so an overlapping-execution caveat can be matched to it.
+                crate::dispatch_metrics::record_double_spawn_guard_fail_open(&self.metrics);
                 tracing::warn!(
                     execution_id = %execution.id,
                     work_item_id = %execution.work_item_id,

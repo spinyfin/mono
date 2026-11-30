@@ -304,7 +304,10 @@ impl WorkDb {
                         &tx,
                         &mut pending,
                         execution_id,
-                        CancelExecutionOpts::default(),
+                        CancelExecutionOpts {
+                            reason: Some("review guide superseded".to_owned()),
+                            ..CancelExecutionOpts::default()
+                        },
                     )?;
                 }
             }

@@ -33,6 +33,7 @@ enum TokenUsageTab: String, CaseIterable, Identifiable {
 enum TokenUsageCaptureScene: String, Equatable, Sendable {
     case tree
     case grouped
+    case endReason = "end-reason"
     case captureBoundary = "capture-boundary"
     case inspector
     /// Over time tab, ungrouped, every card including estimated USD.
@@ -47,7 +48,7 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
     var isOverTime: Bool {
         switch self {
         case .overTime, .overTimeGrouped, .overTimeAll, .overTimeHover: return true
-        case .tree, .grouped, .captureBoundary, .inspector: return false
+        case .tree, .grouped, .endReason, .captureBoundary, .inspector: return false
         }
     }
 }
@@ -104,6 +105,9 @@ struct TokenUsageWindow: View {
         case .grouped:
             _groupPrimary = State(initialValue: .driver)
             _groupSecondary = State(initialValue: .model)
+        case .endReason:
+            _groupPrimary = State(initialValue: .endReason)
+            _groupSecondary = State(initialValue: nil)
         case .overTimeGrouped:
             _groupPrimary = State(initialValue: .driver)
             _groupSecondary = State(initialValue: nil)
@@ -160,7 +164,7 @@ struct TokenUsageWindow: View {
         .onChange(of: sortOrder) { _, _ in
             roots = TokenUsageTree.sort(roots, by: sortOrder)
         }
-        .background(TokenUsageOutlineExpander(expand: captureScene == .tree || captureScene == .inspector))
+        .background(TokenUsageOutlineExpander(expand: captureScene == .tree || captureScene == .inspector || captureScene == .endReason))
     }
 
     @ViewBuilder
@@ -494,7 +498,7 @@ struct TokenUsageWindow: View {
         TableColumn("Caveats") { node in
             caveatsCell(node)
         }
-        .width(min: 70, ideal: 90)
+        .width(min: 100, ideal: 220)
     }
 
     private func nameCell(_ node: TokenUsageTableNode) -> some View {
@@ -616,18 +620,22 @@ struct TokenUsageWindow: View {
     }
 
     private func caveatsCell(_ node: TokenUsageTableNode) -> some View {
-        let codes = Array(Set(node.caveats.map(\.code))).sorted()
-        return HStack(spacing: 3) {
-            ForEach(codes, id: \.self) { code in
-                Image(systemName: caveatIcon(code))
+        let caveats = TokenUsageFormatter.uniqueCaveats(node.caveats)
+        return HStack(spacing: 4) {
+            ForEach(caveats, id: \.code) { caveat in
+                Image(systemName: caveatIcon(caveat.code))
                     .foregroundStyle(.orange)
-                    .help(TokenUsageFormatter.caveatLabel(
-                        code: code,
-                        detail: node.caveats.first { $0.code == code }?.detail
-                    ))
+                    .help(TokenUsageFormatter.caveatSentence(caveat))
+            }
+            if let overlap = caveats.first(where: { $0.code == "overlapping_execution" }) {
+                Text(TokenUsageFormatter.caveatSentence(overlap))
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
         }
-        .help(codes.map { TokenUsageFormatter.caveatLabel(code: $0, detail: nil) }.joined(separator: ", "))
+        .help(TokenUsageFormatter.caveatColumnTooltip(for: caveats))
     }
 
     private func caveatIcon(_ code: String) -> String {
@@ -639,6 +647,7 @@ struct TokenUsageWindow: View {
         case "usage_unavailable": return "questionmark.circle"
         case "subagents_excluded": return "person.2.slash"
         case "estimate_only": return "dollarsign.circle"
+        case "overlapping_execution": return "square.on.square"
         default: return "info.circle"
         }
     }
@@ -670,6 +679,11 @@ struct TokenUsageWindow: View {
                 }
                 if report.truncated {
                     Text("More than \(report.runCap) runs matched; only the most recent are shown. Narrow the range or add a filter.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                if let overlapNote = TokenUsageFormatter.overlappingExecutionFooterSentence(for: report.coverage) {
+                    Text(overlapNote)
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
@@ -803,9 +817,19 @@ struct TokenUsageWindow: View {
     }
 
     private func applyCaptureSelection() {
-        guard captureScene == .inspector else { return }
-        if let synthetic = TokenUsageTree.firstNode(in: roots, where: { $0.modelIsSynthetic && $0.kind == .run }) {
-            selection = [synthetic.id]
+        switch captureScene {
+        case .inspector:
+            if let synthetic = TokenUsageTree.firstNode(in: roots, where: { $0.modelIsSynthetic && $0.kind == .run }) {
+                selection = [synthetic.id]
+            }
+        case .endReason:
+            if let overlap = TokenUsageTree.firstNode(in: roots, where: {
+                $0.kind == .run && $0.caveats.contains(where: { $0.code == "overlapping_execution" })
+            }) {
+                selection = [overlap.id]
+            }
+        default:
+            break
         }
     }
 
@@ -955,6 +979,16 @@ private struct TokenUsageInspector: View {
                 dominantCaveat: node.dominantCaveat
             )
         }
+        let caveats = TokenUsageFormatter.uniqueCaveats(node.caveats)
+        if !caveats.isEmpty {
+            Text("Caveats")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            ForEach(caveats, id: \.code) { caveat in
+                Text(TokenUsageFormatter.caveatSentence(caveat))
+                    .font(.callout)
+            }
+        }
     }
 
     @ViewBuilder
@@ -964,6 +998,16 @@ private struct TokenUsageInspector: View {
         labeled("Host", node.hostId ?? "not recorded")
         labeled("Rounds", node.rounds.map { "\($0)" } ?? "—")
         labeled("Active time", TokenUsageFormatter.duration(ms: node.agentActiveMs))
+        if !node.caveats.isEmpty {
+            Text("Caveats")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            ForEach(Array(node.caveats.enumerated()), id: \.offset) { _, caveat in
+                Text(TokenUsageFormatter.caveatSentence(caveat))
+                    .font(.callout)
+                    .foregroundStyle(caveat.code == "overlapping_execution" ? .orange : .primary)
+            }
+        }
         labeled("Usage unavailable", node.usageUnavailable ?? "not recorded")
         if let tokens = node.tokens, let coverage = node.coverage {
             Text("Token classes")
@@ -983,15 +1027,6 @@ private struct TokenUsageInspector: View {
             ForEach(node.models, id: \.model) { model in
                 Text(model.model)
                     .font(.callout.monospaced())
-            }
-        }
-        if !node.caveats.isEmpty {
-            Text("Caveats")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-            ForEach(Array(node.caveats.enumerated()), id: \.offset) { _, caveat in
-                Text(TokenUsageFormatter.caveatSentence(caveat))
-                    .font(.callout)
             }
         }
         if let usd = estimateUsdFigure {
