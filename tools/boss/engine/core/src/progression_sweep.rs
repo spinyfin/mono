@@ -620,7 +620,7 @@ mod tests {
         db.connect()
             .unwrap()
             .execute(
-                "UPDATE work_executions SET pre_start_failure_count = 1, last_error = ?3,
+                "UPDATE work_executions SET pre_start_failure_count = 1, launch_failed = 1, last_error = ?3,
                     created_at = ?2, started_at = ?2, finished_at = ?2 WHERE id = ?1",
                 rusqlite::params![run.id, now - 60, ERROR],
             )

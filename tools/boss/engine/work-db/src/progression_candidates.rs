@@ -727,10 +727,6 @@ fn views_sql() -> String {
          -- failure streak; excluded from per-item infrastructure-failure strikes.
          {driver_streak_view};
 
-         -- Progression executions belonging to a cross-item driver post-start
-         -- failure streak; excluded from per-item infrastructure-failure strikes.
-         {driver_streak_view};
-
          -- Open `blocks` edges, including project members for cycle detection.
          CREATE VIEW progression_prereq_task_edges AS
          {prereq_edges};

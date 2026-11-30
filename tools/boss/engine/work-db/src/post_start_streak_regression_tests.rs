@@ -7,9 +7,11 @@ fn started_failures_after_pre_start_retries_still_blame_driver() {
     let a = fx.stuck_chore("Retry A");
     let b = fx.stuck_chore("Retry B");
     for item in [&a, &b, &a, &b, &a] {
-        let id = fx.progression_run(item, "codex", "failed", Some("driver crashed"), now() - 12 * HOUR);
+        let id = fx.progression_run(item, "codex", "ready", Some("driver crashed"), now() - 12 * HOUR);
         fx.sql(&format!(
-            "UPDATE work_executions SET pre_start_failure_count = 1 WHERE id = '{id}'"
+            "UPDATE work_executions SET pre_start_failure_count = 1 WHERE id = '{id}';
+             UPDATE work_executions SET status = 'failed', finished_at = '{}' WHERE id = '{id}'",
+            now() - 12 * HOUR
         ));
     }
     assert_eq!(fx.db.active_post_start_failure_streaks().unwrap().len(), 1);
