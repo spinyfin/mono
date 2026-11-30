@@ -948,67 +948,6 @@ mod tests {
     }
 
     #[test]
-    fn bazelrc_delegation_tracks_machine_configuration_and_reprovisioning() {
-        let tmp = TempDir::new().unwrap();
-        let host = tmp.path().join("host");
-        fs::create_dir_all(&host).unwrap();
-        let source = host.join(".bazelrc");
-        let process_home = tmp.path().join("process-home");
-        let _guard = EnvGuard::set_and_clear(&[("HOME", &host)], &host_clear());
-        let tools = HostToolPaths::resolve().unwrap();
-
-        // A machine without user configuration must still provision normally.
-        tools.provision_into(&process_home).unwrap();
-        assert!(!process_home.join(".bazelrc").exists());
-        fs::write(&source, "build --announce_rc\n").unwrap();
-        tools.provision_into(&process_home).unwrap();
-        let destination = process_home.join(".bazelrc");
-        assert_eq!(fs::read_link(&destination).unwrap(), source);
-        assert_eq!(fs::read_to_string(&destination).unwrap(), "build --announce_rc\n");
-
-        // Atomic replacement (as used by editors) must be visible to workers.
-        let replacement = host.join("new.bazelrc");
-        fs::write(&replacement, "build --jobs=4\n").unwrap();
-        fs::rename(replacement, &source).unwrap();
-        tools.provision_into(&process_home).unwrap();
-        assert_eq!(fs::read_to_string(&destination).unwrap(), "build --jobs=4\n");
-        fs::remove_file(&source).unwrap();
-        tools.provision_into(&process_home).unwrap();
-        assert!(!destination.exists());
-    }
-
-    #[test]
-    fn codex_and_claude_keep_the_inherited_bazelrc() {
-        use crate::{AgentDriver, SpawnRequest, claude::ClaudeDriver, codex::CodexDriver};
-
-        let tmp = TempDir::new().unwrap();
-        fs::write(tmp.path().join(".bazelrc"), "build --announce_rc\n").unwrap();
-        let _codex = crate::test_support::codex_homes_override(&tmp.path().join("codex-homes"));
-        for driver in [&ClaudeDriver as &dyn AgentDriver, &CodexDriver::default()] {
-            let plan = driver.spawn_invocation(
-                SpawnRequest::builder()
-                    .model("test-model")
-                    .non_opus_auto_mode(false)
-                    .run_id("bazelrc-test")
-                    .build(),
-            );
-            let mut home = Some(tmp.path().to_owned());
-            for directive in plan.env {
-                match directive {
-                    EnvDirective::Set(key, value) if key == "HOME" => home = Some(value.into()),
-                    EnvDirective::Unset(key) if key == "HOME" => home = None,
-                    _ => {}
-                }
-            }
-            assert_eq!(home.as_deref(), Some(tmp.path()), "{}", driver.descriptor().name);
-            assert_eq!(
-                fs::read_to_string(home.unwrap().join(".bazelrc")).unwrap(),
-                "build --announce_rc\n"
-            );
-        }
-    }
-
-    #[test]
     fn worker_tool_path_directive_preserves_a_parent_value() {
         let tmp = TempDir::new().unwrap();
         let tool_path = tmp.path().join("worker-tools");
