@@ -691,6 +691,13 @@ mod tests {
             LEGACY_PANE_DEATH_RECONCILE_ATTENTION_KIND,
             REVIEW_DESIGN_DOC_UNRESOLVED_ATTENTION_KIND,
             ATTENTION_KIND_PR_BINDING_REPAIR,
+            CI_MERGE_REBASE_FAILED_ATTENTION_KIND,
+            CONFLICT_REMEDIATION_STOPPED_ATTENTION_KIND,
+            PR_BASE_REFUSED,
+            LEGACY_QUESTION_RESUME_DISPATCH_FAILED_ATTENTION_KIND,
+            DRIVER_ALLOCATION_REFUSED_ATTENTION_KIND,
+            ATTENTION_KIND_ABANDONED_BRANCH_PR_BASE_UNREADABLE,
+            RUN_BUDGET_OVERRUN_ATTENTION_KIND,
         ];
         for kind in declared {
             assert!(lifecycle_for(kind).is_some(), "attention kind {kind} has no lifecycle");
