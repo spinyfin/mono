@@ -198,11 +198,12 @@ checks:
       patterns:
         - name: boss-work-item-id
           # Byte-identical to `BOSS_ID_RE` in
-          # `tools/boss/engine/core/src/boss_construct_scan.rs` — enforced by
-          # the `boss_ism_checks_yaml_id_pattern_matches_boss_id_re_source`
+          # `tools/boss/engine/execution-runner/src/boss_construct_scan.rs` —
+          # enforced by the `boss_ism_checks_yaml_id_pattern_matches_boss_id_re_source`
           # test next to that constant, which fails loudly if the two drift
-          # apart.
-          pattern: '\b[TP]\d+\b'
+          # apart. Floored at two digits so single-digit tokens (`T0`/`T1`)
+          # used as ordinary indexes are not treated as work-item ids.
+          pattern: '\b[TP]\d{2,}\b'
           message: "Internal Boss work-item ids (T<n>/P<n>) must not appear in the PR description or commit message."
           severity: error
         - name: boss-operator-reference
@@ -245,7 +246,7 @@ checks:
   # behaviour for a manual full-repo sweep, not a regression).
   #
   # `\d{3,}` floors the id at 3 digits (vs. the changeset instance's
-  # unfloored `\d+`) to avoid false positives on new lines this pattern would
+  # `\d{2,}`) to avoid false positives on new lines this pattern would
   # otherwise catch: ISO-8601 "T" time separators (`2024-01-01T00:00:00`),
   # percentile labels (`P25`/`P75`), and short tie-placement notation. Chosen
   # to match flunge's `boss-ism/file-text-leakage` instance (see
@@ -264,7 +265,7 @@ checks:
       # This file's own tests exercise `BOSS_ID_RE` against literal
       # id-shaped and near-miss fixture strings as their entire purpose —
       # new test cases necessarily add more of them.
-      - "tools/boss/engine/core/src/boss_construct_scan.rs"
+      - "tools/boss/engine/execution-runner/src/boss_construct_scan.rs"
     config:
       surfaces:
         - files

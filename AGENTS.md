@@ -18,7 +18,7 @@
 (`T<n>` / `P<n>`) in worker-authored text:
 
 - **PR titles and bodies**, and **commit messages** — hard error via
-  `boss-ism/pr-text-leakage` (`\b[TP]\d+\b`). A PR cannot cite the
+  `boss-ism/pr-text-leakage` (`\b[TP]\d{2,}\b`). A PR cannot cite the
   work-item id that spawned it, and the check also trips on incidental
   text such as a quoted commit title that embeds a short id like
   `(T` + digits + `)`.

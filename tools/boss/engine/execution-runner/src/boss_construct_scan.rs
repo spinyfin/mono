@@ -14,14 +14,17 @@
 //! Word-boundary matching means a token like `T5Config` or a hex run that
 //! happens to contain `T5` mid-sequence does not match — only a standalone
 //! `T<digits>`/`P<digits>` run bounded by non-word characters counts.
+//! Single-digit tokens (`T0`, `T1`, `P5`) are also excluded: they are used
+//! as ordinary indexes (tableau trees, etc.) and real work-item ids are
+//! never one digit in practice.
 
 use std::sync::LazyLock;
 
 use regex::Regex;
 
-/// Matches a bare Boss work-item id: `T` or `P` followed by one or more
+/// Matches a bare Boss work-item id: `T` or `P` followed by two or more
 /// digits, bounded on both sides by non-word characters.
-static BOSS_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[TP]\d+\b").expect("boss id regex compiles"));
+static BOSS_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[TP]\d{2,}\b").expect("boss id regex compiles"));
 
 /// How many characters of context to include on each side of a match in the
 /// reported snippet.
@@ -236,7 +239,11 @@ mod tests {
     fn boss_ism_checks_yaml_patterns_all_compile_and_match_as_expected() {
         let checks_yaml = include_str!(env!("BOSS_CHECKS_YAML"));
         let cases: &[(&str, &str, &str)] = &[
-            ("boss-work-item-id", "see T339 for context", "T5Config is unrelated"),
+            (
+                "boss-work-item-id",
+                "see T339 for context",
+                "T0 T1 P5 and T5Config are unrelated",
+            ),
             (
                 "boss-work-item-id-floored",
                 "see T339 for context",
@@ -317,7 +324,7 @@ mod tests {
                      @@ -1,0 +1,3 @@\n\
                      +first line\n\
                      +second T15 line\n\
-                     +third P7 line\n";
+                     +third P17 line\n";
         let hits = scan_diff_added_lines(diff);
         let locations: Vec<&str> = hits.iter().map(|h| h.location.as_str()).collect();
         assert_eq!(locations, vec!["a.rs:2", "a.rs:3"]);
@@ -333,6 +340,41 @@ mod tests {
         let body_hits = scan_narrative_text("This reverses T339's earlier choice.", "PR description");
         assert_eq!(body_hits.len(), 1);
         assert_eq!(body_hits[0].id, "T339");
+    }
+
+    #[test]
+    fn single_digit_tokens_are_not_work_item_ids() {
+        for token in ["T0", "T1", "P5"] {
+            let hits = scan_narrative_text(&format!("tableau node {token} in the tree"), "PR description");
+            assert!(hits.is_empty(), "single-digit {token} must not match: {hits:?}");
+        }
+        let checks_yaml = include_str!(env!("BOSS_CHECKS_YAML"));
+        let pattern = extract_boss_work_item_id_pattern_from_checks_yaml(checks_yaml);
+        let re = Regex::new(&pattern).expect("boss-work-item-id pattern compiles");
+        for token in ["T0", "T1", "P5"] {
+            assert!(
+                !re.is_match(token),
+                "CHECKS.yaml boss-work-item-id must not match {token}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_or_more_digit_ids_still_match() {
+        for token in ["T12", "T445", "P485", "T9561"] {
+            let hits = scan_narrative_text(&format!("see {token} for context"), "PR description");
+            assert_eq!(hits.len(), 1, "expected one hit for {token}: {hits:?}");
+            assert_eq!(hits[0].id, token);
+        }
+        let checks_yaml = include_str!(env!("BOSS_CHECKS_YAML"));
+        let pattern = extract_boss_work_item_id_pattern_from_checks_yaml(checks_yaml);
+        let re = Regex::new(&pattern).expect("boss-work-item-id pattern compiles");
+        for token in ["T12", "T445", "P485", "T9561"] {
+            assert!(
+                re.is_match(&format!("see {token} for context")),
+                "CHECKS.yaml boss-work-item-id must still match {token}"
+            );
+        }
     }
 
     #[test]
