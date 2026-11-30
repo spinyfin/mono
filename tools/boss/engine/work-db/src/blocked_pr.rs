@@ -595,6 +595,7 @@ impl WorkDb {
             blocked_detail,
             ci_required_state,
             pr_mergeable_state,
+            conflict_resolution_deferred: self.open_conflict_deferral(work_item_id)?.is_some(),
             revisions,
             head_redispatches_used,
             ci,
