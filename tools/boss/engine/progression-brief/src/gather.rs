@@ -65,6 +65,10 @@ pub fn gather_progression_brief(db: &WorkDb, work_item_id: &str) -> Result<Progr
         questions.extend(db.list_operator_questions(id).context("load operator questions")?);
     }
     let declared_blocker = declared_blocker_from(db, &item, &failure_basis, &executions, &attentions, &questions)?;
+    let network = db
+        .progression_network_record(work_item_id)
+        .context("load network verification record")?
+        .filter(|record| record.active);
 
     // A revision never carries a PR: the PR, its poll snapshot and its CI state
     // live on the chain root.
@@ -133,6 +137,7 @@ pub fn gather_progression_brief(db: &WorkDb, work_item_id: &str) -> Result<Progr
         executions,
         churn_window_terminal_count,
         declared_blocker,
+        network,
         pr_url: pr_source.pr_url.clone(),
         pr_owner: pr_item.as_ref().map(|root| root.id.clone()),
         pr_mergeable: snapshot.as_ref().and_then(|row| row.mergeable.clone()),

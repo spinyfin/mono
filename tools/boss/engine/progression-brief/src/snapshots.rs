@@ -406,6 +406,62 @@ fn s7_declared_blocked_verbatim() {
 }
 
 #[test]
+fn a_network_failure_the_engine_could_not_verify_carries_its_record_and_the_refusals() {
+    let f = fixture();
+    let id = start_then_fail(
+        &f,
+        "Ran on a spoke",
+        WorkerFailureBasis::DeclaredBlocked,
+        "Failed to query remote execution capabilities: connection timed out after 30000 ms",
+    );
+    assert!(
+        !f.brief(&id).contains("## Network verification (2.10)"),
+        "an item with no network record has no such section"
+    );
+    let observation = boss_work_db::NetworkObservation::builder()
+        .work_item_id(&id)
+        .execution_id(first_execution(&f, &id))
+        .host_id("spoke-1")
+        .endpoint("grpc://hub.example.net:8980")
+        .failure_class("remote_execution")
+        .failure_excerpt("Failed to query remote execution capabilities: connection timed out after 30000 ms")
+        .evidence("Not probed: the work ran on host `spoke-1`.")
+        .now(1_000)
+        .build();
+    f.db.hold_for_network(&observation, boss_work_db::NetworkVerdict::Unverified)
+        .unwrap();
+
+    let text = f.brief(&id);
+
+    assert_shape(
+        "network unverified",
+        &text,
+        &[
+            "## Network verification (2.10)",
+            "do not classify it from the text",
+            "- verdict: unverified",
+            "- failure_class: remote_execution",
+            "- host: spoke-1",
+            "- endpoint: grpc://hub.example.net:8980",
+            "- automatic retries spent: 0",
+            "Not probed: the work ran on host `spoke-1`.",
+            "`precursor` and `revise` are refused",
+            "`redispatch` is refused",
+            "Network and infrastructure failures (connection timeouts",
+        ],
+    );
+    let section = text.find("## Network verification (2.10)").unwrap();
+    assert!(
+        text.find("## Declared blocker").unwrap() < section && section < text.find("## PR\n").unwrap(),
+        "the record sits beside the declared blocker it qualifies"
+    );
+
+    // Once the item has moved on, the record no longer describes its state.
+    f.db.settle_network_items(&std::collections::HashSet::new()).unwrap();
+    assert!(!f.brief(&id).contains("## Network verification (2.10)"));
+}
+
+#[test]
 fn s7_nudge_breaker_verbatim() {
     let f = fixture();
     let id = start_then_fail(

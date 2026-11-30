@@ -1085,6 +1085,10 @@ mod floor_tests {
                 Box::new(|c| super::super::progression_ladder::migrate(c).unwrap()),
             ),
             (
+                super::super::progression_network::MIGRATION_ID,
+                Box::new(|c| super::super::progression_network::migrate(c).unwrap()),
+            ),
+            (
                 "20261110_2300_prompt_confirmation",
                 Box::new(|c| {
                     c.execute_batch("ALTER TABLE work_runs ADD COLUMN prompt_confirmed INTEGER")

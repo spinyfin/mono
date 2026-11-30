@@ -84,6 +84,7 @@ members = [
   "tools/boss/engine/live-status-redact",
   "tools/boss/engine/metrics",
   "tools/boss/engine/metrics-registry",
+  "tools/boss/engine/network-verification",
   "tools/boss/engine/planner-validation",
   "tools/boss/engine/pr-review",
   "tools/boss/engine/pr-review-sources",

@@ -31,6 +31,8 @@ pub fn render_verb_catalogue(budget: &VerbBudget) -> String {
          - `done --outcome blocked --question …` — ask the owner. Required `--criterion`. For `--answer-type multiple-choice`, pass `--choices … --dispositions <resume|archive|park> …` (one disposition per choice, in order; the engine executes `archive` and `park` at answer time and rejects any disposition outside `resume|archive|park`). Never use `yes-no` to archive or park an item, and never offer an option whose action the engine cannot execute. A bare `blocked` without a question is refused. Ends the run as `asked`.\n\
          - `done --outcome delivered|no-changes-needed --summary …` — end the run as `progressed` or `no_action`. There is no PR to resolve. A run with no declaration fails as `no disposition`.\n\
          \n\
+         Network and infrastructure failures (connection timeouts, DNS failures, resets, remote-execution `UNAVAILABLE`, GitHub or model API unreachable): the engine verifies these against live conditions and retries, holds or surfaces them itself, once per host or endpoint. Never conclude an outage from error text, and never file a `precursor` or `revise` to diagnose or repair infrastructure. When the packet has a Network verification section, `precursor` and `revise` are refused, and `redispatch` is refused unless its verdict is `transient`.\n\
+         \n\
          Human-only (refused): park/unpark; archive or delete anything other than a chain revision; priority; dispatch pause/resume; merging; stopping or reaping workers; releasing leases; answering operator questions; editing other items' docs; changing effort, model, driver or reasoning; anything outside the neighbourhood.\n\
          \n\
          {}\n",
@@ -78,6 +80,17 @@ mod tests {
             !line.contains("--brief"),
             "followup-task takes --description, not --brief: {line}"
         );
+    }
+
+    #[test]
+    fn the_catalogue_forbids_repair_work_for_a_network_failure() {
+        let catalogue = render_verb_catalogue(&budget());
+        let line = catalogue
+            .lines()
+            .find(|line| line.starts_with("Network and infrastructure failures"))
+            .expect("catalogue states the network-failure policy");
+        assert!(line.contains("Never conclude an outage from error text"), "{line}");
+        assert!(line.contains("never file a `precursor` or `revise`"), "{line}");
     }
 
     #[test]

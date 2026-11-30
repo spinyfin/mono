@@ -1063,6 +1063,17 @@ impl WorkDb {
     /// (for example its repository cannot be resolved) is skipped and reported;
     /// it does not stop the rest.
     pub fn mint_progression_executions(&self) -> Result<ProgressionMint> {
+        self.mint_cleared_progression_executions(None)
+    }
+
+    /// [`Self::mint_progression_executions`] restricted to the candidates in
+    /// `cleared`, when one is given. The sweep's network gate
+    /// (`progression_network`) examines every candidate before a pass mints,
+    /// and clears the ones an agent may be spent on; a candidate it is holding
+    /// for a network or infrastructure failure, has just restarted, or has not
+    /// examined yet (it became a candidate after the gate read the list) is
+    /// neither minted a run nor put to the ladder in this pass.
+    pub fn mint_cleared_progression_executions(&self, cleared: Option<&HashSet<String>>) -> Result<ProgressionMint> {
         let mut conn = self.connect()?;
         let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut pending = PendingEvents::new();
@@ -1078,7 +1089,9 @@ impl WorkDb {
                  ORDER BY c.stuck_since ASC, c.work_item_id ASC",
             )?;
             let rows = stmt.query_map([], |row| Ok((read_candidate(row)?, row.get::<_, String>(4)?)))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
+            let mut candidates = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            candidates.retain(|(candidate, _)| cleared.is_none_or(|cleared| cleared.contains(&candidate.work_item_id)));
+            candidates
         };
         let mut mint = ProgressionMint {
             retracted: retraction.retracted,

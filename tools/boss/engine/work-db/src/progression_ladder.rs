@@ -14,6 +14,7 @@
 //! | `worker_failed_cap` | the item is `blocked: worker_failed` and two `progressed` runs in the episode were spent on `S7_worker_failed`, **whatever the fingerprint was**: every failed redispatch yields a new terminal execution id, so the fingerprint alone never trips |
 //! | `no_action_streak` | the last three runs all judged `no_action` at the current fingerprint; one `no_action` files nothing and only earns the longer cooldown |
 //! | `infrastructure_failure` | the last two runs ended `failed \| orphaned \| abandoned`; the candidate view has already stopped nominating the item. A run that failed to launch, or that died because the host could not reach the API, is not one of them (see "Failed launches") |
+//! | `network_retry_budget` | work on the item kept failing with a network or infrastructure error that the engine verified as passed each time, and the retries that verification allows are spent (`progression_network`). Filed by that module, not by the pass: no progression run is involved, and the question's details are the probe evidence |
 //!
 //! ## The episode
 //!
@@ -134,6 +135,9 @@ pub enum LadderReason {
     WorkerFailedCap,
     NoActionStreak,
     InfrastructureFailure,
+    /// The retries a verified-transient network failure is allowed are spent
+    /// (`progression_network`).
+    NetworkRetryBudget,
 }
 
 impl LadderReason {
@@ -143,6 +147,7 @@ impl LadderReason {
             Self::WorkerFailedCap => "worker_failed_cap",
             Self::NoActionStreak => "no_action_streak",
             Self::InfrastructureFailure => "infrastructure_failure",
+            Self::NetworkRetryBudget => "network_retry_budget",
         }
     }
 
@@ -163,6 +168,24 @@ impl LadderReason {
             Self::InfrastructureFailure => {
                 "Boss's progression agent crashed or timed out twice in a row while looking at this item, so Boss \
                  has stopped trying on its own."
+            }
+            Self::NetworkRetryBudget => {
+                "Work on this item keeps failing with a network or infrastructure error. Each time, Boss checked \
+                 from the machine the work ran on, found the failure had passed, and restarted the work; it has \
+                 now used every retry it allows itself, so restarting again would be retrying blind."
+            }
+        }
+    }
+
+    fn recommendation(self) -> &'static str {
+        match self {
+            Self::LadderExhausted | Self::WorkerFailedCap | Self::NoActionStreak | Self::InfrastructureFailure => {
+                "I recommend Park it because Boss's own attempts have not moved this item, so whether it is still \
+                 wanted is yours to say."
+            }
+            Self::NetworkRetryBudget => {
+                "I recommend Keep trying because every check found the service answering, so the failures point at \
+                 an unsteady connection rather than at this item; choose it once the connection has settled."
             }
         }
     }
@@ -795,28 +818,31 @@ fn run_lines(runs: &[LadderRun]) -> String {
     lines.join("\n")
 }
 
-fn explanation(reason: LadderReason, task: &Task, runs: &[LadderRun]) -> String {
+fn explanation(reason: LadderReason, task: &Task, runs: &[LadderRun], details: Option<&str>) -> String {
     let counted = if reason == LadderReason::InfrastructureFailure {
         "The two runs that failed"
     } else {
         "Every progression run on this item since it last made progress"
+    };
+    let details = match details {
+        Some(details) => details.to_owned(),
+        None => format!("{counted}:\n{}", run_lines(runs)),
     };
     format!(
         "Context:\n{context} The item is `{name}`, stuck as `{state}`.\n\
          Park it: hides the item from the board and stops all automatic upkeep for it until you un-park it, when Boss \
          re-checks it before any work resumes. Archive it: closes the item for good. Keep trying: Boss's progression \
          agents get a fresh set of attempts, and nothing is asked of you again unless they run out again.\n\
-         Recommendation:\nI recommend Park it because Boss's own attempts have not moved this item, so whether it is \
-         still wanted is yours to say.\n\
-         Details:\n{counted}:\n{runs}",
+         Recommendation:\n{recommendation}\n\
+         Details:\n{details}",
         context = reason.context(),
+        recommendation = reason.recommendation(),
         name = task.name,
         state = task
             .blocked_reason
             .as_deref()
             .or(task.dispatch_failed_reason.as_deref())
             .map_or_else(|| task.status.to_string(), str::to_owned),
-        runs = run_lines(runs),
     )
 }
 
@@ -828,6 +854,20 @@ pub(crate) fn file_question(
     pending: &mut PendingEvents,
     item_id: &str,
     reason: LadderReason,
+) -> Result<LadderQuestion> {
+    file_question_with_details(conn, pending, item_id, reason, None)
+}
+
+/// [`file_question`] with the question's `Details:` supplied by the caller
+/// instead of listing the item's progression runs. An item escalated without
+/// any progression run (a verified network failure that kept recurring) has
+/// its question hung off its latest execution of any kind.
+pub(crate) fn file_question_with_details(
+    conn: &Connection,
+    pending: &mut PendingEvents,
+    item_id: &str,
+    reason: LadderReason,
+    details: Option<&str>,
 ) -> Result<LadderQuestion> {
     let task = query_task(conn, item_id)?.with_context(|| format!("no such work item {item_id}"))?;
     anyhow::ensure!(
@@ -853,9 +893,9 @@ pub(crate) fn file_question(
     }
     let execution_id: String = conn
         .query_row(
-            "SELECT id FROM work_executions WHERE work_item_id = ?1 AND kind = 'progression'
-             ORDER BY created_at DESC, id DESC LIMIT 1",
-            [item_id],
+            "SELECT id FROM work_executions WHERE work_item_id = ?1 AND (kind = 'progression' OR ?2)
+             ORDER BY (kind = 'progression') DESC, created_at DESC, id DESC LIMIT 1",
+            params![item_id, details.is_some()],
             |row| row.get(0),
         )
         .optional()?
@@ -867,7 +907,7 @@ pub(crate) fn file_question(
             boss_protocol::OperatorChoiceOption::archive(ARCHIVE_IT),
             boss_protocol::OperatorChoiceOption::resume(KEEP_TRYING),
         ]),
-        explanation: explanation(reason, &task, &runs),
+        explanation: explanation(reason, &task, &runs, details),
     };
     question
         .answer_type
@@ -993,6 +1033,10 @@ pub(crate) fn answer_in_tx(
                  WHERE work_item_id = ?1",
                 params![task.id, now],
             )?;
+            // "Keep trying" also hands back the retries a verified-transient
+            // network failure had spent, or the item would be asked about
+            // again on the next pass without a single further attempt.
+            crate::progression_network::reset_retries(tx, &task.id)?;
             restore_prior(tx, &task.id, prior.as_ref(), true, attribution)?;
         }
         boss_protocol::ChoiceDisposition::Park => {

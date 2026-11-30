@@ -159,6 +159,18 @@ pub(super) fn build_engine_health_report(server_state: &Arc<ServerState>) -> bos
         ));
     }
 
+    // Network and infrastructure failures the progression sweep verified and
+    // is holding stuck items behind: one entry per degraded host and one per
+    // unreachable endpoint, however many items each holds. The sweep's
+    // network gate raises and clears them in the database, so they are read
+    // there and survive an engine restart.
+    match server_state.work_db.progression_network_signals() {
+        Ok(signals) => issues.extend(signals.iter().map(|signal| {
+            boss_engine_runtime::progression_network_gate::network_signal_health_issue(signal, streak_now)
+        })),
+        Err(error) => tracing::warn!(?error, "engine health: could not read the progression network signals"),
+    }
+
     // Merge detection running out of time. Without this entry a card whose
     // PR has merged just sits in Review, and nothing says why.
     if let Some(stall) = server_state.merge_detection_stall.borrow().as_ref() {

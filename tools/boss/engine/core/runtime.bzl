@@ -168,6 +168,7 @@ def runtime_libraries():
             "//tools/boss/engine/live-status-redact",
             "//tools/boss/engine/merge-poller",
             "//tools/boss/engine/metrics",
+            "//tools/boss/engine/network-verification",
             "//tools/boss/engine/offsite-backup",
             "//tools/boss/engine/planner-validation",
             "//tools/boss/engine/pr-review",

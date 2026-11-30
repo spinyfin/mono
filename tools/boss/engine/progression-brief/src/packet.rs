@@ -3,7 +3,9 @@
 use boss_protocol::{
     CiRemediation, ConflictResolution, DependencyEdge, OperatorQuestionRecord, Task, WorkAttentionItem,
 };
-use boss_work_db::{ExecutionDiagnosis, ProductPrCiSnapshot, ProgressionCreateBudget, ReviewVerdict, StatusAuditRow};
+use boss_work_db::{
+    ExecutionDiagnosis, NetworkItemRecord, ProductPrCiSnapshot, ProgressionCreateBudget, ReviewVerdict, StatusAuditRow,
+};
 
 /// One neighbour on a dependency edge, with any live execution the packet names.
 #[derive(Debug, Clone)]
@@ -65,6 +67,11 @@ pub struct ProgressionBriefPacket {
     pub executions: Vec<ExecutionDiagnosis>,
     pub churn_window_terminal_count: i64,
     pub declared_blocker: Option<DeclaredBlocker>,
+    /// The engine's network verification of the item's current failure, when
+    /// that failure is a network or infrastructure error (design 2.10). An
+    /// item reaches an agent in this state only when the engine could neither
+    /// probe for it nor restart it.
+    pub network: Option<NetworkItemRecord>,
     pub pr_url: Option<String>,
     /// Set when the PR belongs to the revision chain's root rather than the
     /// stuck item itself: the root's id.

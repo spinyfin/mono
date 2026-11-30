@@ -57,6 +57,24 @@
 //! for failed launches before they stopped being counted, so those items are
 //! nominated again without the owner answering each one.
 //!
+//! ## Network and infrastructure failures
+//!
+//! Before a pass mints, the network gate (`progression_network_gate`, design
+//! 2.10) examines every candidate. An item whose work failed with a network
+//! or infrastructure error is not given an agent to guess at it: the gate
+//! probes live conditions from this host and restarts the item (the failure
+//! has passed), or holds it behind one host-level or one per-endpoint signal
+//! (it has not), or asks the owner (its retries are spent). The mint is
+//! restricted to the candidates the gate cleared. If the gate cannot read
+//! the candidates, the pass mints nothing rather than minting unexamined.
+//!
+//! The signals are durable state in the database, raised and cleared by the
+//! gate, and the engine health report reads them there. The health
+//! broadcaster pushes a fresh report whenever this loop sends on the launch
+//! backoff channel, so a pass whose signals changed sends on it even when the
+//! backoff itself did not: that is what brings a new or cleared signal to
+//! the banner at once instead of at the next poll.
+//!
 //! ## Gating
 //!
 //! The `progression_agents` feature flag (default off) is re-checked on every
@@ -66,12 +84,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use boss_engine_network_verification::{Prober, SystemProber};
 use boss_engine_storage_values::progression::{
     METADATA_KEY_SWEEP_INTERVAL_SECS, PROGRESSION_AGENTS_FLAG, ProgressionSettings,
 };
 use boss_protocol::EngineHealthIssue;
 
-use crate::work::{ProgressionLaunchBackoff, WorkDb};
+use crate::progression_network_gate::NetworkGate;
+use crate::work::{NetworkSignal, ProgressionLaunchBackoff, WorkDb};
 
 /// Where the sweep publishes progression's launch backoff for the engine
 /// health report: `Some` while stuck items are waiting out the backoff a
@@ -143,26 +163,50 @@ pub fn launch_backoff_health_issue(backoff: &ProgressionLaunchBackoff, now_epoch
 }
 
 /// Counters from one sweep pass.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq, bon::Builder)]
 pub struct ProgressionSweepOutcome {
     /// Executions minted: one per candidate the view named.
+    #[builder(default)]
     pub minted: usize,
     /// Candidates the mint failed for; logged, and retried on the next pass.
+    #[builder(default)]
     pub failed: usize,
     /// Items the escalation ladder asked the owner about instead of minting a
     /// run for.
+    #[builder(default)]
     pub asked: usize,
     /// Items whose infrastructure-failure question the engine withdrew because
     /// the runs it counted never launched.
+    #[builder(default)]
     pub retracted: usize,
     /// Progression's launch backoff after this pass, if any item is waiting on
     /// one.
     pub launch_backoff: Option<ProgressionLaunchBackoff>,
+    /// Items the network gate restarted after verifying that the network or
+    /// infrastructure failure that stopped them has passed.
+    #[builder(default)]
+    pub network_retried: usize,
+    /// Items the network gate is holding: behind a degraded host, an
+    /// unreachable endpoint, or a retry backoff.
+    #[builder(default)]
+    pub network_held: usize,
+    /// Items whose network retries are spent and whose owner the gate asked.
+    #[builder(default)]
+    pub network_asked: usize,
+    /// The network signals raised after this pass: one per degraded host, one
+    /// per unreachable endpoint.
+    #[builder(default)]
+    pub network_signals: Vec<NetworkSignal>,
 }
 
 impl crate::sweep_loop::SweepOutcome for ProgressionSweepOutcome {
     fn has_activity(&self) -> bool {
-        self.minted > 0 || self.failed > 0 || self.asked > 0 || self.retracted > 0
+        self.minted > 0
+            || self.failed > 0
+            || self.asked > 0
+            || self.retracted > 0
+            || self.network_retried > 0
+            || self.network_asked > 0
     }
 
     fn log(&self) {
@@ -171,6 +215,10 @@ impl crate::sweep_loop::SweepOutcome for ProgressionSweepOutcome {
             failed = self.failed,
             asked = self.asked,
             retracted = self.retracted,
+            network_retried = self.network_retried,
+            network_held = self.network_held,
+            network_asked = self.network_asked,
+            network_signals = self.network_signals.len(),
             "progression sweep: pass complete",
         );
     }
@@ -192,6 +240,27 @@ pub fn spawn_loop(
     feature_flags: Arc<crate::feature_flags::FeatureFlagsStore>,
     launch_backoff: Arc<LaunchBackoffSignal>,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_loop_with_gate(
+        work_db,
+        settings,
+        kick_fn,
+        feature_flags,
+        launch_backoff,
+        Arc::new(NetworkGate::<SystemProber>::system()),
+    )
+}
+
+/// [`spawn_loop`] with the network gate supplied, so a test can run the loop
+/// against probes it controls.
+pub fn spawn_loop_with_gate<P: Prober + 'static>(
+    work_db: Arc<WorkDb>,
+    settings: ProgressionSettings,
+    kick_fn: Arc<dyn Fn() + Send + Sync>,
+    feature_flags: Arc<crate::feature_flags::FeatureFlagsStore>,
+    launch_backoff: Arc<LaunchBackoffSignal>,
+    gate: Arc<NetworkGate<P>>,
+) -> tokio::task::JoinHandle<()> {
+    let raised_signals = Arc::new(std::sync::Mutex::new(Vec::<NetworkSignal>::new()));
     let initialized = false;
     let cadence_db = work_db.clone();
     let initialized = Arc::new(std::sync::atomic::AtomicBool::new(initialized));
@@ -202,6 +271,8 @@ pub fn spawn_loop(
             let kick_fn = kick_fn.clone();
             let initialized = initialized.clone();
             let launch_backoff = launch_backoff.clone();
+            let gate = gate.clone();
+            let raised_signals = raised_signals.clone();
             async move {
                 use std::sync::atomic::Ordering;
                 if !initialized.load(Ordering::Relaxed) {
@@ -230,13 +301,24 @@ pub fn spawn_loop(
                 }
                 let outcome =
                     if initialized.load(Ordering::Relaxed) && feature_flags.is_enabled(PROGRESSION_AGENTS_FLAG) {
-                        run_one_pass(work_db.clone()).await
+                        run_gated_pass(work_db.clone(), &gate).await
                     } else {
+                        // Nothing is verified or retried while progression is
+                        // off, so nothing may stay held or raised either.
+                        gate.stand_down(&work_db).await;
                         ProgressionSweepOutcome::default()
                     };
-                if outcome.minted > 0 {
+                if outcome.minted > 0 || outcome.network_retried > 0 {
                     kick_fn();
                 }
+                let network_changed = {
+                    let mut raised = raised_signals.lock().expect("network signal lock poisoned");
+                    let changed = *raised != outcome.network_signals;
+                    if changed {
+                        raised.clone_from(&outcome.network_signals);
+                    }
+                    changed
+                };
                 let changed = launch_backoff.send_if_modified(|published| {
                     let changed = *published != outcome.launch_backoff;
                     if changed {
@@ -244,6 +326,22 @@ pub fn spawn_loop(
                     }
                     changed
                 });
+                if network_changed {
+                    for signal in &outcome.network_signals {
+                        tracing::warn!(
+                            kind = ?signal.kind,
+                            host_id = %signal.host_id,
+                            endpoint = %signal.endpoint,
+                            waiting_items = signal.waiting_items,
+                            "progression sweep: network signal raised; the items behind it are held",
+                        );
+                    }
+                    // The health report reads the signals from the database;
+                    // a send here is what makes the broadcaster push it now.
+                    if !changed {
+                        launch_backoff.send_modify(|_| {});
+                    }
+                }
                 if let Some(backoff) = &outcome.launch_backoff {
                     if changed {
                         tracing::warn!(
@@ -286,11 +384,12 @@ pub fn spawn_loop(
     )
 }
 
-/// Run one pass: mint a `progression` execution for each current candidate,
-/// oldest stuck first. The work is database-bound (the view is a join over the
-/// task graph), so it runs off the async runtime's threads.
+/// Run one pass without the network gate: mint a `progression` execution for
+/// each current candidate, oldest stuck first. The work is database-bound (the
+/// view is a join over the task graph), so it runs off the async runtime's
+/// threads. The loop runs [`run_gated_pass`]; this is the mint on its own.
 pub async fn run_one_pass(work_db: Arc<WorkDb>) -> ProgressionSweepOutcome {
-    match tokio::task::spawn_blocking(move || run_one_pass_blocking(&work_db)).await {
+    match tokio::task::spawn_blocking(move || run_one_pass_blocking(&work_db, None)).await {
         Ok(outcome) => outcome,
         Err(error) => {
             tracing::warn!(?error, "progression sweep: pass task failed");
@@ -299,9 +398,44 @@ pub async fn run_one_pass(work_db: Arc<WorkDb>) -> ProgressionSweepOutcome {
     }
 }
 
-fn run_one_pass_blocking(work_db: &WorkDb) -> ProgressionSweepOutcome {
+/// Run one pass behind the network gate: the gate first, then the mint,
+/// restricted to the candidates the gate cleared. A gate that cannot read the
+/// candidates ends the pass with nothing minted: an unexamined candidate must
+/// not reach an agent, and the next pass tries again.
+pub async fn run_gated_pass<P: Prober>(work_db: Arc<WorkDb>, gate: &NetworkGate<P>) -> ProgressionSweepOutcome {
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let gated = match gate.run(&work_db, now).await {
+        Ok(gated) => gated,
+        Err(error) => {
+            tracing::warn!(
+                ?error,
+                "progression sweep: the network gate could not examine the candidates; skipping pass"
+            );
+            return ProgressionSweepOutcome::default();
+        }
+    };
+    let cleared = gated.cleared;
+    let mut outcome = match tokio::task::spawn_blocking(move || run_one_pass_blocking(&work_db, Some(&cleared))).await {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            tracing::warn!(?error, "progression sweep: pass task failed");
+            ProgressionSweepOutcome::default()
+        }
+    };
+    outcome.network_retried = gated.retried;
+    outcome.network_held = gated.held;
+    outcome.network_asked = gated.asked;
+    outcome.failed += gated.failed;
+    outcome.network_signals = gated.signals;
+    outcome
+}
+
+fn run_one_pass_blocking(
+    work_db: &WorkDb,
+    cleared: Option<&std::collections::HashSet<String>>,
+) -> ProgressionSweepOutcome {
     let mut outcome = ProgressionSweepOutcome::default();
-    let mint = match work_db.mint_progression_executions() {
+    let mint = match work_db.mint_cleared_progression_executions(cleared) {
         Ok(mint) => mint,
         Err(error) => {
             tracing::warn!(

@@ -947,6 +947,7 @@ mod progression_candidates;
 mod progression_done;
 mod progression_events;
 mod progression_ladder;
+mod progression_network;
 mod progression_scope;
 mod progression_verbs;
 mod project_postmortem;
@@ -1119,6 +1120,10 @@ pub use progression_candidates::{ProgressionCandidate, ProgressionClauses, Progr
 pub use progression_ladder::{
     ARCHIVE_IT, KEEP_TRYING, LADDER_ATTEMPT_CAP, LadderQuestion, LadderReason, LadderRun, LadderState,
     NO_ACTION_STREAK_CAP, PARK_IT, QUESTION_TEXT, compute_stuck_fingerprint,
+};
+pub use progression_network::{
+    CREATED_VIA_NETWORK_RETRY, NetworkCandidate, NetworkFailureEvidence, NetworkItemRecord, NetworkObservation,
+    NetworkRetryOutcome, NetworkSignal, NetworkSignalKind, NetworkVerdict, StoredNetworkProbe,
 };
 pub use progression_verbs::ProgressionVerbRefusal;
 pub use proposal_apply::*;
