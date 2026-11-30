@@ -538,6 +538,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: parking::migrate_membership,
         },
         Migration {
+            id: "20261130_1958_post_start_streak_state".into(),
+            legacy_version: None,
+            apply: crate::post_start_streak::migrate,
+        },
+        Migration {
             id: project_postmortem::TASK_CHANGED_TRIGGER_MIGRATION_ID.into(),
             legacy_version: None,
             apply: project_postmortem::migrate_task_changed_trigger_project_index,

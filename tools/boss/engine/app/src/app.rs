@@ -223,7 +223,9 @@ use handler_helpers::active_chore_run_id;
 use handler_helpers::active_to_todo_execution;
 use handler_helpers::build_chore_update_message;
 use handler_helpers::build_effort_audit_report;
+#[cfg(test)]
 use handler_helpers::build_engine_health_report;
+use handler_helpers::build_engine_health_report_with_post_start;
 use handler_helpers::build_live_status_debug_report;
 use handler_helpers::duplicate_or_work_error;
 use handler_helpers::handle_create_many;

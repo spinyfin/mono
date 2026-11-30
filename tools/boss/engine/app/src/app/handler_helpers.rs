@@ -129,7 +129,16 @@ pub(super) fn persist_live_status_disabled_slots(work_db: &WorkDb, slot_ids: &[u
 /// the shape is the list-of-issues form the chore brief asked for so
 /// subsequent missing-config surfaces (engine socket, cube binary,
 /// etc.) can be added without bumping the wire format.
+#[cfg(test)]
 pub(super) fn build_engine_health_report(server_state: &Arc<ServerState>) -> boss_protocol::EngineHealthReport {
+    let post_start = server_state.work_db.active_post_start_failure_streaks().unwrap();
+    build_engine_health_report_with_post_start(server_state, &post_start)
+}
+
+pub(super) fn build_engine_health_report_with_post_start(
+    server_state: &Arc<ServerState>,
+    post_start: &[boss_protocol::SpawnFailureStreak],
+) -> boss_protocol::EngineHealthReport {
     use boss_protocol::{EngineHealthIssue, EngineHealthReport};
 
     let anthropic_api_key_present = server_state.anthropic_api_key.is_some();
@@ -144,15 +153,7 @@ pub(super) fn build_engine_health_report(server_state: &Arc<ServerState>) -> bos
     // engine renders the text; the app shows it verbatim. See
     // [`boss_engine_runtime::pre_start_streak`].
     let mut spawn_failure_streaks = server_state.execution_coordinator.pre_start_streaks().active_alerts();
-    match server_state.work_db.active_post_start_failure_streaks() {
-        Ok(post_start) => spawn_failure_streaks.extend(post_start),
-        Err(error) => {
-            tracing::warn!(
-                ?error,
-                "failed to read post-start driver failure streaks for health report"
-            );
-        }
-    }
+    spawn_failure_streaks.extend_from_slice(post_start);
     spawn_failure_streaks.sort_by(|a, b| {
         (a.driver.as_str(), a.worker_kind.as_str(), a.phase).cmp(&(b.driver.as_str(), b.worker_kind.as_str(), b.phase))
     });

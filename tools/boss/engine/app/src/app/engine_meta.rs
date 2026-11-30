@@ -235,7 +235,21 @@ pub(super) async fn handle_get_engine_health(ctx: Dispatch, req: FrontendRequest
         unreachable!()
     };
     {
-        let report = build_engine_health_report(&server_state);
+        let post_start = match server_state.read_post_start_streaks().await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                tracing::warn!(?error, "failed to read post-start streaks for health request");
+                send_response(
+                    &sink,
+                    &request_id,
+                    FrontendEvent::Error {
+                        message: "Could not read engine health".into(),
+                    },
+                );
+                return;
+            }
+        };
+        let report = build_engine_health_report_with_post_start(&server_state, &post_start);
         send_response(&sink, &request_id, FrontendEvent::EngineHealthResult { report });
     }
 }

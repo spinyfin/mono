@@ -86,6 +86,7 @@ impl WorkDb {
         let known = registry::all();
         migrations::apply(&tx, &known, version)?;
         super::work_dependencies::cycle::rebuild_members(&tx)?;
+        super::post_start_streak::refresh_triggers(&tx)?;
         // Required runtime data, not a historical migration. Capability
         // discovery remains outside DB startup (no processes or network).
         super::host_storage::ensure_local_host(&tx)?;

@@ -266,7 +266,26 @@ impl ServerState {
     /// etc.) so subscribed frontends update the health banner without polling
     /// or restarting.
     pub async fn broadcast_engine_health(self: &Arc<Self>) {
-        let report = build_engine_health_report(self);
+        let post_start = match self.read_post_start_streaks().await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                tracing::warn!(?error, "failed to read post-start streaks for health broadcast");
+                return;
+            }
+        };
+        self.broadcast_engine_health_with_post_start(&post_start).await;
+    }
+
+    pub(super) async fn read_post_start_streaks(&self) -> anyhow::Result<Vec<boss_protocol::SpawnFailureStreak>> {
+        let db = Arc::clone(&self.work_db);
+        tokio::task::spawn_blocking(move || db.active_post_start_failure_streaks()).await?
+    }
+
+    async fn broadcast_engine_health_with_post_start(
+        self: &Arc<Self>,
+        post_start: &[boss_protocol::SpawnFailureStreak],
+    ) {
+        let report = build_engine_health_report_with_post_start(self, post_start);
         let envelope = FrontendEventEnvelope::push(FrontendEvent::EngineHealthResult { report });
         self.topic_broker.publish(TOPIC_ENGINE_HEALTH, envelope).await;
     }
@@ -363,8 +382,16 @@ impl ServerState {
                 let mut terminal_events = state.event_bus.subscribe(boss_event_bus::TopicFilter::kind(
                     boss_event_bus::EventKind::ExecutionTerminal,
                 ));
-                let mut last_post_start = state.work_db.active_post_start_failure_streaks().unwrap_or_default();
-                state.broadcast_engine_health().await;
+                let mut last_post_start = loop {
+                    match state.read_post_start_streaks().await {
+                        Ok(snapshot) => break snapshot,
+                        Err(error) => {
+                            tracing::warn!(?error, "failed to initialize post-start streak broadcaster; retrying");
+                            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        }
+                    }
+                };
+                state.broadcast_engine_health_with_post_start(&last_post_start).await;
                 drop(state);
                 loop {
                     tokio::select! {
@@ -407,8 +434,8 @@ impl ServerState {
                                     "post-start failure streak changed — broadcasting engine health to \
                                      subscribed frontends",
                                 );
+                                state.broadcast_engine_health_with_post_start(&current).await;
                                 last_post_start = current;
-                                state.broadcast_engine_health().await;
                             }
                         }
                     }

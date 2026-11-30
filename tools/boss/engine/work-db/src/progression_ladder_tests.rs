@@ -167,7 +167,8 @@ impl Fx {
     fn fail_to_launch(&self, run: &str) {
         self.sql(&format!(
             "UPDATE work_executions
-             SET pre_start_failure_count = 1, last_error = '{LAUNCH_ERROR}' WHERE id = '{run}'"
+             SET pre_start_failure_count = 1, started_at = NULL, launch_failed = 1,
+                 last_error = '{LAUNCH_ERROR}' WHERE id = '{run}'"
         ));
     }
 
@@ -904,10 +905,7 @@ fn a_question_filed_for_failed_launches_is_withdrawn_and_the_item_runs_again() {
         .find(|record| record.question.id == question.question.id)
         .unwrap();
     assert_eq!(withdrawn.status, OperatorQuestionStatus::Withdrawn);
-    assert_eq!(
-        withdrawn.withdrawn_reason.as_deref(),
-        Some(WITHDRAWN_LAUNCH_FAILURES_NOT_COUNTED)
-    );
+    assert_eq!(withdrawn.withdrawn_reason.as_deref(), Some(WITHDRAWN_NON_ITEM_FAILURES));
     let task = fx.task(&id);
     assert_eq!(
         (

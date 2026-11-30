@@ -1,0 +1,162 @@
+//! Incremental success-delimited streak islands.
+//!
+//! Terminal events receive a monotonic SQLite sequence in the same transaction
+//! as the status transition. Recurring reads visit current pairs or seek one
+//! execution's island; they never sort execution history. Corrections to failure
+//! classification update membership without changing terminal order.
+
+use super::*;
+use boss_engine_storage_values::driver_failure_streak::worker_kind_label_sql;
+
+pub(crate) fn migrate(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE post_start_islands (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             driver TEXT NOT NULL, worker_kind TEXT NOT NULL,
+             failures INTEGER NOT NULL DEFAULT 0, recent_items INTEGER NOT NULL DEFAULT 0,
+             distinct_items INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE TABLE post_start_items (
+             island INTEGER NOT NULL REFERENCES post_start_islands(id),
+             work_item_id TEXT NOT NULL, failures INTEGER NOT NULL,
+             PRIMARY KEY(island, work_item_id)
+         );
+         CREATE TABLE post_start_pairs (
+             driver TEXT NOT NULL, worker_kind TEXT NOT NULL,
+             island INTEGER NOT NULL REFERENCES post_start_islands(id),
+             PRIMARY KEY(driver, worker_kind)
+         );
+         CREATE TABLE post_start_terminals (
+             sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+             execution_id TEXT NOT NULL UNIQUE REFERENCES work_executions(id) ON DELETE CASCADE,
+             island INTEGER REFERENCES post_start_islands(id)
+         );
+         CREATE TABLE post_start_members (
+             execution_id TEXT PRIMARY KEY REFERENCES work_executions(id) ON DELETE CASCADE,
+             sequence INTEGER NOT NULL UNIQUE,
+             island INTEGER NOT NULL REFERENCES post_start_islands(id),
+             work_item_id TEXT NOT NULL, finish_epoch INTEGER NOT NULL
+         );
+         CREATE INDEX post_start_members_island ON post_start_members(island, sequence);",
+    )?;
+    refresh_triggers(conn)?;
+    // One-time upgrade replay. Older rows have only second-resolution finish
+    // times; new transitions use the sequence above, including same-second ones.
+    conn.execute_batch(
+        "INSERT INTO post_start_terminals(execution_id)
+         SELECT id FROM work_executions
+         WHERE status IN ('completed', 'failed', 'orphaned', 'abandoned')
+         ORDER BY COALESCE(CAST(finished_at AS INTEGER), CAST(created_at AS INTEGER)), rowid;",
+    )?;
+    Ok(())
+}
+
+/// Refresh generated worker-kind cases on upgrade, including newly added
+/// execution kinds, without replaying or scanning terminal history.
+pub(crate) fn refresh_triggers(conn: &Connection) -> Result<()> {
+    let qualifying = qualifying_post_start_where_sql("x");
+    // Keep an island position for unreachable failures too, so later error
+    // corrections can change membership without inventing a new finish order.
+    let eligible = qualifying.replace(&format!("AND NOT ({})", environment_failed_sql("x")), "");
+    let worker = worker_kind_label_sql("x.kind");
+    for trigger in [
+        "post_start_member_insert",
+        "post_start_member_delete",
+        "post_start_terminal_insert",
+        "post_start_execution_insert",
+        "post_start_execution_terminal",
+        "post_start_execution_classification",
+        "post_start_run_insert",
+        "post_start_run_update",
+    ] {
+        conn.execute_batch(&format!("DROP TRIGGER IF EXISTS {trigger}"))?;
+    }
+
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER post_start_member_insert AFTER INSERT ON post_start_members BEGIN
+             INSERT INTO post_start_items(island, work_item_id, failures)
+             VALUES (NEW.island, NEW.work_item_id, 1)
+             ON CONFLICT(island, work_item_id) DO UPDATE SET failures = failures + 1;
+             UPDATE post_start_islands SET failures = failures + 1,
+                 distinct_items = distinct_items + (
+                     SELECT failures = 1 FROM post_start_items
+                     WHERE island = NEW.island AND work_item_id = NEW.work_item_id),
+                 recent_items = (SELECT COUNT(DISTINCT work_item_id) FROM (
+                     SELECT work_item_id FROM post_start_members WHERE island = NEW.island
+                     ORDER BY sequence DESC LIMIT {POST_START_FAILURE_STREAK_THRESHOLD}))
+             WHERE id = NEW.island;
+         END;
+         CREATE TRIGGER post_start_member_delete AFTER DELETE ON post_start_members BEGIN
+             UPDATE post_start_islands SET failures = failures - 1,
+                 distinct_items = distinct_items - (
+                     SELECT failures = 1 FROM post_start_items
+                     WHERE island = OLD.island AND work_item_id = OLD.work_item_id),
+                 recent_items = (SELECT COUNT(DISTINCT work_item_id) FROM (
+                     SELECT work_item_id FROM post_start_members WHERE island = OLD.island
+                     ORDER BY sequence DESC LIMIT {POST_START_FAILURE_STREAK_THRESHOLD}))
+             WHERE id = OLD.island;
+             UPDATE post_start_items SET failures = failures - 1
+             WHERE island = OLD.island AND work_item_id = OLD.work_item_id;
+             DELETE FROM post_start_items WHERE island = OLD.island
+                 AND work_item_id = OLD.work_item_id AND failures = 0;
+         END;
+         CREATE TRIGGER post_start_terminal_insert AFTER INSERT ON post_start_terminals BEGIN
+             INSERT INTO post_start_islands(driver, worker_kind)
+             SELECT TRIM(x.driver), {worker} FROM work_executions x
+             WHERE x.id = NEW.execution_id AND {eligible} AND x.status <> 'completed'
+               AND NOT EXISTS (SELECT 1 FROM post_start_pairs p
+                               WHERE p.driver = TRIM(x.driver) AND p.worker_kind = {worker});
+             INSERT OR IGNORE INTO post_start_pairs(driver, worker_kind, island)
+             SELECT TRIM(x.driver), {worker}, last_insert_rowid() FROM work_executions x
+             WHERE x.id = NEW.execution_id AND {eligible} AND x.status <> 'completed';
+             UPDATE post_start_terminals SET island = (
+                 SELECT p.island FROM work_executions x JOIN post_start_pairs p
+                 ON p.driver = TRIM(x.driver) AND p.worker_kind = {worker}
+                 WHERE x.id = NEW.execution_id AND {eligible} AND x.status <> 'completed')
+             WHERE sequence = NEW.sequence;
+             INSERT INTO post_start_members(execution_id, sequence, island, work_item_id, finish_epoch)
+             SELECT x.id, NEW.sequence, t.island, x.work_item_id,
+                    COALESCE(CAST(x.finished_at AS INTEGER), CAST(x.created_at AS INTEGER))
+             FROM work_executions x JOIN post_start_terminals t ON t.execution_id = x.id
+             WHERE x.id = NEW.execution_id AND t.island IS NOT NULL AND {qualifying};
+             DELETE FROM post_start_pairs WHERE (driver, worker_kind) IN (
+                 SELECT TRIM(x.driver), {worker} FROM work_executions x
+                 WHERE x.id = NEW.execution_id AND {qualifying} AND x.status = 'completed');
+         END;"
+    ))?;
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER post_start_execution_insert AFTER INSERT ON work_executions
+         WHEN NEW.status IN ('completed', 'failed', 'orphaned', 'abandoned') BEGIN
+             INSERT INTO post_start_terminals(execution_id) VALUES (NEW.id);
+         END;
+         CREATE TRIGGER post_start_execution_terminal AFTER UPDATE OF status ON work_executions
+         WHEN NEW.status <> OLD.status BEGIN
+             DELETE FROM post_start_members WHERE execution_id = NEW.id;
+             DELETE FROM post_start_terminals WHERE execution_id = NEW.id;
+             INSERT INTO post_start_terminals(execution_id)
+             SELECT NEW.id WHERE NEW.status IN ('completed', 'failed', 'orphaned', 'abandoned');
+         END;
+         CREATE TRIGGER post_start_execution_classification
+         AFTER UPDATE OF last_error, launch_failed, started_at ON work_executions
+         WHEN NEW.status = OLD.status BEGIN
+             DELETE FROM post_start_members WHERE execution_id = NEW.id
+               AND NOT EXISTS (SELECT 1 FROM work_executions x WHERE x.id = NEW.id AND {qualifying});
+             INSERT OR IGNORE INTO post_start_members(execution_id, sequence, island, work_item_id, finish_epoch)
+             SELECT x.id, t.sequence, t.island, x.work_item_id,
+                    COALESCE(CAST(x.finished_at AS INTEGER), CAST(x.created_at AS INTEGER))
+             FROM work_executions x JOIN post_start_terminals t ON t.execution_id = x.id
+             WHERE x.id = NEW.id AND t.island IS NOT NULL AND {qualifying};
+         END;"
+    ))?;
+    // Run-level errors can arrive after the execution's terminal write.
+    for (name, event) in [("insert", "INSERT"), ("update", "UPDATE OF error_text")] {
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER post_start_run_{name} AFTER {event} ON work_runs BEGIN
+                 UPDATE work_executions SET last_error = last_error
+                 WHERE id = NEW.execution_id AND status IN ('failed', 'orphaned', 'abandoned')
+                   AND NULLIF(TRIM(last_error), '') IS NULL;
+             END;"
+        ))?;
+    }
+    Ok(())
+}

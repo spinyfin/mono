@@ -198,11 +198,12 @@ const INFRASTRUCTURE_FAILED: &str = "('failed','orphaned','abandoned')";
 /// Whether progression execution `x` failed before its driver started. The
 /// durable marker includes slot collisions without counting them in the
 /// driver's pre-start streak. Session identities are transient teardown state.
-/// Keep the start-time and pre-start-count fallbacks for older executions.
+/// Missing start time also covers legacy pre-start failures; a historical retry
+/// counter must never override evidence that the agent later started.
 pub(crate) fn launch_failed_sql(x: &str) -> String {
     format!(
         "({x}.status = 'failed' AND ({x}.launch_failed = 1
-          OR {x}.pre_start_failure_count > 0 OR {x}.started_at IS NULL))"
+          OR {x}.started_at IS NULL))"
     )
 }
 
@@ -620,7 +621,7 @@ fn infrastructure_failing_sql(a: &str) -> String {
             format!(
                 "COALESCE((SELECT fx.status FROM work_executions fx
                            WHERE {attempt} AND NOT {non_item_failure}
-                             AND fx.id NOT IN (SELECT execution_id FROM progression_driver_streak_executions)
+                             AND NOT EXISTS (SELECT 1 FROM progression_driver_streak_executions ds WHERE ds.execution_id = fx.id)
                              AND (CAST(fx.created_at AS INTEGER) >
                                   COALESCE((SELECT l.reset_at FROM progression_ladder l
                                             WHERE l.work_item_id = {a}.id), 0)
