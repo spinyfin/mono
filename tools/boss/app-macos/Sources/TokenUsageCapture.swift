@@ -5,7 +5,7 @@ import SwiftUI
 /// Requires `--capture-to`, `--capture-token-usage`, and an isolated socket.
 /// Optional `--capture-token-usage-scene=tree|grouped|end-reason|capture-boundary|inspector|
 /// by-arm|arm-then-stage|no-experiments|
-/// over-time|over-time-grouped|over-time-by-kind|over-time-all|over-time-hover|
+/// over-time|over-time-grouped|over-time-by-kind|over-time-by-arm|over-time-all|over-time-hover|
 /// experiments|experiments-per-driver|experiments-sol`
 /// selects which screenshot to take; default is `tree`. The Over time and
 /// Experiments scenes use a taller window so cards fit without scrolling.

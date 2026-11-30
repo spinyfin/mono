@@ -200,6 +200,20 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
         XCTAssertNil(TokenUsageTree.reconciledExperiment(selected: "alpha", observed: []))
         XCTAssertNil(TokenUsageTree.reconciledExperiment(selected: nil, observed: [alpha]))
 
+        // Each tab's picker lists its own reply, and an empty list hides it.
+        let rowsOnly = [alpha]
+        let seriesOnly = [beta]
+        XCTAssertEqual(
+            TokenUsageTree.toolbarExperiments(overTime: false, rows: rowsOnly, series: seriesOnly), rowsOnly
+        )
+        XCTAssertEqual(
+            TokenUsageTree.toolbarExperiments(overTime: true, rows: rowsOnly, series: seriesOnly), seriesOnly
+        )
+        XCTAssertTrue(TokenUsageTree.toolbarExperiments(overTime: true, rows: rowsOnly, series: []).isEmpty)
+        // A selection the Over time reply no longer observes resets; one it still observes stays.
+        XCTAssertNil(TokenUsageTree.reconciledExperiment(selected: "alpha", observed: seriesOnly))
+        XCTAssertEqual(TokenUsageTree.reconciledExperiment(selected: "beta", observed: seriesOnly), "beta")
+
         let filters: [UsageDimension: Set<String>] = [
             .experimentArm: ["treatment"],
             .driver: ["claude"],

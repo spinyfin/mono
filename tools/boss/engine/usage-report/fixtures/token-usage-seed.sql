@@ -269,8 +269,10 @@ INSERT INTO coordinator_usage_slices (
 -- and legacy NULL. Revisions retain their family's assignment.
 UPDATE work_executions SET experiment_arms = '{"batched_search":"treatment","worker_autocompact":"control"}'
  WHERE id IN ('exec_seed_b0', 'exec_seed_b1', 'exec_seed_b2', 'exec_seed_t2');
+-- Control runs sit 36h, 30h and 26h ago and treatment runs 100h, 70h, 50h and
+-- 2h ago, so the Over time tab has both arms to draw across several buckets.
 UPDATE work_executions SET experiment_arms = '{"batched_search":"control"}'
- WHERE id IN ('exec_seed_a1', 'exec_seed_a2');
+ WHERE id IN ('exec_seed_a1', 'exec_seed_a2', 'exec_seed_j1');
 UPDATE work_executions SET experiment_arms = '{"batched_search":"stopped"}'
  WHERE id IN ('exec_seed_c0', 'exec_seed_c1');
 UPDATE work_executions SET experiment_arms = '{}' WHERE id = 'exec_seed_d1';

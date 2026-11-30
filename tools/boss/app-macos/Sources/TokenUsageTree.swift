@@ -189,6 +189,17 @@ enum TokenUsageTree {
         return observed.contains(where: { $0.experiment == selected }) ? selected : nil
     }
 
+    /// The experiments the toolbar picker offers: the active tab's own reply,
+    /// so the picker always agrees with the figures drawn beneath it. An empty
+    /// list hides the picker.
+    static func toolbarExperiments(
+        overTime: Bool,
+        rows: [UsageObservedExperiment],
+        series: [UsageObservedExperiment]
+    ) -> [UsageObservedExperiment] {
+        overTime ? series : rows
+    }
+
     /// Clears `experiment_arm` filter chips when the experiment selector changes,
     /// because arm values depend on which experiment is selected.
     static func filtersAfterExperimentChange(
