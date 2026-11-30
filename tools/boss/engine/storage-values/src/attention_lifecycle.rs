@@ -424,11 +424,6 @@ pub const ATTENTION_LIFECYCLES: &[AttentionLifecycle] = &[
         "The pool-claim sweep retries process and viewer teardown and resolves this signal when both are confirmed.",
     ),
     entry(
-        LOCAL_WORKER_STARTUP_QUARANTINE_ATTENTION_KIND,
-        ClearedBy::ProducerReconciles,
-        "Startup re-probes historical local workers after rollback/drain and resolves this attention only when their quarantine clears.",
-    ),
-    entry(
         STALE_WORKER_ATTENTION_KIND,
         ClearedBy::ProducerReconciles,
         "The stale-worker sweep rechecks tmux evidence every pass and resolves this attention when the \

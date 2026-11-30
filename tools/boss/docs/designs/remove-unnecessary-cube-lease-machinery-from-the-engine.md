@@ -23,7 +23,7 @@ Eleven PR-sized tasks, all in scope, with the heartbeat decision last.
 - At most one optional, bounded, best-effort refresh for live owners, routed to the owning host's cube, with no verdicts, retries, breaker or reap attached to it.
 - When a run ends: stop the worker, tear down the driver, then make one asynchronous, bounded release attempt off the critical path. Cube's TTL covers anything missed.
 - No lease retention for terminal or waiting-review/merge rows; no lease-derived liveness or death verdicts; no reap or breaker machinery; no ladder lease registry, reap or short-TTL heartbeat; no terminal-remote heartbeat; no offline-host lease I/O; no inert `prefer` / `allow_dirty` recovery preferences.
-- Keep: `--release-on-setup-failure`, the per-PR chain single-writer guard, tmux adoption and local quarantine, pane-then-driver-then-cube teardown ordering, conflict-ladder and review scratch operations, and the post-allocation occupancy guard. Lease columns stay as provenance, never as obligations. No destructive schema migration.
+- Keep: `--release-on-setup-failure`, the per-PR chain single-writer guard, tmux adoption and the per-execution startup classification of workers without tmux identity, pane-then-driver-then-cube teardown ordering, conflict-ladder and review scratch operations, and the post-allocation occupancy guard. Lease columns stay as provenance, never as obligations. No destructive schema migration.
 
 ## Non-goals
 
@@ -81,7 +81,7 @@ Allocation becomes, under a per-host async mutex in the coordinator:
 
 Release points are the ones that already exist, not new ones: `clear_execution_workspace` is the single DB chokepoint every terminal path reaches ([core/work/exec_tail.rs:141–169](https://github.com/spinyfin/mono/blob/714516342c8822a55d07a153cf082001be88ad1e/tools/boss/engine/core/src/work/exec_tail.rs#L141-L169)), so it stamps `released_at`. For a remote worker whose exit is unproven, the occupancy stays open until `remote_lease_reconcile`'s pid probe proves death; for an offline or removed host, `host_reconcile`'s drain releases the occupancy without any cube I/O.
 
-At startup, after tmux adoption and local quarantine, open occupancies whose execution is terminal and whose worker is proven gone are released; everything else stays open. An open occupancy only ever excludes one workspace, which costs nothing because cube provisions on demand, so a conservative inventory is safe.
+At startup, after tmux adoption and the per-execution startup classification of workers without tmux identity, open occupancies whose execution is terminal and whose worker is proven gone are released; everything else stays open. An open occupancy only ever excludes one workspace, which costs nothing because cube provisions on demand, so a conservative inventory is safe.
 
 ### Clean-scratch allocation and recovery
 

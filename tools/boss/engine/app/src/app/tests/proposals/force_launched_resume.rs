@@ -797,33 +797,3 @@ async fn focus_held_force_launched_resume_starts_through_the_drain() {
             .unwrap()
     );
 }
-
-/// A refused explicit start (here a local-dispatch quarantine) falls back to
-/// the queued continuation, which still carries the lineage and the
-/// operator-forced admission for the launch.
-#[tokio::test]
-async fn refused_explicit_start_keeps_lineage_and_operator_forced_admission() {
-    let (state, _dir, asking, task_id, _runner) = force_launched_question().await;
-    state
-        .work_db
-        .write_local_worker_quarantine(&boss_work_db::LocalWorkerQuarantine {
-            scan_error: Some("test: scan failed".into()),
-            ..Default::default()
-        })
-        .unwrap();
-    let outcome = state
-        .work_db
-        .answer_operator_question(&task_id, boss_protocol::OperatorAnswer::YesNo { value: true })
-        .unwrap();
-    assert!(!outcome.minted_execution, "the quarantine refuses the explicit start");
-    let resume = resume_execution(&state, &task_id, &asking);
-    assert_eq!(resume.status, ExecutionStatus::Ready);
-    assert!(state.work_db.execution_force_launched(&resume.id).unwrap());
-    assert!(
-        state
-            .work_db
-            .execution_has_operator_forced_admission(&resume.id)
-            .unwrap()
-    );
-    assert_eq!(outcome.dispatch_work_item_id.as_deref(), Some(task_id.as_str()));
-}

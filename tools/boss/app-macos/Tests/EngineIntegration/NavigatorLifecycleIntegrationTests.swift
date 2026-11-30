@@ -16,12 +16,6 @@ final class NavigatorLifecycleIntegrationTests: XCTestCase {
         try fixture.sql("""
             INSERT INTO products(id,name,slug,status,created_at,updated_at,auto_pr_maintenance_enabled)
             VALUES ('prod_nav','Navigator lifecycle','navigator-lifecycle','active','100','100',0);
-            INSERT INTO tasks(id,product_id,kind,name,description,status,autostart,created_at,updated_at)
-            VALUES ('task_nav_root','prod_nav','chore','Preserve selection','Original brief','active',0,'100','100');
-            INSERT INTO work_executions(id,work_item_id,kind,status,repo_remote_url,created_at)
-            VALUES ('nav-original','task_nav_root','task_implementation','running','','100');
-            INSERT INTO work_runs(id,execution_id,agent_id,status,created_at)
-            VALUES ('nav-original-run','nav-original','fixture','active','100');
             """)
         let defaults = UserDefaults(suiteName: "NavigatorLifecycle.\(UUID().uuidString)")!
         let model = ChatViewModel(socketPath: fixture.socket, defaults: defaults)
@@ -33,6 +27,17 @@ final class NavigatorLifecycleIntegrationTests: XCTestCase {
         // not accept until post-bind startup finishes, so wait for a real
         // reply before asserting navigator projection.
         try await wait("product listed") { model.products.contains { $0.id == "prod_nav" } }
+        // A product reply proves startup recovery has finished. Seed running
+        // workers only afterward so recovery cannot reap these UI fixtures
+        // as interrupted spawns with no pane or process identity.
+        try fixture.sql("""
+            INSERT INTO tasks(id,product_id,kind,name,description,status,autostart,created_at,updated_at)
+            VALUES ('task_nav_root','prod_nav','chore','Preserve selection','Original brief','active',0,'100','100');
+            INSERT INTO work_executions(id,work_item_id,kind,status,repo_remote_url,created_at)
+            VALUES ('nav-original','task_nav_root','task_implementation','running','','100');
+            INSERT INTO work_runs(id,execution_id,agent_id,status,created_at)
+            VALUES ('nav-original-run','nav-original','fixture','active','100');
+            """)
         try await refresh(model, section: .working)
         model.setWorkViewMode(.navigator)
         model.selectWorkCard("task_nav_root")

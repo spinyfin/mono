@@ -383,6 +383,8 @@ pub struct ServeOverrides {
     /// Shared worker pid map so a test can register its process as a
     /// worker shell before a subprocess `boss` call is attributed.
     pub worker_registry: Option<boss_engine_runtime::worker_registry::WorkerRegistry>,
+    /// Fake tmux handle for boot-time adoption and worker tmux operations.
+    pub tmux: Option<boss_tmux::Tmux>,
 }
 
 /// Bound on the whole local-capability probe (`gh auth status` plus per-driver
@@ -613,6 +615,7 @@ async fn serve_scoped(
         ServerStateOverrides {
             merge_probe: overrides.merge_probe,
             worker_registry: overrides.worker_registry,
+            tmux: overrides.tmux,
             ..Default::default()
         },
     )?;
@@ -640,9 +643,6 @@ async fn serve_scoped(
     //    selection then reports `DriverProbeNotRun` loudly instead of
     //    silently matching.
     server_state.execution_coordinator.set_startup_recovery_pending(true);
-    let local_quarantine =
-        boss_engine_runtime::local_worker_quarantine::quarantine_historical_local_workers(&server_state.work_db)
-            .context("establishing historical local worker quarantine before startup recovery")?;
 
     server_state
         .execution_coordinator
@@ -1515,20 +1515,23 @@ async fn serve_scoped(
         }
         report
     };
-    // A cube lease cannot prove a historical app-hosted worker dead.
-    // Only the durable process probe may authorize orphaning these rows.
-    for id in &local_quarantine.protected_execution_ids {
-        probe_report.verdicts.insert(
-            id.clone(),
-            boss_engine_runtime::run_reconcile::RunReconcileVerdict::Unknown,
-        );
-    }
-    for id in &local_quarantine.dead_execution_ids {
-        probe_report.verdicts.insert(
-            id.clone(),
-            boss_engine_runtime::run_reconcile::RunReconcileVerdict::Dead,
-        );
-    }
+    // Classify unverified local workers AFTER boot-time tmux adoption so a
+    // mid-spawn worker whose live session adoption just repaired and claimed
+    // is never orphaned. Exclude adopted and terminal-handoff ids explicitly
+    // as well so live pane evidence always wins.
+    let mut unverified_local_workers =
+        match boss_engine_runtime::unverified_local_workers::classify_unverified_local_workers(&server_state.work_db) {
+            Ok(report) => report,
+            Err(err) => {
+                tracing::error!(
+                    error = %format!("{err:#}"),
+                    "startup: failed to classify local workers without a tmux identity; skipping unverified-worker reap"
+                );
+                boss_engine_runtime::unverified_local_workers::UnverifiedWorkerReport::default()
+            }
+        };
+    unverified_local_workers.exclude_live_executions(&review_guide_live_runs);
+    unverified_local_workers.apply_to_probe_report(&mut probe_report);
     post_bind.mark("in_flight_cube_probe");
 
     // Union, not just the probe's own verdicts: a tmux-adopted execution was
@@ -1573,7 +1576,7 @@ async fn serve_scoped(
     //
     // See docs/post-crash-recovery.md for the full flow.
     for (execution_id, verdict) in &probe_report.verdicts {
-        match server_state.work_db.reap_startup_dead_execution(execution_id, verdict) {
+        match unverified_local_workers.reap(&server_state.work_db, execution_id, verdict) {
             Ok(None) => continue,
             Ok(Some(execution)) => {
                 tracing::warn!(
@@ -1628,9 +1631,10 @@ async fn serve_scoped(
 
     post_bind.mark("unspawned_pane_reconcile");
 
-    match server_state.work_db.reconcile_active_dispatch(|execution_id| {
-        skip_dispatch_ids.contains(execution_id) || local_quarantine.scan_failed
-    }) {
+    match server_state
+        .work_db
+        .reconcile_active_dispatch(|execution_id| skip_dispatch_ids.contains(execution_id))
+    {
         Ok(redispatched) if !redispatched.is_empty() => {
             tracing::info!(
                 count = redispatched.len(),

@@ -911,9 +911,6 @@ impl WorkDb {
             {
                 continue;
             }
-            if super::local_worker_quarantine_store::work_item_is_quarantined_in(&tx, &work_item_id)? {
-                continue;
-            }
             // Decide whether this work item needs a fresh ready
             // execution. The candidate cases are:
             //   - no execution at all → yes,
@@ -1049,9 +1046,6 @@ impl WorkDb {
             if work_item_is_human_driven(&tx, &work_item_id)?
                 || !deps::gating_prereqs_for(&tx, &work_item_id)?.is_empty()
             {
-                continue;
-            }
-            if super::local_worker_quarantine_store::work_item_is_quarantined_in(&tx, &work_item_id)? {
                 continue;
             }
             if !autostart {

@@ -189,9 +189,6 @@ async fn consider_one(
     resumer: &dyn UnspawnedRunResumer,
     dispatch_events: &dyn DispatchEventSink,
 ) -> OneOutcome {
-    if work_db.is_execution_quarantined(&execution.id).unwrap_or(true) {
-        return OneOutcome::NotCandidate;
-    }
     if execution.status != ExecutionStatus::Running {
         return OneOutcome::NotCandidate;
     }
