@@ -1,0 +1,397 @@
+//! Scope gate between a review verdict and revision filing: ordinary findings
+//! still mint a revision; scope-expanding findings become one Needs Attention
+//! decision; a dropped finding is not raised again on the same PR.
+
+use boss_protocol::{
+    CreateExecutionInput, ExecutionKind, ExecutionStatus, OperatorAnswer, ProposalKind, ReviewBatchMemberRole,
+    ReviewBatchMemberStatus, ReviewBatchPhase, Task, TaskKind, TaskStatus, WorkItem,
+};
+
+use super::{batch_input, bind_open_pr, raw};
+use crate::test_support::{
+    apply_review_verdict as apply_verdict, create_test_chore_manual, create_test_product, open_db,
+};
+use crate::work::{
+    CHOICE_FOLLOW_UP, CHOICE_IN_SCOPE, CHOICE_OUT_OF_SCOPE, CREATED_VIA_PREFIX, FakePrStateChecker, PrOpenState,
+    REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS, ReviewBatchMemberCreateInput, SubmitWorkerProposalInput, WorkDb,
+};
+use rusqlite::{OptionalExtension, params};
+
+fn read_task(db: &WorkDb, id: &str) -> Task {
+    match db.get_work_item(id).unwrap() {
+        WorkItem::Task(task) | WorkItem::Chore(task) => task,
+        other => panic!("expected task, got {other:?}"),
+    }
+}
+
+fn open_head(sha: &str) -> FakePrStateChecker {
+    FakePrStateChecker::always(PrOpenState::Open).with_head_sha(sha)
+}
+
+fn member(
+    role: ReviewBatchMemberRole,
+    execution_id: Option<String>,
+    status: ReviewBatchMemberStatus,
+) -> ReviewBatchMemberCreateInput {
+    ReviewBatchMemberCreateInput::builder()
+        .attempt(1)
+        .provider_effort("medium")
+        .requested_driver(match role {
+            ReviewBatchMemberRole::ClaudeReviewer => "claude",
+            ReviewBatchMemberRole::CodexReviewer => "codex",
+            ReviewBatchMemberRole::GrokReviewer => "grok",
+            ReviewBatchMemberRole::Supervisor => "claude",
+            ReviewBatchMemberRole::PostMergeReviewer => "claude",
+        })
+        .resolved_model("test-model")
+        .role(role)
+        .status(status)
+        .maybe_execution_id(execution_id)
+        .build()
+}
+
+/// Move a batch to `supervising`, first giving every `reported` leaf that was
+/// seeded without a report the accepted report a real leaf has: one finding,
+/// which the engine ids `<role>-1`. Verdict validation checks citations against
+/// those stored reports, so the fixture verdicts below cite `claude-1`.
+fn force_batch_supervising(db: &WorkDb, batch_id: &str) {
+    let batch = db.review_batch(batch_id).unwrap().unwrap();
+    let members = db.review_batch_members(batch_id).unwrap();
+    let conn = raw(db);
+    for member in members {
+        let (true, None, Some(execution_id)) = (
+            member.status == ReviewBatchMemberStatus::Reported,
+            member.report_proposal_id.as_ref(),
+            member.execution_id.as_ref(),
+        ) else {
+            continue;
+        };
+        let proposal_id = format!("prop-report-{}", member.id);
+        let payload = serde_json::json!({
+            "batch_id": batch_id, "target_sha": batch.target_sha,
+            "report": {
+                "batch_id": batch_id, "pr_url": batch.pr_url, "target_sha": batch.target_sha,
+                "phase": "pre_merge", "summary": "One defect.",
+                "coverage": {"files_inspected": [], "files_omitted": [], "limitations": []},
+                "findings": [{
+                    "id": format!("{}-1", member.role.as_str().trim_end_matches("_reviewer")),
+                    "severity": "high", "category": "correctness", "confidence": "high",
+                    "file": "src/lib.rs", "title": "Unchecked index", "problem": "p", "impact": "i",
+                    "suggested_fix": "f", "static_evidence": "e", "needs_runtime_verification": false
+                }]
+            }
+        });
+        conn.execute(
+            "INSERT INTO worker_proposals
+                 (id, execution_id, work_item_id, kind, payload_json, idempotency_key, state, created_at)
+             VALUES (?1, ?2, (SELECT work_item_id FROM work_executions WHERE id = ?2),
+                     'review_report', ?3, ?1, 'applied', '0')",
+            rusqlite::params![proposal_id, execution_id, payload.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE pr_review_batch_members SET report_proposal_id = ?1 WHERE id = ?2",
+            rusqlite::params![proposal_id, member.id],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "UPDATE pr_review_batches SET status = 'supervising' WHERE id = ?1",
+        rusqlite::params![batch_id],
+    )
+    .unwrap();
+}
+
+fn mixed_verdict_payload(batch_id: &str, target_sha: &str) -> String {
+    format!(
+        r#"{{"batch_id":"{batch_id}","verdict":{{"batch_id":"{batch_id}","pr_url":"{}","target_sha":"{target_sha}","phase":"pre_merge","summary":"One ordinary defect and one scope-expanding finding.","revision_warranted":true,"findings":[{{"id":"C1","severity":"high","category":"correctness","confidence":"high","file":"src/lib.rs","title":"Unchecked index","detail":"Out of bounds read.","sources":["claude-1"]}},{{"id":"C2","severity":"high","category":"correctness","confidence":"high","file":"src/store.rs","title":"Stored repechage bouts would duplicate on re-sync","detail":"Reconcile stored bouts.","sources":["claude-1"],"scope_expanding":true,"scope_reason":"A+C"}}],"contradictions":[]}}}}"#,
+        super::PR_URL
+    )
+}
+
+fn scoped_only_verdict_payload(batch_id: &str, target_sha: &str) -> String {
+    format!(
+        r#"{{"batch_id":"{batch_id}","verdict":{{"batch_id":"{batch_id}","pr_url":"{}","target_sha":"{target_sha}","phase":"pre_merge","summary":"One scope-expanding finding.","revision_warranted":true,"findings":[{{"id":"C2","severity":"high","category":"correctness","confidence":"high","file":"src/store.rs","title":"Stored repechage bouts would duplicate on re-sync","detail":"Reconcile stored bouts.","sources":["claude-1"],"scope_expanding":true,"scope_reason":"A+C"}}],"contradictions":[]}}}}"#,
+        super::PR_URL
+    )
+}
+
+fn ordinary_verdict_payload(batch_id: &str, target_sha: &str) -> String {
+    format!(
+        r#"{{"batch_id":"{batch_id}","verdict":{{"batch_id":"{batch_id}","pr_url":"{}","target_sha":"{target_sha}","phase":"pre_merge","summary":"One high-severity defect.","revision_warranted":true,"findings":[{{"id":"C1","severity":"high","category":"correctness","confidence":"high","file":"src/lib.rs","title":"Unchecked index","detail":"Out of bounds read.","sources":["claude-1"]}}],"contradictions":[]}}}}"#,
+        super::PR_URL
+    )
+}
+
+fn live_scope_decision_id(db: &WorkDb, cycle_root_id: &str) -> Option<String> {
+    raw(db)
+        .query_row(
+            "SELECT id FROM tasks
+             WHERE created_via LIKE ?1
+               AND deleted_at IS NULL
+               AND status NOT IN ('done', 'archived')
+             ORDER BY created_at ASC, id ASC LIMIT 1",
+            params![format!("{CREATED_VIA_PREFIX}{cycle_root_id}:%")],
+            |row| row.get(0),
+        )
+        .optional()
+        .unwrap()
+}
+
+fn open_review_root(db: &WorkDb) -> String {
+    let product = create_test_product(db);
+    let cycle_root = create_test_chore_manual(db, product.id, "review target");
+    bind_open_pr(db, &cycle_root.id);
+    cycle_root.id
+}
+
+fn stage_verdict_on(
+    db: &WorkDb,
+    cycle_root_id: &str,
+    target_sha: &str,
+    payload: impl Fn(&str, &str) -> String,
+    idempotency_key: &str,
+) -> String {
+    let supervisor = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(cycle_root_id.to_owned())
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    let claude = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(cycle_root_id.to_owned())
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Completed)
+                .build(),
+        )
+        .unwrap();
+    let (batch, _) = db
+        .create_review_batch(
+            batch_input(cycle_root_id.to_owned(), target_sha, ReviewBatchPhase::PreMerge),
+            &[
+                member(
+                    ReviewBatchMemberRole::ClaudeReviewer,
+                    Some(claude.id),
+                    ReviewBatchMemberStatus::Reported,
+                ),
+                member(
+                    ReviewBatchMemberRole::Supervisor,
+                    Some(supervisor.id.clone()),
+                    ReviewBatchMemberStatus::Pending,
+                ),
+            ],
+        )
+        .unwrap();
+    force_batch_supervising(db, &batch.id);
+    db.submit_worker_proposal(SubmitWorkerProposalInput {
+        execution_id: &supervisor.id,
+        work_item_id: cycle_root_id,
+        kind: ProposalKind::ReviewVerdict,
+        payload_json: &payload(&batch.id, target_sha),
+        idempotency_key,
+    })
+    .unwrap()
+    .unwrap()
+    .proposal
+    .id
+}
+
+fn stage_verdict(
+    db: &WorkDb,
+    target_sha: &str,
+    payload: impl Fn(&str, &str) -> String,
+    idempotency_key: &str,
+) -> (String, String) {
+    let cycle_root_id = open_review_root(db);
+    let proposal_id = stage_verdict_on(db, &cycle_root_id, target_sha, payload, idempotency_key);
+    (cycle_root_id, proposal_id)
+}
+
+#[test]
+fn mixed_verdict_files_ordinary_revision_and_one_scope_decision() {
+    let (_dir, db) = open_db();
+    let (root_id, proposal_id) = stage_verdict(&db, "head-sha", mixed_verdict_payload, "mixed-verdict");
+
+    let created = apply_verdict(&db, &proposal_id, &open_head("head-sha"))
+        .unwrap()
+        .expect("ordinary findings must still mint a revision");
+    let revision = read_task(&db, &created);
+    assert_eq!(revision.kind, TaskKind::Revision);
+    assert!(
+        revision.description.contains("Unchecked index"),
+        "{}",
+        revision.description
+    );
+    assert!(
+        !revision
+            .description
+            .contains("Stored repechage bouts would duplicate on re-sync"),
+        "scope-expanding findings must not land in the automatic revision: {}",
+        revision.description
+    );
+
+    let decision_id = live_scope_decision_id(&db, &root_id).expect("mixed verdict must file one decision");
+    let decision = read_task(&db, &decision_id);
+    assert_eq!(decision.status, TaskStatus::Blocked);
+    assert_eq!(decision.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+    assert_eq!(read_task(&db, &root_id).status, TaskStatus::InReview);
+
+    let questions = db.list_operator_questions(&decision_id).unwrap();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].status, boss_protocol::OperatorQuestionStatus::Open);
+    match &questions[0].question.answer_type {
+        boss_protocol::OperatorAnswerType::MultipleChoice { choices, .. } => {
+            assert_eq!(
+                choices.iter().map(String::as_str).collect::<Vec<_>>(),
+                vec![CHOICE_IN_SCOPE, CHOICE_OUT_OF_SCOPE, CHOICE_FOLLOW_UP]
+            );
+        }
+        other => panic!("expected multiple choice, got {other:?}"),
+    }
+    let verdict = db
+        .latest_review_verdict(&root_id)
+        .unwrap()
+        .expect("apply must record the verdict");
+    assert_eq!(
+        verdict.gate_outcome, REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS,
+        "scope-expanding findings still count toward the cycle badge"
+    );
+}
+
+#[test]
+fn verdict_with_no_scope_expanding_findings_raises_no_decision() {
+    let (_dir, db) = open_db();
+    let (cycle_root_id, proposal_id) = stage_verdict(&db, "head-sha", ordinary_verdict_payload, "ordinary-only");
+
+    apply_verdict(&db, &proposal_id, &open_head("head-sha"))
+        .unwrap()
+        .expect("ordinary findings still mint a revision");
+    assert!(live_scope_decision_id(&db, &cycle_root_id).is_none());
+}
+
+#[test]
+fn scoped_only_verdict_files_a_decision_and_no_revision() {
+    let (_dir, db) = open_db();
+    let (cycle_root_id, proposal_id) = stage_verdict(&db, "head-sha", scoped_only_verdict_payload, "scoped-only");
+
+    let created = apply_verdict(&db, &proposal_id, &open_head("head-sha")).unwrap();
+    assert!(created.is_none(), "scope-expanding findings must not mint a revision");
+    let decision_id = live_scope_decision_id(&db, &cycle_root_id).expect("scoped verdict must file a decision");
+    assert_eq!(read_task(&db, &decision_id).status, TaskStatus::Blocked);
+    assert_eq!(read_task(&db, &cycle_root_id).status, TaskStatus::InReview);
+    let verdict = db
+        .latest_review_verdict(&cycle_root_id)
+        .unwrap()
+        .expect("apply must record the verdict");
+    assert_eq!(
+        verdict.gate_outcome, REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS,
+        "a scoped-only high finding must not look like a clean review"
+    );
+}
+
+#[test]
+fn dropped_scope_finding_is_not_reraised_on_the_next_round() {
+    let (_dir, db) = open_db();
+    let cycle_root_id = open_review_root(&db);
+    let first_proposal = stage_verdict_on(
+        &db,
+        &cycle_root_id,
+        "head-a",
+        scoped_only_verdict_payload,
+        "scope-round-1",
+    );
+    apply_verdict(&db, &first_proposal, &open_head("head-a")).unwrap();
+    let decision_id = live_scope_decision_id(&db, &cycle_root_id).expect("first round files a decision");
+    db.answer_operator_question(
+        &decision_id,
+        OperatorAnswer::MultipleChoice {
+            value: CHOICE_OUT_OF_SCOPE.to_owned(),
+        },
+    )
+    .unwrap();
+    assert_eq!(read_task(&db, &decision_id).status, TaskStatus::Archived);
+    assert!(
+        read_task(&db, &cycle_root_id)
+            .description
+            .contains("Review scope decision"),
+        "the decision must show on the work item"
+    );
+
+    let second_proposal = stage_verdict_on(
+        &db,
+        &cycle_root_id,
+        "head-b",
+        scoped_only_verdict_payload,
+        "scope-round-2",
+    );
+    let created = apply_verdict(&db, &second_proposal, &open_head("head-b")).unwrap();
+    assert!(created.is_none(), "dropped findings must not mint a revision");
+    assert!(
+        live_scope_decision_id(&db, &cycle_root_id).is_none(),
+        "a dropped finding must not be re-raised"
+    );
+    let dropped = db.dropped_review_scope_findings(&cycle_root_id).unwrap();
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(dropped[0].title, "Stored repechage bouts would duplicate on re-sync");
+}
+
+#[test]
+fn in_scope_scope_gate_answer_mints_a_revision() {
+    let (_dir, db) = open_db();
+    let (cycle_root_id, proposal_id) = stage_verdict(&db, "head-sha", scoped_only_verdict_payload, "in-scope-answer");
+    apply_verdict(&db, &proposal_id, &open_head("head-sha")).unwrap();
+    let decision_id = live_scope_decision_id(&db, &cycle_root_id).unwrap();
+    db.answer_operator_question_with(
+        &decision_id,
+        OperatorAnswer::MultipleChoice {
+            value: CHOICE_IN_SCOPE.to_owned(),
+        },
+        &open_head("head-sha"),
+    )
+    .unwrap();
+    let revision_id: String = raw(&db)
+        .query_row(
+            "SELECT id FROM tasks WHERE kind = 'revision' AND deleted_at IS NULL AND parent_task_id = ?1",
+            params![cycle_root_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let revision = read_task(&db, &revision_id);
+    assert!(
+        revision
+            .description
+            .contains("Stored repechage bouts would duplicate on re-sync"),
+        "{}",
+        revision.description
+    );
+}
+
+#[test]
+fn follow_up_scope_gate_answer_mints_separate_work() {
+    let (_dir, db) = open_db();
+    let (cycle_root_id, proposal_id) = stage_verdict(&db, "head-sha", scoped_only_verdict_payload, "follow-up-answer");
+    apply_verdict(&db, &proposal_id, &open_head("head-sha")).unwrap();
+    let decision_id = live_scope_decision_id(&db, &cycle_root_id).unwrap();
+    db.answer_operator_question_with(
+        &decision_id,
+        OperatorAnswer::MultipleChoice {
+            value: CHOICE_FOLLOW_UP.to_owned(),
+        },
+        &open_head("head-sha"),
+    )
+    .unwrap();
+    let followup_id: String = raw(&db)
+        .query_row(
+            "SELECT id FROM tasks WHERE kind IN ('followup', 'chore') AND deleted_at IS NULL
+             AND created_via LIKE 'pr_review:scope-followup:%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_ne!(followup_id, decision_id);
+}

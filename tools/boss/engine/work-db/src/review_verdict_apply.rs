@@ -94,11 +94,29 @@ impl WorkDb {
             return Ok(None);
         };
 
-        let review_result = verdict.to_review_result();
+        let dropped_titles = {
+            let conn = self.connect()?;
+            crate::review_scope_gate::dropped_titles_for_cycle(&conn, &batch.cycle_root_id)?
+        };
+        let partitioned = crate::review_scope_gate::partition_findings(&verdict.findings, &dropped_titles);
+        let mut ordinary_verdict = verdict.clone();
+        ordinary_verdict.findings = partitioned.ordinary;
+        let mut remaining_verdict = verdict.clone();
+        remaining_verdict.findings.retain(|finding| {
+            !dropped_titles
+                .iter()
+                .any(|title| crate::review_scope_gate::titles_match(title, &finding.title))
+        });
+        let review_result = ordinary_verdict.to_review_result();
+        let remaining_result = remaining_verdict.to_review_result();
         // The engine gate is authoritative: the supervisor's
         // `revision_warranted = false` cannot suppress a critical/high
-        // finding or a category that already forces remediation.
-        let original_revision_warranted = boss_pr_review::passes_severity_gate(&review_result);
+        // finding or a category that already forces remediation. Scoped
+        // findings still count for the badge / cycle outcome; they do not
+        // mint the automatic revision.
+        let original_revision_warranted = boss_pr_review::passes_severity_gate(&remaining_result);
+        let ordinary_revision_warranted = boss_pr_review::passes_severity_gate(&review_result);
+        let scoped_findings = partitioned.scoped;
 
         // Stale-head guard. A pre-merge verdict is a judgement about one
         // frozen `target_sha`; if a later push has already moved the PR head
@@ -181,7 +199,8 @@ impl WorkDb {
         {
             duplicate_head = prior_sha.as_deref() == Some(verdict.target_sha.as_str());
         }
-        let revision_warranted = original_revision_warranted && !duplicate_head;
+        let revision_warranted = ordinary_revision_warranted && !duplicate_head;
+        let raise_scope_decision = !scoped_findings.is_empty() && !duplicate_head;
 
         let origin_task = {
             let conn = self.connect()?;
@@ -273,12 +292,23 @@ impl WorkDb {
         };
         if !deletion_signoff.is_empty() {
             self.hold_cycle_root_for_deletion_signoff(&batch.cycle_root_id, &batch.pr_url, &deletion_signoff)?;
+            let mut conn = self.connect()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if let Some(ref existing_task) = existing {
-                let mut conn = self.connect()?;
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 tombstone_orphaned_remediation_in_tx(&tx, &existing_task.id, &now_string())?;
-                tx.commit()?;
             }
+            let decision_via = crate::review_scope_gate::created_via_for_decision(&batch.cycle_root_id, &proposal.id);
+            if let Some(decision) = {
+                tx.query_row(
+                    "SELECT id FROM tasks WHERE created_via = ?1 AND deleted_at IS NULL LIMIT 1",
+                    params![decision_via],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            } {
+                tombstone_orphaned_remediation_in_tx(&tx, &decision, &now_string())?;
+            }
+            tx.commit()?;
         }
 
         let remediating_task = if !deletion_signoff.is_empty() || stale_head {
@@ -298,27 +328,47 @@ impl WorkDb {
             None
         };
 
+        let scope_decision = if !deletion_signoff.is_empty() || stale_head || !raise_scope_decision {
+            None
+        } else {
+            Some(self.raise_review_scope_gate_decision(
+                &origin_task,
+                &batch.cycle_root_id,
+                &proposal.id,
+                batch.pr_number,
+                &scoped_findings,
+            )?)
+        };
+
+        // Remaining findings include scope-expanding ones the human has not
+        // dropped: they still mark the cycle as having findings even when they
+        // do not mint the automatic revision.
         let gate_outcome = if stale_head {
             REVIEW_GATE_OUTCOME_STALE_HEAD
         } else if duplicate_head && original_revision_warranted {
             REVIEW_GATE_OUTCOME_DROPPED_DUPLICATE_HEAD
-        } else if revision_warranted {
+        } else if original_revision_warranted {
             REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS
         } else {
             REVIEW_GATE_OUTCOME_COMPLETED_CLEAN
         };
 
+        let extra_orphans = scope_decision
+            .as_ref()
+            .map(|task| vec![task.id.clone()])
+            .unwrap_or_default();
         let applied_ref = self.commit_applied_review_verdict(
             &proposal,
             &batch,
             &verdict,
             ReviewVerdictInput {
                 head_sha: Some(verdict.target_sha.clone()),
-                findings_count: review_result.findings.len() as i64,
+                findings_count: remaining_result.findings.len() as i64,
                 revision_warranted: original_revision_warranted,
                 gate_outcome,
             },
             remediating_task.as_ref().map(|task| task.id.as_str()),
+            &extra_orphans,
         )?;
 
         if applied_ref.is_some()
@@ -504,6 +554,7 @@ impl WorkDb {
         verdict: &boss_pr_review::SupervisorVerdict,
         input: ReviewVerdictInput,
         remediating_task_id: Option<&str>,
+        extra_orphan_ids: &[String],
     ) -> Result<Option<String>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -534,10 +585,13 @@ impl WorkDb {
             // it so it never autostarts as the (wrong) chain head, rather
             // than leaving it live alongside whatever the corrected verdict
             // mints under its own `created_via` key.
-            if current_state != ProposalState::Applied.as_str()
-                && let Some(task_id) = remediating_task_id
-            {
-                tombstone_orphaned_remediation_in_tx(&tx, task_id, &now_string())?;
+            if current_state != ProposalState::Applied.as_str() {
+                if let Some(task_id) = remediating_task_id {
+                    tombstone_orphaned_remediation_in_tx(&tx, task_id, &now_string())?;
+                }
+                for task_id in extra_orphan_ids {
+                    tombstone_orphaned_remediation_in_tx(&tx, task_id, &now_string())?;
+                }
             }
             tx.commit()?;
             return Ok(applied_ref);

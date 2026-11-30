@@ -392,6 +392,21 @@ When the severity gate passes, `finalize_pr_review_pass` creates a
 - The revision dispatches on the **general** worker pool with
   `autostart = true` (revising is production work).
 
+**As built (scope gate):** a consolidated finding is `scope_expanding` when
+fixing it would (A) change stored data that already existed before the PR,
+(B) add a persisted surface or integration the PR did not introduce,
+(C) rest on an unverified production premise, or (D) be large
+(~300 lines or ~25% of the current diff, whichever is larger). Bugs,
+missing tests, docs, and refactors inside code the PR itself adds or
+changes are never scope-expanding. Ordinary findings still mint the
+revision above. Scope-expanding findings are omitted from that revision
+and raised together as one Needs Attention multiple-choice card for the
+round (in scope / out of scope / separate follow-up). An unanswered card
+does not block the rest of the revision or the PR. A finding the repo
+owner marked out of scope is not re-raised on later rounds of the same
+PR; later reviewers see it as dropped-scope context. The decision and
+its outcome are appended to the producing work item's description.
+
 _Divergence:_ the plan had the revision "explicitly inherit" the parent's
 `pr_url` as T955 belt-and-suspenders. As built, revision rows carry
 `pr_url = NULL` by design and the PR is resolved through the revision

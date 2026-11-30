@@ -326,6 +326,8 @@ Anything agents are actively working on is in Doing. For a revision that is its 
 
 A revision is **never** a Review card. The engine gives a revision no `review_section`, the engine projects `board_folded_revision` for consolidated, done, and review-phase blocked revisions, and both the board drop path and the app consume that decision to give them no standalone card. When the review is consolidated the revision flips to `in_review` and appears only as its `⟳ R<n>` line on the parent's card, with the parent's own review state and indicators reflecting the outcome.
 
+**As built (scope gate):** automated review still mints a revision from ordinary findings. Findings whose fix would expand the PR (migrate existing stored data, add a surface the PR did not introduce, rest on unverified production state, or be a large change) are held on a Needs Attention card instead of becoming a must-fix revision. The repo owner can add them to a revision, drop them for this PR, or file separate follow-up work. An unanswered card does not block the rest of the revision or the PR. Dropped findings are recorded on the producing work item and are not re-raised on later rounds.
+
 ### Edge: parent in Review, revision still in Doing
 
 Common case: the operator files R1 while the parent sits in review; R1 is in Backlog/Doing (its own card) while the parent is in Review (its card, no R1 line yet). Once R1's worker pushes and R1 flips to `in_review`, R1's standalone card disappears and the `⟳ R1` line appears under the parent. The transition is purely status-driven and needs no special handling.

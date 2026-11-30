@@ -121,6 +121,20 @@ pub struct ConsolidatedFinding {
     /// express a non-empty-vec constraint. A legacy verdict instead lists
     /// bare role names here.
     pub sources: Vec<String>,
+    /// True when fixing this finding would expand the PR's scope (migrate
+    /// existing stored data, add a surface the PR did not introduce, rest on
+    /// an unverified production premise, or be a large change). Ordinary bugs
+    /// in the PR's own code are never scope-expanding. Absent on a legacy
+    /// verdict; defaults to false.
+    #[serde(default)]
+    #[builder(default)]
+    pub scope_expanding: bool,
+    /// Category letters A–D from the supervisor prompt, unique, joined by
+    /// `+` (e.g. `A+C`). Required when [`Self::scope_expanding`] is true;
+    /// must be omitted otherwise. Validated by
+    /// [`SupervisorVerdict::structural_errors`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_reason: Option<String>,
 }
 
 /// A leaf finding the supervisor considered and deliberately did not carry
@@ -241,6 +255,37 @@ impl VerdictIdError {
 
 const MAX_FINDING_ID_CHARS: usize = 64;
 
+/// Letters a supervisor may put in `scope_reason`. Order in the stored
+/// string is kept as submitted (`A+C` and `C+A` are both valid).
+const SCOPE_REASON_LETTERS: &[char] = &['A', 'B', 'C', 'D'];
+
+/// Whether `raw` is a valid `scope_reason`: one or more unique letters from
+/// A–D joined by `+`, with no spaces.
+pub fn scope_reason_is_well_formed(raw: &str) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let mut seen = [false; 4];
+    let mut parts = raw.split('+').peekable();
+    while let Some(part) = parts.next() {
+        if part.len() != 1 {
+            return false;
+        }
+        let letter = part.chars().next().expect("len == 1");
+        let Some(index) = SCOPE_REASON_LETTERS.iter().position(|&candidate| candidate == letter) else {
+            return false;
+        };
+        if seen[index] {
+            return false;
+        }
+        seen[index] = true;
+        if parts.peek().is_none() {
+            break;
+        }
+    }
+    true
+}
+
 fn finding_id_is_well_formed(id: &str) -> bool {
     !id.is_empty()
         && id.chars().count() <= MAX_FINDING_ID_CHARS
@@ -329,6 +374,25 @@ impl SupervisorVerdict {
                         ),
                     ));
                 }
+            }
+            match (finding.scope_expanding, finding.scope_reason.as_deref()) {
+                (true, None | Some("")) => errors.push(VerdictIdError::new(
+                    format!("findings[{index}].scope_reason"),
+                    "is required when `scope_expanding` is true: use unique letters A–D joined by `+` (e.g. `A+C`)",
+                )),
+                (true, Some(reason)) if !scope_reason_is_well_formed(reason) => {
+                    errors.push(VerdictIdError::new(
+                        format!("findings[{index}].scope_reason"),
+                        format!(
+                            "`{reason}` is not a valid scope reason: use unique letters A–D joined by `+` (e.g. `A`, `B`, `A+C`)"
+                        ),
+                    ));
+                }
+                (false, Some(reason)) => errors.push(VerdictIdError::new(
+                    format!("findings[{index}].scope_reason"),
+                    format!("must be omitted when `scope_expanding` is false; got `{reason}`"),
+                )),
+                (true, Some(_)) | (false, None) => {}
             }
         }
         let mut seen_rejected = std::collections::HashSet::new();
@@ -706,6 +770,64 @@ mod tests {
         assert!(rendered.contains("**Finding id:** `C2`"), "{rendered}");
         assert!(rendered.contains("**Sources:** `claude-1`, `codex-1`"), "{rendered}");
         assert!(rendered.contains("**Sources:** `codex-3`"), "{rendered}");
+    }
+
+    #[test]
+    fn omitted_scope_fields_default_to_not_expanding() {
+        let parsed = parsed_sample();
+        assert!(!parsed.findings[0].scope_expanding);
+        assert!(parsed.findings[0].scope_reason.is_none());
+        assert!(parsed.structural_errors().is_empty());
+    }
+
+    #[test]
+    fn scope_expanding_finding_requires_a_well_formed_reason() {
+        let mut verdict = parsed_sample();
+        verdict.findings[0].scope_expanding = true;
+        assert_eq!(paths(&verdict.structural_errors()), vec!["findings[0].scope_reason"]);
+
+        verdict.findings[0].scope_reason = Some("A+C".to_owned());
+        assert!(verdict.structural_errors().is_empty());
+
+        verdict.findings[0].scope_reason = Some("C+A".to_owned());
+        assert!(verdict.structural_errors().is_empty());
+
+        verdict.findings[0].scope_reason = Some("A+A".to_owned());
+        assert!(
+            verdict
+                .structural_errors()
+                .iter()
+                .any(|error| error.path == "findings[0].scope_reason" && error.message.contains("`A+A`"))
+        );
+
+        verdict.findings[0].scope_reason = Some("E".to_owned());
+        assert!(
+            verdict
+                .structural_errors()
+                .iter()
+                .any(|error| error.path == "findings[0].scope_reason")
+        );
+    }
+
+    #[test]
+    fn scope_reason_is_rejected_when_the_finding_is_not_expanding() {
+        let mut verdict = parsed_sample();
+        verdict.findings[0].scope_reason = Some("A".to_owned());
+        assert_eq!(paths(&verdict.structural_errors()), vec!["findings[0].scope_reason"]);
+    }
+
+    #[test]
+    fn scope_reason_is_well_formed_accepts_unique_a_to_d_letters() {
+        assert!(scope_reason_is_well_formed("A"));
+        assert!(scope_reason_is_well_formed("D"));
+        assert!(scope_reason_is_well_formed("A+C"));
+        assert!(scope_reason_is_well_formed("B+D+A"));
+        assert!(!scope_reason_is_well_formed(""));
+        assert!(!scope_reason_is_well_formed("A+"));
+        assert!(!scope_reason_is_well_formed("+A"));
+        assert!(!scope_reason_is_well_formed("A+C+C"));
+        assert!(!scope_reason_is_well_formed("A C"));
+        assert!(!scope_reason_is_well_formed("a"));
     }
 
     #[test]
