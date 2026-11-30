@@ -61,7 +61,7 @@ pub(crate) struct PreemptionCandidate {
 }
 
 /// `true` when a mainline item may preempt to obtain an interactive slot:
-/// every interactive slot on both pages is occupied.
+/// every interactive slot (all pages) is occupied.
 ///
 /// This is the "last resort" gate. Callers must ALSO have established
 /// that the item being dispatched is mainline — never automation, never
@@ -107,7 +107,7 @@ pub(crate) fn interactive_pool_is_full(slots: &[SlotView]) -> bool {
 /// under sustained mainline pressure. The bound is mainline demand
 /// itself: each preemption requires a *starved mainline item*, so
 /// preemptions cannot exceed mainline arrivals, and the moment mainline
-/// stops saturating both pages, spilled automation runs to completion.
+/// stops saturating the interactive pool, spilled automation runs to completion.
 ///
 /// Candidates with no parseable `started_epoch` are skipped entirely
 /// rather than treated as newest or oldest: an unset `started_at` means

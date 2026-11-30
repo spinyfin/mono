@@ -90,9 +90,9 @@ impl WorkerSlotIdentity {
         (self.index.get() <= count).then(|| (offset + self.index.get()) as u8)
     }
 
-    /// Parse pool worker IDs, plus `worker-200` through `worker-255` for remote
-    /// virtual slots. `worker-17` through `worker-199` are ambiguous or unallocated,
-    /// not aliases for another pool. Noncanonical decimal spellings are rejected.
+    /// Parse pool worker IDs (`worker-1` through `worker-32` for the main pool),
+    /// plus `worker-200` through `worker-255` for remote virtual slots.
+    /// `worker-33` through `worker-199` are unallocated, not aliases for another pool. Noncanonical decimal spellings are rejected.
     pub fn from_legacy_worker_id(id: &str) -> Option<Self> {
         let (prefix, pool) = [
             ("worker-", WorkerSlotPool::Local(DispatchPool::Main)),

@@ -2122,8 +2122,13 @@ impl ExecutionCoordinator {
         // just failed is strong evidence, but a slot may have freed in
         // between — and preemption is destructive enough to be worth
         // proving the precondition rather than inferring it.
+        // Mainline is also blocked when the live-worker cap is reached while
+        // slots are idle (spilled automation can occupy any page after Bridge
+        // Crew). Preemption is a 1-for-1 trade, so it never pushes the live
+        // count past the cap.
         let views = self.worker_pool.slot_views().await;
-        if !crate::dispatch_spillover::interactive_pool_is_full(&views) {
+        let at_cap = self.worker_pool.occupancy().await.working >= self.max_concurrent_interactive_workers();
+        if !at_cap && !crate::dispatch_spillover::interactive_pool_is_full(&views) {
             return PreemptionAttempt::NotPreempted;
         }
 
@@ -2177,8 +2182,8 @@ impl ExecutionCoordinator {
             victim_execution_id = %victim.execution_id,
             victim_work_item_id = %victim.work_item_id,
             victim_worker_id = %victim.worker_id,
-            "preempting spilled automation run: mainline work is ready and every \
-             interactive slot is occupied"
+            "preempting spilled automation run: mainline work is ready and the \
+             interactive pool is full or at its concurrency cap"
         );
 
         // Graceful teardown: pane reap (full process-tree SIGTERM/SIGKILL

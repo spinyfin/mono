@@ -284,8 +284,8 @@ async fn automation_pool_exhaustion_does_not_block_main_pool() {
 // Geometry these tests rely on (see `dispatch_spillover`):
 // `WORKER_PAGE_SIZE` is 8, so a main pool of N > 8 slots has Bridge
 // Crew at indices 0..8 (`worker-1`..`worker-8`) and Lower Decks at
-// indices 8.. (`worker-9`..). Automation may only ever spill into the
-// Lower Decks page.
+// indices 8.. (`worker-9`..). Automation may spill onto any page after
+// Bridge Crew, never Bridge Crew itself.
 
 /// Create an automation plus `count` automation-produced chores whose
 /// `source_automation_id` points at it (which is what routes their
@@ -711,6 +711,67 @@ async fn mainline_preempts_spilled_automation_when_every_interactive_slot_is_bus
         1,
         "the preempted automation work must be requeued as exactly one fresh \
              non-terminal execution; got {replacements:?}"
+    );
+}
+
+/// Spilled automation can occupy any page after Bridge Crew, so it can reach
+/// the live-worker cap while interactive slots are still idle. A mainline row
+/// held by the cap must still preempt a spilled run instead of starving.
+#[tokio::test]
+async fn mainline_preempts_spilled_automation_when_held_by_cap_with_idle_slots() {
+    const MAIN_POOL: usize = WORKER_PAGE_SIZE * 3; // pool is far larger than the cap
+    const CAP: usize = WORKER_PAGE_SIZE;
+
+    let dir = tempdir().unwrap();
+    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let product = create_test_product(&db);
+    let auto_chores = create_automation_chores(&db, &product.id, CAP + 1);
+    db.reconcile_product_executions(&product.id).unwrap();
+
+    let pool = WorkerPool::new(MAIN_POOL);
+    let preemptor = Arc::new(FakePreemptor::new(pool.clone(), PreemptOutcome::Released));
+    let cube = Arc::new(FakeCubeClient::default());
+    let mut coord = ExecutionCoordinator::new(
+        db.clone(),
+        pool,
+        cube.clone(),
+        Arc::new(FakeExecutionRunner {
+            pending: true,
+            ..FakeExecutionRunner::default()
+        }),
+    )
+    .with_max_concurrent_interactive_workers(CAP);
+    coord.set_automation_pool(WorkerPool::new_automation(1));
+    coord.set_automation_preemptor(preemptor.clone());
+    let coordinator = Arc::new(coord);
+    coordinator.kick();
+    // 1 in the automation pool + CAP spilled onto the main pool.
+    wait_for_running_count(&db, CAP + 1).await;
+    assert!(
+        coordinator.worker_pool().idle_count().await > 0,
+        "test precondition: interactive slots must still be idle"
+    );
+    assert!(!auto_chores.is_empty());
+
+    let late = create_test_chore(&db, product.id.clone(), "Late mainline chore");
+    db.request_execution(
+        boss_protocol::RequestExecutionInput::builder()
+            .work_item_id(late.id.clone())
+            .build(),
+    )
+    .unwrap();
+    coordinator.kick();
+
+    for _ in 0..300 {
+        if !preemptor.calls().await.is_empty() {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        preemptor.calls().await.len(),
+        1,
+        "a cap-held mainline row must preempt one spilled automation run"
     );
 }
 
