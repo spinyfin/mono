@@ -548,11 +548,7 @@ pub(crate) fn attach_in_progress_revision_flag(tasks: &mut [Task], chores: &mut 
 /// merge yet.
 pub(crate) fn attach_ready_for_review_flag(tasks: &mut [Task], chores: &mut [Task]) {
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
-        task.ready_for_review = task.status == TaskStatus::InReview
-            && task.pr_url.is_some()
-            && task.blocked_reason.is_none()
-            && !task.has_in_progress_revision
-            && task.ci_required_state.as_deref() == Some("success")
+        task.ready_for_review = super::review_section::is_ready_ignoring_mergeability(task)
             && task.pr_mergeable_state.as_deref() == Some("mergeable");
     }
 }
