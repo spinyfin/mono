@@ -2577,12 +2577,12 @@ pub(super) use crate::mappers::{OPERATOR_QUESTION_RECORD_SELECT, map_question};
 
 #[work_db_boundary::instrument]
 impl WorkDb {
-    pub fn list_operator_questions(&self, work_item_id: &str) -> Result<Vec<OperatorQuestionRecord>> {
+    pub fn list_operator_questions(&self, id: &str) -> Result<Vec<OperatorQuestionRecord>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(&format!(
-            "{OPERATOR_QUESTION_RECORD_SELECT} WHERE work_item_id = ?1 ORDER BY created_at, id"
+            "{OPERATOR_QUESTION_RECORD_SELECT} WHERE id = ?1 OR work_item_id = ?1 ORDER BY created_at, id"
         ))?;
-        collect_rows(stmt.query_map([work_item_id], map_question)?)
+        collect_rows(stmt.query_map([id], map_question)?)
     }
 
     pub fn execution_operator_question(&self, execution_id: &str) -> Result<Option<OperatorQuestion>> {

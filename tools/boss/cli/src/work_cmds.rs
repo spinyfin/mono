@@ -836,27 +836,22 @@ pub(crate) async fn run_task_command(command: TaskCommand, ctx: &RunContext) -> 
             }
         }
         TaskCommand::Answer(args) => {
-            let response = client
-                .send_request(&FrontendRequest::ListOperatorQuestions { id: args.id.clone() })
-                .await
-                .map_err(CliError::internal)?;
-            let FrontendEvent::OperatorQuestionsList { questions } = response else {
-                return Err(unexpected_event("task answer questions", &response));
+            let questions = if args.choice.is_some() {
+                match client
+                    .send_request(&FrontendRequest::ListOperatorQuestions { id: args.id.clone() })
+                    .await
+                    .map_err(CliError::internal)?
+                {
+                    FrontendEvent::OperatorQuestionsList { questions } => questions,
+                    FrontendEvent::OperatorQuestionError { .. }
+                    | FrontendEvent::WorkError { .. }
+                    | FrontendEvent::Error { .. } => Vec::new(),
+                    other => return Err(unexpected_event("task answer questions", &other)),
+                }
+            } else {
+                Vec::new()
             };
-            let per_item = questions.iter().any(|record| {
-                record.status == boss_protocol::OperatorQuestionStatus::Open
-                    && matches!(
-                        record.question.answer_type,
-                        boss_protocol::OperatorAnswerType::PerItemChoice { .. }
-                    )
-            });
-            let mut request = answer_request(args, ctx.no_autostart);
-            if per_item
-                && let FrontendRequest::AnswerOperatorQuestion { answer, .. } = &mut request
-                && let boss_protocol::OperatorAnswer::MultipleChoice { value } = answer
-            {
-                *answer = parse_choice_answer(value.clone());
-            }
+            let request = answer_for_questions(args, &questions, ctx.no_autostart);
             let response = client.send_request(&request).await.map_err(CliError::internal)?;
             let item = answer_outcome(response)?;
             print_entity(ctx, &item, || println!("Answer recorded."))
@@ -2306,6 +2301,64 @@ fn parse_choice_answer(value: String) -> boss_protocol::OperatorAnswer {
     boss_protocol::OperatorAnswer::MultipleChoice { value }
 }
 
+/// Select the same question `answer_operator_question` targets: open first,
+/// else the latest question by `(asked_at, id)`, matched by question id when
+/// `selector` is an `oq_` id or by work-item id otherwise.
+fn select_target_question<'a>(
+    selector: &str,
+    questions: &'a [boss_protocol::OperatorQuestionRecord],
+) -> Option<&'a boss_protocol::OperatorQuestionRecord> {
+    let matching: Vec<&boss_protocol::OperatorQuestionRecord> = if selector.starts_with("oq_") {
+        questions
+            .iter()
+            .filter(|record| record.question.id == selector)
+            .collect()
+    } else {
+        let exact: Vec<_> = questions
+            .iter()
+            .filter(|record| record.work_item_id == selector)
+            .collect();
+        if exact.is_empty() {
+            questions.iter().collect()
+        } else {
+            exact
+        }
+    };
+    matching.into_iter().max_by(|a, b| {
+        let a_open = a.status == boss_protocol::OperatorQuestionStatus::Open;
+        let b_open = b.status == boss_protocol::OperatorQuestionStatus::Open;
+        (a_open, a.question.asked_at.as_str(), a.question.id.as_str()).cmp(&(
+            b_open,
+            b.question.asked_at.as_str(),
+            b.question.id.as_str(),
+        ))
+    })
+}
+
+/// Build the `AnswerOperatorQuestion` wire request using the resolved question
+/// list so `--choice` is parsed as a per-item map only when the target question
+/// is a `PerItemChoice` (whether open or already answered for idempotent retry).
+pub(crate) fn answer_for_questions(
+    args: TaskAnswerArgs,
+    questions: &[boss_protocol::OperatorQuestionRecord],
+    no_autostart: bool,
+) -> FrontendRequest {
+    let per_item = select_target_question(&args.id, questions).is_some_and(|record| {
+        matches!(
+            record.question.answer_type,
+            boss_protocol::OperatorAnswerType::PerItemChoice { .. }
+        )
+    });
+    let mut request = answer_request(args, no_autostart);
+    if per_item
+        && let FrontendRequest::AnswerOperatorQuestion { answer, .. } = &mut request
+        && let boss_protocol::OperatorAnswer::MultipleChoice { value } = answer
+    {
+        *answer = parse_choice_answer(value.clone());
+    }
+    request
+}
+
 /// The wire request for `boss task answer`. `--no-autostart` records the answer
 /// but asks the engine not to request an explicit start for the task.
 pub(crate) fn answer_request(args: TaskAnswerArgs, no_autostart: bool) -> FrontendRequest {
@@ -2381,28 +2434,178 @@ mod field_audit_show_tests {
 #[cfg(test)]
 mod scope_choice_tests {
     use super::*;
+    use boss_protocol::{
+        OperatorAnswer, OperatorAnswerType, OperatorChoiceItem, OperatorQuestionRecord, OperatorQuestionStatus,
+        OperatorQuestionView,
+    };
+    use std::collections::BTreeMap;
+
+    fn question_record(
+        id: &str,
+        work_item_id: &str,
+        status: OperatorQuestionStatus,
+        asked_at: &str,
+        answer_type: OperatorAnswerType,
+    ) -> OperatorQuestionRecord {
+        OperatorQuestionRecord::builder()
+            .question(
+                OperatorQuestionView::builder()
+                    .id(id)
+                    .text("Choose how to handle each finding")
+                    .answer_type(answer_type)
+                    .explanation("explanation")
+                    .asked_at(asked_at)
+                    .execution_id("exec_1")
+                    .build(),
+            )
+            .work_item_id(work_item_id)
+            .status(status)
+            .build()
+    }
+
+    fn per_item_type() -> OperatorAnswerType {
+        OperatorAnswerType::PerItemChoice {
+            items: vec![
+                OperatorChoiceItem {
+                    id: "C1".into(),
+                    label: "C1 finding".into(),
+                },
+                OperatorChoiceItem {
+                    id: "C2".into(),
+                    label: "C2 finding".into(),
+                },
+            ],
+            choices: vec!["In scope".into(), "Out of scope".into()],
+        }
+    }
+
+    fn multiple_choice_type() -> OperatorAnswerType {
+        OperatorAnswerType::MultipleChoice {
+            choices: vec!["mode=fast".into(), "mode=safe".into()],
+            options: Vec::new(),
+        }
+    }
+
+    fn choice_args(id: &str, choice: &str) -> TaskAnswerArgs {
+        TaskAnswerArgs {
+            id: id.into(),
+            yes: false,
+            no: false,
+            choice: Some(choice.into()),
+        }
+    }
 
     #[test]
     fn literal_multiple_choice_labels_and_per_item_maps_are_distinct() {
         for value in ["mode=fast", r#"{"mode":"fast"}"#] {
-            let args = TaskAnswerArgs {
-                id: "task_example".into(),
-                yes: false,
-                no: false,
-                choice: Some(value.into()),
-            };
-            let FrontendRequest::AnswerOperatorQuestion { answer, .. } = answer_request(args, false) else {
+            let FrontendRequest::AnswerOperatorQuestion { answer, .. } =
+                answer_request(choice_args("task_example", value), false)
+            else {
                 panic!("expected answer");
             };
-            assert_eq!(
-                answer,
-                boss_protocol::OperatorAnswer::MultipleChoice { value: value.into() }
-            );
+            assert_eq!(answer, OperatorAnswer::MultipleChoice { value: value.into() });
         }
         assert_eq!(
             parse_choice_answer(r#"{"finding":"Separate work"}"#.into()),
-            boss_protocol::OperatorAnswer::PerItemChoice {
-                choices: std::collections::BTreeMap::from([("finding".into(), "Separate work".into())])
+            OperatorAnswer::PerItemChoice {
+                choices: BTreeMap::from([("finding".into(), "Separate work".into())])
+            }
+        );
+    }
+
+    #[test]
+    fn answer_for_questions_handles_open_answered_multiple_choice_question_id_and_empty() {
+        // 1. Open PerItemChoice with C1=...;C2=...
+        let open_per_item = question_record(
+            "oq_open",
+            "chore_1",
+            OperatorQuestionStatus::Open,
+            "100",
+            per_item_type(),
+        );
+        let FrontendRequest::AnswerOperatorQuestion { answer, .. } = answer_for_questions(
+            choice_args("chore_1", "C1=In scope;C2=Out of scope"),
+            std::slice::from_ref(&open_per_item),
+            false,
+        ) else {
+            panic!("expected answer");
+        };
+        assert_eq!(
+            answer,
+            OperatorAnswer::PerItemChoice {
+                choices: BTreeMap::from([("C1".into(), "In scope".into()), ("C2".into(), "Out of scope".into()),])
+            }
+        );
+
+        // 2. Answered PerItemChoice being repeated (idempotent retry)
+        let answered_per_item = question_record(
+            "oq_answered",
+            "chore_1",
+            OperatorQuestionStatus::Answered,
+            "200",
+            per_item_type(),
+        );
+        let FrontendRequest::AnswerOperatorQuestion { answer, .. } = answer_for_questions(
+            choice_args("chore_1", "C1=In scope;C2=Out of scope"),
+            std::slice::from_ref(&answered_per_item),
+            false,
+        ) else {
+            panic!("expected answer");
+        };
+        assert_eq!(
+            answer,
+            OperatorAnswer::PerItemChoice {
+                choices: BTreeMap::from([("C1".into(), "In scope".into()), ("C2".into(), "Out of scope".into()),])
+            }
+        );
+
+        // 3. MultipleChoice question with mode=fast stays literal
+        let open_mc = question_record(
+            "oq_mc",
+            "task_2",
+            OperatorQuestionStatus::Open,
+            "100",
+            multiple_choice_type(),
+        );
+        let FrontendRequest::AnswerOperatorQuestion { answer, .. } = answer_for_questions(
+            choice_args("task_2", "mode=fast"),
+            std::slice::from_ref(&open_mc),
+            false,
+        ) else {
+            panic!("expected answer");
+        };
+        assert_eq!(
+            answer,
+            OperatorAnswer::MultipleChoice {
+                value: "mode=fast".into()
+            }
+        );
+
+        // 4. Addressing by oq_ question id selects the matching question even alongside another
+        let FrontendRequest::AnswerOperatorQuestion { answer, .. } = answer_for_questions(
+            choice_args("oq_answered", "C1=In scope;C2=Out of scope"),
+            &[open_mc.clone(), answered_per_item],
+            false,
+        ) else {
+            panic!("expected answer");
+        };
+        assert_eq!(
+            answer,
+            OperatorAnswer::PerItemChoice {
+                choices: BTreeMap::from([("C1".into(), "In scope".into()), ("C2".into(), "Out of scope".into()),])
+            }
+        );
+
+        // 5. No open/matching question keeps --choice literal
+        let FrontendRequest::AnswerOperatorQuestion { answer, .. } =
+            answer_for_questions(choice_args("chore_missing", "C1=In scope;C2=Out of scope"), &[], false)
+        else {
+            panic!("expected answer");
+        };
+        assert_eq!(
+            answer,
+            OperatorAnswer::MultipleChoice {
+                value: "C1=In scope;C2=Out of scope".into()
             }
         );
     }

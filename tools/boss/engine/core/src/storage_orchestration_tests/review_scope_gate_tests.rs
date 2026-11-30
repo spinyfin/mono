@@ -660,3 +660,169 @@ fn unanswered_scope_finding_keeps_one_card_across_rounds() {
         1
     );
 }
+
+fn apply_verdict_superseding_before_commit(
+    db: &WorkDb,
+    proposal_id: &str,
+    head_sha: &str,
+) -> anyhow::Result<Option<String>> {
+    let inputs = db.review_verdict_comparison(proposal_id)?;
+    let observation = crate::work::ReviewVerdictObservation {
+        inputs,
+        freshness: Some(crate::work::PreMergeTargetFreshness::Current),
+        deletions: Some(Vec::new()),
+    };
+    db.test_apply_observed_review_verdict_proposal_before_commit(proposal_id, &open_head(head_sha), observation, || {
+        raw(db)
+            .execute(
+                "UPDATE worker_proposals SET state = 'superseded' WHERE id = ?1",
+                params![proposal_id],
+            )
+            .expect("supersede in-flight proposal before commit");
+    })
+}
+
+fn scoped_c2_finding() -> boss_pr_review::ConsolidatedFinding {
+    serde_json::from_value(serde_json::json!({
+        "id": "C2",
+        "severity": "high",
+        "category": "correctness",
+        "confidence": "high",
+        "file": "src/store.rs",
+        "title": "Stored repechage bouts would duplicate on re-sync",
+        "detail": "Reconcile stored bouts.",
+        "sources": ["claude-1"],
+        "scope_expanding": true,
+        "scope_reason": "A+C"
+    }))
+    .unwrap()
+}
+
+#[test]
+fn retried_verdict_does_not_suppress_its_own_pending_scope_findings() {
+    let (_dir, db) = open_db();
+    let (root_id, proposal_id) = stage_verdict(&db, "head-retry", scoped_only_verdict_payload, "retry-own-scope");
+    let root = read_task(&db, &root_id);
+
+    // Simulate a prior apply pass that raised the scope decision and then failed
+    // before `commit_applied_review_verdict` landed.
+    let prior_decision = db
+        .test_raise_review_scope_gate_decision(&root, &root_id, &proposal_id, 42, &[scoped_c2_finding()])
+        .unwrap();
+
+    // Retrying the same still-proposed verdict must not suppress its own rows.
+    let created = apply_verdict(&db, &proposal_id, &open_head("head-retry")).unwrap();
+    assert!(
+        created.is_none(),
+        "scoped-only verdict still mints no automatic revision"
+    );
+
+    let live_decisions: Vec<String> = raw(&db)
+        .prepare("SELECT id FROM tasks WHERE created_via LIKE ?1 AND deleted_at IS NULL")
+        .unwrap()
+        .query_map(params![format!("{CREATED_VIA_PREFIX}{root_id}:%")], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(live_decisions, vec![prior_decision.id]);
+
+    let verdict = db
+        .latest_review_verdict(&root_id)
+        .unwrap()
+        .expect("retried apply must commit the verdict");
+    assert_eq!(verdict.findings_count, 1);
+    assert_eq!(verdict.gate_outcome, REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS);
+    let stats = db.review_scope_stats(&Default::default()).unwrap();
+    assert_eq!(stats.totals.decisions_raised, 1);
+    assert_eq!(stats.totals.findings_held, 1);
+    assert_eq!(stats.totals.by_answer.unanswered, 1);
+}
+
+#[test]
+fn superseded_verdict_through_apply_path_tombstones_scope_decision_and_replacement_counts_once() {
+    let (_dir, db) = open_db();
+    let (root_id, first_proposal) = stage_verdict(&db, "head-sup", mixed_verdict_payload, "superseded-direct");
+
+    // Supersede the proposal during the real apply path (after the scope decision
+    // is materialized and committed, right before `commit_applied_review_verdict`).
+    let applied = apply_verdict_superseding_before_commit(&db, &first_proposal, "head-sup").unwrap();
+    assert!(applied.is_none());
+
+    // The scope decision raised for the superseded proposal must be tombstoned,
+    // and its rows must be gone from stats and suppression/brief context.
+    assert!(live_scope_decision_id(&db, &root_id).is_none());
+    let tombstoned_count: i64 = raw(&db)
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE created_via = ?1 AND deleted_at IS NOT NULL",
+            params![format!("{CREATED_VIA_PREFIX}{root_id}:{first_proposal}")],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tombstoned_count, 1);
+    let stats_after_supersede = db.review_scope_stats(&Default::default()).unwrap();
+    assert_eq!(stats_after_supersede.totals.decisions_raised, 0);
+    assert_eq!(stats_after_supersede.totals.findings_held, 0);
+    assert!(db.dropped_review_scope_findings(&root_id).unwrap().is_empty());
+
+    // Applying a replacement verdict raises a fresh decision and counts it once.
+    let replacement = stage_verdict_on(&db, &root_id, "head-sup-2", scoped_only_verdict_payload, "replacement");
+    apply_verdict(&db, &replacement, &open_head("head-sup-2")).unwrap();
+    let replacement_decision = live_scope_decision_id(&db, &root_id).expect("replacement must raise a decision");
+    assert_eq!(read_task(&db, &replacement_decision).status, TaskStatus::Blocked);
+    let stats_after_replacement = db.review_scope_stats(&Default::default()).unwrap();
+    assert_eq!(stats_after_replacement.totals.decisions_raised, 1);
+    assert_eq!(stats_after_replacement.totals.findings_held, 1);
+    assert_eq!(stats_after_replacement.totals.by_answer.unanswered, 1);
+}
+
+#[test]
+fn superseded_retry_tombstones_previously_raised_scope_decision_and_removes_rows() {
+    let (_dir, db) = open_db();
+    let (root_id, proposal_id) = stage_verdict(&db, "head-sup-retry", mixed_verdict_payload, "superseded-retry");
+    let root = read_task(&db, &root_id);
+
+    // Pre-materialize the scope decision as if an earlier attempt crashed before
+    // bookkeeping commit.
+    let prior_decision = db
+        .test_raise_review_scope_gate_decision(&root, &root_id, &proposal_id, 42, &[scoped_c2_finding()])
+        .unwrap();
+    assert_eq!(
+        db.review_scope_stats(&Default::default()).unwrap().totals.findings_held,
+        1
+    );
+
+    // Retry the apply while the proposal is superseded before bookkeeping commit.
+    let applied = apply_verdict_superseding_before_commit(&db, &proposal_id, "head-sup-retry").unwrap();
+    assert!(applied.is_none());
+
+    // The retry must carry `prior_decision` through `extra_orphan_ids` and
+    // tombstone it + delete its `pr_review_scope_decisions` rows.
+    assert!(live_scope_decision_id(&db, &root_id).is_none());
+    let deleted_at: Option<String> = raw(&db)
+        .query_row(
+            "SELECT deleted_at FROM tasks WHERE id = ?1",
+            params![prior_decision.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(deleted_at.is_some(), "prior scope decision must be tombstoned");
+    let stats = db.review_scope_stats(&Default::default()).unwrap();
+    assert_eq!(stats.totals.decisions_raised, 0);
+    assert_eq!(stats.totals.findings_held, 0);
+    assert!(db.dropped_review_scope_findings(&root_id).unwrap().is_empty());
+}
+
+#[test]
+fn list_operator_questions_resolves_by_question_id() {
+    let (_dir, db) = open_db();
+    let (root_id, proposal_id) = stage_verdict(&db, "head-oq", scoped_only_verdict_payload, "list-by-oq-id");
+    apply_verdict(&db, &proposal_id, &open_head("head-oq")).unwrap();
+    let decision_id = live_scope_decision_id(&db, &root_id).unwrap();
+    let by_task = db.list_operator_questions(&decision_id).unwrap();
+    assert_eq!(by_task.len(), 1);
+    let question_id = &by_task[0].question.id;
+    assert!(question_id.starts_with("oq_"));
+    let by_question_id = db.list_operator_questions(question_id).unwrap();
+    assert_eq!(by_question_id.len(), 1);
+    assert_eq!(by_question_id[0].question.id, *question_id);
+}

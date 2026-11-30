@@ -75,6 +75,27 @@ impl WorkDb {
         pr_checker: &dyn PrStateChecker,
         observation: ReviewVerdictObservation,
     ) -> Result<Option<String>> {
+        self.apply_observed_review_verdict_proposal_inner(proposal_id, pr_checker, observation, || {})
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_apply_observed_review_verdict_proposal_before_commit(
+        &self,
+        proposal_id: &str,
+        pr_checker: &dyn PrStateChecker,
+        observation: ReviewVerdictObservation,
+        before_commit: impl FnOnce(),
+    ) -> Result<Option<String>> {
+        self.apply_observed_review_verdict_proposal_inner(proposal_id, pr_checker, observation, before_commit)
+    }
+
+    fn apply_observed_review_verdict_proposal_inner(
+        &self,
+        proposal_id: &str,
+        pr_checker: &dyn PrStateChecker,
+        observation: ReviewVerdictObservation,
+        before_commit: impl FnOnce(),
+    ) -> Result<Option<String>> {
         let Some(proposal) = self.worker_proposal(proposal_id)? else {
             return Ok(None);
         };
@@ -96,7 +117,7 @@ impl WorkDb {
 
         let suppressed_keys = {
             let conn = self.connect()?;
-            crate::review_scope_gate::suppressed_keys_for_cycle(&conn, &batch.cycle_root_id)?
+            crate::review_scope_gate::suppressed_keys_for_cycle(&conn, &batch.cycle_root_id, Some(&proposal.id))?
         };
         let partitioned = crate::review_scope_gate::partition_findings(&verdict.findings, &suppressed_keys);
         let mut ordinary_verdict = verdict.clone();
@@ -352,6 +373,8 @@ impl WorkDb {
         } else {
             REVIEW_GATE_OUTCOME_COMPLETED_CLEAN
         };
+
+        before_commit();
 
         let extra_orphans = scope_decision
             .as_ref()
@@ -1183,7 +1206,7 @@ mod scope_tombstone_tests {
             0
         );
         assert!(
-            crate::review_scope_gate::suppressed_keys_for_cycle(&db.connect().unwrap(), &root.id)
+            crate::review_scope_gate::suppressed_keys_for_cycle(&db.connect().unwrap(), &root.id, None)
                 .unwrap()
                 .is_empty()
         );

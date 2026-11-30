@@ -420,15 +420,23 @@ These choices apply to the listed findings only.\n",
 }
 
 /// Stable `(file, title)` keys pending, dropped, or routed to separate work
-/// for this review cycle.
-pub(crate) fn suppressed_keys_for_cycle(conn: &Connection, cycle_root_id: &str) -> Result<HashSet<String>> {
+/// for this review cycle, optionally excluding one proposal's own rows so a
+/// retried apply does not suppress its own just-raised findings.
+pub(crate) fn suppressed_keys_for_cycle(
+    conn: &Connection,
+    cycle_root_id: &str,
+    exclude_proposal_id: Option<&str>,
+) -> Result<HashSet<String>> {
     let mut stmt = conn.prepare(
         "SELECT finding_key
          FROM pr_review_scope_decisions
          WHERE work_item_id = ?1
-           AND answer IN ('dropped', 'follow_up', 'unanswered')",
+           AND answer IN ('dropped', 'follow_up', 'unanswered')
+           AND (?2 IS NULL OR proposal_id != ?2)",
     )?;
-    let rows = stmt.query_map(params![cycle_root_id], |row| row.get::<_, String>(0))?;
+    let rows = stmt.query_map(params![cycle_root_id, exclude_proposal_id], |row| {
+        row.get::<_, String>(0)
+    })?;
     let mut keys = HashSet::new();
     for row in rows {
         keys.insert(row?);
@@ -492,36 +500,32 @@ struct StatsRow {
     answered_at: Option<i64>,
 }
 
-#[derive(Default, bon::Builder)]
-#[builder(on(String, into))]
+#[derive(Default)]
 struct BucketAccumulator {
     decision_tasks: BTreeSet<String>,
-    findings_held: u64,
-    by_trigger: ReviewScopeTriggerCounts,
-    by_answer: ReviewScopeAnswerCounts,
-    by_trigger_answer: BTreeMap<String, ReviewScopeAnswerCounts>,
+    bucket: ReviewScopeStatsBucket,
     answer_latencies_secs: Vec<i64>,
 }
 
 impl BucketAccumulator {
     fn record(&mut self, row: &StatsRow) {
         self.decision_tasks.insert(row.decision_task_id.clone());
-        self.findings_held += 1;
+        self.bucket.findings_held += 1;
         if row.triggers[0] != 0 {
-            self.by_trigger.a += 1;
+            self.bucket.by_trigger.a += 1;
         }
         if row.triggers[1] != 0 {
-            self.by_trigger.b += 1;
+            self.bucket.by_trigger.b += 1;
         }
         if row.triggers[2] != 0 {
-            self.by_trigger.c += 1;
+            self.bucket.by_trigger.c += 1;
         }
         if row.triggers[3] != 0 {
-            self.by_trigger.d += 1;
+            self.bucket.by_trigger.d += 1;
         }
-        self.by_answer.record(&row.answer);
+        self.bucket.by_answer.record(&row.answer);
         for (trigger, flag) in ["a", "b", "c", "d"].into_iter().zip(row.triggers) {
-            let counts = self.by_trigger_answer.entry(trigger.to_owned()).or_default();
+            let counts = self.bucket.by_trigger_answer.entry(trigger.to_owned()).or_default();
             if flag != 0 {
                 counts.record(&row.answer);
             }
@@ -535,14 +539,9 @@ impl BucketAccumulator {
     }
 
     fn finish(mut self) -> ReviewScopeStatsBucket {
-        ReviewScopeStatsBucket {
-            decisions_raised: self.decision_tasks.len() as u64,
-            findings_held: self.findings_held,
-            by_trigger: self.by_trigger,
-            by_answer: self.by_answer,
-            by_trigger_answer: self.by_trigger_answer,
-            median_time_to_answer_secs: compute_median(&mut self.answer_latencies_secs),
-        }
+        self.bucket.decisions_raised = self.decision_tasks.len() as u64;
+        self.bucket.median_time_to_answer_secs = compute_median(&mut self.answer_latencies_secs);
+        self.bucket
     }
 }
 
@@ -756,6 +755,18 @@ impl WorkDb {
         let parked = query_task(&tx, &chore.id)?.context("missing scope-gate chore after park")?;
         tx.commit()?;
         Ok(parked)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_raise_review_scope_gate_decision(
+        &self,
+        origin: &Task,
+        cycle_root_id: &str,
+        proposal_id: &str,
+        pr_number: i64,
+        findings: &[ConsolidatedFinding],
+    ) -> Result<Task> {
+        self.raise_review_scope_gate_decision(origin, cycle_root_id, proposal_id, pr_number, findings)
     }
 
     pub(crate) fn answer_review_scope_gate_in_tx(
