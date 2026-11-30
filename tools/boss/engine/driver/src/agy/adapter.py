@@ -319,6 +319,7 @@ def authorized(policy, canonical, overwrite=None):
 # REVIEWER_BLOCKED_FRAGMENT
 # COMMAND_TOKENIZER_FRAGMENT
 # NESTED_SHELL_BODIES_FRAGMENT
+# PLACEMENT_COMMANDS_FRAGMENT
 
 
 # Variables whose value bash later executes or evaluates (command hash tables,
@@ -542,11 +543,16 @@ PYTHON_RELOCATE_RE = re.compile(
     r"|eval|getattr|setattr|vars|globals|locals|__dict__|__builtins__"
     r"|__import__|__getattribute__|__loader__|builtins)(?![A-Za-z0-9_])"
     r"|(?<![A-Za-z0-9_])import\s+\*"
-    # `replace` is a rename only as os.replace or Path(...).replace; str.replace
-    # on scratch text is routine. `p = Path(...); p.replace(...)` is accepted
-    # residue: it can only move a path the body already names.
+    # `replace` is a rename only as os.replace, an imported name, or
+    # Path(...).replace; str.replace on scratch text is routine.
+    # `p = Path(...); p.replace(...)` is accepted residue: it can only move a
+    # path the body already names. Aliased imports (`from os import replace`,
+    # `import os as o`, `from pathlib import Path as P`) are not.
     r"|(?<![A-Za-z0-9_])os\s*\.\s*replace(?![A-Za-z0-9_])"
     r"|(?<![A-Za-z0-9_])Path\s*\([^)]*\)\s*\.\s*replace(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9_])from\s+(?:os|pathlib|shutil)\s+import\b[^\n;]*\b(?:replace|rename|renames|move)\b"
+    r"|(?<![A-Za-z0-9_])from\s+pathlib\s+import\b[^\n;]*\bPath\s+as\b"
+    r"|(?<![A-Za-z0-9_])import\s+(?:os|pathlib)\s+as\b"
 )
 PYTHON_HOME_BUILDER_RE = re.compile(
     r"HOME|expanduser|\.home\s*\(|getenv|environ|getpwuid|getpass|~"
@@ -1611,63 +1617,6 @@ def path_operand_positions(group):
     return positions
 
 
-def parse_link_operands(rest):
-    """Targets and destination paths for `ln` / `cp -s` / `cp -l`."""
-    args = rest[1:]
-    dest_dir = None
-    operands = []
-    index = 0
-    while index < len(args):
-        arg = args[index]
-        if arg == "--":
-            operands.extend(args[index + 1:])
-            break
-        if arg in ("-t", "--target-directory") and index + 1 < len(args):
-            dest_dir = args[index + 1]
-            index += 2
-            continue
-        if arg.startswith("--target-directory="):
-            dest_dir = arg.split("=", 1)[1]
-            index += 1
-            continue
-        if arg.startswith("-") and arg != "-" and not arg.startswith("--"):
-            # `-t` as the last short flag takes the next argument.
-            if arg.endswith("t") and "T" not in arg[1:]:
-                if index + 1 < len(args):
-                    dest_dir = args[index + 1]
-                    index += 2
-                    continue
-            index += 1
-            continue
-        if arg.startswith("--"):
-            index += 1
-            continue
-        operands.append(arg)
-        index += 1
-    if dest_dir is not None:
-        return operands, [os.path.join(dest_dir, os.path.basename(target) or target) for target in operands], dest_dir
-    if not operands:
-        return [], [], None
-    if len(operands) == 1:
-        return operands, [os.path.basename(operands[0]) or operands[0]], None
-    dest = operands[-1]
-    targets = operands[:-1]
-    if len(targets) == 1:
-        return targets, [dest], None
-    return targets, [os.path.join(dest, os.path.basename(target) or target) for target in targets], dest
-
-
-def cp_creates_links(rest):
-    for arg in rest[1:]:
-        if arg == "--":
-            break
-        if arg in ("-s", "--symbolic-link", "-l", "--link"):
-            return True
-        if arg.startswith("-") and not arg.startswith("--") and ("s" in arg[1:] or "l" in arg[1:]):
-            return True
-    return False
-
-
 # SCRATCH_SAFE_PROGRAMS_FRAGMENT
 FILE_FLAGS = SCRATCH_PATTERN_FILE_FLAGS
 
@@ -1695,65 +1644,30 @@ def other_groups_are_scratch_safe(groups, index, include_own_nested=True):
     return all(group_is_scratch_safe(group) for group in others)
 
 
-LINK_PRESERVING_CP_FLAGS = set("aRrPdp")
-LINK_PRESERVING_CP_LONG = ("--archive", "--recursive", "--no-dereference", "--preserve")
-ARCHIVE_PLACERS = ("rsync", "unzip", "ditto", "cpio", "7z", "7za", "pax", "bsdtar", "gtar")
-
-
-def cp_preserves_links(rest):
-    for arg in rest[1:]:
-        if arg == "--":
-            break
-        if arg.startswith("--"):
-            if arg.split("=", 1)[0] in LINK_PRESERVING_CP_LONG:
-                return True
-        elif arg.startswith("-") and arg != "-" and any(c in LINK_PRESERVING_CP_FLAGS for c in arg[1:]):
-            return True
-    return False
-
-
-def tar_extracts(rest):
-    for arg in rest[1:]:
-        if arg in ("--extract", "--get", "--list-extract"):
-            return True
-        if not arg.startswith("--") and (arg.startswith("-") or arg is rest[1]) and "x" in arg.lstrip("-").split("=")[0]:
-            return True
-    return False
-
-
 def relocation_places_link(rest, policy, current):
     """A move, link-preserving copy or extraction into the conversation
     scratch can plant a link the later readers only check at their own time."""
-    program = os.path.basename(rest[0]) if rest else ""
+    info = parse_placement(rest)
+    if not info:
+        return False
     cwd = current or policy["workspace_path"]
 
     def in_scratch(token):
         return within_conversation_scratch(resolve_path(token, policy, cwd), policy)
 
-    if program in ("mv", "cp") and (program == "mv" or cp_preserves_links(rest)):
-        targets, destinations, dest_dir = parse_link_operands(rest)
-        if dest_dir is not None:
-            dest_tokens = [dest_dir]
-        elif len(targets) == 1:
-            dest_tokens = destinations[:1]
-        else:
-            dest_tokens = [os.path.dirname(destinations[0]) or "."] if destinations else []
-        if not any(in_scratch(token) for token in dest_tokens):
-            return False
-        for source in targets:
-            resolved = resolve_path(source, policy, cwd)
-            if os.path.islink(resolved) or os.path.isdir(resolved):
-                return True
-            if program == "mv" and not os.path.lexists(resolved):
-                return True
+    dest_tokens = list(info["dest_tokens"])
+    if info["uses_cwd"] and not dest_tokens:
+        dest_tokens = ["."]
+    if not any(in_scratch(token) for token in dest_tokens):
         return False
-    if program == "tar" and not tar_extracts(rest):
-        return False
-    if program == "tar" or program in ARCHIVE_PLACERS:
-        return any(
-            not token.startswith("-") and in_scratch(token) for token in rest[1:]
-        ) or any(
-            token.startswith("-C") and len(token) > 2 and in_scratch(token[2:]) for token in rest[1:])
+    if info["kind"] in ("extract", "rsync"):
+        return True
+    for source in info["sources"]:
+        resolved = resolve_path(source, policy, cwd)
+        if os.path.islink(resolved) or os.path.isdir(resolved):
+            return True
+        if info["kind"] == "mv" and not os.path.lexists(resolved):
+            return True
     return False
 
 

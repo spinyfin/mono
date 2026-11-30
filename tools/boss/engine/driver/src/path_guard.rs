@@ -441,6 +441,7 @@ def emit(decision, reason=None):
         crate::render_command_tokenizer!("", ""),
         crate::render_nested_shell_bodies!(),
         crate::render_scratch_safe_programs!(),
+        crate::render_placement_commands!(),
         r#"
 # Heredoc bodies fed to these programs are data. Every other consumer (a
 # shell, an interpreter, `source`, `xargs`, awk, sqlite3, a script, anything
@@ -595,26 +596,13 @@ def main():
         # (or same-command) read walks out of scratch. `ln` / `cp -s` / `cp -l`
         # never get the scratch skip, including when wrapped in `bash -c`.
         for group in bash_groups:
-            for index, token in enumerate(group):
-                prog = os.path.basename(token.lstrip("({"))
-                if prog in ("ln", "mv", "tar", "bsdtar", "gtar", "unzip", "ditto", "rsync", "cpio", "pax", "7z", "7za"):
-                    creates_link = True
-                    break
-                if prog != "cp":
-                    continue
-                for w in group[index + 1:]:
-                    if w == "--":
-                        break
-                    clustered = w.startswith("-") and not w.startswith("--")
-                    if w in ("-s", "--symbolic-link", "-l", "--link", "-a", "--archive", "-R", "--recursive",
-                             "-r", "-P", "-d", "--no-dereference") or (
-                        clustered and any(c in w[1:] for c in "slaRrPd")
-                    ):
-                        creates_link = True
-                        break
-                if creates_link:
-                    break
-            if creates_link:
+            rest = strip_prefixes(group)
+            if parse_placement(rest):
+                creates_link = True
+                break
+            program = os.path.basename(rest[0]) if rest else ""
+            if program == "ln" or (program == "cp" and cp_creates_links(rest)):
+                creates_link = True
                 break
         # Any binding of CDPATH (or an inherited one) makes `cd <rel>` enter a
         # directory this guard does not track, so a `cd` beside it is refused.
@@ -635,49 +623,43 @@ def main():
         # that can hold one) into scratch plants it for a later reader.
         place_base = conversation_scratch_base(
             os.environ.get("BOSS_AGY_SCRATCH_ROOT"), payload.get("session_id"))
+        place_cwd = cwd
         for group in bash_groups:
-            for index, token in enumerate(group):
-                prog = os.path.basename(token.lstrip("({"))
-                if prog in ("tar", "bsdtar", "gtar", "unzip", "ditto", "rsync", "cpio", "pax", "7z", "7za"):
-                    rest_args = group[index + 1:]
-                    if prog in ("tar", "bsdtar", "gtar") and not any(
-                            w in ("--extract", "--get") or (not w.startswith("--") and "x" in w.split("=")[0])
-                            for w in rest_args[:1] + [a for a in rest_args if a.startswith("-")]):
+            rest = strip_prefixes(group)
+            info = parse_placement(rest)
+            if info:
+                dest_tokens = list(info["dest_tokens"])
+                if info["uses_cwd"] and not dest_tokens:
+                    dest_tokens = ["."]
+                dests_in_scratch = []
+                for token in dest_tokens:
+                    try:
+                        dests_in_scratch.append(
+                            conversation_scratch_contains(canonical(token, place_cwd), place_base)
+                        )
+                    except SystemExit:
+                        raise
+                    except Exception:
                         continue
-                    for w in rest_args:
-                        operand = w[2:] if w.startswith("-C") and len(w) > 2 else w
-                        if operand.startswith("-"):
-                            continue
-                        try:
-                            if conversation_scratch_contains(canonical(operand, cwd), place_base):
-                                emit("block", RECOVERY)
-                        except SystemExit:
-                            raise
-                        except Exception:
-                            continue
-                    continue
-                if prog not in ("mv", "cp"):
-                    continue
-                args = [w for w in group[index + 1:] if not w.startswith("-")]
-                if prog == "cp" and not any(
-                        w.startswith("-") and (w in ("--archive", "--recursive", "--no-dereference")
-                                               or (not w.startswith("--") and any(c in w[1:] for c in "aRrPd")))
-                        for w in group[index + 1:]):
-                    continue
-                if len(args) < 2:
-                    continue
+                if any(dests_in_scratch):
+                    if info["kind"] in ("extract", "rsync"):
+                        emit("block", RECOVERY)
+                    else:
+                        for source in info["sources"]:
+                            try:
+                                path = expanded_path(source, place_cwd)
+                                if os.path.islink(path) or os.path.isdir(path) or not os.path.lexists(path):
+                                    emit("block", RECOVERY)
+                            except SystemExit:
+                                raise
+                            except Exception:
+                                continue
+            rest_prog = rest[0] if rest else ""
+            if rest_prog in ("cd", "pushd") and len(rest) == 2 and rest[1] not in ("-",):
                 try:
-                    dest = canonical(args[-1], cwd)
-                    if not conversation_scratch_contains(dest, place_base):
-                        continue
-                    for source in args[:-1]:
-                        path = expanded_path(source, cwd)
-                        if os.path.islink(path) or os.path.isdir(path) or not os.path.lexists(path):
-                            emit("block", RECOVERY)
-                except SystemExit:
-                    raise
+                    place_cwd = canonical(rest[1], place_cwd)
                 except Exception:
-                    continue
+                    pass
         # Worker shells do not inherit BOSS_DATA_DIR. Any expansion of
         # $BOSS_DATA_DIR or ${BOSS_DATA_DIR} is therefore empty or
         # attacker-controlled, while expandvars still resolves this process's

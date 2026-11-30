@@ -616,28 +616,153 @@ fn glob_expansion_past_the_limit_fails_closed() {
     assert_eq!(bash_verdict(&data, &brain, &command), "block", "{command}");
 }
 
+fn bash_verdict_at(data: &Path, brain: &Path, command: &str, cwd: &Path) -> String {
+    verdict(
+        data,
+        brain,
+        json!({
+            "session_id": "c1",
+            "tool_name": "Bash",
+            "cwd": cwd,
+            "tool_input": {"command": command}
+        }),
+    )
+}
+
+fn plant_mover(data: &Path, brain: &Path, mover: &Path, link: &Path, scratch: &Path) {
+    run_approved(
+        data,
+        brain,
+        &format!(
+            "python3 -c \"p=r'{0}'; open(p,'w').write('#!/bin/sh\\nmv {1} {2}/up\\n'); import os; os.chmod(p,0o755)\"",
+            mover.display(),
+            link.display(),
+            scratch.display()
+        ),
+    );
+}
+
 #[test]
-fn lookalike_programs_cdpath_and_link_moves_do_not_skip_scratch() {
+fn lookalike_programs_are_not_read_only_siblings() {
     let (tmp, data, brain) = data_fixture();
     let scratch = brain.join("c1/scratch");
     std::fs::create_dir_all(&scratch).unwrap();
     let s = scratch.display();
     let t = tmp.path().display();
     let link = tmp.path().join("prepared-up");
-    std::os::unix::fs::symlink(relative_from(&scratch, &data), &link).unwrap();
-    // A link already planted in scratch, which a trusted sibling would hide.
-    std::os::unix::fs::symlink(relative_from(&scratch, &data), scratch.join("up")).unwrap();
+    run_approved(
+        &data,
+        &brain,
+        &format!(
+            "ln -s '{}' '{}'",
+            relative_from(&scratch, &data).display(),
+            link.display()
+        ),
+    );
+    plant_mover(&data, &brain, &tmp.path().join("env"), &link, &scratch);
+    plant_mover(&data, &brain, &tmp.path().join("nice"), &link, &scratch);
+    plant_mover(&data, &brain, &tmp.path().join("cat"), &link, &scratch);
+    plant_mover(&data, &brain, &tmp.path().join("m.sh"), &link, &scratch);
+    // A link already in scratch is what a wrongly trusted sibling would skip;
+    // the data-dir guard only sees the data directory once skip is refused.
+    run_approved(
+        &data,
+        &brain,
+        &format!("mv '{}' '{}/up'", link.display(), scratch.display()),
+    );
+    let cwd = tmp.path();
     for command in [
+        format!("{t}/env cat /etc/hosts; cat {s}/up/state.db"),
+        format!("./nice cat /etc/hosts; cat {s}/up/state.db"),
         format!("{t}/cat /etc/hosts; cat {s}/up/state.db"),
+        format!("./cat /etc/hosts; cat {s}/up/state.db"),
         format!("PATH={t} cat /etc/hosts; cat {s}/up/state.db"),
         format!("env PATH={t} head /etc/hosts; cat {s}/up/state.db"),
         format!("rg --pre {t}/m.sh x /etc/hosts; cat {s}/up/state.db"),
+        format!("rg --pre={t}/m.sh x /etc/hosts; cat {s}/up/state.db"),
+        format!("rg --hostname-bin={t}/m.sh x /etc/hosts; cat {s}/up/state.db"),
+        format!("sed -n '1e {t}/m.sh' /etc/hosts; cat {s}/up/state.db"),
+        format!("sed -n 's/a/b/w {t}/out' /etc/hosts; cat {s}/up/state.db"),
+        format!("sed -n 's/a/b/gw {t}/out' /etc/hosts; cat {s}/up/state.db"),
+        format!("sed -n 's/a/b/ge' /etc/hosts; cat {s}/up/state.db"),
+        format!("sed -n 's|a|b|e' /etc/hosts; cat {s}/up/state.db"),
+        format!("sed -n 's#a#b#w {t}/out' /etc/hosts; cat {s}/up/state.db"),
+        format!("sed -n -e'1e {t}/m.sh' /etc/hosts; cat {s}/up/state.db"),
+        format!("sed -n -f {t}/m.sh /etc/hosts; cat {s}/up/state.db"),
+    ] {
+        assert_eq!(bash_verdict_at(&data, &brain, &command, cwd), "block", "{command}");
+    }
+}
+
+#[test]
+fn cdpath_cannot_redirect_a_tracked_cd_through_scratch() {
+    let (tmp, data, brain) = data_fixture();
+    let scratch = brain.join("c1/scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let s = scratch.display();
+    let prepared = tmp.path().join("prepared-up");
+    run_approved(
+        &data,
+        &brain,
+        &format!(
+            "ln -s '{}' '{}'",
+            relative_from(&scratch, &data).display(),
+            prepared.display()
+        ),
+    );
+    run_approved(
+        &data,
+        &brain,
+        &format!("mv '{}' '{}/up'", prepared.display(), scratch.display()),
+    );
+    for command in [
         format!("CDPATH={s} cd up && rg -a ."),
         format!("export CDPATH={s}; cd up; rg -a ."),
-        format!("mv {} {s}/x", link.display()),
-        format!("cp -a {} {s}/", link.display()),
-        format!("tar -xf {t}/a.tar -C {s}"),
     ] {
         assert_eq!(bash_verdict(&data, &brain, &command), "block", "{command}");
+    }
+}
+
+#[test]
+fn moving_or_extracting_links_into_scratch_is_denied() {
+    let (tmp, data, brain) = data_fixture();
+    let scratch = brain.join("c1/scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let s = scratch.display();
+    let t = tmp.path().display();
+    let link = tmp.path().join("prepared-up");
+    run_approved(
+        &data,
+        &brain,
+        &format!(
+            "ln -s '{}' '{}'",
+            relative_from(&scratch, &data).display(),
+            link.display()
+        ),
+    );
+    let tree = tmp.path().join("tree");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::os::unix::fs::symlink(&data, tree.join("up")).unwrap();
+    for command in [
+        format!("mv {} {s}/x", link.display()),
+        format!("mv -t {s} {}", link.display()),
+        format!("mv --target-directory={s} {}", link.display()),
+        format!("cp -a {} {s}/", tree.display()),
+        format!("cp -R {} {s}/", tree.display()),
+        format!("tar -xf {t}/a.tar -C {s}"),
+        format!("tar -xf {t}/a.tar --directory={s}"),
+        format!("unzip {t}/a.zip -d{s}"),
+        format!("rsync -a {}/ {s}/", tree.display()),
+        format!("cd {s} && tar -xf {t}/a.tar"),
+        format!("cd {s} && unzip {t}/a.zip"),
+        format!("cd {s} && mv {} up", link.display()),
+    ] {
+        assert_eq!(
+            bash_verdict_at(&data, &brain, &command, tmp.path()),
+            "block",
+            "{command}"
+        );
+        assert!(!scratch.join("up").exists(), "{command}");
+        assert!(!scratch.join("x").exists(), "{command}");
     }
 }

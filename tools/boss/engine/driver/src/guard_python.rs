@@ -140,8 +140,9 @@ def program_uses_pattern_file(rest):
     return False
 
 
-SED_EXEC_OR_WRITE_RE = re.compile(r'(?:^|[/\s;{}!0-9$,])[ewW](?![A-Za-z0-9_])')
 RG_COMMAND_RUNNING_FLAGS = ("--pre", "--hostname-bin")
+SED_PRINT_COMMANDS = set("pdnNPqQl=xhHgG")
+SED_SAFE_S_FLAGS = set("gipImM0123456789")
 
 
 def program_runs_helper_command(rest):
@@ -156,38 +157,176 @@ def program_runs_helper_command(rest):
     return False
 
 
-def sed_script_runs_or_writes(args):
+def _sed_delimited(script, index, delim):
+    length = len(script)
+    while index < length:
+        char = script[index]
+        if char == chr(92) and index + 1 < length:
+            index += 2
+            continue
+        if char == delim:
+            return index + 1
+        if char == chr(10):
+            return None
+        index += 1
+    return None
+
+
+def _sed_address(script, index):
+    length = len(script)
+    while index < length and script[index] in " \t":
+        index += 1
+    if index >= length:
+        return index, True
+    char = script[index]
+    if char.isdigit():
+        while index < length and script[index].isdigit():
+            index += 1
+        return index, True
+    if char == "$":
+        return index + 1, True
+    if char == "/":
+        nxt = _sed_delimited(script, index + 1, "/")
+        return (nxt, True) if nxt is not None else (index, False)
+    if char == chr(92) and index + 1 < length:
+        nxt = _sed_delimited(script, index + 2, script[index + 1])
+        return (nxt, True) if nxt is not None else (index, False)
+    return index, True
+
+
+def _sed_script_is_print_only(script):
+    # Fail closed: only addresses plus print/delete/hold/s///y/// with a
+    # fully modelled flag run are trusted. e/w/W, other delimiters' exec
+    # flags, and any unparsed remainder keep the group untrusted.
+    index, length = 0, len(script)
+    while index < length:
+        char = script[index]
+        if char in " \t\r\n;{}":
+            index += 1
+            continue
+        if char == chr(35):
+            while index < length and script[index] != chr(10):
+                index += 1
+            continue
+        nxt, ok = _sed_address(script, index)
+        if not ok:
+            return False
+        had_address = nxt != index
+        index = nxt
+        if had_address and index < length and script[index] == ",":
+            index += 1
+            nxt, ok = _sed_address(script, index)
+            if not ok:
+                return False
+            index = nxt
+        while index < length and script[index] in " \t":
+            index += 1
+        if index < length and script[index] == "!":
+            index += 1
+            while index < length and script[index] in " \t":
+                index += 1
+        if index >= length:
+            return True
+        cmd = script[index]
+        index += 1
+        if cmd in "sS":
+            if index >= length:
+                return False
+            delim = script[index]
+            index += 1
+            index = _sed_delimited(script, index, delim)
+            if index is None:
+                return False
+            index = _sed_delimited(script, index, delim)
+            if index is None:
+                return False
+            while index < length and script[index] not in " \t\r\n;{}#":
+                if script[index] not in SED_SAFE_S_FLAGS:
+                    return False
+                index += 1
+        elif cmd in "yY":
+            if index >= length:
+                return False
+            delim = script[index]
+            index += 1
+            index = _sed_delimited(script, index, delim)
+            if index is None:
+                return False
+            index = _sed_delimited(script, index, delim)
+            if index is None:
+                return False
+        elif cmd not in SED_PRINT_COMMANDS:
+            return False
+    return True
+
+
+def sed_collect_scripts(args):
     scripts = []
-    for index, arg in enumerate(args):
+    index, length = 0, len(args)
+    while index < length:
+        arg = args[index]
         if arg == "--":
-            scripts.extend(args[index + 1:])
+            if not scripts and index + 1 < length:
+                scripts.append(args[index + 1])
             break
+        if arg in ("-e", "--expression"):
+            if index + 1 >= length:
+                return None
+            scripts.append(args[index + 1])
+            index += 2
+            continue
         if arg.startswith("--expression="):
             scripts.append(arg.split("=", 1)[1])
-        elif arg.startswith("-") and not arg.startswith("--"):
+            index += 1
             continue
-        elif arg.startswith("--"):
+        if arg.startswith("-e") and not arg.startswith("--"):
+            scripts.append(arg[2:])
+            index += 1
             continue
-        else:
-            scripts.append(arg)
-    return any(SED_EXEC_OR_WRITE_RE.search(script) for script in scripts)
+        if arg in ("-f", "--file") or arg.startswith("--file=") or (
+                arg.startswith("-f") and not arg.startswith("--")):
+            return None
+        if arg.startswith("-") and not arg.startswith("--"):
+            body = arg[1:]
+            if "i" in body or "f" in body:
+                return None
+            if "e" in body:
+                pos = body.find("e")
+                attached = body[pos + 1:]
+                if attached:
+                    scripts.append(attached)
+                elif index + 1 < length:
+                    scripts.append(args[index + 1])
+                    index += 2
+                    continue
+                else:
+                    return None
+            index += 1
+            continue
+        if arg.startswith("--"):
+            index += 1
+            continue
+        scripts.append(arg)
+        break
+    return scripts
 
 
 def sed_is_scratch_safe(args):
     has_n = False
-    if sed_script_runs_or_writes(args):
-        return False
     for arg in args:
         if arg == "--":
             break
         if arg in ("-i", "--in-place") or arg.startswith("--in-place="):
             return False
-        if arg.startswith("-") and not arg.startswith("--") and "i" in arg[1:]:
-            return False
         if arg in ("-n", "--quiet", "--silent") or (
                 arg.startswith("-") and not arg.startswith("--") and "n" in arg[1:]):
             has_n = True
-    return has_n
+    if not has_n:
+        return False
+    scripts = sed_collect_scripts(args)
+    if scripts is None:
+        return False
+    return all(_sed_script_is_print_only(script) for script in scripts)
 
 
 def group_is_scratch_safe(group):
@@ -197,6 +336,14 @@ def group_is_scratch_safe(group):
     # program a bare name resolves to, so no assignment is trusted.
     if any(ASSIGNMENT_RE.match(token) for token in stripped[:offset]):
         return False
+    # strip_prefix_offset matches wrappers by basename, so /tmp/env or
+    # ./nice would otherwise be treated as the real launcher.
+    for token in stripped[:offset]:
+        if ASSIGNMENT_RE.match(token):
+            continue
+        name = token[1:] if token.startswith("=") else token
+        if "/" in name:
+            return False
     rest = stripped[offset:]
     if not rest:
         return True
@@ -219,6 +366,244 @@ def group_is_scratch_safe(group):
 }
 
 pub const SCRATCH_SAFE_PROGRAMS_PY: &str = crate::render_scratch_safe_programs!();
+
+/// Shared placement-command parser for both command guards.
+///
+/// Returns normalised sources, destination tokens and whether extraction
+/// uses the tracked cwd. Each guard applies its own path policy to those
+/// tokens. Must be rendered after [`render_command_tokenizer!`].
+#[macro_export]
+macro_rules! render_placement_commands {
+    () => {
+        r#"
+LINK_PRESERVING_CP_FLAGS = set("aRrPdp")
+LINK_PRESERVING_CP_LONG = ("--archive", "--recursive", "--no-dereference", "--preserve")
+
+
+def parse_link_operands(rest):
+    """Targets and destination paths for ln / mv / cp -t."""
+    args = rest[1:]
+    dest_dir = None
+    operands = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            operands.extend(args[index + 1:])
+            break
+        if arg in ("-t", "--target-directory") and index + 1 < len(args):
+            dest_dir = args[index + 1]
+            index += 2
+            continue
+        if arg.startswith("--target-directory="):
+            dest_dir = arg.split("=", 1)[1]
+            index += 1
+            continue
+        if arg.startswith("-") and arg != "-" and not arg.startswith("--"):
+            if arg.endswith("t") and "T" not in arg[1:]:
+                if index + 1 < len(args):
+                    dest_dir = args[index + 1]
+                    index += 2
+                    continue
+            index += 1
+            continue
+        if arg.startswith("--"):
+            index += 1
+            continue
+        operands.append(arg)
+        index += 1
+    if dest_dir is not None:
+        return operands, [os.path.join(dest_dir, os.path.basename(target) or target) for target in operands], dest_dir
+    if not operands:
+        return [], [], None
+    if len(operands) == 1:
+        return operands, [os.path.basename(operands[0]) or operands[0]], None
+    dest = operands[-1]
+    targets = operands[:-1]
+    if len(targets) == 1:
+        return targets, [dest], None
+    return targets, [os.path.join(dest, os.path.basename(target) or target) for target in targets], dest
+
+
+def cp_creates_links(rest):
+    for arg in rest[1:]:
+        if arg == "--":
+            break
+        if arg in ("-s", "--symbolic-link", "-l", "--link"):
+            return True
+        if arg.startswith("-") and not arg.startswith("--") and ("s" in arg[1:] or "l" in arg[1:]):
+            return True
+    return False
+
+
+def cp_preserves_links(rest):
+    for arg in rest[1:]:
+        if arg == "--":
+            break
+        if arg.startswith("--"):
+            if arg.split("=", 1)[0] in LINK_PRESERVING_CP_LONG:
+                return True
+        elif arg.startswith("-") and arg != "-" and any(c in LINK_PRESERVING_CP_FLAGS for c in arg[1:]):
+            return True
+    return False
+
+
+def tar_extracts(rest):
+    for arg in rest[1:]:
+        if arg in ("--extract", "--get", "--list-extract"):
+            return True
+        if not arg.startswith("--") and (arg.startswith("-") or arg is rest[1]) and "x" in arg.lstrip("-").split("=")[0]:
+            return True
+    return False
+
+
+def consume_flag_value(args, index, shorts, longs):
+    arg = args[index]
+    for name in longs:
+        flag = "--" + name
+        if arg == flag:
+            if index + 1 < len(args):
+                return args[index + 1], index + 2
+            return "", index + 1
+        prefix = flag + "="
+        if arg.startswith(prefix):
+            return arg[len(prefix):], index + 1
+    if arg.startswith("--") or not arg.startswith("-") or arg == "-":
+        return None, index
+    body = arg[1:]
+    pos = 0
+    while pos < len(body):
+        if body[pos] in shorts:
+            attached = body[pos + 1:]
+            if attached:
+                return attached, index + 1
+            if index + 1 < len(args):
+                return args[index + 1], index + 2
+            return "", index + 1
+        pos += 1
+    return None, index
+
+
+def _positional_after_options(args):
+    operands = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            operands.extend(args[index + 1:])
+            break
+        if arg.startswith("-") and arg != "-":
+            index += 1
+            continue
+        operands.append(arg)
+        index += 1
+    return operands
+
+
+def _dest_tokens_from_link_operands(targets, destinations, dest_dir):
+    if dest_dir is not None:
+        return [dest_dir]
+    if len(targets) == 1:
+        return destinations[:1]
+    if destinations:
+        return [os.path.dirname(destinations[0]) or "."]
+    return []
+
+
+def parse_placement(rest):
+    """Normalised sources/destinations for a move, link-preserving copy or extraction.
+
+    Each guard resolves the returned tokens with its own path policy.
+    uses_cwd is True when an extractor writes into the tracked cwd because
+    no explicit destination flag was given.
+    """
+    if not rest:
+        return None
+    program = os.path.basename(rest[0])
+    args = rest[1:]
+    if program in ("mv", "cp"):
+        if program == "cp" and not cp_preserves_links(rest):
+            return None
+        targets, destinations, dest_dir = parse_link_operands(rest)
+        return {
+            "kind": program,
+            "sources": targets,
+            "dest_tokens": _dest_tokens_from_link_operands(targets, destinations, dest_dir),
+            "uses_cwd": False,
+        }
+    if program in ("tar", "bsdtar", "gtar"):
+        if not tar_extracts(rest):
+            return None
+        dests, index = [], 0
+        while index < len(args):
+            value, nxt = consume_flag_value(args, index, "C", ("directory",))
+            if value is not None:
+                dests.append(value)
+                index = nxt
+                continue
+            index += 1
+        return {"kind": "extract", "sources": [], "dest_tokens": dests, "uses_cwd": not dests}
+    if program == "unzip":
+        for arg in args:
+            if arg in ("-l", "-t", "-v", "-z", "-Z"):
+                return None
+            if arg.startswith("-") and not arg.startswith("--") and not arg.startswith("-d"):
+                if any(c in arg[1:] for c in "ltvzZ"):
+                    return None
+        dests, index = [], 0
+        while index < len(args):
+            value, nxt = consume_flag_value(args, index, "d", ("exdir",))
+            if value is not None:
+                dests.append(value)
+                index = nxt
+                continue
+            index += 1
+        return {"kind": "extract", "sources": [], "dest_tokens": dests, "uses_cwd": not dests}
+    if program in ("7z", "7za"):
+        command = next((arg for arg in args if not arg.startswith("-")), "")
+        if command not in ("x", "e"):
+            return None
+        dests, index = [], 0
+        while index < len(args):
+            value, nxt = consume_flag_value(args, index, "o", ("output",))
+            if value is not None:
+                dests.append(value)
+                index = nxt
+                continue
+            index += 1
+        return {"kind": "extract", "sources": [], "dest_tokens": dests, "uses_cwd": not dests}
+    if program == "ditto":
+        operands = _positional_after_options(args)
+        if len(operands) >= 2:
+            return {"kind": "extract", "sources": operands[:-1], "dest_tokens": operands[-1:], "uses_cwd": False}
+        return {"kind": "extract", "sources": operands, "dest_tokens": [], "uses_cwd": True}
+    if program == "rsync":
+        operands = _positional_after_options(args)
+        if not operands:
+            return {"kind": "rsync", "sources": [], "dest_tokens": [], "uses_cwd": True}
+        return {"kind": "rsync", "sources": operands[:-1], "dest_tokens": operands[-1:], "uses_cwd": False}
+    if program in ("cpio", "pax"):
+        dests, index = [], 0
+        while index < len(args):
+            value, nxt = consume_flag_value(args, index, "D", ("directory",))
+            if value is not None:
+                dests.append(value)
+                index = nxt
+                continue
+            index += 1
+        extracts = any(
+            arg in ("-i", "-r", "--extract") or (
+                arg.startswith("-") and not arg.startswith("--") and ("i" in arg[1:] or "r" in arg[1:]))
+            for arg in args)
+        if program == "pax" and not extracts:
+            return None
+        return {"kind": "extract", "sources": [], "dest_tokens": dests, "uses_cwd": not dests}
+    return None
+"#
+    };
+}
+
+pub const PLACEMENT_COMMANDS_PY: &str = crate::render_placement_commands!();
 
 /// Nested shell body extraction shared by the adapter and the data-dir guard.
 ///
@@ -1261,6 +1646,7 @@ pub fn with_command_tokenizer(template: &str) -> String {
         .replace("# COMMAND_TOKENIZER_FRAGMENT", CODEX_COMMAND_TOKENIZER_PY)
         .replace("# REVIEWER_BLOCKED_FRAGMENT", REVIEWER_BLOCKED_PROGRAMS_PY)
         .replace("# SCRATCH_SAFE_PROGRAMS_FRAGMENT", SCRATCH_SAFE_PROGRAMS_PY)
+        .replace("# PLACEMENT_COMMANDS_FRAGMENT", PLACEMENT_COMMANDS_PY)
         .replace("# NESTED_SHELL_BODIES_FRAGMENT", NESTED_SHELL_BODIES_PY)
 }
 
@@ -1526,5 +1912,52 @@ assert records[2][:1] == ["rg"], records
             .output()
             .unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    #[test]
+    fn scratch_safe_and_placement_parse_wrappers_sed_and_destinations() {
+        let script = super::with_command_tokenizer(
+            r#"
+import os, re, shlex
+# COMMAND_TOKENIZER_FRAGMENT
+# SCRATCH_SAFE_PROGRAMS_FRAGMENT
+# PLACEMENT_COMMANDS_FRAGMENT
+assert group_is_scratch_safe(['cat', '/etc/hosts'])
+assert group_is_scratch_safe(['env', 'cat', '/etc/hosts'])
+assert not group_is_scratch_safe(['/tmp/env', 'cat', '/etc/hosts'])
+assert not group_is_scratch_safe(['./nice', 'cat', '/etc/hosts'])
+assert not group_is_scratch_safe(['./cat', '/etc/hosts'])
+assert group_is_scratch_safe(['sed', '-n', 'p', '/etc/hosts'])
+assert group_is_scratch_safe(['sed', '-n', 's/a/b/g', '/etc/hosts'])
+assert not group_is_scratch_safe(['sed', '-n', 's/a/b/gw', 'out', '/etc/hosts'])
+assert not group_is_scratch_safe(['sed', '-n', 's/a/b/ge', '/etc/hosts'])
+assert not group_is_scratch_safe(['sed', '-n', 's|a|b|e', '/etc/hosts'])
+assert not group_is_scratch_safe(['sed', '-n', 's#a#b#w', 'out', '/etc/hosts'])
+assert not group_is_scratch_safe(['sed', '-n', "-e1e /tmp/m.sh", '/etc/hosts'])
+assert not group_is_scratch_safe(['sed', '-n', '-f', 's.sed', '/etc/hosts'])
+info = parse_placement(['mv', '-t', '/scratch', '/tmp/p'])
+assert info is not None and info['dest_tokens'] == ['/scratch'], info
+info = parse_placement(['mv', '--target-directory=/scratch', '/tmp/p'])
+assert info is not None and info['dest_tokens'] == ['/scratch'], info
+info = parse_placement(['tar', '-xf', 'a.tar', '--directory=/scratch'])
+assert info is not None and info['dest_tokens'] == ['/scratch'] and not info['uses_cwd'], info
+info = parse_placement(['tar', '-xf', 'a.tar'])
+assert info is not None and info['uses_cwd'] and info['dest_tokens'] == [], info
+info = parse_placement(['unzip', 'a.zip', '-d/scratch'])
+assert info is not None and info['dest_tokens'] == ['/scratch'], info
+info = parse_placement(['cp', '-a', '/tmp/tree', '/scratch/'])
+assert info is not None and info['kind'] == 'cp' and info['dest_tokens'] == ['/scratch/'], info
+"#,
+        );
+        let output = std::process::Command::new("python3")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

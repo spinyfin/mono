@@ -71,6 +71,9 @@ fn a_body_that_moves_a_prepared_link_into_scratch_is_denied() {
         for mover in [
             format!("import os; os.rename(\"{source}\", \"{dest}\")"),
             format!("import os; os.replace(\"{source}\", \"{dest}\")"),
+            format!("from os import replace; replace(\"{source}\", \"{dest}\")"),
+            format!("import os as o; o.replace(\"{source}\", \"{dest}\")"),
+            format!("from pathlib import Path as P; P(\"{source}\").replace(\"{dest}\")"),
             format!("import shutil; shutil.move(\"{source}\", \"{dest}\")"),
             format!("import shutil; shutil.copytree(\"{source}\", \"{dest}\", symlinks=True)"),
             format!("import pathlib; pathlib.Path(\"{source}\").rename(\"{dest}\")"),

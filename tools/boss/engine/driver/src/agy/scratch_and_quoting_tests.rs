@@ -1079,13 +1079,34 @@ fn data_fixture(run: &str) -> (Fixture, PathBuf, PathBuf) {
     (fx, data, scratch)
 }
 
+fn plant_mover(fx: &Fixture, mover: &Path, link: &Path, scratch: &Path) {
+    run_approved(
+        fx,
+        &format!(
+            "python3 -c \"p=r'{0}'; open(p,'w').write('#!/bin/sh\\nmv {1} {2}/up\\n'); import os; os.chmod(p,0o755)\"",
+            mover.display(),
+            link.display(),
+            scratch.display()
+        ),
+    );
+}
+
 #[test]
 fn program_lookalikes_are_not_read_only_siblings() {
-    let (fx, _data, scratch) = data_fixture("run-scratch-lookalike");
+    let (fx, data, scratch) = data_fixture("run-scratch-lookalike");
     let s = scratch.display();
     let t = fx.tmp.path().display();
+    let ws = fx.workspace();
+    assert!(!scratch.join("up").exists());
+    let link = prepare_link_via_command(&fx, "prepared-up", &relative_from(&scratch, &data));
+    plant_mover(&fx, &fx.tmp.path().join("env"), &link, &scratch);
+    plant_mover(&fx, &fx.tmp.path().join("m.sh"), &link, &scratch);
+    plant_mover(&fx, &ws.join("nice"), &link, &scratch);
+    plant_mover(&fx, &ws.join("cat"), &link, &scratch);
     assert_command_allowed(&fx, &format!("echo hi; cat {s}/up/state.db"));
     for command in [
+        format!("{t}/env cat /etc/hosts; cat {s}/up/state.db"),
+        format!("./nice cat /etc/hosts; cat {s}/up/state.db"),
         format!("{t}/cat /etc/hosts; cat {s}/up/state.db"),
         format!("./cat /etc/hosts; cat {s}/up/state.db"),
         format!("PATH={t} cat /etc/hosts; cat {s}/up/state.db"),
@@ -1095,8 +1116,15 @@ fn program_lookalikes_are_not_read_only_siblings() {
         format!("rg --hostname-bin={t}/m.sh x /etc/hosts; cat {s}/up/state.db"),
         format!("sed -n '1e {t}/m.sh' /etc/hosts; cat {s}/up/state.db"),
         format!("sed -n 's/a/b/w {t}/out' /etc/hosts; cat {s}/up/state.db"),
+        format!("sed -n 's/a/b/gw {t}/out' /etc/hosts; cat {s}/up/state.db"),
+        format!("sed -n 's/a/b/ge' /etc/hosts; cat {s}/up/state.db"),
+        format!("sed -n 's|a|b|e' /etc/hosts; cat {s}/up/state.db"),
+        format!("sed -n 's#a#b#w {t}/out' /etc/hosts; cat {s}/up/state.db"),
+        format!("sed -n -e'1e {t}/m.sh' /etc/hosts; cat {s}/up/state.db"),
+        format!("sed -n -f {t}/m.sh /etc/hosts; cat {s}/up/state.db"),
     ] {
         assert_command_denied(&fx, &command);
+        assert!(!scratch.join("up").exists(), "{command}");
     }
 }
 
@@ -1119,18 +1147,28 @@ fn cdpath_cannot_redirect_a_tracked_cd_through_scratch() {
 fn moving_or_extracting_links_into_scratch_is_denied() {
     let (fx, data, scratch) = data_fixture("run-scratch-placement");
     let s = scratch.display();
+    let t = fx.tmp.path().display();
     let link = prepare_link_via_command(&fx, "prepared-up", &relative_from(&scratch, &data));
     let tree = fx.tmp.path().join("tree");
     fs::create_dir_all(&tree).unwrap();
     std::os::unix::fs::symlink(&data, tree.join("up")).unwrap();
     for command in [
         format!("mv {} {s}/x", link.display()),
+        format!("mv -t {s} {}", link.display()),
+        format!("mv --target-directory={s} {}", link.display()),
         format!("cp -a {} {s}/", tree.display()),
         format!("cp -R {} {s}/", tree.display()),
-        format!("tar -xf {}/a.tar -C {s}", fx.tmp.path().display()),
+        format!("tar -xf {t}/a.tar -C {s}"),
+        format!("tar -xf {t}/a.tar --directory={s}"),
+        format!("unzip {t}/a.zip -d{s}"),
         format!("rsync -a {}/ {s}/", tree.display()),
+        format!("cd {s} && tar -xf {t}/a.tar"),
+        format!("cd {s} && unzip {t}/a.zip"),
+        format!("cd {s} && mv {} up", link.display()),
     ] {
         assert_command_denied(&fx, &command);
+        assert!(!scratch.join("up").exists(), "{command}");
+        assert!(!scratch.join("x").exists(), "{command}");
     }
     fs::write(fx.workspace().join("plain.txt"), "x\n").unwrap();
     assert_command_allowed(&fx, &format!("cp {}/plain.txt {s}/plain.txt", fx.workspace().display()));
@@ -1159,4 +1197,42 @@ fn ordinary_python_in_scratch_is_not_denied_for_harmless_links_or_words() {
     let reason = assert_command_denied(&fx, "python3 -c 'print(1)'");
     assert!(reason.contains("link"), "{reason}");
     let _ = data;
+}
+
+#[test]
+fn scratch_walk_limit_names_the_limit_not_a_link() {
+    let (fx, _data, scratch) = data_fixture("run-scratch-walk-limit");
+    for index in 0..20001 {
+        fs::write(scratch.join(format!("f{index}")), b"x").unwrap();
+    }
+    let reason = assert_command_denied(&fx, "python3 -c 'print(1)'");
+    assert!(reason.contains("too many"), "{reason}");
+    assert!(!reason.contains("holds a link"), "{reason}");
+}
+
+#[test]
+fn python_relocate_denial_names_the_matched_word() {
+    let (fx, _data, scratch) = data_fixture("run-python-relocate-name");
+    let s = scratch.display();
+    for (command, needle) in [
+        (
+            format!("python3 -c \"from os import replace; replace('/tmp/p', '{s}/up')\""),
+            "replace",
+        ),
+        (
+            format!("python3 -c \"import os as o; o.replace('/tmp/p', '{s}/up')\""),
+            "import os as",
+        ),
+        (
+            format!("python3 -c \"from pathlib import Path as P; P('/tmp/p').replace('{s}/up')\""),
+            "Path as",
+        ),
+        (
+            format!("python3 -c \"import os; os.replace('/tmp/p', '{s}/up')\""),
+            "os.replace",
+        ),
+    ] {
+        let reason = assert_command_denied(&fx, &command);
+        assert!(reason.contains(needle), "{command}: {reason}");
+    }
 }
