@@ -33,6 +33,12 @@ const PANE_ID_KEY: &str = "coordinator.tmux_pane_id";
 /// current spawn token. Bound to that token so a new session cannot inherit
 /// stale evidence about the one it replaced.
 const LIVENESS_PASSED_AT_KEY: &str = "coordinator.tmux_liveness_passed_at";
+/// Canonical experiment arm set in force when this session's spawn intent
+/// was committed (`boss_feature_flags::ExperimentArmSet::encode`). Empty
+/// when the spawn did not record arms; [`WorkDb::coordinator_tmux_record`]
+/// maps absent and empty values to `None` so pre-existing records stay
+/// indistinguishable from "not recorded".
+const EXPERIMENT_ARMS_KEY: &str = "coordinator.tmux_experiment_arms";
 
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
@@ -53,6 +59,11 @@ pub struct CoordinatorTmuxRecord {
     pub pane_id: Option<String>,
     /// The last time the liveness checks passed for this spawn token.
     pub liveness_passed_at: Option<i64>,
+    /// Canonical experiment arm set this session launched under.
+    /// `None` for a record predating this field, or a spawn that did not
+    /// record arms — never a guess. Empty encoding `"{}"` means recorded
+    /// and nothing was running.
+    pub experiment_arms: Option<String>,
 }
 
 #[work_db_boundary::instrument]
@@ -176,6 +187,10 @@ impl WorkDb {
         let spawned_at = value_for(SPAWNED_AT_KEY)?.and_then(|v| v.trim().parse::<i64>().ok());
         let pane_id = value_for(PANE_ID_KEY)?.filter(|v| !v.is_empty());
         let liveness_passed_at = value_for(LIVENESS_PASSED_AT_KEY)?.and_then(|v| v.trim().parse::<i64>().ok());
+        // Same compat posture: a record from before this key was written, or
+        // an empty value from a spawn that did not record arms, has no
+        // opinion. `"{}"` is a recorded empty set and is kept.
+        let experiment_arms = value_for(EXPERIMENT_ARMS_KEY)?.filter(|v| !v.is_empty());
         Ok(Some(CoordinatorTmuxRecord {
             session_name,
             spawn_token,
@@ -185,6 +200,7 @@ impl WorkDb {
             spawned_at,
             pane_id,
             liveness_passed_at,
+            experiment_arms,
         }))
     }
 
@@ -193,12 +209,39 @@ impl WorkDb {
     /// `claude_version` is best-effort (the probe that produced it never
     /// fails session creation) and stored as an empty string when absent;
     /// [`Self::coordinator_tmux_record`] maps that back to `None`.
+    ///
+    /// Leaves experiment arms unrecorded (`None` on read). Convenience
+    /// wrapper over [`Self::record_coordinator_tmux_spawn_intent_with_experiment_arms`]
+    /// so existing callers keep compiling.
     pub fn record_coordinator_tmux_spawn_intent(
         &self,
         session_name: &str,
         spawn_token: &str,
         model: &str,
         claude_version: Option<&str>,
+    ) -> Result<()> {
+        self.record_coordinator_tmux_spawn_intent_with_experiment_arms(
+            session_name,
+            spawn_token,
+            model,
+            claude_version,
+            None,
+        )
+    }
+
+    /// Persist the coordinator's complete `intended` record atomically,
+    /// including the experiment arm set in force at spawn.
+    ///
+    /// `experiment_arms` is the canonical encoding. `None` or empty leaves
+    /// the field unrecorded so a pre-existing record reads back as `None`.
+    /// `"{}"` is a recorded empty set and is kept.
+    pub fn record_coordinator_tmux_spawn_intent_with_experiment_arms(
+        &self,
+        session_name: &str,
+        spawn_token: &str,
+        model: &str,
+        claude_version: Option<&str>,
+        experiment_arms: Option<&str>,
     ) -> Result<()> {
         let mut conn = self.connect()?;
         let spawned_at = boss_engine_utils::epoch_time::now_epoch_secs().to_string();
@@ -215,6 +258,7 @@ impl WorkDb {
             (SPAWNED_AT_KEY, spawned_at.as_str()),
             (PANE_ID_KEY, ""),
             (LIVENESS_PASSED_AT_KEY, ""),
+            (EXPERIMENT_ARMS_KEY, experiment_arms.unwrap_or_default()),
         ] {
             tx.execute(
                 "INSERT INTO metadata (key, value) VALUES (?1, ?2)
@@ -375,6 +419,7 @@ mod tests {
                 spawned_at: None,
                 pane_id: None,
                 liveness_passed_at: None,
+                experiment_arms: None,
             }
         );
         assert!(!db.record_coordinator_tmux_session_created("token-b").unwrap());
@@ -419,5 +464,87 @@ mod tests {
         assert_eq!(record.pane_id.as_deref(), Some("%created"));
         assert!(record.liveness_passed_at.is_some());
         assert_eq!(record.spawn_state, "created");
+    }
+
+    #[test]
+    fn experiment_arms_round_trip_and_absent_or_empty_read_as_none() {
+        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        db.record_coordinator_tmux_spawn_intent("boss-coordinator", "token-a", "opus", None)
+            .unwrap();
+        assert_eq!(
+            db.coordinator_tmux_record().unwrap().unwrap().experiment_arms,
+            None,
+            "the four-argument writer leaves arms unrecorded"
+        );
+
+        db.connect()
+            .unwrap()
+            .execute("DELETE FROM metadata WHERE key = ?1", [EXPERIMENT_ARMS_KEY])
+            .unwrap();
+        assert_eq!(
+            db.coordinator_tmux_record().unwrap().unwrap().experiment_arms,
+            None,
+            "a pre-existing record with no key reads as None"
+        );
+
+        db.record_coordinator_tmux_spawn_intent_with_experiment_arms(
+            "boss-coordinator",
+            "token-a",
+            "opus",
+            None,
+            Some(""),
+        )
+        .unwrap();
+        assert_eq!(
+            db.coordinator_tmux_record().unwrap().unwrap().experiment_arms,
+            None,
+            "an empty value maps to None"
+        );
+
+        let encoded = r#"{"coord_alpha":"treatment"}"#;
+        db.record_coordinator_tmux_spawn_intent_with_experiment_arms(
+            "boss-coordinator",
+            "token-a",
+            "opus",
+            Some("2.1.0"),
+            Some(encoded),
+        )
+        .unwrap();
+        let record = db.coordinator_tmux_record().unwrap().unwrap();
+        assert_eq!(record.experiment_arms.as_deref(), Some(encoded));
+        assert_eq!(record.spawn_token, "token-a");
+        assert_eq!(record.launched_claude_version.as_deref(), Some("2.1.0"));
+
+        db.record_coordinator_tmux_spawn_intent_with_experiment_arms(
+            "boss-coordinator",
+            "token-a",
+            "opus",
+            None,
+            Some("{}"),
+        )
+        .unwrap();
+        assert_eq!(
+            db.coordinator_tmux_record()
+                .unwrap()
+                .unwrap()
+                .experiment_arms
+                .as_deref(),
+            Some("{}"),
+            "a recorded empty set is kept, not mapped to None"
+        );
+
+        assert!(
+            db.record_coordinator_tmux_session_created_with_pane("token-a", "%p")
+                .unwrap()
+        );
+        assert_eq!(
+            db.coordinator_tmux_record()
+                .unwrap()
+                .unwrap()
+                .experiment_arms
+                .as_deref(),
+            Some("{}"),
+            "pane confirmation must not rewrite launch-time arms"
+        );
     }
 }

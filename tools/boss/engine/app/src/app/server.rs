@@ -796,6 +796,8 @@ async fn serve_scoped(
                     boss_engine_runtime::coordinator_tmux::resolve_active_handle(&tmux, legacy_tmux.as_ref())
                         .await
                         .clone();
+                let experiment_arms =
+                    sessions::coordinator_experiment_arms(&coordinator_supervisor_state.feature_flags);
                 let restart = match working_directory {
                     Some(working_directory) => Some(
                         boss_engine_runtime::coordinator_tmux::restart_if_dead(
@@ -808,6 +810,7 @@ async fn serve_scoped(
                                 .version_probe(&boss_engine_runtime::coordinator_tmux::RealClaudeVersionProbe)
                                 .design_docs(&coordinator_supervisor_state.design_docs)
                                 .maybe_engine_socket_path(coordinator_supervisor_state.coordinator_engine_socket())
+                                .experiment_arms(experiment_arms.as_str())
                                 .build(),
                             restart_failures.restart_churn(),
                         )
