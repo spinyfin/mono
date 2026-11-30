@@ -390,8 +390,9 @@ impl WorkDb {
 
         // Cascade after the execution is marked `completed`: `gating_prereqs_for`
         // treats an `in_review` revision with a non-terminal execution as a live
-        // chain writer, so cascading before the execution update left dependents
-        // gated and their executions in `waiting_dependency`.
+        // chain writer, so a cascade run before the execution update would still
+        // see this revision as live and leave its dependents in
+        // `waiting_dependency`.
         if new_status != task.status {
             cascade_dependents_after_prereq_status_change(&mut pending, &tx, &task.id, new_status.as_str(), &now)?;
         }

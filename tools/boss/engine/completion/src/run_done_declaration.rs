@@ -596,9 +596,12 @@ impl WorkerCompletionHandler {
         } else {
             None
         };
-        // A hold with no head is one nothing can release, so a delivery whose
-        // head cannot be read fails visibly instead of taking it.
-        if holds_revision_for_review && delivered_head.is_none() {
+        // In batch mode a hold with no head is one nothing can release, so a
+        // delivery whose head cannot be read fails visibly instead of taking
+        // it. The legacy single-reviewer hold is released by that reviewer's
+        // own verdict and needs no head.
+        if holds_revision_for_review && delivered_head.is_none() && self.feature_flags.is_enabled("review_batch_fanout")
+        {
             return self.fail_delivery_with_unreadable_head(execution, &pr_url).await;
         }
 
