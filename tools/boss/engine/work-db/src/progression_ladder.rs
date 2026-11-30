@@ -651,6 +651,9 @@ pub(crate) fn retract_unwarranted_questions(
             }
         }
     }
+    retraction
+        .retracted
+        .extend(crate::answer_actions::recheck_open_progression_questions(tx, pending)?);
     Ok(retraction)
 }
 
@@ -673,25 +676,25 @@ impl<T> Default for LadderPass<T> {
 }
 
 /// The item's state before the engine's question parked it, so the owner's
-/// answer can put it back.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+/// answer (or a premise-driven withdrawal) can put it back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
-struct PriorState {
-    status: String,
-    blocked_reason: Option<String>,
-    blocked_detail: Option<String>,
-    blocked_attempt_id: Option<String>,
-    autostart: bool,
-    dispatch_failed_reason: Option<String>,
-    dispatch_failed_error: Option<String>,
-    dispatch_failed_at: Option<String>,
-    last_status_actor: String,
+pub(crate) struct PriorState {
+    pub(crate) status: String,
+    pub(crate) blocked_reason: Option<String>,
+    pub(crate) blocked_detail: Option<String>,
+    pub(crate) blocked_attempt_id: Option<String>,
+    pub(crate) autostart: bool,
+    pub(crate) dispatch_failed_reason: Option<String>,
+    pub(crate) dispatch_failed_error: Option<String>,
+    pub(crate) dispatch_failed_at: Option<String>,
+    pub(crate) last_status_actor: String,
     /// Who produced the failure, so a restored `worker_failed` keeps its
     /// provenance (a declared blocker stays one).
-    basis: Option<String>,
+    pub(crate) basis: Option<String>,
 }
 
-fn capture_prior(conn: &Connection, item_id: &str) -> Result<PriorState> {
+pub(crate) fn capture_prior(conn: &Connection, item_id: &str) -> Result<PriorState> {
     let mut prior = conn.query_row(
         "SELECT status, blocked_reason, blocked_detail, blocked_attempt_id, autostart,
                 dispatch_failed_reason, dispatch_failed_error, CAST(dispatch_failed_at AS TEXT), last_status_actor
@@ -730,7 +733,7 @@ fn capture_prior(conn: &Connection, item_id: &str) -> Result<PriorState> {
 /// statement (SQLite reads `'now'` once per statement, triggers included), not
 /// from a clock read taken earlier: a second ticking over in between would
 /// leave the waiver one second older than the state and silently void it.
-fn restore_prior(
+pub(crate) fn restore_prior(
     conn: &Connection,
     item_id: &str,
     prior: Option<&PriorState>,
@@ -915,6 +918,7 @@ pub(crate) fn file_question_with_details(
         .map_err(anyhow::Error::msg)?;
     let stuck_classification = crate::stuck_report::classification(conn, &task, None)?;
     let prior = capture_prior(conn, item_id)?;
+    let premises = crate::answer_actions::capture_for_ladder_question(conn, &task, &prior, &stuck_classification)?;
     let question_id = next_id("oq");
     let now = now_string();
     conn.execute(
@@ -931,6 +935,7 @@ pub(crate) fn file_question_with_details(
             stuck_classification
         ],
     )?;
+    crate::answer_actions::store_question_premises(conn, &question_id, &premises)?;
     crate::progression_done::park_awaiting_answer(conn, item_id, QUESTION_TEXT, "progression_ladder_question")?;
     conn.execute(
         "INSERT INTO progression_ladder

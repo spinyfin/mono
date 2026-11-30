@@ -90,6 +90,19 @@ The change is resolved again inside the answer's transaction. A deleted target i
 
 A deleted or terminal revision to be archived, an already-standing merge request, an unchanged priority, a dependency already removed, a start whose item already has a queued or running run, or a stop-worker with no live worker instead records the answer with “nothing was left to change”. If the priority has changed since the question was asked, the chosen priority overwrites it.
 
+## Withdrawing cards whose premise no longer holds
+
+When a progression run (or the escalation ladder) raises a question, the engine records the facts the question was computed from in `metadata` under `operator_question.premises.<question-id>`:
+
+- **Referenced rows** (`referenced_rows`): every neighbour row named by `--on-answer`, a link-prerequisite target, or the question's text, options, and explanation, together with its status and whether it was deleted when the question was asked.
+- **Blocking edges** (`blocking_edges`): `blocks` edges gating the item itself or touching a referenced row.
+- **Pull-request facts** (`pr`): the chain root's `pr_head_sha`, plus `ci_required_state` when the question was raised from a CI-related stuck state or CI-fix revision, and `pr_mergeable_state` when raised from a conflict state or conflict revision.
+- **Pre-question state** (`prior_state`): the item's state before `awaiting_operator_answer` parked it.
+
+Those premises are re-checked whenever rows are deleted or change status, `blocks` edges are added or removed, or the merge poller (or a `pr status --refresh` probe) observes new pull-request state. When any recorded premise no longer holds, the engine withdraws the card immediately (`status = 'withdrawn'`) with a specific `withdrawn_reason` (for example `withdrawn: the row it asked about (<id>) was deleted`, `withdrawn: blocking edge <dependent> -> <prerequisite> was removed`, or `withdrawn: pull request head moved (<old> -> <new>)`) and restores the item's pre-question state (`in_review` for an open PR owner) without waiting for the owner.
+
+Cards whose premises still hold stay open: unrelated row edits, unreferenced sibling revisions, polls that report the same head and check state, and background CI completions on non-CI product questions leave the card untouched.
+
 ## Moot CI-fix attempts
 
 A CI-fix revision is created by a `ci_remediations` attempt, and the two are meant to end together. When the revision never gets a worker (its run was cancelled, it was left with automatic start off), the attempt stays `pending` with nothing to finish it, and:
@@ -98,7 +111,7 @@ A CI-fix revision is created by a `ci_remediations` attempt, and the two are mea
 - for a merge-queue failure, the PR's stored CI state reads `fail` although every check on its head passes;
 - the board keeps the attempt's "ci failing (n/m)" badge.
 
-On every open probe with green head CI, whatever the mergeability, the merge poller retires such an attempt, archives its revision and releases what waited on it. That includes an item held on `awaiting_operator_answer` with an open question and an active CI-fix: the poller probes it only for this retire, leaves the question's hold in place, and does not admit the row to automatic remediation or merge.
+On every open probe with green head CI, whatever the mergeability, the merge poller retires such an attempt, archives its revision and releases what waited on it. That includes an item held on `awaiting_operator_answer` with an open question: the poller probes it to retire a moot fix and re-check any progression question's pull-request premises. If the question was a worker question (or its premises still hold), the question hold stays in place and the row is not admitted to automatic remediation or merge; if retiring the fix or advancing the PR invalidated a progression question's premise, that card is withdrawn and the item returns to `in_review`.
 
 A merge-queue failure is not a required check on the PR head. Head CI is green by construction for those, so a ready or autostart queue-side fix stays pending until one of the three reasons below. Closing it on green head CI alone would drop a real prerequisite. The next writer that can make a queue-side fix moot is a runnable revision of the same PR chain, not a parked dependent or a dependent on another PR.
 

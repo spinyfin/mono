@@ -820,8 +820,7 @@ fn progression_verbs_report_missing_malformed_and_unknown_fields() {
         for bad in ["", "   ", "not an id", "42", "T", "Tx1", "task_a b"] {
             assert!(!errs(kind, json!({"on": bad})).is_empty(), "{kind} accepted `{bad}`");
         }
-        let short = format!("T{}", 7);
-        for good in ["task_abc", "task_123", short.as_str()] {
+        for good in ["task_abc", "task_123", "T7"] {
             ok(kind, json!({"on": good}));
         }
     }
@@ -965,6 +964,7 @@ fn run_done_superseded_by_accepts_pr_references_only_on_delivered() {
     let parsed: RunDoneProposalPayload = serde_json::from_str(&blocked_canonical).unwrap();
     assert_eq!(parsed.superseded_by.as_deref(), Some("#2977"));
 }
+
 #[test]
 fn finding_disposition_accepts_checkable_evidence_and_rejects_uncheckable_or_missing() {
     for (disposition, evidence) in [

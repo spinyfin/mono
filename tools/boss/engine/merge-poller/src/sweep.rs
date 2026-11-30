@@ -1678,8 +1678,10 @@ pub(crate) async fn dispatch_ci_axis(
 /// leave conflict revisions alone. Publishes a work-item invalidation when
 /// anything was archived, since neither retire path notifies the board.
 ///
-/// Probe an item held for an owner question only to retire a moot CI-fix.
-/// The question's hold stays; the item is not admitted to [`sweep_one`].
+/// Probe an item held for an owner question only to retire a moot CI-fix or
+/// withdraw a progression question whose PR premises no longer hold. While the
+/// question stays open, its hold stays and the item is not admitted to
+/// [`sweep_one`].
 pub(crate) async fn observe_awaiting_answer_for_moot_ci_fix(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
@@ -1692,8 +1694,28 @@ pub(crate) async fn observe_awaiting_answer_for_moot_ci_fix(
         Some(Ok(state)) => state,
         _ => return,
     };
-    let PrLifecycleState::Open(open) = &probe_result.state else {
-        return;
+    let open = match &probe_result.state {
+        PrLifecycleState::Open(open) => open,
+        PrLifecycleState::Merged | PrLifecycleState::ClosedUnmerged => {
+            let terminal = match &probe_result.state {
+                PrLifecycleState::Merged => "merged",
+                PrLifecycleState::ClosedUnmerged => "closed",
+                PrLifecycleState::Open(_) => unreachable!(),
+            };
+            if work_db
+                .withdraw_progression_question_for_terminal_pr(&candidate.work_item_id, terminal)
+                .unwrap_or(false)
+            {
+                publisher
+                    .publish_work_item_changed(
+                        &candidate.product_id,
+                        &candidate.work_item_id,
+                        "progression_question_withdrawn",
+                    )
+                    .await;
+            }
+            return;
+        }
     };
     let known_queue = retire_moot_revisions(work_db, publisher, host, candidate, probe_result, open)
         .await

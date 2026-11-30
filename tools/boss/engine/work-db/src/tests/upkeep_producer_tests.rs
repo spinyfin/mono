@@ -690,7 +690,7 @@ const NOT_UPKEEP: &[(&str, &str)] = &[
     ),
     (
         "list_chores_awaiting_operator_answer_with_active_ci_fix",
-        "observation-only for the merge poller's moot CI-fix retire; it never nominates or mints, and the question hold is not a parked row",
+        "observation-only for the merge poller's moot CI-fix retire and progression-question premise recheck; it never nominates or mints, and the question hold is not a parked row",
     ),
 ];
 

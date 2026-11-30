@@ -267,11 +267,10 @@ fn a_change_the_engine_already_made_is_not_an_error_when_the_answer_arrives() {
     let fx = fx();
     let stuck = stuck(&fx);
     ask(&fx, &stuck, skip_or_run(&stuck));
-    // The revision is closed by something else before the owner answers.
-    fx.sql(&format!(
-        "UPDATE tasks SET status = 'archived', deleted_at = 'now' WHERE id = '{}'",
-        stuck.ci_fix
-    ));
+    // Simulate a pre-upgrade question stored before premises were recorded, so
+    // closing the revision leaves the card open for the late answer to hit.
+    fx.sql("DELETE FROM metadata WHERE key LIKE 'operator_question.premises.%'");
+    assert_eq!(fx.db.retire_moot_pending_ci_fixes(&stuck.item, true).unwrap().len(), 1);
     assert_eq!(fx.task(&stuck.ci_fix).status, TaskStatus::Archived);
 
     answer(&fx, &stuck.item, OperatorAnswer::YesNo { value: true }).expect("nothing left to do is not a failure");
@@ -285,6 +284,304 @@ fn a_change_the_engine_already_made_is_not_an_error_when_the_answer_arrives() {
     assert_eq!(
         fx.db.list_operator_questions(&stuck.item).unwrap()[0].status,
         OperatorQuestionStatus::Answered
+    );
+}
+
+fn poll_pr<'a>(head_sha: Option<&'a str>, ci_state: &'a str, mergeable: &'a str) -> PrPollStateInput<'a> {
+    PrPollStateInput {
+        caller: "test",
+        ci_required_state: ci_state,
+        review_required_state: "pending",
+        ci_required_detail: None,
+        review_required_detail: None,
+        merge_queue_state: None,
+        merge_queue_detail: None,
+        preserve_merge_queue_state: false,
+        pr_mergeable_state: mergeable,
+        pr_merge_state_status: None,
+        pr_head_sha: head_sha,
+        pr_updated_at: None,
+    }
+}
+
+#[tokio::test]
+async fn deleting_the_referenced_row_withdraws_the_card_and_restores_the_item() {
+    let fx = fx();
+    let stuck = stuck(&fx);
+    ask(&fx, &stuck, skip_or_run(&stuck));
+    let mut sub = fx.db.event_bus().subscribe(boss_event_bus::TopicFilter::kind(
+        boss_event_bus::EventKind::WorkItemChanged,
+    ));
+
+    fx.db.delete_work_item(&stuck.ci_fix).unwrap();
+
+    let record = &fx.db.list_operator_questions(&stuck.item).unwrap()[0];
+    assert_eq!(record.status, OperatorQuestionStatus::Withdrawn);
+    let reason = record.withdrawn_reason.as_deref().expect("withdrawn reason recorded");
+    assert!(reason.contains("withdrawn: the row it asked about"), "{reason}");
+    assert!(reason.contains(&stuck.ci_fix), "{reason}");
+    assert!(reason.contains("was deleted"), "{reason}");
+
+    let item = fx.task(&stuck.item);
+    assert_eq!(item.status, TaskStatus::InReview);
+    assert_eq!(item.blocked_reason, None);
+
+    let mut notified_parent = false;
+    while let Ok(Some(event)) = tokio::time::timeout(std::time::Duration::from_millis(50), sub.recv()).await {
+        if matches!(event, boss_event_bus::Event::WorkItemChanged { task_id, .. } if task_id == stuck.item) {
+            notified_parent = true;
+            break;
+        }
+    }
+    assert!(notified_parent, "withdrawing the card must notify board subscribers");
+
+    let late = answer(&fx, &stuck.item, OperatorAnswer::YesNo { value: true }).unwrap_err();
+    assert!(
+        matches!(
+            late.downcast_ref::<OperatorQuestionError>(),
+            Some(OperatorQuestionError::Conflict { state, .. }) if state == "withdrawn"
+        ),
+        "expected Conflict(withdrawn), got {late:#}"
+    );
+}
+
+#[test]
+fn deleting_a_row_named_only_in_question_details_withdraws_the_card() {
+    let fx = fx();
+    let stuck = stuck(&fx);
+    ask(
+        &fx,
+        &stuck,
+        json!({
+            "outcome": "blocked",
+            "summary": "Conflicting guidance between revisions",
+            "criterion": "3",
+            "question": {
+                "text": "Keep the banner layout from the earlier revision?",
+                "answer_type": {"kind": "yes_no"},
+                "explanation": format!(
+                    "Context:\nTwo revisions touch the banner.\nYes:\nKeep the layout.\nNo:\nDrop it.\n\
+                     Recommendation:\nI recommend Yes because it is simpler.\nDetails:\nReferences {}.",
+                    stuck.ci_fix
+                )
+            }
+        }),
+    );
+
+    fx.db.delete_work_item(&stuck.ci_fix).unwrap();
+
+    let record = &fx.db.list_operator_questions(&stuck.item).unwrap()[0];
+    assert_eq!(record.status, OperatorQuestionStatus::Withdrawn);
+    assert!(
+        record
+            .withdrawn_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("was deleted")),
+        "{:?}",
+        record.withdrawn_reason
+    );
+}
+
+#[test]
+fn status_edge_and_pr_changes_withdraw_progression_cards_whose_premises_break() {
+    // 1. Moot-fix reconciliation archives the referenced revision.
+    {
+        let fx = fx();
+        let stuck = stuck(&fx);
+        ask(&fx, &stuck, skip_or_run(&stuck));
+
+        assert_eq!(fx.db.retire_moot_pending_ci_fixes(&stuck.item, true).unwrap().len(), 1);
+
+        let record = &fx.db.list_operator_questions(&stuck.item).unwrap()[0];
+        assert_eq!(record.status, OperatorQuestionStatus::Withdrawn);
+        assert!(
+            record
+                .withdrawn_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("was archived")),
+            "{:?}",
+            record.withdrawn_reason
+        );
+        assert_eq!(fx.task(&stuck.item).status, TaskStatus::InReview);
+    }
+
+    // 2. Referenced row changes status (`todo` -> `active`).
+    {
+        let fx = fx();
+        let stuck = stuck(&fx);
+        ask(&fx, &stuck, skip_or_run(&stuck));
+
+        fx.db
+            .update_work_item(
+                &stuck.ci_fix,
+                WorkItemPatch {
+                    status: Some("active".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let record = &fx.db.list_operator_questions(&stuck.item).unwrap()[0];
+        assert_eq!(record.status, OperatorQuestionStatus::Withdrawn);
+        assert!(
+            record
+                .withdrawn_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("changed status (todo -> active)")),
+            "{:?}",
+            record.withdrawn_reason
+        );
+    }
+
+    // 3. Blocking edge removed (`conflict_work -> ci_fix`).
+    {
+        let fx = fx();
+        let stuck = stuck(&fx);
+        ask(&fx, &stuck, skip_or_run(&stuck));
+
+        assert!(
+            fx.db
+                .remove_dependency(RemoveDependencyInput {
+                    dependent: stuck.conflict_work.clone(),
+                    prerequisite: stuck.ci_fix.clone(),
+                    relation: None,
+                })
+                .unwrap()
+        );
+
+        let record = &fx.db.list_operator_questions(&stuck.item).unwrap()[0];
+        assert_eq!(record.status, OperatorQuestionStatus::Withdrawn);
+        assert!(
+            record
+                .withdrawn_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("blocking edge") && r.contains("was removed")),
+            "{:?}",
+            record.withdrawn_reason
+        );
+    }
+
+    // 4. PR head advances (`head-1` -> `head-2`).
+    {
+        let fx = fx();
+        let stuck = stuck(&fx);
+        fx.sql(&format!(
+            "UPDATE tasks SET pr_head_sha = 'head-1', pr_mergeable_state = 'conflicting' WHERE id = '{}'",
+            stuck.item
+        ));
+        ask(&fx, &stuck, skip_or_run(&stuck));
+
+        let outcome = fx
+            .db
+            .update_task_pr_poll_state(&stuck.item, poll_pr(Some("head-2"), "fail", "conflicting"))
+            .unwrap();
+        assert!(outcome.changed);
+
+        let record = &fx.db.list_operator_questions(&stuck.item).unwrap()[0];
+        assert_eq!(record.status, OperatorQuestionStatus::Withdrawn);
+        assert!(
+            record
+                .withdrawn_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("pull request head moved (head-1 -> head-2)")),
+            "{:?}",
+            record.withdrawn_reason
+        );
+        assert_eq!(fx.task(&stuck.item).status, TaskStatus::InReview);
+    }
+
+    // 5. PR checks flip from `fail` to `success` on a CI-premised question.
+    {
+        let fx = fx();
+        let stuck = stuck(&fx);
+        fx.sql(&format!(
+            "UPDATE tasks SET pr_head_sha = 'head-1', pr_mergeable_state = 'conflicting' WHERE id = '{}'",
+            stuck.item
+        ));
+        ask(&fx, &stuck, skip_or_run(&stuck));
+
+        fx.db
+            .update_task_pr_poll_state(&stuck.item, poll_pr(Some("head-1"), "success", "conflicting"))
+            .unwrap();
+
+        let record = &fx.db.list_operator_questions(&stuck.item).unwrap()[0];
+        assert_eq!(record.status, OperatorQuestionStatus::Withdrawn);
+        assert!(
+            record
+                .withdrawn_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("pull request checks changed (fail -> success)")),
+            "{:?}",
+            record.withdrawn_reason
+        );
+    }
+}
+
+#[test]
+fn a_card_whose_premise_still_holds_stays_open() {
+    let fx = fx();
+    let stuck = stuck(&fx);
+    fx.sql(&format!(
+        "UPDATE tasks SET pr_head_sha = 'head-1', pr_mergeable_state = 'conflicting' WHERE id = '{}'",
+        stuck.item
+    ));
+    let unreferenced_sibling = fx.revision_of(&stuck.item, "Unrelated typo fix", "todo");
+    let unrelated_chore = fx.chore("Separate backlog chore");
+    ask(&fx, &stuck, skip_or_run(&stuck));
+
+    // Deleting or editing rows the question did not ask about must not touch it.
+    fx.db.delete_work_item(&unrelated_chore).unwrap();
+    fx.db.delete_work_item(&unreferenced_sibling).unwrap();
+
+    // Re-polling the PR with the same head and failing check state leaves the premise true.
+    fx.db
+        .update_task_pr_poll_state(&stuck.item, poll_pr(Some("head-1"), "fail", "conflicting"))
+        .unwrap();
+
+    let record = &fx.db.list_operator_questions(&stuck.item).unwrap()[0];
+    assert_eq!(record.status, OperatorQuestionStatus::Open);
+    assert_eq!(record.withdrawn_reason, None);
+    assert_eq!(
+        fx.task(&stuck.item).blocked_reason.as_deref(),
+        Some("awaiting_operator_answer")
+    );
+
+    // A non-CI product question on a PR item stays open when background CI finishes at the same head.
+    fx.keys.set(fx.keys.get() + 1);
+    let product_decision_item = fx.pr_item("Feature needing product call", "pending");
+    fx.sql(&format!(
+        "UPDATE tasks SET pr_head_sha = 'head-a' WHERE id = '{product_decision_item}'"
+    ));
+    fx.fail(&product_decision_item, "declared_blocked");
+    let run = fx.run(&product_decision_item, FINGERPRINT, "S7_worker_failed");
+    let asked = done(
+        &fx,
+        &run,
+        json!({
+            "outcome": "blocked",
+            "summary": "Worker needs a product decision",
+            "criterion": "3",
+            "question": {
+                "text": "Should the empty state show an illustration?",
+                "answer_type": {"kind": "yes_no"},
+                "explanation": "Context:\nTwo designs exist.\nYes:\nShow it.\nNo:\nText only.\n\
+                                 Recommendation:\nI recommend Yes because it matches onboarding."
+            }
+        }),
+        "ask-product",
+    );
+    assert_eq!(asked.proposal.state, ProposalState::Applied);
+    fx.db.finish_progression_declared(&run).unwrap();
+
+    fx.db
+        .update_task_pr_poll_state(&product_decision_item, poll_pr(Some("head-a"), "success", "mergeable"))
+        .unwrap();
+
+    let decision_record = &fx.db.list_operator_questions(&product_decision_item).unwrap()[0];
+    assert_eq!(
+        decision_record.status,
+        OperatorQuestionStatus::Open,
+        "a product question that did not depend on CI must stay open when CI finishes"
     );
 }
 

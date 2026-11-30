@@ -2030,7 +2030,9 @@ impl WorkDb {
                 input.pr_updated_at,
             ],
         )?;
-        tx.commit()?;
+        let mut pending = PendingEvents::new();
+        let withdrawn = crate::answer_actions::recheck_open_progression_questions(&tx, &mut pending)?;
+        commit_and_publish(tx, pending, self.event_bus())?;
         if changed > 0
             && (prior_ci_state.as_deref() != Some(input.ci_required_state)
                 || prior_mergeable != Some(mergeable)
@@ -2050,7 +2052,7 @@ impl WorkDb {
             );
         }
         Ok(PrPollStateOutcome {
-            changed: changed > 0,
+            changed: changed > 0 || !withdrawn.is_empty(),
             prior_ci_state,
             prior_merge_queue_state,
         })
@@ -2150,8 +2152,10 @@ impl WorkDb {
             params![work_item_id, mergeable_state, merge_state_status, head_sha, observed_at],
         )?;
         let after = read_pr_observation_columns(&tx, work_item_id)?;
-        tx.commit()?;
-        Ok(before != after)
+        let mut pending = PendingEvents::new();
+        let withdrawn = crate::answer_actions::recheck_open_progression_questions(&tx, &mut pending)?;
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(before != after || !withdrawn.is_empty())
     }
 
     /// Write the Merging-UI columns for `work_item_id` directly — the
@@ -2460,6 +2464,19 @@ pub(super) fn insert_question_with_liveness(
     question: &OperatorQuestion,
     worker: Option<&super::stuck_report::QuestionWorkerObservation>,
 ) -> Result<Option<String>> {
+    insert_question_with_liveness_and_payload(conn, execution_id, proposal_id, question, worker, None)
+}
+
+/// [`insert_question_with_liveness`] with the raw `run_done` payload when the
+/// caller has not yet inserted the `worker_proposals` row.
+pub(super) fn insert_question_with_liveness_and_payload(
+    conn: &Connection,
+    execution_id: &str,
+    proposal_id: &str,
+    question: &OperatorQuestion,
+    worker: Option<&super::stuck_report::QuestionWorkerObservation>,
+    payload_json: Option<&str>,
+) -> Result<Option<String>> {
     question
         .answer_type
         .validate_for_creation()
@@ -2498,10 +2515,35 @@ pub(super) fn insert_question_with_liveness(
         } else {
             durable
         }
+    } else if progression_ask {
+        super::stuck_report::classification(conn, &task, None)?
     } else {
         "S8_operator_question".to_owned()
     };
     let question_id = next_id("oq");
+    let premises = if parkable && progression_ask {
+        let stored_payload: Option<String> = if payload_json.is_none() {
+            conn.query_row(
+                "SELECT payload_json FROM worker_proposals WHERE id = ?1",
+                [proposal_id],
+                |row| row.get(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
+        let raw_payload = payload_json.or(stored_payload.as_deref());
+        Some(crate::answer_actions::capture_for_progression_run(
+            conn,
+            &execution,
+            &task,
+            question,
+            &stuck_classification,
+            raw_payload,
+        )?)
+    } else {
+        None
+    };
     conn.execute(
         "INSERT INTO operator_questions
          (id, work_item_id, execution_id, proposal_id, question_json, status, withdrawn_reason, created_at, stuck_classification)
@@ -2518,6 +2560,9 @@ pub(super) fn insert_question_with_liveness(
             stuck_classification
         ],
     )?;
+    if let Some(premises) = &premises {
+        crate::answer_actions::store_question_premises(conn, &question_id, premises)?;
+    }
     Ok(parkable.then_some(question_id))
 }
 
