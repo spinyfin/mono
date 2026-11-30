@@ -57,6 +57,7 @@ where
             design_section: None,
             deferred_scope_declarations: Vec::new(),
             dropped_scope_findings: Vec::new(),
+            rejected_findings: Vec::new(),
             unresolved: vec![UnresolvedReviewInput::Brief {
                 reason: "work item is not a task or chore, so it has no description".to_owned(),
             }],
@@ -153,6 +154,20 @@ where
     deferred_scope_declarations.sort();
     deferred_scope_declarations.dedup();
 
+    // Findings a worker in this chain already rejected with evidence: the
+    // reviewer may not re-raise one without new evidence.
+    let rejected_findings = work_db
+        .rejected_findings_for_review(&deferred_ids)
+        .unwrap_or_else(|err| {
+            tracing::warn!(
+                execution_id = %execution.id,
+                root_id,
+                error = %err,
+                "pr_review: failed to load rejected findings for the brief packet",
+            );
+            Vec::new()
+        });
+
     let mut design_section = None;
     if let Some(project_id) = task.project_id.as_deref() {
         // File/clear the design-doc attention on the chain root, not this
@@ -181,6 +196,7 @@ where
         design_section,
         deferred_scope_declarations,
         dropped_scope_findings,
+        rejected_findings,
         unresolved,
     }
 }
@@ -537,6 +553,60 @@ mod tests {
             "unexpected unresolved: {:?}",
             packet.unresolved
         );
+    }
+
+    #[tokio::test]
+    async fn packet_carries_findings_a_revision_worker_rejected_with_evidence() {
+        let (_dir, db) = open_db();
+        insert_host(&db);
+        let product = create_test_product(&db);
+        let chore = create_test_chore_manual(&db, product.id.clone(), "Add broker");
+        db.update_work_item(
+            &chore.id,
+            WorkItemPatch {
+                status: Some("in_review".into()),
+                pr_url: Some("https://github.com/spinyfin/mono/pull/2969".into()),
+                ..WorkItemPatch::default()
+            },
+        )
+        .unwrap();
+        let revision = db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(chore.id.clone())
+                    .description("Fix the findings.")
+                    .build(),
+                &FakePrStateChecker::always(PrOpenState::Open),
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO pr_review_finding_dispositions
+                     (id, proposal_id, work_item_id, pr_url, review_round, finding_id, severity,
+                      reviewer_sources_json, disposition, evidence, triggered_confirmation,
+                      created_at, updated_at)
+                 VALUES ('fdp_1', 'prp_1', ?1, NULL, 1, 'f_dup', 'high', '[\"claude_reviewer\"]',
+                         'rejected_premise', 'No stored events exist (`select count(*)` printed 0)', 0, '1', '1')",
+                [&revision.id],
+            )
+            .unwrap();
+
+        let item = db.get_work_item(&revision.id).unwrap();
+        let packet = assemble_with_doc_fetch(&db, &item, &execution_for(&revision.id), canned_missing).await;
+        assert_eq!(packet.rejected_findings.len(), 1, "{:?}", packet.rejected_findings);
+        assert_eq!(packet.rejected_findings[0].finding_id, "f_dup");
+        assert_eq!(packet.rejected_findings[0].sources, vec!["claude_reviewer"]);
+        let block = render_brief_packet_block(&packet);
+        assert!(
+            block.contains("`f_dup` [high]") && block.contains("printed 0"),
+            "{block}"
+        );
+
+        // The post-merge review of the chain root is told the same.
+        let root = db.get_work_item(&chore.id).unwrap();
+        let root_packet = assemble_with_doc_fetch(&db, &root, &execution_for(&chore.id), canned_missing).await;
+        assert_eq!(root_packet.rejected_findings.len(), 1);
     }
 
     #[tokio::test]

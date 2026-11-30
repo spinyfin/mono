@@ -1561,6 +1561,17 @@ pub(crate) async fn run_show_leaf(
             .send_request(&FrontendRequest::ListTaskFieldAudit { id: item.id.clone() })
             .await,
     );
+    // Review findings the worker rejected with evidence, and how the owner ruled.
+    let finding_dispositions = boss_client::finding_disposition_report::fetch(
+        client,
+        boss_protocol::FindingDispositionFilter {
+            work_item_id: Some(item.id.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(CliError::internal)?
+    .rows;
     let mut task_json = task_json_with_runtime(&item, &runtime)?;
     // These keys share a namespace with `Task`'s own serialized fields, so a
     // future `Task` field named `dependencies`/`executions`/`attention_items`/
@@ -1577,6 +1588,10 @@ pub(crate) async fn run_show_leaf(
         map.insert(
             "executions".to_owned(),
             serde_json::to_value(&execution_runs).map_err(CliError::internal)?,
+        );
+        map.insert(
+            "finding_dispositions".to_owned(),
+            serde_json::to_value(&finding_dispositions).map_err(CliError::internal)?,
         );
         map.insert(
             "attention_items".to_owned(),
@@ -1602,6 +1617,13 @@ pub(crate) async fn run_show_leaf(
             for line in crate::operator_question_text::operator_question_lines(record) {
                 println!("{line}");
             }
+        }
+        if !finding_dispositions.is_empty() {
+            println!("Rejected review findings:");
+            print!(
+                "{}",
+                boss_client::finding_disposition_report::render_rows(&finding_dispositions)
+            );
         }
         print_attention_items_section(&attention_items);
         print_attention_groups_section(&attention_groups);

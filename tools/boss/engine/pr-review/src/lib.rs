@@ -46,9 +46,9 @@ mod types;
 
 pub use blocks::{render_boss_construct_sweep_block, render_supersession_flag_block};
 pub use brief::{
-    BreakdownSection, DesignDocSection, DroppedScopeFinding, ReviewBriefPacket, UnresolvedReviewInput,
-    locate_design_section, locate_design_section_with_breakdown, render_brief_conformance_rubric,
-    render_brief_packet_block,
+    BreakdownSection, DesignDocSection, DroppedScopeFinding, RejectedFindingContext, ReviewBriefPacket,
+    UnresolvedReviewInput, locate_design_section, locate_design_section_with_breakdown,
+    render_brief_conformance_rubric, render_brief_packet_block,
 };
 pub use delta_render::{
     DeltaRereviewContext, PriorReviewFinding, PriorReviewRound, render_delta_rereviewer_initial_prompt,

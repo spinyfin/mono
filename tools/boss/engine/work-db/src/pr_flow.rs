@@ -2727,6 +2727,9 @@ impl WorkDb {
             params![question.question.id, serde_json::to_string(&answer)?, now],
         )?;
         anyhow::ensure!(changed == 1, "question transition lost inside its transaction");
+        if let OperatorAnswer::MultipleChoice { value } = &answer {
+            super::finding_confirmation::record_answer(&tx, &question.question.id, value, &now)?;
+        }
         let mut pending = PendingEvents::new();
         let mut minted_execution = false;
         let mut prerequisite_work_item_id = None;

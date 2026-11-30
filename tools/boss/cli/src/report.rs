@@ -8,10 +8,42 @@ pub(crate) enum ReportCommand {
         #[arg(long, default_value = "7d")]
         since: String,
     },
+    /// Review findings that revision workers rejected with evidence: rejection
+    /// counts and rates per product, severity, disposition and reviewer source,
+    /// the decisions raised for the repo owner, and how often the owner
+    /// overturned a rejection (a high rate means workers are dodging work; a
+    /// reviewer source with many upheld rejections is producing bad findings).
+    Findings(FindingsArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub(crate) struct FindingsArgs {
+    /// Only this product (slug or id). Omitted: every product.
+    #[arg(long)]
+    pub(crate) product: Option<String>,
+    /// Window start: an RFC3339 timestamp or a relative duration ago (`24h`,
+    /// `7d`, `2w`). Omitted: all-time.
+    #[arg(long)]
+    pub(crate) since: Option<String>,
+    /// Window end (exclusive), same formats as `--since`. Omitted: now.
+    #[arg(long)]
+    pub(crate) until: Option<String>,
+    /// Only findings of this severity: `critical`, `high`, `medium` or `low`.
+    #[arg(long)]
+    pub(crate) severity: Option<String>,
+    /// Only this disposition: `rejected_premise`, `not_reproducible` or `already_handled`.
+    #[arg(long)]
+    pub(crate) disposition: Option<String>,
+    /// Only findings this reviewer source raised (for example `claude_reviewer`).
+    #[arg(long)]
+    pub(crate) source: Option<String>,
 }
 
 pub(crate) async fn run(command: ReportCommand, ctx: &RunContext) -> Result<(), CliError> {
-    let ReportCommand::Stuck { since } = command;
+    let since = match command {
+        ReportCommand::Stuck { since } => since,
+        ReportCommand::Findings(args) => return run_findings(args, ctx).await,
+    };
     boss_client::stuck_report::minimum_age(&since).map_err(|error| CliError::usage(error.to_string()))?;
     let mut client = connect_for_work(ctx).await?;
     let report = boss_client::stuck_report::fetch(&mut client, &since)
@@ -19,6 +51,33 @@ pub(crate) async fn run(command: ReportCommand, ctx: &RunContext) -> Result<(), 
         .map_err(CliError::internal)?;
     print_entity(ctx, &report, || {
         print!("{}", boss_client::stuck_report::render(&report))
+    })
+}
+
+async fn run_findings(args: FindingsArgs, ctx: &RunContext) -> Result<(), CliError> {
+    let (since_epoch_secs, until_epoch_secs) =
+        crate::cost_cmds::resolve_optional_window(args.since.as_deref(), args.until.as_deref())?;
+    let mut client = connect_for_work(ctx).await?;
+    let product_id = match args.product {
+        Some(selector) => Some(resolve_product(&mut client, Some(selector), ctx).await?.id),
+        None => None,
+    };
+    let report = boss_client::finding_disposition_report::fetch(
+        &mut client,
+        boss_protocol::FindingDispositionFilter {
+            work_item_id: None,
+            product_id,
+            since_epoch_secs,
+            until_epoch_secs,
+            severity: args.severity,
+            disposition: args.disposition,
+            source: args.source,
+        },
+    )
+    .await
+    .map_err(CliError::internal)?;
+    print_entity(ctx, &report, || {
+        print!("{}", boss_client::finding_disposition_report::render(&report))
     })
 }
 
@@ -34,5 +93,41 @@ mod tests {
         );
         let json = Cli::try_parse_from(["boss", "report", "stuck", "--since", "2d", "--json"]).unwrap();
         assert!(matches!(json.command, Commands::Report { command: ReportCommand::Stuck { since } } if since == "2d"));
+    }
+
+    #[test]
+    fn findings_accepts_filters_and_defaults_to_every_product_all_time() {
+        let bare = Cli::try_parse_from(["boss", "report", "findings"]).unwrap();
+        assert!(matches!(
+            bare.command,
+            Commands::Report {
+                command: ReportCommand::Findings(FindingsArgs {
+                    product: None,
+                    since: None,
+                    ..
+                })
+            }
+        ));
+        let narrowed = Cli::try_parse_from([
+            "boss",
+            "report",
+            "findings",
+            "--since",
+            "30d",
+            "--severity",
+            "high",
+            "--source",
+            "claude_reviewer",
+        ])
+        .unwrap();
+        let Commands::Report {
+            command: ReportCommand::Findings(args),
+        } = narrowed.command
+        else {
+            panic!("expected report findings");
+        };
+        assert_eq!(args.since.as_deref(), Some("30d"));
+        assert_eq!(args.severity.as_deref(), Some("high"));
+        assert_eq!(args.source.as_deref(), Some("claude_reviewer"));
     }
 }

@@ -433,6 +433,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: dispatch_focus::migrate_explicit_launch,
         },
         Migration {
+            id: finding_confirmation::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: finding_confirmation::migrate,
+        },
+        Migration {
             id: driver_allocation::launch_flag_fold_migration::MIGRATION_ID.into(),
             legacy_version: None,
             apply: driver_allocation::launch_flag_fold_migration::migrate,

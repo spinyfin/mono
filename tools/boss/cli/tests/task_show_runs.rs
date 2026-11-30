@@ -179,3 +179,94 @@ async fn task_show_and_executions_surface_runs_for_running_and_completed_parents
     );
     Ok(())
 }
+
+/// A review revision's description in the shape the engine renders: each
+/// finding's severity, id and the reviewer sources that raised it.
+const REVISION_DESCRIPTION: &str = "### [high] Missing null guard\n\
+     **Finding id:** `f_1`  \n\
+     **Sources:** `claude_reviewer`, `codex_reviewer`  \n\
+     **File:** `src/lib.rs`\n\n\
+     Add a guard.\n\n\
+     ### [medium] Missing edge test\n\
+     **Finding id:** `f_2`  \n\
+     **Sources:** `grok_reviewer`  \n\
+     **File:** `src/lib.rs`\n\n\
+     Add a test.\n\n\
+     ### [low] Naming\n\
+     **Finding id:** `f_3`  \n\
+     **Sources:** `grok_reviewer`  \n\
+     **File:** `src/lib.rs`\n\n\
+     Rename it.\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn report_findings_reports_seeded_dispositions_and_task_show_lists_them() -> Result<()> {
+    let engine = TestEngine::spawn().await?;
+    let mut client = BossClient::connect_socket(engine.socket_str()).await?;
+    let product = create_product(&mut client, "Rejections").await?;
+    let chore = create_chore(&mut client, &product.id, "Parent change").await?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let db = engine.db()?;
+    db.connect()?.execute_batch(&format!(
+        "INSERT INTO tasks (id, product_id, kind, name, description, status, parent_task_id, created_via, created_at, updated_at)
+         VALUES ('task_rev', '{product_id}', 'revision', 'PR #7 review: 3 finding(s)', '{REVISION_DESCRIPTION}', 'active',
+                 '{chore_id}', 'pr_review:prp_1', '{now}', '{now}');
+         INSERT INTO pr_review_finding_dispositions
+             (id, proposal_id, work_item_id, review_round, finding_id, severity, reviewer_sources_json,
+              disposition, evidence, triggered_confirmation, owner_answer, owner_answered_at, created_at, updated_at)
+         VALUES
+             ('fdp_1', 'prp_1', 'task_rev', 1, 'f_1', 'high', '[\"claude_reviewer\",\"codex_reviewer\"]',
+              'rejected_premise', 'src/lib.rs:42 already returns early on None', 1, 'overturned', '{now}', '{now}', '{now}'),
+             ('fdp_2', 'prp_2', 'task_rev', 1, 'f_2', 'medium', '[\"grok_reviewer\"]',
+              'already_handled', 'src/lib.rs:80 has the edge test', 1, 'overturned', '{now}', '{now}', '{now}');",
+        product_id = product.id,
+        chore_id = chore.id,
+    ))?;
+
+    let report = run_boss(engine.socket_str(), &["report", "findings"])?;
+    assert_eq!(report["stats"]["findings_total"], 3, "{report}");
+    assert_eq!(report["stats"]["rejected_total"], 2, "{report}");
+    assert_eq!(report["rows"].as_array().map(Vec::len), Some(2), "{report}");
+    let group = |name: &str, key: &str| -> Result<Value> {
+        report["stats"][name]
+            .as_array()
+            .and_then(|groups| groups.iter().find(|group| group["key"] == key))
+            .cloned()
+            .ok_or_else(|| anyhow!("no {name} group {key} in {report}"))
+    };
+    assert_eq!(group("by_severity", "high")?["rejected"], 1);
+    assert_eq!(group("by_severity", "high")?["findings"], 1);
+    assert_eq!(group("by_disposition", "already_handled")?["rejected"], 1);
+    assert_eq!(group("by_source", "grok_reviewer")?["findings"], 2);
+    assert_eq!(group("by_source", "grok_reviewer")?["rejected"], 1);
+    assert_eq!(group("by_source", "grok_reviewer")?["rejection_rate"], 0.5);
+    assert_eq!(report["stats"]["confirmations"]["raised"], 1);
+    assert_eq!(report["stats"]["confirmations"]["overturned"], 1);
+    assert_eq!(report["stats"]["confirmations"]["overturn_rate"], 1.0);
+
+    let high = run_boss(engine.socket_str(), &["report", "findings", "--severity", "high"])?;
+    assert_eq!(high["rows"].as_array().map(Vec::len), Some(1), "{high}");
+    let none = run_boss(
+        engine.socket_str(),
+        &["report", "findings", "--source", "unknown_reviewer"],
+    )?;
+    assert_eq!(none["stats"]["rejected_total"], 0, "{none}");
+
+    let human = run_boss_human(engine.socket_str(), &["report", "findings"])?;
+    assert!(human.contains("By reviewer source"), "{human}");
+    assert!(human.contains("overturn rate 100%"), "{human}");
+    assert!(human.contains("src/lib.rs:42 already returns early on None"), "{human}");
+
+    let shown = run_boss(engine.socket_str(), &["task", "show", "task_rev"])?;
+    assert_eq!(
+        shown["finding_dispositions"].as_array().map(Vec::len),
+        Some(2),
+        "{shown}"
+    );
+    assert_eq!(shown["finding_dispositions"][0]["owner_answer"], "overturned");
+    let shown_human = run_boss_human(engine.socket_str(), &["task", "show", "task_rev"])?;
+    assert!(shown_human.contains("Rejected review findings:"), "{shown_human}");
+    assert!(shown_human.contains("src/lib.rs:80 has the edge test"), "{shown_human}");
+    Ok(())
+}

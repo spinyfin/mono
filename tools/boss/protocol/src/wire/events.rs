@@ -1031,6 +1031,9 @@ pub enum FrontendEvent {
     /// Response to [`FrontendRequest::GetStuckReport`].
     #[worker(passthrough)]
     StuckReport { report: crate::StuckReport },
+    /// Response to [`FrontendRequest::GetFindingDispositionReport`].
+    #[worker(passthrough)]
+    FindingDispositionReport { report: crate::FindingDispositionReport },
 
     /// Response to [`FrontendRequest::GetWorkItemCostReport`].
     #[worker(passthrough)]

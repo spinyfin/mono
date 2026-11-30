@@ -88,6 +88,20 @@ pub(super) async fn handle_stuck_report(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
+pub(super) async fn handle_finding_disposition_report(ctx: Dispatch, req: FrontendRequest) {
+    let FrontendRequest::GetFindingDispositionReport { filter } = req else {
+        unreachable!()
+    };
+    match ctx.work_db.finding_disposition_report(&filter) {
+        Ok(report) => send_response(
+            &ctx.sink,
+            &ctx.request_id,
+            FrontendEvent::FindingDispositionReport { report },
+        ),
+        Err(error) => send_work_error(&ctx.sink, &ctx.request_id, error),
+    }
+}
+
 pub(super) async fn handle_get_work_item_cost_report(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         server_state,
