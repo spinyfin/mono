@@ -60,17 +60,12 @@ pub(crate) fn plan_from_target<B: BazelAdapter>(
     cwd: &Path,
     forwarded_args: &[OsString],
 ) -> Result<DispatchPlan, RepobinError> {
-    let env_key = cache_root.map(|_| {
-        compute_env_key(
-            CACHE_VERSION,
-            repo_root,
-            target,
-            &bazel.build_flags(),
-            &bazel.startup_flags(),
-        )
-    });
+    let build_flags = bazel.build_flags();
+    let startup_flags = bazel.startup_flags();
+    let pre_lock_env_key =
+        cache_root.and_then(|_| compute_env_key(CACHE_VERSION, repo_root, target, &build_flags, &startup_flags));
 
-    if let (Some(root), Some(key)) = (cache_root, env_key.as_deref())
+    if let (Some(root), Some(key)) = (cache_root, pre_lock_env_key.as_deref())
         && let Some(executable_path) = dispatch_cache::lookup_in(root, repo_root, target, key)
     {
         trace(format_args!(
@@ -88,13 +83,18 @@ pub(crate) fn plan_from_target<B: BazelAdapter>(
     }
 
     // Single-flight cold misses across concurrent workspaces and protect
-    // repobin's shared dedicated Bazel output base from concurrent callers.
+    // repobin's dedicated per-repo Bazel output base from concurrent callers.
     let _build_lock = match cache_root {
-        Some(root) => Some(dispatch_cache::acquire_build_lock(root)?),
+        Some(root) => Some(dispatch_cache::acquire_build_lock(root, repo_root, target)?),
         None => None,
     };
 
-    if let (Some(root), Some(key)) = (cache_root, env_key.as_deref())
+    // Recompute env_key *after* acquiring the lock so any edits that occurred
+    // while waiting behind a sibling build are reflected before lookup/build.
+    let env_key_pre =
+        cache_root.and_then(|_| compute_env_key(CACHE_VERSION, repo_root, target, &build_flags, &startup_flags));
+
+    if let (Some(root), Some(key)) = (cache_root, env_key_pre.as_deref())
         && let Some(executable_path) = dispatch_cache::lookup_in(root, repo_root, target, key)
     {
         trace(format_args!(
@@ -111,6 +111,24 @@ pub(crate) fn plan_from_target<B: BazelAdapter>(
         });
     }
 
+    // Snapshot the full input set (witness hashes and glob directory listings)
+    // *before* invoking Bazel so we can verify nothing mutated mid-build before
+    // publishing into the shared cache.
+    let pre_snapshot = if cache_root.is_some() && env_key_pre.is_some() {
+        match bazel.resolve_source_files(repo_root, target) {
+            Ok(source_files) => dispatch_cache::collect_witnesses_and_globs(repo_root, target, &source_files)
+                .map(|collected| (source_files, collected)),
+            Err(error) => {
+                trace(format_args!(
+                    "dispatch-cache pre-build source query failed, skipping cache record: {error}"
+                ));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     trace(format_args!(
         "dispatch-cache miss target={target} repo_root={} (running bazel build + cquery)",
         repo_root.display()
@@ -118,24 +136,25 @@ pub(crate) fn plan_from_target<B: BazelAdapter>(
     bazel.build(repo_root, target)?;
     let mut executable_path = bazel.resolve_executable(repo_root, target)?;
 
-    if let (Some(root), Some(key)) = (cache_root, env_key.as_deref()) {
-        match bazel.resolve_source_files(repo_root, target) {
-            Ok(source_files) => {
-                match dispatch_cache::record_in(root, repo_root, target, key, &executable_path, &source_files) {
-                    Ok(Some(cached_path)) => {
-                        executable_path = cached_path;
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        trace(format_args!("dispatch-cache record failed: {error}"));
-                    }
+    if let (Some(root), Some(key_pre), Some((source_files, inputs_pre))) =
+        (cache_root, env_key_pre.as_deref(), pre_snapshot)
+    {
+        let env_key_post = compute_env_key(CACHE_VERSION, repo_root, target, &build_flags, &startup_flags);
+        let inputs_post = dispatch_cache::collect_witnesses_and_globs(repo_root, target, &source_files);
+        if env_key_post.as_deref() == Some(key_pre) && inputs_post.as_ref() == Some(&inputs_pre) {
+            match dispatch_cache::record_snapshot_in(root, target, key_pre, &executable_path, &inputs_pre) {
+                Ok(Some(cached_path)) => {
+                    executable_path = cached_path;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    trace(format_args!("dispatch-cache record failed: {error}"));
                 }
             }
-            Err(error) => {
-                trace(format_args!(
-                    "dispatch-cache source query failed, skipping cache record: {error}"
-                ));
-            }
+        } else {
+            trace(format_args!(
+                "dispatch-cache inputs changed during build of {target}; running fresh binary without caching"
+            ));
         }
     }
 
@@ -594,5 +613,171 @@ mod tests {
         }
         assert_eq!(bazel.builds.borrow().len(), 3);
         assert_eq!(bazel.queries.borrow().len(), 3);
+    }
+
+    #[test]
+    fn mid_build_source_mutation_skips_publishing_to_shared_cache() {
+        struct MutatingBazel {
+            src: PathBuf,
+            exe: PathBuf,
+            builds: AtomicUsize,
+        }
+
+        impl BazelAdapter for MutatingBazel {
+            fn build(&self, _repo_root: &Path, _target: &str) -> Result<(), crate::app::RepobinError> {
+                let n = self.builds.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Simulate an agent edit happening while Bazel is building v1.
+                    fs::write(&self.exe, b"binary-built-from-v1").unwrap();
+                    fs::write(&self.src, b"fn main() { /* v2 */ }\n").unwrap();
+                } else {
+                    fs::write(&self.exe, b"binary-built-from-v2").unwrap();
+                }
+                Ok(())
+            }
+
+            fn resolve_executable(
+                &self,
+                _repo_root: &Path,
+                _target: &str,
+            ) -> Result<PathBuf, crate::app::RepobinError> {
+                Ok(self.exe.clone())
+            }
+
+            fn resolve_source_files(
+                &self,
+                _repo_root: &Path,
+                _target: &str,
+            ) -> Result<Vec<PathBuf>, crate::app::RepobinError> {
+                Ok(vec![self.src.clone()])
+            }
+        }
+
+        let temp = TempDir::new().unwrap();
+        let cache_root = temp.path().join("cache");
+        let repo_root = temp.path().join("repo");
+        let target = "//tools/checkleft:checkleft";
+        let exe = repo_root.join("bazel-bin/tools/checkleft/checkleft");
+        let src = repo_root.join("tools/checkleft/src/main.rs");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(repo_root.join("tools/checkleft/BUILD.bazel"), b"rust_binary(...)\n").unwrap();
+        fs::write(&src, b"fn main() { /* v1 */ }\n").unwrap();
+
+        let bazel = MutatingBazel {
+            src: src.clone(),
+            exe: exe.clone(),
+            builds: AtomicUsize::new(0),
+        };
+
+        // First call mutates `src` during build: must run the fresh binary directly
+        // and NOT publish it into the shared cache under either v1 or v2.
+        let p1 = plan_from_target(
+            &bazel,
+            Some(&cache_root),
+            &repo_root,
+            "checkleft",
+            target,
+            &repo_root,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(p1.executable_path, exe, "mutated build must not publish to cache");
+        assert!(
+            !cache_root.join("manifests").exists()
+                || fs::read_dir(cache_root.join("manifests")).unwrap().next().is_none()
+        );
+
+        // Second call sees stable v2, rebuilds cleanly, and caches binary-built-from-v2.
+        let p2 = plan_from_target(
+            &bazel,
+            Some(&cache_root),
+            &repo_root,
+            "checkleft",
+            target,
+            &repo_root,
+            &[],
+        )
+        .unwrap();
+        assert!(p2.executable_path.starts_with(&cache_root));
+        assert_eq!(fs::read(&p2.executable_path).unwrap(), b"binary-built-from-v2");
+        assert_eq!(bazel.builds.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn mutation_during_lock_wait_recomputes_key_after_lock() {
+        let temp = TempDir::new().unwrap();
+        let cache_root = temp.path().join("cache");
+        let repo_root = temp.path().join("repo");
+        let target = "//tools/checkleft:checkleft";
+        let exe = repo_root.join("bazel-bin/tools/checkleft/checkleft");
+        let src = repo_root.join("tools/checkleft/src/main.rs");
+        let lockfile = repo_root.join("Cargo.lock");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(repo_root.join("tools/checkleft/BUILD.bazel"), b"rust_binary(...)\n").unwrap();
+        fs::write(&src, b"fn main() {}\n").unwrap();
+        fs::write(&lockfile, b"version = 4\n# lock-v1\n").unwrap();
+        fs::write(&exe, b"binary-lock-v2").unwrap();
+
+        // Hold the build lock while the worker thread enters plan_from_target (computing lock-v1 pre-lock).
+        let held_lock = crate::dispatch_cache::acquire_build_lock(&cache_root, &repo_root, target).unwrap();
+        let cache_for_thread = cache_root.clone();
+        let repo_for_thread = repo_root.clone();
+        let exe_for_thread = exe.clone();
+        let src_for_thread = src.clone();
+
+        let worker = thread::spawn(move || {
+            let bazel = FakeBazel {
+                executable: exe_for_thread,
+                source_files: vec![src_for_thread],
+                ..FakeBazel::default()
+            };
+            plan_from_target(
+                &bazel,
+                Some(&cache_for_thread),
+                &repo_for_thread,
+                "checkleft",
+                target,
+                &repo_for_thread,
+                &[],
+            )
+            .unwrap()
+        });
+
+        // Give the worker a moment to pass pre-lock lookup and block on the lock,
+        // then mutate Cargo.lock to v2 before releasing the lock.
+        thread::sleep(Duration::from_millis(60));
+        fs::write(&lockfile, b"version = 4\n# lock-v2\n").unwrap();
+        drop(held_lock);
+
+        let plan = worker.join().unwrap();
+        assert!(plan.executable_path.starts_with(&cache_root));
+
+        // The cached binary must hit for lock-v2 and MISS for lock-v1.
+        let hit_v2 = plan_from_target(
+            &UnreachableBazel,
+            Some(&cache_root),
+            &repo_root,
+            "checkleft",
+            target,
+            &repo_root,
+            &[],
+        );
+        assert!(hit_v2.is_ok(), "binary built after lock must be keyed under lock-v2");
+
+        fs::write(&lockfile, b"version = 4\n# lock-v1\n").unwrap();
+        let key_v1 = crate::build_env::compute_env_key(
+            crate::dispatch_cache::CACHE_VERSION,
+            &repo_root,
+            target,
+            &["--compilation_mode=opt".to_string()],
+            &[],
+        )
+        .unwrap();
+        assert!(
+            crate::dispatch_cache::lookup_in(&cache_root, &repo_root, target, &key_v1).is_none(),
+            "binary built from lock-v2 must never be cached under stale pre-lock lock-v1 key"
+        );
     }
 }

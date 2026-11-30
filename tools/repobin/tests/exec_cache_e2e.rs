@@ -170,8 +170,8 @@ fn e2e_cache_hit_skips_bazel_and_rebuilds_on_source_or_lockfile_change() {
 
     let invocations = fs::read_to_string(&invocations_log).unwrap();
     assert!(
-        invocations.contains(&format!("--output_base={}/bazel-output-base", cache_dir.display())),
-        "cold miss must build in repobin's dedicated output base: {invocations}"
+        invocations.contains(&format!("--output_base={}/bazel-output-base/mono", cache_dir.display())),
+        "cold miss must build in repobin's per-repo dedicated output base: {invocations}"
     );
     assert!(
         invocations.contains("--experimental_convenience_symlinks=ignore"),
@@ -254,6 +254,53 @@ fn e2e_cache_hit_skips_bazel_and_rebuilds_on_source_or_lockfile_change() {
         fs::read_to_string(&build_log).unwrap().lines().count(),
         3,
         "Cargo.lock change must trigger a rebuild"
+    );
+
+    // 6. Editing a sibling Cargo workspace member's dependency features with both
+    //    Cargo.lock and MODULE.bazel.lock unchanged invalidates and rebuilds.
+    fs::create_dir_all(ws_b.join("tools/sibling")).unwrap();
+    fs::write(
+        ws_b.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"tools/checkleft\", \"tools/sibling\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        ws_b.join("tools/sibling/Cargo.toml"),
+        "[package]\nname = \"sibling\"\nversion = \"0.1.0\"\n[dependencies]\nserde_json = \"1\"\n",
+    )
+    .unwrap();
+    let sib_initial = Command::new(&repobin)
+        .args(["exec", "checkleft", "--", "run"])
+        .current_dir(&ws_b)
+        .env("PATH", &path_with_fake)
+        .env("REPOBIN_CACHE_DIR", &cache_dir)
+        .env_remove("CI_BAZEL_STARTUP_FLAGS")
+        .env_remove("REPOBIN_BAZEL_FLAGS")
+        .output()
+        .unwrap();
+    assert!(sib_initial.status.success());
+    assert_eq!(fs::read_to_string(&build_log).unwrap().lines().count(), 4);
+
+    // Now edit ONLY the sibling's dependency features; root Cargo.toml, Cargo.lock, and MODULE.bazel.lock stay identical.
+    fs::write(
+        ws_b.join("tools/sibling/Cargo.toml"),
+        "[package]\nname = \"sibling\"\nversion = \"0.1.0\"\n[dependencies]\nserde_json = { version = \"1\", features = [\"preserve_order\"] }\n",
+    )
+    .unwrap();
+    let sib_rebuilt = Command::new(&repobin)
+        .args(["exec", "checkleft", "--", "run"])
+        .current_dir(&ws_b)
+        .env("PATH", &path_with_fake)
+        .env("REPOBIN_CACHE_DIR", &cache_dir)
+        .env_remove("CI_BAZEL_STARTUP_FLAGS")
+        .env_remove("REPOBIN_BAZEL_FLAGS")
+        .output()
+        .unwrap();
+    assert!(sib_rebuilt.status.success());
+    assert_eq!(
+        fs::read_to_string(&build_log).unwrap().lines().count(),
+        5,
+        "sibling Cargo workspace member feature edit must trigger a rebuild even with unchanged lockfiles"
     );
 }
 

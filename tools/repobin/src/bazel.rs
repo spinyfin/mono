@@ -6,6 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::app::RepobinError;
+use crate::build_env::repo_identity;
 use crate::cache::cache_root_from_env;
 
 const OUTPUT_BASE_ENV: &str = "REPOBIN_OUTPUT_BASE";
@@ -37,12 +38,20 @@ pub(crate) fn default_build_flags() -> Vec<String> {
 /// Resolve repobin's dedicated Bazel output base for cold-miss builds.
 ///
 /// Local and worker checkouts run `bazel test` in each workspace's own output
-/// base (usually `-c fastbuild`). Building repo tools in a dedicated output
-/// base under the shared repobin cache root avoids queueing behind a busy
-/// workspace Bazel server and avoids flipping either server's Skyframe analysis
-/// cache between `fastbuild` and `opt`. Bazel's own `disk_cache`,
+/// base (usually `-c fastbuild`). Building repo tools in a dedicated per-repo
+/// output base under the shared repobin cache root avoids queueing behind a busy
+/// workspace Bazel server, avoids flipping either server's Skyframe analysis
+/// cache between `fastbuild` and `opt`, and isolates unrelated repositories
+/// (such as pinned foreign repos) from each other. Bazel's own `disk_cache`,
 /// `repository_cache`, and remote cache/execution settings in `.bazelrc` stay
 /// active.
+///
+/// Note on same-repo workspace switches: Bazel binds a single output base to
+/// one workspace path at a time, so switching between two sibling workspaces of
+/// the same repo on cache misses restarts the Bazel server for that output base.
+/// Workspaces with identical tool inputs hit the content cache without invoking
+/// Bazel at all, so the restart only occurs when sibling workspaces build
+/// genuinely distinct tool revisions.
 ///
 /// When `CI_BAZEL_STARTUP_FLAGS` is set, CI's `ci-env.sh` owns the single
 /// per-agent Bazel daemon, `output_user_root` volume placement, and stale-lock
@@ -50,6 +59,7 @@ pub(crate) fn default_build_flags() -> Vec<String> {
 /// `REPOBIN_OUTPUT_BASE` is explicitly set.
 pub(crate) fn resolve_repobin_output_base(
     cache_root: Option<&Path>,
+    repo_root: &Path,
     explicit_output_base: Option<&Path>,
     disable_dedicated: bool,
     ci_startup_flags: &[String],
@@ -63,10 +73,10 @@ pub(crate) fn resolve_repobin_output_base(
     if !ci_startup_flags.is_empty() {
         return None;
     }
-    cache_root.map(|root| root.join(DEDICATED_OUTPUT_BASE_DIR))
+    cache_root.map(|root| root.join(DEDICATED_OUTPUT_BASE_DIR).join(repo_identity(repo_root)))
 }
 
-fn default_output_base_from_env() -> Option<PathBuf> {
+fn default_output_base_from_env(repo_root: &Path) -> Option<PathBuf> {
     let cache_root = if std::env::var_os(NO_DISPATCH_CACHE_ENV).is_some() {
         None
     } else {
@@ -79,6 +89,7 @@ fn default_output_base_from_env() -> Option<PathBuf> {
     let ci_startup = extra_bazel_startup_flags();
     resolve_repobin_output_base(
         cache_root.as_deref(),
+        repo_root,
         explicit.as_deref(),
         disable_dedicated,
         &ci_startup,
@@ -103,27 +114,45 @@ pub trait BazelAdapter {
 }
 
 #[derive(Debug, Clone)]
+enum OutputBaseMode {
+    FromEnv,
+    #[cfg(test)]
+    Fixed(Option<PathBuf>),
+}
+
+#[derive(Debug, Clone)]
 pub struct RealBazel {
     verbose: bool,
-    output_base: Option<PathBuf>,
+    output_base_mode: OutputBaseMode,
 }
 
 impl RealBazel {
     pub fn new(verbose: bool) -> Self {
         Self {
             verbose,
-            output_base: default_output_base_from_env(),
+            output_base_mode: OutputBaseMode::FromEnv,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn with_output_base(verbose: bool, output_base: Option<PathBuf>) -> Self {
-        Self { verbose, output_base }
+        Self {
+            verbose,
+            output_base_mode: OutputBaseMode::Fixed(output_base),
+        }
     }
 
-    pub(crate) fn effective_startup_flags(&self) -> Vec<String> {
+    fn output_base_for(&self, repo_root: &Path) -> Option<PathBuf> {
+        match &self.output_base_mode {
+            OutputBaseMode::FromEnv => default_output_base_from_env(repo_root),
+            #[cfg(test)]
+            OutputBaseMode::Fixed(ob) => ob.clone(),
+        }
+    }
+
+    pub(crate) fn effective_startup_flags_for(&self, repo_root: &Path) -> Vec<String> {
         let mut flags = Vec::new();
-        if let Some(output_base) = &self.output_base {
+        if let Some(output_base) = self.output_base_for(repo_root) {
             flags.push(format!("--output_base={}", output_base.display()));
             flags.push(DEDICATED_MAX_IDLE_SECS.to_string());
         }
@@ -133,7 +162,7 @@ impl RealBazel {
 
     fn query_execution_root(&self, repo_root: &Path, target: &str) -> Result<PathBuf, RepobinError> {
         let output = Command::new("bazel")
-            .args(self.effective_startup_flags())
+            .args(self.effective_startup_flags_for(repo_root))
             .arg("info")
             .arg("--color=no")
             .arg("--curses=no")
@@ -170,9 +199,10 @@ impl RealBazel {
 
 impl BazelAdapter for RealBazel {
     fn build(&self, repo_root: &Path, target: &str) -> Result<(), RepobinError> {
+        let output_base = self.output_base_for(repo_root);
         let mut command = Command::new("bazel");
         command
-            .args(self.effective_startup_flags())
+            .args(self.effective_startup_flags_for(repo_root))
             .arg("build")
             .arg("--color=no")
             .arg("--curses=no")
@@ -180,7 +210,7 @@ impl BazelAdapter for RealBazel {
             .arg("--noshow_progress")
             .arg("--ui_event_filters=-info");
 
-        if self.output_base.is_some() {
+        if output_base.is_some() {
             // Never clobber the caller workspace's bazel-bin / bazel-out symlinks
             // when building inside repobin's dedicated output base.
             command.arg("--experimental_convenience_symlinks=ignore");
@@ -311,7 +341,7 @@ impl BazelAdapter for RealBazel {
 
     fn resolve_executable(&self, repo_root: &Path, target: &str) -> Result<PathBuf, RepobinError> {
         let output = Command::new("bazel")
-            .args(self.effective_startup_flags())
+            .args(self.effective_startup_flags_for(repo_root))
             .arg("cquery")
             .arg("--color=no")
             .arg("--curses=no")
@@ -350,7 +380,7 @@ impl BazelAdapter for RealBazel {
             return Ok(path);
         }
 
-        if let Some(output_base) = &self.output_base {
+        if let Some(output_base) = self.output_base_for(repo_root) {
             // In Bzlmod workspaces execution_root is `<output_base>/execroot/_main`.
             // Check it directly before spawning `bazel info execution_root`.
             let bzlmod_candidate = output_base.join("execroot/_main").join(&path);
@@ -388,7 +418,7 @@ impl BazelAdapter for RealBazel {
         // `build_env::compute_env_key`.
         let query = format!("filter('^//', kind('source file', deps({target})) + buildfiles(deps({target})))");
         let output = Command::new("bazel")
-            .args(self.effective_startup_flags())
+            .args(self.effective_startup_flags_for(repo_root))
             .arg("query")
             .arg(&query)
             .arg("--color=no")
@@ -477,33 +507,56 @@ mod tests {
 
     #[test]
     fn output_base_uses_cache_root_locally_and_defers_to_ci_startup_flags() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo_mono = temp.path().join("mono");
+        let repo_other = temp.path().join("other");
+        std::fs::create_dir_all(&repo_mono).unwrap();
+        std::fs::create_dir_all(&repo_other).unwrap();
+        std::fs::write(repo_mono.join("MODULE.bazel"), "module(name = \"mono\")\n").unwrap();
+        std::fs::write(repo_other.join("MODULE.bazel"), "module(name = \"hood\")\n").unwrap();
+
         let cache = Path::new("/cache/repobin");
         assert_eq!(
-            resolve_repobin_output_base(Some(cache), None, false, &[]),
-            Some(PathBuf::from("/cache/repobin/bazel-output-base"))
+            resolve_repobin_output_base(Some(cache), &repo_mono, None, false, &[]),
+            Some(PathBuf::from("/cache/repobin/bazel-output-base/mono"))
         );
         assert_eq!(
-            resolve_repobin_output_base(Some(cache), None, false, &["--max_idle_secs=1800".to_string()]),
+            resolve_repobin_output_base(Some(cache), &repo_other, None, false, &[]),
+            Some(PathBuf::from("/cache/repobin/bazel-output-base/hood")),
+            "distinct repositories must get isolated dedicated output bases"
+        );
+        assert_eq!(
+            resolve_repobin_output_base(
+                Some(cache),
+                &repo_mono,
+                None,
+                false,
+                &["--max_idle_secs=1800".to_string()]
+            ),
             None,
             "CI_BAZEL_STARTUP_FLAGS must keep CI's single managed server unless overridden"
         );
         assert_eq!(
             resolve_repobin_output_base(
                 Some(cache),
+                &repo_mono,
                 Some(Path::new("/custom/ob")),
                 false,
                 &["--max_idle_secs=1800".to_string()]
             ),
             Some(PathBuf::from("/custom/ob"))
         );
-        assert_eq!(resolve_repobin_output_base(Some(cache), None, true, &[]), None);
-        assert_eq!(resolve_repobin_output_base(None, None, false, &[]), None);
+        assert_eq!(
+            resolve_repobin_output_base(Some(cache), &repo_mono, None, true, &[]),
+            None
+        );
+        assert_eq!(resolve_repobin_output_base(None, &repo_mono, None, false, &[]), None);
     }
 
     #[test]
     fn real_bazel_startup_flags_include_dedicated_output_base_when_configured() {
         let bazel = RealBazel::with_output_base(false, Some(PathBuf::from("/tmp/repobin-ob")));
-        let flags = bazel.effective_startup_flags();
+        let flags = bazel.effective_startup_flags_for(Path::new("/repo"));
         assert!(flags.contains(&"--output_base=/tmp/repobin-ob".to_string()));
         assert!(flags.contains(&"--max_idle_secs=1800".to_string()));
     }

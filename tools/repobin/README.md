@@ -35,15 +35,19 @@ Two caches keep repeated invocations cheap. A _dispatch cache_ stores built
 binaries under `$REPOBIN_CACHE_DIR/binaries/<content-key>/bin` and content
 manifests under `$REPOBIN_CACHE_DIR/manifests/`, keyed by the SHA-256 of every
 input that determines the binary: the target's transitive first-party sources
-and `BUILD`/`.bzl` files, package directory listings for `glob(...)` rules,
-workspace lockfiles and toolchain config (`MODULE.bazel`, `MODULE.bazel.lock`,
+and `BUILD`/`.bzl` files, package directory listings for `glob(...)` rules
+(including `.bzl` macros), workspace lockfiles, all Cargo workspace member
+manifests, and toolchain config (`MODULE.bazel`, `MODULE.bazel.lock`,
 `Cargo.toml`, `Cargo.lock`, `.bazelversion`, `.bazelrc`), and build flags. On a
 warm hit it runs the cached binary directly without spawning Bazel at all, and
 workspaces on identical tool sources share one cached binary. On a miss outside
-CI, repobin builds inside a dedicated output base
-(`$REPOBIN_CACHE_DIR/bazel-output-base`) behind a cross-process `flock` so
+CI, repobin builds inside a per-repo dedicated output base
+(`$REPOBIN_CACHE_DIR/bazel-output-base/<repo-id>`) behind a per-repo
+cross-process `flock` (`$REPOBIN_CACHE_DIR/locks/build-<repo-id>.lock`) so
 concurrent workspaces share a single build and never queue behind or flip the
-analysis cache of a workspace's own `bazel test` server. A _repo cache_
+analysis cache of a workspace's own `bazel test` server. Evicted manifest
+entries are pruned from `$REPOBIN_CACHE_DIR/binaries/`, and targets with
+non-trivial `.runfiles` execute in place from the output base. A _repo cache_
 backs default mode: HEAD-tracking and pinned checkouts live in separate slots,
 refreshes are gated by a fetch stamp and `git ls-remote`, and concurrent
 invocations serialise on a per-cache `flock`.

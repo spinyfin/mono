@@ -1,15 +1,18 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, File, OpenOptions};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use fs4::fs_std::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::app::RepobinError;
-use crate::build_env::{file_sha256, hex_digest, list_package_files, parse_bazelignore, slash_path, update_framed};
+use crate::build_env::{
+    file_sha256, hex_digest, list_package_files, parse_bazelignore, repo_identity, slash_path, update_framed,
+};
+use crate::cache::lock_exclusive_file;
 
 // v5: content-addressed cross-workspace binary cache.
 //   - Manifests store repo-relative witness paths + SHA-256 digests and package
@@ -21,7 +24,6 @@ pub(crate) const CACHE_VERSION: u32 = 5;
 const MANIFESTS_SUBDIR: &str = "manifests";
 const BINARIES_SUBDIR: &str = "binaries";
 const LOCKS_SUBDIR: &str = "locks";
-const BUILD_LOCK_FILE: &str = "build.lock";
 const CACHED_BIN_NAME: &str = "bin";
 const MAX_MANIFEST_ENTRIES: usize = 32;
 
@@ -49,29 +51,14 @@ pub struct BuildLock {
     _file: File,
 }
 
-/// Acquire an exclusive cross-process lock covering cold-miss Bazel builds and
-/// repobin's shared dedicated output base.
-pub fn acquire_build_lock(cache_root: &Path) -> Result<BuildLock, RepobinError> {
+/// Acquire an exclusive per-repository cross-process lock covering cold-miss
+/// Bazel builds and repobin's dedicated output base for that repository.
+pub fn acquire_build_lock(cache_root: &Path, repo_root: &Path, target: &str) -> Result<BuildLock, RepobinError> {
     let locks_dir = cache_root.join(LOCKS_SUBDIR);
-    fs::create_dir_all(&locks_dir).map_err(|source| RepobinError::CreateCacheDir {
-        path: locks_dir.clone(),
-        source,
-    })?;
-    let lock_path = locks_dir.join(BUILD_LOCK_FILE);
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(|source| RepobinError::OpenCacheLock {
-            path: lock_path.clone(),
-            source,
-        })?;
-    FileExt::lock_exclusive(&file).map_err(|source| RepobinError::AcquireCacheLock {
-        path: lock_path,
-        source,
-    })?;
+    let repo_id = repo_identity(repo_root);
+    let lock_file_name = format!("build-{repo_id}.lock");
+    let label = format!("build of {target}");
+    let file = lock_exclusive_file(&locks_dir, &lock_file_name, Some(&label))?;
     Ok(BuildLock { _file: file })
 }
 
@@ -132,6 +119,7 @@ pub fn lookup_in(cache_root: &Path, repo_root: &Path, target: &str, env_key: &st
     None
 }
 
+#[cfg(test)]
 pub fn record_in(
     cache_root: &Path,
     repo_root: &Path,
@@ -140,22 +128,33 @@ pub fn record_in(
     executable_path: &Path,
     source_files: &[PathBuf],
 ) -> Result<Option<PathBuf>, RepobinError> {
-    if !executable_path.is_file() {
-        return Ok(None);
-    }
-
-    let Some(CollectedInputs {
-        witnesses,
-        glob_packages,
-    }) = collect_witnesses_and_globs(repo_root, target, source_files)
-    else {
+    let Some(inputs) = collect_witnesses_and_globs(repo_root, target, source_files) else {
         return Ok(None);
     };
-    if witnesses.is_empty() {
+    record_snapshot_in(cache_root, target, env_key, executable_path, &inputs)
+}
+
+/// Publish a freshly built binary under a pre-verified input snapshot, then
+/// evict any cached binary directories no longer referenced by any manifest.
+///
+/// Targets with non-trivial sibling `.runfiles` trees or `.runfiles_manifest`
+/// entries are skipped (`Ok(None)`) so they execute in place from the Bazel
+/// output base with their runfiles intact.
+pub(crate) fn record_snapshot_in(
+    cache_root: &Path,
+    target: &str,
+    env_key: &str,
+    executable_path: &Path,
+    inputs: &CollectedInputs,
+) -> Result<Option<PathBuf>, RepobinError> {
+    if !executable_path.is_file() || inputs.witnesses.is_empty() {
+        return Ok(None);
+    }
+    if has_non_trivial_runfiles(executable_path) {
         return Ok(None);
     }
 
-    let content_key = compute_content_key(env_key, &witnesses, &glob_packages);
+    let content_key = compute_content_key(env_key, &inputs.witnesses, &inputs.glob_packages);
     let cached_bin = stage_cached_binary(cache_root, &content_key, executable_path)?;
 
     let mpath = manifest_path(cache_root, target);
@@ -182,8 +181,8 @@ pub fn record_in(
         ManifestEntry {
             env_key: env_key.to_string(),
             content_key,
-            witnesses,
-            glob_packages,
+            witnesses: inputs.witnesses.clone(),
+            glob_packages: inputs.glob_packages.clone(),
         },
     );
     manifest.entries.truncate(MAX_MANIFEST_ENTRIES);
@@ -195,16 +194,127 @@ pub fn record_in(
             source,
         })?;
     write_atomic(&mpath, &serialized)?;
+    prune_unreferenced_binaries(cache_root);
 
     Ok(Some(cached_bin))
 }
 
-struct CollectedInputs {
-    witnesses: BTreeMap<String, String>,
-    glob_packages: BTreeMap<String, Vec<String>>,
+fn prune_unreferenced_binaries(cache_root: &Path) {
+    let manifests_dir = cache_root.join(MANIFESTS_SUBDIR);
+    let binaries_dir = cache_root.join(BINARIES_SUBDIR);
+    let Ok(manifest_entries) = fs::read_dir(&manifests_dir) else {
+        return;
+    };
+    let mut referenced = HashSet::new();
+    for entry in manifest_entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(&path)
+            && let Ok(manifest) = serde_json::from_slice::<ManifestFile>(&bytes)
+            && manifest.version == CACHE_VERSION
+        {
+            for item in manifest.entries {
+                referenced.insert(item.content_key);
+            }
+        }
+    }
+
+    let Ok(bin_entries) = fs::read_dir(&binaries_dir) else {
+        return;
+    };
+    for entry in bin_entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !referenced.contains(name_str) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
-fn collect_witnesses_and_globs(repo_root: &Path, target: &str, source_files: &[PathBuf]) -> Option<CollectedInputs> {
+/// Detect whether `executable_path` depends on Bazel runfiles beyond the
+/// trivial entries Bazel emits for every binary (the executable itself and
+/// `_repo_mapping`).
+pub(crate) fn has_non_trivial_runfiles(executable_path: &Path) -> bool {
+    let canon_exe = fs::canonicalize(executable_path).unwrap_or_else(|_| executable_path.to_path_buf());
+
+    let mut manifest_os = OsString::from(executable_path.as_os_str());
+    manifest_os.push(".runfiles_manifest");
+    let manifest_path = PathBuf::from(manifest_os);
+    if let Ok(contents) = fs::read_to_string(&manifest_path) {
+        for raw_line in contents.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let (rlocation, target) = match line.split_once(' ') {
+                Some((k, v)) => (k, Some(v.trim())),
+                None => (line, None),
+            };
+            if rlocation == "_repo_mapping" {
+                continue;
+            }
+            if let Some(target_str) = target {
+                let target_path = Path::new(target_str);
+                if target_path == executable_path
+                    || fs::canonicalize(target_path).ok().as_deref() == Some(canon_exe.as_path())
+                {
+                    continue;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    let mut runfiles_os = OsString::from(executable_path.as_os_str());
+    runfiles_os.push(".runfiles");
+    let runfiles_dir = PathBuf::from(runfiles_os);
+    if !runfiles_dir.is_dir() {
+        return false;
+    }
+    dir_has_non_trivial_runfiles(&runfiles_dir, &canon_exe)
+}
+
+fn dir_has_non_trivial_runfiles(dir: &Path, canon_exe: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(name_str.as_ref(), "MANIFEST" | "_repo_mapping") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_dir() {
+            if dir_has_non_trivial_runfiles(&path, canon_exe) {
+                return true;
+            }
+        } else if fs::canonicalize(&path).ok().as_deref() != Some(canon_exe) {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CollectedInputs {
+    pub(crate) witnesses: BTreeMap<String, String>,
+    pub(crate) glob_packages: BTreeMap<String, Vec<String>>,
+}
+
+pub(crate) fn collect_witnesses_and_globs(
+    repo_root: &Path,
+    target: &str,
+    source_files: &[PathBuf],
+) -> Option<CollectedInputs> {
     let canonical_repo_root = fs::canonicalize(repo_root).ok();
     let mut candidate_rel_paths = BTreeSet::new();
 
@@ -231,7 +341,15 @@ fn collect_witnesses_and_globs(repo_root: &Path, target: &str, source_files: &[P
 
     // Also witness `<pkg>/Cargo.toml` for every package whose BUILD file is in
     // the closure (`crate_universe` resolves `all_crate_deps` from member
-    // Cargo.toml files), and detect packages whose BUILD file uses `glob(`.
+    // Cargo.toml files), and detect packages whose BUILD file uses `glob(`
+    // directly or loads a first-party `.bzl` macro that calls `glob(` /
+    // `native.glob(`.
+    let any_bzl_globs = candidate_rel_paths.iter().any(|rel| {
+        Path::new(rel).extension().and_then(|e| e.to_str()) == Some("bzl")
+            && fs::read_to_string(repo_root.join(rel))
+                .map(|text| text.contains("glob("))
+                .unwrap_or(false)
+    });
     let mut extra_cargo_tomls = Vec::new();
     let mut glob_pkg_dirs = BTreeSet::new();
     for rel in &candidate_rel_paths {
@@ -241,7 +359,7 @@ fn collect_witnesses_and_globs(repo_root: &Path, target: &str, source_files: &[P
             let pkg_dir_rel = path.parent().map(slash_path).unwrap_or_default();
             let abs_build = repo_root.join(rel);
             if let Ok(build_text) = fs::read_to_string(&abs_build)
-                && build_text.contains("glob(")
+                && (build_text.contains("glob(") || (any_bzl_globs && build_text.contains("load(")))
             {
                 glob_pkg_dirs.insert(pkg_dir_rel.clone());
             }
@@ -483,6 +601,7 @@ mod tests {
             &["--compilation_mode=opt".to_string()],
             &[],
         )
+        .expect("env key")
     }
 
     #[test]
@@ -706,5 +825,141 @@ mod tests {
         };
         fs::write(&entry, serde_json::to_vec(&bad).unwrap()).unwrap();
         assert!(lookup_in(&cache_root, &repo_root, target, &env_key).is_none());
+    }
+
+    #[test]
+    fn evicted_manifest_entries_delete_unreferenced_cached_binaries() {
+        let temp = TempDir::new().unwrap();
+        let cache_root = temp.path().join("cache");
+        let repo_root = temp.path().join("repo");
+        let target = "//tools/checkleft:checkleft";
+        let exe = repo_root.join("bazel-bin/tools/checkleft/checkleft");
+        let build = repo_root.join("tools/checkleft/BUILD.bazel");
+        let src = repo_root.join("tools/checkleft/src/main.rs");
+
+        touch(&exe, "binary");
+        touch(&build, "rust_binary(...)");
+
+        let total = super::MAX_MANIFEST_ENTRIES + 5;
+        let mut staged_paths = Vec::new();
+        for idx in 0..total {
+            touch(&src, &format!("fn main() {{ /* rev {idx} */ }}"));
+            let env_key = env_key_for(&repo_root, target);
+            let staged = record_in(
+                &cache_root,
+                &repo_root,
+                target,
+                &env_key,
+                &exe,
+                std::slice::from_ref(&src),
+            )
+            .unwrap()
+            .unwrap();
+            staged_paths.push(staged);
+        }
+
+        let bin_dirs: Vec<_> = fs::read_dir(cache_root.join("binaries"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(
+            bin_dirs.len(),
+            super::MAX_MANIFEST_ENTRIES,
+            "evicted binary directories must be pruned to MAX_MANIFEST_ENTRIES"
+        );
+        for evicted in &staged_paths[..5] {
+            assert!(
+                !evicted.exists(),
+                "evicted binary {} must be deleted",
+                evicted.display()
+            );
+        }
+        for retained in &staged_paths[5..] {
+            assert!(retained.exists(), "retained binary {} must stay", retained.display());
+        }
+    }
+
+    #[test]
+    fn non_trivial_runfiles_skip_caching_while_trivial_manifest_caches() {
+        let temp = TempDir::new().unwrap();
+        let cache_root = temp.path().join("cache");
+        let repo_root = temp.path().join("repo");
+        let target = "//tools/tool:tool";
+        let exe = repo_root.join("bazel-bin/tools/tool/tool");
+        let build = repo_root.join("tools/tool/BUILD.bazel");
+        let manifest = repo_root.join("bazel-bin/tools/tool/tool.runfiles_manifest");
+
+        touch(&exe, "#!/bin/sh\necho ok\n");
+        touch(&build, "rust_binary(...)");
+        // Trivial manifest: only the executable itself and _repo_mapping (as Bazel emits for all binaries).
+        touch(
+            &manifest,
+            &format!(
+                "_main/tools/tool/tool {}\n_repo_mapping /tmp/repo_mapping\n",
+                exe.display()
+            ),
+        );
+
+        let env_key = env_key_for(&repo_root, target);
+        let cached = record_in(&cache_root, &repo_root, target, &env_key, &exe, &[]).unwrap();
+        assert!(cached.is_some(), "trivial runfiles manifest must still cache");
+
+        // Adding an actual data file in runfiles_manifest must skip caching.
+        let data_file = repo_root.join("tools/tool/data.txt");
+        touch(&data_file, "hello");
+        touch(
+            &manifest,
+            &format!(
+                "_main/tools/tool/tool {}\n_main/tools/tool/data.txt {}\n_repo_mapping /tmp/repo_mapping\n",
+                exe.display(),
+                data_file.display()
+            ),
+        );
+        let skipped = record_in(&cache_root, &repo_root, target, &env_key, &exe, &[]).unwrap();
+        assert!(
+            skipped.is_none(),
+            "target with non-trivial runfiles must skip caching and run from output base"
+        );
+    }
+
+    #[test]
+    fn bzl_macro_using_native_glob_invalidates_on_new_package_file() {
+        let temp = TempDir::new().unwrap();
+        let cache_root = temp.path().join("cache");
+        let repo_root = temp.path().join("repo");
+        let target = "//tools/app:app";
+        let exe = repo_root.join("bazel-bin/tools/app/app");
+        let build = repo_root.join("tools/app/BUILD.bazel");
+        let macro_bzl = repo_root.join("tools/macros/defs.bzl");
+        let src = repo_root.join("tools/app/src/main.rs");
+
+        touch(&exe, "binary-v1");
+        touch(
+            &macro_bzl,
+            "def my_rust_bin(name):\n    native.rust_binary(name = name, srcs = native.glob([\"src/**/*.rs\"]))\n",
+        );
+        touch(
+            &build,
+            "load(\"//tools/macros:defs.bzl\", \"my_rust_bin\")\nmy_rust_bin(name = \"app\")\n",
+        );
+        touch(&src, "fn main() {}");
+
+        let env_key = env_key_for(&repo_root, target);
+        record_in(
+            &cache_root,
+            &repo_root,
+            target,
+            &env_key,
+            &exe,
+            &[src.clone(), macro_bzl.clone()],
+        )
+        .unwrap();
+        assert!(lookup_in(&cache_root, &repo_root, target, &env_key).is_some());
+
+        touch(&repo_root.join("tools/app/src/extra.rs"), "pub fn extra() {}");
+        assert!(
+            lookup_in(&cache_root, &repo_root, target, &env_key).is_none(),
+            "adding a file in a package whose .bzl macro uses native.glob must invalidate"
+        );
     }
 }

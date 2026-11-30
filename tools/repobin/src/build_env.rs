@@ -31,13 +31,17 @@ const WORKSPACE_ROOT_INPUTS: &[&str] = &[
 /// Two checkouts on the same host with identical lockfiles, `.bazelversion`,
 /// effective `.bazelrc` rules, and build flags produce the exact same `env_key`
 /// even when their workspace paths or scoped `$HOME` directories differ.
+///
+/// Returns `None` when stamping is enabled but the repository HEAD cannot be
+/// resolved via `git` or `jj`, so stamped builds never collapse onto a single
+/// constant key.
 pub(crate) fn compute_env_key(
     cache_version: u32,
     repo_root: &Path,
     target: &str,
     build_flags: &[String],
     startup_flags: &[String],
-) -> String {
+) -> Option<String> {
     let mut hasher = Sha256::new();
     update_framed(&mut hasher, "cache_version", &cache_version.to_le_bytes());
     update_framed(&mut hasher, "target", target.as_bytes());
@@ -45,12 +49,7 @@ pub(crate) fn compute_env_key(
     update_framed(&mut hasher, "host_arch", env::consts::ARCH.as_bytes());
 
     #[cfg(target_os = "macos")]
-    {
-        match fs::read_link("/var/db/xcode_select_link") {
-            Ok(link) => update_framed(&mut hasher, "xcode_select_link:present", link.as_os_str().as_bytes()),
-            Err(_) => update_framed(&mut hasher, "xcode_select_link:absent", b""),
-        }
-    }
+    hash_macos_xcode_identity(&mut hasher, Path::new("/var/db/xcode_select_link"));
 
     update_framed(
         &mut hasher,
@@ -97,6 +96,24 @@ pub(crate) fn compute_env_key(
         }
     }
 
+    // `crate_universe` resolves feature unification across the entire Cargo
+    // workspace (`crate.from_cargo(manifests = ["//:Cargo.toml"])`), so editing
+    // any sibling member's dependency features can change shared crates without
+    // touching Cargo.lock or a stale MODULE.bazel.lock.
+    let cargo_members = collect_cargo_workspace_member_manifests(repo_root);
+    update_framed(
+        &mut hasher,
+        "cargo_members_count",
+        &(cargo_members.len() as u64).to_le_bytes(),
+    );
+    for rel in &cargo_members {
+        update_framed(&mut hasher, "cargo_member_path", rel.as_bytes());
+        match file_sha256(&repo_root.join(rel)) {
+            Some(sha) => update_framed(&mut hasher, "cargo_member:present", sha.as_bytes()),
+            None => update_framed(&mut hasher, "cargo_member:absent", b""),
+        }
+    }
+
     let module_refs = collect_module_bazel_referenced_files(repo_root);
     update_framed(
         &mut hasher,
@@ -112,13 +129,230 @@ pub(crate) fn compute_env_key(
     }
 
     if is_stamped_build(build_flags, &bazelrc_lines) {
-        let head = read_repo_head(repo_root).unwrap_or_else(|| "unknown-head".to_string());
+        let head = read_repo_head(repo_root)?;
         update_framed(&mut hasher, "stamp:enabled", head.as_bytes());
     } else {
         update_framed(&mut hasher, "stamp:disabled", b"");
     }
 
-    hex_digest(hasher)
+    Some(hex_digest(hasher))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn hash_macos_xcode_identity(hasher: &mut Sha256, link_path: &Path) {
+    match fs::read_link(link_path) {
+        Ok(link) => {
+            update_framed(hasher, "xcode_select_link:present", link.as_os_str().as_bytes());
+            // Hash Xcode's `version.plist` (sibling of `Contents/Developer`) so
+            // in-place Xcode upgrades at the same path invalidate the key.
+            let plist_sha = link
+                .parent()
+                .and_then(|p| file_sha256(&p.join("version.plist")))
+                .or_else(|| file_sha256(&link.join("version.plist")));
+            match plist_sha {
+                Some(sha) => update_framed(hasher, "xcode_version_plist:present", sha.as_bytes()),
+                None => update_framed(hasher, "xcode_version_plist:absent", b""),
+            }
+        }
+        Err(_) => {
+            update_framed(hasher, "xcode_select_link:absent", b"");
+            update_framed(hasher, "xcode_version_plist:absent", b"");
+        }
+    }
+}
+
+/// Derive a filesystem-safe repository identifier from `MODULE.bazel` or
+/// `WORKSPACE*` so sibling workspaces of the same repository share one
+/// dedicated Bazel output base and build lock while unrelated repositories
+/// (such as pinned foreign repos) remain isolated.
+pub(crate) fn repo_identity(repo_root: &Path) -> String {
+    if let Ok(raw) = fs::read_to_string(repo_root.join("MODULE.bazel"))
+        && let Some(name) = extract_call_name_arg(&raw, "module")
+    {
+        return name;
+    }
+    for ws_file in ["WORKSPACE.bazel", "WORKSPACE"] {
+        if let Ok(raw) = fs::read_to_string(repo_root.join(ws_file))
+            && let Some(name) = extract_call_name_arg(&raw, "workspace")
+        {
+            return name;
+        }
+    }
+    "default".to_string()
+}
+
+fn extract_call_name_arg(contents: &str, fn_name: &str) -> Option<String> {
+    // Strip comments and collapse whitespace so both single-line and multi-line
+    // `module(\n    name = "mono",\n)` calls parse cleanly.
+    let mut stripped = String::with_capacity(contents.len());
+    for line in contents.lines() {
+        let code = line.split('#').next().unwrap_or("");
+        stripped.push_str(code);
+        stripped.push(' ');
+    }
+    let needle = format!("{fn_name}(");
+    let start = stripped.find(&needle)?;
+    let after_open = &stripped[start + needle.len()..];
+    let end = after_open.find(')')?;
+    let body = &after_open[..end];
+    let name_pos = body.find("name")?;
+    let after_name = body[name_pos + "name".len()..].trim_start();
+    let after_eq = after_name.strip_prefix('=')?.trim_start();
+    let quote = after_eq.chars().next().filter(|&c| c == '"' || c == '\'')?;
+    let rest = &after_eq[1..];
+    let close = rest.find(quote)?;
+    let sanitized: String = rest[..close]
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(64)
+        .collect();
+    (!sanitized.is_empty()).then_some(sanitized)
+}
+
+/// Collect all Cargo workspace member `Cargo.toml` paths (repo-relative) that
+/// feed `crate_universe` feature unification, combining `[workspace].members`
+/// (with glob and `exclude` support) from root `Cargo.toml` and any live
+/// `FILE:@@//.../Cargo.toml` inputs recorded in `MODULE.bazel.lock`.
+pub(crate) fn collect_cargo_workspace_member_manifests(repo_root: &Path) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+
+    if let Ok(raw) = fs::read_to_string(repo_root.join("Cargo.toml"))
+        && let Ok(parsed) = toml::from_str::<toml::Value>(&raw)
+        && let Some(ws) = parsed.get("workspace").and_then(toml::Value::as_table)
+    {
+        let excludes: Vec<String> = ws
+            .get("exclude")
+            .and_then(toml::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(toml::Value::as_str)
+                    .map(normalize_member_pattern)
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if let Some(members) = ws.get("members").and_then(toml::Value::as_array) {
+            for member in members.iter().filter_map(toml::Value::as_str) {
+                let norm = normalize_member_pattern(member);
+                if norm.is_empty() {
+                    continue;
+                }
+                if norm.contains(['*', '?', '[']) {
+                    let mut matched_dirs = Vec::new();
+                    expand_member_glob(repo_root, &norm, &mut matched_dirs);
+                    for dir in matched_dirs {
+                        if excludes.iter().any(|ex| glob_match_path(ex, &dir)) {
+                            continue;
+                        }
+                        let manifest = format!("{dir}/Cargo.toml");
+                        if repo_root.join(&manifest).is_file() {
+                            out.insert(manifest);
+                        }
+                    }
+                } else if !excludes.iter().any(|ex| glob_match_path(ex, &norm)) {
+                    out.insert(format!("{norm}/Cargo.toml"));
+                }
+            }
+        }
+    }
+
+    if let Ok(lock_raw) = fs::read_to_string(repo_root.join("MODULE.bazel.lock")) {
+        for line in lock_raw.lines() {
+            if let Some(idx) = line.find("FILE:@@//") {
+                let rest = &line[idx + "FILE:@@//".len()..];
+                let path = rest.split_whitespace().next().unwrap_or("");
+                if (path == "Cargo.toml" || path.ends_with("/Cargo.toml"))
+                    && !path.is_empty()
+                    && Path::new(path)
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_)))
+                {
+                    out.insert(path.to_string());
+                }
+            }
+        }
+    }
+
+    out.remove("Cargo.toml");
+    out
+}
+
+fn normalize_member_pattern(raw: &str) -> String {
+    raw.trim().trim_start_matches("./").trim_matches('/').to_string()
+}
+
+fn expand_member_glob(repo_root: &Path, pattern: &str, out: &mut Vec<String>) {
+    fn walk(repo_root: &Path, dir: &Path, pattern: &str, out: &mut Vec<String>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if matches!(name_str.as_ref(), ".git" | ".jj" | ".agy" | "target" | "node_modules")
+                || (dir == repo_root && name_str.starts_with("bazel-"))
+            {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            if let Ok(rel) = path.strip_prefix(repo_root) {
+                let rel_str = slash_path(rel);
+                if glob_match_path(pattern, &rel_str) {
+                    out.push(rel_str);
+                }
+                walk(repo_root, &path, pattern, out);
+            }
+        }
+    }
+    walk(repo_root, repo_root, pattern, out);
+}
+
+fn glob_match_path(pattern: &str, path: &str) -> bool {
+    let pat_segs: Vec<&str> = pattern.split('/').collect();
+    let path_segs: Vec<&str> = path.split('/').collect();
+    fn match_segs(pat: &[&str], path: &[&str]) -> bool {
+        match (pat.first(), path.first()) {
+            (None, None) => true,
+            (Some(&"**"), _) => match_segs(&pat[1..], path) || (!path.is_empty() && match_segs(pat, &path[1..])),
+            (Some(&p), Some(&s)) => glob_match_segment(p, s) && match_segs(&pat[1..], &path[1..]),
+            _ => false,
+        }
+    }
+    match_segs(&pat_segs, &path_segs)
+}
+
+fn glob_match_segment(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0, 0);
+    let (mut star_p, mut star_t) = (None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 pub(crate) fn update_framed(hasher: &mut Sha256, tag: &str, bytes: &[u8]) {
@@ -271,7 +505,7 @@ fn collect_effective_bazelrc_lines(repo_root: &Path, startup_flags: &[String], h
 }
 
 fn resolve_bazelrc_path(raw: &str, repo_root: &Path) -> PathBuf {
-    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix("%workspace%/") {
         return repo_root.join(rest);
     }
@@ -316,13 +550,31 @@ fn read_bazelrc_file(
         return;
     };
 
-    for raw_line in join_continued_lines(&contents) {
-        let line = strip_unquoted_comment(&raw_line).trim().to_string();
-        if line.is_empty() {
-            continue;
+    let logical_lines = match bazel_support::logical_bazelrc_lines(&contents) {
+        Ok(lines) => lines,
+        Err(_) => {
+            let sha = file_sha256(&canonical).unwrap_or_default();
+            out.push(format!(
+                "__malformed_bazelrc__:{}:{sha}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            visited.remove(&canonical);
+            return;
         }
-        let mut parts = line.split_whitespace();
-        let Some(first) = parts.next() else {
+    };
+
+    for (_line_no, raw_line) in logical_lines {
+        let tokens = match bazel_support::shell_split(&raw_line) {
+            Ok(tokens) => tokens,
+            Err(_) => {
+                let trimmed = raw_line.trim();
+                if !trimmed.is_empty() {
+                    out.push(format!("__malformed_bazelrc_line__:{trimmed}"));
+                }
+                continue;
+            }
+        };
+        let Some(first) = tokens.first().map(String::as_str) else {
             continue;
         };
         // Startup lines only configure daemon placement / idle TTL (e.g. scoped
@@ -332,55 +584,16 @@ fn read_bazelrc_file(
             continue;
         }
         if first == "import" || first == "try-import" {
-            let rest = line[first.len()..].trim();
-            if !rest.is_empty() {
-                let imported = resolve_bazelrc_path(rest, repo_root);
+            if let Some(raw_import) = tokens.get(1) {
+                let imported = resolve_bazelrc_path(raw_import, repo_root);
                 read_bazelrc_file(&imported, repo_root, first == "try-import", visited, out);
             }
             continue;
         }
-        out.push(line);
+        out.push(tokens.join(" "));
     }
 
     visited.remove(&canonical);
-}
-
-fn join_continued_lines(contents: &str) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    for line in contents.lines() {
-        let trimmed_cr = line.strip_suffix('\r').unwrap_or(line);
-        if let Some(prefix) = trimmed_cr.strip_suffix('\\') {
-            current.push_str(prefix);
-        } else {
-            current.push_str(trimmed_cr);
-            lines.push(std::mem::take(&mut current));
-        }
-    }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-    lines
-}
-
-fn strip_unquoted_comment(line: &str) -> &str {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if !in_single => escaped = true,
-            '\'' if !in_double => in_single = !in_single,
-            '"' if !in_single => in_double = !in_double,
-            '#' if !in_single && !in_double => return &line[..idx],
-            _ => {}
-        }
-    }
-    line
 }
 
 fn collect_inherited_env_vars(build_flags: &[String], bazelrc_lines: &[String]) -> BTreeSet<String> {
@@ -441,9 +654,11 @@ fn collect_module_bazel_referenced_files(repo_root: &Path) -> BTreeSet<String> {
 fn extract_double_quoted_literals(contents: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw_line in contents.lines() {
-        let line = strip_unquoted_comment(raw_line);
-        let mut chars = line.chars();
+        let mut chars = raw_line.chars();
         while let Some(ch) = chars.next() {
+            if ch == '#' {
+                break;
+            }
             if ch == '"' {
                 let mut buf = String::new();
                 let mut escaped = false;
@@ -496,8 +711,17 @@ fn is_stamped_build(build_flags: &[String], bazelrc_lines: &[String]) -> bool {
 }
 
 fn read_repo_head(repo_root: &Path) -> Option<String> {
-    let output = Command::new("git")
-        .args(["rev-parse", "HEAD"])
+    if let Some(sha) = run_head_cmd("git", &["rev-parse", "HEAD"], repo_root) {
+        return Some(sha);
+    }
+    // Cube secondary jj workspaces have no `.git/` at the workspace root; fall
+    // back to `jj` before giving up and skipping the cache for stamped builds.
+    run_head_cmd("jj", &["log", "-r", "@", "--no-graph", "-T", "commit_id"], repo_root)
+}
+
+fn run_head_cmd(program: &str, args: &[&str], repo_root: &Path) -> Option<String> {
+    let output = Command::new(program)
+        .args(args)
         .current_dir(repo_root)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -590,8 +814,8 @@ mod tests {
         }
 
         let flags = vec!["--compilation_mode=opt".to_string()];
-        let key_a = compute_env_key(5, &ws_a, "//tools/checkleft:checkleft", &flags, &[]);
-        let key_b = compute_env_key(5, &ws_b, "//tools/checkleft:checkleft", &flags, &[]);
+        let key_a = compute_env_key(5, &ws_a, "//tools/checkleft:checkleft", &flags, &[]).unwrap();
+        let key_b = compute_env_key(5, &ws_b, "//tools/checkleft:checkleft", &flags, &[]).unwrap();
         assert_eq!(
             key_a, key_b,
             "identical workspaces at different paths must share env_key"
@@ -599,19 +823,19 @@ mod tests {
 
         // Changing Cargo.lock changes env_key.
         fs::write(ws_b.join("Cargo.lock"), "version = 4\n# updated crate\n").unwrap();
-        let key_cargo = compute_env_key(5, &ws_b, "//tools/checkleft:checkleft", &flags, &[]);
+        let key_cargo = compute_env_key(5, &ws_b, "//tools/checkleft:checkleft", &flags, &[]).unwrap();
         assert_ne!(key_a, key_cargo);
 
         // Changing .bazelversion changes env_key.
         fs::write(ws_b.join("Cargo.lock"), "version = 4\n").unwrap();
         fs::write(ws_b.join(".bazelversion"), "9.4.0\n").unwrap();
-        let key_bazelver = compute_env_key(5, &ws_b, "//tools/checkleft:checkleft", &flags, &[]);
+        let key_bazelver = compute_env_key(5, &ws_b, "//tools/checkleft:checkleft", &flags, &[]).unwrap();
         assert_ne!(key_a, key_bazelver);
 
         // Changing a patch referenced in MODULE.bazel changes env_key.
         fs::write(ws_b.join(".bazelversion"), "9.3.3\n").unwrap();
         fs::write(ws_b.join("third_party/patches/fix.patch"), "diff 2\n").unwrap();
-        let key_patch = compute_env_key(5, &ws_b, "//tools/checkleft:checkleft", &flags, &[]);
+        let key_patch = compute_env_key(5, &ws_b, "//tools/checkleft:checkleft", &flags, &[]).unwrap();
         assert_ne!(key_a, key_patch);
 
         // Changing build flags changes env_key.
@@ -619,11 +843,129 @@ mod tests {
             "--compilation_mode=opt".to_string(),
             "--compilation_mode=fastbuild".to_string(),
         ];
-        let key_flags = compute_env_key(5, &ws_a, "//tools/checkleft:checkleft", &fastbuild_flags, &[]);
+        let key_flags = compute_env_key(5, &ws_a, "//tools/checkleft:checkleft", &fastbuild_flags, &[]).unwrap();
         assert_ne!(key_a, key_flags);
 
         let refs = collect_module_bazel_referenced_files(&ws_a);
         assert!(refs.contains("third_party/patches/fix.patch"));
+    }
+
+    #[test]
+    fn sibling_cargo_member_feature_edit_changes_env_key_with_unchanged_lockfiles() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("tools/checkleft")).unwrap();
+        fs::create_dir_all(root.join("crates/sibling")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"tools/checkleft\", \"crates/*\"]\n",
+        )
+        .unwrap();
+        fs::write(root.join("Cargo.lock"), "version = 4\n").unwrap();
+        fs::write(root.join("MODULE.bazel.lock"), "{\"lock\": 1}\n").unwrap();
+        fs::write(
+            root.join("tools/checkleft/Cargo.toml"),
+            "[package]\nname = \"checkleft\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/sibling/Cargo.toml"),
+            "[package]\nname = \"sibling\"\nversion = \"0.1.0\"\n[dependencies]\nserde_json = \"1\"\n",
+        )
+        .unwrap();
+
+        let flags = vec!["--compilation_mode=opt".to_string()];
+        let before = compute_env_key(5, root, "//tools/checkleft:checkleft", &flags, &[]).unwrap();
+
+        // Edit only the sibling member's dependency features; both lockfiles stay identical.
+        fs::write(
+            root.join("crates/sibling/Cargo.toml"),
+            "[package]\nname = \"sibling\"\nversion = \"0.1.0\"\n[dependencies]\nserde_json = { version = \"1\", features = [\"preserve_order\"] }\n",
+        )
+        .unwrap();
+        let after = compute_env_key(5, root, "//tools/checkleft:checkleft", &flags, &[]).unwrap();
+        assert_ne!(
+            before, after,
+            "sibling workspace member feature edit must invalidate env_key even when lockfiles are unchanged"
+        );
+    }
+
+    #[test]
+    fn bazelrc_escaped_import_path_and_line_continuation_affect_env_key() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let spaced_dir = root.join("rc dir");
+        fs::create_dir_all(&spaced_dir).unwrap();
+        let imported = spaced_dir.join("extra.bazelrc");
+        fs::write(&imported, "build --define=a=1\\\n2\n").unwrap();
+        fs::write(
+            root.join(".bazelrc"),
+            "import %workspace%/rc\\ dir/extra.bazelrc\nbuild --define=msg=\"hi # not comment\" # comment\n",
+        )
+        .unwrap();
+
+        let lines = collect_effective_bazelrc_lines(root, &[], None);
+        assert_eq!(
+            lines,
+            vec!["build --define=a=12", "build --define=msg=hi # not comment"]
+        );
+
+        let flags = vec!["--compilation_mode=opt".to_string()];
+        let before = compute_env_key(5, root, "//tools/checkleft:checkleft", &flags, &[]).unwrap();
+        fs::write(&imported, "build --define=a=99\n").unwrap();
+        let after = compute_env_key(5, root, "//tools/checkleft:checkleft", &flags, &[]).unwrap();
+        assert_ne!(
+            before, after,
+            "editing an escaped-path imported bazelrc must change env_key"
+        );
+    }
+
+    #[test]
+    fn xcode_version_plist_change_at_same_symlink_path_changes_digest() {
+        use sha2::{Digest, Sha256};
+
+        let temp = TempDir::new().unwrap();
+        let dev_dir = temp.path().join("Xcode.app/Contents/Developer");
+        fs::create_dir_all(&dev_dir).unwrap();
+        let plist = temp.path().join("Xcode.app/Contents/version.plist");
+        fs::write(&plist, "<plist>16.0</plist>").unwrap();
+        let link = temp.path().join("xcode_select_link");
+        std::os::unix::fs::symlink(&dev_dir, &link).unwrap();
+
+        let mut h1 = Sha256::new();
+        super::hash_macos_xcode_identity(&mut h1, &link);
+        let d1 = super::hex_digest(h1);
+
+        fs::write(&plist, "<plist>16.1</plist>").unwrap();
+        let mut h2 = Sha256::new();
+        super::hash_macos_xcode_identity(&mut h2, &link);
+        let d2 = super::hex_digest(h2);
+
+        assert_ne!(d1, d2, "in-place Xcode upgrade must change digest");
+    }
+
+    #[test]
+    fn stamped_build_without_vcs_returns_none_instead_of_constant_key() {
+        let temp = TempDir::new().unwrap();
+        let flags = vec!["--compilation_mode=opt".to_string(), "--stamp".to_string()];
+        assert_eq!(
+            compute_env_key(5, temp.path(), "//tools/checkleft:checkleft", &flags, &[]),
+            None,
+            "stamped build with unresolvable HEAD must skip caching"
+        );
+    }
+
+    #[test]
+    fn repo_identity_extracts_module_or_workspace_name() {
+        let temp = TempDir::new().unwrap();
+        assert_eq!(super::repo_identity(temp.path()), "default");
+
+        fs::write(
+            temp.path().join("MODULE.bazel"),
+            "# comment\nmodule(\n    name = \"mono\",\n    version = \"0.1.0\",\n)\n",
+        )
+        .unwrap();
+        assert_eq!(super::repo_identity(temp.path()), "mono");
     }
 
     #[test]

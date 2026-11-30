@@ -58,29 +58,70 @@ impl RepoCache {
     }
 
     pub fn lock(self) -> Result<RepoCacheLock, RepobinError> {
-        fs::create_dir_all(&self.dir).map_err(|source| RepobinError::CreateCacheDir {
-            path: self.dir.clone(),
-            source,
-        })?;
-        let lock_path = self.dir.join("lock");
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|source| RepobinError::OpenCacheLock {
-                path: lock_path.clone(),
-                source,
-            })?;
-        FileExt::lock_exclusive(&lock_file).map_err(|source| RepobinError::AcquireCacheLock {
-            path: lock_path,
-            source,
-        })?;
+        let lock_file = lock_exclusive_file(&self.dir, "lock", None)?;
         Ok(RepoCacheLock {
             cache: self,
             _lock: lock_file,
         })
+    }
+}
+
+/// Create `dir` if needed, open `dir/file_name`, and acquire an exclusive flock.
+///
+/// When `contention_label` is `Some` and the lock is already held by another
+/// process, prints a single line on stderr before blocking so waiting callers
+/// do not appear hung.
+pub(crate) fn lock_exclusive_file(
+    dir: &Path,
+    file_name: &str,
+    contention_label: Option<&str>,
+) -> Result<File, RepobinError> {
+    let mut stderr = io::stderr().lock();
+    lock_exclusive_file_with_notice(dir, file_name, contention_label, &mut stderr)
+}
+
+fn lock_exclusive_file_with_notice<W: Write>(
+    dir: &Path,
+    file_name: &str,
+    contention_label: Option<&str>,
+    notice_writer: &mut W,
+) -> Result<File, RepobinError> {
+    fs::create_dir_all(dir).map_err(|source| RepobinError::CreateCacheDir {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    let lock_path = dir.join(file_name);
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|source| RepobinError::OpenCacheLock {
+            path: lock_path.clone(),
+            source,
+        })?;
+    match FileExt::try_lock_exclusive(&lock_file) {
+        Ok(true) => Ok(lock_file),
+        Ok(false) => {
+            if let Some(label) = contention_label {
+                let _ = writeln!(
+                    notice_writer,
+                    "repobin: waiting for {label} lock at {}",
+                    lock_path.display()
+                );
+                let _ = notice_writer.flush();
+            }
+            FileExt::lock_exclusive(&lock_file).map_err(|source| RepobinError::AcquireCacheLock {
+                path: lock_path,
+                source,
+            })?;
+            Ok(lock_file)
+        }
+        Err(source) => Err(RepobinError::AcquireCacheLock {
+            path: lock_path,
+            source,
+        }),
     }
 }
 
@@ -610,6 +651,48 @@ mod tests {
         assert!(
             elapsed >= Duration::from_millis(50),
             "second lock returned in {elapsed:?} despite holder still holding"
+        );
+    }
+
+    #[test]
+    fn contended_lock_prints_waiting_notice_before_blocking() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join("locks");
+        let dir_for_holder = dir.clone();
+        let (tx, rx) = mpsc::channel();
+
+        let holder = thread::spawn(move || {
+            let mut sink = Vec::new();
+            let guard =
+                super::lock_exclusive_file_with_notice(&dir_for_holder, "build-mono.lock", None, &mut sink).unwrap();
+            tx.send(()).unwrap();
+            thread::sleep(Duration::from_millis(120));
+            drop(guard);
+        });
+
+        rx.recv().unwrap();
+        let mut notice = Vec::new();
+        let _waiter = super::lock_exclusive_file_with_notice(
+            &dir,
+            "build-mono.lock",
+            Some("build of //tools/checkleft:checkleft"),
+            &mut notice,
+        )
+        .unwrap();
+        holder.join().unwrap();
+
+        let text = String::from_utf8(notice).unwrap();
+        assert!(
+            text.contains("waiting for build of //tools/checkleft:checkleft lock at"),
+            "expected contention notice, got: {text:?}"
+        );
+        assert!(
+            text.contains("build-mono.lock"),
+            "expected lock path in notice, got: {text:?}"
         );
     }
 

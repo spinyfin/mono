@@ -353,8 +353,8 @@ rm -f "$bazel_log" "$repobin_log" "$decoy_marker"
 run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$shared_cache" bin/checkleft run
 [[ $rc -eq 0 ]] || fail "cold cached_ws_a run exited $rc: $(cat "$tmp/stderr")"
 [[ -f "$bazel_log" ]] || fail "cold cached_ws_a did not invoke bazel"
-grep -q -- "--output_base=$shared_cache/bazel-output-base" "$bazel_log" \
-  || fail "cold shim miss did not use dedicated output base: $(cat "$bazel_log")"
+grep -q -- "--output_base=$shared_cache/bazel-output-base/mono" "$bazel_log" \
+  || fail "cold shim miss did not use per-repo dedicated output base: $(cat "$bazel_log")"
 grep -q -- '--experimental_convenience_symlinks=ignore' "$bazel_log" \
   || fail "cold shim miss did not ignore convenience symlinks: $(cat "$bazel_log")"
 
@@ -419,6 +419,136 @@ wait "$pid_a" || fail "concurrent ws_a failed: $(cat "$tmp/conc-a.err")"
 wait "$pid_b" || fail "concurrent ws_b failed: $(cat "$tmp/conc-b.err")"
 builds_ran="$(wc -l < "$slow_build_count" | tr -d '[:space:]')"
 [[ "$builds_ran" == "1" ]] || fail "expected 1 shared shim build across concurrent workspaces, got $builds_ran"
-pass "concurrent workspaces share a single shim bazel build"
+# One of the two concurrent callers should have printed the lock-contention notice.
+if ! grep -q 'waiting for build lock (//tools/repobin:repobin)' "$tmp/conc-a.err" "$tmp/conc-b.err"; then
+  fail "expected contended shim caller to print lock-waiting notice; a=$(cat "$tmp/conc-a.err") b=$(cat "$tmp/conc-b.err")"
+fi
+pass "concurrent workspaces share a single shim bazel build and report lock contention"
+
+# 18. Editing a sibling Cargo workspace member's Cargo.toml invalidates shim cache
+#     even when Cargo.lock and MODULE.bazel.lock are unchanged.
+sib_cache="$tmp/sib-shim-cache"
+mkdir -p "$cached_ws_a/tools/sibling"
+printf '%s\n' '[workspace]' 'members = ["tools/repobin", "tools/sibling"]' > "$cached_ws_a/Cargo.toml"
+printf '%s\n' '[package]' 'name = "sibling"' 'version = "0.1.0"' '[dependencies]' 'serde_json = "1"' > "$cached_ws_a/tools/sibling/Cargo.toml"
+rm -f "$bazel_log"
+run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$sib_cache" bin/checkleft run
+[[ $rc -eq 0 ]] || fail "sibling initial shim run failed ($rc): $(cat "$tmp/stderr")"
+[[ -f "$bazel_log" ]] || fail "sibling initial shim run did not invoke bazel"
+printf '%s\n' '[package]' 'name = "sibling"' 'version = "0.1.0"' '[dependencies]' 'serde_json = { version = "1", features = ["preserve_order"] }' > "$cached_ws_a/tools/sibling/Cargo.toml"
+rm -f "$bazel_log"
+run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$sib_cache" bin/checkleft run
+[[ $rc -eq 0 ]] || fail "sibling edited shim run failed ($rc): $(cat "$tmp/stderr")"
+[[ -f "$bazel_log" ]] || fail "editing sibling Cargo.toml did not invalidate shim cache"
+pass "sibling Cargo workspace member edit invalidates shim cache"
+
+# 19. Explicit --bazelrc in CI_BAZEL_STARTUP_FLAGS and REPOBIN_NO_DEDICATED_OUTPUT_BASE
+#     are both part of the shim cache key.
+rc_cache="$tmp/rc-shim-cache"
+explicit_rc="$tmp/explicit.bazelrc"
+printf '%s\n' 'build --define=mode=v1' > "$explicit_rc"
+rm -f "$bazel_log"
+run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$rc_cache" CI_BAZEL_STARTUP_FLAGS="--bazelrc=$explicit_rc" bin/checkleft run
+[[ $rc -eq 0 ]] || fail "explicit bazelrc initial run failed ($rc): $(cat "$tmp/stderr")"
+[[ -f "$bazel_log" ]] || fail "explicit bazelrc initial run did not invoke bazel"
+# Warm hit with unchanged explicit rc must skip bazel.
+rm -f "$bazel_log"
+run_in "$cached_ws_a" env PATH="$decoy_dir:$nobazel_dir" REPOBIN_CACHE_DIR="$rc_cache" CI_BAZEL_STARTUP_FLAGS="--bazelrc=$explicit_rc" bin/checkleft run
+[[ $rc -eq 0 ]] || fail "explicit bazelrc warm hit failed ($rc): $(cat "$tmp/stderr")"
+[[ ! -e "$bazel_log" ]] || fail "explicit bazelrc warm hit unexpectedly invoked bazel"
+# Editing the explicit rc file in place must invalidate and rebuild.
+printf '%s\n' 'build --define=mode=v2' > "$explicit_rc"
+rm -f "$bazel_log"
+run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$rc_cache" CI_BAZEL_STARTUP_FLAGS="--bazelrc=$explicit_rc" bin/checkleft run
+[[ $rc -eq 0 ]] || fail "explicit bazelrc rebuild failed ($rc): $(cat "$tmp/stderr")"
+[[ -f "$bazel_log" ]] || fail "editing explicit --bazelrc file in place did not invalidate shim cache"
+# Toggling REPOBIN_NO_DEDICATED_OUTPUT_BASE (which switches opt vs fastbuild) must not hit opt slot.
+rm -f "$bazel_log"
+run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$rc_cache" bin/checkleft run
+[[ $rc -eq 0 ]] || fail "dedicated-ob run failed ($rc): $(cat "$tmp/stderr")"
+rm -f "$bazel_log"
+run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$rc_cache" REPOBIN_NO_DEDICATED_OUTPUT_BASE=1 bin/checkleft run
+[[ $rc -eq 0 ]] || fail "no-dedicated-ob run failed ($rc): $(cat "$tmp/stderr")"
+[[ -f "$bazel_log" ]] || fail "REPOBIN_NO_DEDICATED_OUTPUT_BASE=1 falsely hit the opt cache slot"
+pass "explicit --bazelrc edits and dedicated-output-base toggle invalidate shim cache"
+
+# 20. Mid-build source mutation skips publishing to shim-repobin/.
+mut_dir="$tmp/mut-fakebin"
+mkdir -p "$mut_dir"
+printf '%s\n' \
+  '#!/bin/sh' \
+  'sub=' \
+  'for a in "$@"; do' \
+  '  case "$a" in build | cquery | info) sub=$a; break ;; esac' \
+  'done' \
+  'out=bazel-out/fake-opt/bin/tools/repobin' \
+  'case "$sub" in' \
+  '  build)' \
+  '    mkdir -p "$out"' \
+  "    cp '$fake_repobin' \"\$out/repobin\"" \
+  '    chmod +x "$out/repobin"' \
+  '    printf "%s\n" "fn main() { /* mutated-mid-build */ }" > tools/repobin/src/main.rs' \
+  '    ;;' \
+  '  cquery) echo "$out/repobin" ;;' \
+  '  info) echo "$(pwd -P)/bazel-out" ;;' \
+  '  *) exit 2 ;;' \
+  'esac' \
+  > "$mut_dir/bazel"
+chmod +x "$mut_dir/bazel"
+mut_cache="$tmp/mut-shim-cache"
+printf '%s\n' 'fn main() { /* pre-mutation */ }' > "$cached_ws_a/tools/repobin/src/main.rs"
+run_in "$cached_ws_a" env PATH="$mut_dir:$decoy_dir:/usr/bin:/bin" REPOBIN_CACHE_DIR="$mut_cache" bin/checkleft run
+[[ $rc -eq 0 ]] || fail "mutating build run failed ($rc): $(cat "$tmp/stderr")"
+if [[ -d "$mut_cache/shim-repobin" ]] && [[ -n "$(find "$mut_cache/shim-repobin" -mindepth 1 -maxdepth 1)" ]]; then
+  fail "mid-build mutation must not publish into shim-repobin/"
+fi
+pass "mid-build source mutation skips publishing to shim cache"
+
+# 21. Backgrounded child spawned by fake bazel must NOT inherit flock fd 9.
+bg_dir="$tmp/bg-fakebin"
+bg_pid_file="$tmp/bg-child.pid"
+mkdir -p "$bg_dir"
+printf '%s\n' \
+  '#!/bin/sh' \
+  'sub=' \
+  'for a in "$@"; do' \
+  '  case "$a" in build | cquery | info) sub=$a; break ;; esac' \
+  'done' \
+  'out=bazel-out/fake-opt/bin/tools/repobin' \
+  'case "$sub" in' \
+  '  build)' \
+  "    sleep 30 >/dev/null 2>&1 &" \
+  "    echo \$! > '$bg_pid_file'" \
+  '    mkdir -p "$out"' \
+  "    cp '$fake_repobin' \"\$out/repobin\"" \
+  '    chmod +x "$out/repobin"' \
+  '    ;;' \
+  '  cquery) echo "$out/repobin" ;;' \
+  '  info) echo "$(pwd -P)/bazel-out" ;;' \
+  '  *) exit 2 ;;' \
+  'esac' \
+  > "$bg_dir/bazel"
+chmod +x "$bg_dir/bazel"
+bg_cache="$tmp/bg-shim-cache"
+run_in "$cached_ws_a" env PATH="$bg_dir:$decoy_dir:/usr/bin:/bin" REPOBIN_CACHE_DIR="$bg_cache" bin/checkleft run
+[[ $rc -eq 0 ]] || fail "bg-child shim run failed ($rc): $(cat "$tmp/stderr")"
+bg_pid="$(cat "$bg_pid_file")"
+if ! perl -MFcntl=:flock -e 'open(my $fh, ">>", $ARGV[0]) or exit 2; flock($fh, LOCK_EX | LOCK_NB) or exit 1;' "$bg_cache/locks/build-mono.lock"; then
+  kill "$bg_pid" 2>/dev/null || true
+  fail "backgrounded bazel child inherited fd 9 and kept build.lock held"
+fi
+kill "$bg_pid" 2>/dev/null || true
+pass "bazel child processes do not inherit flock fd 9"
+
+# 22. shim-repobin/ is pruned to REPOBIN_SHIM_MAX_CACHE_ENTRIES.
+prune_cache="$tmp/prune-shim-cache"
+for rev in 1 2 3 4 5; do
+  printf '%s\n' "fn main() { /* prune-rev-$rev */ }" > "$cached_ws_a/tools/repobin/src/main.rs"
+  run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$prune_cache" REPOBIN_SHIM_MAX_CACHE_ENTRIES=3 bin/checkleft run
+  [[ $rc -eq 0 ]] || fail "prune rev $rev failed ($rc): $(cat "$tmp/stderr")"
+done
+kept_count="$(find "$prune_cache/shim-repobin" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d '[:space:]')"
+[[ "$kept_count" -eq 3 ]] || fail "expected shim-repobin to be pruned to 3 entries, got $kept_count"
+pass "shim-repobin cache prunes evicted entries"
 
 echo "all repobin shim checks passed"
