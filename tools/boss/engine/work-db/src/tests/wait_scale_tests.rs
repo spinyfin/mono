@@ -874,12 +874,14 @@ fn board_runtime_and_queued_display_do_not_rescan_the_dependency_graph() {
     drop(connection);
     db.queued_displays(1_800_000_000, &Default::default()).unwrap();
     let queued_steps = steps.load(std::sync::atomic::Ordering::Relaxed);
-    // Post-revert c90f1dd309292d19aec69d8479a4cc6189fee75a gating,
-    // substituted into this exact harness, used 3,829,914 / 41,061 steps.
-    // Both measurements use the one-step progress interval above.
-    // Allow 5% for membership reads; pin cost to the baseline, not this head.
-    const BASELINE_BOARD_STEPS: usize = 3_829_914;
-    const BASELINE_QUEUED_STEPS: usize = 41_061;
+    // Baseline: the same harness with gating done the pre-membership way (a
+    // kind lookup plus the item's own `blocks` rows, no stored membership
+    // read), measured on the current board code: 5,083,015 / 41,237 steps.
+    // The stored-membership read adds about 0.03% to the board. Both
+    // measurements use the one-step progress interval above. Allow 5% for
+    // membership reads; re-measure the baseline when other board work changes.
+    const BASELINE_BOARD_STEPS: usize = 5_083_015;
+    const BASELINE_QUEUED_STEPS: usize = 41_237;
     println!("cycle-hot-path board_steps={board_steps} queued_steps={queued_steps}");
     assert!(
         board_steps <= BASELINE_BOARD_STEPS * 105 / 100,

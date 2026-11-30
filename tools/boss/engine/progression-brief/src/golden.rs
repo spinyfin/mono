@@ -584,7 +584,7 @@ Parent PR (owned by chain root task_ID); this item is a revision.
 
 ### AI review
 
-- ai_review_state: not_reviewed
+- ai_review_state: review_not_required
 - review_cycle: 0
 - latest verdict: (none recorded; unknown, not clean)
 
