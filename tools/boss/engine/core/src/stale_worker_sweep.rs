@@ -1788,7 +1788,7 @@ async fn run_cadence_fallback(
 
     // Release the worker pool slot so the orphan sweep detects the
     // chore and creates a fresh ready execution for redispatch.
-    // Use try_worker_id_for_slot so automation-pool slots (> MAX_WORKER_POOL_SIZE)
+    // Use try_worker_id_for_slot so automation-pool slots (17..=24)
     // produce the "auto-worker-N" prefix and release_worker_and_kick routes to
     // the correct pool via pool_for_worker_id, while unallocated slots skip
     // pool release without panicking. Release only if this execution still owns
