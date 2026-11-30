@@ -61,7 +61,19 @@ pub mod sol {
                 }
                 let measured = cost.finish();
                 let tokens_per_pr = ratio(measured_tokens, measured_prs);
-                let family_records: Vec<_> = cohort.iter().filter_map(|pr| pr.family.as_ref()).collect();
+                // Family records are loaded without runs; the Sol path already
+                // holds each PR's runs, so fold token metrics from those.
+                let owned_families: Vec<_> = cohort
+                    .iter()
+                    .filter_map(|pr| {
+                        pr.family.as_ref().map(|family| {
+                            let mut family = family.clone();
+                            family.runs = pr.runs.clone();
+                            family
+                        })
+                    })
+                    .collect();
+                let family_records: Vec<_> = owned_families.iter().collect();
                 let all_families_recorded = family_records.len() == cohort.len();
                 let outcomes = all_families_recorded.then(|| super::outcomes::metrics(&family_records));
                 let by_driver = if all_families_recorded {
@@ -110,7 +122,7 @@ pub mod sol {
                 "Token cost includes all recorded runs in the merged PR family, including follow-up revisions and escalated retries. Tokens per merged PR average only the merged families whose every run was measured, with the excluded count reported; unmeasured runs are never priced as zero. No unverified dollar prices are assumed.".into(),
             ],
             excluded_not_applicable_reason: Some(
-                "Sol/Astra enrols every eligible Codex family in its first assigned arm and keeps later retries in that arm (no stopped or mixed exclusions).".into(),
+                "No stopped or mixed exclusions; families without a recorded eligible assignment are not enrolled and not counted.".into(),
             ),
         }
     }
@@ -188,6 +200,37 @@ pub mod sol {
                 .build()]);
             assert!(legacy.arms[0].outcomes.is_none());
             assert!(legacy.arms[0].calls.rounds_per_run.is_none());
+        }
+
+        #[test]
+        fn sol_driver_split_measures_tokens_from_pr_runs_not_family_runs() {
+            let measured = run("gpt-6.1-sol", Some(100));
+            let family = boss_engine_storage_values::FamilyOutcomeRecord::builder()
+                .family_root("family")
+                .first_driver("codex")
+                .merged(true)
+                .revisions(0)
+                .ci_fix_loops(0)
+                .review_batches(0)
+                .findings(0)
+                .followups(0)
+                .runs(vec![])
+                .build();
+            let report = build_sol_report(&[SolPrRecord::builder()
+                .arm("sol")
+                .merged(true)
+                .revisions(0)
+                .findings(0)
+                .family(family)
+                .runs(vec![measured])
+                .build()]);
+            let sol = &report.arms[0];
+            let driver = &sol.by_driver[0].outcomes;
+            assert_eq!(driver.tokens_per_merged_family, Some(100.0));
+            assert_eq!(driver.merged_families_tokens_unmeasured, 0);
+            let outcomes = sol.outcomes.as_ref().unwrap();
+            assert_eq!(outcomes.tokens_per_merged_family, Some(100.0));
+            assert_eq!(outcomes.merged_families_tokens_unmeasured, 0);
         }
 
         #[test]

@@ -624,7 +624,6 @@ enum ExperimentComparisonBuilder {
             ? "All-time PR outcomes from the Sol comparison ledger."
             : "PR outcomes for families whose first launch is in the selected range."
         let excludedReason = report.excludedNotApplicableReason
-            ?? "Sol/Astra enrols every eligible Codex family in its first assigned arm and keeps later retries in that arm (no stopped or mixed exclusions)."
 
         return ExperimentComparisonSnapshot(
             target: .sol,

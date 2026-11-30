@@ -511,7 +511,7 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertTrue(snapshot.supportsDriverSplit)
         XCTAssertFalse(snapshot.showDeltaColumn)
         XCTAssertNil(snapshot.excluded)
-        XCTAssertNotNil(snapshot.excludedNotApplicableReason)
+        XCTAssertNil(snapshot.excludedNotApplicableReason, "the app must not invent an exclusion claim the engine did not make")
         XCTAssertTrue(snapshot.usageRows.allSatisfy { $0.treatmentDrillDownArm == nil && $0.controlDrillDownArm == nil })
 
         // Tracked outcome metrics use engine-computed figures.
