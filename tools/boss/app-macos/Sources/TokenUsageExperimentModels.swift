@@ -292,6 +292,8 @@ struct ExperimentOutcomesReport: Codable, Equatable, Hashable, Sendable {
 }
 
 struct SolArmReport: Codable, Equatable, Hashable, Sendable, Identifiable {
+    var outcomes: FamilyOutcomeMetrics? = nil
+    var calls: CallStats = .empty
     var arm: String
     var ciObservedPrs: UInt64
     var firstAttemptCiPasses: UInt64
@@ -343,6 +345,8 @@ struct SolArmReport: Codable, Equatable, Hashable, Sendable, Identifiable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        outcomes = try c.decodeIfPresent(FamilyOutcomeMetrics.self, forKey: .outcomes)
+        calls = try c.decodeIfPresent(CallStats.self, forKey: .calls) ?? .empty
         arm = try c.decode(String.self, forKey: .arm)
         ciObservedPrs = try c.decode(UInt64.self, forKey: .ciObservedPrs)
         firstAttemptCiPasses = try c.decode(UInt64.self, forKey: .firstAttemptCiPasses)

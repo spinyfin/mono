@@ -66,6 +66,10 @@ pub struct ProjectPropertyAuditEntry {
 #[derive(Debug, Clone, PartialEq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct CostRunRecord {
+    pub rounds: Option<i64>,
+    pub peak_context_tokens: Option<i64>,
+    pub first_call_context_tokens: Option<i64>,
+    pub compactions: Option<i64>,
     pub driver: Option<String>,
     pub usage_unavailable: Option<String>,
     pub run_id: String,
@@ -202,6 +206,7 @@ mod tests;
 #[derive(Debug, bon::Builder)]
 #[builder(on(String, into))]
 pub struct SolPrRecord {
+    pub family: Option<FamilyOutcomeRecord>,
     pub arm: String,
     pub merged: bool,
     pub revisions: u64,

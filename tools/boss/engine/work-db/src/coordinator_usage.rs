@@ -1425,6 +1425,10 @@ fn map_cost_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
     let session_id: String = row.get(1)?;
     let status: String = row.get(2)?;
     Ok(CostRunRecord {
+        rounds: None,
+        peak_context_tokens: None,
+        first_call_context_tokens: None,
+        compactions: None,
         run_id: row.get(0)?,
         execution_id: format!("{COORDINATOR_EXECUTION_ID_PREFIX}{session_id}"),
         work_item_id: COORDINATOR_USAGE_KIND.to_owned(),

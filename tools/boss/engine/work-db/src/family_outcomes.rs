@@ -218,7 +218,7 @@ impl WorkDb {
     }
 }
 
-fn read_family_outcomes(
+pub(crate) fn read_family_outcomes(
     conn: &Connection,
     experiment: Option<&str>,
     since_epoch_s: Option<i64>,

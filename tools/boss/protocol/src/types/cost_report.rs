@@ -266,6 +266,11 @@ pub struct TopCostReport {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct SolArmReport {
+    #[serde(default)]
+    pub outcomes: Option<FamilyOutcomeMetrics>,
+    #[serde(default)]
+    #[builder(default)]
+    pub calls: super::CallStats,
     pub arm: String,
     pub ci_observed_prs: u64,
     pub first_attempt_ci_passes: u64,

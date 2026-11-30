@@ -276,7 +276,7 @@ fn arm_outcomes(arm: &str, cohort: &[&FamilyOutcomeRecord]) -> ArmOutcomes {
     }
 }
 
-fn metrics(cohort: &[&FamilyOutcomeRecord]) -> FamilyOutcomeMetrics {
+pub(super) fn metrics(cohort: &[&FamilyOutcomeRecord]) -> FamilyOutcomeMetrics {
     let families = cohort.len() as u64;
     let observed = cohort.iter().filter(|family| family.first_ci.is_some()).count() as u64;
     let passes = cohort.iter().filter(|family| family.first_ci == Some(true)).count() as u64;

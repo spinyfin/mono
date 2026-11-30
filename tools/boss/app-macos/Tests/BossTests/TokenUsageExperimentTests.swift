@@ -5,6 +5,46 @@ import XCTest
 /// honesty invariants, comparison builder, Sol/Astra adapter, and navigation
 /// transitions to Breakdown and Over time.
 final class TokenUsageExperimentTests: XCTestCase {
+
+    func testComparisonDoesNotReuseRepliesAcrossSelectionsOrWindows() {
+        var usage = UsageRequestState<String>()
+        var outcomes = UsageRequestState<String>()
+        usage.beginRequest(requestId: "usage-a", clearingReport: true)
+        XCTAssertTrue(usage.receive("A", requestId: "usage-a"))
+        outcomes.beginRequest(requestId: "outcomes-a", clearingReport: true)
+        XCTAssertTrue(outcomes.receive("A", requestId: "outcomes-a"))
+        usage.invalidatePending(clearingReport: true)
+        outcomes.invalidatePending(clearingReport: true)
+        XCTAssertNil(usage.report)
+        XCTAssertNil(outcomes.report)
+        usage.beginRequest(requestId: "usage-b", clearingReport: true)
+        outcomes.beginRequest(requestId: "outcomes-b", clearingReport: true)
+        XCTAssertTrue(outcomes.receive("B", requestId: "outcomes-b"))
+        XCTAssertTrue(usage.receiveError(message: "failed", requestId: "usage-b"))
+        XCTAssertNil(usage.report)
+        XCTAssertEqual(outcomes.report, "B")
+        outcomes.invalidatePending(clearingReport: true)
+        XCTAssertNil(outcomes.report)
+        XCTAssertFalse(outcomes.receive("A", requestId: "outcomes-a"))
+    }
+
+    func testComparisonFollowsSharedExperimentPickerAcrossTabs() {
+        let next = ExperimentNavigation.comparisonTarget(afterSelecting: "B", current: .experiment("A"))
+        XCTAssertEqual(next, .experiment("B"))
+        XCTAssertEqual(ExperimentNavigation.comparisonTarget(afterSelecting: "B", current: .sol), .sol)
+    }
+
+    func testMissingOutcomesLeavesFamilyCountsUnknown() {
+        let snapshot = ExperimentComparisonBuilder.buildExperiment(
+            key: "alpha", usageReport: nil, outcomesReport: nil, estimateUsd: false
+        )
+        XCTAssertNil(snapshot.treatmentFamilies)
+        XCTAssertNil(snapshot.controlFamilies)
+        let sol = ExperimentComparisonBuilder.buildSolComparison(report: SolComparisonReport(arms: [], notes: []))
+        XCTAssertNil(sol.treatmentFamilies)
+        XCTAssertNil(sol.controlFamilies)
+    }
+
     // MARK: - Wire decoding
 
     func testExperimentOutcomesReportDecodesEngineWirePayload() throws {
@@ -475,6 +515,28 @@ final class TokenUsageExperimentTests: XCTestCase {
         let timeToMergeRow = snapshot.outcomeRows.first { $0.id == "outcome-time-to-merge" }
         XCTAssertTrue(timeToMergeRow?.treatment.isUnknown == true)
         XCTAssertEqual(timeToMergeRow?.treatment.text, "—")
+    }
+
+
+    func testSolAdapterDisplaysRecordedCallsAndFamilyOutcomes() {
+        var arm = SolArmReport(arm: "sol", prs: 1)
+        arm.calls = CallStats(
+            runsWithRounds: 1, rounds: 2, roundsPerRun: 2, tokensPerRound: 50,
+            runsWithPeakContext: 1, medianPeakContext: 80, maxPeakContext: 80,
+            runsWithCompactionsRecorded: 1, runsCompacted: 1
+        )
+        var metrics = FamilyOutcomeMetrics.empty
+        metrics.revisionsPerFamily = 3
+        metrics.ciFixLoopsPerFamily = 2
+        metrics.medianTimeToMergeSecs = 60
+        arm.outcomes = metrics
+        let snapshot = ExperimentComparisonBuilder.buildSolComparison(report: SolComparisonReport(arms: [arm], notes: []))
+        for id in ["usage-turns-per-run", "usage-tokens-per-turn", "usage-compacted", "usage-peak-context"] {
+            XCTAssertFalse(snapshot.usageRows.first { $0.id == id }!.treatment.isUnknown)
+        }
+        for id in ["outcome-revisions-per-family", "outcome-ci-fix-loops", "outcome-time-to-merge"] {
+            XCTAssertFalse(snapshot.outcomeRows.first { $0.id == id }!.treatment.isUnknown)
+        }
     }
 
     func testPickerOptionsCombineRegisteredObservedAndSol() {

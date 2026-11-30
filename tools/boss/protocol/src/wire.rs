@@ -976,7 +976,12 @@ pub enum FrontendRequest {
     GetSettings,
 
     /// Compare eligible PR families by their original Sol/Astra arm.
-    GetSolComparisonReport,
+    GetSolComparisonReport {
+        #[serde(default)]
+        since_epoch_s: Option<i64>,
+        #[serde(default)]
+        until_epoch_s: Option<i64>,
+    },
 
     /// Read-only age and provenance report for inactive work items.
     GetStuckReport {

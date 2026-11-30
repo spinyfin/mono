@@ -248,7 +248,8 @@ struct TokenUsageWindow: View {
             guard hasAppeared, tab == .experiments else { return }
             requestExperimentComparison()
         }
-        .onChange(of: selectedExperiment) { _, _ in
+        .onChange(of: selectedExperiment) { _, newValue in
+            selectedComparisonTarget = ExperimentNavigation.comparisonTarget(afterSelecting: newValue, current: selectedComparisonTarget)
             if preserveFiltersOnNextExperimentChange {
                 preserveFiltersOnNextExperimentChange = false
             } else {
@@ -1113,7 +1114,7 @@ struct TokenUsageWindow: View {
 
         switch effectiveComparisonTarget {
         case .sol:
-            chatModel.requestSolComparison()
+            chatModel.requestSolComparison(since: sinceOpt, until: untilOpt)
             if chatModel.experimentOutcomes.report == nil {
                 chatModel.requestExperimentOutcomes(ExperimentOutcomesQuery(
                     experiment: nil,

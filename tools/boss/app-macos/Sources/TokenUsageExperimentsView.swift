@@ -120,12 +120,12 @@ struct TokenUsageExperimentsView: View {
             .background(color.opacity(0.14), in: Capsule())
     }
 
-    private func familyCountPill(title: String, count: UInt64) -> some View {
+    private func familyCountPill(title: String, count: UInt64?) -> some View {
         HStack(spacing: 5) {
             Text(title)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
-            Text("\(TokenUsageFormatter.grouped(Int64(count))) \(count == 1 ? "family" : "families")")
+            Text(count.map { "\(TokenUsageFormatter.grouped(Int64($0))) \($0 == 1 ? "family" : "families")" } ?? "families unknown")
                 .font(.callout.monospacedDigit().weight(.medium))
         }
     }

@@ -430,7 +430,8 @@ struct UsageRequestState<Report: Equatable & Sendable>: Equatable, Sendable {
     /// Start a new usage request. Returns the generation token to watch for
     /// timeout, or `nil` if the request could not be sent.
     @discardableResult
-    mutating func beginRequest(requestId: String?) -> UInt64? {
+    mutating func beginRequest(requestId: String?, clearingReport: Bool = false) -> UInt64? {
+        if clearingReport { report = nil }
         generation += 1
         error = nil
         guard let requestId, !requestId.isEmpty else {
@@ -448,7 +449,8 @@ struct UsageRequestState<Report: Equatable & Sendable>: Equatable, Sendable {
 
     /// Supersede any in-flight request before a debounced query is sent so
     /// replies for the previous toolbar state cannot overwrite the window.
-    mutating func invalidatePending() {
+    mutating func invalidatePending(clearingReport: Bool = false) {
+        if clearingReport { report = nil }
         generation += 1
         pendingRequestId = nil
         expectedRequestId = nil

@@ -61,7 +61,23 @@ pub mod sol {
                 }
                 let measured = cost.finish();
                 let tokens_per_pr = ratio(measured_tokens, measured_prs);
+                let family_records: Vec<_> = cohort.iter().filter_map(|pr| pr.family.as_ref()).collect();
+                let outcomes =
+                    (family_records.len() == cohort.len()).then(|| super::outcomes::metrics(&family_records));
+                let mut calls = boss_usage_report::CallFold::default();
+                for run in cohort.iter().flat_map(|pr| &pr.runs) {
+                    let tokens = super::run_tokens(run);
+                    calls.add(&boss_usage_report::RunCalls {
+                        rounds: run.rounds,
+                        known_tokens: tokens.is_measured().then(|| tokens.known_total()),
+                        first_call_context: run.first_call_context_tokens,
+                        peak_context: run.peak_context_tokens,
+                        compactions: run.compactions,
+                    });
+                }
                 SolArmReport::builder()
+                    .maybe_outcomes(outcomes)
+                    .calls(calls.finish())
                     .arm(arm)
                     .ci_observed_prs(observed)
                     .first_attempt_ci_passes(passes)
@@ -109,6 +125,52 @@ pub mod sol {
                 .model(model)
                 .maybe_input_tokens(tokens)
                 .build()
+        }
+
+        #[test]
+        fn sol_reuses_recorded_call_and_family_metrics() {
+            let mut measured = run("gpt-6.1-sol", Some(100));
+            measured.rounds = Some(2);
+            measured.compactions = Some(1);
+            measured.peak_context_tokens = Some(80);
+            let family = boss_engine_storage_values::FamilyOutcomeRecord::builder()
+                .family_root("family")
+                .opened_at_epoch_s(10)
+                .merged_at_epoch_s(70)
+                .merged(true)
+                .ci_fix_loops(2)
+                .revisions(3)
+                .review_batches(1)
+                .findings(0)
+                .followups(0)
+                .runs(vec![measured.clone()])
+                .build();
+            let report = build_sol_report(&[SolPrRecord::builder()
+                .arm("sol")
+                .merged(true)
+                .revisions(3)
+                .findings(0)
+                .family(family)
+                .runs(vec![measured])
+                .build()]);
+            let sol = &report.arms[0];
+            let outcomes = sol.outcomes.as_ref().unwrap();
+            assert_eq!(outcomes.revisions_per_family, Some(3.0));
+            assert_eq!(outcomes.ci_fix_loops_per_family, Some(2.0));
+            assert_eq!(outcomes.median_time_to_merge_secs, Some(60.0));
+            assert_eq!(sol.calls.rounds_per_run, Some(2.0));
+            assert_eq!(sol.calls.tokens_per_round, Some(50.0));
+            assert_eq!(sol.calls.max_peak_context, Some(80));
+            assert_eq!(sol.calls.runs_compacted, 1);
+            let legacy = build_sol_report(&[SolPrRecord::builder()
+                .arm("sol")
+                .merged(false)
+                .revisions(0)
+                .findings(0)
+                .runs(vec![])
+                .build()]);
+            assert!(legacy.arms[0].outcomes.is_none());
+            assert!(legacy.arms[0].calls.rounds_per_run.is_none());
         }
 
         #[test]

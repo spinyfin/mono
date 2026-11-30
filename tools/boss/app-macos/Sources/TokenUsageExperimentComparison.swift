@@ -80,8 +80,8 @@ struct ExperimentComparisonSnapshot: Equatable, Sendable {
     var stateLabel: String
     var stateTone: ExperimentStateTone
     var masterSwitchOff: Bool
-    var treatmentFamilies: UInt64
-    var controlFamilies: UInt64
+    var treatmentFamilies: UInt64?
+    var controlFamilies: UInt64?
     var excluded: ExperimentExcludedCounts?
     var usageRows: [ExperimentComparisonRow]
     var usageWarnings: [String]
@@ -106,6 +106,10 @@ struct ExperimentDrillDownState: Equatable, Sendable {
 }
 
 enum ExperimentNavigation {
+    static func comparisonTarget(afterSelecting experiment: String?, current: ExperimentComparisonTarget?) -> ExperimentComparisonTarget? {
+        current == .sol ? .sol : experiment.map(ExperimentComparisonTarget.experiment)
+    }
+
     /// Clicking a usage cell opens Breakdown filtered to that arm with the
     /// experiment selected.
     static func drillDownToBreakdown(experiment: String, arm: String) -> ExperimentDrillDownState {
@@ -301,24 +305,6 @@ extension TokenUsageFormatter {
         }
         return driverLabel(slug)
     }
-
-    private static func unsignedDurationSeconds(_ secs: UInt64) -> String {
-        if secs < 60 {
-            return "\(secs)s"
-        } else if secs < 3_600 {
-            let m = secs / 60
-            let s = secs % 60
-            return s == 0 ? "\(m)m" : "\(m)m \(s)s"
-        } else if secs < 86_400 {
-            let h = secs / 3_600
-            let m = (secs % 3_600) / 60
-            return m == 0 ? "\(h)h" : "\(h)h \(m)m"
-        } else {
-            let d = secs / 86_400
-            let h = (secs % 86_400) / 3_600
-            return h == 0 ? "\(d)d" : "\(d)d \(h)h"
-        }
-    }
 }
 
 // MARK: - Comparison builder & Sol/Astra adapter
@@ -421,8 +407,8 @@ enum ExperimentComparisonBuilder {
             stateLabel: stateLabel,
             stateTone: stateTone,
             masterSwitchOff: outcomesReport != nil && !masterSwitchOn,
-            treatmentFamilies: treatmentMetrics?.families ?? 0,
-            controlFamilies: controlMetrics?.families ?? 0,
+            treatmentFamilies: treatmentMetrics?.families,
+            controlFamilies: controlMetrics?.families,
             excluded: excluded,
             usageRows: usage.rows,
             usageWarnings: usage.warnings,
@@ -466,13 +452,13 @@ enum ExperimentComparisonBuilder {
             TokenUsageFormatter.measurementTotal($0.mergedPrCost, containsGross: true)
         } ?? .unknown("no data")
 
-        let notTracked = TokenUsageFormatter.Figure.unknown("not in Sol ledger")
+        let notTracked = TokenUsageFormatter.Figure.unknown("not recorded")
 
         let usageRows: [ExperimentComparisonRow] = [
             ExperimentComparisonRow(
                 id: "usage-families",
                 metric: "Families",
-                detail: "PR families enrolled in each arm (all-time Sol ledger)",
+                detail: "PR families whose first launch is in the selected window",
                 treatment: solUsageFamilies,
                 control: astraUsageFamilies
             ),
@@ -493,26 +479,26 @@ enum ExperimentComparisonBuilder {
             ExperimentComparisonRow(
                 id: "usage-turns-per-run",
                 metric: "Turns per run",
-                treatment: notTracked,
-                control: notTracked
+                treatment: sol.map { TokenUsageFormatter.roundsPerRun($0.calls) } ?? notTracked,
+                control: astra.map { TokenUsageFormatter.roundsPerRun($0.calls) } ?? notTracked
             ),
             ExperimentComparisonRow(
                 id: "usage-tokens-per-turn",
                 metric: "Tokens per turn",
-                treatment: notTracked,
-                control: notTracked
+                treatment: sol.map { TokenUsageFormatter.tokensPerRound($0.calls) } ?? notTracked,
+                control: astra.map { TokenUsageFormatter.tokensPerRound($0.calls) } ?? notTracked
             ),
             ExperimentComparisonRow(
                 id: "usage-compacted",
                 metric: "Runs that actually compacted",
-                treatment: notTracked,
-                control: notTracked
+                treatment: sol.map { TokenUsageFormatter.compactedRuns($0.calls) } ?? notTracked,
+                control: astra.map { TokenUsageFormatter.compactedRuns($0.calls) } ?? notTracked
             ),
             ExperimentComparisonRow(
                 id: "usage-peak-context",
                 metric: "Peak context (median / max)",
-                treatment: notTracked,
-                control: notTracked
+                treatment: sol.map { TokenUsageFormatter.peakContextMedianMax($0.calls) } ?? notTracked,
+                control: astra.map { TokenUsageFormatter.peakContextMedianMax($0.calls) } ?? notTracked
             ),
         ]
 
@@ -551,8 +537,8 @@ enum ExperimentComparisonBuilder {
             ExperimentComparisonRow(
                 id: "outcome-revisions-per-family",
                 metric: "Revisions per family",
-                treatment: notTracked,
-                control: notTracked
+                treatment: TokenUsageFormatter.averageRatio(sol?.outcomes?.revisionsPerFamily),
+                control: TokenUsageFormatter.averageRatio(astra?.outcomes?.revisionsPerFamily)
             ),
             ExperimentComparisonRow(
                 id: "outcome-revisions-per-merged",
@@ -585,8 +571,8 @@ enum ExperimentComparisonBuilder {
             ExperimentComparisonRow(
                 id: "outcome-ci-fix-loops",
                 metric: "CI-fix loops per family",
-                treatment: notTracked,
-                control: notTracked
+                treatment: TokenUsageFormatter.ciFixLoops(mean: sol?.outcomes?.ciFixLoopsPerFamily, median: sol?.outcomes?.medianCiFixLoopsPerFamily),
+                control: TokenUsageFormatter.ciFixLoops(mean: astra?.outcomes?.ciFixLoopsPerFamily, median: astra?.outcomes?.medianCiFixLoopsPerFamily)
             ),
             ExperimentComparisonRow(
                 id: "outcome-first-ci",
@@ -607,13 +593,13 @@ enum ExperimentComparisonBuilder {
             ExperimentComparisonRow(
                 id: "outcome-time-to-merge",
                 metric: "Median time to merge",
-                treatment: notTracked,
-                control: notTracked
+                treatment: TokenUsageFormatter.durationSeconds(sol?.outcomes?.medianTimeToMergeSecs),
+                control: TokenUsageFormatter.durationSeconds(astra?.outcomes?.medianTimeToMergeSecs)
             ),
         ]
 
         let usageWarnings = [
-            "Sol vs Astra uses the dedicated all-time Sol comparison ledger (not filtered by the window range picker or grouped on Breakdown/Over time)."
+            "Sol vs Astra follows the original eligible family assignment, including retries in the other model. Usage covers enrolled runs; token totals cover merged families. Breakdown and Over time group registered experiments."
         ]
 
         return ExperimentComparisonSnapshot(
@@ -621,11 +607,11 @@ enum ExperimentComparisonBuilder {
             title: ExperimentComparisonTarget.solTitle,
             treatmentColumnTitle: "Sol (Treatment)",
             controlColumnTitle: "Astra (Control)",
-            stateLabel: "Codex traffic split · all-time ledger",
+            stateLabel: "Codex traffic split",
             stateTone: .active,
             masterSwitchOff: false,
-            treatmentFamilies: sol?.prs ?? 0,
-            controlFamilies: astra?.prs ?? 0,
+            treatmentFamilies: sol?.prs,
+            controlFamilies: astra?.prs,
             excluded: nil,
             usageRows: usageRows,
             usageWarnings: usageWarnings,

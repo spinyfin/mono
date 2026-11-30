@@ -291,8 +291,11 @@ extension EngineClient {
     /// Sol vs Astra PR-family comparison (`boss cost sol`). Never queued while
     /// disconnected.
     @discardableResult
-    func sendGetSolComparisonReport() -> String? {
-        sendLine(["type": "get_sol_comparison_report"], queueIfDisconnected: false, reportIfDisconnected: false)
+    func sendGetSolComparisonReport(since: Int64? = nil, until: Int64? = nil) -> String? {
+        var payload: [String: Any] = ["type": "get_sol_comparison_report"]
+        if let since { payload["since_epoch_s"] = since }
+        if let until { payload["until_epoch_s"] = until }
+        return sendLine(payload, queueIfDisconnected: false, reportIfDisconnected: false)
     }
 
     /// Signal the engine that the Boss app window just became active.

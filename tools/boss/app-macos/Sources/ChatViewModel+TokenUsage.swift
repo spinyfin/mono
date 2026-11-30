@@ -29,9 +29,9 @@ extension ChatViewModel {
     }
 
     func invalidatePendingExperimentComparison() {
-        experimentUsage.invalidatePending()
-        experimentOutcomes.invalidatePending()
-        solComparison.invalidatePending()
+        experimentUsage.invalidatePending(clearingReport: true)
+        experimentOutcomes.invalidatePending(clearingReport: true)
+        solComparison.invalidatePending(clearingReport: true)
     }
 
     /// One round trip for the Over time tab, with the same generation and
@@ -58,7 +58,7 @@ extension ChatViewModel {
             return
         }
         let requestId = engine.sendGetTokenUsageRows(query)
-        guard let generation = experimentUsage.beginRequest(requestId: requestId) else {
+        guard let generation = experimentUsage.beginRequest(requestId: requestId, clearingReport: true) else {
             return
         }
         Task { @MainActor [weak self] in
@@ -74,7 +74,7 @@ extension ChatViewModel {
             return
         }
         let requestId = engine.sendGetExperimentOutcomes(query)
-        guard let generation = experimentOutcomes.beginRequest(requestId: requestId) else {
+        guard let generation = experimentOutcomes.beginRequest(requestId: requestId, clearingReport: true) else {
             return
         }
         Task { @MainActor [weak self] in
@@ -85,12 +85,12 @@ extension ChatViewModel {
     }
 
     /// Dedicated Sol/Astra comparison report (`boss cost sol`).
-    func requestSolComparison() {
+    func requestSolComparison(since: Int64? = nil, until: Int64? = nil) {
         guard isConnected else {
             return
         }
-        let requestId = engine.sendGetSolComparisonReport()
-        guard let generation = solComparison.beginRequest(requestId: requestId) else {
+        let requestId = engine.sendGetSolComparisonReport(since: since, until: until)
+        guard let generation = solComparison.beginRequest(requestId: requestId, clearingReport: true) else {
             return
         }
         Task { @MainActor [weak self] in

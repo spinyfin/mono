@@ -100,7 +100,7 @@ pub(crate) const COST_RECORD_COLUMNS: &str = "
     wr.agent_active_ms,
     CAST(wr.started_at AS INTEGER),
     we.driver,
-    wr.usage_unavailable
+    wr.usage_unavailable, wr.rounds, wr.peak_context_tokens, wr.first_call_context_tokens, wr.compactions
 ";
 
 pub(crate) fn map_cost_run_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
@@ -127,6 +127,10 @@ pub(crate) fn map_cost_run_record(row: &Row) -> rusqlite::Result<CostRunRecord> 
         started_at_epoch_s: row.get(19)?,
         driver: row.get(20)?,
         usage_unavailable: row.get(21)?,
+        rounds: row.get(22)?,
+        peak_context_tokens: row.get(23)?,
+        first_call_context_tokens: row.get(24)?,
+        compactions: row.get(25)?,
     })
 }
 
@@ -515,7 +519,7 @@ fn cost_row_mapping_preserves_every_owned_field_and_null() {
         .query_row(
             "SELECT 'run-a', 'exec-a', 'task-a', 'Work name', 'task_implementation',
                     'completed', 'orphaned', 100, 42, 'model-a', 'high', 'medium',
-                    0, 11, 12, 5, 7, 13, 14, 99, 'grok', NULL",
+                    0, 11, 12, 5, 7, 13, 14, 99, 'grok', NULL, 2, 80, 60, 1",
             [],
             map_cost_run_record,
         )
@@ -544,6 +548,10 @@ fn cost_row_mapping_preserves_every_owned_field_and_null() {
         .agent_active_ms(14)
         .started_at_epoch_s(99)
         .driver("grok")
+        .rounds(2)
+        .peak_context_tokens(80)
+        .first_call_context_tokens(60)
+        .compactions(1)
         .build();
     assert_eq!(record, expected);
 
@@ -551,7 +559,7 @@ fn cost_row_mapping_preserves_every_owned_field_and_null() {
         .query_row(
             "SELECT 'run-a', 'exec-a', 'task-a', NULL, 'task_implementation',
                     'completed', 'orphaned', 100, NULL, NULL, NULL, NULL,
-                    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL",
+                    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL",
             [],
             map_cost_run_record,
         )
@@ -964,6 +972,14 @@ mod sol_report_db {
     #[work_db_boundary::instrument]
     impl WorkDb {
         pub fn sol_comparison_records(&self) -> Result<Vec<SolPrRecord>> {
+            self.sol_comparison_records_in_window(None, None)
+        }
+
+        pub fn sol_comparison_records_in_window(
+            &self,
+            since: Option<i64>,
+            until: Option<i64>,
+        ) -> Result<Vec<SolPrRecord>> {
             let mut conn = self.connect()?;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
             let family = chain_helpers::cycle_root_walk_cte("1=1");
@@ -990,10 +1006,27 @@ mod sol_report_db {
                 .map(|outcome| format!("'{outcome}'"))
                 .collect::<Vec<_>>()
                 .join(",");
+            let mut families: std::collections::HashMap<_, _> =
+                crate::family_outcomes::read_family_outcomes(&tx, None, None, None)?
+                    .into_iter()
+                    .map(|f| (f.family_root.clone(), f))
+                    .collect();
             let mut seen = std::collections::HashSet::new();
             let mut records = Vec::new();
             for (root, arm, enrolled_at) in enrolled {
                 if !seen.insert(root.clone()) {
+                    continue;
+                }
+                let first_launch: Option<i64> = tx.query_row(
+                    &format!(
+                        "{family} SELECT MIN(CAST(COALESCE(e.started_at,e.created_at) AS INTEGER))
+                      FROM work_executions e JOIN roots ON roots.task_id=e.work_item_id
+                      WHERE roots.cycle_root_id=?1 AND e.model IS NOT NULL"
+                    ),
+                    [&root],
+                    |r| r.get(0),
+                )?;
+                if !first_launch.is_some_and(|t| since.is_none_or(|s| t >= s) && until.is_none_or(|u| t < u)) {
                     continue;
                 }
                 let family = driver_allocation::sol_selection::family_cte();
@@ -1043,6 +1076,7 @@ mod sol_report_db {
                     .query_map(params![root, merged_at, enrolled_at], map_cost_run_record)?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 records.push(SolPrRecord {
+                    family: families.remove(&root),
                     arm,
                     merged: merged_at.is_some(),
                     revisions,
@@ -1121,6 +1155,15 @@ mod sol_report_db {
             assert_eq!(records[0].revisions, 1);
             assert_eq!(records[0].runs.len(), 1);
             assert_eq!(records[0].runs[0].input_tokens, Some(50));
+            // Bounds use the family's first launch (5), not its eligible revision (20).
+            assert_eq!(db.sol_comparison_records_in_window(Some(5), Some(6)).unwrap().len(), 1);
+            assert!(
+                db.sol_comparison_records_in_window(Some(6), Some(21))
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(db.sol_comparison_records_in_window(None, Some(5)).unwrap().is_empty());
+            assert_eq!(db.sol_comparison_records_in_window(Some(5), None).unwrap().len(), 1);
         }
 
         #[test]
