@@ -910,7 +910,8 @@ pub fn build_runs_list_report(
     let rows = records
         .iter()
         .map(|record| {
-            let measured = run_is_measured(record);
+            let tokens = run_tokens(record);
+            let measured = tokens.is_measured();
             let partial = measured
                 && [
                     record.input_tokens,
@@ -928,7 +929,12 @@ pub fn build_runs_list_report(
                 .created_at_epoch_s(record.created_at_epoch_s)
                 .execution_status(record.execution_status.clone())
                 .kind(record.execution_kind.clone())
-                .name(record.work_item_name.clone())
+                .name(
+                    record
+                        .work_item_name
+                        .clone()
+                        .unwrap_or_else(|| record.work_item_id.clone()),
+                )
                 .status(record.run_status.clone())
                 .tokens_measured(measured)
                 .tokens_partial(partial)
@@ -942,7 +948,7 @@ pub fn build_runs_list_report(
                 .maybe_output_tokens(record.output_tokens)
                 .maybe_reasoning(record.reasoning.clone())
                 .maybe_started_at_epoch_s(record.started_at_epoch_s)
-                .maybe_total_tokens(measured.then(|| known_tokens(record)))
+                .maybe_total_tokens(measured.then(|| tokens.known_total()))
                 .maybe_usage_unavailable(record.usage_unavailable.clone())
                 .build()
         })

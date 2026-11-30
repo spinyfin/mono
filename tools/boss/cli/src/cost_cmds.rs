@@ -22,7 +22,9 @@ pub(crate) enum CostCommand {
     /// that answer "where did the budget go."
     Window(CostWindowArgs),
     /// The highest-token-cost runs recorded in a time window, ranked
-    /// descending.
+    /// descending. Excludes runs with no recorded tokens; for a full
+    /// run-history listing (including unmeasured/zero-token runs and
+    /// driver/status/kind filters), use `boss runs list`.
     Top(CostTopArgs),
     /// Run-grain token usage in a time window as a task → execution → run
     /// tree with the driver and model each execution and run used. Every
@@ -2732,33 +2734,33 @@ mod coordinator_tests {
     }
 
     #[test]
-    fn resolve_optional_window_defaults_to_24h_when_unscoped() {
-        let (since, until) = resolve_optional_window(None, None, false).unwrap();
+    fn resolve_runs_list_window_defaults_to_24h_when_unscoped() {
+        let (since, until) = resolve_runs_list_window(None, None, false).unwrap();
         assert_eq!(until.unwrap() - since.unwrap(), 86_400);
     }
 
     #[test]
-    fn resolve_optional_window_keeps_explicit_since() {
-        let (since, until) = resolve_optional_window(Some("7d"), None, false).unwrap();
+    fn resolve_runs_list_window_keeps_explicit_since() {
+        let (since, until) = resolve_runs_list_window(Some("7d"), None, false).unwrap();
         assert_eq!(until.unwrap() - since.unwrap(), 7 * 86_400);
     }
 
     #[test]
-    fn resolve_optional_window_with_work_item_and_no_since_is_unbounded() {
-        let (since, until) = resolve_optional_window(None, None, true).unwrap();
+    fn resolve_runs_list_window_with_work_item_and_no_since_is_unbounded() {
+        let (since, until) = resolve_runs_list_window(None, None, true).unwrap();
         assert_eq!((since, until), (None, None));
     }
 
     #[test]
-    fn resolve_optional_window_until_only_with_work_item() {
-        let (since, until) = resolve_optional_window(None, Some("2026-07-01T00:00:00Z"), true).unwrap();
+    fn resolve_runs_list_window_until_only_with_work_item() {
+        let (since, until) = resolve_runs_list_window(None, Some("2026-07-01T00:00:00Z"), true).unwrap();
         assert_eq!(since, None);
         assert_eq!(until, Some(1_782_864_000));
     }
 
     #[test]
-    fn resolve_optional_window_until_only_without_work_item_still_starts_24h_ago() {
-        let (since, until) = resolve_optional_window(None, Some("1h"), false).unwrap();
+    fn resolve_runs_list_window_until_only_without_work_item_still_starts_24h_ago() {
+        let (since, until) = resolve_runs_list_window(None, Some("1h"), false).unwrap();
         assert_eq!(until.unwrap() - since.unwrap(), 23 * 3_600);
     }
 

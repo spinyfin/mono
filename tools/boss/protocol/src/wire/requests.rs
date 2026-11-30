@@ -962,19 +962,12 @@ pub enum FrontendRequest {
     /// filters, newest first. Read-only; backs `boss runs list`. Replies
     /// with [`FrontendEvent::RunHistory`].
     GetRunHistory {
-        #[serde(default)]
         since_epoch_s: Option<i64>,
-        #[serde(default)]
         until_epoch_s: Option<i64>,
-        #[serde(default)]
         driver: Option<String>,
-        #[serde(default)]
         kind: Option<String>,
-        #[serde(default)]
         status: Option<String>,
-        #[serde(default)]
         work_item_id: Option<String>,
-        #[serde(default)]
         limit: Option<u32>,
     },
 
