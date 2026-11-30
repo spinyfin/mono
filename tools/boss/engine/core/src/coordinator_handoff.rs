@@ -127,6 +127,23 @@ impl CoordinatorStartReason {
             Self::Recreate(CoordinatorRecreateReason::OperatorReset) => "recreate_operator_reset",
         }
     }
+
+    pub(crate) fn from_audit_label(label: &str) -> Option<Self> {
+        match label {
+            "first_creation" => Some(Self::FirstCreation),
+            "session_missing" => Some(Self::SessionMissing),
+            "pane_dead" => Some(Self::PaneDead),
+            "recreate_model_mismatch" => Some(Self::Recreate(CoordinatorRecreateReason::ModelMismatch)),
+            "recreate_operator_reset" => Some(Self::Recreate(CoordinatorRecreateReason::OperatorReset)),
+            "recreate_model_mismatch_without_handoff" => {
+                Some(Self::RecreateWithoutHandoff(CoordinatorRecreateReason::ModelMismatch))
+            }
+            "recreate_operator_reset_without_handoff" => {
+                Some(Self::RecreateWithoutHandoff(CoordinatorRecreateReason::OperatorReset))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Identity of the coordinator session a fresh one replaces, captured
@@ -143,6 +160,25 @@ impl From<&CoordinatorTmuxRecord> for PreviousSession {
             spawn_token: record.spawn_token.clone(),
             spawned_at: record.spawned_at,
         }
+    }
+}
+
+impl PreviousSession {
+    /// Identity of the coordinator that actually ran. An unstarted intent is
+    /// skipped so a preflight-failure retry still names the predecessor that
+    /// wrote the handoff, not the never-started spawn token.
+    pub(crate) fn from_record(record: &CoordinatorTmuxRecord) -> Option<Self> {
+        if record.spawn_state == "intended" {
+            let spawn_token = record
+                .previous_spawn_token
+                .as_deref()
+                .filter(|token| !token.is_empty())?;
+            return Some(Self {
+                spawn_token: spawn_token.to_owned(),
+                spawned_at: record.previous_spawned_at,
+            });
+        }
+        Some(Self::from(record))
     }
 }
 
@@ -607,5 +643,58 @@ mod tests {
         let path = write_start_brief(dir.path(), "brief").unwrap();
         assert_eq!(path, dir.path().join(".claude").join(START_BRIEF_FILENAME));
         assert_eq!(std::fs::read_to_string(path).unwrap(), "brief");
+    }
+
+    #[test]
+    fn start_reason_audit_labels_round_trip() {
+        for reason in [
+            CoordinatorStartReason::FirstCreation,
+            CoordinatorStartReason::SessionMissing,
+            CoordinatorStartReason::PaneDead,
+            CoordinatorStartReason::Recreate(CoordinatorRecreateReason::OperatorReset),
+            CoordinatorStartReason::RecreateWithoutHandoff(CoordinatorRecreateReason::ModelMismatch),
+        ] {
+            assert_eq!(
+                CoordinatorStartReason::from_audit_label(reason.audit_label()),
+                Some(reason)
+            );
+        }
+        assert_eq!(CoordinatorStartReason::from_audit_label("not-a-reason"), None);
+    }
+
+    #[test]
+    fn previous_session_skips_unstarted_intents_without_a_predecessor() {
+        let intended = CoordinatorTmuxRecord::builder()
+            .session_name("boss-coordinator")
+            .spawn_token("pending")
+            .spawn_state("intended")
+            .model("opus")
+            .build();
+        assert_eq!(PreviousSession::from_record(&intended), None);
+
+        let with_predecessor = CoordinatorTmuxRecord::builder()
+            .session_name("boss-coordinator")
+            .spawn_token("pending")
+            .spawn_state("intended")
+            .model("opus")
+            .previous_spawn_token("token-a")
+            .previous_spawned_at(NOW - 60)
+            .build();
+        assert_eq!(
+            PreviousSession::from_record(&with_predecessor),
+            Some(previous("token-a", Some(NOW - 60)))
+        );
+
+        let created = CoordinatorTmuxRecord::builder()
+            .session_name("boss-coordinator")
+            .spawn_token("token-a")
+            .spawn_state("created")
+            .model("opus")
+            .spawned_at(NOW - 60)
+            .build();
+        assert_eq!(
+            PreviousSession::from_record(&created),
+            Some(previous("token-a", Some(NOW - 60)))
+        );
     }
 }

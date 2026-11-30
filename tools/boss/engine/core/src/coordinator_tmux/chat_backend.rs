@@ -97,10 +97,77 @@ impl ChatPreflightProbe for RealChatPreflightProbe {
     }
 }
 
+/// Why a live chat service is about to be replaced. The app observer publishes
+/// a Failed topic update only when [`ChatReplacementCause::published_failure`]
+/// returns a reason; an operator-confirmed reset only aborts the forwarder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatReplacementCause {
+    /// Confirmed reset or model change. Do not publish Failed.
+    OperatorConfirmed,
+    SessionMissing,
+    PaneDead {
+        observed: String,
+    },
+    Unhealthy {
+        reason: String,
+        auth_state: CoordinatorChatAuthState,
+    },
+    AdoptionFailed {
+        error: String,
+        auth_state: CoordinatorChatAuthState,
+    },
+}
+
+impl ChatReplacementCause {
+    /// Readable failure published on the chat topic, or `None` when replacement
+    /// should stay silent (operator-confirmed reset).
+    pub fn published_failure(&self) -> Option<(String, CoordinatorChatAuthState)> {
+        match self {
+            Self::OperatorConfirmed => None,
+            Self::SessionMissing => Some((
+                "coordinator tmux session is missing".to_owned(),
+                CoordinatorChatAuthState::Unknown,
+            )),
+            Self::PaneDead { observed } => Some((
+                format!("coordinator pane is dead (tmux pane_dead={observed})"),
+                CoordinatorChatAuthState::Unknown,
+            )),
+            Self::Unhealthy { reason, auth_state } => Some((reason.clone(), *auth_state)),
+            Self::AdoptionFailed { error, auth_state } => {
+                Some((format!("could not adopt chat session: {error}"), *auth_state))
+            }
+        }
+    }
+
+    /// Map recreate audit fields onto a structured replacement cause.
+    pub fn from_recreate(
+        trigger: &str,
+        failed_check: &str,
+        observed: String,
+        auth_state: CoordinatorChatAuthState,
+    ) -> Self {
+        if trigger == "operator_confirmation" {
+            return Self::OperatorConfirmed;
+        }
+        match failed_check {
+            "tmux_session_exists" => Self::SessionMissing,
+            "tmux_pane_dead" => Self::PaneDead { observed },
+            "chat_adoption" => Self::AdoptionFailed {
+                error: observed,
+                auth_state,
+            },
+            _ => Self::Unhealthy {
+                reason: observed,
+                auth_state,
+            },
+        }
+    }
+}
+
 /// Notification before an intentional service replacement.
 #[async_trait::async_trait]
 pub trait ChatReplacementObserver: Send + Sync {
-    async fn replacing(&self, reason: String);
+    async fn replacing(&self, cause: ChatReplacementCause);
 }
 
 /// Additional configuration and runtime handles used when the coordinator runs
@@ -146,7 +213,10 @@ impl Default for ChatLaunchContext {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatHealth {
     Healthy,
-    Unhealthy { reason: String },
+    Unhealthy {
+        reason: String,
+        auth_state: CoordinatorChatAuthState,
+    },
 }
 
 /// Validated metadata extracted from `initialize`.
@@ -1059,32 +1129,40 @@ pub async fn queue_private_brief(service: &ChatService, working_directory: &Path
 pub async fn inspect_chat_health(service: &ChatService) -> ChatHealth {
     let status = service.status().borrow().clone();
     if let ConnectionStatus::Stopped { reason } = status {
-        return ChatHealth::Unhealthy { reason };
+        return ChatHealth::Unhealthy {
+            reason,
+            auth_state: CoordinatorChatAuthState::Unknown,
+        };
     }
     let outcome = match tokio::time::timeout(Duration::from_secs(5), service.fetch(u64::MAX)).await {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(error)) => {
             return ChatHealth::Unhealthy {
                 reason: error.to_string(),
+                auth_state: CoordinatorChatAuthState::Unknown,
             };
         }
         Err(_) => {
             return ChatHealth::Unhealthy {
                 reason: "coordinator chat service did not answer health probe in time".to_owned(),
+                auth_state: CoordinatorChatAuthState::Unknown,
             };
         }
     };
+    let auth_state = outcome.state.auth_state;
     if let CoordinatorChatConnectionPhase::Failed { reason } = outcome.state.phase {
-        return ChatHealth::Unhealthy { reason };
+        return ChatHealth::Unhealthy { reason, auth_state };
     }
-    if outcome.state.auth_state == CoordinatorChatAuthState::Unauthenticated {
+    if auth_state == CoordinatorChatAuthState::Unauthenticated {
         return ChatHealth::Unhealthy {
             reason: "Claude login required".to_owned(),
+            auth_state,
         };
     }
     if outcome.state.session_id.is_none() && matches!(status, ConnectionStatus::Live) {
         return ChatHealth::Unhealthy {
             reason: "chat backend has no established ACP session".to_owned(),
+            auth_state: CoordinatorChatAuthState::Unknown,
         };
     }
     ChatHealth::Healthy
@@ -1137,7 +1215,7 @@ pub async fn adopt_chat_session(
     )
     .await?;
 
-    if let ChatHealth::Unhealthy { reason } = inspect_chat_health(&service).await {
+    if let ChatHealth::Unhealthy { reason, .. } = inspect_chat_health(&service).await {
         service.shutdown().await;
         bail!("adopted chat session is unhealthy: {reason}");
     }
@@ -1289,7 +1367,7 @@ pub(super) async fn complete_chat_launch(
             .map(|ctx| ctx.service_live_timeout)
             .unwrap_or(DEFAULT_SERVICE_LIVE_TIMEOUT);
         let service = start_and_wait_for_service(prepared.generation, endpoint, redactor, tuning, live_timeout).await?;
-        if let ChatHealth::Unhealthy { reason } = inspect_chat_health(&service).await {
+        if let ChatHealth::Unhealthy { reason, .. } = inspect_chat_health(&service).await {
             service.shutdown().await;
             bail!("coordinator chat session failed immediately after startup: {reason}");
         }
@@ -1324,6 +1402,7 @@ pub(super) enum LiveChatCheck {
         observed: String,
         threshold: &'static str,
         process_disposition: &'static str,
+        auth_state: CoordinatorChatAuthState,
     },
 }
 
@@ -1346,11 +1425,12 @@ pub(super) async fn evaluate_live_chat_session(
     if let Some(service) = matching_live {
         match inspect_chat_health(service).await {
             ChatHealth::Healthy => LiveChatCheck::AlreadyLive(service.clone()),
-            ChatHealth::Unhealthy { reason } => LiveChatCheck::NeedsRecreate {
+            ChatHealth::Unhealthy { reason, auth_state } => LiveChatCheck::NeedsRecreate {
                 failed_check: "chat_session_health",
                 observed: reason,
                 threshold: "healthy",
                 process_disposition: "chat_session_unhealthy",
+                auth_state,
             },
         }
     } else {
@@ -1361,6 +1441,7 @@ pub(super) async fn evaluate_live_chat_session(
                 observed: format!("{error:#}"),
                 threshold: "adopted",
                 process_disposition: "chat_host_unadoptable",
+                auth_state: failure_auth_state(&error),
             },
         }
     }

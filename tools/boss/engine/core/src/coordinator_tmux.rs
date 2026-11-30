@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use boss_engine_coordinator_chat::ChatService;
-use boss_protocol::{CoordinatorBackend, CoordinatorRecreateReason};
+use boss_protocol::{CoordinatorBackend, CoordinatorChatAuthState, CoordinatorRecreateReason};
 use boss_tmux::{DisplayField, KillSessionOutcome, NewSession, Tmux};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -133,6 +133,7 @@ struct CoordinatorLivenessEvidence {
     failed_check: &'static str,
     observed: String,
     threshold: &'static str,
+    auth_state: CoordinatorChatAuthState,
 }
 
 struct CoordinatorTeardown {
@@ -161,7 +162,14 @@ async fn recreate_and_record(
     if context.old_record.backend == CoordinatorBackend::Chat
         && let Some(observer) = spawn.chat.and_then(|ctx| ctx.replacement_observer.as_ref())
     {
-        observer.replacing(context.liveness.observed.clone()).await;
+        observer
+            .replacing(chat_backend::ChatReplacementCause::from_recreate(
+                context.path.trigger,
+                context.liveness.failed_check,
+                context.liveness.observed.clone(),
+                context.liveness.auth_state,
+            ))
+            .await;
     }
     if let Some(live_service) = spawn.chat.and_then(|ctx| ctx.live_service.as_ref()) {
         live_service.shutdown().await;
@@ -362,6 +370,7 @@ pub async fn restart_if_dead_with_chat(
                     observed,
                     threshold,
                     process_disposition,
+                    auth_state,
                 } => {
                     tracing::warn!(%failed_check, %observed, "coordinator supervisor: chat backend unhealthy; recreating");
                     return recreate_unhealthy_live_session(
@@ -374,6 +383,7 @@ pub async fn restart_if_dead_with_chat(
                                 failed_check,
                                 observed,
                                 threshold,
+                                auth_state,
                             },
                             existing_process_disposition: process_disposition,
                             supervisor_restart_churn_before: Some(supervisor_restart_churn_before),
@@ -400,6 +410,7 @@ pub async fn restart_if_dead_with_chat(
                 failed_check: "tmux_pane_dead",
                 observed: pane_dead,
                 threshold: "0",
+                auth_state: CoordinatorChatAuthState::Unknown,
             },
             existing_process_disposition: "already_exited_pane_dead",
             supervisor_restart_churn_before: Some(supervisor_restart_churn_before),
@@ -428,18 +439,28 @@ async fn recreate_missing_session(
     trigger: &'static str,
     supervisor_restart_churn_before: Option<u32>,
 ) -> Result<CoordinatorLifecycleOutcome> {
+    let reason = if record.spawn_state == "intended" {
+        record
+            .pending_start_reason
+            .as_deref()
+            .and_then(CoordinatorStartReason::from_audit_label)
+            .unwrap_or(CoordinatorStartReason::SessionMissing)
+    } else {
+        CoordinatorStartReason::SessionMissing
+    };
     recreate_and_record(
         spawn,
         CoordinatorRecreateContext {
             path: CoordinatorRecreatePath {
                 trigger,
-                reason: CoordinatorStartReason::SessionMissing.audit_label(),
+                reason: reason.audit_label(),
             },
             liveness: CoordinatorLivenessEvidence {
                 verdict: "failed",
                 failed_check: "tmux_session_exists",
                 observed: "false".to_owned(),
                 threshold: "true",
+                auth_state: CoordinatorChatAuthState::Unknown,
             },
             old_record: record,
             teardown: CoordinatorTeardown {
@@ -448,7 +469,7 @@ async fn recreate_missing_session(
             },
             supervisor_restart_churn_before,
         },
-        CoordinatorStartReason::SessionMissing,
+        reason,
     )
     .await
 }
@@ -704,6 +725,7 @@ pub async fn recreate_after_confirmation_with_chat(
                 failed_check: "operator_confirmation",
                 observed: "confirmed".to_owned(),
                 threshold: "explicit_confirmation_required",
+                auth_state: CoordinatorChatAuthState::Unknown,
             },
             old_record: &record,
             teardown: CoordinatorTeardown {
@@ -748,6 +770,7 @@ async fn reconcile_existing(
                     failed_check: "tmux_pane_dead",
                     observed: pane_dead,
                     threshold: "0",
+                    auth_state: CoordinatorChatAuthState::Unknown,
                 },
                 existing_process_disposition: "already_exited_pane_dead",
                 supervisor_restart_churn_before: None,
@@ -773,6 +796,7 @@ async fn reconcile_existing(
                 observed,
                 threshold,
                 process_disposition,
+                auth_state,
             } => {
                 tracing::warn!(%failed_check, %observed, "coordinator attach reconcile: chat backend unhealthy; recreating visibly");
                 return recreate_unhealthy_live_session(
@@ -785,6 +809,7 @@ async fn reconcile_existing(
                             failed_check,
                             observed,
                             threshold,
+                            auth_state,
                         },
                         existing_process_disposition: process_disposition,
                         supervisor_restart_churn_before: None,
@@ -1166,9 +1191,11 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
 
     // Persist the requested launch before preflight so failed first starts are
     // retried by the supervisor, without creating unsolicited coordinators.
+    // Unstarted intents keep the predecessor identity so a retry still names
+    // the session that actually ran.
     let previous = work_db
         .coordinator_tmux_record()?
-        .map(|record| PreviousSession::from(&record));
+        .and_then(|record| PreviousSession::from_record(&record));
     let spawn_token = generate_token();
     if backend == CoordinatorBackend::Chat {
         work_db.record_coordinator_tmux_spawn_intent_with_backend(
@@ -1177,7 +1204,7 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
             model,
             None,
             backend,
-            None,
+            (None, experiment_arms, Some(reason.audit_label())),
         )?;
     }
     let chat_plan = if backend == CoordinatorBackend::Chat {
@@ -1199,7 +1226,11 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
         model,
         claude_version.as_deref(),
         backend,
-        (chat_generation_id.as_deref(), experiment_arms),
+        (
+            chat_generation_id.as_deref(),
+            experiment_arms,
+            Some(reason.audit_label()),
+        ),
     )?;
     // Product guidance is read from GitHub before the brief is composed
     // (concurrently per product, each within SESSION_START_FETCH_BUDGET), so
@@ -1321,6 +1352,9 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
             experiment_arms,
             backend,
             chat_generation_id,
+            previous_spawn_token: previous.as_ref().map(|p| p.spawn_token.clone()),
+            previous_spawned_at: previous.as_ref().and_then(|p| p.spawned_at),
+            pending_start_reason: Some(reason.audit_label().to_owned()),
         },
         command,
         chat_service,

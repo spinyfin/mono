@@ -7,7 +7,9 @@ use std::time::Duration;
 use boss_engine_coordinator_chat::{
     Direction, GenerationStore, HostEndpoint, ServiceTuning, WireRecord, read_intent_file_if_exists,
 };
-use boss_protocol::{CoordinatorBackend, CoordinatorChatConnectionPhase};
+use boss_protocol::{
+    CoordinatorBackend, CoordinatorChatAuthState, CoordinatorChatConnectionPhase, CoordinatorRecreateReason,
+};
 use boss_tmux::{CommandOutput, CommandRunner, Tmux};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -15,13 +17,14 @@ use tokio::net::UnixListener;
 
 use super::super::{
     COORDINATOR_SESSION_NAME, ClaudeVersionProbe, CoordinatorSpawn, CoordinatorSupervisorOutcome,
-    ensure_for_attach_with_chat, restart_if_dead_with_chat,
+    ensure_for_attach_with_chat, recreate_after_confirmation_with_chat, restart_if_dead_with_chat,
 };
 use super::{
-    ChatHealth, ChatLaunchContext, ChatPreflightProbe, ChatPreflightResult, build_agent_host_launch_command,
-    build_initialize_request, build_session_new_request, chat_generation_store_root, chat_host_socket_path,
-    initialize_acp_session, inspect_chat_health, parse_semver, private_initial_prompt_path,
-    reject_claude_temp_session_dir, validate_initialize_result, validate_session_new_result,
+    ChatHealth, ChatLaunchContext, ChatPreflightProbe, ChatPreflightResult, ChatReplacementCause,
+    ChatReplacementObserver, build_agent_host_launch_command, build_initialize_request, build_session_new_request,
+    chat_generation_store_root, chat_host_socket_path, initialize_acp_session, inspect_chat_health, parse_semver,
+    private_initial_prompt_path, reject_claude_temp_session_dir, validate_initialize_result,
+    validate_session_new_result,
 };
 use crate::work::WorkDb;
 
@@ -34,6 +37,15 @@ impl ChatPreflightProbe for StaticPreflight {
             Ok(result) => Ok(result.clone()),
             Err(msg) => anyhow::bail!("{msg}"),
         }
+    }
+}
+
+struct RecordingObserver(Mutex<Vec<ChatReplacementCause>>);
+
+#[async_trait::async_trait]
+impl ChatReplacementObserver for RecordingObserver {
+    async fn replacing(&self, cause: ChatReplacementCause) {
+        self.0.lock().unwrap().push(cause);
     }
 }
 
@@ -304,7 +316,7 @@ async fn adoption_rejects_interrupted_model_and_mode_setup_before_queueing_brief
             "opus",
             None,
             CoordinatorBackend::Chat,
-            Some(generation.id()),
+            (Some(generation.id()), None, Some("first_creation")),
         )
         .unwrap();
         let record = db.coordinator_tmux_record().unwrap().unwrap();
@@ -782,6 +794,15 @@ async fn start_new_on_chat_backend_sets_up_session_queues_brief_and_adopts_on_re
         std::fs::metadata(&brief_path).unwrap().permissions().mode() & 0o777,
         0o600
     );
+    let recovered_brief = std::fs::read_to_string(&brief_path).unwrap();
+    assert!(
+        recovered_brief.contains("first coordinator session"),
+        "retry after a failed first start must keep FirstCreation wording, got {recovered_brief}"
+    );
+    assert!(
+        !recovered_brief.contains("tmux session no longer existed"),
+        "retry must not describe a predecessor that never existed: {recovered_brief}"
+    );
     let generation = GenerationStore::new(store_root.clone()).open(&gen_id).unwrap();
     let intents = read_intent_file_if_exists(&generation.intent_path()).unwrap();
     assert!(
@@ -1043,4 +1064,250 @@ async fn preflight_failure_errors_without_touching_tmux_or_falling_back_to_termi
     assert_eq!(pending.spawn_state, "intended");
     assert_eq!(pending.backend, CoordinatorBackend::Chat);
     assert!(pending.chat_generation_id.is_none());
+}
+
+#[tokio::test]
+async fn preflight_failure_after_reset_keeps_previous_session_handoff() {
+    let temp = tempfile::tempdir().unwrap();
+    let session_dir = temp.path().join("boss-session");
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let socket_dir = temp.path().join("sock");
+    std::fs::create_dir_all(&socket_dir).unwrap();
+    let store_root = temp.path().join("store");
+    let server = MockHostServer::start(&socket_dir, None, happy_acp_responder);
+    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let fake_tmux = Arc::new(ChatFakeTmux::new(vec![], None, "0"));
+    let tmux = Tmux::with_runner_and_socket("/usr/bin/tmux", fake_tmux.clone(), boss_tmux::TEST_SOCKET_PATH).unwrap();
+    let docs = design_docs_for_test(temp.path());
+    let observer = Arc::new(RecordingObserver(Mutex::new(Vec::new())));
+
+    let chat_ctx = ChatLaunchContext::builder()
+        .host_socket_path_override(server.socket_path.clone())
+        .generation_store_root_override(store_root.clone())
+        .preflight_override(Arc::new(StaticPreflight(Ok(sample_preflight()))))
+        .service_tuning(
+            ServiceTuning::builder()
+                .delta_publish_interval(Duration::from_millis(5))
+                .build(),
+        )
+        .setup_timeout(Duration::from_secs(5))
+        .service_live_timeout(Duration::from_secs(5))
+        .replacement_observer(observer.clone() as Arc<dyn ChatReplacementObserver>)
+        .build();
+
+    let started = ensure_for_attach_with_chat(
+        &CoordinatorSpawn::builder()
+            .work_db(&db)
+            .tmux(&tmux)
+            .create_tmux(&tmux)
+            .model("opus")
+            .working_directory(&session_dir)
+            .version_probe(&NoneProbe)
+            .design_docs(&docs)
+            .backend(CoordinatorBackend::Chat)
+            .chat(&chat_ctx)
+            .build(),
+    )
+    .await
+    .unwrap();
+    let previous_token = started.record.spawn_token.clone();
+    db.set_coordinator_handoff(
+        "- keep the board paused until the operator says otherwise",
+        &previous_token,
+        boss_engine_utils::epoch_time::now_epoch_secs(),
+    )
+    .unwrap();
+
+    let fail_ctx = ChatLaunchContext::builder()
+        .preflight_override(Arc::new(StaticPreflight(Err("adapter missing".to_owned()))))
+        .maybe_live_service(started.chat_service.clone())
+        .replacement_observer(observer.clone() as Arc<dyn ChatReplacementObserver>)
+        .build();
+    recreate_after_confirmation_with_chat(
+        &CoordinatorSpawn::builder()
+            .work_db(&db)
+            .tmux(&tmux)
+            .create_tmux(&tmux)
+            .model("opus")
+            .working_directory(&session_dir)
+            .version_probe(&NoneProbe)
+            .design_docs(&docs)
+            .backend(CoordinatorBackend::Chat)
+            .chat(&fail_ctx)
+            .build(),
+        &previous_token,
+        CoordinatorRecreateReason::OperatorReset,
+        false,
+    )
+    .await
+    .expect_err("preflight must fail after the confirmed reset");
+    assert_eq!(
+        observer.0.lock().unwrap().as_slice(),
+        &[ChatReplacementCause::OperatorConfirmed]
+    );
+    let pending = db.coordinator_tmux_record().unwrap().unwrap();
+    assert_eq!(pending.spawn_state, "intended");
+    assert_eq!(pending.previous_spawn_token.as_deref(), Some(previous_token.as_str()));
+    assert_eq!(pending.pending_start_reason.as_deref(), Some("recreate_operator_reset"));
+
+    let retry = match restart_if_dead_with_chat(
+        &CoordinatorSpawn::builder()
+            .work_db(&db)
+            .tmux(&tmux)
+            .create_tmux(&tmux)
+            .model("opus")
+            .working_directory(&session_dir)
+            .version_probe(&NoneProbe)
+            .design_docs(&docs)
+            .backend(CoordinatorBackend::Chat)
+            .chat(&chat_ctx)
+            .build(),
+        0,
+    )
+    .await
+    .unwrap()
+    {
+        CoordinatorSupervisorOutcome::Recreated(outcome) => outcome,
+        other => panic!("expected recovery after preflight succeeds, got {other:?}"),
+    };
+    let brief = std::fs::read_to_string(private_initial_prompt_path(&session_dir)).unwrap();
+    assert!(
+        brief.contains("HANDOFF PRESENT"),
+        "brief must credit the previous session, got {brief}"
+    );
+    assert!(
+        !brief.contains("HANDOFF STALE"),
+        "fresh handoff from A must not be stale, got {brief}"
+    );
+    assert!(brief.contains("operator explicitly reset"), "{brief}");
+    assert!(brief.contains("keep the board paused"), "{brief}");
+    retry.chat_service.unwrap().shutdown().await;
+}
+
+#[tokio::test]
+async fn login_required_health_replacement_keeps_unauthenticated() {
+    let temp = tempfile::tempdir().unwrap();
+    let session_dir = temp.path().join("boss-session");
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let socket_dir = temp.path().join("sock");
+    std::fs::create_dir_all(&socket_dir).unwrap();
+    let store_root = temp.path().join("store");
+    let prompt_n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = prompt_n.clone();
+    let server = MockHostServer::start(&socket_dir, None, move |request, replies| {
+        if request["method"].as_str() == Some("session/prompt")
+            && count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+        {
+            replies.push(json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "error": {"code": -32000, "message": "Authentication required: please run claude login"}
+            }));
+            return;
+        }
+        happy_acp_responder(request, replies);
+    });
+    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let fake_tmux = Arc::new(ChatFakeTmux::new(vec![], None, "0"));
+    let tmux = Tmux::with_runner_and_socket("/usr/bin/tmux", fake_tmux.clone(), boss_tmux::TEST_SOCKET_PATH).unwrap();
+    let docs = design_docs_for_test(temp.path());
+    let observer = Arc::new(RecordingObserver(Mutex::new(Vec::new())));
+    let chat_ctx = ChatLaunchContext::builder()
+        .host_socket_path_override(server.socket_path.clone())
+        .generation_store_root_override(store_root.clone())
+        .preflight_override(Arc::new(StaticPreflight(Ok(sample_preflight()))))
+        .service_tuning(
+            ServiceTuning::builder()
+                .delta_publish_interval(Duration::from_millis(5))
+                .build(),
+        )
+        .setup_timeout(Duration::from_secs(5))
+        .service_live_timeout(Duration::from_secs(5))
+        .build();
+    let started = ensure_for_attach_with_chat(
+        &CoordinatorSpawn::builder()
+            .work_db(&db)
+            .tmux(&tmux)
+            .create_tmux(&tmux)
+            .model("opus")
+            .working_directory(&session_dir)
+            .version_probe(&NoneProbe)
+            .design_docs(&docs)
+            .backend(CoordinatorBackend::Chat)
+            .chat(&chat_ctx)
+            .build(),
+    )
+    .await
+    .unwrap();
+    let service = started.chat_service.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if inspect_chat_health(&service).await == ChatHealth::Healthy {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "chat session did not become healthy before login probe"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    service.queue_engine_prompt("check login".to_owned()).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match inspect_chat_health(&service).await {
+            ChatHealth::Unhealthy {
+                auth_state: CoordinatorChatAuthState::Unauthenticated,
+                ..
+            } => break,
+            other => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "login-required failure did not stay Unauthenticated, last health {other:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+    let mut supervisor_ctx = chat_ctx.clone();
+    supervisor_ctx.live_service = Some(service);
+    supervisor_ctx.replacement_observer = Some(observer.clone() as Arc<dyn ChatReplacementObserver>);
+    let outcome = restart_if_dead_with_chat(
+        &CoordinatorSpawn::builder()
+            .work_db(&db)
+            .tmux(&tmux)
+            .create_tmux(&tmux)
+            .model("opus")
+            .working_directory(&session_dir)
+            .version_probe(&NoneProbe)
+            .design_docs(&docs)
+            .backend(CoordinatorBackend::Chat)
+            .chat(&supervisor_ctx)
+            .build(),
+        0,
+    )
+    .await;
+    match outcome {
+        Ok(CoordinatorSupervisorOutcome::Recreated(recreated)) => {
+            recreated.chat_service.unwrap().shutdown().await;
+        }
+        Ok(other) => panic!("expected Recreated after login-required failure, got {other:?}"),
+        Err(error) => {
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("Claude login required"),
+                "recreate may fail login on the still-unauthenticated host, got {message}"
+            );
+        }
+    }
+    let causes = observer.0.lock().unwrap().clone();
+    assert!(
+        causes.iter().any(|cause| matches!(
+            cause,
+            ChatReplacementCause::Unhealthy {
+                auth_state: CoordinatorChatAuthState::Unauthenticated,
+                ..
+            }
+        )),
+        "replacement must carry Unauthenticated, got {causes:?}"
+    );
 }

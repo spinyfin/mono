@@ -13,7 +13,7 @@
 
 use super::*;
 use boss_engine_coordinator_chat::{ChatBackend, ChatError, ChatService, ConnectionStatus};
-use boss_engine_runtime::coordinator_tmux::chat_backend::ChatLaunchContext;
+use boss_engine_runtime::coordinator_tmux::chat_backend::{ChatLaunchContext, ChatReplacementCause};
 use boss_protocol::{
     CoordinatorBackend, CoordinatorChatAuthState, CoordinatorChatConnectionPhase, CoordinatorChatConnectionState,
     CoordinatorChatOutcome, CoordinatorChatTopicUpdate, TOPIC_COORDINATOR_CHAT, TopicEventPayload,
@@ -44,16 +44,42 @@ struct AppChatReplacementObserver(std::sync::Weak<ServerState>);
 
 #[async_trait::async_trait]
 impl boss_engine_runtime::coordinator_tmux::chat_backend::ChatReplacementObserver for AppChatReplacementObserver {
-    async fn replacing(&self, reason: String) {
+    async fn replacing(&self, cause: ChatReplacementCause) {
         if let Some(state) = self.0.upgrade() {
-            state
-                .record_coordinator_chat_failure(reason, CoordinatorChatAuthState::Unknown)
-                .await;
+            match cause.published_failure() {
+                Some((reason, auth_state)) => {
+                    state.record_coordinator_chat_failure(reason, auth_state).await;
+                }
+                None => {
+                    state.abort_coordinator_chat_replacement_without_failure().await;
+                }
+            }
         }
     }
 }
 
 impl ServerState {
+    /// The running coordinator chat service, if there is one.
+    fn coordinator_chat(&self) -> Option<Arc<dyn ChatBackend>> {
+        self.coordinator_chat
+            .lock()
+            .expect("coordinator_chat lock")
+            .backend
+            .clone()
+    }
+
+    /// Makes `backend` the chat service the `CoordinatorChat` RPC talks to.
+    #[cfg(test)]
+    pub(super) fn set_coordinator_chat(&self, backend: Option<Arc<dyn ChatBackend>>) {
+        let mut slot = self.coordinator_chat.lock().expect("coordinator_chat lock");
+        slot.backend = backend;
+        slot.live_service = None;
+        slot.failure_reason = None;
+        if let Some(handle) = slot.forwarder.take() {
+            handle.abort();
+        }
+    }
+
     /// Backend selected for the next freshly created coordinator session.
     pub(super) fn coordinator_desired_backend(&self) -> CoordinatorBackend {
         if self
@@ -142,6 +168,22 @@ impl ServerState {
         {
             slot.forwarder = Some(handle);
         } else {
+            handle.abort();
+        }
+    }
+
+    /// Abort the topic forwarder and clear the slot without publishing Failed.
+    /// Used on operator-confirmed replacement so a reset does not surface as a
+    /// chat failure. The recreate path still shuts down the live service.
+    pub(super) async fn abort_coordinator_chat_replacement_without_failure(&self) {
+        let previous_forwarder = {
+            let mut slot = self.coordinator_chat.lock().expect("coordinator_chat lock");
+            slot.backend = None;
+            slot.live_service = None;
+            slot.failure_reason = None;
+            slot.forwarder.take()
+        };
+        if let Some(handle) = previous_forwarder {
             handle.abort();
         }
     }
@@ -365,6 +407,7 @@ mod failure_publication_tests {
     use super::super::tests::{make_session_sink, test_server_state};
     use super::*;
     use boss_protocol::CoordinatorChatOperation;
+    use std::time::Duration;
 
     #[tokio::test]
     async fn concurrent_attach_and_supervisor_share_one_installed_generation() {
@@ -424,7 +467,10 @@ mod failure_publication_tests {
         context
             .replacement_observer
             .unwrap()
-            .replacing("Claude child exited unexpectedly".to_owned())
+            .replacing(ChatReplacementCause::Unhealthy {
+                reason: "Claude child exited unexpectedly".to_owned(),
+                auth_state: CoordinatorChatAuthState::Unknown,
+            })
             .await;
         tokio::task::yield_now().await;
         assert_eq!(
@@ -515,6 +561,143 @@ mod failure_publication_tests {
                 assert_eq!(reason, "Claude login required: run claude login");
             }
             other => panic!("expected BackendNotRunning with failure reason, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn operator_confirmed_replacement_does_not_publish_failed() {
+        let (server_state, dir) = test_server_state();
+        let app_sink = make_session_sink();
+        server_state
+            .register_app_session("session-app".into(), app_sink.clone())
+            .await;
+        server_state
+            .topic_broker
+            .register_session("session-app", app_sink.clone())
+            .await;
+        handle_subscribe(
+            dispatch(&server_state, &app_sink, "session-app"),
+            FrontendRequest::Subscribe {
+                topics: vec![TOPIC_COORDINATOR_CHAT.to_owned()],
+            },
+        )
+        .await;
+        let sub_ack = app_sink.next().await.expect("subscribe ack").payload;
+        assert!(matches!(sub_ack, FrontendEvent::Subscribed { .. }), "{sub_ack:?}");
+
+        let generation = boss_engine_coordinator_chat::GenerationStore::new(dir.path().join("chat"))
+            .create()
+            .unwrap();
+        let service = ChatService::start(boss_engine_coordinator_chat::ServiceConfig {
+            endpoint: boss_engine_coordinator_chat::HostEndpoint {
+                socket_path: generation.dir().join("absent.sock"),
+                peer_pid: std::process::id() as i32,
+            },
+            generation,
+            redactor: boss_engine_coordinator_chat::CredentialRedactor::none(),
+            tuning: boss_engine_coordinator_chat::ServiceTuning::default(),
+        })
+        .await
+        .unwrap();
+        {
+            let guard = server_state.coordinator_tmux_lock.lock().await;
+            server_state.install_coordinator_chat_service(service, &guard).await;
+        }
+        let guard = server_state.coordinator_tmux_lock.lock().await;
+        server_state
+            .coordinator_chat_launch_context(&guard)
+            .replacement_observer
+            .unwrap()
+            .replacing(ChatReplacementCause::OperatorConfirmed)
+            .await;
+        tokio::task::yield_now().await;
+        assert!(
+            server_state.coordinator_chat_failure_reason().is_none(),
+            "operator reset must not record a Failed reason"
+        );
+        assert!(
+            server_state
+                .coordinator_chat_launch_context(&guard)
+                .live_service
+                .is_none()
+        );
+        if let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(50), app_sink.next()).await {
+            panic!("operator reset must not publish a chat topic event, got {event:?}");
+        }
+
+        let rpc_sink = make_session_sink();
+        handle_coordinator_chat(
+            dispatch(&server_state, &rpc_sink, "session-app"),
+            FrontendRequest::CoordinatorChat {
+                operation: CoordinatorChatOperation::Fetch { after_seq: 0 },
+            },
+        )
+        .await;
+        rpc_sink.close();
+        match rpc_sink.next().await.expect("rpc response").payload {
+            FrontendEvent::CoordinatorChatResult {
+                outcome: CoordinatorChatOutcome::BackendNotRunning { reason },
+            } => {
+                assert_eq!(reason, NOT_RUNNING);
+            }
+            other => panic!("expected BackendNotRunning without a reset token, got {other:?}"),
+        }
+        server_state.clear_coordinator_chat_service().await;
+    }
+
+    #[tokio::test]
+    async fn login_required_replacement_keeps_unauthenticated_auth_state() {
+        let (server_state, _dir) = test_server_state();
+        let app_sink = make_session_sink();
+        server_state
+            .register_app_session("session-app".into(), app_sink.clone())
+            .await;
+        server_state
+            .topic_broker
+            .register_session("session-app", app_sink.clone())
+            .await;
+        handle_subscribe(
+            dispatch(&server_state, &app_sink, "session-app"),
+            FrontendRequest::Subscribe {
+                topics: vec![TOPIC_COORDINATOR_CHAT.to_owned()],
+            },
+        )
+        .await;
+        let sub_ack = app_sink.next().await.expect("subscribe ack").payload;
+        assert!(matches!(sub_ack, FrontendEvent::Subscribed { .. }), "{sub_ack:?}");
+
+        let guard = server_state.coordinator_tmux_lock.lock().await;
+        server_state
+            .coordinator_chat_launch_context(&guard)
+            .replacement_observer
+            .unwrap()
+            .replacing(ChatReplacementCause::Unhealthy {
+                reason: "Claude login required".to_owned(),
+                auth_state: CoordinatorChatAuthState::Unauthenticated,
+            })
+            .await;
+
+        let pushed = app_sink.next().await.expect("topic failure push").payload;
+        match pushed {
+            FrontendEvent::TopicEvent {
+                topic,
+                event:
+                    TopicEventPayload::CoordinatorChat {
+                        update: CoordinatorChatTopicUpdate::State { state },
+                        ..
+                    },
+                ..
+            } => {
+                assert_eq!(topic, TOPIC_COORDINATOR_CHAT);
+                assert_eq!(
+                    state.phase,
+                    CoordinatorChatConnectionPhase::Failed {
+                        reason: "Claude login required".to_owned(),
+                    }
+                );
+                assert_eq!(state.auth_state, CoordinatorChatAuthState::Unauthenticated);
+            }
+            other => panic!("expected Failed CoordinatorChat topic state push, got {other:?}"),
         }
     }
 }

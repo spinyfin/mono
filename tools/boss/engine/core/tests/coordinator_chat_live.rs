@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use boss_protocol::{
-    AttachCoordinatorPaneInput, AttachCoordinatorPaneResult, CoordinatorBackend, CoordinatorChatItemKind,
-    CoordinatorChatMessageRole, CoordinatorChatOperation, CoordinatorChatOutcome, EngineToAppRequest,
-    EngineToAppResponse, FrontendEvent, FrontendEventEnvelope, FrontendRequest, FrontendRequestEnvelope,
+    AttachCoordinatorPaneInput, AttachCoordinatorPaneResult, CoordinatorBackend, CoordinatorChatFetchOutcome,
+    CoordinatorChatItemKind, CoordinatorChatMessageRole, CoordinatorChatOperation, CoordinatorChatOutcome,
+    EngineToAppRequest, EngineToAppResponse, FrontendEvent, FrontendEventEnvelope, FrontendRequest,
+    FrontendRequestEnvelope,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -174,24 +175,46 @@ impl App {
     }
 
     async fn wait_for_reply(&mut self) {
+        self.wait_for_coordinator_reply_after(0).await;
+    }
+
+    async fn fetch_snapshot(&mut self) -> CoordinatorChatFetchOutcome {
+        match self
+            .request(FrontendRequest::CoordinatorChat {
+                operation: CoordinatorChatOperation::Fetch { after_seq: 0 },
+            })
+            .await
+        {
+            FrontendEvent::CoordinatorChatResult {
+                outcome: CoordinatorChatOutcome::Fetch(snapshot),
+            } => *snapshot,
+            other => panic!("expected chat snapshot, got {other:?}"),
+        }
+    }
+
+    async fn wait_for_coordinator_reply_after(&mut self, after_seq: u64) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
         loop {
             let reply = self
                 .request(FrontendRequest::CoordinatorChat {
-                    operation: CoordinatorChatOperation::Fetch { after_seq: 0 },
+                    operation: CoordinatorChatOperation::Fetch { after_seq },
                 })
                 .await;
             if let FrontendEvent::CoordinatorChatResult {
                 outcome: CoordinatorChatOutcome::Fetch(snapshot),
             } = reply
                 && snapshot.items.iter().any(|item| {
-                    matches!(&item.kind, CoordinatorChatItemKind::Message(message)
-                    if message.role == CoordinatorChatMessageRole::Coordinator && !message.text.trim().is_empty())
+                    item.seq > after_seq
+                        && matches!(&item.kind, CoordinatorChatItemKind::Message(message)
+                        if message.role == CoordinatorChatMessageRole::Coordinator && !message.text.trim().is_empty())
                 })
             {
                 return;
             }
-            assert!(tokio::time::Instant::now() < deadline, "no coordinator reply");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no coordinator reply after seq {after_seq}"
+            );
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
@@ -261,7 +284,24 @@ async fn live_chat_backend_launch_adopt_and_s16_recovery() {
     let mut app = App::connect(root).await;
     let adopted = app.attach().await;
     assert_eq!(adopted.spawn_token, initial.spawn_token);
-    app.wait_for_reply().await;
+    let adopted_snapshot = app.fetch_snapshot().await;
+    let max_seq_at_adoption = adopted_snapshot.last_seq;
+    let adopt_tag = format!(
+        "ADOPT-TURN-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    app.request(FrontendRequest::CoordinatorChat {
+        operation: CoordinatorChatOperation::Send {
+            text: format!("Reply briefly to {adopt_tag}"),
+            client_message_id: adopt_tag,
+            attachments: vec![],
+        },
+    })
+    .await;
+    app.wait_for_coordinator_reply_after(max_seq_at_adoption).await;
 
     let tmux = boss_tmux::Tmux::from_path_with_socket(&tmux_bin, &adopted.tmux_socket_path).unwrap();
     let pane_pid: i32 = tmux

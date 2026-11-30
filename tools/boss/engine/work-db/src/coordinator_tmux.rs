@@ -46,6 +46,16 @@ const BACKEND_KEY: &str = "coordinator.backend";
 /// Generation directory id under `<state_root>/coordinator-chat` for a
 /// chat-backed coordinator session. Empty for terminal sessions.
 const CHAT_GENERATION_ID_KEY: &str = "coordinator.chat_generation_id";
+/// Spawn token of the last coordinator that actually ran, carried across
+/// unstarted (`intended`) intents so a preflight-failure retry still names
+/// the real predecessor in the session-start brief.
+const PREVIOUS_SPAWN_TOKEN_KEY: &str = "coordinator.tmux_previous_spawn_token";
+/// `spawned_at` of that predecessor, stored as epoch seconds.
+const PREVIOUS_SPAWNED_AT_KEY: &str = "coordinator.tmux_previous_spawned_at";
+/// Start-reason audit label of the in-flight launch, kept across unstarted
+/// intents so a supervisor retry does not rewrite FirstCreation as
+/// SessionMissing (or a confirmed reset as a missing session).
+const PENDING_START_REASON_KEY: &str = "coordinator.tmux_pending_start_reason";
 
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
@@ -76,6 +86,15 @@ pub struct CoordinatorTmuxRecord {
     pub backend: CoordinatorBackend,
     /// Generation id in the engine's chat store when `backend == Chat`.
     pub chat_generation_id: Option<String>,
+    /// Spawn token of the last coordinator that actually ran. Set when a new
+    /// intent overwrites a created record; preserved when the current record
+    /// is still `intended`. Empty when this is the first launch.
+    pub previous_spawn_token: Option<String>,
+    /// `spawned_at` of [`Self::previous_spawn_token`], when known.
+    pub previous_spawned_at: Option<i64>,
+    /// Audit label of the in-flight start reason, present while
+    /// `spawn_state == "intended"`.
+    pub pending_start_reason: Option<String>,
 }
 
 #[work_db_boundary::instrument]
@@ -211,6 +230,9 @@ impl WorkDb {
             },
         };
         let chat_generation_id = value_for(CHAT_GENERATION_ID_KEY)?.filter(|v| !v.is_empty());
+        let previous_spawn_token = value_for(PREVIOUS_SPAWN_TOKEN_KEY)?.filter(|v| !v.is_empty());
+        let previous_spawned_at = value_for(PREVIOUS_SPAWNED_AT_KEY)?.and_then(|v| v.trim().parse::<i64>().ok());
+        let pending_start_reason = value_for(PENDING_START_REASON_KEY)?.filter(|v| !v.is_empty());
         Ok(Some(CoordinatorTmuxRecord {
             session_name,
             spawn_token,
@@ -223,6 +245,9 @@ impl WorkDb {
             experiment_arms,
             backend,
             chat_generation_id,
+            previous_spawn_token,
+            previous_spawned_at,
+            pending_start_reason,
         }))
     }
 
@@ -241,7 +266,7 @@ impl WorkDb {
             model,
             claude_version,
             CoordinatorBackend::Terminal,
-            (None, None),
+            (None, None, None),
         )
     }
 
@@ -265,7 +290,7 @@ impl WorkDb {
             model,
             claude_version,
             CoordinatorBackend::Terminal,
-            (None, experiment_arms),
+            (None, experiment_arms, None),
         )
     }
 
@@ -274,7 +299,7 @@ impl WorkDb {
     /// `claude_version` is best-effort (the probe that produced it never
     /// fails session creation) and stored as an empty string when absent;
     /// [`Self::coordinator_tmux_record`] maps that back to `None`.
-    /// `chat` is `(generation_id, experiment_arms)`.
+    /// `chat` is `(generation_id, experiment_arms, pending_start_reason)`.
     pub fn record_coordinator_tmux_spawn_intent_with_backend(
         &self,
         session_name: &str,
@@ -282,13 +307,49 @@ impl WorkDb {
         model: &str,
         claude_version: Option<&str>,
         backend: CoordinatorBackend,
-        chat: (Option<&str>, Option<&str>),
+        chat: (Option<&str>, Option<&str>, Option<&str>),
     ) -> Result<()> {
-        let (chat_generation_id, experiment_arms) = chat;
+        let (chat_generation_id, experiment_arms, pending_start_reason) = chat;
         let mut conn = self.connect()?;
         let spawned_at = boss_engine_utils::epoch_time::now_epoch_secs().to_string();
         let authorization = (self.token_generator)();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (prev_token, prev_at, start_reason) = {
+            let value_for = |key: &str| -> Result<Option<String>> {
+                Ok(tx
+                    .query_row("SELECT value FROM metadata WHERE key = ?1", [key], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .optional()?)
+            };
+            let current_state = value_for(SPAWN_STATE_KEY)?;
+            let current_token = value_for(SPAWN_TOKEN_KEY)?;
+            let current_spawned_at = value_for(SPAWNED_AT_KEY)?;
+            let stored_prev_token = value_for(PREVIOUS_SPAWN_TOKEN_KEY)?;
+            let stored_prev_at = value_for(PREVIOUS_SPAWNED_AT_KEY)?;
+            let stored_reason = value_for(PENDING_START_REASON_KEY)?;
+            if current_state.as_deref() == Some("intended") {
+                (
+                    stored_prev_token.unwrap_or_default(),
+                    stored_prev_at.unwrap_or_default(),
+                    stored_reason
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or_else(|| pending_start_reason.unwrap_or_default().to_owned()),
+                )
+            } else if let Some(token) = current_token.filter(|token| !token.is_empty()) {
+                (
+                    token,
+                    current_spawned_at.unwrap_or_default(),
+                    pending_start_reason.unwrap_or_default().to_owned(),
+                )
+            } else {
+                (
+                    String::new(),
+                    String::new(),
+                    pending_start_reason.unwrap_or_default().to_owned(),
+                )
+            }
+        };
         for (key, value) in [
             (SESSION_NAME_KEY, session_name),
             (HANDOFF_AUTHORIZATION_KEY, authorization.as_str()),
@@ -303,6 +364,9 @@ impl WorkDb {
             (EXPERIMENT_ARMS_KEY, experiment_arms.unwrap_or_default()),
             (BACKEND_KEY, backend.as_str()),
             (CHAT_GENERATION_ID_KEY, chat_generation_id.unwrap_or_default()),
+            (PREVIOUS_SPAWN_TOKEN_KEY, prev_token.as_str()),
+            (PREVIOUS_SPAWNED_AT_KEY, prev_at.as_str()),
+            (PENDING_START_REASON_KEY, start_reason.as_str()),
         ] {
             tx.execute(
                 "INSERT INTO metadata (key, value) VALUES (?1, ?2)
@@ -466,6 +530,9 @@ mod tests {
                 experiment_arms: None,
                 backend: CoordinatorBackend::Terminal,
                 chat_generation_id: None,
+                previous_spawn_token: None,
+                previous_spawned_at: None,
+                pending_start_reason: None,
             }
         );
         assert!(!db.record_coordinator_tmux_session_created("token-b").unwrap());
@@ -603,7 +670,7 @@ mod tests {
             "opus",
             Some("2.1.10"),
             CoordinatorBackend::Chat,
-            (Some("20261130T150000Z-abcd"), None),
+            (Some("20261130T150000Z-abcd"), None, Some("first_creation")),
         )
         .unwrap();
         let record = db.coordinator_tmux_record().unwrap().unwrap();
@@ -627,5 +694,58 @@ mod tests {
         db.set_metadata(BACKEND_KEY, "future_backend").unwrap();
         let err = db.coordinator_tmux_record().unwrap_err();
         assert!(err.to_string().contains("unknown coordinator backend"), "{err:#}");
+    }
+
+    #[test]
+    fn pending_intent_preserves_predecessor_identity_and_start_reason() {
+        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        db.record_coordinator_tmux_spawn_intent_with_backend(
+            "boss-coordinator",
+            "token-a",
+            "opus",
+            None,
+            CoordinatorBackend::Chat,
+            (Some("gen-a"), None, Some("first_creation")),
+        )
+        .unwrap();
+        assert!(db.record_coordinator_tmux_session_created("token-a").unwrap());
+        let created = db.coordinator_tmux_record().unwrap().unwrap();
+        assert_eq!(created.previous_spawn_token, None);
+        assert_eq!(created.pending_start_reason.as_deref(), Some("first_creation"));
+
+        db.record_coordinator_tmux_spawn_intent_with_backend(
+            "boss-coordinator",
+            "token-b",
+            "opus",
+            None,
+            CoordinatorBackend::Chat,
+            (None, None, Some("recreate_operator_reset")),
+        )
+        .unwrap();
+        let pending = db.coordinator_tmux_record().unwrap().unwrap();
+        assert_eq!(pending.spawn_token, "token-b");
+        assert_eq!(pending.spawn_state, "intended");
+        assert_eq!(pending.previous_spawn_token.as_deref(), Some("token-a"));
+        assert_eq!(pending.previous_spawned_at, created.spawned_at);
+        assert_eq!(pending.pending_start_reason.as_deref(), Some("recreate_operator_reset"));
+
+        db.record_coordinator_tmux_spawn_intent_with_backend(
+            "boss-coordinator",
+            "token-c",
+            "opus",
+            None,
+            CoordinatorBackend::Chat,
+            (None, None, Some("session_missing")),
+        )
+        .unwrap();
+        let retried = db.coordinator_tmux_record().unwrap().unwrap();
+        assert_eq!(retried.spawn_token, "token-c");
+        assert_eq!(retried.previous_spawn_token.as_deref(), Some("token-a"));
+        assert_eq!(retried.previous_spawned_at, created.spawned_at);
+        assert_eq!(
+            retried.pending_start_reason.as_deref(),
+            Some("recreate_operator_reset"),
+            "a retry of an unstarted intent must keep the original start reason"
+        );
     }
 }
