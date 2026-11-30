@@ -1002,7 +1002,7 @@ struct TokenUsageWindow: View {
         switch target {
         case .sol:
             guard let report = chatModel.solComparison.report else { return nil }
-            return ExperimentComparisonBuilder.buildSolComparison(report: report)
+            return ExperimentComparisonBuilder.buildSolComparison(report: report, isAllTime: range == .all)
         case .experiment(let key):
             let matchingUsage = requestedExperimentUsageKey == key ? chatModel.experimentUsage.report : nil
             let outcomesReport = chatModel.experimentOutcomes.report

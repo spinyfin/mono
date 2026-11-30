@@ -293,6 +293,7 @@ struct ExperimentOutcomesReport: Codable, Equatable, Hashable, Sendable {
 
 struct SolArmReport: Codable, Equatable, Hashable, Sendable, Identifiable {
     var outcomes: FamilyOutcomeMetrics? = nil
+    var byDriver: [DriverOutcomes] = []
     var calls: CallStats = .empty
     var arm: String
     var ciObservedPrs: UInt64
@@ -313,6 +314,9 @@ struct SolArmReport: Codable, Equatable, Hashable, Sendable, Identifiable {
 
     init(
         arm: String,
+        outcomes: FamilyOutcomeMetrics? = nil,
+        byDriver: [DriverOutcomes] = [],
+        calls: CallStats = .empty,
         ciObservedPrs: UInt64 = 0,
         firstAttemptCiPasses: UInt64 = 0,
         mergedPrs: UInt64 = 0,
@@ -328,6 +332,9 @@ struct SolArmReport: Codable, Equatable, Hashable, Sendable, Identifiable {
         mergedPrsTokensUnmeasured: UInt64 = 0
     ) {
         self.arm = arm
+        self.outcomes = outcomes
+        self.byDriver = byDriver
+        self.calls = calls
         self.ciObservedPrs = ciObservedPrs
         self.firstAttemptCiPasses = firstAttemptCiPasses
         self.mergedPrs = mergedPrs
@@ -346,6 +353,7 @@ struct SolArmReport: Codable, Equatable, Hashable, Sendable, Identifiable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         outcomes = try c.decodeIfPresent(FamilyOutcomeMetrics.self, forKey: .outcomes)
+        byDriver = try c.decodeIfPresent([DriverOutcomes].self, forKey: .byDriver) ?? []
         calls = try c.decodeIfPresent(CallStats.self, forKey: .calls) ?? .empty
         arm = try c.decode(String.self, forKey: .arm)
         ciObservedPrs = try c.decode(UInt64.self, forKey: .ciObservedPrs)
@@ -367,6 +375,24 @@ struct SolArmReport: Codable, Equatable, Hashable, Sendable, Identifiable {
 struct SolComparisonReport: Codable, Equatable, Hashable, Sendable {
     var arms: [SolArmReport]
     var notes: [String]
+    var excludedNotApplicableReason: String? = nil
+
+    init(
+        arms: [SolArmReport],
+        notes: [String],
+        excludedNotApplicableReason: String? = nil
+    ) {
+        self.arms = arms
+        self.notes = notes
+        self.excludedNotApplicableReason = excludedNotApplicableReason
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        arms = try c.decode([SolArmReport].self, forKey: .arms)
+        notes = try c.decode([String].self, forKey: .notes)
+        excludedNotApplicableReason = try c.decodeIfPresent(String.self, forKey: .excludedNotApplicableReason)
+    }
 
     static func parse(_ value: Any) -> SolComparisonReport? {
         guard JSONSerialization.isValidJSONObject(value),

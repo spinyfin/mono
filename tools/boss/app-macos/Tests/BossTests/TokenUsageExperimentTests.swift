@@ -191,6 +191,9 @@ final class TokenUsageExperimentTests: XCTestCase {
                     "revisions_per_merged_pr": 0.4444,
                     "tokens_per_merged_pr": 100_000.0,
                     "merged_prs_tokens_unmeasured": 0,
+                    "by_driver": [
+                        driverJson(driver: "codex", families: 10, merged: 9),
+                    ],
                 ],
                 [
                     "arm": "astra",
@@ -210,13 +213,19 @@ final class TokenUsageExperimentTests: XCTestCase {
                 ],
             ],
             "notes": ["Sol ledger note."],
+            "excluded_not_applicable_reason": "Sol/Astra enrols every eligible Codex family in its first assigned arm.",
         ]
 
         let report = try XCTUnwrap(SolComparisonReport.parse(json))
         XCTAssertEqual(report.arms.map(\.arm), ["sol", "astra"])
         XCTAssertEqual(report.arms[0].mergeRate, 0.9)
+        XCTAssertEqual(report.arms[0].byDriver.map(\.driver), ["codex"])
         XCTAssertEqual(report.arms[1].mergeRate, 0.75)
         XCTAssertEqual(report.arms[1].mergedPrsTokensUnmeasured, 1)
+        XCTAssertEqual(
+            report.excludedNotApplicableReason,
+            "Sol/Astra enrols every eligible Codex family in its first assigned arm."
+        )
     }
 
     // MARK: - Formatter invariants (unknown is never zero)
@@ -499,9 +508,11 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertEqual(snapshot.treatmentColumnTitle, "Sol (Treatment)")
         XCTAssertEqual(snapshot.controlColumnTitle, "Astra (Control)")
         XCTAssertFalse(snapshot.supportsOverTimeTrend)
-        XCTAssertFalse(snapshot.supportsDriverSplit)
+        XCTAssertTrue(snapshot.supportsDriverSplit)
         XCTAssertFalse(snapshot.showDeltaColumn)
         XCTAssertNil(snapshot.excluded)
+        XCTAssertNotNil(snapshot.excludedNotApplicableReason)
+        XCTAssertTrue(snapshot.usageRows.allSatisfy { $0.treatmentDrillDownArm == nil && $0.controlDrillDownArm == nil })
 
         // Tracked outcome metrics use engine-computed figures.
         let mergeRow = snapshot.outcomeRows.first { $0.id == "outcome-merge-rate" }
@@ -537,6 +548,50 @@ final class TokenUsageExperimentTests: XCTestCase {
         for id in ["outcome-revisions-per-family", "outcome-ci-fix-loops", "outcome-time-to-merge"] {
             XCTAssertFalse(snapshot.outcomeRows.first { $0.id == id }!.treatment.isUnknown)
         }
+    }
+
+    func testSolAdapterSubtitlesDriverSplitAndExcludedReason() {
+        let solArm = SolArmReport(
+            arm: "sol",
+            byDriver: [DriverOutcomes(driver: "codex", outcomes: sampleMetrics(families: 4, merged: 3))],
+            prs: 4
+        )
+        let astraArm = SolArmReport(
+            arm: "astra",
+            byDriver: [DriverOutcomes(driver: "codex", outcomes: sampleMetrics(families: 2, merged: 1))],
+            prs: 2
+        )
+        let report = SolComparisonReport(
+            arms: [solArm, astraArm],
+            notes: [],
+            excludedNotApplicableReason: "Engine reason: every eligible family enrols in its first arm."
+        )
+
+        let bounded = ExperimentComparisonBuilder.buildSolComparison(report: report, isAllTime: false)
+        XCTAssertFalse(bounded.usageSubtitle.localizedCaseInsensitiveContains("all-time"))
+        XCTAssertFalse(bounded.outcomeSubtitle.localizedCaseInsensitiveContains("all-time"))
+        XCTAssertTrue(bounded.usageSubtitle.contains("first launch"))
+        XCTAssertTrue(bounded.outcomeSubtitle.contains("first launch"))
+        XCTAssertEqual(
+            bounded.usageRows.first { $0.id == "usage-families" }?.detail,
+            "PR families whose first launch is in the selected range"
+        )
+        XCTAssertEqual(
+            bounded.excludedNotApplicableReason,
+            "Engine reason: every eligible family enrols in its first arm."
+        )
+        XCTAssertTrue(bounded.supportsDriverSplit)
+        XCTAssertEqual(bounded.driverBreakdowns.map(\.driver), ["codex"])
+        XCTAssertEqual(bounded.driverBreakdowns[0].treatmentFamilies, 4)
+        XCTAssertEqual(bounded.driverBreakdowns[0].controlFamilies, 2)
+
+        let allTime = ExperimentComparisonBuilder.buildSolComparison(report: report, isAllTime: true)
+        XCTAssertTrue(allTime.usageSubtitle.localizedCaseInsensitiveContains("all time"))
+        XCTAssertTrue(allTime.outcomeSubtitle.localizedCaseInsensitiveContains("all-time"))
+        XCTAssertEqual(
+            allTime.usageRows.first { $0.id == "usage-families" }?.detail,
+            "All enrolled PR families across all time"
+        )
     }
 
     func testPickerOptionsCombineRegisteredObservedAndSol() {

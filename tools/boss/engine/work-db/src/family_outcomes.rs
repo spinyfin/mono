@@ -218,6 +218,17 @@ impl WorkDb {
     }
 }
 
+fn map_ledger_family(row: &rusqlite::Row<'_>) -> rusqlite::Result<LedgerFamily> {
+    let opened_at: String = row.get(1)?;
+    Ok(LedgerFamily {
+        root: row.get(0)?,
+        opened_at_epoch_s: opened_at.parse::<i64>().ok(),
+        first_driver: row.get(2)?,
+        first_ci: row.get::<_, Option<String>>(3)?.map(|state| state == "success"),
+        merged_at: row.get(4)?,
+    })
+}
+
 pub(crate) fn read_family_outcomes(
     conn: &Connection,
     experiment: Option<&str>,
@@ -233,18 +244,41 @@ pub(crate) fn read_family_outcomes(
                AND (?2 IS NULL OR CAST(o.opened_at AS INTEGER) < ?2)
              ORDER BY CAST(o.opened_at AS INTEGER), o.work_item_id",
         )?
-        .query_map(params![since_epoch_s, until_epoch_s], |row| {
-            let opened_at: String = row.get(1)?;
-            Ok(LedgerFamily {
-                root: row.get(0)?,
-                opened_at_epoch_s: opened_at.parse::<i64>().ok(),
-                first_driver: row.get(2)?,
-                first_ci: row.get::<_, Option<String>>(3)?.map(|state| state == "success"),
-                merged_at: row.get(4)?,
-            })
-        })?
+        .query_map(params![since_epoch_s, until_epoch_s], map_ledger_family)?
         .collect::<rusqlite::Result<_>>()?;
+    read_family_outcomes_for_ledger(conn, families, experiment, true)
+}
 
+/// Read family outcomes for a specific set of `roots`, optionally skipping
+/// merged-family run loading when the caller does not consume `runs`.
+pub(crate) fn read_family_outcomes_for_roots(
+    conn: &Connection,
+    roots: &[&str],
+    include_runs: bool,
+) -> Result<Vec<FamilyOutcomeRecord>> {
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids = query_ensure::id_array(roots);
+    let families: Vec<LedgerFamily> = conn
+        .prepare(
+            "SELECT o.work_item_id, o.opened_at, o.first_driver, o.first_ci, o.merged_at
+             FROM pr_family_outcomes o JOIN tasks root ON root.id = o.work_item_id
+             WHERE o.work_item_id IN (SELECT value FROM json_each(?1))
+               AND root.pr_url IS NOT NULL AND root.deleted_at IS NULL
+             ORDER BY CAST(o.opened_at AS INTEGER), o.work_item_id",
+        )?
+        .query_map([&ids], map_ledger_family)?
+        .collect::<rusqlite::Result<_>>()?;
+    read_family_outcomes_for_ledger(conn, families, None, include_runs)
+}
+
+fn read_family_outcomes_for_ledger(
+    conn: &Connection,
+    families: Vec<LedgerFamily>,
+    experiment: Option<&str>,
+    include_runs: bool,
+) -> Result<Vec<FamilyOutcomeRecord>> {
     if families.is_empty() {
         return Ok(Vec::new());
     }
@@ -376,7 +410,9 @@ pub(crate) fn read_family_outcomes(
              GROUP BY b.cycle_root_id",
             &ids,
         )?;
-        runs = read_merged_family_runs(conn, &ids)?;
+        if include_runs {
+            runs = read_merged_family_runs(conn, &ids)?;
+        }
     }
 
     Ok(families

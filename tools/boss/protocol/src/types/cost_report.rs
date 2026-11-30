@@ -270,6 +270,9 @@ pub struct SolArmReport {
     pub outcomes: Option<FamilyOutcomeMetrics>,
     #[serde(default)]
     #[builder(default)]
+    pub by_driver: Vec<DriverOutcomes>,
+    #[serde(default)]
+    #[builder(default)]
     pub calls: super::CallStats,
     pub arm: String,
     pub ci_observed_prs: u64,
@@ -300,6 +303,10 @@ pub struct SolArmReport {
 pub struct SolComparisonReport {
     pub arms: Vec<SolArmReport>,
     pub notes: Vec<String>,
+    /// Why excluded-family counts (`stopped`, `not_enrolled`, `not_recorded`,
+    /// `mixed`) do not apply to the Sol comparison ledger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded_not_applicable_reason: Option<String>,
 }
 
 /// One registered experiment and where it stands, a line of the experiment

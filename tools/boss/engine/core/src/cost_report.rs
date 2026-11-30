@@ -62,8 +62,13 @@ pub mod sol {
                 let measured = cost.finish();
                 let tokens_per_pr = ratio(measured_tokens, measured_prs);
                 let family_records: Vec<_> = cohort.iter().filter_map(|pr| pr.family.as_ref()).collect();
-                let outcomes =
-                    (family_records.len() == cohort.len()).then(|| super::outcomes::metrics(&family_records));
+                let all_families_recorded = family_records.len() == cohort.len();
+                let outcomes = all_families_recorded.then(|| super::outcomes::metrics(&family_records));
+                let by_driver = if all_families_recorded {
+                    super::outcomes::by_driver(&family_records)
+                } else {
+                    Vec::new()
+                };
                 let mut calls = boss_usage_report::CallFold::default();
                 for run in cohort.iter().flat_map(|pr| &pr.runs) {
                     let tokens = super::run_tokens(run);
@@ -77,6 +82,7 @@ pub mod sol {
                 }
                 SolArmReport::builder()
                     .maybe_outcomes(outcomes)
+                    .by_driver(by_driver)
                     .calls(calls.finish())
                     .arm(arm)
                     .ci_observed_prs(observed)
@@ -95,12 +101,18 @@ pub mod sol {
                     .build()
             })
             .collect();
-        SolComparisonReport { arms, notes: vec![
-        "PRs enroll in the arm of their first launched Sol-eligible execution; later revisions and Astra retries remain charged to that arm. Families without a recorded eligible assignment are excluded.".into(),
-        "CI is the first terminal observation on the first published head after enrollment. Unknown observations are excluded from the rate, with the denominator shown.".into(),
-        "Revision counts include launched revision work items before merge. Findings sum accepted automated review verdicts before merge (or all verdicts for open PRs).".into(),
-        "Token cost includes all recorded runs in the merged PR family, including follow-up revisions and escalated retries. Tokens per merged PR average only the merged families whose every run was measured, with the excluded count reported; unmeasured runs are never priced as zero. No unverified dollar prices are assumed.".into(),
-    ] }
+        SolComparisonReport {
+            arms,
+            notes: vec![
+                "PRs enroll in the arm of their first launched Sol-eligible execution; later revisions and Astra retries remain charged to that arm. Families without a recorded eligible assignment are excluded.".into(),
+                "CI is the first terminal observation on the first published head after enrollment. Unknown observations are excluded from the rate, with the denominator shown.".into(),
+                "Revision counts include launched revision work items before merge. Findings sum accepted automated review verdicts before merge (or all verdicts for open PRs).".into(),
+                "Token cost includes all recorded runs in the merged PR family, including follow-up revisions and escalated retries. Tokens per merged PR average only the merged families whose every run was measured, with the excluded count reported; unmeasured runs are never priced as zero. No unverified dollar prices are assumed.".into(),
+            ],
+            excluded_not_applicable_reason: Some(
+                "Sol/Astra enrols every eligible Codex family in its first assigned arm and keeps later retries in that arm (no stopped or mixed exclusions).".into(),
+            ),
+        }
     }
 
     fn ratio(numerator: u64, denominator: u64) -> Option<f64> {
@@ -135,6 +147,7 @@ pub mod sol {
             measured.peak_context_tokens = Some(80);
             let family = boss_engine_storage_values::FamilyOutcomeRecord::builder()
                 .family_root("family")
+                .first_driver("codex")
                 .opened_at_epoch_s(10)
                 .merged_at_epoch_s(70)
                 .merged(true)
@@ -153,7 +166,11 @@ pub mod sol {
                 .family(family)
                 .runs(vec![measured])
                 .build()]);
+            assert!(report.excluded_not_applicable_reason.is_some());
             let sol = &report.arms[0];
+            assert_eq!(sol.by_driver.len(), 1);
+            assert_eq!(sol.by_driver[0].driver, "codex");
+            assert_eq!(sol.by_driver[0].outcomes.families, 1);
             let outcomes = sol.outcomes.as_ref().unwrap();
             assert_eq!(outcomes.revisions_per_family, Some(3.0));
             assert_eq!(outcomes.ci_fix_loops_per_family, Some(2.0));

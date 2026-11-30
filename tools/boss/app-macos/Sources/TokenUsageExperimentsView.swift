@@ -100,6 +100,15 @@ struct TokenUsageExperimentsView: View {
                         excludedChip("not recorded", count: excluded.notRecorded)
                         excludedChip("mixed", count: excluded.mixed)
                     }
+                } else if let reason = snapshot.excludedNotApplicableReason {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text("Excluded:")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Text("Not applicable — \(reason)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         }
@@ -148,13 +157,9 @@ struct TokenUsageExperimentsView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Usage")
                             .font(.headline)
-                        Text(
-                            snapshot.target == .sol
-                                ? "Merged PR family runs and tokens from the all-time Sol ledger."
-                                : "Window-scoped usage grouped by experiment arm. Click a Treatment or Control cell to inspect those runs in Breakdown."
-                        )
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        Text(snapshot.usageSubtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                     Spacer()
                 }
@@ -190,13 +195,9 @@ struct TokenUsageExperimentsView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("PR Family Outcomes")
                             .font(.headline)
-                        Text(
-                            snapshot.target == .sol
-                                ? "All-time PR outcomes from the Sol comparison ledger."
-                                : "Per-family outcomes from first launch to merge over the selected time range."
-                        )
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        Text(snapshot.outcomeSubtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                     Spacer()
                     if snapshot.supportsDriverSplit {

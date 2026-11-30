@@ -2360,6 +2360,7 @@ fn tag_cases() -> Vec<TagCase> {
                 report: crate::SolComparisonReport {
                     arms: vec![],
                     notes: vec![],
+                    excluded_not_applicable_reason: None,
                 },
             },
             expected_tag: "sol_comparison_report",

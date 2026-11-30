@@ -83,8 +83,11 @@ struct ExperimentComparisonSnapshot: Equatable, Sendable {
     var treatmentFamilies: UInt64?
     var controlFamilies: UInt64?
     var excluded: ExperimentExcludedCounts?
+    var excludedNotApplicableReason: String? = nil
+    var usageSubtitle: String
     var usageRows: [ExperimentComparisonRow]
     var usageWarnings: [String]
+    var outcomeSubtitle: String
     var outcomeRows: [ExperimentComparisonRow]
     var comparable: Bool
     var showDeltaColumn: Bool
@@ -410,8 +413,11 @@ enum ExperimentComparisonBuilder {
             treatmentFamilies: treatmentMetrics?.families,
             controlFamilies: controlMetrics?.families,
             excluded: excluded,
+            excludedNotApplicableReason: nil,
+            usageSubtitle: "Window-scoped usage grouped by experiment arm. Click a Treatment or Control cell to inspect those runs in Breakdown.",
             usageRows: usage.rows,
             usageWarnings: usage.warnings,
+            outcomeSubtitle: "Per-family outcomes from first launch to merge over the selected time range.",
             outcomeRows: outcomeRows,
             comparable: comparable,
             showDeltaColumn: deltas != nil,
@@ -425,7 +431,10 @@ enum ExperimentComparisonBuilder {
 
     /// Adapt `SolComparisonReport` (`boss cost sol`) into the same comparison
     /// card. Figures not tracked by the Sol ledger stay unknown (never zero).
-    static func buildSolComparison(report: SolComparisonReport) -> ExperimentComparisonSnapshot {
+    static func buildSolComparison(
+        report: SolComparisonReport,
+        isAllTime: Bool = false
+    ) -> ExperimentComparisonSnapshot {
         let sol = report.arms.first(where: { $0.arm == "sol" })
         let astra = report.arms.first(where: { $0.arm == "astra" })
 
@@ -453,12 +462,15 @@ enum ExperimentComparisonBuilder {
         } ?? .unknown("no data")
 
         let notTracked = TokenUsageFormatter.Figure.unknown("not recorded")
+        let familiesDetail = isAllTime
+            ? "All enrolled PR families across all time"
+            : "PR families whose first launch is in the selected range"
 
         let usageRows: [ExperimentComparisonRow] = [
             ExperimentComparisonRow(
                 id: "usage-families",
                 metric: "Families",
-                detail: "PR families whose first launch is in the selected window",
+                detail: familiesDetail,
                 treatment: solUsageFamilies,
                 control: astraUsageFamilies
             ),
@@ -601,6 +613,18 @@ enum ExperimentComparisonBuilder {
         let usageWarnings = [
             "Sol vs Astra follows the original eligible family assignment, including retries in the other model. Usage covers enrolled runs; token totals cover merged families. Breakdown and Over time group registered experiments."
         ]
+        let driverBreakdowns = buildDriverBreakdowns(
+            treatment: sol?.byDriver ?? [],
+            control: astra?.byDriver ?? []
+        )
+        let usageSubtitle = isAllTime
+            ? "Merged PR family runs and tokens across all time from the Sol ledger."
+            : "Merged PR family runs and tokens for families whose first launch is in the selected range."
+        let outcomeSubtitle = isAllTime
+            ? "All-time PR outcomes from the Sol comparison ledger."
+            : "PR outcomes for families whose first launch is in the selected range."
+        let excludedReason = report.excludedNotApplicableReason
+            ?? "Sol/Astra enrols every eligible Codex family in its first assigned arm and keeps later retries in that arm (no stopped or mixed exclusions)."
 
         return ExperimentComparisonSnapshot(
             target: .sol,
@@ -613,14 +637,17 @@ enum ExperimentComparisonBuilder {
             treatmentFamilies: sol?.prs,
             controlFamilies: astra?.prs,
             excluded: nil,
+            excludedNotApplicableReason: excludedReason,
+            usageSubtitle: usageSubtitle,
             usageRows: usageRows,
             usageWarnings: usageWarnings,
+            outcomeSubtitle: outcomeSubtitle,
             outcomeRows: outcomeRows,
             comparable: false,
             showDeltaColumn: false,
             notComparableReason: nil,
-            supportsDriverSplit: false,
-            driverBreakdowns: [],
+            supportsDriverSplit: true,
+            driverBreakdowns: driverBreakdowns,
             supportsOverTimeTrend: false,
             notes: report.notes
         )
