@@ -606,6 +606,14 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
+            id: "20261121_1800_refresh_blocked_reason_audit_trigger_merged_base".into(),
+            legacy_version: None,
+            apply: |conn| {
+                conn.execute_batch("DROP TRIGGER IF EXISTS task_status_audit_update_blocked_reason")?;
+                task_status_audit::install_property_triggers(conn, "blocked_reason")
+            },
+        },
+        Migration {
             id: review_batch_solo::REVIEW_BATCH_SINGLE_REVIEWER_MIGRATION_ID.into(),
             legacy_version: None,
             apply: review_batch_solo::migrate_review_batch_single_reviewer,
@@ -624,14 +632,6 @@ pub(super) fn all() -> Vec<Migration> {
             id: run_rows::RUN_TOOL_CLASSES_MIGRATION_ID.into(),
             legacy_version: None,
             apply: run_rows::migrate_run_tool_classes,
-        },
-        Migration {
-            id: "20261121_1800_refresh_blocked_reason_audit_trigger_merged_base".into(),
-            legacy_version: None,
-            apply: |conn| {
-                conn.execute_batch("DROP TRIGGER IF EXISTS task_status_audit_update_blocked_reason")?;
-                task_status_audit::install_property_triggers(conn, "blocked_reason")
-            },
         },
         Migration {
             id: "20261120_1630_run_usage_unavailable".into(),
