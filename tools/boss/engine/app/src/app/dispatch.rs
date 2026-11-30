@@ -196,6 +196,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
             on_heap(|| design_docs::handle_get_product_design_doc(ctx, r))
         }
         r @ FrontendRequest::GetPrStatus { .. } => on_heap(|| pr_status::handle_get_pr_status(ctx, r)),
+        r @ FrontendRequest::GetReviewDrivers => on_heap(|| engine_meta::handle_get_review_drivers(ctx, r)),
         r @ FrontendRequest::GetReviewGuideContent { .. } => {
             on_heap(|| review_guide::handle_get_review_guide_content(ctx, r))
         }
@@ -418,6 +419,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
             on_heap(|| coordinator_handoff::handle_set_coordinator_handoff(ctx, r))
         }
         r @ FrontendRequest::SetProjectDesignDoc { .. } => on_heap(|| projects::handle_set_project_design_doc(ctx, r)),
+        r @ FrontendRequest::SetReviewDrivers { .. } => on_heap(|| engine_meta::handle_set_review_drivers(ctx, r)),
         r @ FrontendRequest::SetSetting { .. } => on_heap(|| engine_meta::handle_set_setting(ctx, r)),
         r @ FrontendRequest::SetTaskDocPointer { .. } => on_heap(|| work_items::handle_set_task_doc_pointer(ctx, r)),
         r @ FrontendRequest::Shutdown { .. } => on_heap(|| sessions::handle_shutdown(ctx, r)),
