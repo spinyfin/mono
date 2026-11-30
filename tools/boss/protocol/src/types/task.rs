@@ -1246,11 +1246,11 @@ pub struct Task {
     ///
     /// A derived projection set by the engine's `get_work_tree` path (not a
     /// stored DB column), resolved after `ready_for_review`,
-    /// `has_in_progress_revision` and `ai_review_state` because it reads all
-    /// three. Each card lands in exactly one section by first match, in the
-    /// order blocked, in revision, AI review, ready, pending — see
-    /// `classify_review_section` in the engine for the rule and why it is in
-    /// that order.
+    /// `conflict_resolution_deferred`, `has_in_progress_revision` and
+    /// `ai_review_state` because it reads all of them. Each card lands in
+    /// exactly one section by first match, in the order blocked, in revision,
+    /// AI review, ready, pending — see `classify_review_section` in the engine
+    /// for the rule and why it is in that order.
     ///
     /// Always serialized — as `null` for a non-Review row — unlike the other
     /// derived projections. The macOS client uses the key's presence to tell
