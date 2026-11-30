@@ -1,5 +1,6 @@
 pub mod app;
 mod bazel;
+mod build_env;
 mod cache;
 mod cli;
 mod config;

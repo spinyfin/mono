@@ -332,4 +332,93 @@ run_in "$default_ws" env -u REPOBIN_SHIM_SKIP -u REPOBIN_SHIM_REQUIRE bash tools
 [[ "$(cat "$default_ws/bin/boss")" == "not a shim" ]] || fail "convergence: regular file at skipped name was clobbered"
 pass "skipped leftover shims are removed; regular files at skipped names stay"
 
+# 16. Content-addressed shim cache: warm hit skips Bazel completely, shares one
+#     cached build across workspaces, and rebuilds when repobin sources change.
+shared_cache="$tmp/shared-repobin-cache"
+cached_ws_a="$tmp/cached-ws-a"
+cached_ws_b="$tmp/cached-ws-b"
+for cws in "$cached_ws_a" "$cached_ws_b"; do
+  make_workspace "$cws"
+  mkdir -p "$cws/tools/repobin/src"
+  printf '%s\n' 'module(name = "mono")' > "$cws/MODULE.bazel"
+  printf '%s\n' 'version = 4' > "$cws/Cargo.lock"
+  printf '%s\n' '9.3.3' > "$cws/.bazelversion"
+  printf '%s\n' 'rust_binary(name = "repobin", srcs = ["src/main.rs"])' > "$cws/tools/repobin/BUILD.bazel"
+  printf '%s\n' 'fn main() { /* v1 */ }' > "$cws/tools/repobin/src/main.rs"
+  run_in "$cws" bash tools/repobin/shim/install-workspace-shims.sh
+  [[ $rc -eq 0 ]] || fail "cached ws installer exited $rc: $(cat "$tmp/stderr")"
+done
+
+rm -f "$bazel_log" "$repobin_log" "$decoy_marker"
+run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$shared_cache" bin/checkleft run
+[[ $rc -eq 0 ]] || fail "cold cached_ws_a run exited $rc: $(cat "$tmp/stderr")"
+[[ -f "$bazel_log" ]] || fail "cold cached_ws_a did not invoke bazel"
+grep -q -- "--output_base=$shared_cache/bazel-output-base" "$bazel_log" \
+  || fail "cold shim miss did not use dedicated output base: $(cat "$bazel_log")"
+grep -q -- '--experimental_convenience_symlinks=ignore' "$bazel_log" \
+  || fail "cold shim miss did not ignore convenience symlinks: $(cat "$bazel_log")"
+
+# Warm hit in cached_ws_a WITH bazel removed from PATH must succeed without bazel.
+rm -f "$bazel_log" "$repobin_log"
+run_in "$cached_ws_a" env PATH="$decoy_dir:$nobazel_dir" REPOBIN_CACHE_DIR="$shared_cache" bin/checkleft run
+[[ $rc -eq 0 ]] || fail "warm cached_ws_a hit without bazel failed ($rc): $(cat "$tmp/stderr")"
+[[ ! -e "$bazel_log" ]] || fail "warm cached_ws_a hit unexpectedly invoked bazel: $(cat "$bazel_log")"
+[[ ! -e "$decoy_marker" ]] || fail "decoy invoked on warm hit"
+pass "warm shim hit runs cached repobin without spawning bazel"
+
+# Sibling workspace cached_ws_b with identical repobin sources shares the build without bazel.
+rm -f "$bazel_log" "$repobin_log"
+run_in "$cached_ws_b" env PATH="$decoy_dir:$nobazel_dir" REPOBIN_CACHE_DIR="$shared_cache" bin/checkleft run
+[[ $rc -eq 0 ]] || fail "sibling cached_ws_b warm hit failed ($rc): $(cat "$tmp/stderr")"
+[[ ! -e "$bazel_log" ]] || fail "sibling cached_ws_b unexpectedly invoked bazel: $(cat "$bazel_log")"
+pass "sibling workspace shares cached repobin without spawning bazel"
+
+# Source edit in cached_ws_b invalidates the shim cache and triggers a rebuild.
+printf '%s\n' 'fn main() { /* v2 */ }' > "$cached_ws_b/tools/repobin/src/main.rs"
+rm -f "$bazel_log" "$repobin_log"
+run_in "$cached_ws_b" env REPOBIN_CACHE_DIR="$shared_cache" bin/checkleft run
+[[ $rc -eq 0 ]] || fail "rebuild after source edit failed ($rc): $(cat "$tmp/stderr")"
+[[ -f "$bazel_log" ]] || fail "source edit did not trigger a bazel rebuild"
+pass "repobin source edit invalidates shim cache and rebuilds"
+
+# 17. Concurrent workspaces on a cold shim cache share a single bazel build.
+slow_dir="$tmp/slow-fakebin"
+slow_build_count="$tmp/slow-build-count"
+mkdir -p "$slow_dir"
+printf '%s\n' \
+  '#!/bin/sh' \
+  'sub=' \
+  'for a in "$@"; do' \
+  '  case "$a" in build | cquery | info) sub=$a; break ;; esac' \
+  'done' \
+  'out=bazel-out/fake-opt/bin/tools/repobin' \
+  'case "$sub" in' \
+  '  build)' \
+  "    echo build >> '$slow_build_count'" \
+  '    sleep 0.2' \
+  '    mkdir -p "$out"' \
+  "    cp '$fake_repobin' \"\$out/repobin\"" \
+  '    chmod +x "$out/repobin"' \
+  '    ;;' \
+  '  cquery) echo "$out/repobin" ;;' \
+  '  info) echo "$(pwd -P)/bazel-out" ;;' \
+  '  *) exit 2 ;;' \
+  'esac' \
+  > "$slow_dir/bazel"
+chmod +x "$slow_dir/bazel"
+
+concurrent_cache="$tmp/concurrent-shim-cache"
+printf '%s\n' 'fn main() { /* concurrent-v1 */ }' > "$cached_ws_a/tools/repobin/src/main.rs"
+printf '%s\n' 'fn main() { /* concurrent-v1 */ }' > "$cached_ws_b/tools/repobin/src/main.rs"
+rm -f "$slow_build_count"
+(cd "$cached_ws_a" && env PATH="$slow_dir:$decoy_dir:/usr/bin:/bin" REPOBIN_CACHE_DIR="$concurrent_cache" FAKE_REPOBIN_LOG="$tmp/conc-a.log" bin/checkleft run) > "$tmp/conc-a.out" 2> "$tmp/conc-a.err" &
+pid_a=$!
+(cd "$cached_ws_b" && env PATH="$slow_dir:$decoy_dir:/usr/bin:/bin" REPOBIN_CACHE_DIR="$concurrent_cache" FAKE_REPOBIN_LOG="$tmp/conc-b.log" bin/checkleft run) > "$tmp/conc-b.out" 2> "$tmp/conc-b.err" &
+pid_b=$!
+wait "$pid_a" || fail "concurrent ws_a failed: $(cat "$tmp/conc-a.err")"
+wait "$pid_b" || fail "concurrent ws_b failed: $(cat "$tmp/conc-b.err")"
+builds_ran="$(wc -l < "$slow_build_count" | tr -d '[:space:]')"
+[[ "$builds_ran" == "1" ]] || fail "expected 1 shared shim build across concurrent workspaces, got $builds_ran"
+pass "concurrent workspaces share a single shim bazel build"
+
 echo "all repobin shim checks passed"

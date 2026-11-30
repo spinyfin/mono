@@ -31,11 +31,19 @@ cloned into a local cache and built from the `REPOBIN.toml` inside that
 checkout. The canonical target therefore always lives in the source repo, never
 duplicated in the yaml.
 
-Two caches keep repeated invocations cheap. A _dispatch cache_ records the
-resolved executable path keyed by repo root and target, witnessed by the
-mtimes of the target's `BUILD` file, sources, and the built binary; on a warm
-hit it skips `bazel build`/`cquery` entirely and re-execs the cached path,
-falling back to the slow path on any mismatch or corruption. A _repo cache_
+Two caches keep repeated invocations cheap. A _dispatch cache_ stores built
+binaries under `$REPOBIN_CACHE_DIR/binaries/<content-key>/bin` and content
+manifests under `$REPOBIN_CACHE_DIR/manifests/`, keyed by the SHA-256 of every
+input that determines the binary: the target's transitive first-party sources
+and `BUILD`/`.bzl` files, package directory listings for `glob(...)` rules,
+workspace lockfiles and toolchain config (`MODULE.bazel`, `MODULE.bazel.lock`,
+`Cargo.toml`, `Cargo.lock`, `.bazelversion`, `.bazelrc`), and build flags. On a
+warm hit it runs the cached binary directly without spawning Bazel at all, and
+workspaces on identical tool sources share one cached binary. On a miss outside
+CI, repobin builds inside a dedicated output base
+(`$REPOBIN_CACHE_DIR/bazel-output-base`) behind a cross-process `flock` so
+concurrent workspaces share a single build and never queue behind or flip the
+analysis cache of a workspace's own `bazel test` server. A _repo cache_
 backs default mode: HEAD-tracking and pinned checkouts live in separate slots,
 refreshes are gated by a fetch stamp and `git ls-remote`, and concurrent
 invocations serialise on a per-cache `flock`.

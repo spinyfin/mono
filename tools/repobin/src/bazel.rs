@@ -6,19 +6,83 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::app::RepobinError;
+use crate::cache::cache_root_from_env;
 
-fn extra_bazel_startup_flags() -> Vec<String> {
+const OUTPUT_BASE_ENV: &str = "REPOBIN_OUTPUT_BASE";
+const NO_DEDICATED_OUTPUT_BASE_ENV: &str = "REPOBIN_NO_DEDICATED_OUTPUT_BASE";
+const NO_DISPATCH_CACHE_ENV: &str = "REPOBIN_NO_DISPATCH_CACHE";
+const DEDICATED_OUTPUT_BASE_DIR: &str = "bazel-output-base";
+const DEDICATED_MAX_IDLE_SECS: &str = "--max_idle_secs=1800";
+
+pub(crate) fn extra_bazel_startup_flags() -> Vec<String> {
     match std::env::var("CI_BAZEL_STARTUP_FLAGS") {
         Ok(val) if !val.trim().is_empty() => shell_words::split(&val).unwrap_or_default(),
         _ => vec![],
     }
 }
 
-fn extra_bazel_flags() -> Vec<String> {
+pub(crate) fn extra_bazel_flags() -> Vec<String> {
     match std::env::var("REPOBIN_BAZEL_FLAGS") {
         Ok(val) if !val.trim().is_empty() => shell_words::split(&val).unwrap_or_default(),
         _ => vec![],
     }
+}
+
+pub(crate) fn default_build_flags() -> Vec<String> {
+    let mut flags = vec!["--compilation_mode=opt".to_string()];
+    flags.extend(extra_bazel_flags());
+    flags
+}
+
+/// Resolve repobin's dedicated Bazel output base for cold-miss builds.
+///
+/// Local and worker checkouts run `bazel test` in each workspace's own output
+/// base (usually `-c fastbuild`). Building repo tools in a dedicated output
+/// base under the shared repobin cache root avoids queueing behind a busy
+/// workspace Bazel server and avoids flipping either server's Skyframe analysis
+/// cache between `fastbuild` and `opt`. Bazel's own `disk_cache`,
+/// `repository_cache`, and remote cache/execution settings in `.bazelrc` stay
+/// active.
+///
+/// When `CI_BAZEL_STARTUP_FLAGS` is set, CI's `ci-env.sh` owns the single
+/// per-agent Bazel daemon, `output_user_root` volume placement, and stale-lock
+/// recovery, so we defer to `CI_BAZEL_STARTUP_FLAGS` unless
+/// `REPOBIN_OUTPUT_BASE` is explicitly set.
+pub(crate) fn resolve_repobin_output_base(
+    cache_root: Option<&Path>,
+    explicit_output_base: Option<&Path>,
+    disable_dedicated: bool,
+    ci_startup_flags: &[String],
+) -> Option<PathBuf> {
+    if disable_dedicated {
+        return None;
+    }
+    if let Some(explicit) = explicit_output_base.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(explicit.to_path_buf());
+    }
+    if !ci_startup_flags.is_empty() {
+        return None;
+    }
+    cache_root.map(|root| root.join(DEDICATED_OUTPUT_BASE_DIR))
+}
+
+fn default_output_base_from_env() -> Option<PathBuf> {
+    let cache_root = if std::env::var_os(NO_DISPATCH_CACHE_ENV).is_some() {
+        None
+    } else {
+        cache_root_from_env().ok()
+    };
+    let explicit = std::env::var_os(OUTPUT_BASE_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let disable_dedicated = std::env::var_os(NO_DEDICATED_OUTPUT_BASE_ENV).is_some_and(|v| !v.is_empty());
+    let ci_startup = extra_bazel_startup_flags();
+    resolve_repobin_output_base(
+        cache_root.as_deref(),
+        explicit.as_deref(),
+        disable_dedicated,
+        &ci_startup,
+    )
 }
 
 const SLOW_BUILD_NOTICE: Duration = Duration::from_secs(3);
@@ -28,16 +92,79 @@ pub trait BazelAdapter {
     fn build(&self, repo_root: &Path, target: &str) -> Result<(), RepobinError>;
     fn resolve_executable(&self, repo_root: &Path, target: &str) -> Result<PathBuf, RepobinError>;
     fn resolve_source_files(&self, repo_root: &Path, target: &str) -> Result<Vec<PathBuf>, RepobinError>;
+
+    fn build_flags(&self) -> Vec<String> {
+        default_build_flags()
+    }
+
+    fn startup_flags(&self) -> Vec<String> {
+        extra_bazel_startup_flags()
+    }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct RealBazel {
     verbose: bool,
+    output_base: Option<PathBuf>,
 }
 
 impl RealBazel {
     pub fn new(verbose: bool) -> Self {
-        Self { verbose }
+        Self {
+            verbose,
+            output_base: default_output_base_from_env(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_output_base(verbose: bool, output_base: Option<PathBuf>) -> Self {
+        Self { verbose, output_base }
+    }
+
+    pub(crate) fn effective_startup_flags(&self) -> Vec<String> {
+        let mut flags = Vec::new();
+        if let Some(output_base) = &self.output_base {
+            flags.push(format!("--output_base={}", output_base.display()));
+            flags.push(DEDICATED_MAX_IDLE_SECS.to_string());
+        }
+        flags.extend(extra_bazel_startup_flags());
+        flags
+    }
+
+    fn query_execution_root(&self, repo_root: &Path, target: &str) -> Result<PathBuf, RepobinError> {
+        let output = Command::new("bazel")
+            .args(self.effective_startup_flags())
+            .arg("info")
+            .arg("--color=no")
+            .arg("--curses=no")
+            .arg("execution_root")
+            .current_dir(repo_root)
+            .output()
+            .map_err(|source| RepobinError::SpawnBazel {
+                action: "info".to_string(),
+                source,
+            })?;
+
+        if !output.status.success() {
+            return Err(RepobinError::BazelQueryFailed {
+                target: target.to_string(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+
+        let exec_root = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next_back()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if exec_root.is_empty() {
+            return Err(RepobinError::BazelQueryFailed {
+                target: target.to_string(),
+                stderr: "bazel info execution_root returned empty output".to_string(),
+            });
+        }
+        Ok(PathBuf::from(exec_root))
     }
 }
 
@@ -45,13 +172,25 @@ impl BazelAdapter for RealBazel {
     fn build(&self, repo_root: &Path, target: &str) -> Result<(), RepobinError> {
         let mut command = Command::new("bazel");
         command
-            .args(extra_bazel_startup_flags())
+            .args(self.effective_startup_flags())
             .arg("build")
             .arg("--color=no")
             .arg("--curses=no")
             .arg("--show_result=0")
             .arg("--noshow_progress")
-            .arg("--ui_event_filters=-info")
+            .arg("--ui_event_filters=-info");
+
+        if self.output_base.is_some() {
+            // Never clobber the caller workspace's bazel-bin / bazel-out symlinks
+            // when building inside repobin's dedicated output base.
+            command.arg("--experimental_convenience_symlinks=ignore");
+        }
+
+        command
+            // Ensure the top-level binary is materialized on local disk so it can
+            // be copied into the shared binary cache even if a user rc sets
+            // --remote_download_minimal, while keeping intermediate artifacts remote.
+            .arg("--remote_download_outputs=toplevel")
             // Build repo tools optimized so local runs match release perf.
             // REPOBIN_BAZEL_FLAGS is appended after this and can override it
             // (CI passes --compilation_mode=fastbuild so tool-install matches
@@ -172,7 +311,7 @@ impl BazelAdapter for RealBazel {
 
     fn resolve_executable(&self, repo_root: &Path, target: &str) -> Result<PathBuf, RepobinError> {
         let output = Command::new("bazel")
-            .args(extra_bazel_startup_flags())
+            .args(self.effective_startup_flags())
             .arg("cquery")
             .arg("--color=no")
             .arg("--curses=no")
@@ -206,12 +345,33 @@ impl BazelAdapter for RealBazel {
             });
         }
 
-        let path = PathBuf::from(raw);
+        let path = PathBuf::from(&raw);
         if path.is_absolute() {
-            Ok(path)
-        } else {
-            Ok(repo_root.join(path))
+            return Ok(path);
         }
+
+        if let Some(output_base) = &self.output_base {
+            // In Bzlmod workspaces execution_root is `<output_base>/execroot/_main`.
+            // Check it directly before spawning `bazel info execution_root`.
+            let bzlmod_candidate = output_base.join("execroot/_main").join(&path);
+            if bzlmod_candidate.is_file() {
+                return Ok(bzlmod_candidate);
+            }
+            let exec_root = self.query_execution_root(repo_root, target)?;
+            return Ok(exec_root.join(path));
+        }
+
+        let repo_candidate = repo_root.join(&path);
+        if repo_candidate.is_file() {
+            return Ok(repo_candidate);
+        }
+        if let Ok(exec_root) = self.query_execution_root(repo_root, target) {
+            let exec_candidate = exec_root.join(&path);
+            if exec_candidate.is_file() {
+                return Ok(exec_candidate);
+            }
+        }
+        Ok(repo_candidate)
     }
 
     fn resolve_source_files(&self, repo_root: &Path, target: &str) -> Result<Vec<PathBuf>, RepobinError> {
@@ -223,10 +383,12 @@ impl BazelAdapter for RealBazel {
         //     package's BUILD.bazel (e.g. adding a check crate to a bundle's deps)
         //     is still caught.
         // `filter('^//', ...)` keeps it workspace-local, avoiding the thousands of
-        // third-party crate files under external repositories (`@repo//...`).
+        // third-party crate files under external repositories (`@repo//...`),
+        // which are covered by MODULE.bazel / MODULE.bazel.lock / Cargo.lock in
+        // `build_env::compute_env_key`.
         let query = format!("filter('^//', kind('source file', deps({target})) + buildfiles(deps({target})))");
         let output = Command::new("bazel")
-            .args(extra_bazel_startup_flags())
+            .args(self.effective_startup_flags())
             .arg("query")
             .arg(&query)
             .arg("--color=no")
@@ -264,7 +426,7 @@ impl BazelAdapter for RealBazel {
     }
 }
 
-fn source_label_to_path(label: &str) -> Option<PathBuf> {
+pub(crate) fn source_label_to_path(label: &str) -> Option<PathBuf> {
     let rest = label.strip_prefix("//")?;
     let path = match rest.split_once(':') {
         Some(("", file)) => PathBuf::from(file),
@@ -294,9 +456,9 @@ fn spawn_reader<R: Read + Send + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
-    use super::source_label_to_path;
+    use super::{RealBazel, resolve_repobin_output_base, source_label_to_path};
 
     #[test]
     fn source_label_to_path_conversions() {
@@ -311,5 +473,38 @@ mod tests {
         assert_eq!(source_label_to_path("//:README.md"), Some(PathBuf::from("README.md")));
         assert_eq!(source_label_to_path("@external//pkg:file.rs"), None);
         assert_eq!(source_label_to_path("not-a-label"), None);
+    }
+
+    #[test]
+    fn output_base_uses_cache_root_locally_and_defers_to_ci_startup_flags() {
+        let cache = Path::new("/cache/repobin");
+        assert_eq!(
+            resolve_repobin_output_base(Some(cache), None, false, &[]),
+            Some(PathBuf::from("/cache/repobin/bazel-output-base"))
+        );
+        assert_eq!(
+            resolve_repobin_output_base(Some(cache), None, false, &["--max_idle_secs=1800".to_string()]),
+            None,
+            "CI_BAZEL_STARTUP_FLAGS must keep CI's single managed server unless overridden"
+        );
+        assert_eq!(
+            resolve_repobin_output_base(
+                Some(cache),
+                Some(Path::new("/custom/ob")),
+                false,
+                &["--max_idle_secs=1800".to_string()]
+            ),
+            Some(PathBuf::from("/custom/ob"))
+        );
+        assert_eq!(resolve_repobin_output_base(Some(cache), None, true, &[]), None);
+        assert_eq!(resolve_repobin_output_base(None, None, false, &[]), None);
+    }
+
+    #[test]
+    fn real_bazel_startup_flags_include_dedicated_output_base_when_configured() {
+        let bazel = RealBazel::with_output_base(false, Some(PathBuf::from("/tmp/repobin-ob")));
+        let flags = bazel.effective_startup_flags();
+        assert!(flags.contains(&"--output_base=/tmp/repobin-ob".to_string()));
+        assert!(flags.contains(&"--max_idle_secs=1800".to_string()));
     }
 }
