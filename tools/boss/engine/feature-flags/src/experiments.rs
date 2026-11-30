@@ -227,6 +227,11 @@ pub fn experiment_state(specs: &[ExperimentSpec], key: &str, flag: &dyn Fn(&str)
     {
         return ExperimentState::Held { holder: holder.key };
     }
+    if spec.lane == Some(ExperimentLane::CoordinatorContext) {
+        // One coordinator at a time: no concurrent control and no split flag.
+        // A mis-registered `splits: true` still resolves All, never Split.
+        return ExperimentState::All;
+    }
     if spec.splits && flag(&ab_split_flag_name(spec.key)) {
         ExperimentState::Split
     } else {
@@ -331,6 +336,25 @@ pub fn resolve_arms(
                 0
             };
             assign_arm(state, bucket).map(|arm| (spec.key, arm))
+        })
+        .collect()
+}
+
+/// The arm set the coordinator session launches under: an entry for every
+/// running experiment in [`ExperimentLane::CoordinatorContext`], and none
+/// for any other lane.
+///
+/// Coordinator experiments are all-or-nothing. There is one coordinator at
+/// a time, so there is no family bucket and no control arm: a running
+/// experiment is treatment. [`experiment_state`] rejects `splits: true` for
+/// this lane, so a split flag cannot produce [`ExperimentState::Split`].
+pub fn resolve_coordinator_arms(specs: &[ExperimentSpec], flag: &dyn Fn(&str) -> bool) -> ExperimentArmSet {
+    specs
+        .iter()
+        .filter(|spec| spec.lane == Some(ExperimentLane::CoordinatorContext))
+        .filter_map(|spec| {
+            let state = experiment_state(specs, spec.key, flag);
+            assign_arm(state, 0).map(|arm| (spec.key, arm))
         })
         .collect()
 }
@@ -520,6 +544,12 @@ impl FeatureFlagsStore {
     /// family's bucket for one experiment key.
     pub fn resolve_experiment_arms(&self, bucket_for_key: impl Fn(&str) -> u8) -> ExperimentArmSet {
         resolve_arms(EXPERIMENTS, &|name| self.is_enabled(name), &bucket_for_key)
+    }
+
+    /// The arm set the coordinator session launches under right now.
+    /// Coordinator-lane experiments only; all-or-nothing (treatment or off).
+    pub fn resolve_coordinator_experiment_arms(&self) -> ExperimentArmSet {
+        resolve_coordinator_arms(EXPERIMENTS, &|name| self.is_enabled(name))
     }
 
     /// Rewrite every key of `arms` whose experiment is not running now to
@@ -1006,6 +1036,102 @@ mod tests {
         assert!(resolved.is_treated(WORKER_AUTOCOMPACT_EXPERIMENT));
     }
 
+    const COORD_ALPHA: ExperimentSpec = ExperimentSpec {
+        key: "coord_alpha",
+        lane: Some(ExperimentLane::CoordinatorContext),
+        requires: &[],
+        splits: false,
+    };
+    const COORD_BETA: ExperimentSpec = ExperimentSpec {
+        key: "coord_beta",
+        lane: Some(ExperimentLane::CoordinatorContext),
+        requires: &[],
+        splits: false,
+    };
+    const COORD_SPLIT: ExperimentSpec = ExperimentSpec {
+        key: "coord_split",
+        lane: Some(ExperimentLane::CoordinatorContext),
+        requires: &[],
+        splits: true,
+    };
+    const COORD_SPECS: &[ExperimentSpec] = &[COORD_ALPHA, COORD_BETA, ALPHA, DELTA];
+
+    fn coordinator_arms(on: &[&str]) -> ExperimentArmSet {
+        resolve_coordinator_arms(COORD_SPECS, &|name| on.contains(&name))
+    }
+
+    #[test]
+    fn coordinator_lane_experiments_never_split_even_when_splits_is_true() {
+        let specs = [COORD_SPLIT];
+        let on = [TOKEN_EXPERIMENTS_FLAG, "coord_split", "coord_split_ab_split"];
+        let flag = |name: &str| on.contains(&name);
+        assert_eq!(experiment_state(&specs, "coord_split", &flag), ExperimentState::All);
+        let resolved = resolve_coordinator_arms(&specs, &flag);
+        assert_eq!(resolved.get("coord_split"), Some(ExperimentArm::Treatment));
+        assert_ne!(resolved.get("coord_split"), Some(ExperimentArm::Control));
+    }
+
+    #[test]
+    fn resolve_coordinator_arms_is_all_or_nothing_and_omits_other_lanes() {
+        let on = [TOKEN_EXPERIMENTS_FLAG, "coord_alpha", "alpha", "delta"];
+        let resolved = coordinator_arms(&on);
+        assert_eq!(resolved.get("coord_alpha"), Some(ExperimentArm::Treatment));
+        assert_eq!(
+            resolved.get("alpha"),
+            None,
+            "worker-lane experiments are not coordinator arms"
+        );
+        assert_eq!(
+            resolved.get("delta"),
+            None,
+            "laneless experiments are not coordinator arms"
+        );
+        assert_eq!(resolved.encode(), r#"{"coord_alpha":"treatment"}"#);
+
+        assert!(coordinator_arms(&[TOKEN_EXPERIMENTS_FLAG]).is_empty());
+        assert_eq!(coordinator_arms(&[TOKEN_EXPERIMENTS_FLAG]).encode(), "{}");
+    }
+
+    #[test]
+    fn the_first_coordinator_experiment_wins_the_lane() {
+        let on = [TOKEN_EXPERIMENTS_FLAG, "coord_alpha", "coord_beta"];
+        assert_eq!(
+            experiment_state(COORD_SPECS, "coord_alpha", &|name| on.contains(&name)),
+            ExperimentState::All
+        );
+        assert_eq!(
+            experiment_state(COORD_SPECS, "coord_beta", &|name| on.contains(&name)),
+            ExperimentState::Held { holder: "coord_alpha" }
+        );
+        let resolved = coordinator_arms(&on);
+        assert_eq!(resolved.get("coord_alpha"), Some(ExperimentArm::Treatment));
+        assert_eq!(
+            resolved.get("coord_beta"),
+            None,
+            "a held coordinator experiment records nothing"
+        );
+    }
+
+    #[test]
+    fn the_master_switch_clears_coordinator_arms() {
+        let on = ["coord_alpha"];
+        assert!(coordinator_arms(&on).is_empty());
+    }
+
+    #[test]
+    fn coordinator_lane_experiments_do_not_split_in_the_registry() {
+        for spec in EXPERIMENTS {
+            if spec.lane == Some(ExperimentLane::CoordinatorContext) {
+                assert!(
+                    !spec.splits,
+                    "{} is a coordinator-lane experiment and cannot split",
+                    spec.key
+                );
+            }
+        }
+        assert_eq!(ExperimentLane::CoordinatorContext.as_str(), "coordinator_context");
+    }
+
     fn store() -> (tempfile::TempDir, FeatureFlagsStore) {
         let tmp = tempfile::TempDir::new().unwrap();
         let store = FeatureFlagsStore::new(tmp.path().join("feature-flags.toml"));
@@ -1052,6 +1178,22 @@ mod tests {
         store.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
         store.set(BATCHED_SEARCH_EXPERIMENT, false).unwrap();
         assert!(store.resolve_experiment_arms(|_| 10).is_empty());
+    }
+
+    #[test]
+    fn the_store_resolves_coordinator_arms_from_the_live_flags() {
+        let (_tmp, store) = store();
+        assert!(
+            store.resolve_coordinator_experiment_arms().is_empty(),
+            "no coordinator-lane experiment is registered yet"
+        );
+        store.set(BATCHED_SEARCH_EXPERIMENT, true).unwrap();
+        store.set(BATCHED_SEARCH_AB_SPLIT_FLAG, false).unwrap();
+        assert!(
+            store.resolve_coordinator_experiment_arms().is_empty(),
+            "worker-lane experiments do not appear on the coordinator arm set"
+        );
+        assert_eq!(store.resolve_coordinator_experiment_arms().encode(), "{}");
     }
 
     #[test]

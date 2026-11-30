@@ -1045,6 +1045,7 @@ mod tests {
             spawned_at: Some(spawned_at),
             pane_id: None,
             liveness_passed_at: None,
+            experiment_arms: None,
         }
     }
 
@@ -1745,6 +1746,7 @@ mod persistence_regressions {
                 spawned_at: Some(now - 600),
                 pane_id: None,
                 liveness_passed_at: None,
+                experiment_arms: None,
             })
             .now_epoch_s(now)
             .build();
@@ -1763,6 +1765,7 @@ mod persistence_regressions {
                 spawned_at: Some(now + 600),
                 pane_id: None,
                 liveness_passed_at: None,
+                experiment_arms: None,
             })
             .now_epoch_s(now + 605)
             .build();

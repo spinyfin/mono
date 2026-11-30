@@ -8,6 +8,13 @@ use boss_engine_runtime::coordinator_tmux::ClaudeVersionProbe;
 
 const COORDINATOR_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
+/// Canonical coordinator-lane experiment arm set in force now. Passed into
+/// [`boss_engine_runtime::coordinator_tmux::CoordinatorSpawn`] so a new
+/// session records launch-time evidence rather than sampling live flags later.
+pub(super) fn coordinator_experiment_arms(feature_flags: &boss_feature_flags::FeatureFlagsStore) -> String {
+    feature_flags.resolve_coordinator_experiment_arms().encode()
+}
+
 pub(super) async fn handle_register_app_session(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         server_state,
@@ -186,6 +193,7 @@ pub(super) async fn attach_coordinator_to_registered_app(server_state: Arc<Serve
         let active_tmux = boss_engine_runtime::coordinator_tmux::resolve_active_handle(&tmux, legacy_tmux.as_ref())
             .await
             .clone();
+        let experiment_arms = coordinator_experiment_arms(&server_state.feature_flags);
         let record = match boss_engine_runtime::coordinator_tmux::ensure_for_attach(
             &boss_engine_runtime::coordinator_tmux::CoordinatorSpawn::builder()
                 .work_db(server_state.work_db.as_ref())
@@ -196,6 +204,7 @@ pub(super) async fn attach_coordinator_to_registered_app(server_state: Arc<Serve
                 .version_probe(&boss_engine_runtime::coordinator_tmux::RealClaudeVersionProbe)
                 .design_docs(&server_state.design_docs)
                 .maybe_engine_socket_path(server_state.coordinator_engine_socket())
+                .experiment_arms(experiment_arms.as_str())
                 .build(),
         )
         .await
@@ -485,6 +494,7 @@ mod update_available_tests {
             spawned_at: None,
             pane_id: None,
             liveness_passed_at: None,
+            experiment_arms: None,
         }
     }
 
@@ -840,6 +850,7 @@ impl CoordinatorReset {
             server_state.sync_coordinator_usage_best_effort(None).await;
             let active_tmux =
                 boss_engine_runtime::coordinator_tmux::resolve_active_handle(&tmux, legacy_tmux.as_ref()).await;
+            let experiment_arms = coordinator_experiment_arms(&server_state.feature_flags);
             boss_engine_runtime::coordinator_tmux::recreate_after_confirmation(
                 &boss_engine_runtime::coordinator_tmux::CoordinatorSpawn::builder()
                     .work_db(server_state.work_db.as_ref())
@@ -850,6 +861,7 @@ impl CoordinatorReset {
                     .version_probe(&boss_engine_runtime::coordinator_tmux::RealClaudeVersionProbe)
                     .design_docs(&server_state.design_docs)
                     .maybe_engine_socket_path(server_state.coordinator_engine_socket())
+                    .experiment_arms(experiment_arms.as_str())
                     .build(),
                 &expected_spawn_token,
                 reason,

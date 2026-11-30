@@ -57,7 +57,7 @@ pub use experiments::{
     EXPERIMENT_FLAG_CATEGORY, EXPERIMENTS, ExperimentArm, ExperimentArmSet, ExperimentLane, ExperimentListState,
     ExperimentListing, ExperimentSpec, ExperimentState, TOKEN_EXPERIMENTS_FLAG, TREATMENT_BUCKET_LIMIT,
     WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, WORKER_AUTOCOMPACT_EXPERIMENT, ab_split_flag_name, assign_arm, experiment_state,
-    is_valid_key, list_experiments, resolve_arms,
+    is_valid_key, list_experiments, resolve_arms, resolve_coordinator_arms,
 };
 
 /// One feature flag entry in the registry. The registry is the source

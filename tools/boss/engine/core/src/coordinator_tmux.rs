@@ -94,6 +94,10 @@ pub struct CoordinatorSpawn<'a> {
     /// `BOSS_SOCKET_PATH` so the coordinator's `boss` / `bossctl` reach the
     /// engine that launched it. `None` for production (default resolution).
     pub(crate) engine_socket_path: Option<&'a Path>,
+    /// Canonical experiment arm set this session launches under. `None`
+    /// leaves the field unrecorded; callers that resolve flags pass the
+    /// encoding, including `"{}"` when nothing is running.
+    pub(crate) experiment_arms: Option<&'a str>,
 }
 
 /// A completed spawn carries the exact command line that tmux received. It
@@ -1005,6 +1009,7 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
         version_probe,
         design_docs,
         engine_socket_path,
+        experiment_arms,
         ..
     } = *spawn;
     let model = model.trim();
@@ -1026,11 +1031,12 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
         .map(|record| PreviousSession::from(&record));
     let spawn_token = generate_token();
     let claude_version = version_probe.probe().await;
-    work_db.record_coordinator_tmux_spawn_intent(
+    work_db.record_coordinator_tmux_spawn_intent_with_experiment_arms(
         COORDINATOR_SESSION_NAME,
         &spawn_token,
         model,
         claude_version.as_deref(),
+        experiment_arms,
     )?;
     // Product guidance is read from GitHub before the brief is composed
     // (concurrently per product, each within SESSION_START_FETCH_BUDGET), so
@@ -1116,11 +1122,9 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
         bail!("coordinator session was created but its metadata intent was replaced");
     }
     seed_prompt_nudge_baseline(work_db, working_directory);
-    let spawned_at = work_db
-        .coordinator_tmux_record()
-        .ok()
-        .flatten()
-        .and_then(|record| record.spawned_at);
+    let persisted = work_db.coordinator_tmux_record().ok().flatten();
+    let spawned_at = persisted.as_ref().and_then(|record| record.spawned_at);
+    let experiment_arms = persisted.and_then(|record| record.experiment_arms);
     Ok(StartedCoordinator {
         record: CoordinatorTmuxRecord {
             session_name: COORDINATOR_SESSION_NAME.to_owned(),
@@ -1131,6 +1135,7 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
             spawned_at,
             pane_id: Some(pane_id),
             liveness_passed_at: Some(boss_engine_utils::epoch_time::now_epoch_secs()),
+            experiment_arms,
         },
         command,
     })
@@ -1339,6 +1344,7 @@ pub fn coordinator_working_directory() -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    mod experiment_arms_tests;
     mod reset_handoff_tests;
     mod session_environment_tests;
     use std::collections::BTreeMap;
@@ -1531,6 +1537,7 @@ mod tests {
             spawned_at: None,
             pane_id: None,
             liveness_passed_at: None,
+            experiment_arms: None,
         }
     }
 
@@ -1716,6 +1723,7 @@ mod tests {
             version_probe,
             design_docs: offline_design_docs(),
             engine_socket_path: None,
+            experiment_arms: None,
         }
     }
 
