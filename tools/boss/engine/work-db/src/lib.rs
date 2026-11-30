@@ -136,6 +136,13 @@ pub const CHURN_GUARD_REASON: &str = "churn_threshold_exceeded";
 /// telemetry, and conflict remediation lists unless the rebase actually hits
 /// a conflict and is promoted to `review_watch`.
 pub const CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE: &str = "ci_merge_rebase";
+/// `conflict_resolutions.event_source` stamped on attempts opened because the
+/// merge queue evicted the PR for a merge conflict. The evidence is the
+/// queue's, not GitHub's: the PR head can read `MERGEABLE` for the whole
+/// episode, so a clean mergeability probe does not retire such an attempt
+/// until its revision has come to rest (see `signal_retirement`). Counts
+/// toward the conflict churn guard like any other conflict attempt.
+pub const CONFLICT_EVENT_SOURCE_TRUNK_QUEUE_EVICTION: &str = "trunk_queue_eviction";
 
 /// Sliding window for the orphan-active redispatch churn guard: the
 /// 4th orphan-redispatch for a given work item inside one hour is

@@ -368,6 +368,28 @@ impl WorkerCompletionHandler {
                     );
                 }
             }
+            // The attempt is terminal from here, so the merge poller's next
+            // clean probe finds nothing left to retire and never reaches its
+            // own queue hand-back. A PR whose queue slot the conflict lane
+            // was holding has to be released for resubmission now, or it
+            // stays out of the merge queue with the conflict already gone.
+            match self.work_db.mark_active_trunk_intent_awaiting_resubmit(
+                &parent_chore_id,
+                &[crate::work::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT],
+            ) {
+                Ok(true) => tracing::info!(
+                    execution_id,
+                    work_item_id = %parent_chore_id,
+                    bound_pr_url,
+                    "signal-cleared: released the PR's merge-queue slot for resubmission",
+                ),
+                Ok(false) => {}
+                Err(err) => tracing::warn!(
+                    work_item_id = %parent_chore_id,
+                    ?err,
+                    "signal-cleared: failed to release the PR's merge-queue slot for resubmission"
+                ),
+            }
             let outcome = self
                 .finalize_pr_transition(
                     execution_id,

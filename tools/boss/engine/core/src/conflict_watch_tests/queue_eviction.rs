@@ -1,0 +1,248 @@
+//! A merge-queue eviction for a merge conflict starts conflict remediation on
+//! the queue's own evidence, whatever GitHub says about the PR head.
+
+use boss_engine_merge_poller::QueueConflictHandoff;
+
+use super::helpers::*;
+
+/// The probe of a PR GitHub calls `MERGEABLE` with green CI — the state the
+/// queue evicts from when the conflict is with a change just ahead of it.
+fn mergeable_probe(pr: &str) -> PrLifecycleProbe {
+    probe(pr, PrLifecycleState::Open(OpenPrStatus::clean()))
+}
+
+async fn evict(
+    db: &WorkDb,
+    publisher: &RecordingPublisher,
+    product: &str,
+    chore: &str,
+    pr: &str,
+) -> QueueConflictHandoff {
+    on_queue_conflict_eviction(
+        db,
+        publisher,
+        &open_checker(),
+        &candidate(product, chore, pr),
+        &mergeable_probe(pr),
+    )
+    .await
+}
+
+fn conflict_revisions(db: &WorkDb, chore: &str) -> Vec<String> {
+    let conn = db.connect().unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT id FROM tasks
+              WHERE kind = 'revision' AND parent_task_id = ?1 AND created_via LIKE 'merge-conflict:%'
+              ORDER BY created_at, id",
+        )
+        .unwrap();
+    stmt.query_map([chore], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+fn attempts(db: &WorkDb, chore: &str) -> Vec<crate::work::ConflictResolution> {
+    db.list_conflict_resolutions(None, &[], Some(chore), None).unwrap()
+}
+
+#[tokio::test]
+async fn an_eviction_on_a_mergeable_pr_spawns_one_conflict_revision() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/2082";
+    let (product, chore) = make_in_review(&db, "C-queue-evict", pr);
+    let publisher = RecordingPublisher::default();
+
+    let handoff = evict(&db, &publisher, &product, &chore, pr).await;
+    assert_eq!(handoff, QueueConflictHandoff::RevisionSpawned);
+
+    let attempt = db
+        .active_conflict_resolution_for_work_item(&chore)
+        .unwrap()
+        .expect("the eviction opens a conflict attempt");
+    assert_eq!(attempt.status, "pending");
+    assert_eq!(
+        attempt.event_source,
+        crate::work::CONFLICT_EVENT_SOURCE_TRUNK_QUEUE_EVICTION
+    );
+    let revisions = conflict_revisions(&db, &chore);
+    assert_eq!(revisions.len(), 1, "exactly one merge-conflict revision");
+    assert_eq!(attempt.revision_task_id.as_deref(), Some(revisions[0].as_str()));
+    let revision = task(&db, &revisions[0]);
+    assert_eq!(revision.kind, TaskKind::Revision);
+    assert_eq!(revision.created_via, format!("merge-conflict:{}", attempt.id));
+    assert_eq!(revision.description, "Resolve merge conflict against main");
+
+    // The card stays in Review: GitHub does not call this PR conflicting, so
+    // it is not blocked on a conflict GitHub would have to clear.
+    assert_eq!(chore_status(&db, &chore), (TaskStatus::InReview, None));
+}
+
+#[tokio::test]
+async fn a_mergeable_probe_does_not_close_the_revision_before_it_has_run() {
+    // GitHub reads the head as mergeable from the moment of the eviction, so
+    // the very next sweep sees a "clean" PR. That must not be taken as the
+    // conflict having gone away.
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/2083";
+    let (product, chore) = make_in_review(&db, "C-queue-evict-clean-sweep", pr);
+    let publisher = RecordingPublisher::default();
+    assert_eq!(
+        evict(&db, &publisher, &product, &chore, pr).await,
+        QueueConflictHandoff::RevisionSpawned
+    );
+    let revision = conflict_revisions(&db, &chore).remove(0);
+
+    for _ in 0..3 {
+        let retired = on_resolved(
+            &db,
+            &publisher,
+            None,
+            &candidate(&product, &chore, pr),
+            &[],
+            "MERGEABLE",
+            "BLOCKED",
+        )
+        .await;
+        assert!(!retired, "a mergeable head is not evidence the queue conflict is gone");
+        assert_eq!(
+            retire_moot_conflict_revisions(&db, &candidate(&product, &chore, pr), &[]),
+            0
+        );
+    }
+
+    let attempt = db
+        .active_conflict_resolution_for_work_item(&chore)
+        .unwrap()
+        .expect("the attempt is still open");
+    assert_eq!(attempt.status, "pending");
+    assert_eq!(task(&db, &revision).status, TaskStatus::Todo);
+    assert!(task(&db, &revision).deleted_at.is_none());
+}
+
+#[tokio::test]
+async fn a_repeat_eviction_adds_nothing_while_the_revision_is_live() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/2084";
+    let (product, chore) = make_in_review(&db, "C-queue-evict-repeat", pr);
+    let publisher = RecordingPublisher::default();
+
+    assert_eq!(
+        evict(&db, &publisher, &product, &chore, pr).await,
+        QueueConflictHandoff::RevisionSpawned
+    );
+    assert_eq!(
+        evict(&db, &publisher, &product, &chore, pr).await,
+        QueueConflictHandoff::AlreadyInFlight
+    );
+
+    assert_eq!(conflict_revisions(&db, &chore).len(), 1);
+    assert_eq!(attempts(&db, &chore).len(), 1);
+}
+
+#[tokio::test]
+async fn an_eviction_defers_to_a_conflict_revision_github_already_started() {
+    // GitHub saw the conflict first and conflict watch is already fixing it:
+    // the queue's eviction of the same PR must not mint a competitor.
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/2085";
+    let (product, chore) = make_in_review(&db, "C-queue-evict-existing", pr);
+    let publisher = RecordingPublisher::default();
+    assert!(
+        on_conflict_detected(
+            &db,
+            &publisher,
+            None,
+            &open_checker(),
+            &candidate(&product, &chore, pr),
+            &probe(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only())),
+        )
+        .await
+    );
+    assert_eq!(conflict_revisions(&db, &chore).len(), 1);
+
+    assert_eq!(
+        evict(&db, &publisher, &product, &chore, pr).await,
+        QueueConflictHandoff::AlreadyInFlight
+    );
+
+    assert_eq!(conflict_revisions(&db, &chore).len(), 1);
+    assert_eq!(attempts(&db, &chore).len(), 1);
+}
+
+#[tokio::test]
+async fn a_second_eviction_of_the_same_head_gets_a_fresh_revision_once_the_first_rested() {
+    // The first rebase found nothing to move (the conflicting change was
+    // still queued, not merged), so the head is unchanged when the queue
+    // evicts it again. The finished attempt must not block a new one.
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/2086";
+    let (product, chore) = make_in_review(&db, "C-queue-evict-again", pr);
+    let publisher = RecordingPublisher::default();
+    assert_eq!(
+        evict(&db, &publisher, &product, &chore, pr).await,
+        QueueConflictHandoff::RevisionSpawned
+    );
+    let first = conflict_revisions(&db, &chore).remove(0);
+    db.update_work_item(
+        &first,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            ..WorkItemPatch::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        on_resolved(
+            &db,
+            &publisher,
+            None,
+            &candidate(&product, &chore, pr),
+            &[],
+            "MERGEABLE",
+            "CLEAN",
+        )
+        .await,
+        "a rested revision lets the clean probe retire the attempt",
+    );
+    assert!(db.active_conflict_resolution_for_work_item(&chore).unwrap().is_none());
+
+    assert_eq!(
+        evict(&db, &publisher, &product, &chore, pr).await,
+        QueueConflictHandoff::RevisionSpawned
+    );
+
+    let revisions = conflict_revisions(&db, &chore);
+    assert_eq!(revisions.len(), 2);
+    let attempt = db
+        .active_conflict_resolution_for_work_item(&chore)
+        .unwrap()
+        .expect("a fresh attempt for the second eviction");
+    assert_eq!(attempt.revision_task_id.as_deref(), Some(revisions[1].as_str()));
+}
+
+#[tokio::test]
+async fn an_eviction_starts_nothing_when_pr_maintenance_is_turned_off() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("boss.db");
+    let db = WorkDb::open(db_path.clone()).unwrap();
+    let pr = "https://github.com/foo/bar/pull/2087";
+    let (product, chore) = make_in_review(&db, "C-queue-evict-opt-out", pr);
+    set_product_auto_pr_maintenance(&db_path, &product, false);
+    let publisher = RecordingPublisher::default();
+
+    let handoff = evict(&db, &publisher, &product, &chore, pr).await;
+
+    assert!(
+        matches!(handoff, QueueConflictHandoff::NotStarted { .. }),
+        "got {handoff:?}"
+    );
+    assert!(attempts(&db, &chore).is_empty());
+    assert!(conflict_revisions(&db, &chore).is_empty());
+}

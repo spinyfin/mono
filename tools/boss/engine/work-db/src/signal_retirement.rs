@@ -145,6 +145,37 @@ pub(crate) fn clear_resolved_signal_in_tx(
         );
         return Ok(ClearResolvedSignal::Nothing);
     }
+    // A conflict the merge queue reported is not visible on the PR head:
+    // GitHub can call the PR mergeable from the moment the attempt is opened.
+    // A clean probe therefore proves nothing until the revision that rebases
+    // the branch has come to rest — retiring earlier would mark the attempt
+    // succeeded (which makes dispatch skip the revision) and re-queue the very
+    // head the queue just rejected. `in_review` is the rest state a revision
+    // reaches while the parent PR is open, as on the CI side below. An attempt
+    // whose revision died instead is retired as stale by
+    // `retire_stale_pending_conflict_attempts`, which leaves the queue slot
+    // handed over rather than re-queuing it.
+    if let Some(attempt) = conflict.as_ref().filter(|a| {
+        a.event_source == crate::CONFLICT_EVENT_SOURCE_TRUNK_QUEUE_EVICTION
+            && matches!(a.status.as_str(), "pending" | "running")
+    }) {
+        let concluded = match attempt.revision_task_id.as_deref() {
+            Some(id) => {
+                query_task(conn, id)?.is_some_and(|t| matches!(t.status, TaskStatus::InReview | TaskStatus::Done))
+            }
+            None => false,
+        };
+        if !concluded {
+            tracing::info!(
+                work_item_id = item,
+                pr_url = pr,
+                attempt_id = %attempt.id,
+                "signal retirement declined: a queue-evidenced conflict is not cleared by a mergeable PR head \
+                 until its revision has come to rest",
+            );
+            return Ok(ClearResolvedSignal::Nothing);
+        }
+    }
     let queue = attempt
         .as_ref()
         .is_some_and(|a| is_queue_side_failure_kind(a.failure_kind.as_deref()));
@@ -657,5 +688,125 @@ mod tests {
         assert!(settled, "repeated calls must converge on Nothing");
         let task = query_task(&db.connect().unwrap(), &item).unwrap().unwrap();
         assert_eq!(task.status, TaskStatus::InReview);
+    }
+
+    /// A card the merge queue evicted for a conflict while GitHub still calls
+    /// the PR mergeable: back in review, the queue slot handed to the conflict
+    /// lane, and a queue-evidenced attempt with its revision in `status`.
+    fn evicted_for_queue_conflict(db: &WorkDb, product: &str, status: &str) -> (String, String, String, String) {
+        let (item, pr) = pr_item(db, product, "Evicted for a queue conflict");
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'in_review', blocked_reason = NULL WHERE id = ?1",
+                [&item],
+            )
+            .unwrap();
+        db.insert_trunk_merge_intent(
+            crate::TrunkMergeIntentInsertInput::builder()
+                .work_item_id(item.clone())
+                .pr_url(pr.clone())
+                .pr_number(1)
+                .repo("spinyfin/mono")
+                .target_branch("main")
+                .initial_trunk_state(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
+                .build(),
+        )
+        .unwrap()
+        .expect("intent inserted");
+        let attempt = db
+            .insert_conflict_resolution_with_source(
+                ConflictResolutionInsertInput {
+                    product_id: product.to_owned(),
+                    work_item_id: item.clone(),
+                    pr_url: pr.clone(),
+                    pr_number: 1,
+                    head_branch: "feature".into(),
+                    base_branch: "main".into(),
+                    base_sha_at_trigger: Some("base".into()),
+                    head_sha_before: Some("h1".into()),
+                },
+                crate::CONFLICT_EVENT_SOURCE_TRUNK_QUEUE_EVICTION,
+            )
+            .unwrap()
+            .expect("attempt inserted");
+        let revision = revision(
+            db,
+            &item,
+            "Rebase after queue eviction",
+            status,
+            &format!("{CREATED_VIA_MERGE_CONFLICT_PREFIX}{}", attempt.id),
+        );
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE conflict_resolutions SET revision_task_id = ?2 WHERE id = ?1",
+                rusqlite::params![attempt.id, revision],
+            )
+            .unwrap();
+        db.record_merge_conflict_in_flight(&item, &attempt.id).unwrap();
+        (item, pr, attempt.id, revision)
+    }
+
+    fn intent_state(db: &WorkDb, item: &str) -> Option<String> {
+        db.get_active_trunk_merge_intent(item)
+            .unwrap()
+            .and_then(|intent| intent.last_trunk_state)
+    }
+
+    #[test]
+    fn a_mergeable_head_does_not_retire_a_queue_conflict_before_its_revision_rests() {
+        let db = db();
+        let product = create_test_product(&db).id;
+        let (item, pr, attempt, revision) = evicted_for_queue_conflict(&db, &product, "todo");
+
+        // GitHub called this PR mergeable before the eviction, so every sweep
+        // reports a clean probe while the revision is still waiting to run.
+        for _ in 0..3 {
+            assert_eq!(
+                db.clear_resolved_pr_signal(&item, &pr, false).unwrap(),
+                ClearResolvedSignal::Nothing,
+            );
+        }
+
+        assert_eq!(db.get_conflict_resolution(&attempt).unwrap().unwrap().status, "pending");
+        let rev = query_task(&db.connect().unwrap(), &revision).unwrap().unwrap();
+        assert_eq!(rev.status, TaskStatus::Todo, "the revision must stay runnable");
+        assert!(rev.deleted_at.is_none());
+        assert_eq!(
+            intent_state(&db, &item).as_deref(),
+            Some(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT),
+            "the head the queue rejected must not be re-queued"
+        );
+        assert_eq!(merge_conflict_signal_cleared_at(&db, &item), None);
+    }
+
+    #[test]
+    fn a_rested_queue_conflict_revision_retires_the_attempt_and_requeues_the_pr() {
+        let db = db();
+        let product = create_test_product(&db).id;
+        let (item, pr, attempt, revision) = evicted_for_queue_conflict(&db, &product, "in_review");
+
+        let ClearResolvedSignal::Applied(applied) = db.clear_resolved_pr_signal(&item, &pr, false).unwrap() else {
+            panic!("a rebased, mergeable PR must retire the queue-evidenced attempt");
+        };
+
+        assert_eq!(applied.conflict_attempt.map(|a| a.id), Some(attempt.clone()));
+        assert_eq!(
+            db.get_conflict_resolution(&attempt).unwrap().unwrap().status,
+            "succeeded"
+        );
+        assert_eq!(
+            intent_state(&db, &item).as_deref(),
+            Some(crate::TRUNK_INTENT_AWAITING_RESUBMIT),
+            "the rebased PR goes back to the merge queue"
+        );
+        assert!(merge_conflict_signal_cleared_at(&db, &item).is_some());
+        let rev = query_task(&db.connect().unwrap(), &revision).unwrap().unwrap();
+        assert_eq!(rev.status, TaskStatus::InReview);
+        assert_eq!(
+            query_task(&db.connect().unwrap(), &item).unwrap().unwrap().status,
+            TaskStatus::InReview
+        );
     }
 }

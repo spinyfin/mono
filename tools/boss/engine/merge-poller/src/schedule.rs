@@ -651,7 +651,10 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
         // budget.
         let pass_state = PassState::default();
         let mut pr_requests_closed = false;
-        let mut trunk_probe = crate::trunk_queue_poller::TrunkQueueProbe::new();
+        // The queue's own conflict evictions go straight to the host's conflict
+        // lane: GitHub often still calls such a PR mergeable.
+        let mut trunk_probe = crate::trunk_queue_poller::TrunkQueueProbe::new()
+            .with_conflict_lane(Arc::clone(&host) as Arc<dyn crate::host::ConflictHandling>);
         let mut passes = host.start_passes();
         // Conflict remediation runs on the host's bounded background tasks, never
         // on this detection path; see `SweepHost::on_conflict_detected`.

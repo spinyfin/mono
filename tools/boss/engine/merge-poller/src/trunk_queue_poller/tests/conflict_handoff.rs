@@ -1,0 +1,339 @@
+//! A queue eviction caused by a merge conflict is handed to the conflict lane
+//! as it is observed, whatever GitHub says about the PR's mergeability.
+//!
+//! The lane is a recording double here, so these tests pin the hand-off: when
+//! the lane is asked, how often, and what the intent and the attention item
+//! say afterwards. The engine's own suite (`conflict_watch_tests`) drives the
+//! real lane from the same call.
+
+use boss_execution_contracts::{CubeClient, ExecutionPublisher};
+
+use super::*;
+use crate::host::{ConflictCleared, ConflictHandling, ConflictResponse, QueueConflictHandoff};
+use crate::work::PrStateChecker;
+use crate::{OpenPrStatus, PrLifecycleState, PrReviewState};
+
+/// The comment Trunk posted on flunge#2082.
+const VS_BASE_CONFLICT_COMMENT: &str =
+    "❌ This pull request could not start testing because there was a merge conflict.";
+
+/// Answers every queue eviction with a fixed reply and remembers who asked.
+struct RecordingLane {
+    answer: QueueConflictHandoff,
+    asked: Mutex<Vec<(PendingMergeCheck, PrLifecycleProbe)>>,
+}
+
+impl RecordingLane {
+    fn answering(answer: QueueConflictHandoff) -> Arc<Self> {
+        Arc::new(Self {
+            answer,
+            asked: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn asked(&self) -> Vec<(PendingMergeCheck, PrLifecycleProbe)> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl ConflictHandling for RecordingLane {
+    async fn on_queue_conflict_eviction(
+        &self,
+        _: &WorkDb,
+        _: &dyn ExecutionPublisher,
+        _: &dyn PrStateChecker,
+        candidate: &PendingMergeCheck,
+        probe: &PrLifecycleProbe,
+    ) -> QueueConflictHandoff {
+        self.asked.lock().unwrap().push((candidate.clone(), probe.clone()));
+        self.answer.clone()
+    }
+
+    async fn on_conflict_detected(
+        &self,
+        _: &WorkDb,
+        _: &dyn ExecutionPublisher,
+        _: ConflictResponse<'_>,
+        _: &dyn PrStateChecker,
+        _: &PendingMergeCheck,
+        _: &PrLifecycleProbe,
+    ) -> bool {
+        false
+    }
+
+    async fn on_conflict_resolved(
+        &self,
+        _: &WorkDb,
+        _: &dyn ExecutionPublisher,
+        _: Option<&dyn CubeClient>,
+        _: &PendingMergeCheck,
+        _: ConflictCleared<'_>,
+    ) -> bool {
+        false
+    }
+
+    fn retire_moot_conflict_revisions(&self, _: &WorkDb, _: &PendingMergeCheck, _: &[String]) -> usize {
+        0
+    }
+}
+
+/// What GitHub says about the evicted PR when the poller reads it.
+fn github_reads(pr_number: i64, status: OpenPrStatus) -> PrLifecycleProbe {
+    PrLifecycleProbe::builder()
+        .url(pr_url(pr_number))
+        .state(PrLifecycleState::Open(status))
+        .base_ref_oid("base-sha")
+        .head_ref_oid("head-sha")
+        .head_ref_name("feature")
+        .base_ref_name("main")
+        .labels(Vec::new())
+        .review(PrReviewState::Unknown)
+        .build()
+}
+
+/// Evidence for an eviction Trunk itself attributed to a merge conflict.
+fn conflict_eviction(github: Option<PrLifecycleProbe>) -> Arc<StubEvictionEvidence> {
+    Arc::new(StubEvictionEvidence {
+        answers: StubEvictionEvidenceAnswers {
+            bot_comment: Some(VS_BASE_CONFLICT_COMMENT.to_owned()),
+            pr_snapshot: Mutex::new(github),
+            ..StubEvictionEvidenceAnswers::default()
+        },
+        ..StubEvictionEvidence::default()
+    })
+}
+
+/// One PR that was testing in the queue and then left it `failed`, swept as
+/// many times as a test asks.
+struct EvictedPr {
+    api: StubTrunkApi,
+    publisher: RecordingPublisher,
+    probe: TrunkQueueProbe,
+    started: Instant,
+    passes: u64,
+}
+
+impl EvictedPr {
+    fn new(pr_number: u64, evidence: Arc<StubEvictionEvidence>, lane: Arc<RecordingLane>) -> Self {
+        let api = StubTrunkApi::with_queue(vec![
+            Ok(queue_of(
+                TrunkQueueState::Running,
+                vec![entry_of(pr_number, TrunkPrState::Testing)],
+            )),
+            Ok(queue_of(TrunkQueueState::Running, Vec::new())),
+        ]);
+        api.set_entry(
+            pr_number,
+            Ok(entry_of_with_state_changed_at(
+                pr_number,
+                TrunkPrState::Failed,
+                "2026-11-26T09:12:00.000Z",
+            )),
+        );
+        Self {
+            api,
+            publisher: RecordingPublisher::default(),
+            probe: probe_with(evidence).with_conflict_lane(lane),
+            started: Instant::now(),
+            passes: 0,
+        }
+    }
+
+    /// The pass that sees the PR testing, then the one that finds it evicted.
+    async fn sweep_through_the_eviction(&mut self, db: &WorkDb) -> TrunkSweepOutcome {
+        self.sweep(db).await;
+        self.sweep(db).await
+    }
+
+    async fn sweep(&mut self, db: &WorkDb) -> TrunkSweepOutcome {
+        let ctx = TrunkSweepContext {
+            contract_fetcher: &crate::queue_ci_contract::tests::FakeFetcher(None),
+            work_db: db,
+            publisher: &self.publisher,
+            api: &self.api,
+        };
+        let at = self.started + Duration::from_secs(31 * self.passes);
+        self.passes += 1;
+        self.probe.run_pass(&ctx, at).await
+    }
+}
+
+fn intent_state(db: &WorkDb, task_id: &str) -> Option<String> {
+    db.get_active_trunk_merge_intent(task_id)
+        .unwrap()
+        .expect("the intent stays active for the resubmit")
+        .last_trunk_state
+}
+
+fn attention_bodies(db: &WorkDb, task_id: &str) -> Vec<String> {
+    db.list_attention_items_for_work_item(task_id)
+        .unwrap()
+        .into_iter()
+        .map(|item| item.body_markdown)
+        .collect()
+}
+
+/// flunge#2082: the queue check failed with a merge conflict while GitHub
+/// reported the PR `MERGEABLE` with CI green. Nothing on GitHub will ever
+/// flag that PR as conflicting, so the eviction itself has to start the fix —
+/// once, however many sweeps see the same evicted entry afterwards.
+#[tokio::test]
+async fn a_queue_conflict_on_a_pr_github_calls_mergeable_starts_one_conflict_remediation() {
+    let (_tmp, db) = crate::test_support::open_db();
+    let (product_id, task_id) = seed_intent(&db, "queue-conflict-mergeable", 2082);
+    set_github_mergeable_state(&db, &task_id, "mergeable");
+    let github = github_reads(2082, OpenPrStatus::clean());
+    let evidence = conflict_eviction(Some(github.clone()));
+    let lane = RecordingLane::answering(QueueConflictHandoff::RevisionSpawned);
+    let mut pr = EvictedPr::new(2082, Arc::clone(&evidence), Arc::clone(&lane));
+
+    let outcome = pr.sweep_through_the_eviction(&db).await;
+
+    assert_eq!(outcome.merge_side_evictions, 1);
+    assert_eq!(outcome.evictions_detected, 0, "a conflict is not a CI failure");
+    assert_eq!(ci_ledger_state(&db, &task_id), (0, 0), "and spends no CI attempt");
+    let asked = lane.asked();
+    assert_eq!(asked.len(), 1, "the conflict lane is asked for the fix");
+    let (candidate, probe) = &asked[0];
+    assert_eq!(candidate.work_item_id, task_id);
+    assert_eq!(candidate.product_id, product_id);
+    assert_eq!(candidate.pr_url, pr_url(2082));
+    assert_eq!(
+        probe, &github,
+        "with the PR as GitHub reads it, so the attempt records its head and base",
+    );
+    assert_eq!(
+        intent_state(&db, &task_id).as_deref(),
+        Some(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT),
+        "the conflict lane owns the slot until its revision lands and the PR is resubmitted",
+    );
+    assert_eq!(
+        attention_kinds(&db, &task_id),
+        vec![TRUNK_QUEUE_MERGE_FAILURE_ATTENTION_KIND.to_owned()],
+    );
+    assert!(
+        attention_bodies(&db, &task_id)[0].contains("Boss created a merge-conflict revision"),
+        "the item reports the remediation that is under way",
+    );
+
+    for _ in 0..3 {
+        let later = pr.sweep(&db).await;
+        assert_eq!(later.merge_side_evictions, 0);
+    }
+    assert_eq!(
+        lane.asked().len(),
+        1,
+        "later sweeps of the same eviction ask for nothing more"
+    );
+    assert_eq!(attention_kinds(&db, &task_id).len(), 1);
+}
+
+/// A remediation already on the PR is the lane's answer to give; the hand-off
+/// still completes so the PR is resubmitted when that remediation lands.
+#[tokio::test]
+async fn a_remediation_already_in_flight_still_takes_over_the_queue_slot() {
+    let (_tmp, db) = crate::test_support::open_db();
+    let (_, task_id) = seed_intent(&db, "queue-conflict-in-flight", 2083);
+    let evidence = conflict_eviction(Some(github_reads(2083, OpenPrStatus::clean())));
+    let lane = RecordingLane::answering(QueueConflictHandoff::AlreadyInFlight);
+    let mut pr = EvictedPr::new(2083, evidence, Arc::clone(&lane));
+
+    let outcome = pr.sweep_through_the_eviction(&db).await;
+
+    assert_eq!(outcome.merge_side_evictions, 1);
+    assert_eq!(lane.asked().len(), 1);
+    assert_eq!(
+        intent_state(&db, &task_id).as_deref(),
+        Some(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT),
+    );
+    assert!(attention_bodies(&db, &task_id)[0].contains("already in progress"));
+}
+
+/// When the lane starts nothing, the owner is told so and told why — the item
+/// must not promise a fix nobody is making.
+#[tokio::test]
+async fn a_remediation_that_could_not_start_is_reported_with_its_reason() {
+    let (_tmp, db) = crate::test_support::open_db();
+    let (_, task_id) = seed_intent(&db, "queue-conflict-not-started", 2084);
+    let evidence = conflict_eviction(Some(github_reads(2084, OpenPrStatus::clean())));
+    let lane = RecordingLane::answering(QueueConflictHandoff::NotStarted {
+        reason: "automatic PR maintenance is turned off for this PR".to_owned(),
+    });
+    let mut pr = EvictedPr::new(2084, evidence, Arc::clone(&lane));
+
+    pr.sweep_through_the_eviction(&db).await;
+
+    let bodies = attention_bodies(&db, &task_id);
+    assert_eq!(bodies.len(), 1);
+    assert!(
+        bodies[0]
+            .contains("Boss did not start an automatic rebase: automatic PR maintenance is turned off for this PR"),
+        "got: {}",
+        bodies[0],
+    );
+    assert!(!bodies[0].contains("resubmitted to the queue automatically"));
+}
+
+/// GitHub agreeing that the head conflicts is the case the regular conflict
+/// sweep already owns, mechanical rebase included. Asking the lane here as
+/// well would start a second remediation alongside it.
+#[tokio::test]
+async fn a_pr_github_also_calls_conflicting_is_left_to_the_conflict_sweep() {
+    let (_tmp, db) = crate::test_support::open_db();
+    let (_, task_id) = seed_intent(&db, "queue-conflict-github-agrees", 2085);
+    let evidence = conflict_eviction(Some(github_reads(2085, OpenPrStatus::conflict_only())));
+    let lane = RecordingLane::answering(QueueConflictHandoff::RevisionSpawned);
+    let mut pr = EvictedPr::new(2085, evidence, Arc::clone(&lane));
+
+    let outcome = pr.sweep_through_the_eviction(&db).await;
+
+    assert_eq!(outcome.merge_side_evictions, 1);
+    assert!(lane.asked().is_empty());
+    assert_eq!(
+        intent_state(&db, &task_id).as_deref(),
+        Some(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT),
+    );
+    assert!(attention_bodies(&db, &task_id)[0].contains("picks it up on its next sweep"));
+}
+
+/// The PR has to be read from GitHub before an attempt can be opened for it.
+/// A failed read must not conclude the eviction: every later sweep tries
+/// again, and the remediation starts as soon as the read succeeds.
+#[tokio::test]
+async fn an_eviction_whose_pr_cannot_be_read_is_retried_until_it_can() {
+    let (_tmp, db) = crate::test_support::open_db();
+    let (_, task_id) = seed_intent(&db, "queue-conflict-unreadable", 2086);
+    let evidence = conflict_eviction(None);
+    let lane = RecordingLane::answering(QueueConflictHandoff::RevisionSpawned);
+    let mut pr = EvictedPr::new(2086, Arc::clone(&evidence), Arc::clone(&lane));
+
+    let outcome = pr.sweep_through_the_eviction(&db).await;
+    let again = pr.sweep(&db).await;
+
+    assert_eq!(outcome.merge_side_evictions + again.merge_side_evictions, 0);
+    assert!(lane.asked().is_empty());
+    assert_eq!(
+        *evidence.calls.pr_snapshot_calls.lock().unwrap(),
+        2,
+        "each sweep reads the PR again rather than treating the eviction as dealt with",
+    );
+    assert_ne!(
+        intent_state(&db, &task_id).as_deref(),
+        Some(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT),
+        "nothing has taken the slot over yet",
+    );
+    assert!(attention_kinds(&db, &task_id).is_empty());
+    let (queue_state, _) = stored_queue_state(&db, &task_id);
+    assert_eq!(queue_state, None, "the card has left the Merging lane all the same");
+
+    *evidence.answers.pr_snapshot.lock().unwrap() = Some(github_reads(2086, OpenPrStatus::clean()));
+    let recovered = pr.sweep(&db).await;
+
+    assert_eq!(recovered.merge_side_evictions, 1);
+    assert_eq!(lane.asked().len(), 1);
+    assert_eq!(
+        intent_state(&db, &task_id).as_deref(),
+        Some(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT),
+    );
+}

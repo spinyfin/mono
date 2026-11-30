@@ -70,3 +70,69 @@ fn conflict_prompt_does_not_offer_a_mismatch_exit_once_the_repo_owner_has_decide
     assert!(prompt.contains("`product_decision_required`"));
     assert!(prompt.contains("### Porting is part of conflict resolution"));
 }
+
+#[test]
+fn a_conflict_the_merge_queue_reported_is_not_settled_by_github_calling_the_pr_mergeable() {
+    // brianduff/flunge#2082: the queue evicted the PR for a conflict while
+    // GitHub reported it MERGEABLE. A worker told that GitHub is the only
+    // authority would read that answer and stop without rebasing.
+    let mut attempt = sample_conflict_attempt();
+    attempt.event_source = crate::work::CONFLICT_EVENT_SOURCE_TRUNK_QUEUE_EVICTION.to_owned();
+    let prompt = conflict_prompt(&attempt);
+
+    assert!(prompt.contains("The merge queue evicted this PR"), "{prompt}");
+    assert!(
+        prompt.contains("`mergeable: MERGEABLE` is therefore NOT evidence"),
+        "{prompt}"
+    );
+    for github_is_the_authority in [
+        "it is the only authority on whether this PR conflicts",
+        "Only `mergeable: MERGEABLE` supports a claim",
+        "This PR was in code review when `main` moved under it",
+    ] {
+        assert!(
+            !prompt.contains(github_is_the_authority),
+            "`{github_is_the_authority}` must not be said of a queue conflict:\n{prompt}"
+        );
+    }
+
+    let ground_truth = prompt.split("### Ground truth:").nth(1).unwrap();
+    let rebase = ground_truth
+        .find("workspace local-rebase --pr")
+        .unwrap_or_else(|| panic!("the rebase must be mandated:\n{prompt}"));
+    let mergeable_query = ground_truth
+        .find("--json mergeable,mergeStateStatus")
+        .unwrap_or_else(|| panic!("the post-push mergeable query must remain:\n{prompt}"));
+    assert!(rebase < mergeable_query, "the rebase comes first:\n{prompt}");
+    assert!(
+        prompt.contains("the engine resubmits it to the merge queue when this revision lands"),
+        "{prompt}"
+    );
+    // The local-state hazards apply whoever reported the conflict.
+    assert!(
+        prompt.contains("Divergent change ids make local revsets lie"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("A non-zero exit from any `jj` or `gh` command"),
+        "{prompt}"
+    );
+}
+
+#[test]
+fn a_conflict_github_reported_keeps_github_as_the_authority() {
+    let prompt = conflict_prompt(&sample_conflict_attempt());
+    assert!(
+        prompt.contains("This PR was in code review when `main` moved under it"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("it is the only authority on whether this PR conflicts"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("Divergent change ids make local revsets lie"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("The merge queue evicted this PR"), "{prompt}");
+}

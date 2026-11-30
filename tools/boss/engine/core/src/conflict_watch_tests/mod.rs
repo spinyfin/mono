@@ -9,6 +9,7 @@ mod escalation;
 mod foreign_bucket;
 mod gates;
 mod helpers;
+mod queue_eviction;
 mod rearm;
 mod resolution;
 mod retire;

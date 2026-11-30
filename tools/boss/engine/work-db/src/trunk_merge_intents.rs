@@ -300,6 +300,27 @@ impl WorkDb {
         record_trunk_merge_intent_state_in_tx(&conn, id, state)
     }
 
+    /// Forget that an eviction (`failed` / `pending_failure`) was observed
+    /// for an intent, returning it to its pre-observation state.
+    ///
+    /// For an eviction the poller saw but could not act on yet: a recorded
+    /// eviction is treated as already dealt with and never looked at again,
+    /// so leaving it recorded would drop the remediation. Cleared, the next
+    /// sweep resolves the entry afresh. Touches nothing but an `active` row
+    /// still carrying the eviction, so a sentinel written meanwhile survives.
+    pub fn forget_trunk_merge_intent_eviction(&self, id: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        let changed = conn.execute(
+            "UPDATE trunk_merge_intents
+             SET last_trunk_state = NULL, last_trunk_state_at = NULL
+             WHERE id = ?1
+               AND status = 'active'
+               AND last_trunk_state IN ('failed', 'pending_failure')",
+            params![id],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Record a Boss-driven resubmit: bump `submit_count` and clear
     /// `last_trunk_state`/`last_trunk_state_at` back to their pre-observation
     /// state, so the next `getQueue` probe treats the entry as freshly
@@ -574,6 +595,29 @@ mod tests {
         let stored = db.get_active_trunk_merge_intent(&task_id).unwrap().unwrap();
         assert_eq!(stored.last_trunk_state.as_deref(), Some("testing"));
         assert!(stored.last_trunk_state_at.is_some());
+    }
+
+    #[test]
+    fn forgetting_an_eviction_clears_only_a_recorded_eviction() {
+        let db = test_db();
+        let (_, task_id) = seed_task(&db, "forget-eviction");
+        let intent = db.insert_trunk_merge_intent(input_for(&task_id)).unwrap().unwrap();
+
+        db.record_trunk_merge_intent_state(&intent.id, "failed").unwrap();
+        assert!(db.forget_trunk_merge_intent_eviction(&intent.id).unwrap());
+        let stored = db.get_active_trunk_merge_intent(&task_id).unwrap().unwrap();
+        assert!(stored.last_trunk_state.is_none());
+        assert!(stored.last_trunk_state_at.is_none());
+
+        // A hand-over sentinel is not an eviction left unhandled: it stays.
+        db.record_trunk_merge_intent_state(&intent.id, TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
+            .unwrap();
+        assert!(!db.forget_trunk_merge_intent_eviction(&intent.id).unwrap());
+        let stored = db.get_active_trunk_merge_intent(&task_id).unwrap().unwrap();
+        assert_eq!(
+            stored.last_trunk_state.as_deref(),
+            Some(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
+        );
     }
 
     #[test]

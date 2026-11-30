@@ -357,3 +357,60 @@ async fn merged_branch_pr_with_stale_task_binding_releases_execution() {
     );
     assert!(!cube.release_calls.lock().await.is_empty());
 }
+
+/// A conflict revision that stops without pushing while GitHub calls the PR
+/// mergeable retires its attempt here, before the merge poller looks. The
+/// poller then has no attempt left to retire and never reaches its own queue
+/// hand-back, so the slot the conflict lane was holding must be released on
+/// this path — otherwise the PR stays out of the merge queue for good. This
+/// is the ordinary ending for a conflict the queue reported: GitHub reads
+/// that head as mergeable throughout.
+#[tokio::test]
+async fn a_conflict_revision_retired_on_stop_releases_the_queue_slot_for_resubmission() {
+    use crate::work::{
+        TRUNK_INTENT_AWAITING_RESUBMIT, TRUNK_INTENT_SUPERSEDED_BY_CONFLICT, TrunkMergeIntentInsertInput,
+    };
+
+    let workspace = tempdir().unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/2082";
+    let (_dir, db, _, parent, _, execution_id, attempt) = conflict_revision_fixture(workspace.path(), pr, "head");
+    db.insert_trunk_merge_intent(
+        TrunkMergeIntentInsertInput::builder()
+            .work_item_id(parent.as_str())
+            .pr_url(pr)
+            .pr_number(2082)
+            .repo("spinyfin/mono")
+            .target_branch("main")
+            .initial_trunk_state(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
+            .build(),
+    )
+    .unwrap()
+    .expect("the parent has no other queue intent");
+    let verifier = StubBranchVerifier::ok("boss/exec_parent");
+    verifier.set_head_oid(Ok("head".into())).await;
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_branch_verifier(verifier)
+        .with_merge_probe(Arc::new(FixedMergeabilityProbe {
+            mergeability: OpenPrMergeability::Clean,
+        }));
+
+    let outcome = handler.on_stop(&execution_id).await;
+
+    assert!(
+        matches!(outcome, StopOutcome::SignalAlreadyCleared { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        db.get_conflict_resolution(&attempt).unwrap().unwrap().status,
+        "succeeded"
+    );
+    assert_eq!(
+        db.get_active_trunk_merge_intent(&parent)
+            .unwrap()
+            .expect("the intent stays active so the poller resubmits it")
+            .last_trunk_state
+            .as_deref(),
+        Some(TRUNK_INTENT_AWAITING_RESUBMIT),
+    );
+}

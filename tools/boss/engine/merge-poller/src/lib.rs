@@ -94,7 +94,7 @@ pub(crate) use boss_execution_contracts::stub_cube_client;
 
 pub use host::{
     ActiveProducts, ConflictCleared, ConflictHandling, ConflictResponse, EveryProductActive, LoopPasses,
-    PopulationRequest, PopulationRequests, SweepHost, SweepPasses,
+    PopulationRequest, PopulationRequests, QueueConflictHandoff, SweepHost, SweepPasses,
 };
 
 mod classify;
