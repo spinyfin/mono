@@ -35,7 +35,8 @@ use tokio::sync::Mutex;
 
 use crate::coordinator_handoff::transcript_projects_dir_in_config;
 use crate::run_cost::{
-    ClaudeRecord, MessageUsage, decode_claude_record, enumerate_subagent_transcripts, merge_claude_chunk,
+    ClaudeRecord, MessageUsage, claude_compact_boundary_uuid, claude_main_call, decode_claude_record,
+    enumerate_subagent_transcripts, merge_claude_chunk,
 };
 use crate::transcript_tail::TranscriptTail;
 use crate::work::{
@@ -47,6 +48,32 @@ use crate::work::{
 pub const CLAUDE_TRANSCRIPT_SOURCE: &str = "claude_transcript";
 
 const HOUR_SECS: i64 = 3_600;
+
+/// Resolves the coordinator-lane experiment arms that apply to a session, as
+/// the canonical text the usage report groups by (`None` when the engine cannot
+/// say). It is called with the session id when a session is first captured; the
+/// store records the answer once and never overwrites it, so a later flag change
+/// does not reattribute a session that was already measured.
+#[derive(Clone)]
+pub struct ExperimentArmsResolver(Arc<ArmsResolveFn>);
+
+type ArmsResolveFn = dyn Fn(&str) -> Option<String> + Send + Sync;
+
+impl ExperimentArmsResolver {
+    pub fn new(resolve: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(resolve))
+    }
+
+    fn resolve(&self, session_id: &str) -> Option<String> {
+        (self.0)(session_id)
+    }
+}
+
+impl std::fmt::Debug for ExperimentArmsResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ExperimentArmsResolver")
+    }
+}
 
 /// Inputs supplied to a [`CoordinatorUsageSource`] on each sync pass.
 #[derive(Debug, Clone, bon::Builder)]
@@ -62,6 +89,9 @@ pub struct CoordinatorUsageContext {
     pub live_record: Option<CoordinatorTmuxRecord>,
     /// Current wall-clock time (epoch seconds).
     pub now_epoch_s: i64,
+    /// Which coordinator-lane experiments and arms apply to a session. `None`
+    /// records nothing, which the report shows as `not_recorded`.
+    pub experiment_arms: Option<ExperimentArmsResolver>,
 }
 
 impl CoordinatorUsageContext {
@@ -316,16 +346,21 @@ struct TrackedTail {
     skipped_lines: usize,
     first_skip_error: Option<String>,
     read_error: Option<String>,
+    /// A subagent transcript. Its calls, compactions and inbound messages
+    /// belong to the subagent's own context, so only its token usage counts
+    /// toward the coordinator.
+    is_subagent: bool,
 }
 
 impl TrackedTail {
-    fn new(path: &Path) -> Self {
+    fn new(path: &Path, is_subagent: bool) -> Self {
         Self::builder()
             .path(path.to_owned())
             .tail(TranscriptTail::new(path))
             .generation(0)
             .next_value_index(0)
             .skipped_lines(0)
+            .is_subagent(is_subagent)
             .build()
     }
 }
@@ -338,8 +373,7 @@ struct SessionCapture {
     parent: TrackedTail,
     subagents: BTreeMap<PathBuf, TrackedTail>,
     acc: SessionTranscriptAccumulator,
-    dirty_messages: HashSet<String>,
-    dirty_durations: HashSet<String>,
+    dirty: DirtyFacts,
     progress: u64,
     acknowledged: Option<EmitKey>,
 }
@@ -355,11 +389,10 @@ enum PollOutcome {
 impl SessionCapture {
     fn new(parent_path: &Path) -> Self {
         Self {
-            parent: TrackedTail::new(parent_path),
+            parent: TrackedTail::new(parent_path, false),
             subagents: BTreeMap::new(),
             acc: SessionTranscriptAccumulator::default(),
-            dirty_messages: HashSet::new(),
-            dirty_durations: HashSet::new(),
+            dirty: DirtyFacts::default(),
             progress: 0,
             acknowledged: None,
         }
@@ -377,21 +410,13 @@ impl SessionCapture {
         for path in subagent_paths {
             self.subagents
                 .entry(path.clone())
-                .or_insert_with(|| TrackedTail::new(path));
+                .or_insert_with(|| TrackedTail::new(path, true));
         }
         let paths: Vec<PathBuf> = self.subagents.keys().cloned().collect();
         for path in paths {
             if let Some(tracked) = self.subagents.get_mut(&path)
                 && matches!(
-                    poll_tracked(
-                        tracked,
-                        &mut self.acc,
-                        &mut self.dirty_messages,
-                        &mut self.dirty_durations,
-                        &mut self.progress,
-                        fallback_ts,
-                    )
-                    .await,
+                    poll_tracked(tracked, &mut self.acc, &mut self.dirty, &mut self.progress, fallback_ts).await,
                     PollOutcome::Rebuild
                 )
             {
@@ -401,8 +426,7 @@ impl SessionCapture {
         poll_tracked(
             &mut self.parent,
             &mut self.acc,
-            &mut self.dirty_messages,
-            &mut self.dirty_durations,
+            &mut self.dirty,
             &mut self.progress,
             fallback_ts,
         )
@@ -459,8 +483,7 @@ fn lower_first(text: &str) -> String {
 async fn poll_tracked(
     tracked: &mut TrackedTail,
     acc: &mut SessionTranscriptAccumulator,
-    dirty_messages: &mut HashSet<String>,
-    dirty_durations: &mut HashSet<String>,
+    dirty: &mut DirtyFacts,
     progress: &mut u64,
     fallback_ts: i64,
 ) -> PollOutcome {
@@ -481,16 +504,8 @@ async fn poll_tracked(
             *progress += poll.skipped_lines as u64;
             let file_key = tracked.path.to_string_lossy().into_owned();
             for value in &poll.values {
-                if let Some(dirty) = acc.ingest_value(&file_key, tracked.next_value_index, value, fallback_ts, tracked)
-                {
-                    match dirty {
-                        DirtyFact::Message(id) => {
-                            dirty_messages.insert(id);
-                        }
-                        DirtyFact::Duration(id) => {
-                            dirty_durations.insert(id);
-                        }
-                    }
+                if let Some(fact) = acc.ingest_value(&file_key, tracked.next_value_index, value, fallback_ts, tracked) {
+                    dirty.insert(fact);
                     *progress += 1;
                 }
                 tracked.next_value_index += 1;
@@ -538,8 +553,7 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
                 && let Some(capture) = state.sessions.get_mut(session_id)
             {
                 capture.acknowledged = Some(key);
-                capture.dirty_messages.clear();
-                capture.dirty_durations.clear();
+                capture.dirty.clear();
             }
         }
         state.pending.clear();
@@ -679,11 +693,16 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
                         .maybe_launched_model(session_launched_model.as_deref())
                         .fallback_ts(fallback_ts)
                         .maybe_gap(gap.as_deref())
+                        .maybe_experiment_arms(
+                            context
+                                .experiment_arms
+                                .as_ref()
+                                .and_then(|resolver| resolver.resolve(session_id)),
+                        )
                         .build(),
                     &capture.acc,
                     facts_complete,
-                    &capture.dirty_messages,
-                    &capture.dirty_durations,
+                    &capture.dirty,
                 );
                 collection.snapshots.push(snapshot);
                 state.pending.insert(session_id.to_owned(), key);
@@ -818,6 +837,37 @@ struct SnapshotInput<'a> {
     launched_model: Option<&'a str>,
     fallback_ts: i64,
     gap: Option<&'a str>,
+    experiment_arms: Option<String>,
+}
+
+/// What the transcript showed about one assistant message as a model call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallObservation {
+    /// Not a call of the coordinator's own context: a subagent's record, a
+    /// sidechain record, or a synthesized one.
+    NotACall,
+    /// A call whose record carried no `usage` object: it happened, its prompt
+    /// size is unknown, and it must not erase a size seen on another chunk.
+    Reserved,
+    /// A call whose record carried `usage`. The prompt size is `None` when a
+    /// token class was missing from it.
+    Observed(Option<i64>),
+}
+
+impl CallObservation {
+    /// Folds a later chunk of the same message in, with the same rules the
+    /// worker context shape applies to a repeated message id.
+    fn merge(&mut self, later: Self) {
+        match later {
+            Self::NotACall => {}
+            Self::Reserved => {
+                if *self == Self::NotACall {
+                    *self = Self::Reserved;
+                }
+            }
+            Self::Observed(_) => *self = later,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -825,6 +875,24 @@ struct MessageUsageRecord {
     timestamp_epoch_s: i64,
     model: Option<String>,
     usage: Option<MessageUsage>,
+    call: CallObservation,
+}
+
+/// A point event read from the coordinator's own transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventKind {
+    /// A `compact_boundary` record.
+    Compaction,
+    /// A turn started by a message delivered to the coordinator rather than
+    /// typed by the user.
+    InboundTurn,
+}
+
+#[derive(Debug, Clone)]
+struct EventRecord {
+    kind: EventKind,
+    timestamp_epoch_s: i64,
+    model: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -838,12 +906,56 @@ struct DurationRecord {
 enum DirtyFact {
     Message(String),
     Duration(String),
+    Event(String),
+}
+
+/// Facts whose stored value changed since the last acknowledged snapshot.
+#[derive(Default)]
+struct DirtyFacts {
+    messages: HashSet<String>,
+    durations: HashSet<String>,
+    events: HashSet<String>,
+}
+
+impl DirtyFacts {
+    fn insert(&mut self, fact: DirtyFact) {
+        match fact {
+            DirtyFact::Message(id) => self.messages.insert(id),
+            DirtyFact::Duration(id) => self.durations.insert(id),
+            DirtyFact::Event(id) => self.events.insert(id),
+        };
+    }
+
+    fn clear(&mut self) {
+        self.messages.clear();
+        self.durations.clear();
+        self.events.clear();
+    }
 }
 
 #[derive(Default)]
 struct SessionTranscriptAccumulator {
     messages: HashMap<String, MessageUsageRecord>,
     durations: HashMap<String, DurationRecord>,
+    events: HashMap<String, EventRecord>,
+}
+
+/// Whether a record is a turn started by a message delivered to the
+/// coordinator (another session, or the engine) rather than typed by the user.
+///
+/// Claude Code tags such a turn's `user` record with `origin.kind == "peer"`;
+/// the user's own turns say `human`, and task notifications say
+/// `task-notification`. Only the coordinator's own transcript counts: a
+/// subagent's inbound messages are its own. Releases that predate the tag leave
+/// no origin, so their deliveries cannot be told from typed turns.
+fn is_inbound_turn(value: &Value) -> bool {
+    value.get("type").and_then(Value::as_str) == Some("user")
+        && value.get("isSidechain").and_then(Value::as_bool) != Some(true)
+        && value
+            .get("origin")
+            .and_then(|origin| origin.get("kind"))
+            .and_then(Value::as_str)
+            == Some("peer")
 }
 
 impl SessionTranscriptAccumulator {
@@ -855,6 +967,28 @@ impl SessionTranscriptAccumulator {
         fallback_ts: i64,
         tracked: &mut TrackedTail,
     ) -> Option<DirtyFact> {
+        if !tracked.is_subagent {
+            let kind = claude_compact_boundary_uuid(value)
+                .map(|uuid| (EventKind::Compaction, uuid))
+                .or_else(|| is_inbound_turn(value).then(|| (EventKind::InboundTurn, uuid_of(value))));
+            if let Some((kind, uuid)) = kind {
+                let key = uuid
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("anon:{file_key}:{value_idx}"));
+                let timestamp_epoch_s = record_timestamp(value)
+                    .or(tracked.last_assistant_ts)
+                    .unwrap_or(fallback_ts);
+                self.events.insert(
+                    key.clone(),
+                    EventRecord {
+                        kind,
+                        timestamp_epoch_s,
+                        model: tracked.last_model.clone(),
+                    },
+                );
+                return Some(DirtyFact::Event(key));
+            }
+        }
         match decode_claude_record(value) {
             Some(ClaudeRecord::Assistant {
                 message_id,
@@ -863,6 +997,12 @@ impl SessionTranscriptAccumulator {
                 usage,
             }) => {
                 let timestamp_epoch_s = timestamp.unwrap_or(fallback_ts);
+                let call = match claude_main_call(value) {
+                    Some(_) if tracked.is_subagent => CallObservation::NotACall,
+                    Some(call) if call.has_usage() => CallObservation::Observed(call.context_tokens()),
+                    Some(_) => CallObservation::Reserved,
+                    None => CallObservation::NotACall,
+                };
                 let existing = self
                     .messages
                     .entry(message_id.clone())
@@ -870,7 +1010,9 @@ impl SessionTranscriptAccumulator {
                         timestamp_epoch_s,
                         model: None,
                         usage: None,
+                        call: CallObservation::NotACall,
                     });
+                existing.call.merge(call);
                 existing.timestamp_epoch_s = existing.timestamp_epoch_s.min(timestamp_epoch_s);
                 merge_claude_chunk(&mut existing.usage, usage);
                 if let Some(model) = model {
@@ -905,6 +1047,20 @@ impl SessionTranscriptAccumulator {
     }
 }
 
+fn uuid_of(value: &Value) -> Option<&str> {
+    value
+        .get("uuid")
+        .and_then(Value::as_str)
+        .filter(|uuid| !uuid.is_empty())
+}
+
+fn record_timestamp(value: &Value) -> Option<i64> {
+    value
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .and_then(boss_engine_utils::iso8601::parse_iso8601_lenient)
+}
+
 /// An unmeasured stand-in slice for a session whose read produced no usage.
 fn unmeasured_slice(input: &SnapshotInput<'_>, reason: String) -> CoordinatorUsageSlice {
     CoordinatorUsageSlice::builder()
@@ -934,6 +1090,16 @@ fn message_fact_slice(input: &SnapshotInput<'_>, msg: &MessageUsageRecord) -> Co
                 .unwrap_or_else(|| "Coordinator transcript contains no token usage records".to_owned()),
         )
     };
+    // A record that is not a call of the coordinator's own context (a
+    // subagent's, a sidechain's, a synthesized one) has no prompt of its own and
+    // leaves the peak alone: zero is neutral under `max`. A call whose prompt
+    // size the transcript does not give makes the peak unknown instead, never
+    // zero, exactly as it does for a worker run.
+    let (peak_context_tokens, context_unknown) = match msg.call {
+        CallObservation::NotACall => (Some(0), false),
+        CallObservation::Observed(Some(tokens)) => (Some(tokens), false),
+        CallObservation::Observed(None) | CallObservation::Reserved => (None, true),
+    };
     CoordinatorUsageSlice::builder()
         .session_id(input.session_id)
         .maybe_spawn_token(input.spawn_token.map(str::to_owned))
@@ -957,6 +1123,13 @@ fn message_fact_slice(input: &SnapshotInput<'_>, msg: &MessageUsageRecord) -> Co
         .maybe_cache_read_tokens(usage.map(|u| u.cache_read_tokens))
         .rounds(1)
         .maybe_usage_unavailable(slice_unavailable)
+        .maybe_peak_context_tokens(peak_context_tokens)
+        .context_unknown(context_unknown)
+        // A message is an observation of a call, so it measures zero
+        // compactions and zero inbound turns; the events themselves are
+        // separate facts. Zero is a measured figure, not a missing one.
+        .compactions(0)
+        .inbound_turns(0)
         .build()
 }
 
@@ -978,12 +1151,34 @@ fn duration_fact_slice(input: &SnapshotInput<'_>, dur: &DurationRecord) -> Coord
         .build()
 }
 
+/// A compaction or an inbound turn, counted in the hour it happened. It carries
+/// no tokens and no rounds: it adds one to its own counter and nothing else.
+fn event_fact_slice(input: &SnapshotInput<'_>, event: &EventRecord) -> CoordinatorUsageSlice {
+    let (compactions, inbound_turns) = match event.kind {
+        EventKind::Compaction => (1, 0),
+        EventKind::InboundTurn => (0, 1),
+    };
+    CoordinatorUsageSlice::builder()
+        .session_id(input.session_id)
+        .maybe_spawn_token(input.spawn_token.map(str::to_owned))
+        .source(CLAUDE_TRANSCRIPT_SOURCE)
+        .driver(DRIVER_SLUG_CLAUDE)
+        .maybe_launched_model(input.launched_model.map(str::to_owned))
+        .status(input.status)
+        .bucket_start_epoch_s(hour_bucket(event.timestamp_epoch_s))
+        .first_event_at(event.timestamp_epoch_s)
+        .last_event_at(event.timestamp_epoch_s)
+        .maybe_model(event.model.clone())
+        .compactions(compactions)
+        .inbound_turns(inbound_turns)
+        .build()
+}
+
 fn build_snapshot(
     input: SnapshotInput<'_>,
     acc: &SessionTranscriptAccumulator,
     facts_complete: bool,
-    dirty_messages: &HashSet<String>,
-    dirty_durations: &HashSet<String>,
+    dirty: &DirtyFacts,
 ) -> CoordinatorSessionSnapshot {
     let mut facts = BTreeMap::new();
     if facts_complete {
@@ -993,20 +1188,28 @@ fn build_snapshot(
         for (key, duration) in &acc.durations {
             facts.insert(format!("duration:{key}"), duration_fact_slice(&input, duration));
         }
+        for (key, event) in &acc.events {
+            facts.insert(format!("event:{key}"), event_fact_slice(&input, event));
+        }
     } else {
-        for key in dirty_messages {
+        for key in &dirty.messages {
             if let Some(message) = acc.messages.get(key) {
                 facts.insert(format!("message:{key}"), message_fact_slice(&input, message));
             }
         }
-        for key in dirty_durations {
+        for key in &dirty.durations {
             if let Some(duration) = acc.durations.get(key) {
                 facts.insert(format!("duration:{key}"), duration_fact_slice(&input, duration));
             }
         }
+        for key in &dirty.events {
+            if let Some(event) = acc.events.get(key) {
+                facts.insert(format!("event:{key}"), event_fact_slice(&input, event));
+            }
+        }
     }
 
-    let slices = if acc.messages.is_empty() && acc.durations.is_empty() {
+    let slices = if acc.messages.is_empty() && acc.durations.is_empty() && acc.events.is_empty() {
         let reason = input
             .gap
             .map(str::to_owned)
@@ -1024,6 +1227,7 @@ fn build_snapshot(
         .slices(slices)
         .full_replacement(false)
         .maybe_capture_gap(input.gap.map(str::to_owned))
+        .maybe_experiment_arms(input.experiment_arms.clone())
         .facts(facts)
         .facts_complete(facts_complete)
         .build()
@@ -1545,6 +1749,10 @@ mod tests {
         assert_eq!(records.runs[0].output_tokens, Some(80));
     }
 }
+
+#[cfg(test)]
+#[path = "coordinator_usage_context_tests.rs"]
+mod context_tests;
 
 #[cfg(test)]
 mod persistence_regressions {

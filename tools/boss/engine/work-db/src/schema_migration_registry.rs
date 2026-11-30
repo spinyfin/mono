@@ -304,6 +304,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: coordinator_usage::migrate_capture_state,
         },
         Migration {
+            id: coordinator_usage::CONTEXT_EVENTS_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: coordinator_usage::migrate_context_events,
+        },
+        Migration {
             id: "20261127_2215_coordinator_usage_facts".into(),
             legacy_version: None,
             apply: coordinator_usage::migrate_facts,

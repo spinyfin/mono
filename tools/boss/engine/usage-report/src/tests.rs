@@ -2148,3 +2148,6 @@ fn overlapping_execution_caveat_marks_live_implementation_overlaps_only() {
 
 #[path = "dimension_tests.rs"]
 mod dimensions;
+
+#[path = "coordinator_context_tests.rs"]
+mod coordinator_context;

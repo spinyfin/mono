@@ -531,6 +531,33 @@ enum TokenUsageFormatter {
         return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
     }
 
+    /// A peak prompt size: a token count, or `Unknown` when not every call's
+    /// size was recorded (the unseen call could be the largest). Never zero.
+    static func peakContext(_ value: Int64?) -> String {
+        value.map { "\(grouped($0)) tokens" } ?? "Unknown"
+    }
+
+    /// A compaction or inbound-turn count; `Not recorded` is never shown as zero.
+    static func contextCount(_ value: Int64?) -> String {
+        value.map { grouped($0) } ?? "Not recorded"
+    }
+
+    /// The coordinator experiment arms in force, as the `experiment_arm`
+    /// dimension encodes them.
+    static func coordinatorArms(_ encoded: String?) -> String {
+        switch encoded {
+        case nil: return "Not recorded"
+        case "{}": return "No coordinator experiments"
+        case let arms?: return arms
+        }
+    }
+
+    /// One line per UTC day of a coordinator session's context shape.
+    static func coordinatorDayLine(_ day: CoordinatorDayUsage) -> String {
+        "\(utcDateString(epochS: day.dayStartEpochS)) · peak \(peakContext(day.peakContextTokens)) · "
+            + "compactions \(contextCount(day.compactions)) · inbound turns \(contextCount(day.inboundTurns))"
+    }
+
     /// Format a UTC epoch second as `YYYY-MM-DD` for the capture-boundary banner.
     static func utcDateString(epochS: Int64) -> String {
         let formatter = DateFormatter()

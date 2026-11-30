@@ -282,6 +282,7 @@ fn map_usage_run_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
         first_call_cache_write_tokens: row.get(29)?,
         peak_context_tokens: row.get(30)?,
         compactions: row.get(31)?,
+        inbound_turns: None,
         tool_calls_json: row.get(35)?,
         experiment_arms: row.get(32)?,
         review_member_role: row.get(33)?,

@@ -647,6 +647,11 @@ pub struct RunUsageRow {
     /// records none, which is not a recorded zero.
     #[serde(default)]
     pub compactions: Option<i64>,
+    /// Turns an inbound message started (another session or an engine
+    /// delivery) rather than the user. Coordinator slices only; `None`
+    /// everywhere else, and for slices captured before the count existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbound_turns: Option<i64>,
     /// `work_runs.model` verbatim, `<synthetic>` included.
     pub model_observed: Option<String>,
     pub rounds: Option<i64>,
@@ -713,6 +718,44 @@ pub struct ExecutionUsageNode {
     /// recorded; `Some("{}")` means recorded with no experiment running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub experiment_arms: Option<String>,
+    /// A coordinator session's context shape per UTC day, oldest first. Empty
+    /// for every other execution.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub coordinator_days: Vec<CoordinatorDayUsage>,
+}
+
+/// The context shape of one coordinator session on one UTC day, reduced from
+/// that day's hourly slices with the same definitions worker runs use: the
+/// peak is the largest prompt any call sent and is `None` as soon as one call's
+/// prompt size is unknown; compactions and inbound-message turns are sums and
+/// are `None` when any slice predates the count. `None` is never zero.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CoordinatorDayUsage {
+    /// Midnight UTC of the day, in epoch seconds.
+    pub day_start_epoch_s: i64,
+    pub peak_context_tokens: Option<i64>,
+    pub compactions: Option<i64>,
+    pub inbound_turns: Option<i64>,
+    /// The coordinator experiment arms in force for the session, in the same
+    /// encoding as the `experiment_arm` dimension. `None` when the session was
+    /// first captured before arms were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experiment_arms: Option<String>,
+}
+
+/// The context shape of a set of coordinator slices: the largest peak, and the
+/// total compactions and inbound-message turns. Each figure is `None` when it
+/// is not known for every slice that should carry it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoordinatorContextSummary {
+    pub peak_context_tokens: Option<i64>,
+    pub compactions: Option<i64>,
+    pub inbound_turns: Option<i64>,
+    /// Distinct coordinator sessions the figures cover.
+    #[serde(default)]
+    pub sessions: u32,
 }
 
 /// One task with its own executions and, on a chain root, its revisions.
@@ -813,6 +856,10 @@ pub struct UsageGroup {
     /// Coordinator row without summing executions themselves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinator_measurement: Option<CostMeasurement>,
+    /// Peak context, compactions and inbound-message turns over the same
+    /// coordinator runs as `coordinator_measurement`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_context: Option<CoordinatorContextSummary>,
 }
 
 /// One observed value of a dimension and how many runs carry it.
@@ -943,6 +990,10 @@ pub struct TokenUsageRowsReport {
     /// Coordinator row without summing executions themselves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinator_measurement: Option<CostMeasurement>,
+    /// Peak context, compactions and inbound-message turns over the same
+    /// coordinator runs as `coordinator_measurement`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_context: Option<CoordinatorContextSummary>,
 }
 
 // ── Bucketed usage series (`GetTokenUsageSeries`) ─────────────────────────

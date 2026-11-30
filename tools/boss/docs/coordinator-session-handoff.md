@@ -168,3 +168,7 @@ Inbox delivery also records `coordinator_inbox_delivery_stage` for registration 
 ### Manual verification targets
 
 `coordinator_inbox_live_test` and `coordinator_inbox_real_model_test` are `manual` targets, excluded from the wildcard suite. `hermetic_test_wrapper.sh` intentionally strips `ANTHROPIC_API_KEY`, so `coordinator_inbox_real_model_test` is also tagged `requires-credentials` and excluded from worker pre-push affected-test gates, while the credential-free `coordinator_inbox_live_test` remains selectable when affected.
+
+## What coordinator usage shows about resets and compaction
+
+The coordinator's transcript is also read for usage (see [Coordinator sessions](run-token-usage.md#coordinator-sessions)). Besides tokens, each session-day records the peak context, the compactions and the number of turns an inbound message started, plus the coordinator experiment arms the session started under. A handoff is read the same way a compaction is: the figures say how often a session grew large enough to need one and how much of its traffic was other sessions rather than the operator. Arms are fixed when a session is first captured, so a session that survives a flag change stays labelled with the arm it started under, and the first session after a reset takes the arms in force then.

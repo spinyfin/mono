@@ -1,0 +1,15 @@
+{"type":"user","uuid":"human-1","timestamp":"2026-11-25T10:00:00Z","origin":{"kind":"human"},"message":{"role":"user","content":"what is blocked?"}}
+{"type":"assistant","uuid":"a-1","timestamp":"2026-11-25T10:00:05Z","message":{"id":"msg_a","model":"claude-opus-5-5","usage":{"input_tokens":6,"output_tokens":4,"cache_creation_input_tokens":19800,"cache_read_input_tokens":0}}}
+{"type":"assistant","uuid":"a-2","timestamp":"2026-11-25T10:00:09Z","message":{"id":"msg_a","model":"claude-opus-5-5","usage":{"input_tokens":6,"output_tokens":120,"cache_creation_input_tokens":19800,"cache_read_input_tokens":0}}}
+{"type":"assistant","isSidechain":true,"uuid":"side-1","timestamp":"2026-11-25T10:00:12Z","message":{"id":"msg_sidechain","model":"claude-opus-5-5","usage":{"input_tokens":1,"output_tokens":10,"cache_creation_input_tokens":100,"cache_read_input_tokens":900000}}}
+{"type":"user","uuid":"peer-1","timestamp":"2026-11-25T10:20:00Z","origin":{"kind":"peer","from":"worker-session"},"message":{"role":"user","content":"[message from worker-session] task finished"}}
+{"type":"assistant","uuid":"a-3","timestamp":"2026-11-25T10:20:04Z","message":{"id":"msg_b","model":"claude-opus-5-5","usage":{"input_tokens":1,"output_tokens":60,"cache_creation_input_tokens":4000,"cache_read_input_tokens":19800}}}
+{"type":"user","uuid":"peer-1","timestamp":"2026-11-25T10:20:00Z","origin":{"kind":"peer","from":"worker-session"},"message":{"role":"user","content":"[message from worker-session] task finished"}}
+{"type":"user","uuid":"notify-1","timestamp":"2026-11-25T10:30:00Z","origin":{"kind":"task-notification"},"message":{"role":"user","content":"background task completed"}}
+{"type":"user","uuid":"peer-2","timestamp":"2026-11-25T11:05:00Z","origin":{"kind":"peer","from":"engine"},"message":{"role":"user","content":"[message from engine] review ready"}}
+{"type":"assistant","uuid":"a-4","timestamp":"2026-11-25T11:10:00Z","message":{"id":"msg_c","model":"claude-opus-5-5","usage":{"input_tokens":1,"output_tokens":300,"cache_creation_input_tokens":150000,"cache_read_input_tokens":23800}}}
+{"type":"system","subtype":"compact_boundary","content":"Conversation compacted","isSidechain":false,"uuid":"boundary-1","timestamp":"2026-11-25T11:15:00Z","compactMetadata":{"trigger":"auto","preTokens":173801}}
+{"type":"user","isCompactSummary":true,"uuid":"summary-1","timestamp":"2026-11-25T11:15:01Z","message":{"role":"user","content":"This session is being continued from a previous conversation."}}
+{"type":"assistant","uuid":"a-5","timestamp":"2026-11-25T11:20:00Z","message":{"id":"msg_d","model":"claude-opus-5-5","usage":{"input_tokens":2,"output_tokens":90,"cache_creation_input_tokens":9000,"cache_read_input_tokens":0}}}
+{"type":"system","subtype":"compact_boundary","content":"Conversation compacted","isSidechain":false,"uuid":"boundary-1","timestamp":"2026-11-25T11:15:00Z","compactMetadata":{"trigger":"auto","preTokens":173801}}
+{"type":"system","subtype":"compact_boundary","content":"Conversation compacted","isSidechain":false,"uuid":"boundary-2","timestamp":"2026-11-25T11:40:00Z","compactMetadata":{"trigger":"manual","preTokens":10001}}

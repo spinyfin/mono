@@ -48,10 +48,16 @@ impl ServerState {
         if live_record.is_none() && !working_directory.is_dir() {
             return;
         }
+        // Coordinator experiments are all-or-nothing (no per-session A/B split).
+        let flags = self.feature_flags.clone();
+        let experiment_arms = boss_engine_runtime::coordinator_usage::ExperimentArmsResolver::new(move |_session_id| {
+            Some(flags.resolve_coordinator_experiment_arms().encode())
+        });
         let context = boss_engine_runtime::coordinator_usage::CoordinatorUsageContext::builder()
             .working_directory(working_directory)
             .maybe_live_record(live_record)
             .now_epoch_s(boss_engine_utils::epoch_time::now_epoch_secs())
+            .experiment_arms(experiment_arms)
             .build();
         let outcome = match min_interval {
             Some(interval) => {

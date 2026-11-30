@@ -295,10 +295,35 @@ struct RunUsageRow: Codable, Equatable, Hashable, Sendable, Identifiable {
     var unpriceableCause: String?
     var firstCallContextTokens: Int64? = nil
     var firstCallCacheWriteTokens: Int64? = nil
+    /// Largest prompt any call sent; nil when not every call's size is known.
     var peakContextTokens: Int64? = nil
+    /// Context compactions recorded; nil is "not recorded", never zero.
     var compactions: Int64? = nil
+    /// Coordinator slices only: turns an inbound message started.
+    var inboundTurns: Int64? = nil
 
     var id: String { runId }
+}
+
+/// One coordinator session's context shape on one UTC day.
+struct CoordinatorDayUsage: Codable, Equatable, Hashable, Sendable, Identifiable {
+    var dayStartEpochS: Int64
+    var peakContextTokens: Int64?
+    var compactions: Int64?
+    var inboundTurns: Int64?
+    /// Coordinator experiment arms in force, as the `experiment_arm`
+    /// dimension encodes them; nil when captured before arms were recorded.
+    var experimentArms: String? = nil
+
+    var id: Int64 { dayStartEpochS }
+}
+
+/// Engine-computed context shape over a set of coordinator slices.
+struct CoordinatorContextSummary: Codable, Equatable, Hashable, Sendable {
+    var peakContextTokens: Int64?
+    var compactions: Int64?
+    var inboundTurns: Int64?
+    var sessions: UInt32 = 0
 }
 
 struct ExecutionUsageNode: Codable, Equatable, Hashable, Sendable, Identifiable {
@@ -322,6 +347,8 @@ struct ExecutionUsageNode: Codable, Equatable, Hashable, Sendable, Identifiable 
     var displayLabel: String? = nil
     var calls: CallStats? = nil
     var experimentArms: String? = nil
+    /// A coordinator session's per-day context shape; absent for other executions.
+    var coordinatorDays: [CoordinatorDayUsage]? = nil
 
     var id: String { executionId }
 }
@@ -365,6 +392,7 @@ struct UsageGroup: Codable, Equatable, Hashable, Sendable {
     var taskless: [ExecutionUsageNode]
     var coordinatorMeasurement: CostMeasurement? = nil
     var calls: CallStats = .empty
+    var coordinatorContext: CoordinatorContextSummary? = nil
 }
 
 struct UsageDimensionValue: Codable, Equatable, Hashable, Sendable, Identifiable {
@@ -439,6 +467,7 @@ struct TokenUsageRowsReport: Codable, Equatable, Hashable, Sendable {
     var coordinatorMeasurement: CostMeasurement? = nil
     var observedExperiments: [UsageObservedExperiment] = []
     var overallCalls: CallStats = .empty
+    var coordinatorContext: CoordinatorContextSummary? = nil
 
     static func parse(_ value: Any) -> TokenUsageRowsReport? {
         guard JSONSerialization.isValidJSONObject(value),

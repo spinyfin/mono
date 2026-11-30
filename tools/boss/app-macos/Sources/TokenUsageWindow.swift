@@ -1522,6 +1522,7 @@ struct TokenUsageInspector: View {
                     Text("Sums token usage across Boss coordinator sessions (including coordinator subagents) in this range.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
+                    coordinatorContextBlock
                 case .tasklessHeader, .tasklessKind:
                     Text("Executions with no task row (answer agent, review guide, automation triage). Totals live on each execution so this header does not add token counts.")
                         .font(.callout)
@@ -1592,6 +1593,41 @@ struct TokenUsageInspector: View {
         }
     }
 
+    /// The coordinator's context shape: the engine's peak, compaction and
+    /// inbound-turn figures for this row, and for a session its per-day lines
+    /// with the experiment arms in force.
+    @ViewBuilder
+    private var coordinatorContextBlock: some View {
+        if let context = node.coordinatorContext {
+            Text("Context")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            if let sessions = context.sessions {
+                labeled("Sessions", "\(sessions)")
+            }
+            if context.sessions != nil {
+                labeled("Peak context", TokenUsageFormatter.peakContext(context.peakContextTokens))
+                labeled("Compactions", TokenUsageFormatter.contextCount(context.compactions))
+            }
+            // A run's own peak and compactions are already shown by the run
+            // inspector; only the inbound-turn count is specific to coordinator
+            // slices.
+            labeled("Inbound-message turns", TokenUsageFormatter.contextCount(context.inboundTurns))
+            if !context.days.isEmpty {
+                ForEach(context.days) { day in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(TokenUsageFormatter.coordinatorDayLine(day))
+                            .font(.callout)
+                            .monospacedDigit()
+                        Text("Experiments: \(TokenUsageFormatter.coordinatorArms(day.experimentArms))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+
     @ViewBuilder
     private var executionInspector: some View {
         labeled("Driver", node.driver)
@@ -1613,6 +1649,7 @@ struct TokenUsageInspector: View {
                 dominantCaveat: node.dominantCaveat
             )
         }
+        coordinatorContextBlock
         let caveats = TokenUsageFormatter.uniqueCaveats(node.caveats)
         if !caveats.isEmpty {
             Text("Caveats")
@@ -1636,6 +1673,7 @@ struct TokenUsageInspector: View {
         labeled("Compactions", TokenUsageFormatter.recordedCount(node.compactions).display)
         labeled("First-call context", TokenUsageFormatter.recordedCount(node.firstCallContextTokens).display)
         labeled("First-call cache write", TokenUsageFormatter.recordedCount(node.firstCallCacheWriteTokens).display)
+        coordinatorContextBlock
         labeled("Active time", TokenUsageFormatter.duration(ms: node.agentActiveMs))
         if !node.caveats.isEmpty {
             Text("Caveats")

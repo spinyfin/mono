@@ -1309,6 +1309,10 @@ mod floor_tests {
             super::super::finding_confirmation::MIGRATION_ID,
             Box::new(|c| super::super::finding_confirmation::migrate(c).unwrap()),
         ));
+        steps.push((
+            super::super::coordinator_usage::CONTEXT_EVENTS_MIGRATION_ID,
+            Box::new(|c| super::super::coordinator_usage::migrate_context_events(c).unwrap()),
+        ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {
             apply(&expected);

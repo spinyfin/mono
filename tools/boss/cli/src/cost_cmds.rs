@@ -1078,7 +1078,13 @@ fn usage_tree_rows(
         depth: UsageDepth,
         usd: bool,
     ) {
-        let [rounds, peak, compacted] = node_call_cells(&execution.calls);
+        let [rounds, peak, compacted] = if execution.coordinator_days.is_empty() {
+            node_call_cells(&execution.calls)
+        } else {
+            let [rounds, ..] = node_call_cells(&execution.calls);
+            let [peak, compacted] = coordinator_context_cells(&execution.coordinator_days);
+            [rounds, peak, compacted]
+        };
         let [tools_total, read_search, poll_wait_ci] = node_tool_call_cells(&execution.tool_calls);
         let mut row = vec![
             format!("{indent}{} ({})", execution.kind, execution.spend_class.as_str()),
@@ -1172,8 +1178,32 @@ fn run_call_cells(run: &boss_protocol::RunUsageRow) -> [String; 3] {
     [
         cell(run.rounds, |rounds| rounds.to_string()),
         cell(run.peak_context_tokens, format_tokens),
-        cell(run.compactions, |compactions| compactions.to_string()),
+        match run.inbound_turns {
+            // A coordinator slice also counts the turns an inbound message started.
+            Some(inbound) => format!(
+                "{}, {inbound} inbound",
+                cell(run.compactions, |compactions| compactions.to_string())
+            ),
+            None => cell(run.compactions, |compactions| compactions.to_string()),
+        },
     ]
+}
+
+/// The peak and compactions columns of a coordinator session row, reduced from
+/// its per-day figures: the largest day peak, and the compactions over every
+/// day with the inbound-message turns beside them. A figure unknown for any day
+/// is a dash, never a partial sum.
+fn coordinator_context_cells(days: &[boss_protocol::CoordinatorDayUsage]) -> [String; 2] {
+    let known_sum =
+        |figure: fn(&boss_protocol::CoordinatorDayUsage) -> Option<i64>| days.iter().map(figure).sum::<Option<i64>>();
+    let peak = days
+        .iter()
+        .filter_map(|day| day.peak_context_tokens)
+        .max()
+        .map_or_else(|| NO_FIGURE.to_owned(), |peak| format!("max {}", format_tokens(peak)));
+    let compactions = known_sum(|day| day.compactions).map_or_else(|| NO_FIGURE.to_owned(), |sum| sum.to_string());
+    let inbound = known_sum(|day| day.inbound_turns).map_or_else(|| NO_FIGURE.to_owned(), |sum| sum.to_string());
+    [peak, format!("{compactions}, {inbound} inbound")]
 }
 
 /// The three call columns of a task or execution row: the average rounds per
@@ -2104,6 +2134,41 @@ mod tests {
             ["3", "—", "—"],
             "a peak or compaction count that was not recorded is a dash, never 0"
         );
+    }
+
+    #[test]
+    fn coordinator_rows_show_peak_compactions_and_inbound_turns_and_never_a_partial_sum() {
+        let day = |peak, compactions, inbound| {
+            boss_protocol::CoordinatorDayUsage::builder()
+                .day_start_epoch_s(0)
+                .maybe_peak_context_tokens(peak)
+                .maybe_compactions(compactions)
+                .maybe_inbound_turns(inbound)
+                .build()
+        };
+        assert_eq!(
+            coordinator_context_cells(&[
+                day(Some(90_000), Some(1), Some(4)),
+                day(Some(173_801), Some(2), Some(1))
+            ]),
+            ["max 173,801", "3, 5 inbound"]
+        );
+        assert_eq!(
+            coordinator_context_cells(&[day(None, Some(1), None), day(Some(50_000), None, Some(2))]),
+            ["max 50,000", "—, — inbound"],
+            "a count unknown for any day is a dash, never the sum of the days that know it"
+        );
+        let slice = boss_protocol::RunUsageRow::builder()
+            .run_id("slice")
+            .coverage(boss_protocol::RunCoverage::Measured)
+            .created_at_epoch_s(1)
+            .host_id("local")
+            .input_convention(boss_protocol::InputConvention::Net)
+            .status("completed")
+            .compactions(2)
+            .inbound_turns(5)
+            .build();
+        assert_eq!(run_call_cells(&slice)[2], "2, 5 inbound");
     }
 
     #[test]
