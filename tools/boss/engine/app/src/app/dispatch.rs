@@ -174,6 +174,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::GetPrBody { .. } => Box::pin(pr_status::handle_get_pr_body(ctx, r)),
         r @ FrontendRequest::GetProductDesignDoc { .. } => Box::pin(design_docs::handle_get_product_design_doc(ctx, r)),
         r @ FrontendRequest::GetPrStatus { .. } => Box::pin(pr_status::handle_get_pr_status(ctx, r)),
+        r @ FrontendRequest::GetReviewDrivers => Box::pin(engine_meta::handle_get_review_drivers(ctx, r)),
         r @ FrontendRequest::GetReviewGuideContent { .. } => {
             Box::pin(review_guide::handle_get_review_guide_content(ctx, r))
         }
@@ -374,6 +375,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
             Box::pin(coordinator_handoff::handle_set_coordinator_handoff(ctx, r))
         }
         r @ FrontendRequest::SetProjectDesignDoc { .. } => Box::pin(projects::handle_set_project_design_doc(ctx, r)),
+        r @ FrontendRequest::SetReviewDrivers { .. } => Box::pin(engine_meta::handle_set_review_drivers(ctx, r)),
         r @ FrontendRequest::SetSetting { .. } => Box::pin(engine_meta::handle_set_setting(ctx, r)),
         r @ FrontendRequest::SetTaskDocPointer { .. } => Box::pin(work_items::handle_set_task_doc_pointer(ctx, r)),
         r @ FrontendRequest::Shutdown { .. } => Box::pin(sessions::handle_shutdown(ctx, r)),

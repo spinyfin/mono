@@ -175,12 +175,26 @@ pub fn driver_or_default(driver: Option<&dyn AgentDriver>) -> &dyn AgentDriver {
     driver.unwrap_or(&CLAUDE_FALLBACK)
 }
 
-/// The driver slug that actually governed `execution_id`'s run: the pool's
-/// fixed driver for a review/automation-pool worker (via
+/// The driver slug that actually governed `execution_id`'s run: a review-batch
+/// member's persisted `requested_driver` first (so a Codex or Antigravity leaf
+/// on a `review-N` slot is not relabelled Claude), then the pool's fixed
+/// driver for a review/automation-pool worker (via
 /// [`pool_override_driver_slug`]), else the reviewed row's own
 /// `tasks.driver` → `products.default_driver` → engine-default chain (via
 /// `WorkDb::get_execution_driver_slug`).
 pub fn resolve_execution_driver_slug(work_db: &WorkDb, execution_id: &str) -> Option<String> {
+    match work_db.review_batch_member_for_execution(execution_id) {
+        Ok(Some(member)) => return Some(member.requested_driver),
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(
+                execution_id,
+                error = %format!("{err:#}"),
+                "driver transcript: review-batch member lookup failed; \
+                 falling through to pool override",
+            );
+        }
+    }
     if let Some(slug) = pool_override_driver_slug(work_db, execution_id) {
         return Some(slug);
     }
@@ -287,7 +301,11 @@ mod tests {
     use super::*;
     use crate::test_support::{create_ready_chore_execution, create_test_chore, create_test_product, open_db};
     use crate::transcript_markdown::TranscriptEventKind;
-    use crate::work::WorkItemPatch;
+    use crate::work::{CreateExecutionInput, ReviewBatchCreateInput, ReviewBatchMemberCreateInput, WorkItemPatch};
+    use boss_protocol::{
+        ExecutionKind, ExecutionStatus, ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase,
+        ReviewClassification, ReviewLanguageBucket, ReviewProfile,
+    };
 
     fn assistant_texts(events: &[TranscriptEvent]) -> Vec<String> {
         events
@@ -527,6 +545,72 @@ mod tests {
         assert!(
             driver_for_spawned_execution(&db, &execution.id).is_none(),
             "an unresolvable launch stamp must not fall back to the live Claude driver",
+        );
+    }
+
+    /// A review-batch member's persisted driver beats the review pool's
+    /// Claude override, so an Antigravity (or Codex) leaf on a `review-N`
+    /// slot keeps its real transcript dialect.
+    #[test]
+    fn review_batch_member_requested_driver_wins_over_review_pool_override() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, &product.id, "codex chore");
+        db.update_work_item(
+            &chore.id,
+            WorkItemPatch {
+                driver: Some("codex".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let execution = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(chore.id.clone())
+                    .kind(ExecutionKind::PrReview)
+                    .status(ExecutionStatus::Ready)
+                    .build(),
+            )
+            .unwrap();
+        db.create_review_batch(
+            ReviewBatchCreateInput::builder()
+                .cycle_root_id(chore.id.clone())
+                .base_sha("base-sha")
+                .classification(
+                    ReviewClassification::builder()
+                        .changed_files(vec!["src/lib.rs".to_owned()])
+                        .complexity_flags(vec![])
+                        .has_production_code(true)
+                        .metadata_missing(vec![])
+                        .production_languages(vec![ReviewLanguageBucket::Rust])
+                        .profile(ReviewProfile::Light)
+                        .subsystem_buckets(vec!["src".to_owned()])
+                        .build(),
+                )
+                .phase(ReviewBatchPhase::PreMerge)
+                .pr_number(42)
+                .pr_url("https://github.com/example/repo/pull/42")
+                .target_sha("head-sha")
+                .build(),
+            &[ReviewBatchMemberCreateInput::builder()
+                .attempt(1)
+                .provider_effort("medium")
+                .requested_driver("agy")
+                .resolved_model("gemini-4-neon")
+                .role(ReviewBatchMemberRole::AgyReviewer)
+                .status(ReviewBatchMemberStatus::Pending)
+                .execution_id(execution.id.clone())
+                .build()],
+        )
+        .unwrap();
+        db.start_execution_run(&execution.id, "review-1", "mono", "lease-1", "ws-1", "/tmp/ws-1")
+            .unwrap();
+
+        assert_eq!(
+            resolve_execution_driver_slug(&db, &execution.id).as_deref(),
+            Some("agy"),
+            "a batch leaf's requested_driver must beat the review-pool Claude override",
         );
     }
 

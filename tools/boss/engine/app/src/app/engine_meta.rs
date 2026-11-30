@@ -7,7 +7,8 @@
 
 use super::*;
 
-use boss_protocol::{DriverTrafficSplit, PauseReason};
+use boss_protocol::{DriverTrafficSplit, PauseReason, ReviewDrivers};
+use boss_work_db::eligible_review_drivers;
 
 pub(super) async fn handle_workspace_pool_summary(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
@@ -783,6 +784,72 @@ pub(super) async fn handle_codex_sol_percentage(ctx: Dispatch, req: FrontendRequ
             FrontendEvent::CodexSolPercentage { percentage },
         ),
         Err(err) => send_work_error(&ctx.sink, &ctx.request_id, &err),
+    }
+}
+
+pub(super) async fn handle_get_review_drivers(ctx: Dispatch, req: FrontendRequest) {
+    let Dispatch {
+        work_db,
+        sink,
+        request_id,
+        ..
+    } = ctx;
+    let FrontendRequest::GetReviewDrivers = req else {
+        unreachable!()
+    };
+    match work_db.get_review_drivers() {
+        Ok(current) => send_response(
+            &sink,
+            &request_id,
+            FrontendEvent::ReviewDriversResult {
+                current,
+                eligible: eligible_review_drivers(),
+            },
+        ),
+        Err(err) => send_work_error(&sink, &request_id, err),
+    }
+}
+
+pub(super) async fn handle_set_review_drivers(ctx: Dispatch, req: FrontendRequest) {
+    let FrontendRequest::SetReviewDrivers { drivers } = req else {
+        unreachable!()
+    };
+    let result = ctx.work_db.set_review_drivers(drivers.clone());
+    reply_review_drivers(ctx, drivers, result).await;
+}
+
+fn log_review_drivers(pair: &ReviewDrivers, err: Option<&dyn std::fmt::Display>) {
+    if let Some(err) = err {
+        tracing::warn!(first = %pair.drivers[0], second = %pair.drivers[1], %err, "review_drivers: rejected");
+    } else {
+        tracing::info!(first = %pair.drivers[0], second = %pair.drivers[1], "review_drivers: updated");
+    }
+}
+
+async fn reply_review_drivers(ctx: Dispatch, proposed: ReviewDrivers, result: anyhow::Result<ReviewDrivers>) {
+    let Dispatch {
+        server_state,
+        sink,
+        request_id,
+        ..
+    } = ctx;
+    match result {
+        Ok(current) => {
+            log_review_drivers(&current, None);
+            let event = FrontendEvent::ReviewDriversResult {
+                current: current.clone(),
+                eligible: eligible_review_drivers(),
+            };
+            send_response(&sink, &request_id, event.clone());
+            server_state
+                .topic_broker
+                .publish(boss_protocol::TOPIC_REVIEW_DRIVERS, FrontendEventEnvelope::push(event))
+                .await;
+        }
+        Err(err) => {
+            log_review_drivers(&proposed, Some(&err));
+            send_work_error(&sink, &request_id, err);
+        }
     }
 }
 

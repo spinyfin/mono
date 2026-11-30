@@ -911,6 +911,10 @@ pub enum FrontendRequest {
         refresh: bool,
     },
 
+    /// Query the current pre-merge reviewer pair without changing it. Replies
+    /// with [`FrontendEvent::ReviewDriversResult`].
+    GetReviewDrivers,
+
     /// One immutable review-guide version's full Markdown content, by id.
     /// Fetched only when a viewer actually opens the guide — board/task
     /// detail replies use [`Self::GetReviewGuideSummary`] alone. Replies with [`FrontendEvent::ReviewGuideContent`] (`content: None` when the version id is unknown).
@@ -2612,6 +2616,14 @@ pub enum FrontendRequest {
     SetProjectDesignDoc {
         #[serde(flatten)]
         input: SetProjectDesignDocInput,
+    },
+
+    /// Persist the two-driver pre-merge reviewer pair. Both slots must be
+    /// distinct registered review-capable drivers. Newly dispatched batches
+    /// use the stored pair; batches already collecting keep their persisted
+    /// members. Replies with [`FrontendEvent::ReviewDriversResult`].
+    SetReviewDrivers {
+        drivers: ReviewDrivers,
     },
 
     /// Set one per-installation setting. The engine persists to

@@ -21,6 +21,9 @@ pub const TOPIC_ENGINE_HEALTH: &str = "engine.health";
 /// recorded exhaustion, a probe hold, or a reset).
 pub const TOPIC_DRIVER_TRAFFIC_SPLIT: &str = "driver.traffic_split";
 
+/// Configured pre-merge reviewer pair published after a successful `SetReviewDrivers`.
+pub const TOPIC_REVIEW_DRIVERS: &str = "review.drivers";
+
 /// Global topic carrying coordinator-chat conversation pushes
 /// ([`crate::TopicEventPayload::CoordinatorChat`]). One generation at a time:
 /// item, streaming delta, or connection-state change, including a failed start.
