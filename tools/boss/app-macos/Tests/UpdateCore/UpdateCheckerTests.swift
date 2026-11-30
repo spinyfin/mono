@@ -699,6 +699,76 @@ final class UpdateCheckerTests: XCTestCase {
         XCTAssertNil(recorder.all[2].value(forHTTPHeaderField: "If-None-Match"))
     }
 
+    func testPaginatedMaximumMatchesFullFeedDespiteEarlierQualifyingRelease() async {
+        for earlierPatch in [27, 29] {
+            var feed = (1...19).map { release(tag: "checkleft-v0.1.0-alpha.\($0)") }
+            feed.append(release(tag: "boss-v1.0.\(earlierPatch)"))
+            feed.append(release(tag: "boss-v1.0.30"))
+            let pages = paginatedJSONPages(from: feed, pageSize: UpdateChecker.pageSize)
+            let recorder = RequestRecorder()
+            let fetcher = HTTPFetcher { request in
+                recorder.record(request)
+                let page = Self.queryInt(request, name: "page") ?? 1
+                return (pages[page - 1], self.response200())
+            }
+            let checker = UpdateChecker(
+                currentVersionString: "1.0.28", fullVersionString: "1.0.28", fetcher: fetcher)
+            let full = makeChecker(current: "1.0.28", releases: feed)
+            let expected = await full.checkForUpdates()
+            let actual = await checker.checkForUpdates()
+            XCTAssertEqual(actual, expected)
+            guard case .available(let update) = actual else { return XCTFail("got \(actual)") }
+            XCTAssertEqual(update.tagName, "boss-v1.0.30")
+            XCTAssertEqual(recorder.all.count, 2)
+        }
+    }
+
+    func testPageOne304RefetchesLaterPageWhenAssetBecomesAvailable() async {
+        let firstPage = jsonData((1...20).map { release(tag: "repobin-v0.1.0-alpha.\($0)") })
+        let assetless = jsonData([releaseWithoutAsset(tag: "boss-v1.0.30")])
+        let downloadable = jsonData([release(tag: "boss-v1.0.30")])
+        let calls = Counter()
+        let recorder = RequestRecorder()
+        let fetcher = HTTPFetcher { request in
+            recorder.record(request)
+            switch calls.next() {
+            case 1: return (firstPage, self.response200(headers: ["ETag": "page-one"]))
+            case 2: return (assetless, self.response200())
+            case 3: return (Data(), self.makeHTTPResponse(statusCode: 304))
+            default: return (downloadable, self.response200())
+            }
+        }
+        let checker = UpdateChecker(
+            currentVersionString: "1.0.28", fullVersionString: "1.0.28", fetcher: fetcher)
+        let first = await checker.checkForUpdates()
+        XCTAssertEqual(first, .upToDate)
+        let second = await checker.checkForUpdates()
+        guard case .available(let update) = second else { return XCTFail("got \(second)") }
+        XCTAssertEqual(update.tagName, "boss-v1.0.30")
+        XCTAssertEqual(recorder.all.count, 4)
+        XCTAssertEqual(recorder.all[2].value(forHTTPHeaderField: "If-None-Match"), "page-one")
+        XCTAssertEqual(recorder.all[3].url?.query, "per_page=20&page=2")
+        XCTAssertNil(recorder.all[3].value(forHTTPHeaderField: "If-None-Match"))
+    }
+
+    func testMaximumSelectedAcrossAllPagesAtCap() async {
+        let pages = (1...UpdateChecker.maxPages).map { page in
+            jsonData((1...UpdateChecker.pageSize).map { _ in release(tag: "boss-v1.0.\(28 + page)") })
+        }
+        let recorder = RequestRecorder()
+        let fetcher = HTTPFetcher { request in
+            recorder.record(request)
+            let page = Self.queryInt(request, name: "page") ?? 1
+            return (pages[page - 1], self.response200())
+        }
+        let checker = UpdateChecker(
+            currentVersionString: "1.0.28", fullVersionString: "1.0.28", fetcher: fetcher)
+        let result = await checker.checkForUpdates()
+        guard case .available(let update) = result else { return XCTFail("got \(result)") }
+        XCTAssertEqual(update.version.patch, 28 + UpdateChecker.maxPages)
+        XCTAssertEqual(recorder.all.count, UpdateChecker.maxPages)
+    }
+
     /// If `maxPages` full pages contain no qualifying Boss release, discovery is
     /// incomplete and must surface `.networkError` rather than falsely claiming `.upToDate`.
     func testIncompleteDiscoveryAfterMaxPagesReturnsNetworkErrorNotUpToDate() async {
@@ -810,8 +880,9 @@ extension UpdateCheckerTests {
         var headersMut: [String: String] = [:]
         if let etag { headersMut["ETag"] = etag }
         let headers = headersMut
-        let fetcher = HTTPFetcher { _ in
-            (data, self.response200(headers: headers))
+        let fetcher = HTTPFetcher { request in
+            let page = Self.queryInt(request, name: "page") ?? 1
+            return (page == 1 ? data : Data("[]".utf8), self.response200(headers: headers))
         }
         return UpdateChecker(
             currentVersionString: current,

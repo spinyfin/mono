@@ -161,22 +161,19 @@ actor UpdateChecker {
     private let userAgentVersion: String
 
     private var storedETag: String?
-    private var lastResult: UpdateCheckResult = .upToDate
+    private var cachedPage1: [GitHubRelease]?
 
+    /// Entries per response: ~140 KB rather than ~680 KB for 100 full release bodies.
+    /// Smaller payloads avoid cold GitHub cache responses approaching gateway timeouts.
     static let pageSize = 20
 
-    /// Maximum number of `pageSize`-entry pages to scan when no qualifying `boss-v*`
-    /// release appears on earlier pages (5 × 20 = 100 entries, matching the former
-    /// single-request window while keeping each individual response small).
+    /// Upper bound on pages scanned for the maximum qualifying `boss-v*` version.
+    /// Five pages span 100 entries, including interleaved checkleft/repobin releases.
     static let maxPages = 5
 
-    /// The page must hold every `boss-v*` release between the running version and the
-    /// newest one (the changelog lists them all), and the feed also carries other tools'
-    /// releases (about 87 of the last 100 were Boss). A user further behind than the page
-    /// reaches gets a truncated changelog, but still the newest release.
-    /// 100 full release bodies is ~680 KB and took 10–16 s to build on a cold GitHub
-    /// cache, right at the API gateway timeout; 20 is ~140 KB. `releases/latest` can't
-    /// be used because it returns the newest release of *any* tool in the repo.
+    /// The feed carries releases for multiple tools, so `releases/latest` cannot select
+    /// the newest Boss version. Changelogs include versions within the scanned window;
+    /// users further behind that window receive a truncated changelog.
     static let releasesURL = URL(
         string: "https://api.github.com/repos/spinyfin/mono/releases?per_page=\(pageSize)"
     )!
@@ -198,7 +195,9 @@ actor UpdateChecker {
     /// `3 × 15 + 1 + 2 = 48` s before surfacing `.networkError`. Fifteen seconds is
     /// generous for a ~140 KB `per_page=20` payload (warm responses complete in
     /// 0.5–1.6 s) while bounding manual-check wait time compared to the default 60 s
-    /// URLRequest timeout.
+    /// URLRequest timeout. Across `maxPages = 5` sequential pages, the request and
+    /// backoff budgets total at most `5 × 48 = 240` s per check (excluding local
+    /// decoding and scheduling), if earlier pages succeed on their final attempt.
     private let retryBackoff: [TimeInterval]
     private static let requestTimeout: TimeInterval = 15
 
@@ -244,7 +243,6 @@ actor UpdateChecker {
             "update check: current=\(self.currentVersion.description, privacy: .public) url=\(Self.releasesURL.absoluteString, privacy: .public) conditionalRequest=\(usingETag, privacy: .public)"
         )
 
-        var page1ETag: String?
         var accumulatedReleases: [GitHubRelease] = []
 
         for page in 1...Self.maxPages {
@@ -258,13 +256,10 @@ actor UpdateChecker {
                 return result
             }
 
+            let pageReleases: [GitHubRelease]
             switch response.statusCode {
             case 200:
-                if page == 1 {
-                    page1ETag = response.value(forHTTPHeaderField: "ETag")
-                }
                 checkerLog.info("update check: HTTP 200 (page \(page, privacy: .public)) — parsing release feed")
-                let pageReleases: [GitHubRelease]
                 do {
                     let decoder = JSONDecoder()
                     decoder.dateDecodingStrategy = .iso8601
@@ -277,35 +272,17 @@ actor UpdateChecker {
                 checkerLog.info(
                     "update check: parsed \(pageReleases.count, privacy: .public) releases from page \(page, privacy: .public)"
                 )
-                accumulatedReleases.append(contentsOf: pageReleases)
-
-                if let result = evaluateReleases(accumulatedReleases) {
-                    if case .networkError = result {
-                        return result
-                    }
-                    if let etag = page1ETag {
-                        storedETag = etag
-                    }
-                    lastResult = result
-                    return result
+                if page == 1 {
+                    cachedPage1 = pageReleases
+                    storedETag = response.value(forHTTPHeaderField: "ETag")
                 }
-
-                if pageReleases.count < Self.pageSize {
-                    checkerLog.info("update check: no qualifying boss-v* release found (end of feed) — up-to-date")
-                    if let etag = page1ETag {
-                        storedETag = etag
-                    }
-                    lastResult = .upToDate
-                    return .upToDate
-                }
-
-                checkerLog.info(
-                    "update check: no qualifying boss-v* release on page \(page, privacy: .public)/\(Self.maxPages, privacy: .public) — fetching next page"
-                )
 
             case 304 where page == 1:
-                checkerLog.info("update check: HTTP 304 (cache hit, feed unchanged since last check)")
-                return lastResult
+                guard let cachedPage1 else {
+                    return .networkError("HTTP 304 without cached releases")
+                }
+                checkerLog.info("update check: HTTP 304 — reusing page 1; later pages require revalidation")
+                pageReleases = cachedPage1
 
             case 403, 429:
                 let retryAfter = parseRateLimitReset(from: response)
@@ -320,8 +297,18 @@ actor UpdateChecker {
                 )
                 return .networkError("HTTP \(response.statusCode)")
             }
+
+            accumulatedReleases.append(contentsOf: pageReleases)
+            if pageReleases.count < Self.pageSize {
+                return evaluateReleases(accumulatedReleases) ?? .upToDate
+            }
+            // Publish date ordering cannot establish the maximum version on an earlier page.
+            checkerLog.info("update check: scanned full page \(page, privacy: .public)/\(Self.maxPages, privacy: .public)")
         }
 
+        if let result = evaluateReleases(accumulatedReleases) {
+            return result
+        }
         let scannedCount = Self.maxPages * Self.pageSize
         checkerLog.error(
             "update check: no qualifying boss-v* release found in first \(scannedCount, privacy: .public) releases (discovery incomplete)"
