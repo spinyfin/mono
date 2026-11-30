@@ -640,9 +640,9 @@ async fn serve_scoped(
     //    selection then reports `DriverProbeNotRun` loudly instead of
     //    silently matching.
     server_state.execution_coordinator.set_startup_recovery_pending(true);
-    let local_quarantine =
-        boss_engine_runtime::local_worker_quarantine::quarantine_historical_local_workers(&server_state.work_db)
-            .context("establishing historical local worker quarantine before startup recovery")?;
+    let unverified_local_workers =
+        boss_engine_runtime::unverified_local_workers::classify_unverified_local_workers(&server_state.work_db)
+            .context("classifying local workers without a tmux identity before startup recovery")?;
 
     server_state
         .execution_coordinator
@@ -1515,15 +1515,16 @@ async fn serve_scoped(
         }
         report
     };
-    // A cube lease cannot prove a historical app-hosted worker dead.
-    // Only the durable process probe may authorize orphaning these rows.
-    for id in &local_quarantine.protected_execution_ids {
+    // A cube lease cannot prove a worker with no tmux identity dead. A live
+    // recorded process keeps the execution adoptable; one with no live
+    // process is an interrupted spawn of that execution alone.
+    for id in &unverified_local_workers.protected_execution_ids {
         probe_report.verdicts.insert(
             id.clone(),
             boss_engine_runtime::run_reconcile::RunReconcileVerdict::Unknown,
         );
     }
-    for id in &local_quarantine.dead_execution_ids {
+    for id in &unverified_local_workers.interrupted_execution_ids {
         probe_report.verdicts.insert(
             id.clone(),
             boss_engine_runtime::run_reconcile::RunReconcileVerdict::Dead,
@@ -1573,7 +1574,7 @@ async fn serve_scoped(
     //
     // See docs/post-crash-recovery.md for the full flow.
     for (execution_id, verdict) in &probe_report.verdicts {
-        match server_state.work_db.reap_startup_dead_execution(execution_id, verdict) {
+        match unverified_local_workers.reap(&server_state.work_db, execution_id, verdict) {
             Ok(None) => continue,
             Ok(Some(execution)) => {
                 tracing::warn!(
@@ -1628,9 +1629,10 @@ async fn serve_scoped(
 
     post_bind.mark("unspawned_pane_reconcile");
 
-    match server_state.work_db.reconcile_active_dispatch(|execution_id| {
-        skip_dispatch_ids.contains(execution_id) || local_quarantine.scan_failed
-    }) {
+    match server_state
+        .work_db
+        .reconcile_active_dispatch(|execution_id| skip_dispatch_ids.contains(execution_id))
+    {
         Ok(redispatched) if !redispatched.is_empty() => {
             tracing::info!(
                 count = redispatched.len(),

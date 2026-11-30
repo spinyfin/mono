@@ -341,61 +341,6 @@ async fn chore_gated_on_in_review_prerequisite_dropped_on_doing_is_refused() {
 }
 
 #[tokio::test]
-async fn quarantined_drop_restores_block_and_surfaces_explicit_start_error() {
-    let (state, _dir) = test_server_state_with_fakes();
-    let (_, _, task) = seed_ci_fix_behind_in_review_revision(&state);
-    state
-        .work_db
-        .update_work_item(
-            &task.id,
-            WorkItemPatch::builder()
-                .blocked_detail("worker exited before producing a PR")
-                .build(),
-        )
-        .unwrap();
-    let before = task_row(&state, &task.id);
-    let executions_before = state.work_db.list_executions(Some(&task.id)).unwrap();
-    state
-        .work_db
-        .set_metadata(
-            "local_worker_startup_quarantine",
-            &serde_json::json!({"executions": {"historical": task.id}, "scan_error": null}).to_string(),
-        )
-        .unwrap();
-    state.work_db.precheck_dispatch_repo(&task.id).unwrap();
-    let expected = state
-        .work_db
-        .request_execution_with_live_check(
-            boss_protocol::RequestExecutionInput::builder()
-                .work_item_id(&task.id)
-                .build(),
-            |_| false,
-        )
-        .unwrap_err();
-    assert!(format!("{expected:#}").contains("quarantined historical local worker"));
-
-    let sink = make_session_sink();
-    handle_move_work_item_on_board(dispatch(&state, &sink, "quarantined-drop"), drop_on_doing(&task.id)).await;
-    match sole_response(&sink).await {
-        FrontendEvent::WorkItemRefused { code, message, .. } => {
-            assert_eq!(code, boss_protocol::BoardRefusalCode::DispatchRefused);
-            assert!(
-                message.contains(&format!("{expected:#}")),
-                "the refusal must carry the engine's reason, got: {message}"
-            );
-        }
-        other => panic!("expected quarantine refusal, got {other:?}"),
-    }
-    let after = task_row(&state, &task.id);
-    assert_eq!(after.status, before.status);
-    assert_eq!(after.blocked_reason, before.blocked_reason);
-    assert_eq!(after.blocked_detail, before.blocked_detail);
-    let executions_after = state.work_db.list_executions(Some(&task.id)).unwrap();
-    assert_eq!(executions_after.len(), executions_before.len());
-    assert!(executions_after.iter().all(|execution| execution.status.is_terminal()));
-}
-
-#[tokio::test]
 async fn blocked_chore_and_project_task_with_satisfied_prerequisite_dispatch() {
     for (kind, reason) in [("chore", "ci_failure"), ("project_task", "conflict")] {
         let (state, _dir) = test_server_state_with_fakes();

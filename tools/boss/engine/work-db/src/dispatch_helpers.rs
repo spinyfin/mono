@@ -1741,7 +1741,6 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
     actor: &str,
     defer_start_effects: bool,
 ) -> Result<WorkExecution> {
-    super::local_worker_quarantine_store::ensure_work_item_not_quarantined_in(conn, &input.work_item_id)?;
     let RequestExecutionInput {
         work_item_id,
         priority,

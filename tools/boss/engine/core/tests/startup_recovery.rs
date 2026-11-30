@@ -7,7 +7,7 @@ use anyhow::{Result, anyhow};
 use boss_client::wait_for_socket;
 use boss_engine::app::serve;
 use boss_engine::config::{RuntimeConfig, WorkConfig};
-use boss_engine::work::{ClaimPlannerRunInput, PLANNER_RUN_ENGINE_RESTART_SUMMARY, WorkDb};
+use boss_engine::work::{ClaimPlannerRunInput, INTERRUPTED_SPAWN_REASON, PLANNER_RUN_ENGINE_RESTART_SUMMARY, WorkDb};
 use boss_protocol::{
     CreateChoreInput, CreateProductInput, CreateProjectInput, CreateTaskInput, ExecutionKind, ExecutionStatus,
     PLANNER_OUTCOME_PLANNER_FAILED, RequestExecutionInput,
@@ -16,7 +16,7 @@ use boss_protocol::{
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[tokio::test]
-async fn serve_quarantines_historical_local_workers_before_recovery() -> Result<()> {
+async fn serve_fails_unverifiable_local_workers_per_execution_without_holding_dispatch() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let socket_path = temp.path().join("engine.sock");
     let db_path = temp.path().join("state.db");
@@ -61,16 +61,20 @@ async fn serve_quarantines_historical_local_workers_before_recovery() -> Result<
     let bound_socket = socket_path.clone();
     let join = tokio::spawn(async move { serve(cfg, bound_socket, None, None, None, None).await });
     let bound = wait_for_socket(socket_path.to_str().unwrap(), STARTUP_TIMEOUT).await;
-    // The socket binds before post-bind orphan recovery. Wait for the dead
-    // worker's durable outcome rather than aborting startup in that gap.
+    // The socket binds before post-bind orphan recovery. Wait for the
+    // unverifiable workers' durable outcomes rather than aborting startup in
+    // that gap.
     let recovered = async {
         if !bound {
             return Err(anyhow!("engine never bound its isolated frontend socket"));
         }
         let deadline = Instant::now() + STARTUP_TIMEOUT;
-        while db.get_execution(&executions[2].id)?.status != ExecutionStatus::Orphaned {
+        while [&executions[1], &executions[2]].iter().any(|execution| {
+            db.get_execution(&execution.id)
+                .map_or(true, |row| row.status != ExecutionStatus::Orphaned)
+        }) {
             if Instant::now() >= deadline {
-                return Err(anyhow!("startup did not orphan the proven-dead historical worker"));
+                return Err(anyhow!("startup did not orphan the interrupted local spawns"));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -82,24 +86,32 @@ async fn serve_quarantines_historical_local_workers_before_recovery() -> Result<
     let _ = join.await;
     recovered?;
 
-    for execution in &executions[..2] {
-        assert_eq!(db.get_execution(&execution.id)?.status, ExecutionStatus::Running);
-        assert!(db.mark_execution_orphaned(&execution.id, "expired lease").is_err());
-        assert!(
-            db.request_execution(
-                RequestExecutionInput::builder()
-                    .work_item_id(execution.work_item_id.clone())
-                    .build()
-            )
-            .is_err()
-        );
+    // A worker with a live recorded process stays live and adoptable.
+    assert_eq!(db.get_execution(&executions[0].id)?.status, ExecutionStatus::Running);
+    // A missing pid and a dead pid are both interrupted spawns of that
+    // execution alone, with the clear reason recorded.
+    for execution in &executions[1..] {
+        let row = db.get_execution(&execution.id)?;
+        assert_eq!(row.status, ExecutionStatus::Orphaned);
+        assert_eq!(row.last_error.as_deref(), Some(INTERRUPTED_SPAWN_REASON));
+    }
+    // No stored hold, no attention item, and an unrelated task launches
+    // straight away, including a retry of an interrupted task.
+    assert_eq!(db.get_metadata("local_worker_startup_quarantine")?, None);
+    let unrelated = db.create_chore(
+        CreateChoreInput::builder()
+            .product_id(product.id.clone())
+            .name("unrelated")
+            .build(),
+    )?;
+    db.request_execution(RequestExecutionInput::builder().work_item_id(unrelated.id).build())?;
+    for execution in &executions {
         assert!(
             db.list_attention_items_for_work_item(&execution.work_item_id)?
                 .iter()
-                .any(|item| item.kind == "local_worker_startup_quarantine" && item.status == "open")
+                .all(|item| item.kind != "local_worker_startup_quarantine")
         );
     }
-    assert_eq!(db.get_execution(&executions[2].id)?.status, ExecutionStatus::Orphaned);
     Ok(())
 }
 

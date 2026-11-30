@@ -274,6 +274,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: ci_merge_rebase::migrate,
         },
         Migration {
+            id: unverified_local_workers::CLEAR_LEGACY_HOLD_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: unverified_local_workers::migrate_clear_legacy_dispatch_hold,
+        },
+        Migration {
             id: conflict_mismatch::MIGRATION_ID.into(),
             legacy_version: None,
             apply: conflict_mismatch::migrate,

@@ -1408,9 +1408,6 @@ impl ExecutionRunner for PaneSpawnRunner {
             Ok(Some(_))
         );
         let pool = spawner.attributed_pool_label(execution, has_source_automation);
-        if let Some(reason) = self.work_db.local_dispatch_quarantine_reason()? {
-            return Err(anyhow!(reason));
-        }
         let tmux_host = self
             .tmux_worker_host(slot_id, &execution.id)
             .context("local dispatch requires a tmux worker host")?;

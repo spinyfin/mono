@@ -2,7 +2,7 @@
 
 - **Date:** 2026-10-29; all timeline times are CDT (UTC−05:00), the host's local zone.
 - **Impact:** No new local worker could launch for roughly 20–25 minutes (19:11:16 to about 19:3x). The only remote host was disabled, so nothing could dispatch anywhere. Workers already running were unaffected. One unrelated task was archived as collateral damage.
-- **Status:** Resolved by hand-deleting the quarantine metadata row. The underlying defect is still present on `main`; a fix task is filed (see §8). This document changes no code.
+- **Status:** Resolved by hand-deleting the quarantine metadata row. **Closed 2026-11-30:** the quarantine was removed on 2026-11-30 by decision, rather than narrowed. It only ever fired for an engine restart landing mid-spawn, where its remedy could not help and clearing it took a manual database edit. Startup now judges each unverifiable worker on its own (a live recorded process stays adoptable; anything else is a failed spawn of that execution, orphaned with the reason "worker spawn interrupted: no pane found after engine restart"), no execution's state gates another's dispatch, and a migration clears any stored hold on upgrade. See [the tmux-only design](../designs/make-tmux-the-only-pane-hosting-mode.md). The analysis below describes the code as it was at the baseline.
 - **Provenance:** Notes and command captures taken during the incident (launch refusal text, the quarantine row's value before deletion, `bossctl agents list`, a timeline), file metadata on the installed app bundle, source inspection, and the text of the PRs cited below.
 - **Source baseline:** `main` at `c7e2223826f3` (mono#3347). All `path:line` references below refer to this revision.
 
@@ -115,6 +115,15 @@ The latent window has existed since PR #2993 shipped. Hitting it requires an eng
 - Remedy text in errors must match the condition actually detected, not the condition the check was originally written for.
 
 ## 8. Action items
+
+**Status (2026-11-30): superseded by removal.** The fix task below was resolved by deleting the quarantine rather than scoping it. Per item:
+
+- closing the spawn window: unchanged by this decision; the interrupted-spawn case is now handled per execution at startup instead;
+- classifying a run with no identity, no pid and no session as never started: done (it is orphaned with the interrupted-spawn reason);
+- scoping the hold to the affected task: done by removing the hold entirely, so no execution can block another;
+- re-evaluating the hold on every dispatch: moot, there is no hold;
+- fixing the error message: moot, the refusal no longer exists;
+- a supported CLI to clear the hold: moot, and installing the new engine clears any stored hold through a migration.
 
 **Filed:** "Stop one unverifiable worker spawn from quarantining all local dispatch". It covers:
 

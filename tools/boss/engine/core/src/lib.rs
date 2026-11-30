@@ -206,7 +206,6 @@ pub mod spawn_health;
 pub mod speculative_conflict;
 pub mod ssh_spawn;
 pub use boss_ssh_transport as ssh_transport;
-pub mod local_worker_quarantine;
 pub mod stacked_pr_structuring;
 pub mod stale_worker_sweep;
 pub mod startup_pane_reconcile;
@@ -214,6 +213,7 @@ pub mod startup_timing;
 pub mod stdout_progress;
 pub mod stranded_answering_sweep;
 pub mod structured_call;
+pub mod unverified_local_workers;
 pub use boss_engine_structured_output as structured_output;
 #[cfg(test)]
 mod storage_orchestration_tests;

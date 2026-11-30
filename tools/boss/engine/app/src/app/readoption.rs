@@ -70,9 +70,6 @@ impl ServerState {
     ///
     /// Returns the verdict's stable string for the caller's trace line.
     pub(super) async fn converge_terminal_execution(&self, execution: &WorkExecution, trigger: &str) -> &'static str {
-        if self.work_db.is_execution_quarantined(&execution.id).unwrap_or(true) {
-            return "historical_worker_quarantined";
-        }
         if !self.begin_terminal_convergence(&execution.id) {
             tracing::debug!(
                 run_id = %execution.id,
@@ -480,10 +477,8 @@ impl ServerState {
                 );
             }
             // Same durable hosting-mode snapshot spawn stamps. A missing or
-            // unreadable stamp reads as not-tmux-hosted; such rows are
-            // quarantined and skipped by the `is_execution_quarantined`
-            // guard upstream, so this arm is a defensive default rather
-            // than a live path.
+            // unreadable stamp reads as not-tmux-hosted; this arm is a
+            // defensive default rather than a live path.
             let tmux_hosted = match self.work_db.latest_run_tmux_hosting_for_execution(run_id) {
                 Ok(Some(hosted)) => hosted,
                 Ok(None) => false,

@@ -258,8 +258,6 @@ pub const HUNG_WORKER_ATTENTION_KIND: &str = "hung_worker";
 /// against the already-open item instead of piling up one row a minute.
 pub const HUSK_BREAKER_ATTENTION_KIND: &str = "husk_retirement_breaker_tripped";
 
-pub const LOCAL_WORKER_STARTUP_QUARANTINE_ATTENTION_KIND: &str = "local_worker_startup_quarantine";
-
 pub const POOL_CLAIM_TEARDOWN_ATTENTION_KIND: &str = "pool_claim_teardown_pending";
 
 /// `work_attention_items.kind` for a filed proposal-channel-error

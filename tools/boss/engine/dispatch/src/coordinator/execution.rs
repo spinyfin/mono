@@ -243,12 +243,7 @@ impl ExecutionCoordinator {
             required_capabilities.insert(driver_capability(driver));
         }
 
-        self.work_db.ensure_work_item_not_quarantined(work_item.primary_id())?;
-        let quarantine_reason = self.work_db.local_dispatch_quarantine_reason()?;
-        let mut hosts = self.work_db.list_hosts().context("host-selection: list hosts")?;
-        if quarantine_reason.is_some() {
-            hosts.retain(|host| host.id != "local");
-        }
+        let hosts = self.work_db.list_hosts().context("host-selection: list hosts")?;
         let active = self
             .work_db
             .active_runs_per_host()
@@ -301,12 +296,9 @@ impl ExecutionCoordinator {
             None => Err(anyhow!(HostSelectionFailure {
                 report: report.clone(),
                 message: format!(
-                    "no eligible host for work item {}: {}{}",
+                    "no eligible host for work item {}: {}",
                     work_item.primary_id(),
                     summarize_ineligibility(&report, required_driver.as_deref()),
-                    quarantine_reason
-                        .map(|reason| format!("; {reason}"))
-                        .unwrap_or_default(),
                 ),
             })),
         }
