@@ -113,6 +113,7 @@ pub(super) async fn handle_get_work_item_cost_report(ctx: Dispatch, req: Fronten
     let FrontendRequest::GetWorkItemCostReport {
         work_item_id,
         estimate_usd,
+        include_revisions,
     } = req
     else {
         unreachable!()
@@ -138,12 +139,19 @@ pub(super) async fn handle_get_work_item_cost_report(ctx: Dispatch, req: Fronten
             }
             Err(err) => return send_work_error(&sink, &request_id, &err),
         };
-        let records = match work_db.cost_records_for_work_item(&task.id) {
-            Ok(records) => records,
-            Err(err) => return send_work_error(&sink, &request_id, &err),
+        let (records, revisions_included) = if include_revisions {
+            match work_db.cost_records_for_work_item_with_revisions(&task.id) {
+                Ok(found) => found,
+                Err(err) => return send_work_error(&sink, &request_id, &err),
+            }
+        } else {
+            match work_db.cost_records_for_work_item(&task.id) {
+                Ok(records) => (records, 0),
+                Err(err) => return send_work_error(&sink, &request_id, &err),
+            }
         };
         let generated_at_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
-        let report = boss_engine_runtime::cost_report::build_task_cost_report(
+        let mut report = boss_engine_runtime::cost_report::build_task_cost_report(
             &task.id,
             task.short_id,
             &task.name,
@@ -151,6 +159,7 @@ pub(super) async fn handle_get_work_item_cost_report(ctx: Dispatch, req: Fronten
             estimate_usd,
             generated_at_epoch_s,
         );
+        report.revisions_included = revisions_included;
         send_response(&sink, &request_id, FrontendEvent::WorkItemCostReport { report });
     }
 }

@@ -298,6 +298,34 @@ extension EngineClient {
         return sendLine(payload, queueIfDisconnected: false, reportIfDisconnected: false)
     }
 
+    /// The highest-token runs in a window, for the Token Usage window's Top
+    /// runs tab. Like the other usage requests it is never queued while
+    /// disconnected.
+    @discardableResult
+    func sendGetTopCostConsumers(_ query: TopCostQuery) -> String? {
+        let payload: [String: Any] = [
+            "type": "get_top_cost_consumers",
+            "since_epoch_s": query.sinceEpochS,
+            "until_epoch_s": query.untilEpochS,
+            "limit": query.limit,
+            "estimate_usd": query.estimateUsd,
+        ]
+        return sendLine(payload, queueIfDisconnected: false, reportIfDisconnected: false)
+    }
+
+    /// One work item's lifetime cost with its revisions rolled up. Never queued
+    /// while disconnected; the section re-requests on reconnect.
+    @discardableResult
+    func sendGetWorkItemCostReport(workItemId: String, estimateUsd: Bool) -> String? {
+        let payload: [String: Any] = [
+            "type": "get_work_item_cost_report",
+            "work_item_id": workItemId,
+            "estimate_usd": estimateUsd,
+            "include_revisions": true,
+        ]
+        return sendLine(payload, queueIfDisconnected: false, reportIfDisconnected: false)
+    }
+
     /// Signal the engine that the Boss app window just became active.
     /// The engine schedules an immediate pass of every PR-state reconciler
     /// so the kanban reflects upstream GitHub changes (merged PRs, new

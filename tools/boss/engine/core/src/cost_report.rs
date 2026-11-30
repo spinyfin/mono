@@ -645,6 +645,7 @@ pub fn build_top_cost_report(
                     .any(Option::is_none),
                 )
                 .maybe_effort_level(record.effort_level.clone())
+                .maybe_driver(record.driver.clone())
                 .maybe_estimated_usd(estimated_usd)
                 .unsplit_cache_write(unsplit_cache_write)
                 .maybe_model(record.model.clone())

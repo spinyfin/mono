@@ -1,0 +1,228 @@
+import Foundation
+
+/// Wire shapes for the two engine cost reports the Token Usage window and the
+/// work-item cost section show: `get_top_cost_consumers` (`top_cost_consumers`)
+/// and `get_work_item_cost_report` (`work_item_cost_report`).
+///
+/// As with `TokenUsageRowsReport`, the engine computes every figure and the app
+/// only picks a field and formats it. `CostMeasurement` is shared with the rows
+/// report.
+
+enum UsageWireDecoder {
+    static func decode<Value: Decodable>(_ type: Value.Type, from value: Any) -> Value? {
+        guard JSONSerialization.isValidJSONObject(value),
+              let data = try? JSONSerialization.data(withJSONObject: value)
+        else { return nil }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try? decoder.decode(Value.self, from: data)
+    }
+}
+
+/// One ranked run of `top_cost_consumers`.
+struct CostTopRow: Codable, Equatable, Hashable, Sendable, Identifiable {
+    var tokensPartial: Bool
+    var executionId: String
+    var runId: String
+    var workItemId: String
+    var shortId: Int64?
+    var cacheCreationTokens: Int64?
+    var cacheReadTokens: Int64?
+    var inputTokens: Int64?
+    var kind: String
+    var name: String
+    var outputTokens: Int64?
+    var status: String
+    var totalTokens: Int64
+    var effortLevel: String?
+    var driver: String?
+    var estimatedUsd: Double?
+    var unsplitCacheWrite: Bool
+    var model: String?
+    var reasoning: String?
+    var startedAtEpochS: Int64?
+
+    var id: String { runId }
+
+    init(
+        tokensPartial: Bool = false,
+        executionId: String,
+        runId: String,
+        workItemId: String,
+        shortId: Int64? = nil,
+        cacheCreationTokens: Int64? = nil,
+        cacheReadTokens: Int64? = nil,
+        inputTokens: Int64? = nil,
+        kind: String,
+        name: String,
+        outputTokens: Int64? = nil,
+        status: String,
+        totalTokens: Int64,
+        effortLevel: String? = nil,
+        driver: String? = nil,
+        estimatedUsd: Double? = nil,
+        unsplitCacheWrite: Bool = false,
+        model: String? = nil,
+        reasoning: String? = nil,
+        startedAtEpochS: Int64? = nil
+    ) {
+        self.tokensPartial = tokensPartial
+        self.executionId = executionId
+        self.runId = runId
+        self.workItemId = workItemId
+        self.shortId = shortId
+        self.cacheCreationTokens = cacheCreationTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.inputTokens = inputTokens
+        self.kind = kind
+        self.name = name
+        self.outputTokens = outputTokens
+        self.status = status
+        self.totalTokens = totalTokens
+        self.effortLevel = effortLevel
+        self.driver = driver
+        self.estimatedUsd = estimatedUsd
+        self.unsplitCacheWrite = unsplitCacheWrite
+        self.model = model
+        self.reasoning = reasoning
+        self.startedAtEpochS = startedAtEpochS
+    }
+
+    // The engine omits `unsplit_cache_write` when false and the optional fields
+    // when absent, so each decodes leniently.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        tokensPartial = try c.decodeIfPresent(Bool.self, forKey: .tokensPartial) ?? false
+        executionId = try c.decode(String.self, forKey: .executionId)
+        runId = try c.decode(String.self, forKey: .runId)
+        workItemId = try c.decode(String.self, forKey: .workItemId)
+        shortId = try c.decodeIfPresent(Int64.self, forKey: .shortId)
+        cacheCreationTokens = try c.decodeIfPresent(Int64.self, forKey: .cacheCreationTokens)
+        cacheReadTokens = try c.decodeIfPresent(Int64.self, forKey: .cacheReadTokens)
+        inputTokens = try c.decodeIfPresent(Int64.self, forKey: .inputTokens)
+        kind = try c.decode(String.self, forKey: .kind)
+        name = try c.decode(String.self, forKey: .name)
+        outputTokens = try c.decodeIfPresent(Int64.self, forKey: .outputTokens)
+        status = try c.decode(String.self, forKey: .status)
+        totalTokens = try c.decode(Int64.self, forKey: .totalTokens)
+        effortLevel = try c.decodeIfPresent(String.self, forKey: .effortLevel)
+        driver = try c.decodeIfPresent(String.self, forKey: .driver)
+        estimatedUsd = try c.decodeIfPresent(Double.self, forKey: .estimatedUsd)
+        unsplitCacheWrite = try c.decodeIfPresent(Bool.self, forKey: .unsplitCacheWrite) ?? false
+        model = try c.decodeIfPresent(String.self, forKey: .model)
+        reasoning = try c.decodeIfPresent(String.self, forKey: .reasoning)
+        startedAtEpochS = try c.decodeIfPresent(Int64.self, forKey: .startedAtEpochS)
+    }
+}
+
+/// A coordinator session whose usage could not be read: unknown, never zero.
+struct CostUnmeasuredCoordinatorRow: Codable, Equatable, Hashable, Sendable {
+    var executionId: String
+    var label: String
+    var status: String
+    var reason: String?
+}
+
+struct UnmeasuredKindCount: Codable, Equatable, Hashable, Sendable {
+    var kind: String
+    var count: UInt32
+}
+
+struct TopCostReport: Codable, Equatable, Hashable, Sendable {
+    var rows: [CostTopRow]
+    var excludedUnmeasuredCount: UInt32
+    var unmeasuredCoordinator: [CostUnmeasuredCoordinatorRow]
+    var excludedUnmeasuredByKind: [UnmeasuredKindCount]
+    var generatedAtEpochS: Int64
+    var limit: UInt32
+    var pricingGaps: [String]
+    var sinceEpochS: Int64
+    var truncated: Bool
+    var untilEpochS: Int64
+
+    static func parse(_ value: Any) -> TopCostReport? {
+        UsageWireDecoder.decode(TopCostReport.self, from: value)
+    }
+}
+
+/// One execution of a work item's cost report.
+struct ExecutionCostRow: Codable, Equatable, Hashable, Sendable, Identifiable {
+    var executionId: String
+    var kind: String
+    var models: [String]
+    var status: String
+    var measurement: CostMeasurement
+
+    var id: String { executionId }
+}
+
+struct TaskCostReport: Codable, Equatable, Hashable, Sendable {
+    var workItemId: String
+    var shortId: Int64?
+    var byExecution: [ExecutionCostRow]
+    var generatedAtEpochS: Int64
+    var name: String
+    var overall: CostMeasurement
+    var pricingGaps: [String]
+    /// Revision tasks folded into `overall`; zero when the request did not ask
+    /// for revisions or the item has none.
+    var revisionsIncluded: UInt32
+
+    init(
+        workItemId: String,
+        shortId: Int64? = nil,
+        byExecution: [ExecutionCostRow],
+        generatedAtEpochS: Int64,
+        name: String,
+        overall: CostMeasurement,
+        pricingGaps: [String] = [],
+        revisionsIncluded: UInt32 = 0
+    ) {
+        self.workItemId = workItemId
+        self.shortId = shortId
+        self.byExecution = byExecution
+        self.generatedAtEpochS = generatedAtEpochS
+        self.name = name
+        self.overall = overall
+        self.pricingGaps = pricingGaps
+        self.revisionsIncluded = revisionsIncluded
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        workItemId = try c.decode(String.self, forKey: .workItemId)
+        shortId = try c.decodeIfPresent(Int64.self, forKey: .shortId)
+        byExecution = try c.decode([ExecutionCostRow].self, forKey: .byExecution)
+        generatedAtEpochS = try c.decode(Int64.self, forKey: .generatedAtEpochS)
+        name = try c.decode(String.self, forKey: .name)
+        overall = try c.decode(CostMeasurement.self, forKey: .overall)
+        pricingGaps = try c.decodeIfPresent([String].self, forKey: .pricingGaps) ?? []
+        revisionsIncluded = try c.decodeIfPresent(UInt32.self, forKey: .revisionsIncluded) ?? 0
+    }
+
+    static func parse(_ value: Any) -> TaskCostReport? {
+        UsageWireDecoder.decode(TaskCostReport.self, from: value)
+    }
+}
+
+/// Query for the Top runs tab. The window's range is the only filter.
+struct TopCostQuery: Equatable, Sendable {
+    /// Rows the tab asks the engine for; the engine reports `truncated` when
+    /// more measured runs matched.
+    static let defaultLimit: UInt32 = 100
+
+    var sinceEpochS: Int64
+    var untilEpochS: Int64
+    var limit: UInt32 = TopCostQuery.defaultLimit
+    var estimateUsd: Bool
+}
+
+typealias TopCostSessionState = UsageRequestState<TopCostReport>
+typealias WorkItemCostSessionState = UsageRequestState<TaskCostReport>
+
+/// A request from elsewhere in the app to show one work item's runs in the
+/// Token Usage window. `token` makes two requests for the same item distinct.
+struct TokenUsageFocusRequest: Equatable, Sendable {
+    var workItemId: String
+    var token: UUID = UUID()
+}

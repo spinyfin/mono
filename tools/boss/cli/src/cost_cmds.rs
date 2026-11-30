@@ -356,6 +356,7 @@ pub(crate) async fn run_cost_command(command: CostCommand, ctx: &RunContext) -> 
                 .send_request(&FrontendRequest::GetWorkItemCostReport {
                     work_item_id: task.id.clone(),
                     estimate_usd: args.usd,
+                    include_revisions: false,
                 })
                 .await
                 .map_err(CliError::internal)?;

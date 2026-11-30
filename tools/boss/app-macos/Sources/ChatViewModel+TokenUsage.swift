@@ -100,6 +100,74 @@ extension ChatViewModel {
         }
     }
 
+    func invalidatePendingTopRuns() {
+        topRuns.invalidatePending()
+    }
+
+    /// One round trip for the Top runs tab, with the same generation and
+    /// request-id rules as `requestTokenUsage`.
+    func requestTopRuns(_ query: TopCostQuery) {
+        guard isConnected else {
+            return
+        }
+        let requestId = engine.sendGetTopCostConsumers(query)
+        guard let generation = topRuns.beginRequest(requestId: requestId) else {
+            return
+        }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 45_000_000_000)
+            guard let self else { return }
+            _ = self.topRuns.failOnTimeout(generation: generation)
+        }
+    }
+
+    func receiveTopCostConsumers(_ report: TopCostReport, requestId: String?) {
+        _ = topRuns.receive(report, requestId: requestId)
+    }
+
+    /// One round trip for a work item's cost section. Each item keeps its own
+    /// request state, so two open sections never claim each other's reply.
+    func requestWorkItemCost(workItemId: String, estimateUsd: Bool) {
+        guard isConnected else {
+            return
+        }
+        let requestId = engine.sendGetWorkItemCostReport(workItemId: workItemId, estimateUsd: estimateUsd)
+        var state = workItemCosts[workItemId] ?? WorkItemCostSessionState()
+        let generation = state.beginRequest(requestId: requestId)
+        workItemCosts[workItemId] = state
+        guard let generation else {
+            return
+        }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 45_000_000_000)
+            guard let self else { return }
+            _ = self.workItemCosts[workItemId]?.failOnTimeout(generation: generation)
+        }
+    }
+
+    /// Accept a reply only for the item whose latest request carries this id.
+    func receiveWorkItemCost(_ report: TaskCostReport, requestId: String?) {
+        guard let key = workItemCosts.first(where: { $0.value.expectedRequestId == requestId && requestId != nil })?.key else {
+            return
+        }
+        _ = workItemCosts[key]?.receive(report, requestId: requestId)
+    }
+
+    func receiveWorkItemCostError(message: String, requestId: String?) -> Bool {
+        guard let requestId,
+              let key = workItemCosts.first(where: { $0.value.pendingRequestId == requestId })?.key
+        else {
+            return false
+        }
+        return workItemCosts[key]?.receiveError(message: message, requestId: requestId) ?? false
+    }
+
+    /// Ask the Token Usage window to show one work item's runs. The caller
+    /// opens the window; the window applies and clears the request.
+    func requestTokenUsageFocus(workItemId: String) {
+        tokenUsageFocus = TokenUsageFocusRequest(workItemId: workItemId)
+    }
+
     func receiveTokenUsageSeries(_ report: TokenUsageSeriesReport, requestId: String?) {
         _ = tokenUsageSeries.receive(report, requestId: requestId)
     }
@@ -127,6 +195,8 @@ extension ChatViewModel {
             || experimentUsage.receiveError(message: message, requestId: requestId)
             || experimentOutcomes.receiveError(message: message, requestId: requestId)
             || solComparison.receiveError(message: message, requestId: requestId)
+            || topRuns.receiveError(message: message, requestId: requestId)
+            || receiveWorkItemCostError(message: message, requestId: requestId)
     }
 
     func failTokenUsageOnDisconnect() {
@@ -135,5 +205,9 @@ extension ChatViewModel {
         experimentUsage.failOnDisconnect()
         experimentOutcomes.failOnDisconnect()
         solComparison.failOnDisconnect()
+        topRuns.failOnDisconnect()
+        for key in Array(workItemCosts.keys) {
+            workItemCosts[key]?.failOnDisconnect()
+        }
     }
 }

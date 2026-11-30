@@ -19,6 +19,7 @@ enum TokenUsageRangePreset: String, CaseIterable, Identifiable {
 
 enum TokenUsageTab: String, CaseIterable, Identifiable {
     case breakdown
+    case topRuns
     case overTime
     case experiments
 
@@ -26,10 +27,17 @@ enum TokenUsageTab: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .breakdown: return "Breakdown"
+        case .topRuns: return "Top runs"
         case .overTime: return "Over time"
         case .experiments: return "Experiments"
         }
     }
+}
+
+/// The Estimated USD toggle is shared between this window and the work-item
+/// cost section, so one switch governs every estimate the app shows.
+enum TokenUsageEstimatePreference {
+    static let key = "boss.tokenUsage.estimateUsd"
 }
 
 enum TokenUsageCaptureScene: String, Equatable, Sendable {
@@ -62,6 +70,11 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
     case experimentsPerDriver = "experiments-per-driver"
     /// Experiments tab showing the Sol vs Astra Codex comparison adapter.
     case experimentsSol = "experiments-sol"
+    /// Top runs tab with the first row selected and its run inspector open.
+    case topRuns = "top-runs"
+    /// The work-item cost section on its own, for the item named by
+    /// `--capture-work-item-id`.
+    case workItemCost = "work-item-cost"
 
     var isOverTime: Bool {
         switch self {
@@ -80,6 +93,7 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
     var initialTab: TokenUsageTab {
         if isOverTime { return .overTime }
         if isExperiments { return .experiments }
+        if self == .topRuns { return .topRuns }
         return .breakdown
     }
 }
@@ -101,7 +115,13 @@ struct TokenUsageWindow: View {
     @State private var requestedExperimentUsageKey: String?
     @State private var preserveFiltersOnNextExperimentChange = false
     @State private var rollUpRevisions: Bool
-    @State private var estimateUsd: Bool
+    @AppStorage(TokenUsageEstimatePreference.key, store: BossDefaults.store) private var storedEstimateUsd = false
+    /// Capture scenes never read or write the stored preference, so a
+    /// screenshot is the same whatever the operator last chose.
+    @State private var captureEstimateUsd: Bool
+    /// A work item the window was asked to show (from a work-item cost
+    /// section), held until the breakdown that contains it arrives.
+    @State private var pendingFocusWorkItemId: String?
     @State private var selectedFilterValues: [UsageDimension: Set<String>] = [:]
     @State private var selection: Set<TokenUsageTableNode.ID> = []
     @State private var sortOrder: [KeyPathComparator<TokenUsageTableNode>] = [
@@ -202,7 +222,7 @@ struct TokenUsageWindow: View {
             _selectedComparisonTarget = State(initialValue: nil)
         }
         _rollUpRevisions = State(initialValue: true)
-        _estimateUsd = State(initialValue: captureScene == .inspector || captureScene == .overTime)
+        _captureEstimateUsd = State(initialValue: captureScene == .inspector || captureScene == .overTime || captureScene == .topRuns)
     }
 
     var body: some View {
@@ -212,6 +232,8 @@ struct TokenUsageWindow: View {
             switch tab {
             case .breakdown:
                 breakdownContent
+            case .topRuns:
+                topRunsContent
             case .overTime:
                 overTimeContent
             case .experiments:
@@ -222,7 +244,11 @@ struct TokenUsageWindow: View {
         .onAppear {
             isOpen = true
             hasAppeared = true
+            applyFocusRequest()
             requestAll()
+        }
+        .onChange(of: chatModel.tokenUsageFocus) { _, _ in
+            applyFocusRequest()
         }
         .onDisappear {
             isOpen = false
@@ -240,6 +266,7 @@ struct TokenUsageWindow: View {
             // The series and experiment-outcomes scans are requested lazily so
             // the Breakdown tab never pays for them.
             if newTab == .overTime { requestSeries() }
+            if newTab == .topRuns { requestTopRuns() }
             if newTab == .experiments {
                 if selectedComparisonTarget == nil, let selectedExperiment {
                     selectedComparisonTarget = .experiment(selectedExperiment)
@@ -278,6 +305,7 @@ struct TokenUsageWindow: View {
         .onChange(of: chatModel.tokenUsage.report) { _, report in
             rebuildTree(from: report)
             applyCaptureSelection()
+            applyPendingFocus(report)
             if tab == .breakdown, let report {
                 let reconciled = TokenUsageTree.reconciledExperiment(
                     selected: selectedExperiment,
@@ -346,6 +374,23 @@ struct TokenUsageWindow: View {
     }
 
     @ViewBuilder
+    private var topRunsContent: some View {
+        if let message = chatModel.topRuns.error {
+            inlineBanner(message) { chatModel.topRuns.error = nil }
+        }
+        TokenUsageTopRunsView(
+            report: chatModel.topRuns.report,
+            loading: chatModel.topRuns.loading,
+            estimateUsd: estimateUsd,
+            connected: chatModel.isConnected,
+            roots: roots,
+            spansCaptureBoundary: spansCaptureBoundary,
+            selectFirstOnLoad: captureScene == .topRuns
+        )
+        .opacity(chatModel.topRuns.error != nil && chatModel.topRuns.report != nil ? 0.55 : 1)
+    }
+
+    @ViewBuilder
     private var experimentsContent: some View {
         if let message = experimentComparisonError {
             inlineBanner(message) {
@@ -393,7 +438,7 @@ struct TokenUsageWindow: View {
                     options: TokenUsageTab.allCases,
                     title: \.title
                 )
-                .frame(width: 280)
+                .frame(width: 380)
                 NativeSegmentedPicker(
                     "Range",
                     selection: $range,
@@ -414,7 +459,7 @@ struct TokenUsageWindow: View {
                     Toggle("Roll up revisions", isOn: $rollUpRevisions)
                         .toggleStyle(.checkbox)
                 }
-                Toggle("Estimated USD", isOn: $estimateUsd)
+                Toggle("Estimated USD", isOn: estimateUsdBinding)
                     .toggleStyle(.checkbox)
                 stalePill
                 Button(action: requestAll) {
@@ -424,7 +469,18 @@ struct TokenUsageWindow: View {
                 .disabled(!chatModel.isConnected)
                 .help(chatModel.isConnected ? "Refresh token usage" : "Waiting for engine connection")
             }
-            if tab == .experiments {
+            if tab == .topRuns {
+                HStack {
+                    Text("Ranks individual runs across the whole range. Grouping and filters apply to the other tabs.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if chatModel.topRuns.loading {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+            } else if tab == .experiments {
                 HStack(spacing: 8) {
                     experimentsTabPicker
                     Spacer()
@@ -596,6 +652,7 @@ struct TokenUsageWindow: View {
                 switch tab {
                 case .breakdown: return chatModel.tokenUsage.receivedAt
                 case .overTime: return chatModel.tokenUsageSeries.receivedAt
+                case .topRuns: return chatModel.topRuns.receivedAt
                 case .experiments:
                     if effectiveComparisonTarget == .sol {
                         return chatModel.solComparison.receivedAt
@@ -917,17 +974,7 @@ struct TokenUsageWindow: View {
     }
 
     private func caveatIcon(_ code: String) -> String {
-        switch code {
-        case "pre_capture": return "clock"
-        case "gross_input": return "arrow.left.arrow.right"
-        case "synthetic_model": return "exclamationmark.triangle.fill"
-        case "tokens_partial": return "circle.lefthalf.filled"
-        case "usage_unavailable": return "questionmark.circle"
-        case "subagents_excluded": return "person.2.slash"
-        case "estimate_only": return "dollarsign.circle"
-        case "overlapping_execution": return "square.on.square"
-        default: return "info.circle"
-        }
+        TokenUsageFormatter.caveatSymbol(code)
     }
 
     // MARK: - Footer
@@ -1041,6 +1088,23 @@ struct TokenUsageWindow: View {
         }
     }
 
+    private var estimateUsd: Bool {
+        captureScene == nil ? storedEstimateUsd : captureEstimateUsd
+    }
+
+    private var estimateUsdBinding: Binding<Bool> {
+        Binding(
+            get: { estimateUsd },
+            set: { newValue in
+                if captureScene == nil {
+                    storedEstimateUsd = newValue
+                } else {
+                    captureEstimateUsd = newValue
+                }
+            }
+        )
+    }
+
     private var spansCaptureBoundary: Bool {
         chatModel.tokenUsage.report?.spansCaptureBoundary ?? false
     }
@@ -1087,6 +1151,7 @@ struct TokenUsageWindow: View {
 
     private func debounceRefresh() {
         chatModel.invalidatePendingTokenUsage()
+        if tab == .topRuns { chatModel.invalidatePendingTopRuns() }
         let needsSeries = tab == .overTime && (seriesInvalidated || seriesFingerprint != lastSeriesFingerprint)
         if needsSeries {
             seriesInvalidated = true
@@ -1103,6 +1168,7 @@ struct TokenUsageWindow: View {
             guard !Task.isCancelled else { return }
             guard chatModel.isConnected else { return }
             chatModel.requestTokenUsage(makeQuery())
+            if tab == .topRuns { requestTopRuns() }
             if tab == .overTime && (seriesInvalidated || seriesFingerprint != lastSeriesFingerprint) {
                 requestSeries()
             }
@@ -1118,7 +1184,19 @@ struct TokenUsageWindow: View {
         guard chatModel.isConnected else { return }
         chatModel.requestTokenUsage(makeQuery())
         if tab == .overTime { requestSeries() }
+        if tab == .topRuns { requestTopRuns() }
         if tab == .experiments { requestExperimentComparison() }
+    }
+
+    /// Top runs share the window's range and estimate toggle and nothing else.
+    private func requestTopRuns() {
+        guard chatModel.isConnected else { return }
+        let rows = makeQuery()
+        chatModel.requestTopRuns(TopCostQuery(
+            sinceEpochS: rows.sinceEpochS,
+            untilEpochS: rows.untilEpochS,
+            estimateUsd: estimateUsd
+        ))
     }
 
     private func requestSeries() {
@@ -1230,6 +1308,36 @@ struct TokenUsageWindow: View {
         }
     }
 
+    /// Take a request from a work-item cost section: show the Breakdown over all
+    /// history with no grouping or filters, so the item's runs are in the tree,
+    /// then select the item once that tree arrives.
+    private func applyFocusRequest() {
+        guard let request = chatModel.tokenUsageFocus else { return }
+        chatModel.tokenUsageFocus = nil
+        pendingFocusWorkItemId = request.workItemId
+        tab = .breakdown
+        range = .all
+        groupPrimary = nil
+        groupSecondary = nil
+        selectedFilterValues = [:]
+        rollUpRevisions = true
+        selection = []
+        applyPendingFocus(chatModel.tokenUsage.report)
+    }
+
+    /// Select the pending item when the tree holds it. A reply for the all-time
+    /// range that still lacks it means the item has no runs to show, so the
+    /// request is dropped rather than held forever.
+    private func applyPendingFocus(_ report: TokenUsageRowsReport?) {
+        guard let pending = pendingFocusWorkItemId, let report else { return }
+        if let node = TokenUsageTree.workItemNode(workItemId: pending, in: roots) {
+            selection = [node.id]
+            pendingFocusWorkItemId = nil
+        } else if report.sinceEpochS == 0 {
+            pendingFocusWorkItemId = nil
+        }
+    }
+
     private func revealOnBoard(_ node: TokenUsageTableNode) {
         guard let taskId = node.taskId, let productId = node.productId else { return }
         _ = chatModel.revealWorkCard(taskId, productID: productId)
@@ -1321,7 +1429,7 @@ struct TokenUsageWindow: View {
     }
 }
 
-private struct TokenUsageInspector: View {
+struct TokenUsageInspector: View {
     let node: TokenUsageTableNode
     let spansCaptureBoundary: Bool
     let onReveal: () -> Void
