@@ -132,6 +132,33 @@ final class NavigatorLayoutTests: XCTestCase {
         }
     }
 
+    func testBriefPreviewControllerResolvesHeadingsOffTheClickFrame() async throws {
+        let cache = PreparedMarkdownCache(maxEntries: 8, maxTotalBytes: 1024 * 1024)
+        let controller = NavigatorBriefPreviewController(cache: cache) { key in
+            await MainActor.run {
+                PreparedMarkdownDocument.prepare(
+                    source: key.source, collapsedHeadings: key.collapsedHeadings, baseURL: key.baseURL
+                )
+            }
+        }
+        let source = "# \(RevisionBriefCollapsibleHeadings.hardRule)\n\nBoilerplate."
+        controller.select(
+            source: source,
+            documentID: "doc",
+            resolveHeadings: { RevisionBriefCollapsibleHeadings.collapsedByDefault(in: $0) }
+        )
+        // Synchronously after the call: loading, nothing parsed yet.
+        XCTAssertTrue(controller.state?.isLoading == true)
+        let deadline = Date().addingTimeInterval(5)
+        while controller.state?.preparedDocument == nil, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(
+            controller.state?.preparedDocument?.key.collapsedHeadings,
+            [RevisionBriefCollapsibleHeadings.hardRule]
+        )
+    }
+
     func testBriefPreviewControllerShowsImmediateLoadingRejectsStaleRepliesAndCaches() async throws {
         let cache = PreparedMarkdownCache(maxEntries: 8, maxTotalBytes: 1024 * 1024)
         var pending: [PreparedMarkdownKey: [CheckedContinuation<PreparedMarkdownDocument, Never>]] = [:]

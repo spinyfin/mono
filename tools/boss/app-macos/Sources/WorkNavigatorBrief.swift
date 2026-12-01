@@ -1,4 +1,28 @@
+import os
 import SwiftUI
+
+/// Click-to-first-content timing for Navigator brief switches. Begins in the
+/// document picker setter and ends when the first chunk of the new document
+/// appears, so Instruments (subsystem `com.boss.app`, category
+/// `NavigatorBriefSwitch`) shows the end-to-end delay rather than parse cost.
+@MainActor
+enum NavigatorBriefSwitchSignpost {
+    private static let signposter = OSSignposter(
+        subsystem: "com.boss.app", category: "NavigatorBriefSwitch"
+    )
+    private static var pending: OSSignpostIntervalState?
+
+    static func begin() {
+        end()
+        pending = signposter.beginInterval("briefSwitch")
+    }
+
+    static func end() {
+        guard let state = pending else { return }
+        signposter.endInterval("briefSwitch", state)
+        pending = nil
+    }
+}
 
 /// Owns asynchronous preparation and caching for the Navigator brief preview.
 /// Switching documents updates immediately: cache hits render synchronously,
@@ -79,6 +103,53 @@ final class NavigatorBriefPreviewController: ObservableObject {
         }
     }
 
+    /// Fold-by-default headings already resolved per source, so repeat switches
+    /// never re-run heading detection.
+    private var headingsMemo: [String: Set<String>] = [:]
+
+    /// Like `select(_:documentID:)`, but resolves the fold-by-default headings
+    /// off the caller's frame: heading detection is a full CommonMark parse for
+    /// documents that mention the fold heading, which must not run in a click
+    /// handler before the loading state can paint.
+    func select(
+        source: String,
+        documentID: String?,
+        baseURL: URL? = nil,
+        resolveHeadings: @escaping @Sendable (String) -> Set<String>
+    ) {
+        if let known = headingsMemo[source] {
+            select(
+                PreparedMarkdownKey(source: source, collapsedHeadings: known, baseURL: baseURL),
+                documentID: documentID
+            )
+            return
+        }
+        loadTask?.cancel()
+        generation &+= 1
+        let targetGeneration = generation
+        let sameDocument = documentID != nil && documentID == currentDocumentID
+        currentDocumentID = documentID
+        if !(sameDocument && state?.preparedDocument != nil) {
+            state = .loading(
+                PreparedMarkdownKey(source: source, collapsedHeadings: [], baseURL: baseURL)
+            )
+        }
+        loadTask = Task { [weak self] in
+            let headings = await Task.detached(priority: .userInitiated) {
+                resolveHeadings(source)
+            }.value
+            guard let self, !Task.isCancelled, self.generation == targetGeneration else {
+                return
+            }
+            if self.headingsMemo.count >= 32 { self.headingsMemo.removeAll() }
+            self.headingsMemo[source] = headings
+            self.select(
+                PreparedMarkdownKey(source: source, collapsedHeadings: headings, baseURL: baseURL),
+                documentID: documentID
+            )
+        }
+    }
+
     /// Ensure the preview reflects `key`. Cache hits apply synchronously. A
     /// cache miss for a different document (or an unidentified one) switches to
     /// `.loading(key)` immediately, so stale content never lingers under the new
@@ -141,11 +212,14 @@ struct WorkNavigatorBrief: View {
             }
     }
 
+    /// While the editor is showing, `text` is the live draft and the preview is
+    /// not refreshed, so heading detection (a full parse) is skipped per keystroke.
     private var previewKey: PreparedMarkdownKey {
         let text = model.navigatorBriefText(for: document)
         return PreparedMarkdownKey(
             source: text,
-            collapsedHeadings: RevisionBriefCollapsibleHeadings.collapsedByDefault(in: text),
+            collapsedHeadings: editorShown
+                ? [] : RevisionBriefCollapsibleHeadings.collapsedByDefault(in: text),
             baseURL: nil
         )
     }
@@ -199,16 +273,14 @@ struct WorkNavigatorBrief: View {
             Picker("Document", selection: Binding(
                 get: { model.navigatorDocument(for: root.id) },
                 set: { next in
+                    NavigatorBriefSwitchSignpost.begin()
                     model.setNavigatorDocument(next, rootID: root.id)
                     let nextDoc = model.navigatorDocumentTask(for: root)
                     let nextText = model.navigatorBriefText(for: nextDoc)
                     preview.select(
-                        PreparedMarkdownKey(
-                            source: nextText,
-                            collapsedHeadings: RevisionBriefCollapsibleHeadings.collapsedByDefault(in: nextText),
-                            baseURL: nil
-                        ),
-                        documentID: nextDoc.id
+                        source: nextText,
+                        documentID: nextDoc.id,
+                        resolveHeadings: { RevisionBriefCollapsibleHeadings.collapsedByDefault(in: $0) }
                     )
                 }
             )) {

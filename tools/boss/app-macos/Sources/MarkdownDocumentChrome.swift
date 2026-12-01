@@ -457,10 +457,14 @@ private struct MarkdownDocumentColumn: View {
             if matchingPrepared == nil {
                 refreshCachedChunks(source: source, headings: collapsedByDefaultHeadings)
             }
-            // Invalidate once after first appearance so the lazily built chunk
-            // views render even though no search corpus is parsed here (the
-            // corpus is built on demand when the find bar opens).
-            highlightGeneration &+= 1
+            // Only the unprepared path needs a nudge: `refreshCachedChunks`
+            // replaces parsed content under unchanged chunk text, and
+            // StructuredText re-parses only when its tagged markup changes. A
+            // prepared document supplies its parsed chunks up front, so bumping
+            // here would re-parse and re-lay-out every visible chunk for nothing.
+            if matchingPrepared == nil {
+                highlightGeneration &+= 1
+            }
             if findState.isActive {
                 syncFindState()
             }
@@ -1026,7 +1030,10 @@ private struct DocumentStructuredText: View {
         )
         .textual.textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .onAppear { appearProbe?.record(chunkIndex) }
+        .onAppear {
+            appearProbe?.record(chunkIndex)
+            if chunkIndex == 0 { NavigatorBriefSwitchSignpost.end() }
+        }
     }
 }
 
