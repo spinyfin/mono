@@ -1847,9 +1847,11 @@ fn progression_guard_admits_only_inspection_and_declaration() {
     }
 }
 
-/// Template from codex-cli 0.169.0 (`usage_limit_reached`, `resets_at`,
-/// "You've hit your usage limit." / " Try again at "). Not a live capture.
-const CODEX_USAGE_LIMIT: &str = "codex_error_info=usage_limit_reached resets_at=1760968500: You've hit your usage limit. Try again at Oct 20th, 2026 3:15 PM.";
+/// Shape `rollout_task_complete_error_message` renders for codex-cli 0.169.0.
+/// Sources: the 0.169.0 binary's `CodexErrorInfo` string table
+/// (`usage_limit_exceeded`, `session_budget_exceeded`, `rate_limit_exceeded`)
+/// and its message template "You\u{2019}ve hit your usage limit." (U+2019).
+const CODEX_USAGE_LIMIT: &str = "codex_error_info=usage_limit_exceeded resets_at=1760968500: You\u{2019}ve hit your usage limit. Try again at Oct 20th, 2026 3:15 PM.";
 
 #[test]
 fn usage_limit_reached_is_quota_exhausted_with_resets_at() {
@@ -1866,9 +1868,18 @@ fn usage_limit_reached_is_quota_exhausted_with_resets_at() {
 }
 
 #[test]
+fn session_budget_exceeded_is_quota_exhausted() {
+    let driver = CodexDriver::default();
+    let signal = driver
+        .extract_provider_limit("codex_error_info=session_budget_exceeded: budget used", 0)
+        .expect("quota signal");
+    assert_eq!(signal.kind, crate::ProviderLimitKind::QuotaExhausted);
+}
+
+#[test]
 fn short_retry_after_rate_limit_stays_transient() {
     let driver = CodexDriver::default();
-    let text = "codex_error_info=rate_limit_reached: Too many requests. Retry-After: 8s";
+    let text = "codex_error_info=rate_limit_exceeded: Too many requests. Retry-After: 8s";
     let signal = driver.extract_provider_limit(text, 0).expect("rate-limit signal");
     assert_eq!(signal.kind, crate::ProviderLimitKind::RateLimit);
     assert_eq!(signal.retry_after_secs, Some(8));

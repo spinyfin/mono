@@ -1,12 +1,14 @@
 //! Typed provider quota / rate-limit signal shared by every agent driver.
 //!
-//! Detection only: callers classify and record diagnostics. Routing, traffic
-//! split, retry accounting, and engine-wide notices are out of scope.
+//! Recognises provider quota and rate-limit failures in driver error text and
+//! describes them (kind, the provider's own message, reset instant,
+//! retry-after). Callers map the signal onto [`WorkerErrorClass`].
 
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+use boss_engine_live_status_redact::redact_text;
 use boss_engine_utils::iso8601::format_epoch_iso8601;
 use boss_engine_utils::reset_time::parse_reset_fields;
 use boss_engine_utils::string_clip::clip_to_bytes;
@@ -75,10 +77,11 @@ impl ProviderLimitSignal {
 
 /// Build a signal from `text`, parsing reset / retry-after with `now_epoch_s`.
 pub fn signal_from_text(kind: ProviderLimitKind, text: &str, now_epoch_s: i64) -> ProviderLimitSignal {
-    let (reset_epoch_s, retry_after_secs) = parse_reset_fields(text, now_epoch_s);
+    let reset_source = latest_relevant_line(text).unwrap_or(text);
+    let (reset_epoch_s, retry_after_secs) = parse_reset_fields(reset_source, now_epoch_s);
     ProviderLimitSignal {
         kind,
-        provider_message: clip_to_bytes(preferred_provider_message(text), PROVIDER_MESSAGE_MAX_BYTES),
+        provider_message: clip_to_bytes(&preferred_provider_message(text), PROVIDER_MESSAGE_MAX_BYTES),
         reset_epoch_s,
         retry_after_secs,
     }
@@ -96,22 +99,9 @@ pub fn format_quota_terminal_detail(driver_name: &str, signal: &ProviderLimitSig
     out
 }
 
-/// True when a log line looks like it carries a credential, token, or
-/// account identifier and must not be copied into error text.
-pub fn looks_like_credential_line(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    lower.contains("authorization:")
-        || lower.contains("api_key")
-        || lower.contains("api-key")
-        || lower.contains("bearer ")
-        || lower.contains("access_token")
-        || lower.contains("x-api-key")
-        || lower.contains("sk-ant-")
-        || lower.contains("sk-")
-}
-
-/// Bounded tail of a driver's private log, credential-shaped lines dropped.
-/// Prefers error-report lines when any are present.
+/// Bounded tail of a driver's private log with credentials and account
+/// identifiers redacted in place. Prefers error-report lines when any are
+/// present, and keeps the *newest* lines when the bound forces a cut.
 pub fn last_error_lines_from_file(path: &Path) -> Option<String> {
     let mut file = fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
@@ -129,26 +119,50 @@ pub fn last_error_lines_from_file(path: &Path) -> Option<String> {
     } else {
         lossy.as_ref()
     };
-    let kept: Vec<&str> = text
+    let kept: Vec<String> = text
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .filter(|line| !looks_like_credential_line(line))
+        .map(redact_text)
         .collect();
     if kept.is_empty() {
         return None;
     }
-    let error_report: Vec<&str> = kept
+    let error_report: Vec<&String> = kept
         .iter()
-        .copied()
         .filter(|line| {
             let lower = line.to_ascii_lowercase();
             lower.contains("errorreport.go") || lower.contains("agent executor error")
         })
         .collect();
-    let chosen = if error_report.is_empty() { kept } else { error_report };
+    let chosen: Vec<&String> = if error_report.is_empty() {
+        kept.iter().collect()
+    } else {
+        error_report
+    };
     let start = chosen.len().saturating_sub(LAST_ERROR_MAX_LINES);
-    Some(clip_to_bytes(&chosen[start..].join("\n"), LAST_ERROR_MAX_BYTES))
+    Some(tail_lines_within_bytes(&chosen[start..], LAST_ERROR_MAX_BYTES))
+}
+
+/// Join as many of the newest `lines` as fit in `max_bytes`, in
+/// chronological order. A single over-long newest line is clipped on a
+/// UTF-8 boundary rather than dropped.
+fn tail_lines_within_bytes(lines: &[&String], max_bytes: usize) -> String {
+    let mut picked: Vec<&str> = Vec::new();
+    let mut used = 0usize;
+    for line in lines.iter().rev() {
+        let cost = line.len() + usize::from(!picked.is_empty());
+        if used + cost > max_bytes {
+            if picked.is_empty() {
+                return clip_to_bytes(line, max_bytes);
+            }
+            break;
+        }
+        used += cost;
+        picked.push(line.as_str());
+    }
+    picked.reverse();
+    picked.join("\n")
 }
 
 pub fn has_status_token(lower: &str, code: &str) -> bool {
@@ -164,22 +178,27 @@ pub fn contains_any(lower: &str, markers: &[&str]) -> bool {
     markers.iter().any(|marker| lower.contains(marker))
 }
 
-fn preferred_provider_message(text: &str) -> &str {
-    text.lines()
-        .map(str::trim)
-        .find(|line| {
-            !line.is_empty() && !looks_like_credential_line(line) && {
-                let lower = line.to_ascii_lowercase();
-                lower.contains("errorreport.go")
-                    || lower.contains("agent executor error")
-                    || lower.contains("resource_exhausted")
-                    || lower.contains("quota")
-                    || lower.contains("usage limit")
-                    || lower.contains("rate_limit")
-                    || lower.contains("rate limit")
-            }
-        })
-        .unwrap_or_else(|| text.trim())
+/// The latest line that names the provider failure, redacted. Falls back to
+/// the redacted whole text only after redaction, never the raw input.
+fn preferred_provider_message(text: &str) -> String {
+    let chosen = latest_relevant_line(text).unwrap_or_else(|| text.trim());
+    redact_text(chosen)
+}
+
+fn latest_relevant_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).rev().find(|line| {
+        if line.is_empty() {
+            return false;
+        }
+        let lower = line.to_ascii_lowercase();
+        lower.contains("errorreport.go")
+            || lower.contains("agent executor error")
+            || lower.contains("resource_exhausted")
+            || lower.contains("quota")
+            || lower.contains("usage limit")
+            || lower.contains("rate_limit")
+            || lower.contains("rate limit")
+    })
 }
 
 #[cfg(test)]
@@ -210,11 +229,60 @@ mod tests {
     }
 
     #[test]
-    fn credential_lines_are_recognised() {
-        assert!(looks_like_credential_line("Authorization: Bearer abc"));
-        assert!(looks_like_credential_line("api_key=sk-ant-secret"));
-        assert!(!looks_like_credential_line(
-            "RESOURCE_EXHAUSTED (code 429): Individual quota reached."
-        ));
+    fn credential_bearing_quota_line_is_redacted_not_persisted() {
+        let signal = signal_from_text(
+            ProviderLimitKind::QuotaExhausted,
+            "usage limit reached; api_key=sk-secret-value-12345",
+            0,
+        );
+        assert!(
+            !signal.provider_message.contains("sk-secret"),
+            "{}",
+            signal.provider_message
+        );
+        assert!(signal.provider_message.contains("usage limit reached"));
+    }
+
+    #[test]
+    fn token_assignments_and_emails_are_redacted() {
+        let text = "quota reached for bob@example.com refresh_token=abcdef12345 id_token: qwertyuiop";
+        let msg = signal_from_text(ProviderLimitKind::QuotaExhausted, text, 0).provider_message;
+        for leaked in ["bob@example.com", "abcdef12345", "qwertyuiop"] {
+            assert!(!msg.contains(leaked), "{msg}");
+        }
+    }
+
+    #[test]
+    fn task_prefixed_words_survive_redaction() {
+        let msg = signal_from_text(
+            ProviderLimitKind::QuotaExhausted,
+            "quota reached on task-runner disk-queue",
+            0,
+        )
+        .provider_message;
+        assert_eq!(msg, "quota reached on task-runner disk-queue");
+    }
+
+    #[test]
+    fn log_tail_keeps_newest_lines_and_redacts_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agy.log");
+        let mut body = String::new();
+        for i in 0..200 {
+            body.push_str(&format!(
+                "errorreport.go:1 agent executor error: retry {i} {}\n",
+                "x".repeat(60)
+            ));
+        }
+        body.push_str(
+            "errorreport.go:9 agent executor error: RESOURCE_EXHAUSTED quota reached. Resets in 3h token=abcdefgh\n",
+        );
+        std::fs::write(&path, body).unwrap();
+        let tail = last_error_lines_from_file(&path).unwrap();
+        assert!(tail.len() <= LAST_ERROR_MAX_BYTES);
+        assert!(tail.ends_with("Resets in 3h <redacted>"), "{tail}");
+        let signal = signal_from_text(ProviderLimitKind::QuotaExhausted, &tail, 0);
+        assert!(signal.provider_message.contains("RESOURCE_EXHAUSTED"));
+        assert_eq!(signal.reset_epoch_s, Some(3 * 3600));
     }
 }

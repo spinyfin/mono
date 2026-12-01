@@ -1848,18 +1848,24 @@ impl CodexDriver {
 
 fn extract_codex_provider_limit(text: &str, now_epoch_s: i64) -> Option<crate::ProviderLimitSignal> {
     use crate::provider_limit::{ProviderLimitKind, contains_any, has_status_token, signal_from_text};
-    let lower = text.to_ascii_lowercase();
-    // codex-cli 0.169.0: `usage_limit_reached` / `UsageLimitExceeded` /
-    // `workspace_*_usage_limit_reached` / `credits_depleted`, plus
-    // "You've hit your usage limit." Rate-limit types stay RateLimit.
+    // codex-cli 0.169.0 serialises CodexErrorInfo as snake_case
+    // (`usage_limit_exceeded`, `session_budget_exceeded`,
+    // `rate_limit_exceeded`, ...) and words the message with a typographic
+    // apostrophe ("You\u{2019}ve hit your usage limit."). Fold curly quotes to
+    // ASCII so one marker matches both spellings.
+    let lower = text.replace(['\u{2018}', '\u{2019}'], "'").to_ascii_lowercase();
+    // Rate-limit types (`rate_limit_exceeded`) stay RateLimit.
     if contains_any(
         &lower,
         &[
+            "usage_limit_exceeded",
+            "session_budget_exceeded",
             "usage_limit_reached",
             "usagelimitexceeded",
             "usage limit exceeded",
             "you've hit your usage limit",
             "you have hit your usage limit",
+            "hit your usage limit",
             "credits_depleted",
             "credits depleted",
             "workspace_owner_usage_limit_reached",
@@ -1870,7 +1876,13 @@ fn extract_codex_provider_limit(text: &str, now_epoch_s: i64) -> Option<crate::P
     }
     if contains_any(
         &lower,
-        &["rate_limit_reached", "rate_limit", "rate limit", "too many requests"],
+        &[
+            "rate_limit_exceeded",
+            "rate_limit_reached",
+            "rate_limit",
+            "rate limit",
+            "too many requests",
+        ],
     ) || has_status_token(&lower, "429")
         || lower.contains("http 429")
     {

@@ -374,3 +374,148 @@ async fn fatal_stop_placeholder_only_when_transcript_and_driver_log_are_empty() 
             .starts_with("driver reported terminal error: ")
     );
 }
+
+fn write_run_transcript(db: &WorkDb, workspace: &std::path::Path, exec_id: &str, lines: &[serde_json::Value]) {
+    let path = workspace.join(format!("transcript-{exec_id}.jsonl"));
+    let body: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    std::fs::write(&path, body).unwrap();
+    db.set_run_transcript_path_if_unset(exec_id, path.to_str().unwrap())
+        .unwrap();
+}
+
+fn agy_prose_row(step: u32, text: &str) -> serde_json::Value {
+    json!({"step_index": step, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": text})
+}
+
+async fn fatal_detail(db: &Arc<WorkDb>, exec_id: &str) -> (String, String) {
+    let harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let outcome = harness
+        .handler
+        .on_stop_with_turn_end(exec_id, Some(&other_turn_end()))
+        .await;
+    let detail = match outcome {
+        StopOutcome::DriverTerminalError { detail } => detail,
+        other => panic!("expected DriverTerminalError, got {other:?}"),
+    };
+    let records = db.usage_records_for_window(0, i64::MAX).unwrap();
+    let run = records.runs.iter().find(|r| r.execution_id == exec_id).unwrap();
+    (detail, run.execution_error_text.clone().unwrap())
+}
+
+#[tokio::test]
+async fn fatal_agy_stop_with_prose_still_records_quota_from_the_agy_log() {
+    let workspace = tempdir().unwrap();
+    let homes = tempdir().unwrap();
+    let _env = AgyHomesEnv::set(homes.path());
+    let (_dir, db, _product_id, _chore_id, exec_id) = fixture(workspace.path());
+    db.record_execution_launch_config(&exec_id, "agy", "gemini-3.8-flash", None)
+        .unwrap();
+    write_run_transcript(
+        &db,
+        workspace.path(),
+        &exec_id,
+        &[agy_prose_row(1, "Working on the change now.")],
+    );
+    write_agy_log(homes.path(), &exec_id, AGY_QUOTA_INCIDENT_LOG);
+
+    let (detail, error_text) = fatal_detail(&db, &exec_id).await;
+    assert!(detail.contains("agy quota exhausted"), "{detail}");
+    assert!(detail.contains("Individual quota reached"), "{detail}");
+    assert!(!detail.contains("Working on the change"), "{detail}");
+    assert!(
+        !error_text.starts_with("driver reported terminal error:"),
+        "{error_text}"
+    );
+}
+
+#[tokio::test]
+async fn fatal_agy_stop_recovers_error_message_row_without_a_log() {
+    let workspace = tempdir().unwrap();
+    let homes = tempdir().unwrap();
+    let _env = AgyHomesEnv::set(homes.path());
+    let (_dir, db, _product_id, _chore_id, exec_id) = fixture(workspace.path());
+    db.record_execution_launch_config(&exec_id, "agy", "gemini-3.8-flash", None)
+        .unwrap();
+    write_run_transcript(
+        &db,
+        workspace.path(),
+        &exec_id,
+        &[
+            agy_prose_row(1, "Starting."),
+            json!({"step_index": 2, "source": "MODEL", "type": "ERROR_MESSAGE", "status": "ERROR",
+                "error": "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 3h."}),
+        ],
+    );
+
+    let (detail, _) = fatal_detail(&db, &exec_id).await;
+    assert!(detail.contains("agy quota exhausted"), "{detail}");
+    assert!(detail.contains("Individual quota reached"), "{detail}");
+    assert!(!detail.contains("no diagnostic text"), "{detail}");
+}
+
+#[tokio::test]
+async fn fatal_stop_prose_about_quota_does_not_make_a_non_quota_failure_quota() {
+    let workspace = tempdir().unwrap();
+    let homes = tempdir().unwrap();
+    let _env = AgyHomesEnv::set(homes.path());
+    let (_dir, db, _product_id, _chore_id, exec_id) = fixture(workspace.path());
+    db.record_execution_launch_config(&exec_id, "agy", "gemini-3.8-flash", None)
+        .unwrap();
+    write_run_transcript(
+        &db,
+        workspace.path(),
+        &exec_id,
+        &[agy_prose_row(1, "The docs say: quota reached ... resets in 3h.")],
+    );
+    write_agy_log(
+        homes.path(),
+        &exec_id,
+        "E1130 20:29:08.193734 errorreport.go:282] agent executor error: invalid_argument: bad request\n",
+    );
+
+    let (detail, error_text) = fatal_detail(&db, &exec_id).await;
+    assert!(!detail.contains("quota exhausted"), "{detail}");
+    assert!(
+        error_text.starts_with("driver reported terminal error: "),
+        "{error_text}"
+    );
+    assert!(detail.contains("invalid_argument"), "{detail}");
+}
+
+#[tokio::test]
+async fn fatal_codex_usage_limit_stop_is_recorded_as_codex_quota_exhausted() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _product_id, _chore_id, exec_id) = fixture(workspace.path());
+    db.record_execution_launch_config(&exec_id, "codex", "gpt-5", None)
+        .unwrap();
+    let payload = json!({
+        "type": "task_complete",
+        "turn_id": "turn-1",
+        "last_agent_message": null,
+        "error": {
+            "message": "You\u{2019}ve hit your usage limit. Try again later.",
+            "codex_error_info": "usage_limit_exceeded",
+            "resets_at": 1_900_000_000,
+        },
+    });
+    let turn_end = codex_task_complete_turn_end(payload.clone());
+    assert_eq!(turn_end.reason, boss_protocol::StopReason::Other);
+    write_run_transcript(
+        &db,
+        workspace.path(),
+        &exec_id,
+        &[
+            json!({"type": "session_meta", "payload": {"id": "thread-1"}}),
+            json!({"type": "event_msg", "payload": payload}),
+        ],
+    );
+
+    let harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let outcome = harness.handler.on_stop_with_turn_end(&exec_id, Some(&turn_end)).await;
+    let detail = match outcome {
+        StopOutcome::DriverTerminalError { detail } => detail,
+        other => panic!("expected DriverTerminalError, got {other:?}"),
+    };
+    assert!(detail.contains("codex quota exhausted"), "{detail}");
+    assert!(detail.contains("resets at"), "{detail}");
+}

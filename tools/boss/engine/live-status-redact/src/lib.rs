@@ -318,6 +318,14 @@ fn secret_patterns() -> &'static [Regex] {
             // Generic key/value pairs that say "password=foo" or
             // "token: bar" — match the value, not the label.
             r"(?i)\b(password|passwd|pwd|api[_\-]?key|secret|token)\s*[:=]\s*[^\s,;]{6,}",
+            // Compound credential names (`refresh_token=...`,
+            // `id_token: ...`, `session_cookie=...`) that the label list
+            // above misses because `_` is a word character.
+            r"(?i)\b[a-z0-9_\-]*(password|passwd|secret|token|api[_\-]?key|cookie)[a-z0-9_\-]*\s*[:=]\s*[^\s,;]{4,}",
+            // Whole authorization header values (any scheme).
+            r"(?i)\bauthorization\s*[:=]\s*[^\r\n]+",
+            // E-mail addresses and similar account identifiers.
+            r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}",
             // AWS-shaped key/value pairs without the prefixes above.
             r"(?i)aws_[a-z_]*key[a-z_]*\s*[:=]\s*\S+",
             // Slack bot/user tokens.
@@ -351,6 +359,21 @@ mod tests {
         let out = redact_text(input);
         assert!(out.contains(REDACTED), "out = {out}");
         assert!(!out.contains("sk-ant-api03"), "out = {out}");
+    }
+
+    #[test]
+    fn redacts_compound_token_names_and_emails() {
+        let out = redact_text("refresh_token=abcdef123 id_token: zzzzzzzz user bob@example.com failed");
+        assert!(!out.contains("abcdef123"), "out = {out}");
+        assert!(!out.contains("zzzzzzzz"), "out = {out}");
+        assert!(!out.contains("bob@example.com"), "out = {out}");
+        assert!(out.contains("failed"), "out = {out}");
+    }
+
+    #[test]
+    fn keeps_task_prefixed_words() {
+        let out = redact_text("task-runner and disk-full risk-high ask-again");
+        assert_eq!(out, "task-runner and disk-full risk-high ask-again");
     }
 
     #[test]

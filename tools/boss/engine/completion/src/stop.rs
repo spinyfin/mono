@@ -1809,56 +1809,113 @@ must not be asked to open one",
         outcome
     }
 
-    /// Recover a fatal-driver diagnostic from assistant transcript prose
-    /// first, then the driver's own last error lines. The "no diagnostic"
-    /// sentence is only used when both sources are empty.
+    /// Recover a fatal-driver diagnostic. The driver's own error text wins:
+    /// transcript error rows ([`AgentDriver::extract_error_from_transcript`]),
+    /// the driver's private log tail, and a final `Codex reported a fatal
+    /// error:` turn. Only when none exists does the last assistant prose turn
+    /// stand in, and only when that is absent too is the no-diagnostic
+    /// sentence used. Quota detection runs on the driver error text alone,
+    /// never on assistant prose, so a worker merely discussing quotas cannot
+    /// be recorded as quota-exhausted.
+    ///
+    /// [`AgentDriver::extract_error_from_transcript`]: crate::driver::AgentDriver::extract_error_from_transcript
     pub(super) async fn recover_fatal_driver_detail(&self, execution_id: &str) -> RecoveredFatalDriverDetail {
-        let transcript = self
-            .read_final_triage_message(execution_id)
-            .await
-            .into_message()
-            .map(|text| text.trim().to_owned())
-            .filter(|text| !text.is_empty());
+        // Waits out the transcript flush race before the file is read below.
+        let _ = self.read_final_triage_message(execution_id).await;
         let driver = crate::driver_transcript::driver_for_spawned_execution(&self.work_db, execution_id)
             .or_else(|| crate::driver_transcript::driver_for_execution(&self.work_db, execution_id));
-        let log_text = driver
-            .as_ref()
-            .and_then(|d| d.last_error_lines(execution_id))
-            .map(|text| text.trim().to_owned())
-            .filter(|text| !text.is_empty());
-        let raw = match (transcript, log_text) {
-            (Some(text), _) => text,
-            (_, Some(text)) => text,
-            (None, None) => "the driver reported a fatal error but no diagnostic text was recovered from \
-                 the transcript or the driver's log"
-                .to_owned(),
-        };
+
+        let mut error_parts: Vec<String> = Vec::new();
+        let mut last_prose: Option<String> = None;
+        if let Ok(Some(path)) = self.work_db.transcript_path_for_execution(execution_id)
+            && let Ok(content) = tokio::fs::read_to_string(&path).await
+        {
+            if let Some(driver) = driver.as_deref() {
+                let rows: Vec<serde_json::Value> =
+                    crate::driver_transcript::normalized_transcript_values(Some(driver), &content).collect();
+                if let Some(text) = driver.extract_error_from_transcript(&rows) {
+                    error_parts.push(text);
+                }
+            }
+            let events = crate::driver_transcript::parse_transcript_with_driver(driver.as_deref(), &content);
+            let prose: Vec<String> = events
+                .iter()
+                .filter_map(|event| match &event.kind {
+                    crate::transcript_markdown::TranscriptEventKind::AssistantText(text) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect();
+            if let Some(fatal) = prose
+                .iter()
+                .rev()
+                .find_map(|text| text.trim().strip_prefix(CODEX_FATAL_ERROR_PREFIX).map(str::trim))
+                .filter(|text| !text.is_empty())
+            {
+                error_parts.push(fatal.to_owned());
+            }
+            last_prose = prose
+                .iter()
+                .rev()
+                .map(|text| text.trim())
+                .find(|text| !text.is_empty())
+                .map(ToOwned::to_owned);
+        }
+        if let Some(text) = driver.as_ref().and_then(|d| d.last_error_lines(execution_id)) {
+            error_parts.push(text);
+        }
+        let mut deduped: Vec<String> = Vec::new();
+        for part in error_parts {
+            let part = part.trim().to_owned();
+            if !part.is_empty() && !deduped.contains(&part) {
+                deduped.push(part);
+            }
+        }
+        let driver_error = (!deduped.is_empty()).then(|| deduped.join("\n"));
+
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
-        let signal = driver.as_ref().and_then(|d| d.extract_provider_limit(&raw, now));
+        let signal = driver_error
+            .as_deref()
+            .and_then(|text| driver.as_ref().and_then(|d| d.extract_provider_limit(text, now)));
         let driver_name = driver.as_ref().map(|d| d.descriptor().name.to_owned());
+        let had_diagnostic = driver_error.is_some() || last_prose.is_some();
+        let raw = driver_error
+            .or(last_prose)
+            .unwrap_or_else(|| NO_FATAL_DIAGNOSTIC.to_owned());
         let detail = match signal.as_ref() {
             Some(signal) if signal.worker_error_class(now) == crate::driver::WorkerErrorClass::QuotaExhausted => {
                 crate::driver::format_quota_terminal_detail(driver_name.as_deref().unwrap_or("worker"), signal)
             }
             _ => raw.clone(),
         };
-        RecoveredFatalDriverDetail {
-            detail,
-            raw,
-            signal,
-            driver_name,
-            now_epoch_s: now,
-        }
+        RecoveredFatalDriverDetail::builder()
+            .detail(detail)
+            .raw(raw)
+            .maybe_signal(signal)
+            .maybe_driver_name(driver_name)
+            .now_epoch_s(now)
+            .had_diagnostic(had_diagnostic)
+            .build()
     }
 }
 
+/// Prefix the Codex progress normaliser puts on a rollout's fatal error turn.
+const CODEX_FATAL_ERROR_PREFIX: &str = "Codex reported a fatal error:";
+
+/// Detail recorded when a fatal boundary carried no recoverable text.
+const NO_FATAL_DIAGNOSTIC: &str = "the driver reported a fatal error but no diagnostic text was recovered from \
+     the transcript or the driver's log";
+
 /// Diagnostic recovered for a `StopReason::Other` boundary.
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 pub(super) struct RecoveredFatalDriverDetail {
     pub detail: String,
     pub raw: String,
     pub signal: Option<crate::driver::ProviderLimitSignal>,
     pub driver_name: Option<String>,
     pub now_epoch_s: i64,
+    /// False when `detail` is the no-diagnostic placeholder.
+    pub had_diagnostic: bool,
 }
 
 impl RecoveredFatalDriverDetail {
@@ -1869,13 +1926,10 @@ impl RecoveredFatalDriverDetail {
     }
 
     pub(super) fn detail_for_progression(&self) -> String {
-        if self.detail
-            == "the driver reported a fatal error but no diagnostic text was recovered from \
-                 the transcript or the driver's log"
-        {
-            "the driver reported a fatal error".to_owned()
-        } else {
+        if self.had_diagnostic {
             self.detail.clone()
+        } else {
+            "the driver reported a fatal error".to_owned()
         }
     }
 }

@@ -2537,18 +2537,36 @@ pub trait AgentDriver: Send + Sync {
     /// oldest-first.
     fn extract_error_from_transcript(&self, lines: &[serde_json::Value]) -> Option<String>;
 
-    // ControlVerbs: probe / interrupt / stop / reap / classify-error.
-    // Defaults: unsupported probe/interrupt, process-only stop, process-group reap.
+    // ── ControlVerbs capability ─────────────────────────────────────────────
+    //
+    // probe / interrupt / stop / reap / classify-error. Each verb is a
+    // declarative plan the engine executes over its own transport (pane
+    // RPCs, process signals). Defaults are the safe answers: unsupported
+    // for probe/interrupt (fire-and-forget), process-only stop, process-
+    // group reap. Override only with evidence about the actual process.
 
     /// Classify a raw error string from the worker's output for
     /// transient-recovery decisions. Provider-specific: must not route
     /// through another driver's classifier.
     fn classify_error(&self, raw_output: &str) -> WorkerErrorClass;
 
+    /// Recognise a provider quota or rate-limit failure in raw driver error
+    /// text (a transcript error row, a log tail, a fatal stop message).
+    ///
+    /// `now_epoch_s` is supplied by the caller so the implementation is pure:
+    /// relative phrasing ("resets in 3h") is resolved against it, and an
+    /// unparseable reset is left absent rather than invented. The returned
+    /// message is bounded in size and has credentials and account identifiers
+    /// redacted. Returns `None` for any other kind of failure.
     fn extract_provider_limit(&self, _text: &str, _now_epoch_s: i64) -> Option<ProviderLimitSignal> {
         None
     }
 
+    /// The tail of this driver's own private error log for the run
+    /// `run_id` (the execution id), for fatal runs whose transcript carries
+    /// no error row. Bounded to a few KiB of the newest lines, with
+    /// credentials and account identifiers redacted in place. `None` when the
+    /// driver keeps no such log or it holds nothing relevant.
     fn last_error_lines(&self, _run_id: &str) -> Option<String> {
         None
     }

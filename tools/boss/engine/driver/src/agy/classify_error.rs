@@ -77,57 +77,14 @@ pub(super) fn classify_agy_error(text: &str) -> WorkerErrorClass {
     if let Some(signal) = extract_agy_provider_limit(text, now) {
         return signal.worker_error_class(now);
     }
+    // Quota / rate-limit vocabulary lives only in `extract_agy_provider_limit`
+    // above; everything it recognised has already returned.
     let lower = text.to_ascii_lowercase();
     // Keep status-code boundaries: JSON punctuation and line wraps are OK,
     // but 5000, an identifier, or a path containing 500 must not imply HTTP 500.
-    let has_status = |code: &str| {
-        lower
-            .split(|c: char| {
-                c.is_ascii_whitespace()
-                    || matches!(c, ':' | ',' | '.' | ';' | '=' | '"' | '[' | ']' | '{' | '}' | '(' | ')')
-            })
-            .any(|word| word == code)
-    };
-    let has = |markers: &[&str]| markers.iter().any(|marker| lower.contains(marker));
+    let has_status = |code: &str| has_status_token(&lower, code);
+    let has = |markers: &[&str]| contains_any(&lower, markers);
 
-    // Google's per-minute / per-second throttle uses quota wording
-    // (`Quota exceeded for quota metric '… per minute'`). That is a
-    // short-window rate limit, not an exhausted daily/account quota, so
-    // it stays on bounded retry. Check it before the exhaustion branch.
-    let has_quota_wording = has(&[
-        "quota_exhausted",
-        "quota exhausted",
-        "quota_exceeded",
-        "quota exceeded",
-        "quota has been exceeded",
-        "quota has been exhausted",
-        "exhausted your quota",
-    ]);
-    if has_quota_wording
-        && has(&[
-            "per minute",
-            "perminute",
-            "per_minute",
-            "per second",
-            "retrydelay",
-            "retry in",
-        ])
-    {
-        return WorkerErrorClass::Transient;
-    }
-    // Exhaustion (account/model/day) escalates without retry. Generic
-    // "quota exceeded" without a window or exhaustion phrasing is not
-    // enough: Google uses that prefix for the per-minute throttle too.
-    if has(&[
-        "quota_exhausted",
-        "quota exhausted",
-        "quota has been exhausted",
-        "exhausted your quota",
-        "subscription limit for this account is used up",
-    ]) || (has_quota_wording && has(&["per day", "perday", "per_day"]))
-    {
-        return WorkerErrorClass::QuotaExhausted;
-    }
     if has(&["eligibility check failed"]) && has_status("500") {
         return WorkerErrorClass::EligibilityServiceFailure;
     }
@@ -150,9 +107,6 @@ pub(super) fn classify_agy_error(text: &str) -> WorkerErrorClass {
         return WorkerErrorClass::Permanent;
     }
     if has(&[
-        "too many requests",
-        "rate limit",
-        "rate_limit",
         "internal server error",
         "service unavailable",
         "deadline_exceeded",
@@ -164,7 +118,7 @@ pub(super) fn classify_agy_error(text: &str) -> WorkerErrorClass {
         "econnrefused",
         "unexpected eof",
         "timed out",
-    ]) || ["429", "500", "502", "503", "504"].iter().any(|code| has_status(code))
+    ]) || ["500", "502", "503", "504"].iter().any(|code| has_status(code))
     {
         return WorkerErrorClass::Transient;
     }

@@ -95,7 +95,9 @@ pub fn parse_retry_after_secs(text: &str) -> Option<u64> {
 ///
 /// Handles relative compact durations (`Resets in 52h32m50s`), labeled
 /// `resets_at` / `resetsAt` epochs or RFC 3339 values, Claude's
-/// clock-time-with-zone wording, and a bare RFC 3339 timestamp. Clock-time
+/// clock-time-with-zone wording, and an RFC 3339 timestamp that directly follows
+/// a reset clause (`resets`, `try again at`, `retry at`, `available at`, `until`).
+/// A timestamp elsewhere in the text (for example a log prefix) is not a reset. Clock-time
 /// prose without a timezone (for example Codex's `Try again at Oct 20th,
 /// 2026 3:15 PM`) is unparseable and yields `None`.
 pub fn parse_reset_epoch(text: &str, now_epoch_s: i64) -> Option<i64> {
@@ -108,7 +110,7 @@ pub fn parse_reset_epoch(text: &str, now_epoch_s: i64) -> Option<i64> {
     if let Some(epoch) = scan_claude_reset(text, now_epoch_s) {
         return Some(epoch);
     }
-    scan_rfc3339(text)
+    scan_labeled_rfc3339(text)
 }
 
 /// Reset epoch and retry-after duration parsed from the same text.
@@ -202,7 +204,7 @@ fn scan_claude_reset(text: &str, now_epoch_s: i64) -> Option<i64> {
             .get(abs..)?
             .trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ':');
         // Skip the relative "in …" form; that is handled above.
-        if rest.len() >= 2 && rest[..2].eq_ignore_ascii_case("in") {
+        if rest.get(..2).is_some_and(|head| head.eq_ignore_ascii_case("in")) {
             search_from = abs.max(search_from + 1);
             continue;
         }
@@ -214,25 +216,49 @@ fn scan_claude_reset(text: &str, now_epoch_s: i64) -> Option<i64> {
     None
 }
 
-fn scan_rfc3339(text: &str) -> Option<i64> {
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i + 19 <= bytes.len() {
-        if bytes[i].is_ascii_digit()
-            && bytes.get(i + 4) == Some(&b'-')
-            && bytes.get(i + 7) == Some(&b'-')
-            && matches!(bytes.get(i + 10), Some(b'T' | b't' | b' '))
-        {
-            let max_end = (i + 35).min(bytes.len());
-            for end in (i + 19..=max_end).rev() {
-                if let Some(epoch) = parse_iso8601_lenient(&text[i..end]) {
+const RFC3339_RESET_LABELS: [&str; 7] = [
+    "try again at",
+    "retry at",
+    "available at",
+    "resets at",
+    "reset at",
+    "resets",
+    "until",
+];
+
+fn scan_labeled_rfc3339(text: &str) -> Option<i64> {
+    let lower = text.to_ascii_lowercase();
+    for label in RFC3339_RESET_LABELS {
+        let mut search_from = 0;
+        while let Some(pos) = lower[search_from..].find(label) {
+            let abs = search_from + pos + label.len();
+            if let Some(rest) = text.get(abs..) {
+                let rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ':');
+                if let Some(epoch) = parse_rfc3339_prefix(rest) {
                     return Some(epoch);
                 }
             }
+            search_from = abs.max(search_from + 1);
         }
-        i += 1;
     }
     None
+}
+
+/// Parse an RFC 3339-shaped timestamp at the very start of `text`.
+fn parse_rfc3339_prefix(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 19
+        || !bytes[0].is_ascii_digit()
+        || bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || !matches!(bytes.get(10), Some(b'T' | b't' | b' '))
+    {
+        return None;
+    }
+    let max_end = 35.min(bytes.len());
+    (19..=max_end)
+        .rev()
+        .find_map(|end| text.get(..end).and_then(parse_iso8601_lenient))
 }
 
 #[cfg(test)]
@@ -305,5 +331,32 @@ mod tests {
     #[test]
     fn unknown_timezone_drops_the_reset() {
         assert_eq!(parse_claude_reset_epoch("Aug 25 at 7pm (Not/AZone)", fixed_now()), None);
+    }
+
+    #[test]
+    fn multibyte_text_after_markers_does_not_panic() {
+        assert_eq!(parse_reset_epoch("resets — unavailable", 0), None);
+        assert_eq!(parse_reset_epoch("resets \u{2018}soon\u{2019}", 0), None);
+        assert_eq!(parse_reset_epoch("resets 2026-11-30 20:29 \u{2192} retry", 0), None);
+        assert!(parse_reset_epoch("resets 2026-11-30T15:00:00Z \u{2014} later", 0).is_some());
+        assert_eq!(
+            parse_reset_epoch("try again at 2026-11-30 20:29 \u{2192} retry", 0),
+            None
+        );
+    }
+
+    #[test]
+    fn bare_log_timestamp_is_not_a_reset() {
+        assert_eq!(
+            parse_reset_epoch("2026-11-30T20:29:08Z rate_limit: too many requests", 0),
+            None
+        );
+        let (reset, retry) = parse_reset_fields("2026-11-30T20:29:08Z rate_limit. Retry-After: 8s", 100);
+        assert_eq!((reset, retry), (Some(108), Some(8)));
+    }
+
+    #[test]
+    fn rfc3339_after_reset_clause_parses() {
+        assert!(parse_reset_epoch("quota reached; resets at 2026-12-01T00:00:00Z", 0).is_some());
     }
 }

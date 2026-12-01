@@ -74,26 +74,21 @@ const PERMANENT_MARKERS: &[&str] = &[
 ];
 
 /// Substrings marking a **transient**, retryable failure: xAI's
-/// `rate_limit` / `server_error` `StopFailure` classes (503/529 fold into
-/// `rate_limit` per Grok's own docs), plus generic transport-level errors.
+/// `server_error` `StopFailure` class and 5xx/529 capacity errors, plus
+/// generic transport-level errors. `rate_limit` / 429 wording never reaches
+/// this list: `extract_grok_provider_limit` claims it first.
 const TRANSIENT_MARKERS: &[&str] = &[
-    "rate_limit",
-    "rate limit",
-    "too many requests",
     "server_error",
-    " 429 ",
     " 500 ",
     " 502 ",
     " 503 ",
     " 504 ",
     " 529 ",
-    "http 429",
     "http 500",
     "http 502",
     "http 503",
     "http 504",
     "http 529",
-    "error code: 429",
     "error code: 500",
     "error code: 502",
     "error code: 503",
