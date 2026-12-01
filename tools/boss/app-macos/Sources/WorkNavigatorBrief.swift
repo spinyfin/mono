@@ -2,9 +2,11 @@ import SwiftUI
 
 /// Owns asynchronous preparation and caching for the Navigator brief preview.
 /// Switching documents updates immediately: cache hits render synchronously,
-/// while cache misses clear the previous content into `.loading` immediately
-/// and guard completion with a monotonic request generation counter so rapid
-/// back-and-forth switches cannot let a late reply overwrite a newer selection.
+/// while cache misses on a different document clear the previous content into
+/// `.loading` immediately. A source change within the same document keeps the
+/// previous ready document on screen until the new one is prepared. Completion
+/// is guarded by a monotonic request generation counter so rapid back-and-forth
+/// switches cannot let a late reply overwrite a newer selection.
 @MainActor
 final class NavigatorBriefPreviewController: ObservableObject {
     enum State {
@@ -33,6 +35,7 @@ final class NavigatorBriefPreviewController: ObservableObject {
 
     @Published private(set) var state: State?
     private(set) var generation: UInt64 = 0
+    private var currentDocumentID: String?
     private var loadTask: Task<Void, Never>?
     private let cache: PreparedMarkdownCache
     private let loader: Loader
@@ -50,15 +53,21 @@ final class NavigatorBriefPreviewController: ObservableObject {
     }
 
     static let defaultLoader: Loader = { key in
-        // Compute pure table-measure and line-start scans off the main actor,
-        // which also yields the click frame so the loading state paints before
-        // Textual's @MainActor parser runs its single pass.
+        // The pure table-measure and line-start scans run detached, which also
+        // yields the click frame so the loading state paints. The CommonMark
+        // parse itself is @MainActor and runs in a later main-actor turn.
         let (measure, lineStarts) = await Task.detached(priority: .userInitiated) {
             (
                 MarkdownDocumentMeasure.forSource(key.source),
                 MarkdownHeadingSections.lineStarts(in: key.source)
             )
         }.value
+        // A superseded request must not pay for the main-actor parse.
+        if Task.isCancelled {
+            return PreparedMarkdownDocument(
+                key: key, chunks: [], parsed: [], editorialTopSpacings: [], documentMeasure: 0
+            )
+        }
         return await MainActor.run {
             PreparedMarkdownDocument.prepare(
                 source: key.source,
@@ -70,26 +79,33 @@ final class NavigatorBriefPreviewController: ObservableObject {
         }
     }
 
-    /// Ensure the preview reflects `key`. Cache hits apply synchronously;
-    /// cache misses switch to `.loading(key)` immediately and prepare off the
-    /// main actor under a fresh generation number.
-    func select(_ key: PreparedMarkdownKey) {
+    /// Ensure the preview reflects `key`. Cache hits apply synchronously. A
+    /// cache miss for a different document (or an unidentified one) switches to
+    /// `.loading(key)` immediately, so stale content never lingers under the new
+    /// selection. A cache miss for the same `documentID` keeps the previous
+    /// ready document on screen until the new one is prepared. The scans run
+    /// detached and the parse in a later main-actor turn, under a fresh
+    /// generation number.
+    func select(_ key: PreparedMarkdownKey, documentID: String? = nil) {
         if let state, state.key == key {
+            currentDocumentID = documentID
             return
         }
         loadTask?.cancel()
         loadTask = nil
         generation &+= 1
         let targetGeneration = generation
+        let sameDocument = documentID != nil && documentID == currentDocumentID
+        currentDocumentID = documentID
 
         if let cached = cache.get(key) {
             state = .ready(cached)
             return
         }
 
-        // Clear any previously displayed document immediately so stale content
-        // never lingers under the new selection while parsing runs.
-        state = .loading(key)
+        if !(sameDocument && state?.preparedDocument != nil) {
+            state = .loading(key)
+        }
         let loader = self.loader
         loadTask = Task { [weak self] in
             let prepared = await loader(key)
@@ -108,6 +124,9 @@ final class NavigatorBriefPreviewController: ObservableObject {
 struct WorkNavigatorBrief: View {
     let context: NavigatorDetailContext
     @StateObject private var preview = NavigatorBriefPreviewController()
+    /// True while the editor (not the preview) is showing; the preview is not
+    /// refreshed per keystroke, only when the user returns to it.
+    @State private var editorShown = false
     private var model: ChatViewModel { context.model }
     private var root: WorkTask { context.root }
     private var document: WorkTask { model.navigatorDocumentTask(for: root) }
@@ -131,11 +150,10 @@ struct WorkNavigatorBrief: View {
         )
     }
 
+    /// The ready document, which may briefly lag `previewKey` for a same-document
+    /// source change; the viewer renders the prepared document's own source.
     private var preparedForCurrentDocument: PreparedMarkdownDocument? {
-        guard let prepared = preview.state?.preparedDocument, prepared.key == previewKey else {
-            return nil
-        }
-        return prepared
+        preview.state?.preparedDocument
     }
 
     var body: some View {
@@ -155,6 +173,7 @@ struct WorkNavigatorBrief: View {
                 headerLeading: hasMultipleDocuments ? AnyView(documentPicker) : nil,
                 preparedDocument: prepared,
                 isLoadingPreview: isLoading,
+                onEditorVisibilityChange: { editorShown = $0 },
                 onEdit: { model.beginNavigatorBriefEdit(document) },
                 onCancel: { model.cancelNavigatorBriefEdit(document) },
                 onSave: { _ = model.saveNavigatorBrief(document) },
@@ -162,10 +181,16 @@ struct WorkNavigatorBrief: View {
             )
         }
         .onAppear {
-            preview.select(key)
+            if !model.navigatorBriefIsEditing(document.id) {
+                preview.select(key, documentID: document.id)
+            }
         }
         .onChange(of: key) { _, newKey in
-            preview.select(newKey)
+            guard !editorShown else { return }
+            preview.select(newKey, documentID: document.id)
+        }
+        .onChange(of: editorShown) { _, shown in
+            if !shown { preview.select(previewKey, documentID: document.id) }
         }
     }
 
@@ -182,7 +207,8 @@ struct WorkNavigatorBrief: View {
                             source: nextText,
                             collapsedHeadings: RevisionBriefCollapsibleHeadings.collapsedByDefault(in: nextText),
                             baseURL: nil
-                        )
+                        ),
+                        documentID: nextDoc.id
                     )
                 }
             )) {

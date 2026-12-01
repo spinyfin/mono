@@ -190,7 +190,7 @@ struct MarkdownDocumentChrome: View {
     /// header and its rule are dropped and the side padding is tightened to
     /// match the surrounding pane.
     var compact: Bool = false
-    /// Optional pre-parsed document prepared off-main or fetched from
+    /// Optional pre-parsed document prepared by the caller or fetched from
     /// `PreparedMarkdownCache`. When its key matches the current source,
     /// collapsed headings, and base URL, `MarkdownDocumentColumn` renders it
     /// directly without re-parsing on the main actor.
@@ -461,7 +461,15 @@ private struct MarkdownDocumentColumn: View {
                 syncFindState()
             }
         }
+        .onChange(of: preparedDocument?.key) { _, _ in
+            // StructuredText ignores parser-instance changes, so a chunk whose
+            // text is unchanged but whose resolved attributes changed (for
+            // example a reference-link definition elsewhere in the document)
+            // only re-parses when its tagged markup changes.
+            highlightGeneration &+= 1
+        }
         .onChange(of: source) { _, newSource in
+            highlightGeneration &+= 1
             findCorpusKey = nil
             if matchingPrepared == nil {
                 refreshCachedChunks(source: newSource, headings: collapsedByDefaultHeadings)
@@ -471,6 +479,7 @@ private struct MarkdownDocumentColumn: View {
             }
         }
         .onChange(of: collapsedByDefaultHeadings) { _, headings in
+            highlightGeneration &+= 1
             findCorpusKey = nil
             if matchingPrepared == nil {
                 refreshCachedChunks(source: source, headings: headings)
@@ -480,6 +489,7 @@ private struct MarkdownDocumentColumn: View {
             }
         }
         .onChange(of: baseURL) { _, _ in
+            highlightGeneration &+= 1
             findCorpusKey = nil
             if findState.isActive {
                 syncFindState()

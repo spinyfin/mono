@@ -909,6 +909,8 @@ struct WorkItemBriefEditor: View {
     var preparedDocument: PreparedMarkdownDocument? = nil
     /// True while a cold document is being prepared asynchronously.
     var isLoadingPreview: Bool = false
+    /// Reports whether the editor (rather than the preview) is showing.
+    var onEditorVisibilityChange: (Bool) -> Void = { _ in }
     var onEdit: () -> Void
     var onCancel: () -> Void
     var onSave: () -> Void
@@ -990,14 +992,19 @@ struct WorkItemBriefEditor: View {
                 .background(BossMarkdownPalette.ground)
                 .accessibilityIdentifier("navigator-brief-loading")
             } else {
+                // Render the prepared document's own source so a same-document
+                // update keeps the previous content on screen until the new one
+                // is ready. Identity is scoped to the viewer so per-document
+                // state (sections, scroll, find) never leaks across documents.
                 MarkdownDocumentChrome(
                     title: title,
-                    source: draft,
+                    source: preparedDocument?.key.source ?? draft,
                     commentsEnabled: false,
-                    collapsedByDefaultHeadings: collapsedHeadings,
+                    collapsedByDefaultHeadings: preparedDocument?.key.collapsedHeadings ?? collapsedHeadings,
                     compact: true,
                     preparedDocument: preparedDocument
                 )
+                .id(documentID)
                 .frame(maxWidth: .infinity, minHeight: 80, alignment: .topLeading)
             }
         }
@@ -1009,6 +1016,7 @@ struct WorkItemBriefEditor: View {
             if editing { showsEditor = true }
             if !editing && draft == source { showsEditor = false }
         }
+        .onChange(of: showsEditor) { _, shown in onEditorVisibilityChange(shown) }
         .onAppear { if isEditing { showsEditor = true } }
     }
 }

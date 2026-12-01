@@ -272,103 +272,46 @@ final class NavigatorLayoutTests: XCTestCase {
         )
     }
 
-    func testBriefSwitchTimingMeasurement() throws {
-        PreparedMarkdownCache.shared.removeAll()
-        var parts = ["# Large Project Task Brief\n\nOverview with **bold**, `inline_code`, and a [reference](https://example.com).\n"]
-        for i in 1...30 {
-            parts.append("""
-
-            ## Section \(i): Subsystem details
-
-            Paragraph \(i) describing architecture, invariants, and edge cases across multiple files and layers.
-
-            - First requirement item \(i) with `code_identifier_\(i)`
-            - Second requirement item \(i)
-              - Nested detail \(i).1
-              - Nested detail \(i).2
-
-            ```swift
-            struct Example\(i) {
-                let id: String
-                let count: Int
+    func testBriefPreviewControllerKeepsReadyDocumentForSameDocumentUpdates() async throws {
+        let cache = PreparedMarkdownCache(maxEntries: 8, maxTotalBytes: 1024 * 1024)
+        var loadCalls = 0
+        let controller = NavigatorBriefPreviewController(cache: cache) { key in
+            await MainActor.run {
+                loadCalls += 1
+                return PreparedMarkdownDocument.prepare(source: key.source, collapsedHeadings: [], baseURL: nil)
             }
-            ```
-
-            | Column A | Column B | Column C |
-            | --- | --- | --- |
-            | row \(i)a | row \(i)b | row \(i)c |
-
-            """)
         }
-        let largeOriginal = parts.joined()
-        var root = NavigatorTestFixture.task()
-        root.description = largeOriginal
-        var rev1 = NavigatorTestFixture.task("rev1", rootID: "root")
-        rev1.revisionSeq = 1
-        rev1.description = RevisionBriefCaptureFixture.engineShaped
-        var rev2 = NavigatorTestFixture.task("revision", rootID: "root")
-        rev2.revisionSeq = 2
-        rev2.description = RevisionBriefCaptureFixture.engineShaped
-
-        let m = model([root, rev1, rev2])
-        m.isConnected = true
-        m.navigator.historicalDocumentByRoot[root.id] = rev1.id
-        m.setNavigatorDocument(.historical, rootID: root.id)
-
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1000, height: 700),
-            styleMask: [.titled], backing: .buffered, defer: false
-        )
-        let host = NSHostingView(rootView: WorkNavigatorDetail(model: m, registry: .navigator(workspace: nil)))
-        host.frame = NSRect(x: 0, y: 0, width: 1000, height: 700)
-        window.contentView = host
-        func settle() {
-            host.layoutSubtreeIfNeeded()
-            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-            host.layoutSubtreeIfNeeded()
+        func waitUntil(_ label: String, predicate: () -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(5)
+            while !predicate(), Date() < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertTrue(predicate(), "Timed out waiting for \(label)")
         }
-        settle()
+        let v1 = PreparedMarkdownKey(source: "# Brief\n\nOne.", collapsedHeadings: [], baseURL: nil)
+        let v2 = PreparedMarkdownKey(source: "# Brief\n\nTwo.", collapsedHeadings: [], baseURL: nil)
+        let other = PreparedMarkdownKey(source: "# Other\n\nThree.", collapsedHeadings: [], baseURL: nil)
 
-        // Single-pass prepare cost (off main thread in production)
-        let p0 = CFAbsoluteTimeGetCurrent()
-        let prepared = PreparedMarkdownDocument.prepare(
-            source: largeOriginal,
-            collapsedHeadings: RevisionBriefCollapsibleHeadings.collapsedByDefault(in: largeOriginal),
-            baseURL: nil
-        )
-        let p1 = CFAbsoluteTimeGetCurrent()
-        XCTAssertEqual(prepared.chunks.count, 31)
+        // Cold selection shows loading, then ready.
+        controller.select(v1, documentID: "doc")
+        XCTAssertTrue(controller.state?.isLoading == true)
+        try await waitUntil("v1 ready") { controller.state?.preparedDocument?.key == v1 }
 
-        // Cold switch Historical ask -> Original brief (click-frame main-thread cost)
-        PreparedMarkdownCache.shared.removeAll()
-        let s0 = CFAbsoluteTimeGetCurrent()
-        m.setNavigatorDocument(.original, rootID: root.id)
-        host.layoutSubtreeIfNeeded()
-        let s1 = CFAbsoluteTimeGetCurrent()
-        let deadline = Date().addingTimeInterval(2.0)
-        let originalKey = PreparedMarkdownKey(source: largeOriginal, collapsedHeadings: [], baseURL: nil)
-        while PreparedMarkdownCache.shared.get(originalKey) == nil, Date() < deadline {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.005))
-        }
-        host.layoutSubtreeIfNeeded()
-        let s2 = CFAbsoluteTimeGetCurrent()
+        // Same-document source change keeps v1 on screen until v2 is ready.
+        controller.select(v2, documentID: "doc")
+        XCTAssertEqual(controller.state?.preparedDocument?.key, v1)
+        try await waitUntil("v2 ready") { controller.state?.preparedDocument?.key == v2 }
 
-        // Switch Original -> Current ask
-        m.setNavigatorDocument(.currentAsk, rootID: root.id)
-        settle()
+        // A different document goes straight to loading with no stale content.
+        controller.select(other, documentID: "other")
+        XCTAssertTrue(controller.state?.isLoading == true)
+        XCTAssertNil(controller.state?.preparedDocument)
+        try await waitUntil("other ready") { controller.state?.preparedDocument?.key == other }
 
-        // Repeat switch Current ask -> Original brief (warm cache hit)
-        let r0 = CFAbsoluteTimeGetCurrent()
-        m.setNavigatorDocument(.original, rootID: root.id)
-        host.layoutSubtreeIfNeeded()
-        let r1 = CFAbsoluteTimeGetCurrent()
-
-        print(String(format: "AFTER_TIMING bytes=%d single_pass_prepare_ms=%.1f cold_click_frame_ms=%.1f cold_ready_ms=%.1f warm_repeat_ms=%.1f",
-                     largeOriginal.utf8.count,
-                     (p1 - p0) * 1000,
-                     (s1 - s0) * 1000,
-                     (s2 - s0) * 1000,
-                     (r1 - r0) * 1000))
-        withExtendedLifetime(window) {}
+        // Warm switch back is a synchronous cache hit with no further loads.
+        let calls = loadCalls
+        controller.select(v2, documentID: "doc")
+        XCTAssertEqual(controller.state?.preparedDocument?.key, v2)
+        XCTAssertEqual(loadCalls, calls)
     }
 }

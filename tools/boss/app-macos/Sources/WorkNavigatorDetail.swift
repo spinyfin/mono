@@ -231,9 +231,9 @@ private struct NavigatorFallbackDetail: View {
     }
 }
 
-/// Compact segmented-style tab strip for the Navigator detail panel.
-/// Renders a prominent colored count pill on the Attention tab when open items
-/// exist, replacing the separate "Attention needed (N)" button.
+/// Compact tab strip for the Navigator detail panel. The Attention tab shows a
+/// prominent count pill while open items exist, so the count is visible from
+/// any tab.
 private struct NavigatorDetailTabBar: View {
     let tabs: [NavigatorDetailSlot]
     @Binding var selection: NavigatorDetailSlot
