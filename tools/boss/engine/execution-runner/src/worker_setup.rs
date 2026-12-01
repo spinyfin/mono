@@ -563,16 +563,16 @@ fn render_worker_rules_body(input: &WorkerSetupInput, preamble: &str, config_dir
          \n\
          ## Merge-conflict telemetry\n\
          \n\
-         Conflicts the deterministic resolvers resolve are recorded for you:\n\
+         Fully mechanical conflict resolutions are recorded for you:\n\
          `{cube} workspace local-rebase` and `{boss} engine conflicts\n\
-         resolve-rebase` both report them, so never record those files again.\n\
+         resolve-rebase` report when recording succeeded; do not record those files again.\n\
          \n\
          If you ever run `{cube} workspace rebase` mid-task (e.g. to sync with\n\
          `main` before pushing, or because a push was rejected) and it reports\n\
          `REBASED_WITH_CONFLICTS`, first run `{boss} engine conflicts\n\
          resolve-rebase --destination <main_branch>@origin`, which resolves\n\
          lockfile and other mechanical conflicts. Resolve what it leaves as\n\
-         normal, then AFTER resolving, for the files you resolved by hand, run:\n\
+         normal, then AFTER resolving, record ALL conflicted files (including the mechanical subset) in one call:\n\
          \n\
          ```sh\n\
          {boss} engine conflicts record-producer --execution-id <your execution id> \\\n\

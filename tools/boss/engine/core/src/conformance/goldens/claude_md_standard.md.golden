@@ -261,16 +261,16 @@ gh api repos/<owner>/<repo>/pulls/<n> --jq .head.sha
 
 ## Merge-conflict telemetry
 
-Conflicts the deterministic resolvers resolve are recorded for you:
+Fully mechanical conflict resolutions are recorded for you:
 `"$CUBE_BIN" workspace local-rebase` and `"$BOSS_BIN" engine conflicts
-resolve-rebase` both report them, so never record those files again.
+resolve-rebase` report when recording succeeded; do not record those files again.
 
 If you ever run `"$CUBE_BIN" workspace rebase` mid-task (e.g. to sync with
 `main` before pushing, or because a push was rejected) and it reports
 `REBASED_WITH_CONFLICTS`, first run `"$BOSS_BIN" engine conflicts
 resolve-rebase --destination <main_branch>@origin`, which resolves
 lockfile and other mechanical conflicts. Resolve what it leaves as
-normal, then AFTER resolving, for the files you resolved by hand, run:
+normal, then AFTER resolving, record ALL conflicted files (including the mechanical subset) in one call:
 
 ```sh
 "$BOSS_BIN" engine conflicts record-producer --execution-id <your execution id> \

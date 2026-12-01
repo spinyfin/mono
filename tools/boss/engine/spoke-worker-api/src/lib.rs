@@ -1439,7 +1439,7 @@ impl Gateway {
             &base_branch,
             conflicted_files,
         );
-        // Absent for a hand resolution, so that body is unchanged.
+        // Omitted for a hand resolution, so its body has no deterministic_resolvers key.
         if !deterministic_resolvers.is_empty() {
             canonical["deterministic_resolvers"] = json!(deterministic_resolvers);
         }

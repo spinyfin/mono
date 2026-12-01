@@ -44,10 +44,10 @@ The engine's deletion tripwire compares a pushed head with both merge parents th
 
 ## Where it is recorded
 
-Resolved files are recorded as one `conflict_resolutions` row per run, the same table the engine path writes:
+When every conflict resolves mechanically, resolved files are recorded as one `conflict_resolutions` row per run, the same table the engine path writes:
 
 - `event_source = producer_rebase`, `status = succeeded`
 - `resolved_by_rung = 0`, the deterministic rung
 - a `deterministic` / `retired` ladder decision whose reason names the resolver for each file, counted in `conflict_ladder.deterministic.retired`
 
-`boss engine conflicts list` and `boss engine conflicts show <id>` show these rows next to the engine's own rung-0 resolutions. Files the worker then resolves by hand are recorded separately with `boss engine conflicts record-producer`, as rung 3. Recording is telemetry: if the engine cannot be reached the resolution stands and the command says it was not recorded.
+`boss engine conflicts list` and `boss engine conflicts show <id>` show these rows next to the engine's own rung-0 resolutions. Mixed results are not recorded as deterministic retirements. After resolving the remaining files by hand, the worker records all conflicted paths, including the mechanical subset printed by the command, in a single `boss engine conflicts record-producer` call as rung 3. Recording is telemetry: if the engine cannot be reached the resolution stands and the command says it was not recorded.

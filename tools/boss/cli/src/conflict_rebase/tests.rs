@@ -220,6 +220,10 @@ async fn mixed_conflict_resolves_the_lockfile_and_leaves_the_real_conflict() {
 
     assert_eq!(paths(&resolution.resolved), [LOCK]);
     assert_eq!(resolution.remaining.len(), 1);
+    assert!(
+        !should_record(&resolution),
+        "a mixed result must not be recorded as retired"
+    );
     assert_eq!(resolution.remaining[0].path, CODE);
     assert!(resolution.remaining[0].reason.contains("no registered resolver"));
     assert_eq!(repo.read(LOCK), "regenerated 0\n");
@@ -331,4 +335,88 @@ fn conflicted_path_strips_the_conflict_description() {
         Some("dir with space/a.rs")
     );
     assert_eq!(conflicted_path("Cargo.lock"), None);
+}
+
+#[tokio::test]
+async fn an_initially_clean_child_is_checked_after_its_parent_resolves() {
+    let repo = Rebased::new(
+        &[&[(LOCK, "branch one\n")], &[(LOCK, "branch two\n")]],
+        &[(LOCK, "upstream\n")],
+    );
+    // The child carries an explicit resolution of the parent's conflict.
+    std::fs::write(repo.workspace.join(LOCK), "child resolution\n").unwrap();
+    repo.jj(&["status"]);
+    assert_eq!(repo.conflicted_commits(), ["branch commit 0"]);
+
+    let resolution = repo.resolve(Behaviour::Regenerate).await.unwrap();
+
+    assert_eq!(paths(&resolution.resolved), [LOCK, LOCK]);
+    assert!(resolution.remaining.is_empty());
+    assert!(repo.conflicted_commits().is_empty());
+    assert_eq!(repo.read(LOCK), "regenerated 1\n");
+}
+
+#[tokio::test]
+async fn a_subdirectory_uses_workspace_relative_paths_and_restores_strays() {
+    let repo = Rebased::new(&[&[(LOCK, "branch\n")]], &[(LOCK, "upstream\n")]);
+    let subdir = repo.workspace.join("subdir");
+    std::fs::create_dir(&subdir).unwrap();
+    let conflicted = repo.read(LOCK);
+
+    let declined = resolve_rebase_conflicts(&subdir, "main", &registry(Behaviour::ScribbleThenDecline))
+        .await
+        .unwrap();
+    assert_eq!(declined.remaining[0].path, LOCK);
+    assert_eq!(repo.read(LOCK), conflicted);
+
+    let resolved = resolve_rebase_conflicts(&subdir, "main", &registry(Behaviour::Regenerate))
+        .await
+        .unwrap();
+    assert_eq!(paths(&resolved.resolved), [LOCK]);
+    assert!(resolved.remaining.is_empty());
+    assert_eq!(repo.read(LOCK), "regenerated 0\n");
+}
+
+#[tokio::test]
+async fn off_branch_divergence_does_not_prevent_resolution_or_rollback() {
+    let repo = Rebased::new(
+        &[&[(LOCK, "branch one\n")], &[(LOCK, "branch two\n")]],
+        &[(LOCK, "upstream\n")],
+    );
+    let change = repo.working_copy("change_id");
+    let old = repo.working_copy("commit_id");
+    repo.jj(&["describe", "-m", "branch tip"]);
+    let tip = repo.working_copy("commit_id");
+    // Make the hidden predecessor visible on a separate branch.
+    repo.jj(&["new", &old, "-m", "off branch"]);
+    repo.jj(&["bookmark", "set", "off-branch", "-r", "@"]);
+    repo.jj(&["edit", &tip]);
+    assert_eq!(
+        repo.jj(&[
+            "log",
+            "-r",
+            &format!("present({change})"),
+            "--no-graph",
+            "-T",
+            "commit_id ++ \"\\n\""
+        ])
+        .lines()
+        .count(),
+        2
+    );
+
+    let failure = repo.resolve(Behaviour::FailOnSecondCall).await.unwrap_err();
+    assert!(failure.reason.contains("the regeneration command exited 1"));
+    failure.rollback.unwrap();
+    assert_eq!(repo.working_copy("change_id"), change);
+    assert_eq!(repo.working_copy("description.first_line()"), "branch tip");
+    assert_eq!(
+        repo.jj(&["diff", "--from", &tip, "--to", "@", "--summary"]),
+        "",
+        "rollback must restore the branch tip tree exactly"
+    );
+
+    let resolution = repo.resolve(Behaviour::Regenerate).await.unwrap();
+    assert_eq!(paths(&resolution.resolved), [LOCK, LOCK]);
+    assert!(repo.conflicted_commits().is_empty());
 }

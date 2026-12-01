@@ -1278,7 +1278,7 @@ fn local_rebase_hands_conflicts_to_the_worker_session_resolver() {
     );
 }
 
-// Outside a worker session the conflicts are reported exactly as before.
+// Outside a worker session the conflicts are reported as the rebase left them; no resolver runs.
 #[test]
 fn local_rebase_without_a_worker_session_reports_conflicts_untouched() {
     let cwd = PathBuf::from("/ws");

@@ -3,8 +3,8 @@
 //!
 //! The engine runs [`ResolverRegistry`] when it notices a PR conflicts with
 //! its base. A worker that rebases its own change before pushing hits the
-//! same lockfile and same-spot-insertion conflicts first, and used to resolve
-//! them by hand. This module applies the same registry to the rebased
+//! same lockfile and same-spot-insertion conflicts. This module applies the
+//! same registry to the rebased
 //! commits in the worker's workspace, so only conflicts no resolver handles
 //! reach the worker.
 //!
@@ -33,7 +33,7 @@
 //! failure: it stays conflicted for the worker, and the files that did
 //! resolve stay resolved.
 //!
-//! Operator-facing description: `tools/boss/docs/worker-rebase-conflict-resolution.md`.
+//! See also: `tools/boss/docs/worker-rebase-conflict-resolution.md`.
 //!
 //! Commits are followed across rewrites by change id and named to jj by
 //! commit id. `jj op restore` and `jj undo` are never used: cube workspaces
@@ -87,22 +87,33 @@ struct Jj {
     binary: OsString,
     version: jj_compat::Version,
     workspace: PathBuf,
+    tip: String,
 }
 
 impl Jj {
     /// `BOSS_JJ_BIN` names the jj under test; otherwise the one on `PATH`,
     /// as the resolvers themselves do.
-    fn locate(workspace: &Path) -> Result<Self, String> {
+    async fn locate(workspace: &Path) -> Result<Self, String> {
         let binary = std::env::var_os("BOSS_JJ_BIN")
             .map(PathBuf::from)
             .map(|path| std::fs::canonicalize(&path).unwrap_or(path))
             .map_or_else(|| OsString::from("jj"), PathBuf::into_os_string);
         let version = jj_compat::detected_version(&binary)?;
-        Ok(Self {
+        let mut jj = Self {
             binary,
             version,
             workspace: workspace.to_path_buf(),
-        })
+            tip: format!(
+                "boss-resolve-rebase-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|err| err.to_string())?
+                    .as_nanos()
+            ),
+        };
+        jj.workspace = PathBuf::from(jj.run(&["workspace", "root"]).await?.trim());
+        Ok(jj)
     }
 
     /// Run jj in the workspace. `args` are written for jj 0.26 and respelled
@@ -154,7 +165,12 @@ impl Jj {
     /// The commit currently carrying `change_id`, or `None` once it has been
     /// abandoned. Running it also snapshots the working copy.
     async fn commit_of(&self, change_id: &str) -> Result<Option<String>, String> {
-        let mut commits = self.log(&format!("present({change_id})"), "commit_id").await?;
+        let mut commits = self
+            .log(
+                &git_utils::jj_provenance::candidate_revset(change_id, &format!("::{}", self.tip)),
+                "commit_id",
+            )
+            .await?;
         match commits.len() {
             0 => Ok(None),
             1 => Ok(commits.pop()),
@@ -240,7 +256,7 @@ pub(crate) async fn resolve_rebase_conflicts(
         reason,
         rollback: Ok(()),
     };
-    let jj = Jj::locate(workspace).map_err(untouched)?;
+    let jj = Jj::locate(workspace).await.map_err(untouched)?;
     let position = Position {
         change_id: jj
             .log("@", "change_id")
@@ -251,25 +267,69 @@ pub(crate) async fn resolve_rebase_conflicts(
         parents: jj.log("@-", "change_id").await.map_err(untouched)?,
     };
     let stack = jj
-        .log(&format!("({destination}..@) & conflicts()"), "change_id")
+        .log(&format!("{destination}..@"), "change_id")
+        .await
+        .map_err(untouched)?;
+
+    // The local bookmark follows descendants across rewrites and scopes change
+    // lookups to this branch, including while the working copy edits an ancestor.
+    jj.run(&["bookmark", "set", &jj.tip, "-r", "@"])
         .await
         .map_err(untouched)?;
 
     // (change, commit before its resolvers ran), in the order touched.
     let mut touched: Vec<(String, String)> = Vec::new();
-    let walked = walk(&jj, workspace, registry, &stack, &mut touched).await;
+    let walked = walk(&jj, &jj.workspace, registry, &stack, &mut touched).await;
     let failure = match walked {
-        Ok(resolution) => match reposition(&jj, &position).await {
-            Ok(()) => return Ok(resolution),
+        Ok(mut resolution) => match reposition(&jj, &position).await {
+            Ok(()) => {
+                let final_scan = final_conflicts(&jj, destination, &resolution.remaining).await;
+                if let Ok(remaining) = final_scan {
+                    resolution.remaining = remaining;
+                    jj.run(&["bookmark", "delete", &jj.tip]).await.map_err(untouched)?;
+                    return Ok(resolution);
+                }
+                final_scan.unwrap_err()
+            }
             Err(reason) => reason,
         },
         Err(reason) => reason,
     };
     let rollback = roll_back(&jj, &touched, &position).await;
+    let cleanup = jj.run(&["bookmark", "delete", &jj.tip]).await.map(drop);
+    let rollback = rollback.and(cleanup);
     Err(ResolutionFailure {
         reason: failure,
         rollback,
     })
+}
+
+/// The branch's final trees are authoritative, including conflicts introduced
+/// when an ancestor's resolution rebases a previously clean descendant.
+async fn final_conflicts(
+    jj: &Jj,
+    destination: &str,
+    declined: &[RemainingConflict],
+) -> Result<Vec<RemainingConflict>, String> {
+    let mut remaining = Vec::new();
+    for commit in jj
+        .log(&format!("({destination}..@) & conflicts()"), "commit_id")
+        .await?
+    {
+        let change_id = jj.log(&commit, "change_id").await?.remove(0);
+        for path in jj.conflicted_paths(&commit).await? {
+            let reason = declined.iter().find(|file| file.path == path).map_or_else(
+                || "conflict remains after the resolver walk".to_owned(),
+                |file| file.reason.clone(),
+            );
+            remaining.push(RemainingConflict {
+                change_id: change_id.clone(),
+                path,
+                reason,
+            });
+        }
+    }
+    Ok(remaining)
 }
 
 async fn walk(
@@ -441,7 +501,7 @@ pub(crate) async fn run_resolve_rebase_command(
         .await
         .map_err(|failure| CliError::application(describe_failure(&failure)))?;
 
-    let (recorded, record_skipped) = if resolution.resolved.is_empty() {
+    let (recorded, record_skipped) = if !should_record(&resolution) {
         (None, None)
     } else {
         match record(args, ctx, &resolution).await {
@@ -483,7 +543,9 @@ fn print_report_human(report: &Report<'_>) {
     match report.status {
         "clean" => println!("No conflicted commits; nothing to resolve."),
         "resolved" => println!("Every conflict was resolved mechanically; nothing is left to resolve by hand."),
-        _ => println!("Conflicts remain that no deterministic resolver handles; resolve these by hand:"),
+        _ => println!(
+            "Conflicts remain that no deterministic resolver handles; resolve these by hand, then record all resolved and remaining paths together with record-producer:"
+        ),
     }
     for file in report.remaining {
         println!(
@@ -514,7 +576,12 @@ fn short(change_id: &str) -> &str {
     change_id.get(..12).unwrap_or(change_id)
 }
 
-/// Record the mechanically resolved files as one producer-side conflict.
+/// Only fully mechanical resolutions count as deterministic retirements.
+fn should_record(resolution: &Resolution) -> bool {
+    !resolution.resolved.is_empty() && resolution.remaining.is_empty()
+}
+
+/// Record a fully mechanical resolution as one producer-side conflict.
 /// Telemetry only: a failure is reported, never raised.
 async fn record(
     args: &EngineConflictsResolveRebaseArgs,
