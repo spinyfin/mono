@@ -218,6 +218,82 @@ fn jsonl_to_array_rejects_invalid_lines_and_skips_blanks() {
     );
 }
 
+/// A trimmed build event stream as Bazel 9 writes it for a clippy aspect build
+/// of one library and its test target. Events that carry no output files
+/// (`started`, `progress`, the plain target completions) are kept so the parser
+/// is exercised against the real mix, not only the events it wants.
+const CLIPPY_BUILD_EVENTS: &str = r#"
+{"id":{"started":{}},"started":{"uuid":"a7a0bf46"}}
+{"id":{"progress":{}},"progress":{}}
+{"id":{"targetCompleted":{"label":"//lib/a:a","configuration":{"id":"db72"}}},"completed":{"success":true}}
+{"id":{"namedSet":{"id":"0"}},"namedSetOfFiles":{"files":[{"name":"lib/a/a_test.clippy.out","uri":"bytestream://cache/blobs/e3b0/0","pathPrefix":["bazel-out","darwin_arm64-fastbuild","bin"],"digest":"e3b0"}]}}
+{"id":{"targetCompleted":{"label":"//lib/a:a_test","aspect":"@@rules_rust+//rust/private:clippy.bzl%rust_clippy_aspect","configuration":{"id":"a0f8"}}},"completed":{"success":true,"outputGroup":[{"name":"clippy_checks","fileSets":[{"id":"0"}]}]}}
+{"id":{"namedSet":{"id":"1"}},"namedSetOfFiles":{"files":[{"name":"lib/a/a.clippy.out","uri":"file:///out/bin/lib/a/a.clippy.out","pathPrefix":["bazel-out","darwin_arm64-fastbuild","bin"]}]}}
+{"id":{"targetCompleted":{"label":"//lib/a:a","aspect":"@@rules_rust+//rust/private:clippy.bzl%rust_clippy_aspect","configuration":{"id":"db72"}}},"completed":{"success":true,"outputGroup":[{"name":"clippy_checks","fileSets":[{"id":"1"}]}]}}
+{"id":{"buildFinished":{}},"finished":{"exitCode":{"name":"SUCCESS"}}}
+"#;
+
+fn groups(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
+#[test]
+fn build_events_name_the_files_each_requested_output_group_produced() {
+    let files = super::executor::output_group_files_from_build_events(CLIPPY_BUILD_EVENTS, &groups(&["clippy_checks"]))
+        .expect("stream parses");
+    // The same workspace-relative form `cquery --output=files` prints, sorted.
+    assert_eq!(
+        files,
+        vec![
+            "bazel-out/darwin_arm64-fastbuild/bin/lib/a/a.clippy.out".to_owned(),
+            "bazel-out/darwin_arm64-fastbuild/bin/lib/a/a_test.clippy.out".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn build_events_ignore_output_groups_that_were_not_requested() {
+    let files = super::executor::output_group_files_from_build_events(CLIPPY_BUILD_EVENTS, &groups(&["default"]))
+        .expect("stream parses");
+    assert!(files.is_empty(), "got {files:?}");
+}
+
+#[test]
+fn build_events_follow_nested_file_sets_and_report_each_file_once() {
+    // Bazel shares file sets between targets: set 2 nests set 1, and two
+    // completions reference overlapping sets.
+    let events = r#"
+{"id":{"namedSet":{"id":"1"}},"namedSetOfFiles":{"files":[{"name":"p/shared.out","pathPrefix":["bazel-out","cfg","bin"]}]}}
+{"id":{"namedSet":{"id":"2"}},"namedSetOfFiles":{"files":[{"name":"p/own.out","pathPrefix":["bazel-out","cfg","bin"]}],"fileSets":[{"id":"1"}]}}
+{"id":{"targetCompleted":{"label":"//p:a","aspect":"x"}},"completed":{"success":true,"outputGroup":[{"name":"g","fileSets":[{"id":"2"}]}]}}
+{"id":{"targetCompleted":{"label":"//p:b","aspect":"x"}},"completed":{"success":true,"outputGroup":[{"name":"g","fileSets":[{"id":"1"}]}]}}
+"#;
+    let files = super::executor::output_group_files_from_build_events(events, &groups(&["g"])).expect("stream parses");
+    assert_eq!(
+        files,
+        vec![
+            "bazel-out/cfg/bin/p/own.out".to_owned(),
+            "bazel-out/cfg/bin/p/shared.out".to_owned()
+        ]
+    );
+}
+
+#[test]
+fn unusable_build_events_are_an_error_not_an_empty_artifact_list() {
+    // Each of these must fail so the caller falls back to asking Bazel, instead
+    // of reading "no artifacts" as "no findings".
+    let empty = super::executor::output_group_files_from_build_events("\n", &groups(&["g"])).unwrap_err();
+    assert!(empty.to_string().contains("no events"), "{empty:#}");
+
+    let not_json =
+        super::executor::output_group_files_from_build_events("{\"id\":{}}\nnot-json\n", &groups(&["g"])).unwrap_err();
+    assert!(not_json.to_string().contains("line 2"), "{not_json:#}");
+
+    let dangling = r#"{"id":{"targetCompleted":{"label":"//p:a"}},"completed":{"outputGroup":[{"name":"g","fileSets":[{"id":"7"}]}]}}"#;
+    let dangling = super::executor::output_group_files_from_build_events(dangling, &groups(&["g"])).unwrap_err();
+    assert!(dangling.to_string().contains("file set `7`"), "{dangling:#}");
+}
+
 #[test]
 fn bazel_aspect_invocation_rejects_tool_fields() {
     let manifest = r#"

@@ -37,6 +37,7 @@ use checkleft::progress::slow::{DEFAULT_SLOW_CHECK_THRESHOLD, SlowCheckReporter,
 use checkleft::progress::{DEFAULT_DEBOUNCE, LiveProgress, NoopProgressReporter, ProgressReporter, RenderFindings};
 use checkleft::runner::{DEFAULT_FIX_PASSES, Runner};
 use checkleft::source_tree::LocalSourceTree;
+use checkleft::timings;
 use checkleft::vcs::{
     BaseRevision, BranchPrLookup, GithubApiContext, GithubApiTimeout, GithubPrDescription, Vcs,
     github_pr_number_for_branch, github_pull_request_description,
@@ -164,6 +165,16 @@ struct Cli {
     /// The file is created or truncated at startup.
     #[arg(long, global = true, value_name = "PATH")]
     log_file: Option<PathBuf>,
+
+    /// Print where the wall-clock time went, to stderr, once the command
+    /// finishes: the run's phases, each check's own wall clock, and the
+    /// subprocesses and host-side steps each check spent it on. A Bazel
+    /// subprocess is marked when it waited for another Bazel command or
+    /// discarded its analysis cache. Reporting only: checks, findings and the
+    /// exit code are unchanged. `CHECKLEFT_TIMINGS=1` does the same without a
+    /// flag.
+    #[arg(long, global = true)]
+    timings: bool,
 
     // Top-level run args: active when no subcommand is given (bare `checkleft` == `checkleft run`).
     #[command(flatten)]
@@ -298,7 +309,13 @@ fn exit_code_for_error(error: &anyhow::Error) -> u8 {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    match run_cli().await {
+    let started = Instant::now();
+    let outcome = run_cli(started).await;
+    // Printed for a failed run too: a slow run that fails is still a slow run.
+    if let Some(report) = timings::render() {
+        eprint!("{report}");
+    }
+    match outcome {
         Ok(exit_code) => exit_code,
         Err(error) => {
             if let Some(undetermined) = error.downcast_ref::<ChangesetUndetermined>() {
@@ -311,8 +328,11 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run_cli() -> Result<ExitCode> {
+async fn run_cli(started: Instant) -> Result<ExitCode> {
     let cli = Cli::parse();
+    if cli.timings || timings::env_requests_timings(std::env::var(timings::TIMINGS_ENV_VAR).ok().as_deref()) {
+        timings::enable(started);
+    }
     init_tracing(cli.verbose, cli.log_level, cli.log_file.clone())?;
     let root = resolve_invocation_root()?;
     info!(root = %root.display(), "starting checkleft");
@@ -325,6 +345,7 @@ async fn run_cli() -> Result<ExitCode> {
         verbose: _,
         log_level: _,
         log_file: _,
+        timings: _,
         run_args: default_run_args,
         command,
     } = cli;
@@ -594,18 +615,27 @@ async fn dispatch_run(
         default_branch,
     };
     info!("resolving change plan");
-    let plan = resolve_change_plan(env, vcs, &overrides)?;
+    let plan = {
+        let _phase = timings::phase("resolve change plan");
+        resolve_change_plan(env, vcs, &overrides)?
+    };
     info!("building runner for run");
-    let runner = build_runner(
-        root,
-        vcs,
-        base_revision_from_plan(vcs, &plan),
-        config.external_checks_file,
-        config.external_checks_url,
-    )
-    .await?;
+    let runner = {
+        let _phase = timings::phase("build runner");
+        build_runner(
+            root,
+            vcs,
+            base_revision_from_plan(vcs, &plan),
+            config.external_checks_file,
+            config.external_checks_url,
+        )
+        .await?
+    };
     info!("resolving changeset for run");
-    let changeset = attach_description_context(changeset_from_plan(vcs, &plan)?, vcs, env, &plan).await?;
+    let changeset = {
+        let _phase = timings::phase("resolve changeset and descriptions");
+        attach_description_context(changeset_from_plan(vcs, &plan)?, vcs, env, &plan).await?
+    };
     let file_count = changeset.changed_files.len();
     info!(changed_files = file_count, "resolved changeset for run");
 
@@ -646,7 +676,12 @@ async fn dispatch_run(
         );
 
         let run_started_at = Instant::now();
-        let mut results = runner.run_changeset_with_progress(&changeset, reporter).await?;
+        let mut results = {
+            let _phase = timings::phase("run checks");
+            runner
+                .run_changeset_with_progress(&changeset, with_timings(reporter))
+                .await?
+        };
         let elapsed = run_started_at.elapsed();
         sort_results_for_output(&mut results);
 
@@ -1380,13 +1415,13 @@ async fn dispatch_fix(
         );
     let mut live =
         progress_enabled.then(|| LiveProgress::new(Box::new(TermRenderer::stdout()), DEFAULT_DEBOUNCE, !show_skipped));
-    let reporter = with_slow_check_reporting(
+    let reporter = with_timings(with_slow_check_reporting(
         match &live {
             Some(progress) => progress.reporter(make_render_findings(style)),
             None => Arc::new(NoopProgressReporter),
         },
         live.as_ref(),
-    );
+    ));
 
     let run_started_at = Instant::now();
     let mut results = runner
@@ -2323,6 +2358,16 @@ fn with_slow_check_reporting(
         }),
     };
     Arc::new(SlowCheckReporter::new(inner, DEFAULT_SLOW_CHECK_THRESHOLD, sink))
+}
+
+/// Wrap `inner` so each check's wall clock is recorded for `--timings`. A
+/// pass-through when the report is off.
+fn with_timings(inner: Arc<dyn ProgressReporter>) -> Arc<dyn ProgressReporter> {
+    if timings::is_enabled() {
+        Arc::new(timings::TimingsReporter::new(inner))
+    } else {
+        inner
+    }
 }
 
 /// Decide whether to show the interactive progress UI.

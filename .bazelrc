@@ -308,6 +308,28 @@ test --run_under=//tools/test-sandbox:hermetic_test_wrapper
 # is what enforces test hermeticity.
 build --run_under=//tools/test-sandbox:hermetic_test_wrapper
 
+# Give every build the clippy settings that checkleft's `lint/rust` check
+# passes, for the same reason as `build --run_under` above.
+#
+# `lint/rust` runs clippy through the rules_rust aspect and sets these three
+# build settings on its `bazel build` (tools/checkleft/checks/lint/rust.yaml).
+# A build setting is part of the configuration, so a command that sets them
+# and a command that does not disagree, and Bazel discards its analysis cache
+# on every switch between the two. `checkleft run` sits between a developer's
+# own builds and interleaves its lint build with plain builds of its
+# formatters, so one run discarded the cache two or three times ("Build
+# options ... have changed, discarding analysis cache"), each time re-analysing
+# every package the changed crates depend on.
+#
+# Only the clippy aspect reads these settings; no compile, link or test action
+# does, so they change nothing a plain build produces. The values must stay
+# identical to the ones `lint/rust` passes: `clippy_flags` is `-Dwarnings`
+# because root CHECKS.yaml runs `lint/rust` at `severity: error`. If that
+# severity changes, change this line with it.
+build --@rules_rust//rust/settings:capture_clippy_output=true
+build --@rules_rust//rust/settings:clippy_error_format=json
+build --@rules_rust//rust/settings:clippy_flags=-Dwarnings
+
 # `bazel run` inherits build options. The hermetic test wrapper requires
 # TEST_SRCDIR and the audited test runtime, so it is not suitable for
 # interactive runs. Override with an argv-passthrough prefix so `bazel run`

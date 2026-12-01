@@ -35,6 +35,7 @@ pub mod source_tree;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_git;
+pub mod timings;
 pub mod vcs;
 
 #[cfg(test)]

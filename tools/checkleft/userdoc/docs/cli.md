@@ -15,7 +15,7 @@ The wrapper builds and runs the checks binary (preferring Bazel, falling back to
 Run configured checks for a computed change set.
 
 ```bash
-./tools/checks run [--all] [--base-ref <ref>] [--format <human|json>] [--show-progress[=<bool>]] [--external-checks-url <url>]
+./tools/checks run [--all] [--base-ref <ref>] [--format <human|json>] [--show-progress[=<bool>]] [--timings] [--external-checks-url <url>]
 ```
 
 Flags:
@@ -24,6 +24,7 @@ Flags:
 - `--base-ref <ref>`: run checks against changes since `<ref>`.
 - `--format human|json`: output format (`human` default).
 - `--show-progress[=<bool>]`: show the interactive progress UI (see below). Auto-detected by default.
+- `--timings`: print where the wall-clock time went (see below). Off by default.
 - `--external-checks-url <url>`: fetch an external root `CHECKS.yaml` or `CHECKS.toml` and merge it before local config resolution.
 
 Behavior:
@@ -55,6 +56,55 @@ the exit code. Detection follows checkleft's existing color handling:
 - `--show-progress=false` forces it off; the resulting output is byte-identical
   to the non-interactive path. `--show-progress` (or `--show-progress=true`)
   forces it on.
+
+### Timing breakdown (`--timings`)
+
+`--timings` (or `CHECKLEFT_TIMINGS=1` in the environment, for when something
+else runs checkleft for you) prints a breakdown to stderr after the run. It
+works with `run` and `fix`, with either `--format`, and whether the run passes
+or fails. It is reporting only: it does not change which checks run, what they
+find, or the exit code.
+
+```text
+timings: 9.500s total
+timings: phases, in order
+timings:    0.120s  resolve change plan
+timings:    0.140s  build runner
+timings:    0.240s  resolve changeset and descriptions
+timings:               0.090s  jj diff x2
+timings:               0.110s  jj log x3
+timings:    9.000s  run checks
+timings: checks, slowest first (they run concurrently, so these overlap)
+timings:    8.500s  lint/rust (3 files)
+timings:               0.610s  bazel query
+timings:               7.800s  bazel build  [waited for another Bazel command; discarded Bazel's analysis cache]
+timings:    0.400s  format/rust (3 files)
+timings:               0.280s  wait for `@rules_rust//tools/upstream_wrapper:rustfmt`, which another check is resolving
+timings:               0.050s  rustfmt x3
+timings:               19 more checks, each under 0.005s
+```
+
+- **Phases** are the sequential steps of the run and add up to roughly the
+  total. The indented lines under a phase are the commands it ran that do not
+  belong to any check, such as the VCS commands that work out what changed.
+- **Checks** each report their own wall clock. Checks run concurrently, so the
+  per-check times overlap and do not add up to the `run checks` phase.
+- The indented lines under a check are what it spent that time on: each
+  subprocess it started (repeated ones are merged, `x3`) and the host-side
+  steps that are not the check's own logic, such as loading the wasm component
+  or building and removing a sandbox. Host-side steps under 5 ms are left out,
+  and checks that took less than that are counted on the last line instead of
+  listed.
+- A `wait for …` line is time a check spent waiting on another check in the
+  same run: for the wasm component or the Bazel-provided tool that check was
+  already loading (each is loaded once and shared), or, before a long Bazel
+  build, for the other checks' short Bazel commands to go first.
+- A `bazel` line is marked when Bazel reported that the command **waited for
+  another Bazel command** (a Bazel server runs one command at a time, so a
+  check queues behind your own `bazel build` or `bazel test` in the same
+  workspace) or **discarded its analysis cache** (the command's options
+  differed from the previous command's). Neither shows up in the command line,
+  and either can make a fully cached build slow.
 
 ## `list`
 

@@ -185,6 +185,7 @@ pub(crate) fn output_with_timeout(
         &status,
         child_elapsed_ms,
     )?;
+    crate::timings::record_subprocess(check_id, command, started.elapsed(), &stderr);
     Ok(Output { status, stdout, stderr })
 }
 
