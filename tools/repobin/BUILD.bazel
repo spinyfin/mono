@@ -39,7 +39,38 @@ rust_binary(
 
 rust_test(
     name = "repobin_lib_test",
+    size = "small",
     crate = ":repobin_lib",
+    proc_macro_deps = all_crate_deps(
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "bazelrc_lex_contract_test",
+    size = "small",
+    srcs = ["bazelrc_lex_contract_test.rs"],
+    edition = "2024",
+    deps = [
+        ":repobin_lib",
+        "//lib/rust/bazel_support",
+    ],
+)
+
+rust_test(
+    name = "exec_cache_e2e_test",
+    size = "small",
+    srcs = ["tests/exec_cache_e2e.rs"],
+    data = [":repobin"],
+    edition = "2024",
+    env = {
+        "REPOBIN_E2E_BIN": "$(rootpath :repobin)",
+    },
     proc_macro_deps = all_crate_deps(
         proc_macro = True,
         proc_macro_dev = True,

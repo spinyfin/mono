@@ -1,5 +1,8 @@
 pub mod app;
 mod bazel;
+#[doc(hidden)]
+pub mod bazelrc_lex;
+mod build_env;
 mod cache;
 mod cli;
 mod config;

@@ -19,15 +19,18 @@
 #   which reads this checkout's workspace-shim-policy and symlinks every
 #   eligible REPOBIN.toml tool name in bin/ to THIS script. The engine-owned
 #   boss/boss-event/bossctl/cube names are skipped by that policy. The
-#   shim defers the build to first use and then does exactly what CI's
-#   symlink does:
+#   shim defers the build to first use and caches the built `repobin` binary
+#   under the shared repobin cache directory keyed by the content of repobin's
+#   sources, lockfiles, toolchain config, and build flags:
 #
-#     1. build //tools/repobin:repobin with bazel, from the checkout that
-#        contains this script;
-#     2. exec that repobin — `repobin exec <tool> -- "$@"` (or the repobin
-#        CLI itself for bin/repobin) — which builds the tool's REPOBIN.toml
-#        target from the same checkout and execs it with the caller's cwd
-#        intact.
+#     1. on a cache hit, run the cached `repobin` binary directly without
+#        spawning Bazel at all;
+#     2. on a miss, build //tools/repobin:repobin once (in repobin's dedicated
+#        Bazel output base when outside CI, serialized across workspaces via
+#        flock) and populate the shared cache;
+#     3. exec that repobin — `repobin exec <tool> -- "$@"` (or the repobin
+#        CLI itself for bin/repobin) — which in turn runs a content-cached
+#        tool binary or builds on miss with the caller's cwd intact.
 #
 # Guarantees
 #
@@ -41,12 +44,13 @@
 #     REPOBIN_SHIM_QUIET=1) so a transcript shows which checkout and target
 #     actually ran.
 #
-# The first invocation can build repobin and its dispatched tool, so callers
-# on a critical gate must allow that work to complete rather than approving a
-# failed or timed-out invocation.
-#
 # Honors the same bazel env knobs repobin does: CI_BAZEL_STARTUP_FLAGS
-# (startup options) and REPOBIN_BAZEL_FLAGS (build/cquery options).
+# (startup options), REPOBIN_BAZEL_FLAGS (build/cquery options),
+# REPOBIN_CACHE_DIR, REPOBIN_NO_DISPATCH_CACHE, REPOBIN_OUTPUT_BASE, and
+# REPOBIN_NO_DEDICATED_OUTPUT_BASE.
+#
+# No here-documents or here-strings: macOS /bin/bash 3.2 materializes them in
+# a fixed temp dir that Bazel's Seatbelt test sandbox denies writing to.
 #
 # Tested by //tools/repobin/shim:repobin_shim_test.
 set -euo pipefail
@@ -122,33 +126,698 @@ if [[ "$tool" != repobin ]]; then
   fi
 fi
 
+emit_provenance_and_exec() {
+  local repobin_bin="$1"
+  local repobin_label="$2"
+  shift 2
+  if [[ -z "${REPOBIN_SHIM_QUIET:-}" ]]; then
+    if [[ "$tool" == repobin ]]; then
+      printf 'repobin-shim: repobin -> %s (built from %s)\n' "$repobin_label" "$root" >&2
+    else
+      printf 'repobin-shim: %s -> %s built from %s via `%s exec %s` (never a PATH copy)\n' \
+        "$tool" "$target" "$root" "$repobin_label" "$tool" >&2
+    fi
+  fi
+  if [[ "$tool" == repobin ]]; then
+    exec "$repobin_bin" "$@"
+  fi
+  exec "$repobin_bin" exec "$tool" -- "$@"
+}
+
+# Resolve repobin's cache directory with the same precedence as cache.rs.
+cache_root=""
+if [[ -z "${REPOBIN_NO_DISPATCH_CACHE+x}" ]]; then
+  if [[ -n "${REPOBIN_CACHE_DIR:-}" ]]; then
+    cache_root="$REPOBIN_CACHE_DIR"
+  elif [[ -n "${XDG_CACHE_HOME:-}" ]]; then
+    cache_root="$XDG_CACHE_HOME/repobin"
+  elif [[ -n "${HOME:-}" ]]; then
+    cache_root="$HOME/.cache/repobin"
+  fi
+fi
+
+hash_cmd=()
+if command -v sha256sum >/dev/null 2>&1; then
+  hash_cmd=(sha256sum)
+elif command -v shasum >/dev/null 2>&1; then
+  hash_cmd=(shasum -a 256)
+fi
+
+hash_file() {
+  "${hash_cmd[@]}" "$1" | awk '{ print $1 }'
+}
+
+# Derive a filesystem-safe repository identifier from MODULE.bazel or
+# WORKSPACE* matching build_env::repo_identity so sibling workspaces of the
+# same repo share one dedicated output base and build lock while unrelated
+# repositories stay isolated.
+compute_repo_id() {
+  local raw=""
+  if [[ -f "$root/MODULE.bazel" ]]; then
+    raw="$(awk '
+      { sub(/#.*/, ""); buf = buf " " $0 }
+      END {
+        if (match(buf, /module[[:space:]]*\([^)]*\)/)) {
+          body = substr(buf, RSTART, RLENGTH)
+          if (match(body, /name[[:space:]]*=[[:space:]]*["'\''][^"'\'']+["'\'']/)) {
+            m = substr(body, RSTART, RLENGTH)
+            sub(/^name[[:space:]]*=[[:space:]]*["'\'']/, "", m)
+            sub(/["'\'']$/, "", m)
+            gsub(/[^A-Za-z0-9._-]/, "", m)
+            print substr(m, 1, 64)
+          }
+        }
+      }
+    ' "$root/MODULE.bazel")"
+  fi
+  if [[ -z "$raw" ]]; then
+    local wsf=""
+    for wsf in "$root/WORKSPACE.bazel" "$root/WORKSPACE"; do
+      if [[ -f "$wsf" ]]; then
+        raw="$(awk '
+          { sub(/#.*/, ""); buf = buf " " $0 }
+          END {
+            if (match(buf, /workspace[[:space:]]*\([^)]*\)/)) {
+              body = substr(buf, RSTART, RLENGTH)
+              if (match(body, /name[[:space:]]*=[[:space:]]*["'\''][^"'\'']+["'\'']/)) {
+                m = substr(body, RSTART, RLENGTH)
+                sub(/^name[[:space:]]*=[[:space:]]*["'\'']/, "", m)
+                sub(/["'\'']$/, "", m)
+                gsub(/[^A-Za-z0-9._-]/, "", m)
+                print substr(m, 1, 64)
+              }
+            }
+          }
+        ' "$wsf")"
+        [[ -n "$raw" ]] && break
+      fi
+    done
+  fi
+  if [[ -n "$raw" ]]; then
+    printf '%s' "$raw"
+  else
+    printf 'default'
+  fi
+}
+
+resolve_bazelrc_path() {
+  local raw="$1"
+  case "$raw" in
+    %workspace%/*) printf '%s/%s' "$root" "${raw#%workspace%/}" ;;
+    %workspace%) printf '%s' "$root" ;;
+    /*) printf '%s' "$raw" ;;
+    *) printf '%s/%s' "$root" "$raw" ;;
+  esac
+}
+
+emit_bazelrc_effective_lines() {
+  local rc_file="$1"
+  local required="${2:-0}"
+  local depth="${3:-0}"
+  [[ "$depth" -lt 16 ]] || return 0
+  if [[ ! -f "$rc_file" ]]; then
+    if [[ "$required" -eq 1 ]]; then
+      printf '__missing_required_bazelrc__:%s\n' "$(basename -- "$rc_file")"
+    fi
+    return 0
+  fi
+  awk -v ws="$root" '
+    {
+      sub(/\r$/, "")
+      if (substr($0, length($0), 1) == "\\") {
+        acc = acc substr($0, 1, length($0) - 1)
+        next
+      }
+      line = acc $0
+      acc = ""
+      # Strip unquoted # comments.
+      in_s = 0; in_d = 0; esc = 0; out = ""
+      for (i = 1; i <= length(line); i++) {
+        c = substr(line, i, 1)
+        if (esc) { out = out "\\" c; esc = 0; continue }
+        if (c == "\\" && !in_s) { esc = 1; continue }
+        if (c == "\047" && !in_d) { in_s = !in_s }
+        else if (c == "\"" && !in_s) { in_d = !in_d }
+        else if (c == "#" && !in_s && !in_d) { break }
+        out = out c
+      }
+      if (esc) out = out "\\"
+      line = out
+      sub(/^[[:space:]]+/, "", line)
+      sub(/[[:space:]]+$/, "", line)
+      if (line == "" || line ~ /^startup([:[:space:]]|$)/) next
+      if (line ~ /^(import|try-import)[[:space:]]+/) {
+        req = (line ~ /^import[[:space:]]+/) ? 1 : 0
+        imp = line
+        sub(/^(import|try-import)[[:space:]]+/, "", imp)
+        gsub(/\\ /, " ", imp)
+        gsub(/^["'\'']|["'\'']$/, "", imp)
+        sub(/^%workspace%/, ws, imp)
+        if (imp !~ /^\//) imp = ws "/" imp
+        print "__import__:" req ":" imp
+        next
+      }
+      print line
+    }
+  ' "$rc_file" | while IFS= read -r item; do
+    case "$item" in
+      __import__:1:*)
+        emit_bazelrc_effective_lines "${item#__import__:1:}" 1 "$((depth + 1))"
+        ;;
+      __import__:0:*)
+        emit_bazelrc_effective_lines "${item#__import__:0:}" 0 "$((depth + 1))"
+        ;;
+      *)
+        printf '%s\n' "$item"
+        ;;
+    esac
+  done
+}
+
+# Word-split startup/build flags and resolve the dedicated output base BEFORE
+# computing shim_key so effective compilation mode (--compilation_mode=opt vs
+# fastbuild), explicit --bazelrc files, and the dedicated-output-base toggle
+# are all covered by the bootstrap cache key.
+startup_flags=()
+if [[ -n "${CI_BAZEL_STARTUP_FLAGS:-}" ]]; then
+  set -f
+  # shellcheck disable=SC2206
+  startup_flags=(${CI_BAZEL_STARTUP_FLAGS})
+  set +f
+fi
+build_flags=()
+if [[ -n "${REPOBIN_BAZEL_FLAGS:-}" ]]; then
+  set -f
+  # shellcheck disable=SC2206
+  build_flags=(${REPOBIN_BAZEL_FLAGS})
+  set +f
+fi
+
+repo_id="$(compute_repo_id)"
+dedicated_output_base=""
+if [[ -z "${REPOBIN_NO_DEDICATED_OUTPUT_BASE:-}" ]]; then
+  if [[ -n "${REPOBIN_OUTPUT_BASE:-}" ]]; then
+    dedicated_output_base="$REPOBIN_OUTPUT_BASE"
+  elif [[ ${#startup_flags[@]} -eq 0 && -n "$cache_root" && ( -f "$root/MODULE.bazel" || -f "$root/WORKSPACE" || -f "$root/WORKSPACE.bazel" ) ]]; then
+    dedicated_output_base="$cache_root/bazel-output-base/$repo_id"
+  fi
+fi
+
+effective_startup_flags=()
+extra_isolated_build_flags=()
+if [[ -n "$dedicated_output_base" ]]; then
+  effective_startup_flags+=("--output_base=$dedicated_output_base" "--max_idle_secs=1800")
+  extra_isolated_build_flags+=(
+    "--experimental_convenience_symlinks=ignore"
+    "--remote_download_outputs=toplevel"
+    "--compilation_mode=opt"
+  )
+fi
+if [[ ${#startup_flags[@]} -gt 0 ]]; then
+  effective_startup_flags+=("${startup_flags[@]}")
+fi
+
+# Emit all Cargo workspace member Cargo.toml paths (repo-relative) from root
+# Cargo.toml [workspace].members (with glob expansion) and MODULE.bazel.lock
+# FILE:@@//.../Cargo.toml entries, mirroring build_env::collect_cargo_workspace_member_manifests.
+emit_cargo_member_manifests() {
+  {
+    if [[ -f "$root/Cargo.toml" ]]; then
+      awk '
+        /^\[workspace\]/ { in_ws = 1; next }
+        /^\[/ { in_ws = 0; in_mem = 0; next }
+        in_ws && /^[[:space:]]*members[[:space:]]*=/ { in_mem = 1 }
+        in_mem {
+          line = $0
+          sub(/#.*/, "", line)
+          while (match(line, /"[^"]+"/)) {
+            m = substr(line, RSTART + 1, RLENGTH - 2)
+            sub(/^\.\//, "", m)
+            sub(/\/+$/, "", m)
+            if (m != "") print m
+            line = substr(line, RSTART + RLENGTH)
+          }
+          if (index($0, "]") > 0) in_mem = 0
+        }
+      ' "$root/Cargo.toml" | while IFS= read -r member; do
+        case "$member" in
+          *\**|*\?*|*\[*)
+            for expanded in "$root"/$member/Cargo.toml; do
+              if [[ -f "$expanded" ]]; then
+                printf '%s\n' "${expanded#"$root/"}"
+              fi
+            done
+            ;;
+          *)
+            printf '%s/Cargo.toml\n' "$member"
+            ;;
+        esac
+      done
+    fi
+    if [[ -f "$root/MODULE.bazel.lock" ]]; then
+      awk '
+        /FILE:@@\/\// {
+          idx = index($0, "FILE:@@//")
+          rest = substr($0, idx + 9)
+          sub(/[[:space:]].*$/, "", rest)
+          if (rest ~ /\/Cargo\.toml$/) print rest
+        }
+      ' "$root/MODULE.bazel.lock"
+    fi
+  } | LC_ALL=C sort -u
+}
+
+# Hash a newline-separated list of repo-relative paths in one hash_cmd batch
+# for existing files, printing present/absent markers in deterministic order.
+hash_rel_list() {
+  local prefix="$1"
+  local existing=()
+  local missing=()
+  local rel=""
+  while IFS= read -r rel; do
+    [[ -n "$rel" ]] || continue
+    if [[ -f "$root/$rel" ]]; then
+      existing+=("$root/$rel")
+    else
+      missing+=("$rel")
+    fi
+  done
+  if [[ ${#existing[@]} -gt 0 ]]; then
+    "${hash_cmd[@]}" "${existing[@]}" | awk -v pfx="$prefix" -v root_pfx="$root/" '
+      {
+        sha = $1
+        path = substr($0, index($0, $2))
+        if (index(path, root_pfx) == 1) path = substr(path, length(root_pfx) + 1)
+        printf "%s:present:%s:%s\n", pfx, path, sha
+      }
+    '
+  fi
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    for rel in "${missing[@]}"; do
+      printf '%s:absent:%s\n' "$prefix" "$rel"
+    done
+  fi
+}
+
+# Emit repo-relative paths referenced from MODULE.bazel plus any first-party
+# `.bzl` files transitively loaded by those extension `.bzl` files (matching
+# build_env::collect_module_bazel_referenced_files).
+emit_module_bazel_refs() {
+  [[ -f "$root/MODULE.bazel" ]] || return 0
+  if command -v perl >/dev/null 2>&1; then
+    perl -e '
+      use strict;
+      use warnings;
+      my ($root) = @ARGV;
+      my %out;
+      my %visited_bzl;
+      my @queue;
+
+      sub record_pkg_builds {
+        my ($norm) = @_;
+        return unless $norm =~ m{^//(.*)$};
+        my $rest = $1;
+        my ($pkg) = split(/:/, $rest, 2);
+        $pkg //= "";
+        my $dir = $pkg eq "" ? $root : "$root/$pkg";
+        for my $b ("BUILD.bazel", "BUILD") {
+          my $p = $pkg eq "" ? $b : "$pkg/$b";
+          $out{$p} = 1 if -f "$dir/$b";
+        }
+      }
+
+      sub label_to_rel {
+        my ($norm) = @_;
+        return undef unless $norm =~ m{^//(.*)$};
+        my $rest = $1;
+        if ($rest =~ m{^(.*):(.*)$}) {
+          return $1 eq "" ? $2 : "$1/$2";
+        }
+        return $rest;
+      }
+
+      sub add_label {
+        my ($norm) = @_;
+        $norm =~ s/^@@//;
+        return unless $norm =~ m{^//};
+        my $rel = label_to_rel($norm);
+        if (defined $rel && -f "$root/$rel") {
+          $out{$rel} = 1;
+          if ($rel =~ /\.bzl$/ && !$visited_bzl{$rel}++) {
+            push @queue, $rel;
+          }
+        }
+        record_pkg_builds($norm);
+      }
+
+      if (open(my $fh, "<", "$root/MODULE.bazel")) {
+        while (my $line = <$fh>) {
+          $line =~ s/#.*//;
+          while ($line =~ /"((?:@@)?\/\/[^"]+)"/g) {
+            add_label($1);
+          }
+        }
+        close($fh);
+      }
+
+      while (my $bzl = pop @queue) {
+        open(my $bfh, "<", "$root/$bzl") or next;
+        my $content = "";
+        while (my $line = <$bfh>) {
+          # Strip unquoted # comments.
+          my ($in_s, $in_d, $esc, $clean) = (0, 0, 0, "");
+          for my $i (0 .. length($line) - 1) {
+            my $c = substr($line, $i, 1);
+            if ($esc) { $clean .= $c; $esc = 0; next; }
+            if ($c eq "\\" && ($in_s || $in_d)) { $clean .= $c; $esc = 1; next; }
+            if ($c eq "\x27" && !$in_d) { $in_s = !$in_s; }
+            elsif ($c eq "\"" && !$in_s) { $in_d = !$in_d; }
+            elsif ($c eq "#" && !$in_s && !$in_d) { last; }
+            $clean .= $c;
+          }
+          $content .= "$clean\n";
+        }
+        close($bfh);
+
+        my $pkg = $bzl;
+        $pkg = ($pkg =~ m{/}) ? ($pkg =~ s{/[^/]+$}{}r) : "";
+        while ($content =~ /(?<![A-Za-z0-9_.])load\(\s*(?:"([^"]+)"|\x27([^\x27]+)\x27)/g) {
+          my $lbl = defined $1 ? $1 : $2;
+          $lbl =~ s/^@@//;
+          if ($lbl =~ /^:(.*)$/) {
+            my $resolved = $pkg eq "" ? "//:$1" : "//$pkg:$1";
+            add_label($resolved);
+          } elsif ($lbl =~ m{^//}) {
+            add_label($lbl);
+          }
+        }
+      }
+
+      for my $k (sort keys %out) {
+        print "$k\n";
+      }
+    ' "$root"
+  fi
+}
+
+collect_effective_bazelrc_lines() {
+  local no_sys=0 no_ws=0 no_home=0
+  local i=0
+  while [[ $i -lt ${#startup_flags[@]} ]]; do
+    case "${startup_flags[$i]}" in
+      --nosystem_rc) no_sys=1 ;;
+      --noworkspace_rc) no_ws=1 ;;
+      --nohome_rc) no_home=1 ;;
+    esac
+    i=$((i + 1))
+  done
+  [[ "$no_sys" -eq 0 ]] && emit_bazelrc_effective_lines "/etc/bazel.bazelrc" 0
+  [[ "$no_ws" -eq 0 ]] && emit_bazelrc_effective_lines "$root/.bazelrc" 0
+  if [[ "$no_home" -eq 0 && -n "${HOME:-}" ]]; then
+    emit_bazelrc_effective_lines "$HOME/.bazelrc" 0
+  fi
+  i=0
+  while [[ $i -lt ${#startup_flags[@]} ]]; do
+    local f="${startup_flags[$i]}"
+    local rc_arg=""
+    case "$f" in
+      --bazelrc=*) rc_arg="${f#--bazelrc=}" ;;
+      --bazelrc)
+        if [[ $((i + 1)) -lt ${#startup_flags[@]} ]]; then
+          i=$((i + 1))
+          rc_arg="${startup_flags[$i]}"
+        fi
+        ;;
+    esac
+    if [[ -n "$rc_arg" && "$rc_arg" != "/dev/null" ]]; then
+      emit_bazelrc_effective_lines "$(resolve_bazelrc_path "$rc_arg")" 1
+    fi
+    i=$((i + 1))
+  done
+}
+
+# Compute a content key for //tools/repobin:repobin.
+#
+# Covers the same build-environment axes as build_env::compute_env_key:
+#   - host OS/arch and macOS /var/db/xcode_select_link + Xcode version.plist
+#   - dedicated-output-base toggle, effective build flags (incl. opt/fastbuild),
+#     and CI_BAZEL_STARTUP_FLAGS
+#   - DEVELOPER_DIR, SDKROOT, and the values of any environment variables
+#     inherited via --action_env / --host_action_env / --repo_env in build flags
+#     or effective .bazelrc files
+#   - effective .bazelrc lines (system/workspace/home respecting --no*_rc, plus
+#     every explicit --bazelrc=... / --bazelrc <path> and their import chains)
+#   - workspace root lockfiles/toolchain configs, all Cargo workspace member
+#     Cargo.toml manifests, MODULE.bazel-referenced // files and their
+#     transitively loaded first-party .bzl files, third_party/patches, and
+#     //tools/repobin's own BUILD.bazel, Cargo.toml, and src/** files.
+# Deliberate differences from build_env::compute_env_key:
+#   - //tools/repobin:repobin has `stamp = 0`, so VCS HEAD is not hashed.
+#   - repobin's own source closure is hashed directly from tools/repobin/src/**
+#     without spawning `bazel query`.
+compute_shim_key() {
+  local rc_lines=""
+  rc_lines="$(collect_effective_bazelrc_lines)"
+
+  {
+    printf 'shim-v3\nos=%s\n' "$(uname -sm 2>/dev/null || echo unknown)"
+    if [[ "$(uname -s 2>/dev/null || true)" == "Darwin" && -L /var/db/xcode_select_link ]] && command -v perl >/dev/null 2>&1; then
+      local xcode_link=""
+      xcode_link="$(perl -e 'print readlink("/var/db/xcode_select_link") // ""')"
+      printf 'xcode_link=%s\n' "$xcode_link"
+      if [[ -n "$xcode_link" && -f "$xcode_link/../version.plist" ]]; then
+        printf 'xcode_plist=%s\n' "$(hash_file "$xcode_link/../version.plist")"
+      elif [[ -n "$xcode_link" && -f "$xcode_link/version.plist" ]]; then
+        printf 'xcode_plist=%s\n' "$(hash_file "$xcode_link/version.plist")"
+      fi
+    fi
+    if [[ -n "$dedicated_output_base" ]]; then
+      printf 'dedicated_ob=1\n'
+    else
+      printf 'dedicated_ob=0\n'
+    fi
+    printf 'extra_isolated=%s\n' "${extra_isolated_build_flags[*]+"${extra_isolated_build_flags[*]}"}"
+    printf 'ci_startup=%s\n' "${CI_BAZEL_STARTUP_FLAGS:-}"
+    printf 'bazel_flags=%s\n' "${REPOBIN_BAZEL_FLAGS:-}"
+    printf 'dev_dir=%s\nsdkroot=%s\n' "${DEVELOPER_DIR:-}" "${SDKROOT:-}"
+    printf '%s\n' "$rc_lines"
+
+    # Hash values of environment variables inherited via --action_env=NAME,
+    # --host_action_env=NAME, or --repo_env=NAME in build flags or bazelrc.
+    {
+      if [[ ${#build_flags[@]} -gt 0 ]]; then
+        printf '%s\n' "${build_flags[@]}"
+      fi
+      printf '%s\n' "$rc_lines"
+    } | awk '
+      {
+        for (i = 1; i <= NF; i++) {
+          tok = $i
+          if (tok ~ /^--(action_env|host_action_env|repo_env)=/) {
+            sub(/^--(action_env|host_action_env|repo_env)=/, "", tok)
+            gsub(/^["'\'']|["'\'']$/, "", tok)
+            if (tok ~ /^[A-Za-z_][A-Za-z0-9_]*$/) print tok
+          }
+        }
+      }
+    ' | LC_ALL=C sort -u | while IFS= read -r inherited_var; do
+      [[ -n "$inherited_var" ]] || continue
+      if [[ -n "${!inherited_var+x}" ]]; then
+        printf 'inherited_env:present:%s=%s\n' "$inherited_var" "${!inherited_var}"
+      else
+        printf 'inherited_env:absent:%s\n' "$inherited_var"
+      fi
+    done
+
+    for rel in .bazelversion .bazelignore MODULE.bazel MODULE.bazel.lock WORKSPACE WORKSPACE.bazel WORKSPACE.bzlmod Cargo.toml Cargo.lock rust-toolchain.toml rust-toolchain tools/repobin/BUILD.bazel tools/repobin/Cargo.toml; do
+      if [[ -f "$root/$rel" ]]; then
+        printf 'present:%s:%s\n' "$rel" "$(hash_file "$root/$rel")"
+      else
+        printf 'absent:%s\n' "$rel"
+      fi
+    done
+
+    emit_cargo_member_manifests | hash_rel_list "cargo_member"
+    emit_module_bazel_refs | hash_rel_list "module_ref"
+
+    find "$root/tools/repobin/src" -type f | LC_ALL=C sort | while IFS= read -r src_file; do
+      printf '%s\n' "${src_file#"$root/"}"
+    done | hash_rel_list "src"
+
+    if [[ -d "$root/third_party/patches" ]]; then
+      find "$root/third_party/patches" -type f | LC_ALL=C sort | while IFS= read -r patch_file; do
+        printf '%s\n' "${patch_file#"$root/"}"
+      done | hash_rel_list "patch"
+    fi
+  } | "${hash_cmd[@]}" | awk '{ print $1 }'
+}
+
+touch_shim_last_used() {
+  local entry_dir="$1"
+  touch "$entry_dir/.last-used" 2>/dev/null || true
+}
+
+# Prune old entries in shim-repobin/ to keep at most REPOBIN_SHIM_MAX_CACHE_ENTRIES
+# (default 16) most recently used directories (by `.last-used` mtime, falling
+# back to directory mtime), never removing the active key or any entry used
+# within REPOBIN_SHIM_PRUNE_GRACE_SECS (default 60s). Each candidate victim is
+# re-statted immediately before removal so a concurrent warm hit that refreshed
+# `.last-used` after the initial snapshot spares the entry, and eviction
+# atomically renames the directory to a hidden tombstone before `rm -rf`.
+prune_shim_cache() {
+  local keep_key="$1"
+  local max_entries="${REPOBIN_SHIM_MAX_CACHE_ENTRIES:-16}"
+  local grace_secs="${REPOBIN_SHIM_PRUNE_GRACE_SECS:-60}"
+  local shim_dir="$cache_root/shim-repobin"
+  [[ -d "$shim_dir" ]] || return 0
+  if command -v perl >/dev/null 2>&1; then
+    perl -e '
+      my ($dir, $keep, $max, $grace) = @ARGV;
+      my $now = time();
+      opendir(my $dh, $dir) or exit 0;
+      my @entries = grep { !/^\./ && -d "$dir/$_" } readdir($dh);
+      closedir($dh);
+      my %last_used;
+      for my $e (@entries) {
+        my @st = stat("$dir/$e/.last-used");
+        @st = stat("$dir/$e") unless @st;
+        $last_used{$e} = $st[9] // 0;
+      }
+      @entries = sort { $last_used{$b} <=> $last_used{$a} || $a cmp $b } @entries;
+      my $kept = 0;
+      my @victims;
+      for my $e (@entries) {
+        if ($e eq $keep || $kept < $max) {
+          $kept++;
+          next;
+        }
+        if ($grace > 0 && ($now - $last_used{$e}) < $grace) {
+          next;
+        }
+        push @victims, $e;
+      }
+      if (@victims && defined $ENV{REPOBIN_SHIM_PRUNE_HOOK} && length $ENV{REPOBIN_SHIM_PRUNE_HOOK}) {
+        system($ENV{REPOBIN_SHIM_PRUNE_HOOK}, $dir, @victims);
+      }
+      for my $e (@victims) {
+        my @st = stat("$dir/$e/.last-used");
+        @st = stat("$dir/$e") unless @st;
+        next unless @st;
+        my $fresh = $st[9] // 0;
+        my $now2 = time();
+        if ($fresh > $last_used{$e} || ($grace > 0 && ($now2 - $fresh) < $grace)) {
+          next;
+        }
+        my $tombstone = "$dir/.evict-$e-$$";
+        if (rename("$dir/$e", $tombstone)) {
+          print "$tombstone\n";
+        }
+      }
+    ' "$shim_dir" "$keep_key" "$max_entries" "$grace_secs" | while IFS= read -r tombstone; do
+      [[ -n "$tombstone" ]] && rm -rf "$tombstone"
+    done
+  fi
+}
+
+# Attempt a lock-free warm-hit exec. If a concurrent pruner removed the target
+# between `[[ -x ]]` and `exec`, fall back cleanly to the locked build path.
+try_warm_exec() {
+  local repobin_bin="$1"
+  shift
+  touch_shim_last_used "$(dirname -- "$repobin_bin")"
+  shopt -s execfail
+  set +e
+  emit_provenance_and_exec "$repobin_bin" "$repobin_bin" "$@"
+  local exec_rc=$?
+  set -e
+  shopt -u execfail
+  if [[ -x "$repobin_bin" ]]; then
+    exit "$exec_rc"
+  fi
+}
+
+# Compute a content key for //tools/repobin:repobin only when repobin's own
+# package sources are present in the checkout AND Perl is available (Perl is
+# required for complete transitive `.bzl` extension discovery, macOS Xcode
+# symlink resolution, single-flight flock, and LRU pruning; without it we skip
+# the shim cache and build via Bazel rather than risk serving a stale binary).
+cache_eligible=0
+if [[ -n "$cache_root" && ${#hash_cmd[@]} -gt 0 && -f "$root/tools/repobin/BUILD.bazel" && -f "$root/tools/repobin/src/main.rs" ]] && command -v perl >/dev/null 2>&1; then
+  cache_eligible=1
+  shim_key="$(compute_shim_key)"
+  cached_repobin="$cache_root/shim-repobin/$shim_key/repobin"
+  if [[ -x "$cached_repobin" ]]; then
+    try_warm_exec "$cached_repobin" "$@"
+  fi
+fi
+
 bazel_bin="$(command -v bazel || command -v bazelisk || true)"
 [[ -n "$bazel_bin" ]] || die "cannot build repobin: neither \`bazel\` nor \`bazelisk\` is on PATH (PATH=$PATH)" \
   "install bazel(isk); this shim will not fall back to a PATH copy of \`$tool\`"
 
-# Word-split the same way CI expands its unquoted $BAZEL_STARTUP_FLAGS.
-startup_flags=()
-if [[ -n "${CI_BAZEL_STARTUP_FLAGS:-}" ]]; then
-  read -r -a startup_flags <<< "$CI_BAZEL_STARTUP_FLAGS"
-fi
-build_flags=()
-if [[ -n "${REPOBIN_BAZEL_FLAGS:-}" ]]; then
-  read -r -a build_flags <<< "$REPOBIN_BAZEL_FLAGS"
-fi
 # `${arr[@]+"${arr[@]}"}` keeps `set -u` happy on bash 3.2 when the array
 # is empty.
 quiet_flags=(--color=no --curses=no --noshow_progress --ui_event_filters=-info)
 repobin_target='//tools/repobin:repobin'
 
+# Acquire the per-repo cross-process build lock when using the shared cache or
+# dedicated output base so concurrent workspaces build once and never collide
+# on repobin's Bazel server.
+lock_held=0
+lock_path=""
+if [[ -n "$cache_root" ]] && command -v perl >/dev/null 2>&1; then
+  mkdir -p "$cache_root/locks"
+  lock_path="$cache_root/locks/build-$repo_id.lock"
+  exec 9>>"$lock_path"
+  if perl -MFcntl=:flock -e '
+      my ($target, $path) = @ARGV;
+      open(my $fh, "<&=", 9) or exit 1;
+      if (!flock($fh, LOCK_EX | LOCK_NB)) {
+        print STDERR "repobin-shim: waiting for build lock ($target) at $path\n";
+        flock($fh, LOCK_EX) or exit 1;
+      }
+    ' "$repobin_target" "$lock_path"; then
+    lock_held=1
+  fi
+fi
+
+release_lock() {
+  if [[ "$lock_held" -eq 1 ]]; then
+    exec 9>&- || true
+    lock_held=0
+  fi
+}
+
+# Recompute the key *after* acquiring the single-flight lock (inputs may have
+# changed while waiting) and re-check the cache in case a sibling workspace
+# just finished building //tools/repobin:repobin.
+shim_key_pre=""
+cached_repobin=""
+if [[ "$cache_eligible" -eq 1 ]]; then
+  shim_key_pre="$(compute_shim_key)"
+  cached_repobin="$cache_root/shim-repobin/$shim_key_pre/repobin"
+  if [[ -x "$cached_repobin" ]]; then
+    touch_shim_last_used "$(dirname -- "$cached_repobin")"
+    release_lock
+    emit_provenance_and_exec "$cached_repobin" "$cached_repobin" "$@"
+  fi
+fi
+
 log="$(mktemp "${TMPDIR:-/tmp}/repobin-shim.XXXXXX")"
-cleanup() { rm -f "$log"; }
+cleanup() {
+  rm -f "$log"
+  release_lock
+}
 trap cleanup EXIT
 
+# Close fd 9 (`9>&-`) on every bazel invocation so a daemonized Bazel server
+# never inherits the flock descriptor and holds build.lock after the shim exits.
 if ! (
   cd -- "$root" &&
-    "$bazel_bin" ${startup_flags[@]+"${startup_flags[@]}"} build \
+    "$bazel_bin" ${effective_startup_flags[@]+"${effective_startup_flags[@]}"} build \
       "${quiet_flags[@]}" --show_result=0 \
-      ${build_flags[@]+"${build_flags[@]}"} -- "$repobin_target"
+      ${extra_isolated_build_flags[@]+"${extra_isolated_build_flags[@]}"} \
+      ${build_flags[@]+"${build_flags[@]}"} -- "$repobin_target" 9>&-
 ) >"$log" 2>&1; then
   cat "$log" >&2
   die "bazel build $repobin_target failed in $root (bazel output above)" \
@@ -156,46 +825,64 @@ if ! (
 fi
 
 # Locate the binary the build just produced. `cquery --output=files` reports
-# it relative to the workspace (bazel-out/<config>/bin/...), which resolves
-# through the bazel-out convenience symlink; if that symlink is disabled,
-# `bazel info output_path` gives the same directory by absolute path.
+# it relative to the workspace execution root (bazel-out/<config>/bin/...).
 exe_rel="$(
   (
     cd -- "$root" &&
-      "$bazel_bin" ${startup_flags[@]+"${startup_flags[@]}"} cquery \
-        "${quiet_flags[@]}" ${build_flags[@]+"${build_flags[@]}"} \
-        --output=files -- "$repobin_target"
+      "$bazel_bin" ${effective_startup_flags[@]+"${effective_startup_flags[@]}"} cquery \
+        "${quiet_flags[@]}" \
+        ${extra_isolated_build_flags[@]+"${extra_isolated_build_flags[@]}"} \
+        ${build_flags[@]+"${build_flags[@]}"} \
+        --output=files -- "$repobin_target" 9>&-
   ) 2>>"$log" | grep -m1 '^bazel-out/' || true
 )"
 [[ -n "$exe_rel" ]] || {
   cat "$log" >&2
   die "bazel cquery --output=files $repobin_target reported no bazel-out/ file (output above)"
 }
-repobin="$root/$exe_rel"
-if [[ ! -x "$repobin" ]]; then
-  output_path="$(
-    (cd -- "$root" && "$bazel_bin" ${startup_flags[@]+"${startup_flags[@]}"} info output_path) 2>>"$log" || true
-  )"
-  repobin="${output_path}/${exe_rel#bazel-out/}"
+
+repobin=""
+if [[ -n "$dedicated_output_base" ]]; then
+  if [[ -x "$dedicated_output_base/execroot/_main/$exe_rel" ]]; then
+    repobin="$dedicated_output_base/execroot/_main/$exe_rel"
+  else
+    output_path="$(
+      (cd -- "$root" && "$bazel_bin" ${effective_startup_flags[@]+"${effective_startup_flags[@]}"} info output_path 9>&-) 2>>"$log" || true
+    )"
+    if [[ -n "$output_path" && -x "${output_path}/${exe_rel#bazel-out/}" ]]; then
+      repobin="${output_path}/${exe_rel#bazel-out/}"
+    fi
+  fi
+fi
+if [[ -z "$repobin" ]]; then
+  repobin="$root/$exe_rel"
+  if [[ ! -x "$repobin" ]]; then
+    output_path="$(
+      (cd -- "$root" && "$bazel_bin" ${effective_startup_flags[@]+"${effective_startup_flags[@]}"} info output_path 9>&-) 2>>"$log" || true
+    )"
+    repobin="${output_path}/${exe_rel#bazel-out/}"
+  fi
 fi
 [[ -x "$repobin" ]] || {
   cat "$log" >&2
   die "built repobin is not executable at $root/$exe_rel (nor under \`bazel info output_path\`)"
 }
 
-if [[ -z "${REPOBIN_SHIM_QUIET:-}" ]]; then
-  if [[ "$tool" == repobin ]]; then
-    printf 'repobin-shim: repobin -> %s (built from %s)\n' "$exe_rel" "$root" >&2
-  else
-    printf 'repobin-shim: %s -> %s built from %s via `%s exec %s` (never a PATH copy)\n' \
-      "$tool" "$target" "$root" "$exe_rel" "$tool" >&2
+if [[ -n "$cached_repobin" ]]; then
+  shim_key_post="$(compute_shim_key)"
+  if [[ "$shim_key_pre" == "$shim_key_post" ]]; then
+    mkdir -p "$(dirname -- "$cached_repobin")"
+    tmp_bin="${cached_repobin}.tmp.$$"
+    cp "$repobin" "$tmp_bin"
+    chmod 0755 "$tmp_bin"
+    mv -f "$tmp_bin" "$cached_repobin"
+    touch_shim_last_used "$(dirname -- "$cached_repobin")"
+    prune_shim_cache "$shim_key_pre"
+    repobin="$cached_repobin"
   fi
 fi
 
 # `exec` replaces this process, so the EXIT trap would never run.
 cleanup
 trap - EXIT
-if [[ "$tool" == repobin ]]; then
-  exec "$repobin" "$@"
-fi
-exec "$repobin" exec "$tool" -- "$@"
+emit_provenance_and_exec "$repobin" "$exe_rel" "$@"

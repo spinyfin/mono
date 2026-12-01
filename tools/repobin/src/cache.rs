@@ -58,29 +58,66 @@ impl RepoCache {
     }
 
     pub fn lock(self) -> Result<RepoCacheLock, RepobinError> {
-        fs::create_dir_all(&self.dir).map_err(|source| RepobinError::CreateCacheDir {
-            path: self.dir.clone(),
-            source,
-        })?;
-        let lock_path = self.dir.join("lock");
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|source| RepobinError::OpenCacheLock {
-                path: lock_path.clone(),
-                source,
-            })?;
-        FileExt::lock_exclusive(&lock_file).map_err(|source| RepobinError::AcquireCacheLock {
-            path: lock_path,
-            source,
-        })?;
+        let lock_file = lock_exclusive_file(&self.dir, "lock", None)?;
         Ok(RepoCacheLock {
             cache: self,
             _lock: lock_file,
         })
+    }
+}
+
+/// Create `dir` if needed, open `dir/file_name`, and acquire an exclusive flock.
+///
+/// When `contention_label` is `Some` and the lock is already held by another
+/// process, prints a single line on stderr before blocking so waiting callers
+/// do not appear hung.
+pub(crate) fn lock_exclusive_file(
+    dir: &Path,
+    file_name: &str,
+    contention_label: Option<&str>,
+) -> Result<File, RepobinError> {
+    lock_exclusive_file_with_notice(dir, file_name, |lock_path| {
+        if let Some(label) = contention_label {
+            let mut stderr = io::stderr().lock();
+            let _ = writeln!(stderr, "repobin: waiting for {label} lock at {}", lock_path.display());
+            let _ = stderr.flush();
+        }
+    })
+}
+
+fn lock_exclusive_file_with_notice<F>(dir: &Path, file_name: &str, on_contended: F) -> Result<File, RepobinError>
+where
+    F: FnOnce(&Path),
+{
+    fs::create_dir_all(dir).map_err(|source| RepobinError::CreateCacheDir {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    let lock_path = dir.join(file_name);
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|source| RepobinError::OpenCacheLock {
+            path: lock_path.clone(),
+            source,
+        })?;
+    match FileExt::try_lock_exclusive(&lock_file) {
+        Ok(true) => Ok(lock_file),
+        Ok(false) => {
+            on_contended(&lock_path);
+            FileExt::lock_exclusive(&lock_file).map_err(|source| RepobinError::AcquireCacheLock {
+                path: lock_path,
+                source,
+            })?;
+            Ok(lock_file)
+        }
+        Err(source) => Err(RepobinError::AcquireCacheLock {
+            path: lock_path,
+            source,
+        }),
     }
 }
 
@@ -611,6 +648,79 @@ mod tests {
             elapsed >= Duration::from_millis(50),
             "second lock returned in {elapsed:?} despite holder still holding"
         );
+    }
+
+    #[test]
+    fn contended_lock_prints_waiting_notice_before_blocking() {
+        use std::io::Write;
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join("locks");
+        let dir_for_holder = dir.clone();
+        let (tx, rx) = mpsc::channel();
+
+        let holder = thread::spawn(move || {
+            let guard = super::lock_exclusive_file_with_notice(&dir_for_holder, "build-mono.lock", |_| {}).unwrap();
+            tx.send(()).unwrap();
+            thread::sleep(Duration::from_millis(120));
+            drop(guard);
+        });
+
+        rx.recv().unwrap();
+        let mut notice = Vec::new();
+        let _waiter = super::lock_exclusive_file_with_notice(&dir, "build-mono.lock", |lock_path| {
+            let _ = writeln!(
+                notice,
+                "repobin: waiting for build of //tools/checkleft:checkleft lock at {}",
+                lock_path.display()
+            );
+        })
+        .unwrap();
+        holder.join().unwrap();
+
+        let text = String::from_utf8(notice).unwrap();
+        assert!(
+            text.contains("waiting for build of //tools/checkleft:checkleft lock at"),
+            "expected contention notice, got: {text:?}"
+        );
+        assert!(
+            text.contains("build-mono.lock"),
+            "expected lock path in notice, got: {text:?}"
+        );
+    }
+
+    #[test]
+    fn blocking_flock_does_not_hold_stderr_lock() {
+        use std::io;
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join("locks");
+        let holder_guard = super::lock_exclusive_file(&dir, "stderr-test.lock", None).unwrap();
+
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let dir_for_waiter = dir.clone();
+        let waiter = thread::spawn(move || {
+            super::lock_exclusive_file_with_notice(&dir_for_waiter, "stderr-test.lock", |_| {
+                let _stderr = io::stderr().lock();
+                waiting_tx.send(()).unwrap();
+            })
+            .unwrap()
+        });
+
+        waiting_rx.recv().unwrap();
+        // Give the waiter a moment to enter blocking flock; acquiring stderr must not deadlock.
+        thread::sleep(Duration::from_millis(30));
+        let _stderr = io::stderr().lock();
+        drop(_stderr);
+
+        drop(holder_guard);
+        let _ = waiter.join().unwrap();
     }
 
     // Regression test: git fetch/reset output must not leak to stdout.
