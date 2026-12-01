@@ -1316,6 +1316,62 @@ fn bounce_dispatch_failed_to_backlog_never_demotes_pr_bound_item_to_todo() {
 }
 
 #[test]
+fn bounce_for_kind_stamps_pr_bound_ci_remediation_without_moving_to_in_review() {
+    let db = open_db();
+    let product = product_with_repo(&db, Some("https://github.com/test/repo"));
+    for initial_status in ["todo", "active"] {
+        let chore = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(product.clone())
+                    .name(format!("ci rem {initial_status}"))
+                    .build(),
+            )
+            .unwrap();
+        db.update_work_item(
+            &chore.id,
+            WorkItemPatch {
+                status: Some(initial_status.to_owned()),
+                pr_url: Some("https://github.com/test/repo/pull/42".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .kind(ExecutionKind::CiRemediation)
+                .status(ExecutionStatus::Failed)
+                .build(),
+        )
+        .unwrap();
+
+        assert!(
+            db.bounce_dispatch_failed_to_backlog_for_kind(
+                &chore.id,
+                "no_eligible_host",
+                "local quarantined",
+                Some(ExecutionKind::CiRemediation),
+            )
+            .unwrap()
+        );
+        let WorkItem::Chore(after) = db.get_work_item(&chore.id).unwrap() else {
+            panic!("expected chore");
+        };
+        assert_eq!(
+            after.status.as_str(),
+            initial_status,
+            "a CI-remediation start failure must not jump to in_review"
+        );
+        assert_eq!(after.dispatch_failed_reason.as_deref(), Some("no_eligible_host"));
+        assert_eq!(
+            db.latest_non_progression_execution_kind(&chore.id).unwrap(),
+            Some(ExecutionKind::CiRemediation)
+        );
+    }
+}
+
+#[test]
 fn work_start_on_bounced_todo_with_pr_restores_in_review_and_enqueues_review() {
     let db = open_db().with_pr_state_checker(Arc::new(FakePrStateChecker::always(PrOpenState::Open)));
     let product = product_with_repo(&db, Some("https://github.com/test/repo"));
@@ -1366,7 +1422,7 @@ fn work_start_on_bounced_todo_with_pr_restores_in_review_and_enqueues_review() {
 }
 
 #[test]
-fn record_pre_start_host_and_reconcile_clear_stale_dispatch_banners() {
+fn record_pre_start_host_clears_banner_but_reconcile_does_not() {
     let db = open_db();
     let product = product_with_repo(&db, Some("https://github.com/test/repo"));
 

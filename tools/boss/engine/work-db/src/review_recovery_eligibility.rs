@@ -63,3 +63,48 @@ pub(super) fn dispatch_failed_review_due_sql(root: &str) -> String {
               AND n.phase = b.phase AND n.generation > b.generation))"
     )
 }
+
+/// Selected guide attempt that failed before start, is still the newest epoch,
+/// and has no version at the comparison head. `extra_and` is interpolated
+/// inside the EXISTS (the sweep adds its cooldown here).
+pub(super) fn owed_pre_start_failed_guide_sql(root_expr: &str, extra_and: &str) -> String {
+    format!(
+        "EXISTS(SELECT 1 FROM pr_review_guide_attempts a
+         JOIN pr_review_guide_source_series s ON s.id = a.series_id
+         JOIN tasks owed_guide_root ON owed_guide_root.id = s.root_task_id
+           AND owed_guide_root.pr_url = s.canonical_pr_url
+         JOIN pr_review_guide_source_comparisons c ON c.id = a.comparison_id
+         WHERE s.root_task_id = {root_expr}
+           AND s.selected_comparison_id = a.comparison_id
+           AND a.status = 'failed' AND a.failed_pre_start = 1
+           {extra_and}
+           AND NOT EXISTS (SELECT 1 FROM pr_review_guide_attempts n
+               WHERE n.series_id = a.series_id AND n.request_epoch > a.request_epoch)
+           AND NOT EXISTS (
+               SELECT 1 FROM pr_review_guide_versions v
+               JOIN pr_review_guide_source_comparisons p ON p.id = v.comparison_id
+               WHERE v.series_id = s.id AND p.head_sha = c.head_sha))"
+    )
+}
+
+/// Executions whose `work_item_id` is the item, union guide executions whose
+/// series root is the item.
+pub(super) fn item_and_guide_execution_ids_sql(item_expr: &str) -> String {
+    format!(
+        "SELECT id FROM work_executions WHERE work_item_id = {item_expr}
+         UNION SELECT a.execution_id FROM pr_review_guide_attempts a
+         JOIN pr_review_guide_source_series s ON s.id = a.series_id
+         WHERE s.root_task_id = {item_expr}"
+    )
+}
+
+/// Inverse of [`item_and_guide_execution_ids_sql`]: the item id of an
+/// execution, or the series root when the execution is a review guide.
+pub(super) fn item_and_guide_roots_for_execution_sql(execution_expr: &str) -> String {
+    format!(
+        "SELECT work_item_id FROM work_executions WHERE id = {execution_expr} AND kind <> 'progression'
+         UNION SELECT s.root_task_id FROM pr_review_guide_attempts a
+         JOIN pr_review_guide_source_series s ON s.id = a.series_id
+         WHERE a.execution_id = {execution_expr}"
+    )
+}

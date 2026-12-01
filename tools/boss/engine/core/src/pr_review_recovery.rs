@@ -1528,4 +1528,137 @@ mod tests {
             "a merged PR must settle a dead supervisor batch rather than leaving it supervising"
         );
     }
+
+    fn member_input(
+        role: ReviewBatchMemberRole,
+        execution_id: String,
+        status: ReviewBatchMemberStatus,
+    ) -> ReviewBatchMemberCreateInput {
+        ReviewBatchMemberCreateInput::builder()
+            .attempt(1)
+            .provider_effort("medium")
+            .requested_driver("claude")
+            .resolved_model("test-model")
+            .role(role)
+            .status(status)
+            .execution_id(execution_id)
+            .build()
+    }
+
+    /// Leaves have already reported; the supervisor then fails before start.
+    /// Recovery retries that supervisor once and leaves the item in review.
+    #[tokio::test]
+    async fn supervisor_pre_start_failure_is_retried_with_item_still_in_review() {
+        let (_dir, db) = open_db();
+        let pr_url = "https://github.com/test/repo/pull/41";
+        let work_item_id = in_review_chore_with_pr(&db, pr_url);
+        let leaf = |db: &WorkDb| {
+            db.create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(work_item_id.clone())
+                    .kind(ExecutionKind::PrReview)
+                    .status(ExecutionStatus::Completed)
+                    .build(),
+            )
+            .unwrap()
+        };
+        let leaf_a = leaf(&db);
+        let leaf_b = leaf(&db);
+        let supervisor = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(work_item_id.clone())
+                    .kind(ExecutionKind::PrReview)
+                    .status(ExecutionStatus::Ready)
+                    .build(),
+            )
+            .unwrap();
+        db.force_started_at_for_test(&leaf_a.id, 1).unwrap();
+        db.force_started_at_for_test(&leaf_b.id, 1).unwrap();
+        let classification = ReviewClassification::builder()
+            .changed_files(vec!["src/lib.rs".to_owned()])
+            .complexity_flags(vec![])
+            .has_production_code(true)
+            .metadata_missing(vec![])
+            .production_languages(vec![ReviewLanguageBucket::Rust])
+            .profile(ReviewProfile::Light)
+            .subsystem_buckets(vec!["src".to_owned()])
+            .build();
+        let (batch, _) = db
+            .create_review_batch(
+                ReviewBatchCreateInput::builder()
+                    .cycle_root_id(work_item_id.clone())
+                    .base_sha("base-sha")
+                    .classification(classification)
+                    .phase(ReviewBatchPhase::PreMerge)
+                    .pr_number(41)
+                    .pr_url(pr_url)
+                    .target_sha("head-sha")
+                    .build(),
+                &[
+                    member_input(
+                        ReviewBatchMemberRole::ClaudeReviewer,
+                        leaf_a.id,
+                        ReviewBatchMemberStatus::Reported,
+                    ),
+                    member_input(
+                        ReviewBatchMemberRole::CodexReviewer,
+                        leaf_b.id,
+                        ReviewBatchMemberStatus::Reported,
+                    ),
+                    member_input(
+                        ReviewBatchMemberRole::Supervisor,
+                        supervisor.id.clone(),
+                        ReviewBatchMemberStatus::Pending,
+                    ),
+                ],
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE pr_review_batches SET status = 'supervising' WHERE id = ?1",
+                rusqlite::params![batch.id],
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'failed', finished_at = '1' WHERE id = ?1",
+                rusqlite::params![supervisor.id],
+            )
+            .unwrap();
+        assert_eq!(
+            db.fail_review_batch_for_dispatch_failure(&supervisor.id, "no_eligible_host", "down")
+                .unwrap(),
+            crate::work::ReviewBatchDispatchFailure::MemberMarked
+        );
+
+        let db = Arc::new(db);
+        let coordinator = make_coordinator(db.clone(), 1);
+        let sink = Arc::new(RecordingDispatchEventSink::new());
+        let checker = FakePrStateChecker::always(PrOpenState::Open).with_head_sha("head-sha");
+        let outcome = run_one_pass(db.as_ref(), coordinator, sink.as_ref(), Arc::new(checker)).await;
+
+        assert_eq!(outcome.refired, 1);
+        assert_eq!(outcome.terminal_failed, 0);
+        assert_eq!(
+            db.review_batch(&batch.id).unwrap().unwrap().status,
+            ReviewBatchStatus::Supervising
+        );
+        let task = match db.get_work_item(&work_item_id).unwrap() {
+            crate::work::WorkItem::Chore(task) | crate::work::WorkItem::Task(task) => task,
+            other => panic!("expected chore, got {other:?}"),
+        };
+        assert_eq!(task.status, crate::work::TaskStatus::InReview);
+        assert!(task.dispatch_failed_reason.is_none());
+        let executions = db.list_executions(Some(&work_item_id)).unwrap();
+        assert!(
+            executions
+                .iter()
+                .any(|execution| execution.kind == ExecutionKind::PrReview
+                    && execution.status == ExecutionStatus::Ready
+                    && execution.id != supervisor.id)
+        );
+    }
 }

@@ -31,7 +31,7 @@ use crate::dispatch_inflight::InflightDispatches;
 use crate::metrics::Registry;
 use crate::work::{
     CreateAttentionItemInput, DispatchClaimOutcome, DispatchClass, FinishExecutionRunInput, PreStartFailureOutcome,
-    WorkDb, WorkExecution, WorkItem, WorkRun,
+    ReviewBatchDispatchFailure, WorkDb, WorkExecution, WorkItem, WorkRun,
 };
 use boss_execution_contracts::{
     HostAdapter, HostAdapterProvider, LeaseOutcomeUncertain, LocalHostAdapterProvider, LocalSpawnFailure, RunOutcome,

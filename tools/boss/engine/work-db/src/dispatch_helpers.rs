@@ -1803,6 +1803,18 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
     let bounced_todo_with_pr =
         explicit_start && super::dispatch_review_recovery::is_bounced_review_in(conn, &work_item_id)?;
 
+    // A CI-remediation run that permanently failed before starting leaves the
+    // item stamped with a dispatch failure. Read the stamp now: the explicit-start
+    // effects below clear it.
+    let ci_remediation_start_failed: bool = conn
+        .query_row(
+            "SELECT dispatch_failed_reason IS NOT NULL FROM tasks WHERE id = ?1",
+            params![work_item_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(false);
+
     // Every successful request can clear blocks or change revision readiness.
     // Failed transactions drop this event together with their writes.
     stage_task_board_change(pending, conn, &work_item_id)?;
@@ -2115,6 +2127,37 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
     let latest = query_latest_execution_for_work_item(conn, &work_item_id)?;
     let live = query_live_execution_for_work_item(conn, &work_item_id)?;
     let governing = live.clone().or_else(|| latest.clone());
+
+    // Retry the same CI-remediation attempt in place so its PR and branch
+    // association is kept; minting a review or a fresh implementation here
+    // would drop the pending CI fix.
+    if ci_remediation_start_failed
+        && let Some(existing) = governing
+            .as_ref()
+            .filter(|e| e.kind == ExecutionKind::CiRemediation && e.status == ExecutionStatus::Failed)
+    {
+        let preferred = preferred_workspace_id
+            .clone()
+            .or_else(|| existing.cube_workspace_id.clone());
+        conn.execute(
+            "UPDATE work_executions
+             SET status                 = 'ready',
+                 cube_lease_id          = NULL,
+                 cube_workspace_id      = NULL,
+                 workspace_path         = NULL,
+                 preferred_workspace_id = ?2,
+                 finished_at            = NULL
+             WHERE id = ?1",
+            params![existing.id, preferred],
+        )?;
+        tracing::info!(
+            work_item_id = %work_item_id,
+            execution_id = %existing.id,
+            decision = "requeue_failed_start_ci_remediation",
+            "RequestExecution: re-queued ci_remediation that failed before starting",
+        );
+        return query_execution(conn, &existing.id).require("execution", &existing.id);
+    }
 
     if let Some(existing) = governing {
         if !existing.status.is_terminal() {

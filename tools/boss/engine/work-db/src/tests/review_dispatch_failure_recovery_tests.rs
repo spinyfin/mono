@@ -2,7 +2,10 @@
 //! must outlive the automatic generation budget, explicit restores, the
 //! configured pool size, and the status effects of guide failures.
 
-use boss_protocol::{ReviewBatchPhase, ReviewBatchStatus, ReviewClassification, ReviewLanguageBucket, ReviewProfile};
+use boss_protocol::{
+    ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase, ReviewBatchStatus, ReviewClassification,
+    ReviewLanguageBucket, ReviewProfile,
+};
 
 use super::*;
 
@@ -442,4 +445,385 @@ fn recovery_does_not_remint_a_batch_whose_reviewer_started() {
             .is_none()
     );
     assert_eq!(db.review_batches_for_cycle_root(&root).unwrap().len(), 1);
+}
+
+fn pr_review_exec(db: &WorkDb, root: &str) -> WorkExecution {
+    db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(root)
+            .kind(ExecutionKind::PrReview)
+            .status(ExecutionStatus::Ready)
+            .build(),
+    )
+    .unwrap()
+}
+
+fn member_input(
+    role: ReviewBatchMemberRole,
+    execution_id: String,
+    status: ReviewBatchMemberStatus,
+) -> ReviewBatchMemberCreateInput {
+    ReviewBatchMemberCreateInput::builder()
+        .attempt(1)
+        .provider_effort("medium")
+        .requested_driver(match role {
+            ReviewBatchMemberRole::ClaudeReviewer => "claude",
+            ReviewBatchMemberRole::CodexReviewer => "codex",
+            ReviewBatchMemberRole::GrokReviewer => "grok",
+            ReviewBatchMemberRole::Supervisor | ReviewBatchMemberRole::PostMergeReviewer => "claude",
+        })
+        .resolved_model("test-model")
+        .role(role)
+        .status(status)
+        .execution_id(execution_id)
+        .build()
+}
+
+#[test]
+fn pre_start_failure_of_one_leaf_does_not_fail_a_started_sibling() {
+    let (_dir, db, root) = open_db_with_pr();
+    db.update_work_item(&root, WorkItemPatch::builder().status("in_review").build())
+        .unwrap();
+    let ReviewBatchDispatch::Created { batch, executions } = db
+        .create_pre_merge_review_batch(input(&root), "https://github.com/example/repo")
+        .unwrap()
+    else {
+        panic!("expected a newly-created review batch")
+    };
+    let running = executions[0].clone();
+    let failed = executions[1].clone();
+    db.force_started_at_for_test(&running.id, 1).unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'running' WHERE id = ?1",
+            [&running.id],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE pr_review_batch_members SET status = 'running' WHERE execution_id = ?1",
+            [&running.id],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'failed', finished_at = '1' WHERE id = ?1",
+            [&failed.id],
+        )
+        .unwrap();
+
+    assert_eq!(
+        db.fail_review_batch_for_dispatch_failure(&failed.id, "no_eligible_host", "down")
+            .unwrap(),
+        ReviewBatchDispatchFailure::MemberMarked
+    );
+    let after = db.review_batch(&batch.id).unwrap().unwrap();
+    assert_ne!(after.status, ReviewBatchStatus::Failed);
+    assert_eq!(db.get_execution(&running.id).unwrap().status, ExecutionStatus::Running);
+    let members = db.review_batch_members(&batch.id).unwrap();
+    let running_member = members
+        .iter()
+        .find(|member| member.execution_id.as_deref() == Some(running.id.as_str()))
+        .unwrap();
+    assert_eq!(running_member.status, ReviewBatchMemberStatus::Running);
+    let failed_member = members
+        .iter()
+        .find(|member| member.execution_id.as_deref() == Some(failed.id.as_str()))
+        .unwrap();
+    assert_eq!(failed_member.status, ReviewBatchMemberStatus::Failed);
+    assert!(task(&db, &root).dispatch_failed_reason.is_none());
+
+    let RetryDeadReviewBatchMember::Retried(retry) = db.retry_dead_review_batch_member(&failed.id).unwrap() else {
+        panic!("the failed leaf keeps its role-scoped retry")
+    };
+    assert_eq!(retry.kind, ExecutionKind::PrReview);
+    let retry_member = db.review_batch_member_for_execution(&retry.id).unwrap().unwrap();
+    assert_eq!(retry_member.role, failed_member.role);
+    assert_eq!(retry_member.attempt, 2);
+    assert_eq!(retry_member.batch_id, batch.id);
+}
+
+#[test]
+fn supervisor_pre_start_failure_leaves_the_batch_for_dead_member_retry() {
+    let (_dir, db, root) = open_db_with_pr();
+    db.update_work_item(&root, WorkItemPatch::builder().status("in_review").build())
+        .unwrap();
+    let leaf_a = pr_review_exec(&db, &root);
+    let leaf_b = pr_review_exec(&db, &root);
+    let supervisor = pr_review_exec(&db, &root);
+    db.force_started_at_for_test(&leaf_a.id, 1).unwrap();
+    db.force_started_at_for_test(&leaf_b.id, 1).unwrap();
+    let (batch, _) = db
+        .create_review_batch(
+            input(&root),
+            &[
+                member_input(
+                    ReviewBatchMemberRole::ClaudeReviewer,
+                    leaf_a.id.clone(),
+                    ReviewBatchMemberStatus::Reported,
+                ),
+                member_input(
+                    ReviewBatchMemberRole::CodexReviewer,
+                    leaf_b.id.clone(),
+                    ReviewBatchMemberStatus::Reported,
+                ),
+                member_input(
+                    ReviewBatchMemberRole::Supervisor,
+                    supervisor.id.clone(),
+                    ReviewBatchMemberStatus::Pending,
+                ),
+            ],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE pr_review_batches SET status = 'supervising' WHERE id = ?1",
+            [&batch.id],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'failed', finished_at = '1' WHERE id = ?1",
+            [&supervisor.id],
+        )
+        .unwrap();
+
+    assert_eq!(
+        db.fail_review_batch_for_dispatch_failure(&supervisor.id, "no_eligible_host", "down")
+            .unwrap(),
+        ReviewBatchDispatchFailure::MemberMarked
+    );
+    assert_eq!(
+        db.review_batch(&batch.id).unwrap().unwrap().status,
+        ReviewBatchStatus::Supervising
+    );
+    assert_eq!(task(&db, &root).status, TaskStatus::InReview);
+    assert!(task(&db, &root).dispatch_failed_reason.is_none());
+
+    let RetryDeadReviewBatchMember::Retried(retry) = db.retry_dead_review_batch_member(&supervisor.id).unwrap() else {
+        panic!("the supervisor keeps its one role-scoped retry")
+    };
+    let retry_member = db.review_batch_member_for_execution(&retry.id).unwrap().unwrap();
+    assert_eq!(retry_member.role, ReviewBatchMemberRole::Supervisor);
+    assert_eq!(retry_member.attempt, 2);
+    assert_eq!(
+        db.review_batch(&batch.id).unwrap().unwrap().status,
+        ReviewBatchStatus::Supervising
+    );
+}
+
+#[test]
+fn post_merge_pre_start_failure_stays_on_dead_member_retry() {
+    let (_dir, db, root) = open_db_with_pr();
+    let ReviewBatchDispatch::Created { batch, executions } = db
+        .create_post_merge_review_batch(
+            ReviewBatchCreateInput::builder()
+                .cycle_root_id(&root)
+                .base_sha("base-sha")
+                .classification(
+                    ReviewClassification::builder()
+                        .changed_files(vec!["tools/boss/engine/pr-review/src/parsing.rs".to_owned()])
+                        .complexity_flags(vec![])
+                        .has_production_code(true)
+                        .metadata_missing(vec![])
+                        .production_languages(vec![ReviewLanguageBucket::Rust])
+                        .profile(ReviewProfile::Light)
+                        .subsystem_buckets(vec!["tools/boss/engine".to_owned()])
+                        .additions(12)
+                        .deletions(3)
+                        .build(),
+                )
+                .phase(ReviewBatchPhase::PostMerge)
+                .pr_number(42)
+                .pr_url(PR_URL)
+                .target_sha("merge-sha")
+                .merge_sha("merge-sha")
+                .build(),
+            "https://github.com/example/repo",
+        )
+        .unwrap()
+    else {
+        panic!("expected a newly-created post-merge batch")
+    };
+    let execution_id = executions[0].id.clone();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'failed', finished_at = '1' WHERE id = ?1",
+            [&execution_id],
+        )
+        .unwrap();
+
+    assert_eq!(
+        db.fail_review_batch_for_dispatch_failure(&execution_id, "no_eligible_host", "down")
+            .unwrap(),
+        ReviewBatchDispatchFailure::MemberMarked
+    );
+    assert_ne!(
+        db.review_batch(&batch.id).unwrap().unwrap().status,
+        ReviewBatchStatus::Failed
+    );
+    let candidates = db.list_dead_post_merge_review_batch_member_candidates().unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].execution_id, execution_id);
+
+    let RetryDeadReviewBatchMember::Retried(retry) = db.retry_dead_review_batch_member(&execution_id).unwrap() else {
+        panic!("a post-merge member keeps its one role-scoped retry")
+    };
+    let retry_member = db.review_batch_member_for_execution(&retry.id).unwrap().unwrap();
+    assert_eq!(retry_member.role, ReviewBatchMemberRole::PostMergeReviewer);
+    assert_eq!(retry_member.attempt, 2);
+    assert_eq!(retry_member.batch_id, batch.id);
+}
+
+#[test]
+fn guide_host_selection_does_not_clear_a_due_failed_batch_stamp() {
+    let (_dir, db, root) = open_db_with_pr();
+    db.create_pre_merge_review_batch(input(&root), "https://github.com/example/repo")
+        .unwrap();
+    fail_newest_generation(&db, &root);
+    assert_eq!(
+        task(&db, &root).dispatch_failed_reason.as_deref(),
+        Some("no_eligible_host")
+    );
+    let (series, comparison) = crate::test_support::seed_review_guide_series_for_pr(&db, &root, PR_URL, "base", "head");
+    let attempt = db
+        .create_pr_review_guide_attempt(&series, &comparison, "guide-v1")
+        .unwrap();
+    let attempt = db.dispatch_pr_review_guide_attempt(&attempt.id, &root).unwrap();
+    let execution_id = attempt.execution_id.expect("guide attempt is dispatched");
+    db.record_pre_start_host(&execution_id, "local").unwrap();
+    assert_eq!(
+        task(&db, &root).dispatch_failed_reason.as_deref(),
+        Some("no_eligible_host"),
+        "a guide host must not clear a stamp the failed generation still depends on"
+    );
+}
+
+#[tokio::test]
+async fn stamp_dispatch_failed_preserving_status_writes_audit_and_board_change() {
+    let (_dir, db, root) = open_db_with_pr();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [&root])
+        .unwrap();
+    let mut sub = db.event_bus().subscribe(boss_event_bus::TopicFilter::kind(
+        boss_event_bus::EventKind::WorkItemChanged,
+    ));
+    assert!(
+        db.stamp_dispatch_failed_preserving_status(&root, "no_eligible_host", "down")
+            .unwrap()
+    );
+    let after = task(&db, &root);
+    assert_eq!(after.status, TaskStatus::Active);
+    assert_eq!(after.dispatch_failed_reason.as_deref(), Some("no_eligible_host"));
+    let basis: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT basis FROM task_status_audit
+             WHERE work_item_id = ?1 AND property = 'dispatch_failed_reason'
+             ORDER BY id DESC LIMIT 1",
+            [&root],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(basis, "stamp_dispatch_failed_preserving_status");
+    let event = tokio::time::timeout(std::time::Duration::from_secs(1), sub.recv())
+        .await
+        .expect("stamp must publish a board change")
+        .unwrap();
+    assert!(matches!(
+        event,
+        boss_event_bus::Event::WorkItemChanged { task_id, .. } if task_id == root
+    ));
+}
+
+/// Build a collecting batch whose `codex` leaf is on its last attempt and has
+/// not started, while the other leaves already settled with `others`.
+fn batch_with_last_attempt_leaf(
+    db: &WorkDb,
+    root: &str,
+    others: &[(ReviewBatchMemberRole, ReviewBatchMemberStatus)],
+) -> (ReviewBatch, WorkExecution) {
+    let last = pr_review_exec(db, root);
+    let mut inputs = Vec::new();
+    for (role, status) in others {
+        let exec = pr_review_exec(db, root);
+        db.force_started_at_for_test(&exec.id, 1).unwrap();
+        inputs.push(member_input(*role, exec.id, *status));
+    }
+    inputs.push(member_input(
+        ReviewBatchMemberRole::CodexReviewer,
+        last.id.clone(),
+        ReviewBatchMemberStatus::Pending,
+    ));
+    let (batch, _) = db.create_review_batch(input(root), &inputs).unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE pr_review_batch_members SET attempt = 2 WHERE execution_id = ?1",
+            [&last.id],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'failed', finished_at = '1' WHERE id = ?1",
+            [&last.id],
+        )
+        .unwrap();
+    (batch, last)
+}
+
+#[test]
+fn last_attempt_pre_start_failure_advances_quorum_to_the_supervisor() {
+    let (_dir, db, root) = open_db_with_pr();
+    let (batch, last) = batch_with_last_attempt_leaf(
+        &db,
+        &root,
+        &[
+            (ReviewBatchMemberRole::ClaudeReviewer, ReviewBatchMemberStatus::Reported),
+            (ReviewBatchMemberRole::GrokReviewer, ReviewBatchMemberStatus::Reported),
+        ],
+    );
+    assert_eq!(
+        db.fail_review_batch_for_dispatch_failure(&last.id, "no_eligible_host", "down")
+            .unwrap(),
+        ReviewBatchDispatchFailure::MemberMarked
+    );
+    assert_eq!(
+        db.review_batch(&batch.id).unwrap().unwrap().status,
+        ReviewBatchStatus::Supervising
+    );
+    assert!(
+        db.review_batch_members(&batch.id)
+            .unwrap()
+            .iter()
+            .any(|member| member.role == ReviewBatchMemberRole::Supervisor)
+    );
+}
+
+#[test]
+fn last_attempt_pre_start_failure_fails_a_batch_without_quorum() {
+    let (_dir, db, root) = open_db_with_pr();
+    let (batch, last) = batch_with_last_attempt_leaf(
+        &db,
+        &root,
+        &[(ReviewBatchMemberRole::ClaudeReviewer, ReviewBatchMemberStatus::Reported)],
+    );
+    assert_eq!(
+        db.fail_review_batch_for_dispatch_failure(&last.id, "no_eligible_host", "down")
+            .unwrap(),
+        ReviewBatchDispatchFailure::MemberMarked
+    );
+    assert_eq!(
+        db.review_batch(&batch.id).unwrap().unwrap().status,
+        ReviewBatchStatus::Failed
+    );
 }

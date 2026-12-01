@@ -1,6 +1,19 @@
 use super::dispatch_admission::{delivered_or_completed, primary_pr_awaits_review, work_item_is_deliberately_parked};
 use super::*;
 
+/// Outcome of applying a permanent pre-start failure to a review-batch member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewBatchDispatchFailure {
+    /// The execution is not a review-batch member.
+    NotAMember,
+    /// The whole pre-merge batch was failed because no member had started.
+    BatchFailed,
+    /// Only this member was marked failed, or the batch was left for the
+    /// existing dead-member retry path (a started sibling, a supervisor, or
+    /// a post-merge member).
+    MemberMarked,
+}
+
 /// How to undo a durable claim or newly created row from
 /// [`WorkDb::prepare_board_execution`] if board admission is subsequently
 /// refused.
@@ -680,6 +693,20 @@ impl WorkDb {
         reason: &str,
         error_text: &str,
     ) -> Result<bool> {
+        self.bounce_dispatch_failed_to_backlog_for_kind(work_item_id, reason, error_text, None)
+    }
+
+    /// [`Self::bounce_dispatch_failed_to_backlog`] with the failed execution's
+    /// kind. The in-review move applies only to `pr_review`; other kinds on a
+    /// PR-bound item are stamped without changing status so a CI-remediation
+    /// (or other non-review) start failure is not turned into a review retry.
+    pub fn bounce_dispatch_failed_to_backlog_for_kind(
+        &self,
+        work_item_id: &str,
+        reason: &str,
+        error_text: &str,
+        kind: Option<ExecutionKind>,
+    ) -> Result<bool> {
         let conn = self.connect()?;
         let now = now_string();
         if !matches!(
@@ -687,8 +714,13 @@ impl WorkDb {
             CHURN_GUARD_DISPATCH_FAILED_REASON | DELIBERATE_PARK_DISPATCH_FAILED_REASON
         ) && primary_pr_awaits_review(&conn, work_item_id)?
         {
-            // PR-bound items must never be demoted to Backlog (`todo`) or
-            // have `autostart` cleared; keep/restore `in_review` and stamp
+            let review_kind = kind.as_ref().is_none_or(|kind| *kind == ExecutionKind::PrReview);
+            if !review_kind {
+                drop(conn);
+                return self.stamp_dispatch_failed_preserving_status(work_item_id, reason, error_text);
+            }
+            // PR-bound review items must never be demoted to Backlog (`todo`)
+            // or have `autostart` cleared; keep/restore `in_review` and stamp
             // the dispatch failure so the card surfaces it and the recovery
             // sweep retries the review once dispatch capacity returns.
             let updated = crate::task_status_audit::execute(
@@ -701,9 +733,7 @@ impl WorkDb {
                      dispatch_failed_reason = ?2,
                      dispatch_failed_error = ?3,
                      dispatch_failed_at = ?4,
-                     updated_at = ?4,
-                     progression_grace_waived_at = CASE WHEN ?2 = 'deliberate_park' THEN strftime('%s','now')
-                                                        ELSE progression_grace_waived_at END
+                     updated_at = ?4
                  WHERE id = ?1
                    AND status IN ('todo', 'active', 'in_review')
                    AND deleted_at IS NULL",
@@ -744,15 +774,27 @@ impl WorkDb {
         reason: &str,
         error_text: &str,
     ) -> Result<bool> {
-        let conn = self.connect()?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now_string();
-        let updated = conn.execute(
+        let updated = crate::task_status_audit::execute(
+            &tx,
+            "stamp_dispatch_failed_preserving_status",
+            "engine",
             "UPDATE tasks
-             SET dispatch_failed_reason = ?2, dispatch_failed_error = ?3, dispatch_failed_at = ?4
+             SET dispatch_failed_reason = ?2, dispatch_failed_error = ?3, dispatch_failed_at = ?4,
+                 updated_at = ?4
              WHERE id = ?1 AND deleted_at IS NULL",
             params![work_item_id, reason, error_text, now],
         )?;
-        Ok(updated > 0)
+        if updated == 0 {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let mut pending = PendingEvents::new();
+        stage_task_board_change(&mut pending, &tx, work_item_id)?;
+        commit_and_publish(tx, pending, &self.event_bus)?;
+        Ok(true)
     }
 
     /// Work items previously bounced to Backlog by
@@ -776,30 +818,25 @@ impl WorkDb {
         // must not retry a parked row, and it re-enters this listing once
         // un-parked.
         let upkeep = super::parking::upkeep_eligible_task_sql("t");
+        let owed_guide = super::review_recovery_eligibility::owed_pre_start_failed_guide_sql(
+            "t.id",
+            "AND CAST(a.finished_at AS INTEGER) < ?1",
+        );
         let mut stmt = conn.prepare(&format!(
             "SELECT t.id FROM tasks t
              WHERE (
                  (t.status IN ('todo', 'active') AND t.autostart = 0)
                  OR (t.status IN ('in_review', 'active') AND t.kind != 'revision'
                      AND t.pr_url IS NOT NULL AND TRIM(t.pr_url) != '')
+                 OR (t.status IN ('todo', 'active') AND t.dispatch_failed_reason IS NOT NULL
+                     AND t.kind != 'revision'
+                     AND t.pr_url IS NOT NULL AND TRIM(t.pr_url) != '')
              )
                AND t.deleted_at IS NULL
                AND ((t.dispatch_failed_reason IS NOT NULL
                      AND t.dispatch_failed_at IS NOT NULL
                      AND CAST(t.dispatch_failed_at AS INTEGER) < ?1)
-                    OR EXISTS (
-                        SELECT 1 FROM pr_review_guide_attempts a
-                        JOIN pr_review_guide_source_series s ON s.id = a.series_id
-                        JOIN pr_review_guide_source_comparisons c ON c.id = a.comparison_id
-                        WHERE s.root_task_id = t.id AND s.canonical_pr_url = t.pr_url
-                          AND s.selected_comparison_id = a.comparison_id
-                          AND a.status = 'failed' AND a.failed_pre_start = 1
-                          AND CAST(a.finished_at AS INTEGER) < ?1
-                          AND NOT EXISTS (SELECT 1 FROM pr_review_guide_attempts n
-                              WHERE n.series_id = a.series_id AND n.request_epoch > a.request_epoch)
-                          AND NOT EXISTS (SELECT 1 FROM pr_review_guide_versions v
-                              JOIN pr_review_guide_source_comparisons p ON p.id = v.comparison_id
-                              WHERE v.series_id = s.id AND p.head_sha = c.head_sha)))
+                    OR {owed_guide})
                AND {upkeep}
                -- A conflict revision whose attempt failed in workspace
                -- preparation is recovered only by the conflict-workspace
@@ -826,32 +863,63 @@ impl WorkDb {
         primary_pr_awaits_review(&conn, work_item_id)
     }
 
-    /// Fail a review batch and its member when a pre-start dispatch failure
-    /// exhausts retries for a batch member execution.
+    /// Apply a permanent pre-start dispatch failure to a review-batch member.
+    ///
+    /// A whole pre-merge batch is failed only when no member of it has started
+    /// — the all-hosts-down case. A started sibling, a supervisor (which only
+    /// dispatches after leaves have run), or a post-merge member is marked
+    /// failed on its own so the existing dead-member retry and quorum path
+    /// can recover the role.
     pub fn fail_review_batch_for_dispatch_failure(
         &self,
         execution_id: &str,
         reason: &str,
         error_text: &str,
-    ) -> Result<bool> {
+    ) -> Result<ReviewBatchDispatchFailure> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let member: Option<String> = tx
-            .query_row(
-                "SELECT batch_id FROM pr_review_batch_members WHERE execution_id = ?1",
-                params![execution_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(batch_id) = member else {
+        let member = super::review_batches::member_for_execution_in(&tx, execution_id)?;
+        let Some(member) = member else {
             tx.commit()?;
-            return Ok(false);
+            return Ok(ReviewBatchDispatchFailure::NotAMember);
         };
-        let batch = super::review_batches::review_batch_by_id_in(&tx, &batch_id)?;
+        let batch = super::review_batches::review_batch_by_id_in(&tx, &member.batch_id)?;
         let Some(batch) = batch else {
             tx.commit()?;
-            return Ok(false);
+            return Ok(ReviewBatchDispatchFailure::NotAMember);
         };
+        if batch.phase != boss_protocol::ReviewBatchPhase::PreMerge {
+            tx.commit()?;
+            return Ok(ReviewBatchDispatchFailure::MemberMarked);
+        }
+        let none_started: bool = tx.query_row(
+            &format!(
+                "SELECT {} FROM pr_review_batches b WHERE b.id = ?1",
+                super::review_batches::NO_BATCH_MEMBER_STARTED
+            ),
+            [&batch.id],
+            |row| row.get(0),
+        )?;
+        if member.role == boss_protocol::ReviewBatchMemberRole::Supervisor || !none_started {
+            let now = now_string();
+            tx.execute(
+                "UPDATE pr_review_batch_members SET status = 'failed', terminal_at = ?1, updated_at = ?1
+                 WHERE id = ?2 AND status IN ('pending', 'running')",
+                params![now, member.id],
+            )?;
+            if member.attempt >= 2 {
+                // The dead-member candidate query skips leaves already on
+                // their last attempt, so nothing else will evaluate quorum
+                // for this permanently settled role.
+                let registry = boss_engine_driver::DriverRegistry::default();
+                let mut pending = PendingEvents::new();
+                super::review_batches::try_advance_review_batch_quorum_in_tx(&tx, &batch.id, &registry, &mut pending)?;
+                commit_and_publish(tx, pending, &self.event_bus)?;
+                return Ok(ReviewBatchDispatchFailure::MemberMarked);
+            }
+            tx.commit()?;
+            return Ok(ReviewBatchDispatchFailure::MemberMarked);
+        }
         let now = now_string();
         let mut pending = PendingEvents::new();
         let siblings = {
@@ -899,7 +967,7 @@ impl WorkDb {
             )?;
         }
         commit_and_publish(tx, pending, &self.event_bus)?;
-        Ok(true)
+        Ok(ReviewBatchDispatchFailure::BatchFailed)
     }
 
     /// Current `tasks.dispatch_failed_reason` for `work_item_id`, if any.
@@ -1432,16 +1500,15 @@ impl WorkDb {
         kind: Option<ExecutionKind>,
     ) -> Result<i64> {
         let conn = self.connect()?;
+        let ids = super::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
         conn.query_row(
-            "SELECT COUNT(*) FROM work_executions
-              WHERE id IN (
-                    SELECT id FROM work_executions WHERE work_item_id = ?1
-                    UNION SELECT a.execution_id FROM pr_review_guide_attempts a
-                    JOIN pr_review_guide_source_series s ON s.id = a.series_id
-                    WHERE s.root_task_id = ?1)
+            &format!(
+                "SELECT COUNT(*) FROM work_executions
+              WHERE id IN ({ids})
                 AND (kind = ?2 OR (?2 IS NULL AND kind <> 'progression'))
                 AND status IN ('orphaned', 'abandoned', 'failed', 'cancelled')
-                AND CAST(created_at AS INTEGER) >= ?3",
+                AND CAST(created_at AS INTEGER) >= ?3"
+            ),
             params![work_item_id, kind.map(|k| k.as_str()), since_epoch_secs],
             |row| row.get(0),
         )
@@ -1455,21 +1522,20 @@ impl WorkDb {
     /// churn guard after a couple of generations of one outage.
     pub fn count_recent_review_dispatch_failures(&self, work_item_id: &str, since_epoch_secs: i64) -> Result<i64> {
         let conn = self.connect()?;
+        let ids = super::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
         conn.query_row(
-            "SELECT
+            &format!(
+                "SELECT
                (SELECT COUNT(*) FROM pr_review_batches
                  WHERE cycle_root_id = ?1 AND phase = 'pre_merge' AND status = 'failed'
                    AND CAST(created_at AS INTEGER) >= ?2)
              + (SELECT COUNT(*) FROM work_executions
-                 WHERE id IN (
-                       SELECT id FROM work_executions WHERE work_item_id = ?1
-                       UNION SELECT a.execution_id FROM pr_review_guide_attempts a
-                       JOIN pr_review_guide_source_series s ON s.id = a.series_id
-                       WHERE s.root_task_id = ?1)
+                 WHERE id IN ({ids})
                    AND kind <> 'progression'
                    AND id NOT IN (SELECT execution_id FROM pr_review_batch_members WHERE execution_id IS NOT NULL)
                    AND status IN ('orphaned', 'abandoned', 'failed', 'cancelled')
-                   AND CAST(created_at AS INTEGER) >= ?2)",
+                   AND CAST(created_at AS INTEGER) >= ?2)"
+            ),
             params![work_item_id, since_epoch_secs],
             |row| row.get(0),
         )
@@ -1488,18 +1554,15 @@ impl WorkDb {
         kind: Option<ExecutionKind>,
     ) -> Result<Vec<String>> {
         let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        let ids = super::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
+        let mut stmt = conn.prepare(&format!(
             "SELECT id FROM work_executions
-              WHERE id IN (
-                    SELECT id FROM work_executions WHERE work_item_id = ?1
-                    UNION SELECT a.execution_id FROM pr_review_guide_attempts a
-                    JOIN pr_review_guide_source_series s ON s.id = a.series_id
-                    WHERE s.root_task_id = ?1)
+              WHERE id IN ({ids})
                 AND (kind = ?2 OR (?2 IS NULL AND kind <> 'progression'))
                 AND status IN ('orphaned', 'abandoned', 'failed', 'cancelled')
                 AND CAST(created_at AS INTEGER) >= ?3
               ORDER BY created_at DESC, id DESC",
-        )?;
+        ))?;
         let rows = stmt.query_map(
             params![work_item_id, kind.map(|k| k.as_str()), since_epoch_secs],
             |row| row.get::<_, String>(0),
@@ -1795,25 +1858,45 @@ impl WorkDb {
             params![execution_id, host_id],
         )?;
         if updated > 0 {
+            let roots = super::review_recovery_eligibility::item_and_guide_roots_for_execution_sql("?1");
+            let due = super::review_recovery_eligibility::dispatch_failed_review_due_sql("tasks.id");
             crate::task_status_audit::execute(
                 &conn,
                 "record_pre_start_host_dispatch_failure_clear",
                 "engine",
-                "UPDATE tasks
+                &format!(
+                    "UPDATE tasks
                  SET dispatch_failed_reason = NULL,
                      dispatch_failed_error  = NULL,
                      dispatch_failed_at     = NULL
-                 WHERE id IN (
-                     SELECT work_item_id FROM work_executions WHERE id = ?1 AND kind <> 'progression'
-                     UNION SELECT s.root_task_id FROM pr_review_guide_attempts a
-                     JOIN pr_review_guide_source_series s ON s.id = a.series_id
-                     WHERE a.execution_id = ?1
-                 )
-                   AND dispatch_failed_reason IS NOT NULL",
+                 WHERE id IN ({roots})
+                   AND dispatch_failed_reason IS NOT NULL
+                   AND NOT ({due})"
+                ),
                 params![execution_id],
             )?;
         }
         Ok(())
+    }
+
+    /// Kind of the newest non-progression execution on `work_item_id`, including
+    /// review-guide executions whose series root is that item.
+    pub fn latest_non_progression_execution_kind(&self, work_item_id: &str) -> Result<Option<ExecutionKind>> {
+        let conn = self.connect()?;
+        let ids = super::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
+        let kind: Option<String> = conn
+            .query_row(
+                &format!(
+                    "SELECT kind FROM work_executions
+                     WHERE id IN ({ids}) AND kind <> 'progression'
+                     ORDER BY created_at DESC, id DESC LIMIT 1"
+                ),
+                [work_item_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        kind.map(|kind| kind.parse().map_err(|err: String| anyhow::anyhow!(err)))
+            .transpose()
     }
 
     /// `work_executions.host_id` for every execution of `work_item_id`, in
