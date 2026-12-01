@@ -704,6 +704,7 @@ async fn a_waiting_rearm_preserves_the_new_request() {
         .head_ref_oid("fresh-head")
         .labels(vec![])
         .review(boss_observation_contracts::PrReviewState::Unknown)
+        .raw_merge_state_status("CLEAN")
         .build();
     resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &probe, &executor).await;
     assert_eq!(executor.calls.load(Ordering::SeqCst), 1);

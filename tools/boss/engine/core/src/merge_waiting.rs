@@ -9,6 +9,13 @@ use boss_observation_contracts::{
 };
 use boss_protocol::{MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_NO_DECISION};
 
+/// Pause after this many consecutive unclassified refusals on a waiting intent.
+const UNCLASSIFIED_REFUSAL_LIMIT: i64 = 3;
+
+fn github_merge_state_ready(status: &str) -> bool {
+    matches!(status.to_ascii_uppercase().as_str(), "CLEAN" | "UNSTABLE" | "HAS_HOOKS")
+}
+
 /// Every poll includes active merge requests, including after an engine restart.
 /// No timer, cached-readiness decision, or independent retry loop is needed.
 pub async fn resume_waiting_merge(
@@ -76,6 +83,11 @@ async fn resume(
     if open.mergeability != OpenPrMergeability::Clean || open.ci != OpenPrCiStatus::Clean {
         return Ok(false);
     }
+    // GitHub's mergeStateStatus can stay BLOCKED/UNKNOWN for a short time
+    // after required checks turn green. Wait for a ready state before merging.
+    if !github_merge_state_ready(&probe.raw_merge_state_status) {
+        return Ok(false);
+    }
     // Once accepted by GitHub, its submission record owns subsequent probes.
     if db
         .get_active_github_merge_intent(&candidate.work_item_id, &candidate.pr_url)?
@@ -113,10 +125,9 @@ async fn resume(
             )?;
             Ok(true)
         }
-        // Checks can restart between the probe and GitHub's merge command.
+        // The poller saw checks pass and a ready merge state, but GitHub's
+        // merge command still reported pending required checks.
         Err(err) if err.is::<WaitingForChecks>() => {
-            // A clean poll contradicted the executor. Do not silently retry
-            // this request forever if GitHub repeatedly disagrees.
             pause("Merge paused: GitHub still reports pending checks after they passed. Check the PR on GitHub, then merge again.".into())
         }
         Err(err)
@@ -129,6 +140,8 @@ async fn resume(
                         | MergeFailure::HeadChanged
                         | MergeFailure::BranchRules
                         | MergeFailure::PushRestriction { .. }
+                        | MergeFailure::BehindBase
+                        | MergeFailure::MergeMethodNotAllowed
                         | MergeFailure::Draft
                         | MergeFailure::ReviewRequired
                         | MergeFailure::ChangesRequested
@@ -139,6 +152,11 @@ async fn resume(
             pause(format!("Merge paused: {err}"))
         }
         Err(err) => {
+            if db.note_waiting_merge_unclassified_refusal(&intent.id)? >= UNCLASSIFIED_REFUSAL_LIMIT {
+                return pause(
+                    "Merge paused: GitHub kept refusing this merge. Check the PR on GitHub, then merge again.".into(),
+                );
+            }
             tracing::warn!(?err, "temporary merge failure; keeping approved request active");
             Ok(false)
         }

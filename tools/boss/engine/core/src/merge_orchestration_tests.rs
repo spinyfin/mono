@@ -124,3 +124,57 @@ fn absent_required_checks_are_distinct_from_unreadable_checks() {
     assert!(parse_required_checks(b"", b"no checks reported").unwrap().is_empty());
     assert!(parse_required_checks(b"", b"HTTP 502").is_err());
 }
+
+#[tokio::test]
+async fn pending_required_check_wording_from_direct_falls_back_to_auto() {
+    assert!(
+        run(vec![
+            Step::Probe("CLEAN"),
+            Step::Merge(
+                MergeMode::Direct,
+                Err(MergeFailure::classify("5 of 5 required status checks are expected")),
+            ),
+            Step::Merge(MergeMode::Auto, Ok(())),
+        ])
+        .await
+        .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn auto_disabled_pending_required_checks_wait_for_observed_checks() {
+    let err = run(vec![
+        Step::Probe("BLOCKED"),
+        Step::Checks("pass"),
+        Step::Merge(MergeMode::Auto, Err(MergeFailure::AutoMergeDisabled)),
+        Step::Merge(
+            MergeMode::Direct,
+            Err(MergeFailure::classify("Required status check \"build\" is expected")),
+        ),
+        Step::Probe("BLOCKED"),
+        Step::Checks("pending"),
+    ])
+    .await
+    .unwrap_err();
+    assert!(err.is::<WaitingForChecks>());
+}
+
+#[tokio::test]
+async fn genuine_push_restriction_does_not_wait() {
+    let err = run(vec![
+        Step::Probe("BLOCKED"),
+        Step::Checks("pass"),
+        Step::Merge(
+            MergeMode::Auto,
+            Err(MergeFailure::classify("GH013: repository rule violations")),
+        ),
+    ])
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<MergeFailure>(),
+        Some(&MergeFailure::PushRestriction {
+            github_output: "GH013: repository rule violations".into()
+        })
+    );
+}

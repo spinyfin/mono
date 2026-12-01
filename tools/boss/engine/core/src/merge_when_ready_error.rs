@@ -12,10 +12,52 @@ pub enum MergeFailure {
     Other,
     PushRestriction { github_output: String },
     BranchRules,
+    BehindBase,
+    MergeMethodNotAllowed,
     Draft,
     ReviewRequired,
     ChangesRequested,
     FailedChecks,
+}
+
+fn is_transport_failure(text: &str) -> bool {
+    [
+        "network connection",
+        "connection reset",
+        "eof",
+        "timeout",
+        "tls",
+        "permission denied",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
+
+fn is_pending_check_refusal(text: &str) -> bool {
+    text.contains("base branch policy prohibits")
+        || (text.contains("required status") && (text.contains("expected") || text.contains("pending")))
+}
+
+fn is_behind_base(text: &str) -> bool {
+    text.contains("not up to date with the base") || text.contains("head branch is not up to date")
+}
+
+fn is_merge_method_not_allowed(text: &str) -> bool {
+    (text.contains("squash") && text.contains("not allowed"))
+        || (text.contains("merge method") && text.contains("not allowed"))
+}
+
+fn is_terminal_without_fallback(err: &MergeFailure) -> bool {
+    matches!(
+        err,
+        MergeFailure::Conflict
+            | MergeFailure::Closed
+            | MergeFailure::Permission
+            | MergeFailure::HeadChanged
+            | MergeFailure::PushRestriction { .. }
+            | MergeFailure::BehindBase
+            | MergeFailure::MergeMethodNotAllowed
+    )
 }
 
 impl MergeFailure {
@@ -38,27 +80,30 @@ impl MergeFailure {
             Self::HeadChanged
         } else if text.contains("conflict") || text.contains("cannot be cleanly created") {
             Self::Conflict
-        } else if text.contains("closed") || text.contains("not open") {
+        } else if is_transport_failure(&text) {
+            Self::Other
+        } else if text.contains("pull request is closed") || text.contains("is not open") {
             Self::Closed
         } else if text.contains("rate limit") || text.contains("rate_limit") {
             Self::Other
         } else if text.contains("resource not accessible")
-            || text.contains("permission")
             || text.contains("bad credentials")
             || text.contains("http 403")
             || text.contains("http 401")
         {
             Self::Permission
+        } else if is_pending_check_refusal(&text) {
+            Self::Pending
         } else if crate::merge_mechanism::is_push_restriction_error(output) {
             Self::PushRestriction {
                 github_output: output.to_owned(),
             }
-        } else if text.contains("checks")
-            || text.contains("base branch policy prohibits")
-            || text.contains("protected branch")
-            || text.contains("required status")
-        {
+        } else if text.contains("checks") || text.contains("protected branch") || text.contains("required status") {
             Self::Pending
+        } else if is_behind_base(&text) {
+            Self::BehindBase
+        } else if is_merge_method_not_allowed(&text) {
+            Self::MergeMethodNotAllowed
         } else {
             Self::Other
         }
@@ -77,6 +122,10 @@ impl std::fmt::Display for MergeFailure {
             Self::Permission => "GitHub did not allow the merge. Check your sign-in and repository permissions.",
             Self::BranchRules | Self::PushRestriction { .. } => {
                 "GitHub's branch rules are blocking this merge. Check the PR on GitHub."
+            }
+            Self::BehindBase => "This PR is behind its base branch. Update it, then merge again.",
+            Self::MergeMethodNotAllowed => {
+                "This repository does not allow squash merges. Change the merge method, then merge again."
             }
             Self::Draft => "Mark the PR ready for review before merging.",
             Self::ReviewRequired => "This PR needs an approving review before it can merge.",
@@ -117,16 +166,7 @@ where
     let first = if ready { MergeMode::Direct } else { MergeMode::Auto };
     match run(first).await {
         Ok(()) => Ok(true),
-        Err(err)
-            if first == MergeMode::Auto
-                && !matches!(
-                    err,
-                    MergeFailure::Conflict
-                        | MergeFailure::Closed
-                        | MergeFailure::Permission
-                        | MergeFailure::HeadChanged
-                ) =>
-        {
+        Err(err) if first == MergeMode::Auto && !is_terminal_without_fallback(&err) => {
             match run(MergeMode::Direct).await {
                 Ok(()) => Ok(true),
                 Err(MergeFailure::Pending) => Ok(false),
@@ -136,21 +176,11 @@ where
         Err(MergeFailure::Pending) if first == MergeMode::Direct => match run(MergeMode::Auto).await {
             Ok(()) => Ok(true),
             Err(MergeFailure::AutoMergeDisabled | MergeFailure::Pending) => Ok(false),
-            Err(err)
-                if !matches!(
-                    err,
-                    MergeFailure::Conflict
-                        | MergeFailure::Closed
-                        | MergeFailure::Permission
-                        | MergeFailure::HeadChanged
-                ) =>
-            {
-                match run(MergeMode::Direct).await {
-                    Ok(()) => Ok(true),
-                    Err(MergeFailure::Pending) => Ok(false),
-                    Err(err) => Err(err),
-                }
-            }
+            Err(err) if !is_terminal_without_fallback(&err) => match run(MergeMode::Direct).await {
+                Ok(()) => Ok(true),
+                Err(MergeFailure::Pending) => Ok(false),
+                Err(err) => Err(err),
+            },
             Err(err) => Err(err),
         },
         Err(err) => Err(err),
@@ -296,5 +326,114 @@ mod wording_tests {
                 github_output: "GH013: repository rule violations".into()
             }
         );
+        assert_eq!(
+            MergeFailure::classify("this repository requires a merge queue for pull request merges"),
+            MergeFailure::PushRestriction {
+                github_output: "this repository requires a merge queue for pull request merges".into()
+            }
+        );
+    }
+
+    #[test]
+    fn pending_required_checks_are_not_push_restrictions() {
+        for text in [
+            "5 of 5 required status checks are expected",
+            "Required status check \"build\" is expected",
+        ] {
+            assert_eq!(MergeFailure::classify(text), MergeFailure::Pending);
+        }
+    }
+
+    #[test]
+    fn transport_and_local_permission_errors_are_temporary() {
+        for text in [
+            "use of closed network connection",
+            "connection reset by peer",
+            "open ~/.config/gh/hosts.yml: permission denied",
+        ] {
+            assert_eq!(MergeFailure::classify(text), MergeFailure::Other, "{text}");
+        }
+    }
+
+    #[test]
+    fn behind_base_and_disallowed_squash_are_typed() {
+        assert_eq!(
+            MergeFailure::classify("head branch is not up to date with the base branch"),
+            MergeFailure::BehindBase
+        );
+        assert_eq!(
+            MergeFailure::classify("Merge method squash is not allowed on this repository"),
+            MergeFailure::MergeMethodNotAllowed
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_required_checks_fall_back_instead_of_push_restriction() {
+        for text in [
+            "5 of 5 required status checks are expected",
+            "Required status check \"build\" is expected",
+        ] {
+            let mut calls = vec![];
+            assert_eq!(
+                attempt_merge(true, |mode| {
+                    calls.push(mode);
+                    std::future::ready(if mode == MergeMode::Direct {
+                        Err(MergeFailure::classify(text))
+                    } else {
+                        Ok(())
+                    })
+                })
+                .await,
+                Ok(true)
+            );
+            assert_eq!(calls, [MergeMode::Direct, MergeMode::Auto]);
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_push_restriction_is_terminal_even_if_direct_would_be_pending() {
+        let mut calls = vec![];
+        let result = attempt_merge(false, |mode| {
+            calls.push(mode);
+            std::future::ready(Err(if mode == MergeMode::Auto {
+                MergeFailure::PushRestriction {
+                    github_output: "GH013: repository rule violations".into(),
+                }
+            } else {
+                MergeFailure::Pending
+            }))
+        })
+        .await;
+        assert_eq!(
+            result,
+            Err(MergeFailure::PushRestriction {
+                github_output: "GH013: repository rule violations".into()
+            })
+        );
+        assert_eq!(calls, [MergeMode::Auto]);
+    }
+
+    #[tokio::test]
+    async fn direct_pending_then_auto_push_restriction_stays_terminal() {
+        let mut replies = [
+            Err(MergeFailure::Pending),
+            Err(MergeFailure::PushRestriction {
+                github_output: "GH013: repository rule violations".into(),
+            }),
+        ]
+        .into_iter();
+        let mut calls = vec![];
+        let result = attempt_merge(true, |mode| {
+            calls.push(mode);
+            std::future::ready(replies.next().unwrap())
+        })
+        .await;
+        assert_eq!(
+            result,
+            Err(MergeFailure::PushRestriction {
+                github_output: "GH013: repository rule violations".into()
+            })
+        );
+        assert_eq!(calls, [MergeMode::Direct, MergeMode::Auto]);
     }
 }
