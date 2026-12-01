@@ -61,7 +61,7 @@ When the prerequisite is another revision of the same pull request and the item 
 
 The item is then unblocked and given a run, which for conflict work is the rebase.
 
-The same is done for an answer that bound no change. The run that follows such an answer acts on it with its own verbs, and in that run `undepend` on a revision of the same pull request is carried out as above instead of being refused because the revision has work of its own. In that run a question that offers to drop that same dependency is refused, with the verb to use: the decision has been made.
+An answer that binds no change grants no authority to reorder dependencies. The next run uses its own verbs under their normal checks; a refused dependency drop still requires a new question with an explicit bound action.
 
 ## What a question may not say
 

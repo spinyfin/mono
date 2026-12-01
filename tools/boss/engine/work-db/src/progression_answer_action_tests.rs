@@ -810,6 +810,8 @@ fn an_unbound_answer_does_not_let_a_run_reorder_dependencies() {
     for (who, choice) in [
         (boss_protocol::LAST_STATUS_ACTOR_HUMAN, DROP_CHOICES[0]),
         (boss_protocol::LAST_STATUS_ACTOR_HUMAN, DROP_CHOICES[1]),
+        (boss_protocol::LAST_STATUS_ACTOR_BOSS, DROP_CHOICES[0]),
+        (boss_protocol::LAST_STATUS_ACTOR_BOSS, DROP_CHOICES[1]),
     ] {
         let fx = fx();
         let board = reorder(&fx, ExecutionStatus::WaitingDependency);
