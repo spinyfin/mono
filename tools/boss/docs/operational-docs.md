@@ -83,8 +83,9 @@
   [`tools/boss/docs/finding-dispositions.md`](finding-dispositions.md)
 - Boss.app code signing and notarization (why releases are signed with a
   Developer ID so privacy grants such as Developer Tools survive updates,
-  what the release step signs and checks, the certificate and notary setup
-  on the release agent, verifying a release, and rotating the certificate):
+  what the release step signs and checks, how the identity is kept in the
+  Buildkite secrets and imported per job so any Mac in the release pool can
+  sign, the one-time setup, verifying a release, and rotating the certificate):
   [`tools/boss/docs/boss-app-signing.md`](boss-app-signing.md)
 - Operator runbooks:
   [`tools/boss/docs/runbooks/`](runbooks/)
