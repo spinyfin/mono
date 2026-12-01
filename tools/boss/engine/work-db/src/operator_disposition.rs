@@ -1,7 +1,9 @@
 //! Engine-side execution and creation-time validation of structured choice dispositions.
 use super::*;
+use crate::chain_helpers::{ARCHIVE_MECHANISM_MANUAL_STATUS_CHANGE, ArchiveProvenance, archive_revision_task_as_actor};
 use crate::prerequisite_question::RestartOptions;
 use boss_protocol::{ChoiceDisposition, OperatorAnswerType, OperatorQuestion, OperatorQuestionView};
+use rusqlite::Transaction;
 
 /// Validate a decision card at creation time so a stored card can never offer
 /// an option whose disposition is missing or cannot be executed by the engine.
@@ -10,20 +12,28 @@ pub(crate) fn validate_question_for_creation(
     question: &OperatorQuestion,
 ) -> std::result::Result<(), String> {
     question.answer_type.validate_for_creation()?;
+    question.validate_no_cli_instructions()?;
     let offers_item_action = matches!(
         &question.answer_type,
         OperatorAnswerType::MultipleChoice { options, .. }
-            if options
-                .iter()
-                .any(|opt| matches!(opt.disposition, ChoiceDisposition::Archive | ChoiceDisposition::Park))
+            if options.iter().any(|opt| matches!(
+                opt.disposition,
+                ChoiceDisposition::Archive
+                    | ChoiceDisposition::Park
+                    | ChoiceDisposition::RemoveDependency
+                    | ChoiceDisposition::Restart
+                    | ChoiceDisposition::ArchiveRevision
+                    | ChoiceDisposition::RetryCi
+            ))
     );
     if !offers_item_action {
         return Ok(());
     }
     // A run whose work item is not a task (a project or product design run)
-    // has no item to archive or park; every other kind of question is fine.
+    // has no item for these dispositions to act on; every other kind of
+    // question is fine.
     let Some(task) = asking else {
-        return Err("archive and park options can only be offered on a task, chore, revision, or followup".into());
+        return Err("executable item options can only be offered on a task, chore, revision, or followup".into());
     };
     if task.deleted_at.is_some() || task.status.is_terminal() {
         let state = if task.deleted_at.is_some() {
@@ -32,7 +42,7 @@ pub(crate) fn validate_question_for_creation(
             task.status.to_string()
         };
         return Err(format!(
-            "cannot offer archive or park options on {} while it is {state}",
+            "cannot offer executable item options on {} while it is {state}",
             task.id
         ));
     }
@@ -122,6 +132,145 @@ pub(crate) fn park_chain_root_in_tx(
         touched.push(task.id.clone());
     }
     Ok(touched)
+}
+
+/// Inputs for [`apply_executable_choice_in_tx`].
+pub(crate) struct ExecutableChoice<'a> {
+    pub task: &'a Task,
+    pub question: &'a OperatorQuestionView,
+    pub choice: &'a str,
+    pub now: &'a str,
+    pub answered_at: &'a chrono::DateTime<chrono::Utc>,
+}
+
+impl<'a> ExecutableChoice<'a> {
+    pub(crate) fn new(
+        task: &'a Task,
+        question: &'a OperatorQuestionView,
+        choice: &'a str,
+        now: &'a str,
+        answered_at: &'a chrono::DateTime<chrono::Utc>,
+    ) -> Self {
+        Self {
+            task,
+            question,
+            choice,
+            now,
+            answered_at,
+        }
+    }
+}
+
+/// Result of an owner-executable choice that mutates work and then proceeds.
+pub(crate) struct ExecutableChoiceEffect {
+    pub minted: bool,
+    pub dispatch: Option<String>,
+    pub touched: Vec<String>,
+}
+
+impl ExecutableChoiceEffect {
+    pub(crate) fn apply_to(self, minted: &mut bool, dispatch: &mut Option<String>, touched: &mut Vec<String>) {
+        *minted = self.minted;
+        *dispatch = self.dispatch;
+        *touched = self.touched;
+    }
+}
+
+/// Owner-executable dispositions that the engine performs instead of asking.
+pub(crate) fn is_executable_choice_disposition(disposition: Option<ChoiceDisposition>) -> bool {
+    matches!(
+        disposition,
+        Some(
+            ChoiceDisposition::RemoveDependency
+                | ChoiceDisposition::Restart
+                | ChoiceDisposition::ArchiveRevision
+                | ChoiceDisposition::RetryCi
+        )
+    )
+}
+
+/// Perform the engine action named by an owner-executable disposition, then
+/// resume/dispatch the asking item. Agent undepend repeat-refusal does not
+/// apply: an explicit human answer is the authority that removes the edge.
+pub(crate) fn apply_executable_choice_in_tx(
+    tx: &Transaction<'_>,
+    pending: &mut PendingEvents,
+    request: ExecutableChoice<'_>,
+    suppress_start: bool,
+    attribution: crate::task_status_audit::WriteAttribution<'_>,
+) -> Result<ExecutableChoiceEffect> {
+    let ExecutableChoice {
+        task,
+        question,
+        choice,
+        now,
+        answered_at,
+    } = request;
+    let timestamp = answered_at.format("%Y-%m-%d %H:%M UTC").to_string();
+    let block = crate::proposals::choice_block(question, choice, &timestamp);
+    anyhow::ensure!(
+        attribution.actor == LAST_STATUS_ACTOR_HUMAN,
+        "only the owner can choose an executable item disposition"
+    );
+    let Some(option) = question.answer_type.choice_option(choice) else {
+        anyhow::bail!("`{choice}` is not an offered answer for this question");
+    };
+    let restart = RestartOptions::new(now, suppress_start).with_ordinary_start();
+    match option.disposition {
+        ChoiceDisposition::RemoveDependency => {
+            let target = option.target.as_deref().filter(|id| !id.is_empty()).ok_or_else(|| {
+                anyhow::anyhow!("choice `{choice}` is remove_dependency and needs a target work-item id")
+            })?;
+            crate::work_dependencies::delete_edge(tx, &task.id, target, crate::work_dependencies::RELATION_BLOCKS)?;
+            crate::dep_helpers::maybe_engine_unblock_dependent_as_actor(pending, tx, &task.id, now, attribution.actor)?;
+        }
+        ChoiceDisposition::Restart => {}
+        ChoiceDisposition::ArchiveRevision => {
+            let target = option.target.as_deref().filter(|id| !id.is_empty()).ok_or_else(|| {
+                anyhow::anyhow!("choice `{choice}` is archive_revision and needs a target revision id")
+            })?;
+            anyhow::ensure!(
+                target != task.id,
+                "archive_revision cannot target the asking item; use archive to retire it"
+            );
+            let archived = archive_revision_task_as_actor(
+                tx,
+                target,
+                now,
+                ArchiveProvenance::new(
+                    ARCHIVE_MECHANISM_MANUAL_STATUS_CHANGE,
+                    "the owner chose to archive this revision in an operator question",
+                ),
+                attribution.actor,
+            )?;
+            anyhow::ensure!(archived > 0, "{target} is not an open revision that can be archived");
+            cascade_dependents_after_prereq_status_change(pending, tx, target, "archived", now)?;
+        }
+        ChoiceDisposition::RetryCi => {
+            let ci_target = if task.kind == TaskKind::Revision {
+                get_chain_root_task(tx, &task.id)?.unwrap_or_else(|| task.clone())
+            } else {
+                task.clone()
+            };
+            crate::blocking::retry_ci_remediation_in_tx(tx, &ci_target.id, now, attribution.actor)?
+                .ok_or_else(|| anyhow::anyhow!("{} is not an open work item that can retry CI", ci_target.id))?;
+        }
+        other => anyhow::bail!("disposition `{other}` is not an executable item action"),
+    }
+    let restarted =
+        crate::pr_flow::restart_after_answer_from(pending, tx, task, question, &block, restart, attribution)?;
+    let mut touched = vec![task.id.clone()];
+    if let ChoiceDisposition::ArchiveRevision = option.disposition
+        && let Some(target) = option.target.as_deref()
+        && !touched.iter().any(|id| id == target)
+    {
+        touched.push(target.to_owned());
+    }
+    Ok(ExecutableChoiceEffect {
+        minted: restarted.minted,
+        dispatch: restarted.dispatch_work_item_id,
+        touched,
+    })
 }
 
 pub(super) const MIGRATION_ID: &str = "20261128_0230_operator_question_dispositions";

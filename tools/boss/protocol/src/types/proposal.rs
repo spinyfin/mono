@@ -1170,6 +1170,210 @@ pub struct OperatorQuestion {
     pub explanation: String,
 }
 
+impl OperatorQuestion {
+    /// Reject questions whose human-facing text, choice labels, or decision
+    /// explanation (everything outside `Details:`) instruct the owner to run a
+    /// `boss` or `bossctl` CLI command, or leak internal execution ids, engine
+    /// state names, or occupancy jargon. Name work by its title and pull
+    /// request in plain language. Questions must carry a structured
+    /// executable disposition so selecting the option performs the action
+    /// directly instead of sending the owner to a terminal.
+    pub fn validate_no_cli_instructions(&self) -> Result<(), String> {
+        Self::reject_owner_facing_leak(&self.text)?;
+        let decision_explanation = explanation_before_details(&self.explanation);
+        Self::reject_owner_facing_leak(decision_explanation)?;
+        match &self.answer_type {
+            OperatorAnswerType::MultipleChoice { choices, options } => {
+                for choice in choices {
+                    Self::reject_owner_facing_leak(choice)?;
+                }
+                for option in options {
+                    Self::reject_owner_facing_leak(&option.label)?;
+                }
+            }
+            OperatorAnswerType::PerItemChoice { items, choices } => {
+                for choice in choices {
+                    Self::reject_owner_facing_leak(choice)?;
+                }
+                for item in items {
+                    Self::reject_owner_facing_leak(&item.label)?;
+                }
+            }
+            OperatorAnswerType::YesNo
+            | OperatorAnswerType::CreatePrerequisiteTask { .. }
+            | OperatorAnswerType::LinkPrerequisiteTask { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn reject_owner_facing_leak(text: &str) -> Result<(), String> {
+        if let Some(cmd) = contains_boss_cli_instruction(text) {
+            return Err(cli_instruction_error(cmd));
+        }
+        if let Some(leak) = contains_engine_jargon(text) {
+            return Err(engine_jargon_error(leak));
+        }
+        Ok(())
+    }
+}
+
+fn cli_instruction_error(cmd: &str) -> String {
+    format!(
+        "operator question must not instruct the owner to run a CLI command (`{cmd}`); \
+         use a structured executable disposition (such as `remove_dependency`, `restart`, \
+         `archive_revision`, `retry_ci`, `archive`, or `park`) so selecting the option \
+         performs the action directly"
+    )
+}
+
+fn engine_jargon_error(leak: &str) -> String {
+    format!(
+        "operator question must not include internal execution ids, engine state names, \
+         or occupancy jargon (`{leak}`); name the work by its title and pull request in \
+         plain language"
+    )
+}
+
+/// Return the decision-facing portion of a labelled explanation (everything
+/// before a `Details:` section header). Technical evidence in `Details:` may
+/// quote raw worker logs; decision sections (`Context:`, `Yes:`, `No:`,
+/// `Recommendation:`) must not tell the owner to run CLI commands.
+fn explanation_before_details(explanation: &str) -> &str {
+    let mut offset = 0usize;
+    for line in explanation.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed == "Details:" || trimmed.starts_with("Details:") || trimmed == "## Details" {
+            return &explanation[..offset];
+        }
+        offset += line.len();
+    }
+    explanation
+}
+
+/// Detect a `boss <subcommand>` or `bossctl <subcommand>` CLI command in prose.
+///
+/// Only exact lowercase `boss` (after stripping surrounding quotes/backticks/brackets)
+/// followed by a known Boss CLI subcommand or `<kind>` placeholder matches, so
+/// ordinary English prose ("Boss's progression agent", "Boss has stopped",
+/// "the Boss engine") is never falsely flagged. `bossctl` followed by any
+/// argument always matches because `bossctl` is exclusively a CLI binary name.
+pub fn contains_boss_cli_instruction(text: &str) -> Option<&'static str> {
+    const WRAP: &[char] = &[
+        '`', '\'', '"', '(', ')', '[', ']', '{', '}', ',', '.', ';', ':', '?', '!',
+    ];
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    for pair in tokens.windows(2) {
+        let first = pair[0].trim_matches(WRAP);
+        let second = pair[1].trim_matches(WRAP);
+        if second.is_empty() {
+            continue;
+        }
+        if first.eq_ignore_ascii_case("bossctl") {
+            return Some("bossctl");
+        }
+        if first == "boss" {
+            let sub = second.to_ascii_lowercase();
+            let matched = match sub.as_str() {
+                "task" => Some("boss task"),
+                "chore" => Some("boss chore"),
+                "project" => Some("boss project"),
+                "product" => Some("boss product"),
+                "engine" => Some("boss engine"),
+                "pr" => Some("boss pr"),
+                "propose" => Some("boss propose"),
+                "attention" => Some("boss attention"),
+                "comment" => Some("boss comment"),
+                "handoff" => Some("boss handoff"),
+                "guidance" => Some("boss guidance"),
+                "attach" => Some("boss attach"),
+                "cost" => Some("boss cost"),
+                "plan" => Some("boss plan"),
+                "review" => Some("boss review"),
+                "work" => Some("boss work"),
+                "dispatch" => Some("boss dispatch"),
+                "agents" => Some("boss agents"),
+                "hosts" => Some("boss hosts"),
+                "executions" => Some("boss executions"),
+                "<kind>" => Some("boss <kind>"),
+                _ => None,
+            };
+            if matched.is_some() {
+                return matched;
+            }
+        }
+    }
+    None
+}
+
+/// Detect internal execution ids, engine state names, and occupancy jargon
+/// in owner-facing question prose. `Details:` may still quote logs; this
+/// scan is applied to the question text, choice labels, and the decision
+/// explanation before `Details:`.
+pub fn contains_engine_jargon(text: &str) -> Option<&'static str> {
+    if contains_execution_id(text) {
+        return Some("execution id");
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("waiting_dependency") {
+        return Some("waiting_dependency");
+    }
+    if lower.contains("human-driven") || lower.contains("human_driven") {
+        return Some("human-driven");
+    }
+    if lower.contains("occupancy execution") {
+        return Some("occupancy execution");
+    }
+    if whole_word(&lower, "gated") {
+        return Some("gated");
+    }
+    None
+}
+
+fn contains_execution_id(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 6 < bytes.len() {
+        if bytes[i..].starts_with(b"exec_") {
+            let mut j = i + 5;
+            let hex_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            if j > hex_start && j < bytes.len() && bytes[j] == b'_' {
+                j += 1;
+                let suffix_start = j;
+                while j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
+                    j += 1;
+                }
+                if j > suffix_start {
+                    let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                    let after_ok = j == bytes.len() || !bytes[j].is_ascii_alphanumeric();
+                    if before_ok && after_ok {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn whole_word(haystack: &str, word: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(word) {
+        let abs = start + rel;
+        let before_ok = abs == 0 || !haystack.as_bytes()[abs - 1].is_ascii_alphanumeric();
+        let after = abs + word.len();
+        let after_ok = after >= haystack.len() || !haystack.as_bytes()[after].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
 /// What a per-item decision card is about: the PR under review and the work
 /// item that owns it. Carried in the stored question rather than on the
 /// decision row so a reader can link to both without parsing title text. Every
@@ -1475,6 +1679,27 @@ pub enum ChoiceDisposition {
     /// Park the item (or its chain root for a revision) as the repo owner in
     /// the answer transaction. Non-owner answerers fall back to [`Self::Resume`].
     Park,
+    /// Remove the `blocks` dependency edge from the asking item to
+    /// [`OperatorChoiceOption::target`] as the repo owner (bypassing agent
+    /// repeat-refusal and agent undepend preconditions), then proceed
+    /// (dispatch the worker when ungated, or restore `in_review` when the item
+    /// already owns a bound PR). Non-owner answerers fall back to [`Self::Resume`].
+    RemoveDependency,
+    /// Clear holds (`awaiting_operator_answer`, `deliberate_park`,
+    /// `churn_guard`, dispatch-failure stamps) and explicitly start/dispatch
+    /// the item as the repo owner directly, even when a progression run asked.
+    /// Non-owner answerers fall back to [`Self::Resume`].
+    Restart,
+    /// Archive the chain revision named in [`OperatorChoiceOption::target`]
+    /// (never the asking item itself) as the repo owner, cascade dependents,
+    /// and resume/dispatch the asking item. Non-owner answerers fall back to
+    /// [`Self::Resume`].
+    ArchiveRevision,
+    /// Reset CI remediation attempts and clear `ci_failure` /
+    /// `ci_failure_exhausted` on the item's PR owner as the repo owner so the
+    /// merge poller re-triggers CI remediation. Non-owner answerers fall back
+    /// to [`Self::Resume`].
+    RetryCi,
     /// Engine-reserved: re-dispatch the parked merge-conflict revision with an
     /// instruction to resolve the conflicts in place against the refactored
     /// code. Only the engine's architectural-mismatch card carries it; workers
@@ -1488,13 +1713,25 @@ pub enum ChoiceDisposition {
 
 impl ChoiceDisposition {
     /// Every disposition a worker may request on a card it files.
-    pub const ALL: [Self; 3] = [Self::Resume, Self::Archive, Self::Park];
+    pub const ALL: [Self; 7] = [
+        Self::Resume,
+        Self::Archive,
+        Self::Park,
+        Self::RemoveDependency,
+        Self::Restart,
+        Self::ArchiveRevision,
+        Self::RetryCi,
+    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Resume => "resume",
             Self::Archive => "archive",
             Self::Park => "park",
+            Self::RemoveDependency => "remove_dependency",
+            Self::Restart => "restart",
+            Self::ArchiveRevision => "archive_revision",
+            Self::RetryCi => "retry_ci",
             Self::ForceMerge => "force_merge",
             Self::RewriteOntoBase => "rewrite_onto_base",
         }
@@ -1503,7 +1740,22 @@ impl ChoiceDisposition {
     /// Whether a worker may request this disposition on a card it files.
     /// Engine-reserved dispositions belong to cards the engine builds itself.
     pub const fn is_worker_assignable(self) -> bool {
-        matches!(self, Self::Resume | Self::Archive | Self::Park)
+        matches!(
+            self,
+            Self::Resume
+                | Self::Archive
+                | Self::Park
+                | Self::RemoveDependency
+                | Self::Restart
+                | Self::ArchiveRevision
+                | Self::RetryCi
+        )
+    }
+
+    /// Whether this disposition acts on another work item named in
+    /// [`OperatorChoiceOption::target`].
+    pub const fn requires_target(self) -> bool {
+        matches!(self, Self::RemoveDependency | Self::ArchiveRevision)
     }
 }
 
@@ -1521,8 +1773,12 @@ impl std::str::FromStr for ChoiceDisposition {
             "resume" => Ok(Self::Resume),
             "archive" => Ok(Self::Archive),
             "park" => Ok(Self::Park),
+            "remove_dependency" | "remove-dependency" => Ok(Self::RemoveDependency),
+            "restart" => Ok(Self::Restart),
+            "archive_revision" | "archive-revision" => Ok(Self::ArchiveRevision),
+            "retry_ci" | "retry-ci" => Ok(Self::RetryCi),
             other => Err(format!(
-                "unknown choice disposition `{other}`; expected one of: resume, archive, park"
+                "unknown choice disposition `{other}`; expected one of: resume, archive, park, remove_dependency, restart, archive_revision, retry_ci"
             )),
         }
     }
@@ -1536,6 +1792,11 @@ pub struct OperatorChoiceOption {
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addendum: Option<String>,
+    /// Target work-item id for dispositions that act on another item
+    /// (`remove_dependency`: the prerequisite id; `archive_revision`: the
+    /// revision id in the same chain).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 impl OperatorChoiceOption {
@@ -1544,6 +1805,7 @@ impl OperatorChoiceOption {
             disposition,
             label: label.into(),
             addendum: None,
+            target: None,
         }
     }
 
@@ -1556,6 +1818,7 @@ impl OperatorChoiceOption {
             disposition: ChoiceDisposition::Resume,
             label: label.into(),
             addendum: Some(addendum.into()),
+            target: None,
         }
     }
 
@@ -1565,6 +1828,32 @@ impl OperatorChoiceOption {
 
     pub fn park(label: impl Into<String>) -> Self {
         Self::new(label, ChoiceDisposition::Park)
+    }
+
+    pub fn remove_dependency(label: impl Into<String>, prerequisite_id: impl Into<String>) -> Self {
+        Self {
+            disposition: ChoiceDisposition::RemoveDependency,
+            label: label.into(),
+            addendum: None,
+            target: Some(prerequisite_id.into()),
+        }
+    }
+
+    pub fn restart(label: impl Into<String>) -> Self {
+        Self::new(label, ChoiceDisposition::Restart)
+    }
+
+    pub fn archive_revision(label: impl Into<String>, revision_id: impl Into<String>) -> Self {
+        Self {
+            disposition: ChoiceDisposition::ArchiveRevision,
+            label: label.into(),
+            addendum: None,
+            target: Some(revision_id.into()),
+        }
+    }
+
+    pub fn retry_ci(label: impl Into<String>) -> Self {
+        Self::new(label, ChoiceDisposition::RetryCi)
     }
 }
 
@@ -1629,6 +1918,25 @@ impl OperatorAnswerType {
                     ));
                 }
             }
+            if option.disposition.requires_target() {
+                let Some(target) = option.target.as_deref() else {
+                    return Err(format!(
+                        "choice `{}` has disposition `{}` and requires a target work-item id",
+                        option.label, option.disposition
+                    ));
+                };
+                if target.trim().is_empty() || target.trim() != target || target.contains(['\n', '\r']) {
+                    return Err(format!(
+                        "choice `{}` target must be a trimmed non-empty single-line work-item id",
+                        option.label
+                    ));
+                }
+            } else if option.target.is_some() {
+                return Err(format!(
+                    "choice `{}` has disposition `{}` and cannot carry a target",
+                    option.label, option.disposition
+                ));
+            }
         }
         Ok(())
     }
@@ -1639,7 +1947,7 @@ impl OperatorAnswerType {
         Self::validate_options(options)?;
         if let Some(option) = options.iter().find(|option| !option.disposition.is_worker_assignable()) {
             return Err(format!(
-                "choice `{}` has disposition `{}`, which is reserved for engine-built cards; expected one of: resume, archive, park",
+                "choice `{}` has disposition `{}`, which is reserved for engine-built cards; expected one of: resume, archive, park, remove_dependency, restart, archive_revision, retry_ci",
                 option.label, option.disposition
             ));
         }
@@ -1653,10 +1961,7 @@ impl OperatorAnswerType {
         match self {
             Self::MultipleChoice { choices, options } => {
                 if options.is_empty() {
-                    return Err(
-                        "every multiple-choice option must declare an explicit disposition (resume, archive, or park)"
-                            .into(),
-                    );
+                    return Err("every multiple-choice option must declare an explicit executable disposition".into());
                 }
                 Self::validate_options(options)?;
                 if choices.len() != options.len()
@@ -2337,6 +2642,7 @@ mod tests {
                 disposition: ChoiceDisposition::Archive,
                 label: "Archive it".into(),
                 addendum: Some("Keep running".into()),
+                target: None,
             },
             OperatorChoiceOption::resume("Retry"),
         ]);
@@ -2466,6 +2772,114 @@ mod tests {
         assert!(no_split.no_coherent_split().is_some());
         assert!(no_split.over_limit_split().is_none());
         assert!(!no_split.no_authorizes_file_count_bypass());
+    }
+
+    #[test]
+    fn remove_dependency_and_archive_revision_require_a_target() {
+        let missing = OperatorAnswerType::multiple_choice(vec![
+            OperatorChoiceOption::new("Remove the wait", ChoiceDisposition::RemoveDependency),
+            OperatorChoiceOption::resume("Keep waiting"),
+        ]);
+        assert!(missing.validate_for_creation().is_err());
+        let ok = OperatorAnswerType::multiple_choice(vec![
+            OperatorChoiceOption::remove_dependency("Remove the wait", "task_abc"),
+            OperatorChoiceOption::archive("Archive this follow-up"),
+        ]);
+        assert!(ok.validate_for_creation().is_ok());
+        assert_eq!(
+            ok.choice_option("Remove the wait")
+                .and_then(|option| option.target.as_deref()),
+            Some("task_abc")
+        );
+    }
+
+    #[test]
+    fn operator_questions_must_not_instruct_the_owner_to_run_cli_commands() {
+        assert_eq!(
+            super::contains_boss_cli_instruction("Run 'boss task depend rm' on it now, or archive?"),
+            Some("boss task")
+        );
+        assert_eq!(
+            super::contains_boss_cli_instruction("then run `bossctl work start` to resume"),
+            Some("bossctl")
+        );
+        assert_eq!(
+            super::contains_boss_cli_instruction("Boss's progression agent has stopped trying on its own."),
+            None
+        );
+        assert_eq!(
+            super::contains_boss_cli_instruction("the Boss engine parked the card"),
+            None
+        );
+        let question = OperatorQuestion {
+            text: "The wait is still on this card. Run 'boss task depend rm' on it now, or archive?".into(),
+            answer_type: OperatorAnswerType::multiple_choice(vec![
+                OperatorChoiceOption::resume("Edge now removed, start the worker"),
+                OperatorChoiceOption::archive("Archive this follow-up"),
+            ]),
+            explanation:
+                "Context:\nThe wait is still on this card.\nRecommendation:\nRemove the edge by hand and resume.".into(),
+        };
+        assert!(question.validate_no_cli_instructions().is_err());
+        let allowed = OperatorQuestion {
+            text: "Remove the wait on Land the wiring and start the worker, or archive?".into(),
+            answer_type: OperatorAnswerType::multiple_choice(vec![
+                OperatorChoiceOption::remove_dependency("Remove the wait and start the worker", "task_abc"),
+                OperatorChoiceOption::archive("Archive this follow-up"),
+            ]),
+            explanation: "Context:\nThe prerequisite is done.\nRecommendation:\nRemove the wait and resume.\nDetails:\nA prior refusal quoted `boss task depend rm`.".into(),
+        };
+        assert!(allowed.validate_no_cli_instructions().is_ok());
+    }
+
+    #[test]
+    fn operator_questions_must_not_leak_engine_jargon_or_execution_ids() {
+        assert_eq!(
+            super::contains_engine_jargon("the engine still reports exec_18e72f29bd2a5a10_26f as waiting_dependency"),
+            Some("execution id")
+        );
+        assert_eq!(
+            super::contains_engine_jargon("You said you stopped the occupancy execution"),
+            Some("occupancy execution")
+        );
+        assert_eq!(
+            super::contains_engine_jargon("Redispatch is refused because the PR is still gated"),
+            Some("gated")
+        );
+        assert_eq!(
+            super::contains_engine_jargon("the card is human-driven so a worker will not start"),
+            Some("human-driven")
+        );
+        assert_eq!(
+            super::contains_engine_jargon("waiting_dependency is why start is refused"),
+            Some("waiting_dependency")
+        );
+        assert_eq!(
+            super::contains_engine_jargon("Remove the wait on Land the wiring for PR 3568, or park it?"),
+            None
+        );
+        assert_eq!(
+            super::contains_engine_jargon("Boss's progression agent has stopped trying on its own."),
+            None
+        );
+        let leaked = OperatorQuestion {
+            text: "You said you stopped the occupancy execution, but exec_18e72f29bd2a5a10_26f is still waiting_dependency. Cancel it and unlock PR 3568, or park it?".into(),
+            answer_type: OperatorAnswerType::multiple_choice(vec![
+                OperatorChoiceOption::resume("Execution cancelled and card unlocked, retry"),
+                OperatorChoiceOption::park("Park PR 3568"),
+            ]),
+            explanation: "Context:\nThe leftover run is still waiting_dependency.\nRecommendation:\nCancel it.".into(),
+        };
+        assert!(leaked.validate_no_cli_instructions().is_err());
+        let allowed = OperatorQuestion {
+            text: "Land the wiring for PR 3568 is still waiting on a review of the same pull request. Park it, or keep waiting?".into(),
+            answer_type: OperatorAnswerType::multiple_choice(vec![
+                OperatorChoiceOption::resume("Keep waiting"),
+                OperatorChoiceOption::park("Park this follow-up"),
+            ]),
+            explanation: "Context:\nThe follow-up is waiting on a review of the same pull request.\nRecommendation:\nKeep waiting.\nDetails:\nA prior log quoted exec_18e72f29bd2a5a10_26f waiting_dependency.".into(),
+        };
+        assert!(allowed.validate_no_cli_instructions().is_ok());
     }
 }
 

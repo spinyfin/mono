@@ -504,6 +504,10 @@ pub(super) struct RestartOptions<'a> {
     /// action/disposition card, so even a progression-raised question resumes
     /// and re-dispatches the item directly instead of restoring its stuck state.
     pub resume_by_disposition: bool,
+    /// Start an ordinary worker even when a progression run asked the question.
+    /// Used by owner-executable dispositions whose meaning is "do this, then
+    /// dispatch" rather than "restore the stuck state for another progression pass".
+    pub force_ordinary_start: bool,
 }
 
 impl<'a> RestartOptions<'a> {
@@ -513,6 +517,7 @@ impl<'a> RestartOptions<'a> {
             suppress_start,
             background_admission: false,
             resume_by_disposition: false,
+            force_ordinary_start: false,
         }
     }
 
@@ -524,6 +529,13 @@ impl<'a> RestartOptions<'a> {
     pub(super) fn with_resume_by_disposition(mut self, resume_by_disposition: bool) -> Self {
         self.resume_by_disposition = resume_by_disposition;
         self
+    }
+
+    pub(super) fn with_ordinary_start(self) -> Self {
+        Self {
+            force_ordinary_start: true,
+            ..self
+        }
     }
 }
 

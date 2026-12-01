@@ -1123,10 +1123,106 @@ pub fn cascade_dependents_after_prereq_status_change(
     for cleared_dependent_id in deps::clear_satisfied_same_chain_revision_edges_for_prereq(conn, prereq_id)? {
         stage_task_board_change(pending, conn, &cleared_dependent_id)?;
     }
+    if deps::status_satisfies(new_prereq_status) {
+        deps::drop_stale_blocks_edges(conn, prereq_id)?;
+    }
     for edge in dependents {
-        maybe_engine_unblock_dependent(pending, conn, &edge.dependent_id, now_epoch)?;
+        repair_stale_dependency_graph(pending, conn, &edge.dependent_id, now_epoch)?;
     }
     Ok(())
+}
+
+/// Drop finished waits and same-chain owner↔revision cycles on `work_item_id`,
+/// cancel a leftover waiting execution the item will not auto-start, and
+/// unblock when gating is now empty. Also repairs the other end of each
+/// dropped edge.
+pub(crate) fn repair_stale_dependency_graph(
+    pending: &mut PendingEvents,
+    conn: &Connection,
+    work_item_id: &str,
+    now_epoch: &str,
+) -> Result<bool> {
+    let mut peers = Vec::new();
+    for edge in deps::list_edges_touching(conn, work_item_id)? {
+        if edge.relation != deps::RELATION_BLOCKS {
+            continue;
+        }
+        if !deps::edge_is_stale(conn, &edge.dependent_id, &edge.prerequisite_id)? {
+            continue;
+        }
+        let peer = if edge.dependent_id == work_item_id {
+            edge.prerequisite_id
+        } else {
+            edge.dependent_id
+        };
+        if !peers.contains(&peer) {
+            peers.push(peer);
+        }
+    }
+    let dropped = deps::drop_stale_blocks_edges(conn, work_item_id)?;
+    let mut changed = dropped > 0;
+    changed |= maybe_engine_unblock_dependent(pending, conn, work_item_id, now_epoch)?;
+    changed |= cancel_ineligible_waiting_occupancy(pending, conn, work_item_id)?;
+    for peer in peers {
+        changed |= maybe_engine_unblock_dependent(pending, conn, &peer, now_epoch)?;
+        changed |= cancel_ineligible_waiting_occupancy(pending, conn, &peer)?;
+    }
+    Ok(changed)
+}
+
+fn waiting_occupancy_should_promote(conn: &Connection, work_item_id: &str) -> Result<bool> {
+    let Some(task) = query_task(conn, work_item_id)? else {
+        return Ok(false);
+    };
+    if work_item_is_human_driven(conn, work_item_id)?
+        || work_item_is_deferred(conn, work_item_id)?
+        || !parking::upkeep_eligible(conn, work_item_id)?
+    {
+        return Ok(false);
+    }
+    Ok(task.autostart
+        && matches!(
+            task.status,
+            TaskStatus::Todo | TaskStatus::Active | TaskStatus::Blocked | TaskStatus::InReview
+        ))
+}
+
+/// Cancel a leftover never-started wait once gating is empty and the item
+/// will not auto-start. Eligible todo/autostart rows keep the wait so the
+/// promote sweep can turn it into a ready worker.
+fn cancel_ineligible_waiting_occupancy(
+    pending: &mut PendingEvents,
+    conn: &Connection,
+    work_item_id: &str,
+) -> Result<bool> {
+    if !deps::gating_prereqs_for(conn, work_item_id)?.is_empty() {
+        return Ok(false);
+    }
+    let Some(exec) = query_latest_execution_for_work_item(conn, work_item_id)? else {
+        return Ok(false);
+    };
+    if exec.status != ExecutionStatus::WaitingDependency {
+        return Ok(false);
+    }
+    if waiting_occupancy_should_promote(conn, work_item_id)? {
+        return Ok(false);
+    }
+    crate::executions_runs::cancel_execution_in_tx(
+        conn,
+        pending,
+        &exec.id,
+        crate::executions_runs::CancelExecutionOpts {
+            reason: Some("leftover wait after finished dependencies were dropped".into()),
+            queued_only: true,
+            record_failure_reason: false,
+        },
+    )?;
+    tracing::info!(
+        work_item_id,
+        execution_id = %exec.id,
+        "engine: cancelled leftover waiting execution after dependency repair"
+    );
+    Ok(true)
 }
 
 /// Merge-time hook for the non-blocking `merge_order` relation: when a PR

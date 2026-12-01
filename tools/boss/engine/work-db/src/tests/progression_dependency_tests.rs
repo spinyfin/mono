@@ -625,11 +625,15 @@ fn revision_waiting_on_its_own_pr_is_a_named_cycle_even_with_archived_prerequisi
     }
     assert!(f.db.gating_prereqs_for(&revision).unwrap().contains(&prerequisite));
     assert!(f.db.gating_prereqs_for(&root).unwrap().contains(&prerequisite));
-    // Archiving a member cannot silently satisfy a structural cycle.
+    // Archiving a member does not drop the structural cycle (S4 still names it),
+    // but an archived prerequisite no longer gates dispatch.
     f.sql(&format!(
         "UPDATE tasks SET status = 'archived' WHERE id = '{prerequisite}'"
     ));
-    assert!(f.db.gating_prereqs_for(&revision).unwrap().contains(&prerequisite));
+    assert!(
+        !f.db.gating_prereqs_for(&revision).unwrap().contains(&prerequisite),
+        "an archived prerequisite must not gate, even on a cycle"
+    );
     assert_eq!(f.clauses(&revision).stuck_kind.as_deref(), Some("S4_dependency_cycle"));
     f.execution(&revision, ExecutionKind::Progression, ExecutionStatus::Ready);
     assert_eq!(bucket(&f.db, &revision), Some(StuckBucket::ProgressionInFlight));

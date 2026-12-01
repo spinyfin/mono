@@ -840,14 +840,14 @@ impl<'a> PayloadReader<'a> {
             let Some(raw_options) = question_value.pointer("/answer_type/options").and_then(Value::as_array) else {
                 self.error(
                     "question.answer_type.options",
-                    "every multiple-choice option must declare an explicit disposition (resume, archive, or park)",
+                    "every multiple-choice option must declare an explicit executable disposition",
                 );
                 return None;
             };
             if raw_options.is_empty() {
                 self.error(
                     "question.answer_type.options",
-                    "every multiple-choice option must declare an explicit disposition (resume, archive, or park)",
+                    "every multiple-choice option must declare an explicit executable disposition",
                 );
                 return None;
             }
@@ -1036,6 +1036,14 @@ impl<'a> PayloadReader<'a> {
                         }
                         option.addendum = Some(trimmed.to_owned());
                     }
+                    if let Some(target) = option.target {
+                        let trimmed = target.trim();
+                        option.target = if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed.to_owned())
+                        };
+                    }
                     canonical_options.push(option);
                 }
                 let trimmed_choices: Vec<String> = choices.into_iter().map(|c| c.trim().to_owned()).collect();
@@ -1093,6 +1101,10 @@ impl<'a> PayloadReader<'a> {
         }
         if let Some((field, message)) = boss_protocol::question_internal_id_error(&question) {
             self.error(field, message);
+            return None;
+        }
+        if let Err(message) = question.validate_no_cli_instructions() {
+            self.error("question", message);
             return None;
         }
         Some(question)
@@ -1505,6 +1517,24 @@ mod operator_question_tests {
         let mut not_blocked = multiple_choice_payload(resume_options(&["a", "b"]));
         not_blocked["outcome"] = json!("delivered");
         assert!(validate_payload(ProposalKind::RunDone, &not_blocked).is_err());
+
+        let with_target = json!([
+            {"label": "Remove the wait and start the worker", "disposition": "remove_dependency", "target": "task_prereq"},
+            {"label": "Archive this follow-up", "disposition": "archive"}
+        ]);
+        assert!(validate_payload(ProposalKind::RunDone, &multiple_choice_payload(with_target)).is_ok());
+        let missing_target = json!([
+            {"label": "Remove the wait", "disposition": "remove_dependency"},
+            {"label": "Archive", "disposition": "archive"}
+        ]);
+        assert!(validate_payload(ProposalKind::RunDone, &multiple_choice_payload(missing_target)).is_err());
+        let mut instruct = multiple_choice_payload(resume_options(&["a", "b"]));
+        instruct["question"]["text"] = json!("Run 'boss task depend rm' on it now?");
+        assert!(validate_payload(ProposalKind::RunDone, &instruct).is_err());
+        let mut jargon = multiple_choice_payload(resume_options(&["a", "b"]));
+        jargon["question"]["text"] =
+            json!("Cancel exec_18e72f29bd2a5a10_26f, still waiting_dependency, or park PR 3568?");
+        assert!(validate_payload(ProposalKind::RunDone, &jargon).is_err());
     }
 
     #[test]
