@@ -89,52 +89,55 @@ pub(crate) fn restart_after_answer_from(
     // action/disposition card for an item without a primary PR in review.
     let asked_by_progression =
         query_execution(tx, &question.execution_id)?.is_some_and(|asking| asking.kind == ExecutionKind::Progression);
-    if asked_by_progression && !force_ordinary_start {
-        let has_pr = crate::dispatch_admission::primary_pr_awaits_review(tx, &task.id)?;
-        if has_pr || !resume_by_disposition {
-            let restore = |property: &str| -> Result<Option<String>> {
-                Ok(tx
-                    .query_row(
-                        "SELECT old_value FROM task_status_audit WHERE work_item_id = ?1
+    let has_pr = crate::dispatch_admission::primary_pr_awaits_review(tx, &task.id)?;
+    // An item that owns a delivered PR goes back to review whatever the chosen
+    // action was: an explicit start would be refused for it and queue no
+    // continuation. Otherwise, progression consumes its own policy answers
+    // unless the chosen disposition is an owner-executable "do this, then
+    // start" or the owner explicitly selected a `resume` disposition.
+    if asked_by_progression && (has_pr || (!force_ordinary_start && !resume_by_disposition)) {
+        let restore = |property: &str| -> Result<Option<String>> {
+            Ok(tx
+                .query_row(
+                    "SELECT old_value FROM task_status_audit WHERE work_item_id = ?1
                      AND property = ?2 AND operation_id = (
                          SELECT operation_id FROM task_status_audit
                          WHERE work_item_id = ?1 AND property = 'blocked_reason'
                            AND new_value = 'awaiting_operator_answer' AND basis = 'progression_question'
                          ORDER BY id DESC LIMIT 1) ORDER BY id DESC LIMIT 1",
-                        params![task.id, property],
-                        |row| row.get::<_, Option<String>>(0),
-                    )
-                    .optional()?
-                    .flatten())
-            };
-            let status = if has_pr {
-                "in_review".to_owned()
-            } else {
-                restore("status")?.unwrap_or_else(|| task.status.as_str().into())
-            };
-            let reason = if has_pr { None } else { restore("blocked_reason")? };
-            let autostart = restore("autostart")?.unwrap_or_else(|| "0".into());
-            crate::task_status_audit::execute(
-                tx,
-                &basis,
+                    params![task.id, property],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten())
+        };
+        let status = if has_pr {
+            "in_review".to_owned()
+        } else {
+            restore("status")?.unwrap_or_else(|| task.status.as_str().into())
+        };
+        let reason = if has_pr { None } else { restore("blocked_reason")? };
+        let autostart = restore("autostart")?.unwrap_or_else(|| "0".into());
+        crate::task_status_audit::execute(
+            tx,
+            &basis,
+            actor,
+            "UPDATE tasks SET description = ?2, status = ?5, blocked_reason = ?6,
+             blocked_detail = NULL, dispatch_failed_reason = ?7, autostart = ?8,
+             last_status_actor = ?4, updated_at = ?3 WHERE id = ?1
+             AND deleted_at IS NULL AND status NOT IN ('done', 'archived')",
+            params![
+                task.id,
+                description,
+                now,
                 actor,
-                "UPDATE tasks SET description = ?2, status = ?5, blocked_reason = ?6,
-                 blocked_detail = NULL, dispatch_failed_reason = ?7, autostart = ?8,
-                 last_status_actor = ?4, updated_at = ?3 WHERE id = ?1
-                 AND deleted_at IS NULL AND status NOT IN ('done', 'archived')",
-                params![
-                    task.id,
-                    description,
-                    now,
-                    actor,
-                    status,
-                    reason,
-                    restore("dispatch_failed_reason")?,
-                    autostart
-                ],
-            )?;
-            return Ok(RestartAfterAnswer::none());
-        }
+                status,
+                reason,
+                restore("dispatch_failed_reason")?,
+                autostart
+            ],
+        )?;
+        return Ok(RestartAfterAnswer::none());
     }
     let clear_resume_halt = resume_by_disposition && !background_admission;
     if clear_resume_halt {

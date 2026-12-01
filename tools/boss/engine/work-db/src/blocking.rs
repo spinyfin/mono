@@ -112,16 +112,19 @@ pub(crate) fn retry_ci_remediation_in_tx(
                 AND deleted_at IS NULL",
             params![work_item_id, now, actor],
         )?;
-        conn.execute(
-            "UPDATE task_blocked_signals
-                SET cleared_at = ?2
-              WHERE work_item_id = ?1
-                AND reason = 'ci_failure_exhausted'
-                AND cleared_at IS NULL",
-            params![work_item_id, now],
-        )?;
     }
-    Ok(Some(was_exhausted))
+    // The exhaustion signal outlives the scalar blocked state: a progression
+    // question parks the item as `awaiting_operator_answer`, so the signal is
+    // the record of CI exhaustion at answer time.
+    let cleared_signals = conn.execute(
+        "UPDATE task_blocked_signals
+            SET cleared_at = ?2
+          WHERE work_item_id = ?1
+            AND reason = 'ci_failure_exhausted'
+            AND cleared_at IS NULL",
+        params![work_item_id, now],
+    )?;
+    Ok(Some(was_exhausted || cleared_signals > 0))
 }
 
 pub(crate) fn mark_ci_remediation_succeeded_in_tx(

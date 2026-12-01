@@ -110,23 +110,25 @@ pub fn delete_edge(conn: &Connection, dependent_id: &str, prerequisite_id: &str,
     Ok(removed)
 }
 
-/// True when this `blocks` edge should no longer exist: the two ends are a
-/// pull-request owner (or a follow-up of that pull request) and a revision of
-/// the same chain, or the prerequisite is done/archived *and* either end is
-/// already a stored cycle member. Ordinary finished waits stay on disk so a
-/// later regression can re-gate; cycle membership is what kept a finished
-/// wait asking the owner to delete the edge by hand.
+/// True when this `blocks` edge should no longer exist. An edge is stale only
+/// when an end is a stored cycle member and either its prerequisite is
+/// done/archived or the two ends are a pull-request owner (or a follow-up of
+/// that pull request) and a revision of the same chain, which can never both
+/// wait on each other. An acyclic owner/revision edge is intentional (for
+/// example a conflict revision held behind a live root writer) and is kept.
+/// Ordinary finished waits outside a stored cycle stay on disk so a later
+/// regression can re-gate.
 pub(crate) fn edge_is_stale(conn: &Connection, dependent_id: &str, prerequisite_id: &str) -> Result<bool> {
+    if !cycle::any_member(conn, &[dependent_id, prerequisite_id])? {
+        return Ok(false);
+    }
     if is_same_chain_owner_revision_pair(conn, dependent_id, prerequisite_id)? {
         return Ok(true);
     }
     let Some(status) = lookup_work_item_status_for_gating(conn, prerequisite_id)? else {
         return Ok(false);
     };
-    if !status_satisfies(&status) {
-        return Ok(false);
-    }
-    cycle::any_member(conn, &[dependent_id, prerequisite_id])
+    Ok(status_satisfies(&status))
 }
 
 /// Drop `blocks` edges touching `work_item_id` that are finished waits or a
@@ -590,13 +592,12 @@ pub(crate) fn find_satisfied_same_chain_revision_edges(conn: &Connection) -> Res
 /// `maybe_engine_unblock_dependent` and the dep-unblock sweep re-evaluate
 /// this predicate.
 pub fn gating_prereqs_for(conn: &Connection, work_item_id: &str) -> Result<Vec<String>> {
-    let (_cyclic, prerequisites, dependent_kind) = cycle::prerequisites(conn, work_item_id)?;
+    let (_, prerequisites, dependent_kind) = cycle::prerequisites(conn, work_item_id)?;
     // Membership is stored on edge writes. This read is an indexed lookup plus
     // the item's own `blocks` rows, not a whole-graph CTE.
-    // A cycle still applies status satisfaction: a done or archived member does
-    // not gate, while a live cycle member does. Skipping the status check used
-    // to leave a finished prerequisite blocking dispatch until a human deleted
-    // the edge by hand.
+    // A done or archived prerequisite never gates, even inside a stored cycle;
+    // a live cycle member still gates. Finished waits inside a stored cycle are
+    // dropped so the cycle stops being reported.
     let mut gating = Vec::new();
     for prerequisite_id in prerequisites {
         // Conflict fixes wait for writers to stop, not for their successful

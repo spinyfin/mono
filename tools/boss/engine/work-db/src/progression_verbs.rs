@@ -484,7 +484,7 @@ pub(crate) fn live_or_pending_execution(conn: &Connection, item: &str) -> Result
 
 /// Verbs acting on their own item exclude the calling progression execution.
 /// Archiving another item must protect every execution, including progression.
-fn live_or_pending_execution_except(
+pub(crate) fn live_or_pending_execution_except(
     conn: &Connection,
     item: &str,
     excluded_kind: Option<&str>,

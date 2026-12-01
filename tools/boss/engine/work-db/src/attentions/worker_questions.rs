@@ -217,7 +217,8 @@ pub(super) fn choice_addendum(conn: &Connection, group: &AttentionGroup, choice:
 }
 
 /// When the repo owner actions a `worker_question|` group whose answered choice
-/// carries an `archive` or `park` disposition, execute it on the source item in
+/// carries an `archive`, `park` or executable (`remove_dependency`, `restart`,
+/// `archive_revision`, `retry_ci`) disposition, execute it on the source item in
 /// `tx` instead of minting a follow-up revision or chore. Non-owner actors
 /// return `Ok(None)` so only the repo owner can archive or park.
 pub(super) fn apply_owner_disposition_in_tx(
@@ -311,11 +312,17 @@ pub(super) fn apply_owner_disposition_in_tx(
             let effect = crate::operator_disposition::apply_executable_choice_in_tx(
                 tx,
                 pending,
-                crate::operator_disposition::ExecutableChoice::new(&task, &record.question, choice, &now, &answered_at),
-                false,
-                crate::task_status_audit::WriteAttribution {
-                    actor,
-                    provenance: Some(provenance.unwrap_or("operator_question")),
+                crate::operator_disposition::ExecutableChoice {
+                    task: &task,
+                    question: &record.question,
+                    choice,
+                    now: &now,
+                    answered_at: &answered_at,
+                    suppress_start: false,
+                    attribution: crate::task_status_audit::WriteAttribution {
+                        actor,
+                        provenance: Some(provenance.unwrap_or("operator_question")),
+                    },
                 },
             )?;
             Ok(Some((disposition.as_str().to_owned(), reference, effect.touched)))

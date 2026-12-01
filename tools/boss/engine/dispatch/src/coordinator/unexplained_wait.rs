@@ -147,8 +147,7 @@ fn report(work_db: &WorkDb, wait: &UnexplainedWait, waited: Duration, changed: &
         "Work item `{}`{} has been waiting for at least {}s and the engine cannot name why. {state}, with \
          no dependency, project order, scheduler hold or dispatch deadline behind it.\n\n\
          Every wait is meant to map to a named reason, so this is a defect in the engine's state \
-         model rather than a queue state. Run `bossctl dispatch diagnose {}` for the dispatch \
-         timeline; starting the item explicitly re-queues it. This item resolves on its own once the \
+         model rather than a queue state. The dispatch timeline for execution `{}` shows where it is waiting; starting the item explicitly re-queues it. This item resolves on its own once the \
          item is running or waiting for a reason the engine can name.",
         wait.work_item_id,
         wait.task_status

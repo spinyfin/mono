@@ -814,7 +814,7 @@ pub(crate) fn set_task_parked(
     {
         bail!(
             "cannot un-park {id}: it is parked because project {project_id} is parked — \
-             run `boss project unpark {project_id}`. Rows the owner parked directly stay parked when the project is un-parked"
+             un-park the project first. Rows the owner parked directly stay parked when the project is un-parked"
         );
     }
     // Step 2 of the reconciliation sequence reads each row as it was parked,
@@ -1416,10 +1416,7 @@ mod tests {
 
         // A child cannot be un-parked on its own while its project is parked.
         let error = unpark(&db, &cascaded).unwrap_err();
-        assert!(
-            format!("{error:#}").contains(&format!("boss project unpark {p}")),
-            "{error:#}"
-        );
+        assert!(format!("{error:#}").contains(&p), "{error:#}");
 
         unpark(&db, &p).unwrap();
         assert!(!project_row(&db, &p).is_parked());
@@ -1541,10 +1538,7 @@ mod tests {
             .unwrap();
         assert_eq!(get_task(&db, &child).parked_via.as_deref(), Some(PARKED_VIA_DIRECT));
         let error = unpark(&db, &child).unwrap_err();
-        assert!(
-            format!("{error:#}").contains(&format!("boss project unpark {p}")),
-            "{error:#}"
-        );
+        assert!(format!("{error:#}").contains(&p), "{error:#}");
         let row = get_task(&db, &child);
         assert!(row.is_parked(), "is_parked and the stamp must agree");
         assert_eq!(row.parked_via.as_deref(), Some(PARKED_VIA_DIRECT));
@@ -1749,7 +1743,7 @@ mod tests {
             .unwrap_err();
         let message = format!("{error:#}");
         assert!(message.contains(&format!("because project {p} is parked")), "{message}");
-        assert!(message.contains(&format!("boss project unpark {p}")), "{message}");
+        assert!(message.contains(&p), "{message}");
         assert!(message.contains("not now"), "the owner's reason is echoed: {message}");
     }
 
