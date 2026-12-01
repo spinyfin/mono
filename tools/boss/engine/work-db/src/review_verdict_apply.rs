@@ -295,19 +295,9 @@ impl WorkDb {
         // parked for a head nobody owns (answering it would mint a revision
         // from that review). Tombstone it, which also drops its decision rows.
         if stale_head {
-            let decision_via = crate::review_scope_gate::created_via_for_decision(&batch.cycle_root_id, &proposal.id);
             let mut conn = self.connect()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let stale_decision = tx
-                .query_row(
-                    "SELECT id FROM tasks WHERE created_via = ?1 AND deleted_at IS NULL LIMIT 1",
-                    params![decision_via],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?;
-            if let Some(decision) = stale_decision {
-                tombstone_orphaned_remediation_in_tx(&tx, &decision, &now_string())?;
-            }
+            tombstone_scope_decision_in_tx(&tx, &batch.cycle_root_id, &proposal.id)?;
             tx.commit()?;
         }
 
@@ -339,17 +329,7 @@ impl WorkDb {
             if let Some(ref existing_task) = existing {
                 tombstone_orphaned_remediation_in_tx(&tx, &existing_task.id, &now_string())?;
             }
-            let decision_via = crate::review_scope_gate::created_via_for_decision(&batch.cycle_root_id, &proposal.id);
-            if let Some(decision) = {
-                tx.query_row(
-                    "SELECT id FROM tasks WHERE created_via = ?1 AND deleted_at IS NULL LIMIT 1",
-                    params![decision_via],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?
-            } {
-                tombstone_orphaned_remediation_in_tx(&tx, &decision, &now_string())?;
-            }
+            tombstone_scope_decision_in_tx(&tx, &batch.cycle_root_id, &proposal.id)?;
             tx.commit()?;
         }
 
@@ -992,6 +972,27 @@ fn parent_no_longer_revisable(error: &anyhow::Error) -> bool {
 /// on every drain until the start-time deleted-item guard fails it.
 /// Cancel the task's never-started executions in the same transaction so
 /// the orphan sweep and reconciler will not re-dispatch it.
+/// Tombstone the scope-decision chore a verdict apply may have raised for
+/// `proposal_id` (keyed by its `created_via`), if one is still live.
+fn tombstone_scope_decision_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    cycle_root_id: &str,
+    proposal_id: &str,
+) -> Result<()> {
+    let decision_via = crate::review_scope_gate::created_via_for_decision(cycle_root_id, proposal_id);
+    let decision = tx
+        .query_row(
+            "SELECT id FROM tasks WHERE created_via = ?1 AND deleted_at IS NULL LIMIT 1",
+            params![decision_via],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    if let Some(decision) = decision {
+        tombstone_orphaned_remediation_in_tx(tx, &decision, &now_string())?;
+    }
+    Ok(())
+}
+
 fn tombstone_orphaned_remediation_in_tx(tx: &rusqlite::Transaction<'_>, task_id: &str, now: &str) -> Result<()> {
     tx.execute(
         "DELETE FROM pr_review_scope_decisions WHERE decision_task_id = ?1",

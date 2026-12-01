@@ -596,6 +596,12 @@ impl WorkDb {
                 serde_json::from_str(&payload_json).context("parsing prior review_verdict proposal payload")?;
             let verdict: boss_pr_review::SupervisorVerdict =
                 serde_json::from_value(payload.verdict).context("parsing prior SupervisorVerdict for delta brief")?;
+            let held_for_scope = verdict.findings.iter().any(|finding| finding.scope_expanding);
+            // The prior summary narrates every finding, including the ones
+            // held for a scope decision, and would prime the reviewer to
+            // re-raise them without the scope flag; drop it when any were
+            // filtered below.
+            let summary = (!held_for_scope).then_some(verdict.summary);
             let findings = verdict
                 .findings
                 .into_iter()
@@ -623,7 +629,7 @@ impl WorkDb {
             return Ok(Some(
                 boss_pr_review::PriorReviewRound::builder()
                     .maybe_head_sha(resolved_head)
-                    .summary(verdict.summary)
+                    .maybe_summary(summary)
                     .findings(findings)
                     .build(),
             ));
