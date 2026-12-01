@@ -292,9 +292,9 @@ enum TokenUsageFocus {
         return query.sinceEpochS == 0
     }
 
-    /// `matchesIntendedQuery` is true only for the unscoped all-history report
-    /// issued (or already accepted) for this jump — never for a leftover
-    /// filtered or grouped all-history tree.
+    /// `matchesIntendedQuery` is true only for the report for this jump's own query
+    /// (the item's run span, or all history when it has no runs), issued or
+    /// already accepted for this jump — never for a leftover filtered or grouped tree.
     static func outcome(
         itemPresent: Bool,
         report: TokenUsageRowsReport?,

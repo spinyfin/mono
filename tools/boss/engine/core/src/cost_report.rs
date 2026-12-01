@@ -20,8 +20,7 @@ use boss_protocol::{
 };
 
 use boss_usage_report::{
-    CaveatInput, PricedTokens, RunFold, RunSample, RunTokens, UsdEstimateResult, UsdEstimator, UsdOutcome, cause,
-    input_convention, price_run_tokens, run_caveats,
+    CaveatInput, RunFold, RunSample, RunTokens, UsdOutcome, cause, input_convention, price_run_tokens, run_caveats,
 };
 
 use crate::cost_pricing;
@@ -355,33 +354,6 @@ fn fold_record(fold: &mut RunFold, record: &CostRunRecord, want_usd: bool, gaps:
     });
 }
 
-/// Engine rate table behind [`UsdEstimator`], so Top runs and the Breakdown
-/// share [`price_run_tokens`] instead of each applying a different gate.
-struct CostPricer;
-
-impl UsdEstimator for CostPricer {
-    fn estimate_usd(&self, model: &str, tokens: PricedTokens) -> Option<f64> {
-        self.estimate_usd_detailed(model, tokens).map(|est| est.usd)
-    }
-
-    fn estimate_usd_detailed(&self, model: &str, tokens: PricedTokens) -> Option<UsdEstimateResult> {
-        let price = cost_pricing::price_for_model(model)?;
-        cost_pricing::estimate_usd_detailed(
-            price,
-            tokens.input,
-            tokens.output,
-            tokens.cache_creation,
-            tokens.cache_creation_5m,
-            tokens.cache_creation_1h,
-            tokens.cache_read,
-        )
-        .map(|est| UsdEstimateResult {
-            usd: est.usd,
-            unsplit_cache_write: est.used_unsplit_cache_write_rate,
-        })
-    }
-}
-
 fn record_usd(record: &CostRunRecord, want_usd: bool) -> UsdOutcome {
     price_run_tokens(
         record_driver_slug(record),
@@ -389,7 +361,7 @@ fn record_usd(record: &CostRunRecord, want_usd: bool) -> UsdOutcome {
         record.model.as_deref(),
         record.cache_creation_5m_tokens,
         record.cache_creation_1h_tokens,
-        want_usd.then_some(&CostPricer),
+        want_usd.then_some(&cost_pricing::RateTableUsdEstimator),
     )
 }
 
@@ -439,11 +411,8 @@ fn record_caveats(record: &CostRunRecord, usd: UsdOutcome) -> Vec<UsageCaveat> {
 }
 
 /// Indices of measured records that occupy the top `limit` ranking rows, in
-/// ranking order. [`build_top_cost_report`] chooses its rows with this function
-/// so the top-consumers handler and the report cannot rank a different slice.
-/// The handler resolves NULL launch tuples only on this slice so a window
-/// report does not pay a per-execution lookup.
-pub fn top_measured_indices(records: &[CostRunRecord], limit: u32) -> Vec<usize> {
+/// ranking order, used by [`build_top_cost_report`].
+fn top_measured_indices(records: &[CostRunRecord], limit: u32) -> Vec<usize> {
     let mut idxs: Vec<usize> = records
         .iter()
         .enumerate()

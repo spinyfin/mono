@@ -16,6 +16,35 @@
 //! dated model snapshot needs no code change as long as it keeps the
 //! family name.
 
+use boss_usage_report::{PricedTokens, UsdEstimateResult, UsdEstimator};
+
+/// Engine rate table behind [`UsdEstimator`], so Top runs and the Breakdown
+/// share [`boss_usage_report::price_run_tokens`] instead of each applying a different gate.
+pub struct RateTableUsdEstimator;
+
+impl UsdEstimator for RateTableUsdEstimator {
+    fn estimate_usd(&self, model: &str, tokens: PricedTokens) -> Option<f64> {
+        self.estimate_usd_detailed(model, tokens).map(|est| est.usd)
+    }
+
+    fn estimate_usd_detailed(&self, model: &str, tokens: PricedTokens) -> Option<UsdEstimateResult> {
+        let price = price_for_model(model)?;
+        estimate_usd_detailed(
+            price,
+            tokens.input,
+            tokens.output,
+            tokens.cache_creation,
+            tokens.cache_creation_5m,
+            tokens.cache_creation_1h,
+            tokens.cache_read,
+        )
+        .map(|est| UsdEstimateResult {
+            usd: est.usd,
+            unsplit_cache_write: est.used_unsplit_cache_write_rate,
+        })
+    }
+}
+
 /// USD list price per one million tokens, by token category.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ModelPriceUsdPerMillion {
@@ -78,7 +107,7 @@ pub const MODEL_PRICING: &[(&str, ModelPriceUsdPerMillion)] = &[
     ),
     // Gemini 4 API reference rates (USD per million tokens, as of November 2026;
     // documented in `tools/boss/docs/designs/effort-and-model-estimation.md`).
-    // Subscription agy runs remain unpriced via unpriceable_cause.
+    // Subscription agy runs remain unpriced via boss_usage_report::price_run_tokens.
     // Cache rates are omitted because published cache pricing is not configured
     // here, so nonzero cache usage cannot be estimated.
     (

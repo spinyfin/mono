@@ -377,7 +377,7 @@ fn fill_resolved_drivers_with_cache<'a>(
 
 /// Fill NULL launch-tuple drivers on cost records from the same chain the
 /// usage rows request uses. Coordinator sessions are skipped. Callers pass
-/// only the rows they will rank so a window report does not pay.
+/// every record in the window before pricing or grouping by driver.
 fn fill_resolved_cost_drivers(db: &WorkDb, records: &mut [CostRunRecord]) {
     if records.is_empty() {
         return;
@@ -672,8 +672,8 @@ impl WorkDb {
     }
 
     /// Fill NULL launch-tuple drivers on `records` from the same chain the
-    /// usage rows request uses. Coordinator sessions are skipped. Pass only
-    /// the rows that will be ranked so a window report does not pay.
+    /// usage rows request uses. Coordinator sessions are skipped. Pass
+    /// every record in the window before pricing or grouping by driver.
     pub fn resolve_cost_record_drivers(&self, records: &mut [CostRunRecord]) {
         fill_resolved_cost_drivers(self, records);
     }

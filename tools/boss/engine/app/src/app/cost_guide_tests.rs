@@ -445,3 +445,75 @@ async fn a_work_item_cost_report_folds_in_revision_runs_only_when_asked() {
     assert_eq!(report.overall.total_tokens, 15);
     assert_eq!(report.revisions_included, 0);
 }
+
+#[tokio::test]
+async fn window_prices_null_launch_tuples_and_preserves_gross_input() {
+    let (state, _dir) = seeded_state();
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute_batch("UPDATE work_executions SET driver = NULL WHERE id IN ('e_impl', 'e_guide');")
+        .unwrap();
+    let payload = reply(
+        &state,
+        handle_get_cost_window_report,
+        FrontendRequest::GetCostWindowReport {
+            since_epoch_s: SINCE,
+            until_epoch_s: UNTIL,
+            estimate_usd: true,
+        },
+    )
+    .await;
+    let FrontendEvent::CostWindowReport { report } = payload else {
+        panic!("expected CostWindowReport, got {payload:?}");
+    };
+    let implementation = &report
+        .by_kind
+        .iter()
+        .find(|b| b.label == "chore_implementation")
+        .unwrap()
+        .measurement;
+    assert!((implementation.estimated_usd.unwrap() - 0.0001454).abs() < 1e-12);
+    assert!(!implementation.estimated_usd_partial);
+    assert!(!report.pricing_gaps.iter().any(|m| m == "claude-opus-5-5"));
+    assert!(report.overall.contains_gross);
+    assert_eq!(
+        report
+            .by_driver
+            .iter()
+            .find(|b| b.label == "codex")
+            .unwrap()
+            .measurement
+            .total_tokens,
+        650
+    );
+}
+
+#[tokio::test]
+async fn top_pricing_gaps_resolve_null_launch_tuples_outside_the_limit() {
+    let (state, _dir) = seeded_state();
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute_batch("UPDATE work_executions SET driver = NULL WHERE id = 'e_impl';")
+        .unwrap();
+    let payload = reply(
+        &state,
+        handle_get_top_cost_consumers,
+        FrontendRequest::GetTopCostConsumers {
+            since_epoch_s: SINCE,
+            until_epoch_s: UNTIL,
+            limit: 1,
+            estimate_usd: true,
+        },
+    )
+    .await;
+    let FrontendEvent::TopCostConsumers { report } = payload else {
+        panic!("expected TopCostConsumers, got {payload:?}");
+    };
+    assert_eq!(report.rows.len(), 1);
+    assert_eq!(report.rows[0].run_id, "r_guide");
+    assert!(!report.pricing_gaps.iter().any(|m| m == "claude-opus-5-5"));
+}

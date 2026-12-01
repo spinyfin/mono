@@ -424,18 +424,10 @@ pub(crate) fn known_total(rec: &UsageRunRecord, coverage: RunCoverage) -> Option
     (coverage != RunCoverage::Unmeasured).then(|| run_tokens(rec).known_total())
 }
 
-/// The first reason a run cannot be priced, before any rate lookup. This is
-/// the single ordering of causes shared by the usage Breakdown and
-/// `boss cost top`; `None` means the run is priceable if its model has a rate.
-pub fn unpriceable_cause(driver: Option<&str>, tokens: RunTokens, run_model: Option<&str>) -> Option<&'static str> {
-    priceable_tokens(driver, tokens, run_model, None, None).err()
-}
-
 /// Tokens and model a rate lookup can use, or the first cause that blocks
 /// pricing. Success means every token class and the model are present — the
-/// same facts [`unpriceable_cause`] already checked — so callers do not
-/// re-decide those causes after the gate.
-pub fn priceable_tokens<'a>(
+/// caller can pass them directly to the estimator.
+pub(crate) fn priceable_tokens<'a>(
     driver: Option<&str>,
     tokens: RunTokens,
     run_model: Option<&'a str>,
@@ -540,7 +532,10 @@ pub struct CaveatInput<'a> {
 /// computed lazily so callers that only need caveat codes (such as
 /// `build_usage_series_report`) avoid per-run allocations without duplicating
 /// any predicate.
-pub fn visit_run_caveats(input: CaveatInput<'_>, mut visit: impl FnMut(&'static str, &dyn Fn() -> Option<String>)) {
+pub(crate) fn visit_run_caveats(
+    input: CaveatInput<'_>,
+    mut visit: impl FnMut(&'static str, &dyn Fn() -> Option<String>),
+) {
     let measured = input.tokens.is_measured();
     let convention = input_convention(input.driver);
     let overlapping = input.overlapping_executions.unwrap_or(&[]);
@@ -841,7 +836,7 @@ mod tests {
     }
 
     #[test]
-    fn priceable_tokens_unpacks_only_when_unpriceable_cause_is_none() {
+    fn priceable_tokens_unpacks_complete_tokens_and_rejects_unknown_drivers() {
         let tokens = RunTokens {
             input: Some(1),
             output: Some(2),
@@ -849,7 +844,7 @@ mod tests {
             cache_read: Some(4),
         };
         assert_eq!(
-            unpriceable_cause(Some(DRIVER_SLUG_CLAUDE), tokens, Some("claude-sonnet-5")),
+            priceable_tokens(Some(DRIVER_SLUG_CLAUDE), tokens, Some("claude-sonnet-5"), None, None).err(),
             None
         );
         let (priced, model) = priceable_tokens(
