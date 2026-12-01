@@ -1189,13 +1189,11 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
         );
     }
 
-    // Persist the requested launch before preflight so failed first starts are
-    // retried by the supervisor, without creating unsolicited coordinators.
-    // Unstarted intents keep the predecessor identity so a retry still names
-    // the session that actually ran.
+    // Persist the launch intent before preflight so the supervisor retries
+    // failed first starts; unstarted intents keep the predecessor identity.
     let previous = work_db
         .coordinator_tmux_record()?
-        .and_then(|record| PreviousSession::from_record(&record));
+        .and_then(|r| PreviousSession::from_record(&r));
     let spawn_token = generate_token();
     if backend == CoordinatorBackend::Chat {
         work_db.record_coordinator_tmux_spawn_intent_with_backend(
