@@ -599,7 +599,7 @@ impl WorkerCompletionHandler {
             WorkerPrCompletionTarget::InReview
         };
 
-        // The head this revision's delivery finished at. The review hold
+        // The commit GitHub confirmed this revision produced. The review hold
         // below is keyed on it, so it is recorded with the completion. See
         // `super::revision_review_hold`. A parked revision or one at the
         // review-cycle bound goes straight to `in_review` and takes no hold.

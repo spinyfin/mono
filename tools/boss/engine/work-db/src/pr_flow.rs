@@ -387,6 +387,9 @@ impl WorkDb {
              WHERE id = ?1",
             params![execution_id, now, pr_url, pr_head_after, superseded_by_pr],
         )?;
+        if task.kind == TaskKind::Revision {
+            crate::conflict_res::copy_revision_produced_commit_onto_ended_attempts(&tx, &task.id, pr_head_after)?;
+        }
 
         // Cascade after the execution is marked `completed`: `gating_prereqs_for`
         // treats an `in_review` revision with a non-terminal execution as a live

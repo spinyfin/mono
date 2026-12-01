@@ -19,6 +19,8 @@ const PR: &str = "https://github.com/spinyfin/mono/pull/2070";
 const REVIEWED: &str = "reviewed-head";
 /// The head the revision pushed.
 const PUSHED: &str = "pushed-head";
+/// A head someone else pushed after this revision's worker.
+const LATER: &str = "later-head";
 
 /// A mergeable open PR whose answer carries `head` as its head commit.
 struct HeadProbe(Option<&'static str>);
@@ -281,9 +283,9 @@ async fn a_declared_delivery_records_the_head_it_finished_at_and_holds_for_it() 
     );
 }
 
-/// The direct read of the head is preferred. When it fails, the head GitHub
-/// reported while verifying the delivery mergeable stands in, so one failed
-/// read does not fail a delivery GitHub has just described.
+/// When the direct read fails, the head GitHub reported while verifying the
+/// delivery mergeable stands in, so one failed read does not fail a delivery
+/// GitHub has just described.
 #[tokio::test]
 async fn a_declared_delivery_uses_the_verified_head_when_the_direct_read_fails() {
     let workspace = tempdir().unwrap();
@@ -301,6 +303,61 @@ async fn a_declared_delivery_uses_the_verified_head_when_the_direct_read_fails()
     assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
     assert_eq!(scene.run().pr_head_after.as_deref(), Some(PUSHED));
     assert_eq!(scene.awaited_head().as_deref(), Some(PUSHED));
+}
+
+/// A declared finish keeps the commit GitHub confirmed for this run even
+/// when a later read of the branch sees someone else's push.
+#[tokio::test]
+async fn a_declared_finish_keeps_the_verified_commit_when_the_branch_moves() {
+    let workspace = tempdir().unwrap();
+    let scene = scene(workspace.path());
+    let handler = scene.handler(Ok(LATER), HeadProbe(Some(PUSHED)), Arc::new(MetadataUnreadable));
+
+    let outcome = handler
+        .finalize_declared_run_done(&scene.execution_id, boss_protocol::RunDoneOutcome::Delivered)
+        .await;
+
+    assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
+    assert_eq!(
+        scene.run().pr_head_after.as_deref(),
+        Some(PUSHED),
+        "the run records the verified commit, not a later snapshot of the branch",
+    );
+    assert_eq!(scene.awaited_head().as_deref(), Some(PUSHED));
+}
+
+/// Teardown that sees someone else push after the worker still records the
+/// commit Stop already confirmed for this run.
+#[tokio::test]
+async fn a_teardown_keeps_the_stop_confirmed_commit_when_someone_else_pushes() {
+    let workspace = tempdir().unwrap();
+    let scene = scene(workspace.path());
+    scene
+        .db
+        .set_revision_stop_contributed_head(&scene.execution_id, PUSHED)
+        .unwrap();
+    let handler = scene.handler(Ok(LATER), HeadProbe(Some(LATER)), AdmitAtHead::at(LATER));
+
+    let outcome = handler
+        .finalize_pr_transition(
+            &scene.execution_id,
+            PR.into(),
+            WorkerPrCompletionTarget::InReview,
+            "stop_sha_delta",
+        )
+        .await;
+
+    assert_eq!(outcome, StopOutcome::ReviewerEnqueued { pr_url: PR.into() });
+    assert_eq!(
+        scene.run().pr_head_after.as_deref(),
+        Some(PUSHED),
+        "the run records the worker's commit, not the later push teardown observed",
+    );
+    assert_eq!(
+        scene.awaited_head().as_deref(),
+        Some(LATER),
+        "the hold follows the batch teardown admitted after someone else pushed",
+    );
 }
 
 /// With no readable head the engine cannot say which review the push is held
@@ -478,7 +535,11 @@ async fn a_stop_completion_holds_for_the_head_of_the_batch_it_admitted() {
     assert_eq!(outcome, StopOutcome::ReviewerEnqueued { pr_url: PR.into() });
     assert_eq!(scene.status(), TaskStatus::Active, "held while the batch runs");
     assert_eq!(scene.awaited_head().as_deref(), Some(PUSHED));
-    assert_eq!(scene.run().pr_head_after.as_deref(), Some(PUSHED));
+    assert_eq!(
+        scene.run().pr_head_after.as_deref(),
+        Some("earlier-stop-read"),
+        "the run keeps the commit Stop confirmed, not a later snapshot of the branch",
+    );
     let batches = scene.db.review_batches_for_cycle_root(&scene.root_id()).unwrap();
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].target_sha, PUSHED);
@@ -659,6 +720,11 @@ async fn a_stop_completion_proceeds_on_the_head_the_stop_boundary_stamped() {
     assert_eq!(outcome, StopOutcome::ReviewerEnqueued { pr_url: PR.into() });
     assert_eq!(scene.status(), TaskStatus::Active);
     assert_eq!(scene.awaited_head().as_deref(), Some(PUSHED));
+    assert_eq!(
+        scene.run().pr_head_after.as_deref(),
+        Some(PUSHED),
+        "the run records the commit Stop already confirmed",
+    );
 }
 
 /// Admission creates the batch, and the batch reaches its decision before the
