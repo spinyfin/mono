@@ -45,7 +45,8 @@
 #     actually ran.
 #
 # Honors the same bazel env knobs repobin does: CI_BAZEL_STARTUP_FLAGS
-# (startup options), REPOBIN_BAZEL_FLAGS (build/cquery options),
+# (startup options), REPOBIN_BAZEL_FLAGS (options for every bazel command),
+# REPOBIN_BAZEL_BUILD_FLAGS (build/cquery-only options),
 # REPOBIN_CACHE_DIR, REPOBIN_NO_DISPATCH_CACHE, REPOBIN_OUTPUT_BASE, and
 # REPOBIN_NO_DEDICATED_OUTPUT_BASE.
 #
@@ -311,6 +312,13 @@ if [[ -n "${REPOBIN_BAZEL_FLAGS:-}" ]]; then
   # shellcheck disable=SC2206
   build_flags=(${REPOBIN_BAZEL_FLAGS})
   set +f
+fi
+if [[ -n "${REPOBIN_BAZEL_BUILD_FLAGS:-}" ]]; then
+  set -f
+  # shellcheck disable=SC2206
+  step_build_flags=(${REPOBIN_BAZEL_BUILD_FLAGS})
+  set +f
+  build_flags+=("${step_build_flags[@]}")
 fi
 
 repo_id="$(compute_repo_id)"

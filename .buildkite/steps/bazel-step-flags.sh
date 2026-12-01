@@ -10,9 +10,9 @@
 # does not pass the same --config / -c / --define values as the command that
 # follows, Bazel prints "Build option ... has changed, discarding analysis
 # cache" and re-analyses the graph (a few seconds per step, more on //...).
-# The flags resolved here are appended to CI_BAZEL_FLAGS (and therefore
-# REPOBIN_BAZEL_FLAGS, used by later `bin/<tool>` dispatches) so one server
-# keeps the cache. `repobin install` itself only writes bin/ symlinks.
+# The flags resolved here are appended to CI_BAZEL_FLAGS and exported as
+# REPOBIN_BAZEL_BUILD_FLAGS (which repobin appends to `build` / `cquery` only,
+# for later `bin/<tool>` dispatches) so one server keeps the cache. `repobin install` itself only writes bin/ symlinks.
 #
 # A step may set CI_BAZEL_STEP_FLAGS before sourcing ci-env.sh; a non-empty
 # value is used as-is. Otherwise:

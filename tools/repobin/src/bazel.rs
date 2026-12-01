@@ -29,9 +29,21 @@ pub(crate) fn extra_bazel_flags() -> Vec<String> {
     }
 }
 
+/// Build-configuration flags (`--compilation_mode`, `--config`, `--define`, ...)
+/// that apply to `build` and `cquery` only. `bazel query` does not register
+/// them, so they are kept apart from [`extra_bazel_flags`], which is passed to
+/// every command including `query`.
+fn extra_bazel_build_flags() -> Vec<String> {
+    match std::env::var("REPOBIN_BAZEL_BUILD_FLAGS") {
+        Ok(val) if !val.trim().is_empty() => shell_words::split(&val).unwrap_or_default(),
+        _ => vec![],
+    }
+}
+
 pub(crate) fn default_build_flags() -> Vec<String> {
     let mut flags = vec!["--compilation_mode=opt".to_string()];
     flags.extend(extra_bazel_flags());
+    flags.extend(extra_bazel_build_flags());
     flags
 }
 
@@ -222,13 +234,14 @@ impl BazelAdapter for RealBazel {
             // --remote_download_minimal, while keeping intermediate artifacts remote.
             .arg("--remote_download_outputs=toplevel")
             // Build repo tools optimized so local runs match release perf.
-            // REPOBIN_BAZEL_FLAGS is appended after this on `build` and
-            // `cquery` and can override it (CI passes the step's
+            // REPOBIN_BAZEL_BUILD_FLAGS is appended after this on `build` and
+            // `cquery` only and can override it (CI passes the step's
             // `--compilation_mode` so the dispatch build matches the main
-            // build). `query` in resolve_source_files strips
-            // build-configuration flags; that command does not register them.
+            // build). `query` never receives it: that command does not
+            // register build-configuration options.
             .arg("--compilation_mode=opt")
             .args(extra_bazel_flags())
+            .args(extra_bazel_build_flags())
             .arg(target)
             .current_dir(repo_root)
             .stdout(Stdio::piped())
@@ -347,9 +360,10 @@ impl BazelAdapter for RealBazel {
             .arg("cquery")
             .arg("--color=no")
             .arg("--curses=no")
-            // Same default as build(); REPOBIN_BAZEL_FLAGS can override on cquery.
+            // Same default as build(); REPOBIN_BAZEL_BUILD_FLAGS can override on cquery.
             .arg("--compilation_mode=opt")
             .args(extra_bazel_flags())
+            .args(extra_bazel_build_flags())
             .arg(target)
             .arg("--output=starlark")
             .arg("--starlark:expr=target.files_to_run.executable.path if target.files_to_run.executable else ''")
@@ -453,38 +467,6 @@ impl BazelAdapter for RealBazel {
     }
 }
 
-/// `bazel query` does not register build-configuration options. An explicit
-/// `--compilation_mode` / `-c` on a query command line fails with
-/// "Unrecognized option". `--config=ci-strip` is a `build:`-only config, so
-/// query cannot apply it. `build` and `cquery` still receive the full
-/// `REPOBIN_BAZEL_FLAGS` list via [`extra_bazel_flags`].
-fn query_safe_flags(flags: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(flags.len());
-    let mut i = 0;
-    while i < flags.len() {
-        let flag = flags[i].as_str();
-        if flag == "--compilation_mode" || flag == "-c" {
-            i += 2;
-            continue;
-        }
-        if flag.starts_with("--compilation_mode=") {
-            i += 1;
-            continue;
-        }
-        if flag == "--config=ci-strip" {
-            i += 1;
-            continue;
-        }
-        if flag == "--config" && flags.get(i + 1).map(String::as_str) == Some("ci-strip") {
-            i += 2;
-            continue;
-        }
-        out.push(flags[i].clone());
-        i += 1;
-    }
-    out
-}
-
 fn source_query_args(target: &str, extra_flags: &[String]) -> Vec<String> {
     let query = format!("filter('^//', kind('source file', deps({target})) + buildfiles(deps({target})))");
     let mut args = vec![
@@ -493,7 +475,7 @@ fn source_query_args(target: &str, extra_flags: &[String]) -> Vec<String> {
         "--color=no".to_string(),
         "--curses=no".to_string(),
     ];
-    args.extend(query_safe_flags(extra_flags));
+    args.extend(extra_flags.iter().cloned());
     args
 }
 
@@ -529,7 +511,7 @@ fn spawn_reader<R: Read + Send + 'static>(
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{RealBazel, query_safe_flags, resolve_repobin_output_base, source_label_to_path, source_query_args};
+    use super::{RealBazel, resolve_repobin_output_base, source_label_to_path, source_query_args};
 
     #[test]
     fn source_label_to_path_conversions() {
@@ -603,16 +585,11 @@ mod tests {
     }
 
     #[test]
-    fn query_argv_omits_compilation_mode_from_repobin_bazel_flags() {
-        // CI sets REPOBIN_BAZEL_FLAGS to CI_BAZEL_FLAGS, which always includes
-        // --compilation_mode and, on verify-only steps, --config=ci-strip.
-        let extra = [
-            "--config=ci-linux",
-            "--experimental_disk_cache_gc_max_size=20G",
-            "--compilation_mode=fastbuild",
-            "--config=ci-strip",
-        ]
-        .map(str::to_string);
+    fn query_argv_carries_only_query_safe_repobin_bazel_flags() {
+        // CI puts the OS config, GC cap and remote flags in REPOBIN_BAZEL_FLAGS
+        // (passed to query); the step's --compilation_mode / --config=ci-strip /
+        // --define live in REPOBIN_BAZEL_BUILD_FLAGS, which query never sees.
+        let extra = ["--config=ci-linux", "--experimental_disk_cache_gc_max_size=20G"].map(str::to_string);
         assert_eq!(
             source_query_args("//tools/repobin:repobin", &extra),
             [
@@ -624,22 +601,5 @@ mod tests {
                 "--experimental_disk_cache_gc_max_size=20G",
             ]
         );
-    }
-
-    #[test]
-    fn query_safe_flags_drop_two_arg_compilation_mode_forms() {
-        let extra = [
-            "--config",
-            "ci-linux",
-            "--compilation_mode",
-            "opt",
-            "-c",
-            "fastbuild",
-            "--config",
-            "ci-strip",
-            "--keep_going",
-        ]
-        .map(str::to_string);
-        assert_eq!(query_safe_flags(&extra), ["--config", "ci-linux", "--keep_going"]);
     }
 }

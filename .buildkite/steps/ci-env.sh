@@ -77,25 +77,31 @@ fi
 # in force for the GC pass that follows it. The remote flags add to the OS
 # config and replace none of it: the disk cache stays on in front of the remote
 # cache (see build:ci-remote in .ci.bazelrc for why). The bazel() wrapper below
-# and repobin (via REPOBIN_BAZEL_FLAGS) both read from here.
+# and repobin (via REPOBIN_BAZEL_FLAGS plus REPOBIN_BAZEL_BUILD_FLAGS) both read from here.
 #
 # Analysis-affecting flags this step's main bazel command uses (--config,
 # -c / --compilation_mode, --define) are appended so the bootstrap
 # `bazel build //tools/repobin:repobin` keeps the same analysis cache as
 # the command that follows. `repobin install` only writes bin/ symlinks;
-# each later `bin/<tool>` dispatch builds with REPOBIN_BAZEL_FLAGS (this
-# same flag set). A step may set CI_BAZEL_STEP_FLAGS before sourcing;
+# each later `bin/<tool>` dispatch builds with REPOBIN_BAZEL_FLAGS plus
+# REPOBIN_BAZEL_BUILD_FLAGS (this same flag set). A step may set CI_BAZEL_STEP_FLAGS before sourcing;
 # otherwise bazel-step-flags.sh fills them in from CI_BAZEL_VERIFY_ONLY
 # (see that file). They are appended here rather than baked into the
 # assignment below so CI_BAZEL_FLAGS never hard-codes --config=ci-strip:
 # release builds share this variable and must keep their symbols.
 export CI_BAZEL_FLAGS="--config=ci-${OS_TYPE} --experimental_disk_cache_gc_max_size=${CI_DISK_CACHE_GC_MAX_SIZE}${CI_REMOTE_BAZEL_FLAGS:+ ${CI_REMOTE_BAZEL_FLAGS}}"
+# Repobin's own bazel calls: REPOBIN_BAZEL_FLAGS is what repobin passes to every
+# command, including `bazel query`, so it must stay query-safe (OS config, GC
+# cap, remote flags). The step's build-configuration flags go in
+# REPOBIN_BAZEL_BUILD_FLAGS below, which repobin appends to `build` and `cquery`
+# only. `query` does not register --compilation_mode or build-only configs.
+export REPOBIN_BAZEL_FLAGS="$CI_BAZEL_FLAGS"
 # shellcheck source=bazel-step-flags.sh
 source "$(dirname "${BASH_SOURCE[0]}")/bazel-step-flags.sh"
 CI_BAZEL_STEP_FLAGS="$(ci_resolve_bazel_step_flags)"
 export CI_BAZEL_STEP_FLAGS
 export CI_BAZEL_FLAGS="$CI_BAZEL_FLAGS${CI_BAZEL_STEP_FLAGS:+ ${CI_BAZEL_STEP_FLAGS}}"
-export REPOBIN_BAZEL_FLAGS="$CI_BAZEL_FLAGS"
+export REPOBIN_BAZEL_BUILD_FLAGS="$CI_BAZEL_STEP_FLAGS"
 echo "--- [ci-env] bazel step flags: ${CI_BAZEL_STEP_FLAGS}"
 
 # CI_BAZEL_VERIFY_ONLY_FLAGS (set by ci_remote_execution_decide) is for a build
@@ -464,7 +470,8 @@ binary_path() {
 # CI_BAZEL_FLAGS (including CI_BAZEL_STEP_FLAGS) so it shares the analysis
 # cache with the step's main build. `repobin install` only writes bin/
 # symlinks; it does not invoke bazel. Each later `bin/<tool>` dispatch
-# builds with REPOBIN_BAZEL_FLAGS (the same flag set), which overrides
+# builds with REPOBIN_BAZEL_FLAGS plus REPOBIN_BAZEL_BUILD_FLAGS (the same
+# flag set), which override
 # repobin's hardcoded --compilation_mode=opt.
 echo "+++ installing repobin tools into bin/"
 bazel build //tools/repobin:repobin

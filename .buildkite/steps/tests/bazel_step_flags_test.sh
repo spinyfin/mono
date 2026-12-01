@@ -73,7 +73,17 @@ if ! grep -Fq 'export CI_BAZEL_FLAGS="$CI_BAZEL_FLAGS${CI_BAZEL_STEP_FLAGS:+ ${C
   fail "ci-env.sh does not append CI_BAZEL_STEP_FLAGS to CI_BAZEL_FLAGS"
 fi
 if ! grep -Fq 'export REPOBIN_BAZEL_FLAGS="$CI_BAZEL_FLAGS"' "$env_sh"; then
-  fail "ci-env.sh does not set REPOBIN_BAZEL_FLAGS from the appended CI_BAZEL_FLAGS"
+  fail "ci-env.sh does not set REPOBIN_BAZEL_FLAGS from the query-safe CI_BAZEL_FLAGS"
+fi
+if ! grep -Fq 'export REPOBIN_BAZEL_BUILD_FLAGS="$CI_BAZEL_STEP_FLAGS"' "$env_sh"; then
+  fail "ci-env.sh does not export the step flags as REPOBIN_BAZEL_BUILD_FLAGS"
+fi
+# REPOBIN_BAZEL_FLAGS is passed to `bazel query`, so it must be set before the
+# step flags are appended to CI_BAZEL_FLAGS.
+repobin_line="$(grep -n '^export REPOBIN_BAZEL_FLAGS=' "$env_sh" | head -1 | cut -d: -f1)"
+append_line="$(grep -n 'export CI_BAZEL_FLAGS="\$CI_BAZEL_FLAGS\${CI_BAZEL_STEP_FLAGS' "$env_sh" | head -1 | cut -d: -f1)"
+if [[ -z "$repobin_line" || -z "$append_line" || "$repobin_line" -ge "$append_line" ]]; then
+  fail "REPOBIN_BAZEL_FLAGS must be assigned before the step flags are appended (query-safe)"
 fi
 
 # bazel_verify_only must refuse to run unless the step opted in before source.
