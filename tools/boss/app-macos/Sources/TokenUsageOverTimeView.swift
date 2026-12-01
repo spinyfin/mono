@@ -100,34 +100,43 @@ struct TokenUsageOverTimeView: View {
     private var content: some View {
         if let report {
             let mapper = UsageSeriesMapper(report: report)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    if report.spansCaptureBoundary {
-                        captureBanner(report)
-                    }
-                    if mapper.isEmpty {
-                        Text("No runs, executions or completed tasks in this range.")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, minHeight: 160)
-                    } else {
-                        LazyVGrid(
-                            columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
-                            alignment: .leading,
-                            spacing: 12
-                        ) {
-                            tokensCard(mapper)
-                            workCard(mapper)
-                            normalizedCard(mapper)
-                            mixCard(mapper)
-                            if estimateUsd {
-                                usdCard(mapper)
+            GeometryReader { geometry in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if report.spansCaptureBoundary {
+                            captureBanner(report)
+                        }
+                        if mapper.isEmpty {
+                            Text("No runs, executions or completed tasks in this range.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, minHeight: 160)
+                        } else {
+                            UsageChartGrid {
+                                Grid(alignment: .topLeading, horizontalSpacing: 12, verticalSpacing: 12) {
+                                    GridRow {
+                                        tokensCard(mapper)
+                                        workCard(mapper)
+                                    }
+                                    GridRow {
+                                        normalizedCard(mapper)
+                                        mixCard(mapper)
+                                    }
+                                    if estimateUsd {
+                                        GridRow {
+                                            usdCard(mapper)
+                                            Color.clear
+                                                .gridCellUnsizedAxes([.horizontal, .vertical])
+                                        }
+                                    }
+                                }
                             }
                         }
+                        notes(report, mapper: mapper)
                     }
-                    notes(report, mapper: mapper)
+                    .padding(14)
+                    .environment(\.usageChartColumnWidth, max(0, (geometry.size.width - 28 - 12) / 2))
                 }
-                .padding(14)
             }
             .accessibilityIdentifier("token-usage-over-time")
         } else if loading {
@@ -217,6 +226,7 @@ struct TokenUsageOverTimeView: View {
         let segments = mapper.normalizedSegments(normalizer)
         let shades = mapper.shades(includeCompletedTask: normalizer == .perCompletedTask)
         return UsageChartCard(
+            row: .normalizedAndMix,
             title: "Normalized: \(normalizer.unitLabel)",
             subtitle: mapper.normalizerCaption(normalizer)
         ) {
@@ -265,6 +275,7 @@ struct TokenUsageOverTimeView: View {
     private func mixCard(_ mapper: UsageSeriesMapper) -> some View {
         let bars = mapper.mixBars()
         return UsageChartCard(
+            row: .normalizedAndMix,
             title: "Mix",
             subtitle: "Each group's share of the bucket's measured tokens"
         ) {
@@ -289,6 +300,7 @@ struct TokenUsageOverTimeView: View {
 
     private func usdCard(_ mapper: UsageSeriesMapper) -> some View {
         UsageChartCard(
+            row: .estimate,
             title: "Estimated USD",
             subtitle: "ESTIMATE, not billing truth. Subscription drivers and unpriceable runs are not priced."
         ) {
@@ -463,34 +475,6 @@ struct TokenUsageOverTimeView: View {
 }
 
 // MARK: - Chart scaffolding
-
-private struct UsageChartCard<Accessory: View, Content: View>: View {
-    let title: String
-    let subtitle: String
-    @ViewBuilder var accessory: () -> Accessory
-    @ViewBuilder var content: () -> Content
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(title).font(.headline)
-                Spacer()
-                accessory()
-            }
-            .frame(minHeight: 26)
-            Text(subtitle)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(3)
-                .fixedSize(horizontal: false, vertical: true)
-            content()
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .topLeading)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.2)))
-    }
-}
 
 /// Axes, colour scale, domain and hover selection shared by every card.
 private struct UsageChartStyle: ViewModifier {
