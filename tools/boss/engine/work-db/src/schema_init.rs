@@ -226,6 +226,8 @@ impl WorkDb {
         super::db_diagnostics::install_read_observer(&conn);
         Ok(Self {
             ingress_writer: Default::default(),
+            pr_state_checker: Arc::new(GhPrStateChecker),
+            review_pool_size: boss_engine_storage_values::pool_policy::DEFAULT_REVIEW_POOL_SIZE,
             path,
             memory: None,
             conn: Arc::new(Mutex::new(conn)),
@@ -266,6 +268,8 @@ impl WorkDb {
         Self::configure_connection(&mut conn, false)?;
         Ok(Self {
             ingress_writer: Default::default(),
+            pr_state_checker: Arc::new(GhPrStateChecker),
+            review_pool_size: boss_engine_storage_values::pool_policy::DEFAULT_REVIEW_POOL_SIZE,
             path,
             memory: None,
             conn: Arc::new(Mutex::new(conn)),

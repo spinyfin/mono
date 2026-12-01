@@ -771,6 +771,12 @@ pub type PooledConnection<'a> = connection_wait::ConnectionGuard<'a>;
 #[builder(on(String, into), builder_type(vis = "pub(self)"), start_fn(vis = "pub(self)"))]
 pub struct WorkDb {
     path: PathBuf,
+    #[builder(default = Arc::new(GhPrStateChecker))]
+    pr_state_checker: Arc<dyn PrStateChecker>,
+    /// Review-pool size review recovery admits against (the configured
+    /// `BOSS_REVIEW_POOL_SIZE`); defaults to the compile-time pool size.
+    #[builder(default = boss_engine_storage_values::pool_policy::DEFAULT_REVIEW_POOL_SIZE)]
+    review_pool_size: usize,
     engine_build_identity: Option<String>,
     /// Present only when the database is in-memory (path == ":memory:").
     memory: Option<InMemoryAnchor>,
@@ -821,6 +827,8 @@ impl Clone for WorkDb {
     fn clone(&self) -> Self {
         Self {
             path: self.path.clone(),
+            pr_state_checker: Arc::clone(&self.pr_state_checker),
+            review_pool_size: self.review_pool_size,
             engine_build_identity: self.engine_build_identity.clone(),
             memory: self.memory.clone(),
             conn: Arc::clone(&self.conn),
@@ -916,6 +924,9 @@ mod dispatch_claim;
 mod dispatch_class;
 mod dispatch_focus;
 mod dispatch_helpers;
+mod dispatch_review_recovery;
+#[cfg(test)]
+mod dispatch_review_recovery_tests;
 mod driver_allocation;
 mod driver_lookup;
 mod editorial;
@@ -1010,6 +1021,7 @@ mod review_guide_context;
 mod review_guide_findings;
 mod review_guide_jobs;
 mod review_guide_recovery;
+mod review_recovery_eligibility;
 pub use review_guide_recovery::OrphanedGuideSubmission;
 mod review_guide_sources;
 mod review_guide_submission;

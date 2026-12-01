@@ -433,3 +433,157 @@ async fn rejected_reorder_is_refused_with_code_on_the_moved_card() {
         other => panic!("expected WorkError for a non-board caller, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn board_drag_on_bounced_todo_with_pr_restores_in_review_and_starts_review() {
+    let (state, _dir) = state_with_pr_state(boss_work_db::PrOpenState::Open);
+    let product = create_test_product_with_repo(
+        &state.work_db,
+        "BouncedBoard",
+        Some("git@example.com:board/bounced.git"),
+    );
+    let chore = create_test_chore_manual(&state.work_db, product.id.clone(), "Bounced with PR");
+    bind_pr(&state, &chore.id, Some("todo"));
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET autostart = 0, dispatch_failed_reason = 'no_eligible_host',
+                              dispatch_failed_error = 'local quarantined', dispatch_failed_at = '1000'
+             WHERE id = ?1",
+            [&chore.id],
+        )
+        .unwrap();
+
+    let sink = make_session_sink();
+    handle_move_work_item_on_board(dispatch(&state, &sink), drop_on(&chore.id, BoardColumn::Doing)).await;
+    match sole_response(&sink).await {
+        FrontendEvent::WorkItemUpdated { item } => {
+            let boss_protocol::WorkItem::Chore(task) = item else {
+                panic!("expected chore");
+            };
+            assert_eq!(task.status, boss_protocol::TaskStatus::InReview);
+            assert!(task.dispatch_failed_reason.is_none());
+        }
+        other => panic!("expected WorkItemUpdated, got {other:?}"),
+    }
+
+    let executions = state.work_db.list_executions(Some(&chore.id)).unwrap();
+    assert!(
+        executions
+            .iter()
+            .any(|e| e.kind == boss_protocol::ExecutionKind::PrReview && !e.status.is_terminal()),
+        "expected a non-terminal PrReview execution, got {executions:#?}"
+    );
+}
+
+#[tokio::test]
+async fn bounced_review_full_pool_refusal_preserves_status_and_failure_fields() {
+    for reuse in [false, true] {
+        let (state, _dir) = state_with_pr_state(boss_work_db::PrOpenState::Open);
+        let product =
+            create_test_product_with_repo(&state.work_db, "ReviewFull", Some("git@example.com:board/review.git"));
+        let chore = create_test_chore_manual(&state.work_db, product.id, "interrupted review");
+        bind_pr(&state, &chore.id, Some("todo"));
+        if reuse {
+            state
+                .work_db
+                .request_pr_review(
+                    &chore.id,
+                    &boss_work_db::FakePrStateChecker::always(boss_work_db::PrOpenState::Open),
+                )
+                .unwrap();
+        }
+
+        state
+            .work_db
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET autostart = 0, dispatch_failed_reason = 'no_eligible_host',
+         dispatch_failed_error = 'unavailable', dispatch_failed_at = '1000' WHERE id = ?1",
+                [&chore.id],
+            )
+            .unwrap();
+        state.work_db.file_churn_guard_parked_attention(
+            &chore.id,
+            "review_recovery",
+            1,
+            &[],
+            "terminal reviewer executions",
+        );
+        let pool = state.execution_coordinator.review_worker_pool();
+        let mut count = 0;
+        while pool
+            .claim_worker_force(&format!("occupied-review-{count}"), None)
+            .await
+            .is_some()
+        {
+            count += 1;
+        }
+        assert_eq!(pool.capacity().await, pool.hard_cap());
+        let sink = make_session_sink();
+        handle_move_work_item_on_board(dispatch(&state, &sink), drop_on(&chore.id, BoardColumn::Doing)).await;
+        assert!(matches!(
+            sole_response(&sink).await,
+            FrontendEvent::WorkItemRefused { .. }
+        ));
+        let WorkItem::Chore(after) = state.work_db.get_work_item(&chore.id).unwrap() else {
+            panic!("expected chore")
+        };
+        assert_eq!(after.status, TaskStatus::Todo);
+        assert!(!after.autostart);
+        assert_eq!(after.dispatch_failed_reason.as_deref(), Some("no_eligible_host"));
+        assert_eq!(after.dispatch_failed_error.as_deref(), Some("unavailable"));
+        assert_eq!(after.dispatch_failed_at.as_deref(), Some("1000"));
+        let open_attention: i64 = state
+            .work_db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM work_attention_items
+             WHERE work_item_id = ?1 AND kind = ?2 AND status = 'open'",
+                rusqlite::params![chore.id, boss_work_db::CHURN_GUARD_PARKED_ATTENTION_KIND],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(open_attention, 1, "refused admission must preserve churn attention");
+        let executions = state.work_db.list_executions(Some(&chore.id)).unwrap();
+        assert_eq!(executions.len(), 1);
+        assert_eq!(
+            executions[0].status,
+            if reuse {
+                boss_protocol::ExecutionStatus::Ready
+            } else {
+                boss_protocol::ExecutionStatus::Cancelled
+            },
+            "refusal must restore a reused row and cancel a newly minted row"
+        );
+    }
+}
+
+#[tokio::test]
+async fn moving_review_card_with_queued_reviewer_to_doing_retains_board_move_behavior() {
+    let (state, _dir) = state_with_pr_state(boss_work_db::PrOpenState::Open);
+    let product =
+        create_test_product_with_repo(&state.work_db, "QueuedReview", Some("git@example.com:board/review.git"));
+    let chore = create_test_chore_manual(&state.work_db, product.id, "queued reviewer");
+    bind_pr(&state, &chore.id, Some("in_review"));
+    state
+        .work_db
+        .request_pr_review(
+            &chore.id,
+            &boss_work_db::FakePrStateChecker::always(boss_work_db::PrOpenState::Open),
+        )
+        .unwrap();
+    let sink = make_session_sink();
+    handle_move_work_item_on_board(dispatch(&state, &sink), drop_on(&chore.id, BoardColumn::Doing)).await;
+    let FrontendEvent::WorkItemUpdated {
+        item: WorkItem::Chore(task),
+    } = sole_response(&sink).await
+    else {
+        panic!("expected accepted board move")
+    };
+    assert_eq!(task.status, TaskStatus::Active);
+}

@@ -1278,3 +1278,155 @@ fn request_pr_review_accepts_friendly_id() {
     let execution = db.request_pr_review(&friendly_id, &checker).unwrap();
     assert_eq!(execution.work_item_id, chore.id);
 }
+
+#[test]
+fn bounce_dispatch_failed_to_backlog_never_demotes_pr_bound_item_to_todo() {
+    let db = open_db();
+    let product = product_with_repo(&db, Some("https://github.com/test/repo"));
+    for initial_status in ["in_review", "active"] {
+        let chore = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(product.clone())
+                    .name(format!("pr chore {initial_status}"))
+                    .build(),
+            )
+            .unwrap();
+        db.update_work_item(
+            &chore.id,
+            WorkItemPatch {
+                status: Some(initial_status.to_owned()),
+                pr_url: Some("https://github.com/test/repo/pull/42".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(
+            db.bounce_dispatch_failed_to_backlog(&chore.id, "no_eligible_host", "local quarantined")
+                .unwrap()
+        );
+        let WorkItem::Chore(after) = db.get_work_item(&chore.id).unwrap() else {
+            panic!("expected chore");
+        };
+        assert_eq!(after.status, TaskStatus::InReview, "must stay/move to in_review");
+        assert!(after.autostart, "autostart must not be cleared");
+        assert_eq!(after.dispatch_failed_reason.as_deref(), Some("no_eligible_host"));
+    }
+}
+
+#[test]
+fn work_start_on_bounced_todo_with_pr_restores_in_review_and_enqueues_review() {
+    let db = open_db().with_pr_state_checker(Arc::new(FakePrStateChecker::always(PrOpenState::Open)));
+    let product = product_with_repo(&db, Some("https://github.com/test/repo"));
+    let chore = db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(product)
+                .name("legacy bounced")
+                .build(),
+        )
+        .unwrap();
+    db.update_work_item(
+        &chore.id,
+        WorkItemPatch {
+            status: Some("todo".to_owned()),
+            pr_url: Some("https://github.com/test/repo/pull/99".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET autostart = 0, dispatch_failed_reason = 'no_eligible_host',
+                              dispatch_failed_error = 'local quarantined', dispatch_failed_at = '1000'
+             WHERE id = ?1",
+            [&chore.id],
+        )
+        .unwrap();
+
+    let execution = db
+        .request_execution_with_live_check(
+            RequestExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .explicit_start(true)
+                .build(),
+            |_| false,
+        )
+        .unwrap();
+    assert_eq!(execution.kind, ExecutionKind::PrReview);
+    assert_eq!(execution.status, ExecutionStatus::Ready);
+
+    let WorkItem::Chore(after) = db.get_work_item(&chore.id).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(after.status, TaskStatus::InReview);
+    assert!(after.dispatch_failed_reason.is_none());
+}
+
+#[test]
+fn record_pre_start_host_and_reconcile_clear_stale_dispatch_banners() {
+    let db = open_db();
+    let product = product_with_repo(&db, Some("https://github.com/test/repo"));
+
+    // 1. Getting past host selection clears dispatch_failed_reason immediately.
+    let chore1 = db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(product.clone())
+                .name("host selected")
+                .build(),
+        )
+        .unwrap();
+    db.bounce_dispatch_failed_to_backlog(&chore1.id, "no_eligible_host", "local quarantined")
+        .unwrap();
+    let exec1 = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(chore1.id.clone())
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    db.record_pre_start_host(&exec1.id, "local").unwrap();
+    let WorkItem::Chore(after1) = db.get_work_item(&chore1.id).unwrap() else {
+        panic!("expected chore");
+    };
+    assert!(after1.dispatch_failed_reason.is_none());
+
+    // 2. An enabled host alone does not prove eligibility or replace recovery.
+    let chore2 = db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(product)
+                .name("reconciled")
+                .build(),
+        )
+        .unwrap();
+    db.update_work_item(
+        &chore2.id,
+        WorkItemPatch {
+            status: Some("in_review".to_owned()),
+            pr_url: Some("https://github.com/test/repo/pull/100".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.bounce_dispatch_failed_to_backlog(&chore2.id, "no_eligible_host", "local quarantined")
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO hosts (id, pool_size, enabled, created_at) VALUES ('local', 1, 1, '1')",
+            [],
+        )
+        .unwrap();
+    let outcome = db.reconcile_stale_attention_signals().unwrap();
+    assert_eq!(outcome.dispatch_banners_cleared, 0);
+    let WorkItem::Chore(after2) = db.get_work_item(&chore2.id).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(after2.dispatch_failed_reason.as_deref(), Some("no_eligible_host"));
+}

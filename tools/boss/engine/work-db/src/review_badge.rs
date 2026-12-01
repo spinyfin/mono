@@ -600,6 +600,7 @@ fn current_head_gate_outcomes_sql() -> String {
 /// `dead_review_recovery_eligible_sql`, `pre_merge_batch_owns_review_recovery_sql`),
 /// so the projection and the scheduler cannot drift apart.
 fn review_due_sql() -> String {
+    let dispatch_failed = super::review_recovery_eligibility::dispatch_failed_review_due_sql("root.id");
     let needs_readmission = super::review_batches::pre_merge_review_needs_readmission_sql("root.id");
     let batch_owns = super::review_batches::pre_merge_batch_owns_review_recovery_sql("root.id");
     let none_started = super::review_batches::NO_BATCH_MEMBER_STARTED;
@@ -656,6 +657,7 @@ fn review_due_sql() -> String {
                      AND b.status NOT IN ('completed', 'failed'))
          OR {deferred_admission}
          OR {needs_readmission}
+         OR {dispatch_failed}
          OR EXISTS(SELECT 1 FROM pr_review_batches b
                    WHERE b.id = (SELECT latest.id FROM pr_review_batches latest
                                  WHERE latest.cycle_root_id = root.id AND latest.phase = 'pre_merge'

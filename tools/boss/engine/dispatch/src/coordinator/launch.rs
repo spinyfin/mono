@@ -769,6 +769,7 @@ impl ExecutionCoordinator {
 
         let has_worker = self.live_worker_predicate(live_states);
         let mut stale = None;
+        input.restore_review = self.work_db.board_launch_restores_review(&work_item_id)?;
         let prepared = match self.work_db.prepare_board_execution(input.clone(), |id| {
             let live = has_worker(id);
             if !live {

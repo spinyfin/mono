@@ -1,5 +1,5 @@
-//! The surfaces a permanent (non-retried) pre-start failure raises: attention
-//! item, bounce to Backlog, dispatch event and app broadcasts. Shared by the
+//! Surfaces for a permanent pre-start failure: attention item, durable
+//! recovery state, dispatch event and app broadcasts. Shared by the
 //! ordinary start-failure path and the driver-allocation refusal path so the
 //! two cannot drift.
 use super::*;
@@ -138,23 +138,46 @@ impl ExecutionCoordinator {
 
         self.notify_review_guide_pre_start_failure(&execution);
 
-        // Stop the silent claim → fail → release → re-queue loop
-        // (the "waiting for a slot" vs. "failing to start"
-        // ambiguity): bounce the work item to Backlog with
-        // `autostart` cleared and the failure reason/error stamped
-        // directly on the row so the kanban card renders it
-        // inline. Guarded on `status IN ('todo', 'active')`, so
-        // this is a no-op for review-phase dispatch kinds
-        // (`pr_review`, `ci_remediation`, `conflict_resolution`)
-        // whose work item sits in `in_review`/`blocked` — bouncing
-        // those would erase review context.
-        //
+        if execution.kind == ExecutionKind::PrReview
+            && let Err(batch_err) =
+                self.work_db
+                    .fail_review_batch_for_dispatch_failure(&execution.id, attention_kind, error_text)
+        {
+            tracing::warn!(
+                ?batch_err,
+                execution_id = %execution.id,
+                work_item_id = %execution.work_item_id,
+                "failed to mark review batch failed after permanent pre-start dispatch failure",
+            );
+        }
+
+        // Stamp the owning task for cooldown recovery. PR-bound primary
+        // items stay in Review; implementation failures move to Backlog.
         // A `progression` run is never the reason its item failed to
         // dispatch: it only reads the item, so its own start failure
         // must not move or stamp that item.
-        let bounced_result = if !positioning_refused && execution.kind.holds_cube_lease() {
+        let owner_id = if execution.kind == ExecutionKind::PrReviewGuide {
             self.work_db
-                .bounce_dispatch_failed_to_backlog(&execution.work_item_id, attention_kind, error_text)
+                .pr_review_guide_attempt_for_execution(&execution.id)
+                .and_then(|a| {
+                    a.map(|a| self.work_db.root_task_id_for_review_guide_series(&a.series_id))
+                        .transpose()
+                        .map(Option::flatten)
+                })
+        } else {
+            Ok(Some(execution.work_item_id.clone()))
+        };
+        let bounced_result = if !positioning_refused && execution.kind.holds_cube_lease() {
+            owner_id.and_then(|id| match id {
+                // A guide's failure stamps its owner but never moves it.
+                Some(id) if execution.kind == ExecutionKind::PrReviewGuide => self
+                    .work_db
+                    .stamp_dispatch_failed_preserving_status(&id, attention_kind, error_text),
+                Some(id) => self
+                    .work_db
+                    .bounce_dispatch_failed_to_backlog(&id, attention_kind, error_text),
+                None => Ok(false),
+            })
         } else {
             Ok(false)
         };
@@ -164,7 +187,7 @@ impl ExecutionCoordinator {
                     execution_id = %execution.id,
                     work_item_id = %execution.work_item_id,
                     reason = attention_kind,
-                    "bounced work item to backlog after permanent pre-start dispatch failure",
+                    "recorded work item recovery state after permanent pre-start dispatch failure",
                 );
                 true
             }
@@ -174,7 +197,7 @@ impl ExecutionCoordinator {
                     ?bounce_err,
                     execution_id = %execution.id,
                     work_item_id = %execution.work_item_id,
-                    "failed to bounce work item to backlog after permanent pre-start dispatch failure",
+                    "failed to record work item recovery state after permanent pre-start dispatch failure",
                 );
                 false
             }
@@ -188,7 +211,7 @@ impl ExecutionCoordinator {
                     .with_details(serde_json::json!({
                         "reason": attention_kind,
                         "pre_start_failure_count": execution.pre_start_failure_count,
-                        "bounced_to_backlog": bounced,
+                        "recovery_state_recorded": bounced,
                     })),
             )
             .await;

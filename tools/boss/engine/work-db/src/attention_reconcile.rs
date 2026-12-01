@@ -325,7 +325,7 @@ fn clear_stale_dispatch_failures(conn: &Connection) -> Result<usize> {
     if rows > 0 {
         tracing::info!(
             cleared = rows,
-            "attention reconcile: cleared stale dispatch-failure banners on work items that have since started a run",
+            "attention reconcile: cleared stale dispatch-failure banners on work items that have since started a run or recovered",
         );
     }
     Ok(rows)

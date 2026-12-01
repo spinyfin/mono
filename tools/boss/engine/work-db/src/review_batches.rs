@@ -129,32 +129,7 @@ pub const REVIEW_BATCH_STALE_SECS: u64 = 10 * 60;
 /// this.
 pub const MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS: i64 = 2;
 
-/// Whether a prior pre-merge batch at some target may be replaced by an
-/// automatically minted next generation at the same target: it is `failed`,
-/// it never produced a consolidated (non-`stale_head`) verdict, and it is
-/// under [`MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS`]. Whether individual
-/// leaves reported is irrelevant: a partial leaf report without a
-/// supervisor verdict leaves the head unsettled. A batch that `completed`
-/// is a terminal review decision and is never re-minted; a new generation
-/// for it requires an explicit review-start request. Shared with the SQL
-/// twin [`pre_merge_review_needs_readmission_sql`] so the deferred-admission
-/// candidate query and the in-transaction mint decision cannot disagree.
-fn failed_batch_is_automatically_remintable_in(conn: &rusqlite::Connection, batch: &ReviewBatch) -> Result<bool> {
-    if batch.phase != ReviewBatchPhase::PreMerge
-        || batch.status != ReviewBatchStatus::Failed
-        || batch.generation >= MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS
-    {
-        return Ok(false);
-    }
-    let settled: Option<()> = conn
-        .query_row(
-            "SELECT 1 FROM pr_review_verdicts WHERE batch_id = ?1 AND gate_outcome != ?2 LIMIT 1",
-            params![batch.id, super::review_verdicts::REVIEW_GATE_OUTCOME_STALE_HEAD],
-            |_| Ok(()),
-        )
-        .optional()?;
-    Ok(settled.is_none())
-}
+use super::review_recovery_eligibility::failed_batch_is_remintable_in;
 
 pub(crate) fn has_live_pre_merge_review_batch_in(conn: &Connection, cycle_root_id: &str) -> Result<bool> {
     let found: Option<()> = conn
@@ -207,8 +182,8 @@ pub(crate) fn pre_merge_batch_owns_review_recovery_sql(cycle_root_expr: &str) ->
 /// that nothing else will schedule:
 ///
 /// - it `failed` without a consolidated verdict and is under
-///   [`MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS`] (the Rust twin is
-///   [`failed_batch_is_automatically_remintable_in`]), so `enqueue` will
+///   [`MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS`] and its root carries no dispatch-failure stamp (the Rust twin is
+///   [`failed_batch_is_remintable_in`]), so `enqueue` will
 ///   mint the next generation at the same head — or a generation-1 batch at
 ///   the new head if it has since moved; or
 /// - it `completed` with a [`super::review_verdicts::REVIEW_GATE_OUTCOME_STALE_HEAD`]
@@ -234,6 +209,10 @@ pub(crate) fn pre_merge_review_needs_readmission_sql(cycle_root_expr: &str) -> S
                 (
                     newest.status = 'failed'
                     AND newest.generation < {cap}
+                    AND NOT EXISTS (
+                        SELECT 1 FROM tasks stamped
+                        WHERE stamped.id = {cycle_root_expr} AND stamped.dispatch_failed_reason IS NOT NULL
+                    )
                     AND NOT EXISTS (
                         SELECT 1 FROM pr_review_verdicts settled
                         WHERE settled.batch_id = newest.id AND settled.gate_outcome != '{stale_head}'
@@ -675,7 +654,7 @@ fn batch_executions_in_tx(tx: &rusqlite::Transaction<'_>, batch_id: &str) -> Res
 /// Look up a batch by its durable id, against any open connection or
 /// transaction. Shared by [`WorkDb::review_batch`] and
 /// [`try_advance_review_batch_quorum_in_tx`].
-fn review_batch_by_id_in(conn: &rusqlite::Connection, batch_id: &str) -> Result<Option<ReviewBatch>> {
+pub(super) fn review_batch_by_id_in(conn: &rusqlite::Connection, batch_id: &str) -> Result<Option<ReviewBatch>> {
     conn.query_row(
         "SELECT id, cycle_root_id, base_sha, classification_json, created_at,
                 phase, pr_number, pr_url, status, target_sha, updated_at,
@@ -1911,7 +1890,21 @@ impl WorkDb {
         repo_remote_url: &str,
         review_pool_size: usize,
     ) -> Result<ReviewBatchDispatch> {
-        self.dispatch_pre_merge_review_batch(input, Some(repo_remote_url), review_pool_size, false)
+        self.dispatch_pre_merge_review_batch(input, Some(repo_remote_url), review_pool_size, false, false)
+    }
+
+    /// Replace a pre-merge batch that failed before any reviewer started.
+    /// Admission is the automatic kind (focus holds and capacity defer it),
+    /// but the automatic generation budget does not apply: those failures say
+    /// nothing about the PR, and the dispatch-failure recovery sweep's churn
+    /// guard bounds the retries instead.
+    pub fn recover_pre_merge_review_batch_for_pool(
+        &self,
+        input: ReviewBatchCreateInput,
+        repo_remote_url: &str,
+        review_pool_size: usize,
+    ) -> Result<ReviewBatchDispatch> {
+        self.dispatch_pre_merge_review_batch(input, Some(repo_remote_url), review_pool_size, false, true)
     }
 
     /// An explicit review start can mint a new generation after a terminal
@@ -1922,7 +1915,7 @@ impl WorkDb {
         input: ReviewBatchCreateInput,
         review_pool_size: usize,
     ) -> Result<ReviewBatchDispatch> {
-        self.dispatch_pre_merge_review_batch(input, None, review_pool_size, true)
+        self.dispatch_pre_merge_review_batch(input, None, review_pool_size, true, false)
     }
 
     fn dispatch_pre_merge_review_batch(
@@ -1931,6 +1924,7 @@ impl WorkDb {
         repo_remote_url: Option<&str>,
         review_pool_size: usize,
         explicit: bool,
+        recovery: bool,
     ) -> Result<ReviewBatchDispatch> {
         if input.phase != ReviewBatchPhase::PreMerge {
             bail!("leaf reviewer dispatch only supports pre_merge batches");
@@ -1978,7 +1972,7 @@ impl WorkDb {
             let remint = if explicit {
                 matches!(batch.status, ReviewBatchStatus::Completed | ReviewBatchStatus::Failed)
             } else {
-                failed_batch_is_automatically_remintable_in(&tx, &batch)?
+                failed_batch_is_remintable_in(&tx, &batch, !recovery)?
             };
             if !remint {
                 let executions = batch_executions_in_tx(&tx, &batch.id)?;

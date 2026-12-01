@@ -604,6 +604,7 @@ mod remediation_state;
 mod resolve_repo_tests;
 mod review_batch_remint_tests;
 mod review_batches_tests;
+mod review_dispatch_failure_recovery_tests;
 mod review_guide_state_tests;
 mod review_verdicts_tests;
 mod revision_ai_review_tests;
