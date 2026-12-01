@@ -526,7 +526,7 @@ fn proposal_kinds_split_into_worker_only_shared_and_progression_verbs() {
             assert!(!progression && worker, "{kind} is a worker-only kind");
         }
     }
-    assert_eq!(ProposalKind::PROGRESSION_VERBS.len(), 8);
+    assert_eq!(ProposalKind::PROGRESSION_VERBS.len(), 9);
     for &kind in ProposalKind::PROGRESSION_VERBS {
         let denial = proposal_kind_decision(RpcTier::Worker, kind).denial().cloned().unwrap();
         assert_eq!(denial.verb, format!("SubmitProposal:{kind}"));

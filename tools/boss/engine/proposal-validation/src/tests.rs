@@ -89,6 +89,7 @@ fn valid_payload_for(kind: ProposalKind) -> Value {
         }),
         ProposalKind::RunDone => json!({"outcome": "delivered", "summary": "opened the PR"}),
         ProposalKind::Wait => json!({"reason": "bazel test still compiling", "duration_secs": 1800}),
+        ProposalKind::SupersedeRevision => json!({"revision":"task_revision", "reason":"Unstarted wait"}),
         ProposalKind::Revise => json!({"brief": "Fix the flaky retention fixture"}),
         ProposalKind::Precursor => {
             json!({"name": "Fix the retention fixture on main", "brief": "A stand-alone brief."})
@@ -792,6 +793,11 @@ fn wait_accepts_optional_waiting_on() {
 
 #[test]
 fn progression_verbs_report_missing_malformed_and_unknown_fields() {
+    let supersede = errs(
+        ProposalKind::SupersedeRevision,
+        json!({"revision":"task_revision", "reason":" "}),
+    );
+    assert!(supersede.iter().any(|e| e.field == "reason"));
     let revise = errs(ProposalKind::Revise, json!({"briefing": "x"}));
     assert!(
         revise

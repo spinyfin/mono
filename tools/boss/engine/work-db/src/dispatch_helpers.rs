@@ -1642,6 +1642,10 @@ pub fn reconcile_revision_execution(
                     .pr_url(parent_pr_url)
                     .build(),
             )?;
+            conn.execute(
+                "UPDATE work_executions SET created_via = 'engine:revision-reconcile' WHERE id = ?1",
+                [&created.id],
+            )?;
             // Per-item decision line for the reconcile create path — the
             // "reconciled product executions" summary only carries counts, so
             // without this a reconcile-minted revision execution has no
@@ -1742,7 +1746,14 @@ pub(crate) fn request_execution_in_tx_with_pr_checker<F: FnOnce(&str) -> bool>(
     let restore_review =
         input.explicit_start && super::dispatch_review_recovery::is_bounced_review_in(conn, &input.work_item_id)?;
     let work_item_id = input.work_item_id.clone();
+    let explicit_start = input.explicit_start;
     let execution = request_execution_in_tx_body(pending, conn, input, is_live, actor, false, pr_checker)?;
+    if explicit_start && actor != boss_protocol::LAST_STATUS_ACTOR_PROGRESSION {
+        conn.execute(
+            "UPDATE work_executions SET created_via = 'explicit-start' WHERE id = ?1",
+            [&execution.id],
+        )?;
+    }
     if restore_review && execution.kind == ExecutionKind::PrReview {
         super::dispatch_review_recovery::restore_review_in(conn, &work_item_id, actor)?;
     }

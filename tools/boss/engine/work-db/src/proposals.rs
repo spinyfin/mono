@@ -1466,6 +1466,7 @@ mod tests {
             ProposalKind::Wait => format!(r#"{{"reason":"wait {i}","duration_secs":60}}"#),
             // Applied by `submit_progression_verb`, which has its own tests.
             ProposalKind::Revise
+            | ProposalKind::SupersedeRevision
             | ProposalKind::Precursor
             | ProposalKind::Depend
             | ProposalKind::Undepend

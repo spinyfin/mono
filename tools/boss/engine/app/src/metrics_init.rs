@@ -247,6 +247,7 @@ mod tests {
                 "worker_proposals.submitted.review_verdict",
                 "worker_proposals.submitted.revise",
                 "worker_proposals.submitted.run_done",
+                "worker_proposals.submitted.supersede_revision",
                 "worker_proposals.submitted.unblock",
                 "worker_proposals.submitted.undepend",
                 "worker_proposals.submitted.wait",

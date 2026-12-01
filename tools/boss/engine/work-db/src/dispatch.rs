@@ -187,6 +187,10 @@ impl WorkDb {
                 true,
                 self.pr_state_checker.as_ref(),
             )?;
+            tx.execute(
+                "UPDATE work_executions SET created_via = 'explicit-start' WHERE id = ?1",
+                [&execution.id],
+            )?;
             let mut allocation_refusal = None;
             let claimed = if execution.status == ExecutionStatus::Ready {
                 match super::dispatch_claim::claim_execution_in_tx(tx, pending, &execution.id) {

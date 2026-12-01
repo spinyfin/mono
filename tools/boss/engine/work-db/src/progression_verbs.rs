@@ -45,6 +45,8 @@ use boss_protocol::{
 
 #[path = "progression_verb_effects.rs"]
 mod effects;
+#[path = "progression_supersede.rs"]
+mod supersede;
 pub(crate) use effects::{refuse_restart_holds, restart_item};
 #[cfg(test)]
 #[path = "progression_verbs_tests.rs"]
@@ -379,7 +381,7 @@ pub(crate) fn refuse_over_create_budget(conn: &Connection, item: &str) -> VerbRe
     let sql = format!(
         "SELECT ({used_sql}), ({max_sql}),
                 (SELECT COUNT(*) FROM progression_actions a
-                 WHERE a.work_item_id = t.id AND a.verb IN ('revise', 'precursor')
+                 WHERE a.work_item_id = t.id AND a.verb IN ('revise', 'precursor', 'supersede_revision')
                    AND CAST(a.created_at AS INTEGER) > CAST(strftime('%s','now') AS INTEGER) - ({window_sql}))
          FROM tasks t WHERE t.id = ?1"
     );
@@ -408,7 +410,7 @@ fn refuse_unverified_network_action(conn: &Connection, ctx: &VerbContext, kind: 
     use crate::progression_network::NetworkVerdict;
     if !matches!(
         kind,
-        ProposalKind::Precursor | ProposalKind::Revise | ProposalKind::Redispatch
+        ProposalKind::Precursor | ProposalKind::Revise | ProposalKind::SupersedeRevision | ProposalKind::Redispatch
     ) {
         return Ok(());
     }
@@ -502,6 +504,13 @@ fn apply_verb(
 ) -> VerbResult<Applied> {
     refuse_unverified_network_action(conn, ctx, kind)?;
     match kind {
+        ProposalKind::SupersedeRevision => supersede::apply(
+            conn,
+            pending,
+            ctx,
+            &payload::<boss_protocol::SupersedeRevisionProposalPayload>(kind, payload_json)?,
+            pr_checker,
+        ),
         ProposalKind::Revise => effects::revise(
             conn,
             pending,

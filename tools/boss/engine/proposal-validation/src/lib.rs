@@ -374,6 +374,15 @@ pub fn validate_payload(kind: ProposalKind, payload: &Value) -> Result<Validated
                 waiting_on,
             })
         }
+        ProposalKind::SupersedeRevision => {
+            let revision = reader.required_text("revision", MAX_LONG_FIELD_CHARS);
+            let reason = reader.required_text("reason", MAX_LONG_FIELD_CHARS);
+            reader.finish()?;
+            to_json(&boss_protocol::SupersedeRevisionProposalPayload {
+                revision: revision.unwrap_or_default(),
+                reason: reason.unwrap_or_default(),
+            })
+        }
         ProposalKind::Revise => {
             let brief = reader.required_text("brief", MAX_LONG_FIELD_CHARS);
             reader.finish()?;

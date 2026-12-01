@@ -103,6 +103,7 @@ pub fn proposal_kind_decision(tier: RpcTier, kind: ProposalKind) -> WorkerVerbDe
         },
         ProposalKind::FollowupTask | ProposalKind::RunDone => WorkerVerbDecision::Allow,
         ProposalKind::Revise
+        | ProposalKind::SupersedeRevision
         | ProposalKind::Precursor
         | ProposalKind::Depend
         | ProposalKind::Undepend

@@ -412,6 +412,10 @@ pub(crate) fn refuse_restart_holds(conn: &Connection, item: &Task, verb: Proposa
         }
         .into());
     }
+    refuse_owner_holds(conn, item, verb)
+}
+
+pub(super) fn refuse_owner_holds(conn: &Connection, item: &Task, verb: ProposalKind) -> VerbResult<()> {
     let question_open: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE work_item_id = ?1 AND status = 'open')",
         [&item.id],
@@ -529,7 +533,7 @@ pub(crate) fn restart_item(
     // The churn guard's window and the brief's redispatch allowance count by this
     // stamp; a reused row keeps its own provenance.
     conn.execute(
-        "UPDATE work_executions SET created_via = ?2 WHERE id = ?1 AND created_via IS NULL",
+        "UPDATE work_executions SET created_via = ?2 WHERE id = ?1 AND (created_via IS NULL OR created_via = 'engine:revision-reconcile')",
         params![execution.id, created_via],
     )?;
     stage_task_board_change(pending, conn, &item.id)?;

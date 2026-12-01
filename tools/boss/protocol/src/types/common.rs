@@ -449,6 +449,8 @@ pub const CREATED_VIA_BOOTHBY_PREFIX: &str = "boothby:";
 /// back-pointer; the create budget, the redispatch bound and the churn guard
 /// all count work by this stamp.
 pub const CREATED_VIA_PROGRESSION_PREFIX: &str = "progression:";
+/// Automatic rebase replacements use conflict writer ordering.
+pub const CREATED_VIA_PROGRESSION_REBASE_PREFIX: &str = "progression:rebase:";
 /// Prefix for the chore produced by graduating an idea to a chore
 /// (`FrontendRequest::GraduateIdea`): `idea-graduation:<ideas.id>`. The
 /// idea id is the back-pointer; graduating to a project has no equivalent
