@@ -30,9 +30,14 @@ pub(crate) fn operator_question_lines(record: &OperatorQuestionRecord) -> Vec<St
         lines.push("  Proposed brief:".into());
         lines.extend(brief.lines().map(|line| format!("    {line}")));
         if let Some(spec) = q.answer_type.file_count_bypass() {
-            let declining = q.answer_type.option_labels().map_or("No", |labels| labels.no.as_str());
+            let suffix = q
+                .answer_type
+                .option_labels()
+                .map_or("The engine applies this split.".to_owned(), |labels| {
+                    format!("{} authorizes a file-count exception for this PR only.", labels.no)
+                });
             lines.push(format!(
-                "  File-count split: {} files, limit {}. {declining} authorizes a file-count exception for this PR only.",
+                "  File-count split: {} files, limit {}. {suffix}",
                 spec.files, spec.limit
             ));
         }
@@ -162,7 +167,8 @@ mod tests {
         let old =
             operator_question_lines(&record(split(None), Some(OperatorAnswer::YesNo { value: false }))).join("\n");
         assert!(!old.contains("Options:"), "{old}");
-        assert!(old.contains("No authorizes a file-count exception"), "{old}");
+        assert!(old.contains("The engine applies this split."), "{old}");
+        assert!(!old.contains("Bypass limit"), "{old}");
         assert!(old.contains("Answer: No; by: human"), "{old}");
         let yes_no = operator_question_lines(&record(OperatorAnswerType::YesNo, None)).join("\n");
         assert!(!yes_no.contains("Options:"), "{yes_no}");

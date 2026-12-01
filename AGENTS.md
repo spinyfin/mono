@@ -58,9 +58,9 @@ When a CI check or repository check (checkleft, file-size, lint, test) is failin
 
 Required behavior: fix the real problem — split the oversized file, fix the lint/compile error, fix the test failure, resolve the root cause. If a check genuinely SHOULD be relaxed (a legitimately needed exclusion or threshold change), that is a human decision — STOP and surface it for operator approval with full justification. Do not decide this autonomously.
 
-### `change/file-count` failures: split vs keep in one PR
+### `change/file-count` failures: split automatically
 
-Do not bypass the 30-file `change/file-count` limit in `CHECKS.yaml` on your own. Estimate the footprint early; if the change will exceed 30 files, stop adding scope and follow the split-vs-bypass proposal protocol in [`tools/boss/docs/change-file-count-protocol.md`](tools/boss/docs/change-file-count-protocol.md).
+Do not bypass the 30-file `change/file-count` limit in `CHECKS.yaml` on your own. Estimate the footprint early; if the change will exceed 30 files, stop adding scope and follow the split protocol in [`tools/boss/docs/change-file-count-protocol.md`](tools/boss/docs/change-file-count-protocol.md). The engine creates the first PR as a prerequisite; it does not offer a file-count bypass.
 
 ## Builder pattern convention
 

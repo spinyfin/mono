@@ -1261,10 +1261,20 @@ fn apply_run_done(
     supersede_prior_run_done_declarations(tx, execution_id, proposal_id)?;
     super::queue_ci_evidence::record_delivery(tx, execution_id, &payload)?;
     if let Some(question) = &stored_question {
-        let question_id =
-            super::pr_flow::insert_question_with_liveness(tx, execution_id, proposal_id, question, question_worker)?;
-        if let Some(question_id) = question_id.as_deref() {
-            super::finding_confirmation::link_question(tx, execution_id, question_id, question)?;
+        // An over-limit split is applied after this execution is terminal
+        // (`record_worker_failure_or_question`). Storing an open question
+        // would offer a file-count bypass, which is not a real choice.
+        if question.answer_type.over_limit_split().is_none() {
+            let question_id = super::pr_flow::insert_question_with_liveness(
+                tx,
+                execution_id,
+                proposal_id,
+                question,
+                question_worker,
+            )?;
+            if let Some(question_id) = question_id.as_deref() {
+                super::finding_confirmation::link_question(tx, execution_id, question_id, question)?;
+            }
         }
     } else if payload.outcome == boss_protocol::RunDoneOutcome::Blocked
         && !preserve_mismatch_question

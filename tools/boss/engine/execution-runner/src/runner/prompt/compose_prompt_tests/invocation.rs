@@ -253,8 +253,8 @@ fn run_done_seam_on_worker_signal_seam_off_teaches_summary_not_blocked_verb() {
     assert!(prompt.contains("The description must stand alone"));
     assert!(prompt.contains("remains only the non-blocking path for nice-to-have work later"));
     assert!(
-        prompt.contains("ask the split-vs-bypass question — both answers act"),
-        "file-count guidance must be a two-path question:\n{prompt}",
+        prompt.contains("it does not offer a file-count bypass"),
+        "file-count guidance must auto-split without offering a bypass:\n{prompt}",
     );
     assert!(
         prompt.contains("projected upper-bound file count of the single-PR change"),
@@ -266,16 +266,15 @@ fn run_done_seam_on_worker_signal_seam_off_teaches_summary_not_blocked_verb() {
     );
     assert!(
         prompt.contains("--file-count <n> --file-count-limit <limit>"),
-        "file-count guidance must teach the split-vs-bypass flags:\n{prompt}",
+        "file-count guidance must teach the over-limit split flags:\n{prompt}",
     );
     assert!(
-        prompt.contains("two buttons named for the actions, Split and Bypass limit")
-            && prompt.contains("`Split:` and `Bypass limit:` sections instead of `Yes:` and `No:`")
-            && prompt.contains("question answered Bypass limit by the repo owner on <date>"),
-        "file-count guidance must name the options, not Yes/No:\n{prompt}",
+        !prompt.contains("two buttons named for the actions, Split and Bypass limit")
+            && !prompt.contains("`Split:` and `Bypass limit:` sections instead of `Yes:` and `No:`"),
+        "file-count guidance must not offer Bypass limit as an answer:\n{prompt}",
     );
     assert!(
-        prompt.contains("Never apply that bypass without the recorded authorization"),
+        prompt.contains("Never apply a file-count bypass without the recorded authorization"),
         "file-count guidance must forbid applying the bypass without approval:\n{prompt}",
     );
     assert!(

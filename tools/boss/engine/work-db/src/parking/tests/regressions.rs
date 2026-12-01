@@ -195,6 +195,8 @@ fn approval_links_parked_prerequisite_without_minting() {
             proposed: ("prerequisite", "Fix prerequisite"),
             answered_at: chrono::DateTime::from_timestamp(1, 0).unwrap(),
             now: "1",
+            origin: crate::prerequisite_question::SplitOrigin::OwnerApproved,
+            park: true,
         },
         crate::task_status_audit::WriteAttribution {
             actor: boss_protocol::LAST_STATUS_ACTOR_HUMAN,

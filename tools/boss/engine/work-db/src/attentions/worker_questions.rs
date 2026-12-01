@@ -316,6 +316,8 @@ pub(super) fn apply_typed_answer_in_tx(
                             proposed: (name, brief),
                             answered_at,
                             now: &now,
+                            origin: super::super::prerequisite_question::SplitOrigin::OwnerApproved,
+                            park: true,
                         },
                         attribution,
                     )?;

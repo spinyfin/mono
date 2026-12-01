@@ -811,37 +811,57 @@ impl WorkDb {
         // a task does. The question card is what makes the decision answerable,
         // so folding the question into a `worker_failed` detail would leave
         // the row looking failed when it is waiting on a human.
-        let mut question_attention = None;
-        let fallback_question = if let Some(question) = question {
-            let has_open_question = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE execution_id = ?1 AND status = 'open')",
-                [execution_id],
-                |row| row.get::<_, bool>(0),
-            )?;
-            (!has_open_question).then_some(question)
-        } else {
-            None
-        };
-        if let (Some(task), Some(question)) = (
+        let mut pending = PendingEvents::new();
+        let auto_split = question.filter(|q| q.answer_type.over_limit_split().is_some());
+        let auto_applied = if let (Some(question), Some(task)) = (
+            auto_split,
             query_task(&tx, &work_item_id)?.filter(|task| task.deleted_at.is_none()),
-            fallback_question,
         ) {
-            question_attention = Some(super::attentions::worker_questions::create_in_tx(
+            super::prerequisite_question::auto_apply_over_limit_split_in_tx(
+                &mut pending,
                 &tx,
                 &task,
                 execution_id,
                 question,
-            )?);
-        } else if raised_confirmation_question.is_none() {
-            park_task_for_worker_failure_basis(&tx, &work_item_id, trimmed, basis, &now, question)?;
-        }
+                &now,
+            )?
+            .is_some()
+        } else {
+            false
+        };
+        let mut question_attention = None;
+        if !auto_applied {
+            let fallback_question = if let Some(question) = question {
+                let has_open_question = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE execution_id = ?1 AND status = 'open')",
+                    [execution_id],
+                    |row| row.get::<_, bool>(0),
+                )?;
+                (!has_open_question).then_some(question)
+            } else {
+                None
+            };
+            if let (Some(task), Some(question)) = (
+                query_task(&tx, &work_item_id)?.filter(|task| task.deleted_at.is_none()),
+                fallback_question,
+            ) {
+                question_attention = Some(super::attentions::worker_questions::create_in_tx(
+                    &tx,
+                    &task,
+                    execution_id,
+                    question,
+                )?);
+            } else if raised_confirmation_question.is_none() {
+                park_task_for_worker_failure_basis(&tx, &work_item_id, trimmed, basis, &now, question)?;
+            }
 
-        if question.is_some()
-            && !query_task(&tx, &work_item_id)?.is_some_and(|task| {
-                task.deleted_at.is_none() && task.blocked_reason.as_deref() == Some("awaiting_operator_answer")
-            })
-        {
-            super::pr_flow::withdraw_questions(&tx, &work_item_id, "task_not_parkable")?;
+            if question.is_some()
+                && !query_task(&tx, &work_item_id)?.is_some_and(|task| {
+                    task.deleted_at.is_none() && task.blocked_reason.as_deref() == Some("awaiting_operator_answer")
+                })
+            {
+                super::pr_flow::withdraw_questions(&tx, &work_item_id, "task_not_parkable")?;
+            }
         }
 
         // Preserve the attributable failure in the latest run history.
@@ -862,7 +882,6 @@ impl WorkDb {
 
         let task = query_task(&tx, &work_item_id)?;
         let updated_execution = query_execution(&tx, execution_id).require("execution", execution_id)?;
-        let mut pending = PendingEvents::new();
         stage_execution_terminal(&mut pending, &tx, execution_id, &work_item_id)?;
         // A same-chain later revision may already be `blocked: dependency`
         // on this row. Once the writer is a dead halt with no live
@@ -2746,6 +2765,8 @@ impl WorkDb {
                         proposed: (name, brief),
                         answered_at,
                         now: &now,
+                        origin: super::prerequisite_question::SplitOrigin::OwnerApproved,
+                        park: true,
                     },
                     crate::task_status_audit::WriteAttribution { actor, provenance },
                 )?;

@@ -27,13 +27,13 @@ pub(super) fn validate(raw: &str) -> Result<String, String> {
 }
 
 /// The explanation shape a question requires.
-pub(super) enum Shape<'a> {
+pub(super) enum Shape {
     /// `Yes:` / `No:` sections, for a genuine Yes/No question.
     YesNo,
-    /// No option sections: the buttons are the options.
+    /// No option sections: the buttons are the options. Over-limit splits
+    /// use this shape: the engine applies the split, so there is no Bypass
+    /// option to explain.
     MultipleChoice,
-    /// A section named for each of the two options, replacing `Yes:` / `No:`.
-    Labelled(&'a AnswerOptionLabels),
 }
 
 fn labelled_headings(labels: &AnswerOptionLabels) -> Vec<String> {
@@ -44,19 +44,9 @@ fn labelled_headings(labels: &AnswerOptionLabels) -> Vec<String> {
 }
 
 /// The explanation shape required by the question's answer type.
-pub(super) fn validate_for(raw: &str, shape: Shape<'_>) -> Result<String, String> {
+pub(super) fn validate_for(raw: &str, shape: Shape) -> Result<String, String> {
     match shape {
         Shape::MultipleChoice => check(raw, &CHOICE_HEADINGS).map_err(|()| EXPECTED_CHOICE.into()),
-        Shape::Labelled(labels) => {
-            let text = check(raw, &labelled_headings(labels)).map_err(|()| EXPECTED_SPLIT.to_owned())?;
-            // The decline option must be a second real path, as No must be.
-            let (_, no_heading) = labels.headings();
-            let section = boss_protocol::explanation_section(&text, &no_heading).unwrap_or_default();
-            if remain_blocked_language(&section.to_ascii_lowercase()) {
-                return Err(REMAIN_BLOCKED.replace("--explanation No:", &format!("--explanation {no_heading}")));
-            }
-            Ok(text)
-        }
         Shape::YesNo => {
             let text = check(raw, &HEADINGS).map_err(|()| EXPECTED.to_owned())?;
             if no_section_names_remain_blocked(&text) {
@@ -166,83 +156,170 @@ pub(super) mod tests {
     pub(crate) const VALID_SPLIT: &str = "Context:\nThe change is too big for one PR.\nSplit:\nLand the first capability as its own PR, then finish the rest.\nBypass limit:\nKeep one PR with a one-time exception.\nRecommendation:\nI recommend Bypass limit because the change is one unit.";
 
     #[test]
-    fn split_questions_use_their_option_names_not_yes_no() {
-        let labels = AnswerOptionLabels::split_or_bypass();
-        assert_eq!(
-            validate_for(VALID_SPLIT, Shape::Labelled(&labels)).unwrap(),
-            VALID_SPLIT
-        );
+    fn leftover_split_explanations_are_accepted_at_clap_time() {
         assert!(
             validate(VALID_SPLIT).is_ok(),
-            "the clap-time check accepts the split shape"
+            "a leftover Split/Bypass explanation still parses"
         );
         let with_details = format!("{VALID_SPLIT}\nDetails:\nEvidence\nYes:\nverbatim");
-        assert!(validate_for(&with_details, Shape::Labelled(&labels)).is_ok());
+        assert!(validate(&with_details).is_ok());
+        assert!(validate_for(VALID_SPLIT, Shape::YesNo).is_err());
+        assert!(
+            validate_for(VALID_SPLIT, Shape::MultipleChoice).is_ok(),
+            "Split/Bypass lines are leftover content under Context"
+        );
         for text in [
-            VALID.to_owned(),
-            VALID_CHOICE.to_owned(),
             VALID_SPLIT.replace("Split:", "Yes:"),
             VALID_SPLIT.replace("Bypass limit:\nKeep one PR with a one-time exception.\n", ""),
             VALID_SPLIT.replace("Land the first capability as its own PR, then finish the rest.", ""),
             format!("{VALID_SPLIT}\nDetails:\n "),
             VALID_SPLIT.replace("Context:", "Preamble\nContext:"),
         ] {
-            let error = validate_for(&text, Shape::Labelled(&labels)).unwrap_err();
+            let error = validate(&text).unwrap_err();
             assert!(
                 error.contains("Split:") && error.contains("Bypass limit:"),
                 "{text}: {error}"
             );
         }
-        // The other shapes still refuse the split headings.
-        assert!(validate_for(VALID_SPLIT, Shape::YesNo).is_err());
-        // Declining must still be a real second path.
-        let blocked = VALID_SPLIT.replace("Keep one PR with a one-time exception.", "The work stays blocked.");
-        let error = validate_for(&blocked, Shape::Labelled(&labels)).unwrap_err();
-        assert!(
-            error.contains("--explanation Bypass limit:") && error.contains("remain blocked"),
-            "{error}"
-        );
     }
 
     pub(crate) const VALID_CHOICE: &str =
         "Context:\nThe rollout needs a strategy.\nRecommendation:\nGradual, to limit risk.";
 
     #[test]
-    fn clap_reports_split_headings_for_empty_split_sections() {
-        for text in [
-            VALID_SPLIT.replace("Land the first capability as its own PR, then finish the rest.", ""),
-            VALID_SPLIT.replace("Keep one PR with a one-time exception.", ""),
+    fn file_count_flags_mark_an_over_limit_split() {
+        let base = [
+            "boss",
+            "propose",
+            "done",
+            "--outcome",
+            "blocked",
+            "--summary",
+            "The change is over the file-count limit",
+            "--answer-type",
+            "create-prerequisite-task",
+            "--explanation",
+            VALID_CHOICE,
+            "--prerequisite-name",
+            "Extract the first PR",
+            "--prerequisite-brief",
+            "Land the first capability as its own PR.",
+        ];
+        assert!(Cli::try_parse_from(base.iter().copied().chain(["--file-count", "48"])).is_err());
+        let flags = ["--file-count", "48", "--file-count-limit", "30"];
+        let crate::Commands::Propose(args) = Cli::try_parse_from(base.iter().copied().chain(flags)).unwrap().command
+        else {
+            panic!("expected propose")
+        };
+        let (_, payload, _) = super::super::payload_for(args.command.unwrap()).unwrap();
+        let answer_type = &payload["question"]["answer_type"];
+        assert_eq!(answer_type["kind"], "create_prerequisite_task");
+        assert_eq!(answer_type["file_count_bypass"]["files"], 48);
+        assert_eq!(answer_type["file_count_bypass"]["limit"], 30);
+        assert_eq!(
+            payload["question"]["text"],
+            "Split this 48-file change (limit 30) by landing 'Extract the first PR' first."
+        );
+        assert!(
+            answer_type.get("option_labels").is_none(),
+            "an over-limit split must not offer a bypass option: {answer_type}"
+        );
+        assert!(
+            !payload.to_string().contains("Bypass limit"),
+            "an over-limit split must not emit Bypass limit: {payload}"
+        );
+        let explained_as = |text: &'static str| -> Vec<&'static str> {
+            base.iter()
+                .map(|arg| if *arg == VALID_CHOICE { text } else { *arg })
+                .collect()
+        };
+        let crate::Commands::Propose(args) = Cli::try_parse_from(explained_as(VALID).into_iter().chain(flags))
+            .unwrap()
+            .command
+        else {
+            panic!("expected propose")
+        };
+        let error = super::super::payload_for(args.command.unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("multiple-choice") && error.contains("Recommendation:"),
+            "{error}"
+        );
+        let crate::Commands::Propose(args) = Cli::try_parse_from(explained_as(VALID)).unwrap().command else {
+            panic!("expected propose")
+        };
+        let (_, ordinary, _) = super::super::payload_for(args.command.unwrap()).unwrap();
+        assert!(ordinary["question"]["answer_type"].get("option_labels").is_none());
+        for bad in [
+            ["--file-count", "30", "--file-count-limit", "30"],
+            ["--file-count", "0", "--file-count-limit", "30"],
+            ["--file-count", "48", "--file-count-limit", "0"],
         ] {
-            let cli = Cli::try_parse_from([
-                "boss",
-                "propose",
-                "done",
-                "--outcome",
-                "blocked",
-                "--summary",
-                "Split needed",
-                "--answer-type",
-                "create-prerequisite-task",
-                "--prerequisite-name",
-                "First capability",
-                "--prerequisite-brief",
-                "Land the first capability",
-                "--file-count",
-                "48",
-                "--file-count-limit",
-                "30",
-                "--explanation",
-                &text,
-            ])
-            .unwrap();
-            let crate::Commands::Propose(args) = cli.command else {
+            let crate::Commands::Propose(args) = Cli::try_parse_from(base.iter().copied().chain(bad)).unwrap().command
+            else {
                 panic!("expected propose")
             };
-            let error = super::super::payload_for(args.command.unwrap())
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains(EXPECTED_SPLIT), "{error}");
+            assert!(super::super::payload_for(args.command.unwrap()).is_err(), "{bad:?}");
         }
+        let crate::Commands::Propose(args) = Cli::try_parse_from([
+            "boss",
+            "propose",
+            "done",
+            "--outcome",
+            "blocked",
+            "--summary",
+            "s",
+            "--question",
+            "Approve?",
+            "--answer-type",
+            "yes-no",
+            "--explanation",
+            VALID,
+            "--file-count",
+            "48",
+            "--file-count-limit",
+            "30",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected propose")
+        };
+        assert!(super::super::payload_for(args.command.unwrap()).is_err());
+    }
+
+    #[test]
+    fn clap_reports_choice_headings_for_a_file_count_split() {
+        let cli = Cli::try_parse_from([
+            "boss",
+            "propose",
+            "done",
+            "--outcome",
+            "blocked",
+            "--summary",
+            "Split needed",
+            "--answer-type",
+            "create-prerequisite-task",
+            "--prerequisite-name",
+            "First capability",
+            "--prerequisite-brief",
+            "Land the first capability",
+            "--file-count",
+            "48",
+            "--file-count-limit",
+            "30",
+            "--explanation",
+            VALID,
+        ])
+        .unwrap();
+        let crate::Commands::Propose(args) = cli.command else {
+            panic!("expected propose")
+        };
+        let error = super::super::payload_for(args.command.unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(EXPECTED_CHOICE), "{error}");
     }
 
     #[test]

@@ -1140,13 +1140,15 @@ pub struct OperatorQuestionSubject {
     pub work_item_name: Option<String>,
 }
 
-/// Counts that turn a `create_prerequisite_task` question into split-vs-bypass.
+/// Counts that mark a `create_prerequisite_task` proposal as an over-limit
+/// split: the change is larger than the repository `change/file-count`
+/// `max_files` limit, and `name` / `brief` are the first PR of a split along
+/// a capability boundary.
 ///
-/// The affirmative answer (`Split`) still creates `name`. The other
-/// (`Bypass limit`) authorizes a `change/file-count` exception for
-/// this PR only, and redispatches so the next worker
-/// finishes in one PR. Absent on ordinary prerequisite questions, whose No
-/// records the declined path and redispatches with no authorization.
+/// The engine creates that prerequisite and parks this task behind it. It
+/// does not ask the owner, and it does not offer a file-count bypass.
+/// A bypass happens only when the owner explicitly asks for one. Absent on
+/// ordinary prerequisite questions, which still ask Yes/No.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FileCountBypassSpec {
@@ -1161,7 +1163,7 @@ pub struct FileCountBypassSpec {
 
 impl FileCountBypassSpec {
     /// `files` and `limit` must both be at least 1, and `files` must exceed
-    /// `limit` — otherwise there is no over-limit change to split or keep.
+    /// `limit` — otherwise there is no over-limit change to split.
     pub fn validate(self) -> Result<(), String> {
         if self.files == 0 {
             return Err("file count must be at least 1".into());
@@ -1171,7 +1173,7 @@ impl FileCountBypassSpec {
         }
         if self.files <= self.limit {
             return Err(format!(
-                "file count ({}) must exceed the limit ({}) to ask a split-or-bypass question",
+                "file count ({}) must exceed the limit ({}) to split an over-limit change",
                 self.files, self.limit
             ));
         }
@@ -1190,8 +1192,10 @@ pub enum OperatorAnswerType {
     /// behind it. The "why this task cannot unblock without it" line is the
     /// question's `explanation`.
     ///
-    /// When `file_count_bypass` is set, No authorizes a file-count exception
-    /// for this PR instead of taking the ordinary declined path.
+    /// When `file_count_bypass` is set, this is an over-limit split: the
+    /// engine creates `name` and parks this task behind it, without asking.
+    /// Questions stored before that auto-apply still treat No as a scoped
+    /// file-count exception for this PR.
     ///
     /// `existing_id` / `existing_pr` are optional explicit references. When the engine
     /// resolves either to an open task that already owns the work, it
@@ -1661,17 +1665,17 @@ impl OperatorAnswerType {
         }
     }
 
-    /// The question wording for a split-vs-file-count-bypass proposal. States
-    /// the projected upper-bound file count, the repository limit, and the
-    /// first PR's name, and names both paths as the buttons do.
+    /// Wording for an over-limit split: the projected file count, the
+    /// repository limit, and the first PR's name. The engine applies this
+    /// split; it is not shown as a question.
     pub fn file_count_split_question_text(name: &str, spec: FileCountBypassSpec) -> String {
         format!(
-            "Split this {}-file change (limit {}) by landing '{name}' first, or bypass the limit and keep it in one PR?",
+            "Split this {}-file change (limit {}) by landing '{name}' first.",
             spec.files, spec.limit
         )
     }
 
-    /// The recorded file-count approval spec on a split-vs-bypass prerequisite question.
+    /// The recorded over-limit split spec on a `create_prerequisite_task` proposal.
     pub fn file_count_bypass(&self) -> Option<FileCountBypassSpec> {
         match self {
             Self::CreatePrerequisiteTask { file_count_bypass, .. } => *file_count_bypass,
@@ -1679,6 +1683,20 @@ impl OperatorAnswerType {
             | Self::LinkPrerequisiteTask { .. }
             | Self::MultipleChoice { .. }
             | Self::PerItemChoice { .. } => None,
+        }
+    }
+
+    /// A concrete over-limit split: `name` and `brief` for the first PR, and
+    /// the projected file count against the repository limit.
+    pub fn over_limit_split(&self) -> Option<(&str, &str, FileCountBypassSpec)> {
+        match self {
+            Self::CreatePrerequisiteTask {
+                name,
+                brief,
+                file_count_bypass: Some(spec),
+                ..
+            } if !name.trim().is_empty() && !brief.trim().is_empty() => Some((name, brief, *spec)),
+            _ => None,
         }
     }
 }
@@ -1930,6 +1948,8 @@ mod tests {
             Some(super::FileCountBypassSpec { files: 48, limit: 30 })
         );
         assert_eq!(prerequisite.file_count_bypass(), None);
+        assert!(split.over_limit_split().is_some());
+        assert!(prerequisite.over_limit_split().is_none());
         assert!(
             serde_json::from_value::<OperatorAnswerType>(
                 serde_json::json!({"kind": "create_prerequisite_task", "name": "x"})
@@ -1978,7 +1998,7 @@ mod tests {
                 "Extract the first PR",
                 super::FileCountBypassSpec { files: 48, limit: 30 }
             ),
-            "Split this 48-file change (limit 30) by landing 'Extract the first PR' first, or bypass the limit and keep it in one PR?"
+            "Split this 48-file change (limit 30) by landing 'Extract the first PR' first."
         );
         let old: super::RunDoneProposalPayload =
             serde_json::from_str(r#"{"outcome":"blocked","summary":"Waiting"}"#).unwrap();

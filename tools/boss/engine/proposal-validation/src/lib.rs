@@ -911,14 +911,15 @@ impl<'a> PayloadReader<'a> {
                 self.error("question.answer_type.file_count_bypass", message);
             }
             // The engine owns the wording so the card always reads the same;
-            // whatever the worker sent as `text` is replaced.
+            // whatever the worker sent as `text` is replaced. An over-limit
+            // split is applied by the engine; it is not a two-path question.
             question.text = match file_count_bypass {
                 Some(spec) => boss_protocol::OperatorAnswerType::file_count_split_question_text(&name, spec),
                 None => boss_protocol::OperatorAnswerType::prerequisite_question_text(&name),
             };
-            // The engine also owns the option names: a split-vs-bypass question
-            // names its two actions, an ordinary prerequisite stays Yes/No, and
-            // whatever labels the worker sent are replaced.
+            // The engine also owns the option names: an ordinary prerequisite
+            // stays Yes/No, an over-limit split has none (it is not asked),
+            // and whatever labels the worker sent are replaced.
             let existing_id = existing_id.and_then(|value| {
                 self.text_from(
                     "question.answer_type.existing_id",
@@ -936,14 +937,14 @@ impl<'a> PayloadReader<'a> {
             if file_count_bypass.is_some() && (existing_id.is_some() || existing_pr.is_some()) {
                 self.error(
                     "question.answer_type.existing_pr",
-                    "a split-vs-bypass question cannot also name existing work to wait for",
+                    "an over-limit split cannot also name existing work to wait for",
                 );
             }
             question.answer_type = boss_protocol::OperatorAnswerType::CreatePrerequisiteTask {
                 name,
                 brief,
                 file_count_bypass,
-                option_labels: file_count_bypass.map(|_| boss_protocol::AnswerOptionLabels::split_or_bypass()),
+                option_labels: None,
                 existing_id,
                 existing_pr,
             };
@@ -1519,7 +1520,7 @@ mod operator_question_tests {
         let question = parsed.question.unwrap();
         assert_eq!(
             question.text,
-            "Split this 48-file change (limit 30) by landing 'Extract the first capability' first, or bypass the limit and keep it in one PR?"
+            "Split this 48-file change (limit 30) by landing 'Extract the first capability' first."
         );
         assert_eq!(
             question.answer_type,
@@ -1527,18 +1528,27 @@ mod operator_question_tests {
                 name: "Extract the first capability".into(),
                 brief: "Land the first PR.".into(),
                 file_count_bypass: Some(boss_protocol::FileCountBypassSpec { files: 48, limit: 30 }),
-                option_labels: Some(boss_protocol::AnswerOptionLabels::split_or_bypass()),
+                option_labels: None,
                 existing_id: None,
                 existing_pr: None,
             }
         );
-        // The engine owns the option names: labels a worker sends are replaced,
-        // and an ordinary prerequisite question never gains any.
+        assert!(
+            question.answer_type.over_limit_split().is_some(),
+            "an over-limit split must be recognizable without asking"
+        );
+        assert!(
+            !canonical.canonical_json.contains("Bypass limit"),
+            "an over-limit split must not offer a file-count bypass: {}",
+            canonical.canonical_json
+        );
+        // Labels a worker sends on an over-limit split are dropped; an ordinary
+        // prerequisite question never gains any.
         let mut spoofed = payload.clone();
-        spoofed["question"]["answer_type"]["option_labels"] = json!({"yes": "Approve", "no": "Reject"});
+        spoofed["question"]["answer_type"]["option_labels"] = json!({"yes": "Split", "no": "Bypass limit"});
         let canonical = validate_payload(ProposalKind::RunDone, &spoofed).unwrap();
-        assert!(canonical.canonical_json.contains("\"Bypass limit\""));
-        assert!(!canonical.canonical_json.contains("Approve"));
+        assert!(!canonical.canonical_json.contains("Bypass limit"));
+        assert!(!canonical.canonical_json.contains("option_labels"));
         let mut ordinary = prerequisite_payload();
         ordinary["question"]["answer_type"]["option_labels"] = json!({"yes": "Approve", "no": "Reject"});
         let canonical = validate_payload(ProposalKind::RunDone, &ordinary).unwrap();

@@ -625,7 +625,8 @@ pub(crate) struct RunDoneArgs {
     /// lands first: also pass `--prerequisite-name` and `--prerequisite-brief`,
     /// and explain the dependency and both answers in `--explanation`. For an
     /// over-limit file-count change, also pass `--file-count` and
-    /// `--file-count-limit` so No authorizes a file-count exception for this PR.
+    /// `--file-count-limit`: the engine creates the first PR and waits, and
+    /// does not ask whether to bypass the limit.
     /// `link-prerequisite-task` when that work already belongs to an existing
     /// open task: pass `--prerequisite-id` and/or `--prerequisite-pr` (a GitHub
     /// URL, `owner/repo#n`, or PR number). The engine resolves the task from
@@ -727,11 +728,12 @@ pub(crate) struct RunDoneArgs {
     prerequisite_brief: Option<String>,
 
     /// Projected upper-bound non-deleted file count of the single-PR change.
-    /// With `--file-count-limit`, this is a split-vs-bypass question: Yes
-    /// creates the prerequisite; No authorizes a `change/file-count` exception
-    /// for this PR only. Checkleft does not enforce the approved count: before
-    /// pushing, compare the non-deleted count from `jj diff --stat` against
-    /// the PR base with this bound, and ask again if it is over.
+    /// With `--file-count-limit`, this is an over-limit split: the engine
+    /// creates the named prerequisite and waits. It does not ask the owner,
+    /// and it does not offer a file-count bypass. Checkleft does not enforce
+    /// the approved count: before pushing, compare the non-deleted count from
+    /// `jj diff --stat` against the PR base with this bound, and report a new
+    /// split if it is over.
     #[arg(long, requires_all = ["answer_type", "file_count_limit"])]
     file_count: Option<u32>,
 
@@ -1242,16 +1244,15 @@ fn operator_question_from_flags(args: &RunDoneArgs) -> Result<Option<boss_protoc
         (Some(files), Some(limit)) => Some(boss_protocol::FileCountBypassSpec { files, limit }),
         _ => None,
     };
-    // A split-vs-bypass question names its two actions, so its explanation
-    // sections and the card's buttons say Split / Bypass limit, not Yes / No.
-    let option_labels = (answer_type == Some("create-prerequisite-task") && file_count_bypass.is_some())
-        .then(boss_protocol::AnswerOptionLabels::split_or_bypass);
+    // An over-limit split is applied, not asked, so its explanation has no
+    // option sections (same shape as multiple-choice). Ordinary
+    // create-prerequisite-task stays Yes/No.
     let explanation = match answer_type {
         None => explanation.unwrap_or_default(),
         Some(kind) => {
-            let shape = match (kind, &option_labels) {
-                ("multiple-choice", _) => explanation::Shape::MultipleChoice,
-                (_, Some(labels)) => explanation::Shape::Labelled(labels),
+            let shape = match kind {
+                "multiple-choice" => explanation::Shape::MultipleChoice,
+                "create-prerequisite-task" if file_count_bypass.is_some() => explanation::Shape::MultipleChoice,
                 _ => explanation::Shape::YesNo,
             };
             explanation::validate_for(&explanation.unwrap_or_default(), shape).map_err(CliError::usage)?
@@ -1352,7 +1353,7 @@ fn operator_question_from_flags(args: &RunDoneArgs) -> Result<Option<boss_protoc
                     name,
                     brief: prerequisite_brief.unwrap_or_default(),
                     file_count_bypass,
-                    option_labels,
+                    option_labels: None,
                     existing_id,
                     existing_pr,
                 },
@@ -2018,109 +2019,6 @@ mod tests {
                 .chain(flags)
                 .chain(["--prerequisite-name", "x", "--prerequisite-brief", "y"]);
         let Commands::Propose(args) = Cli::try_parse_from(with_name).unwrap().command else {
-            panic!("expected propose")
-        };
-        assert!(payload_for(args.command.unwrap()).is_err());
-    }
-
-    #[test]
-    fn file_count_flags_mark_a_split_vs_bypass_prerequisite_question() {
-        let base = [
-            "boss",
-            "propose",
-            "done",
-            "--outcome",
-            "blocked",
-            "--summary",
-            "The change is over the file-count limit",
-            "--answer-type",
-            "create-prerequisite-task",
-            "--explanation",
-            explanation::tests::VALID_SPLIT,
-            "--prerequisite-name",
-            "Extract the first PR",
-            "--prerequisite-brief",
-            "Land the first capability as its own PR.",
-        ];
-        assert!(Cli::try_parse_from(base.iter().copied().chain(["--file-count", "48"])).is_err());
-        let flags = ["--file-count", "48", "--file-count-limit", "30"];
-        let Commands::Propose(args) = Cli::try_parse_from(base.iter().copied().chain(flags)).unwrap().command else {
-            panic!("expected propose")
-        };
-        let (_, payload, _) = payload_for(args.command.unwrap()).unwrap();
-        let answer_type = &payload["question"]["answer_type"];
-        assert_eq!(answer_type["kind"], "create_prerequisite_task");
-        assert_eq!(answer_type["file_count_bypass"]["files"], 48);
-        assert_eq!(answer_type["file_count_bypass"]["limit"], 30);
-        assert_eq!(
-            payload["question"]["text"],
-            "Split this 48-file change (limit 30) by landing 'Extract the first PR' first, or bypass the limit and keep it in one PR?"
-        );
-        // The question names its two actions; the engine and the card render these.
-        assert_eq!(
-            answer_type["option_labels"],
-            serde_json::json!({"yes": "Split", "no": "Bypass limit"})
-        );
-        // A split question is explained in terms of its options, never Yes/No.
-        let explained_as = |text: &'static str| -> Vec<&'static str> {
-            base.iter()
-                .map(|arg| {
-                    if *arg == explanation::tests::VALID_SPLIT {
-                        text
-                    } else {
-                        *arg
-                    }
-                })
-                .collect()
-        };
-        let Commands::Propose(args) =
-            Cli::try_parse_from(explained_as(explanation::tests::VALID).into_iter().chain(flags))
-                .unwrap()
-                .command
-        else {
-            panic!("expected propose")
-        };
-        let error = payload_for(args.command.unwrap()).unwrap_err().to_string();
-        assert!(error.contains("Split:") && error.contains("Bypass limit:"), "{error}");
-        // An ordinary prerequisite stays a Yes/No question with no option names.
-        let Commands::Propose(args) = Cli::try_parse_from(explained_as(explanation::tests::VALID))
-            .unwrap()
-            .command
-        else {
-            panic!("expected propose")
-        };
-        let (_, ordinary, _) = payload_for(args.command.unwrap()).unwrap();
-        assert!(ordinary["question"]["answer_type"].get("option_labels").is_none());
-        for bad in [
-            ["--file-count", "30", "--file-count-limit", "30"],
-            ["--file-count", "0", "--file-count-limit", "30"],
-            ["--file-count", "48", "--file-count-limit", "0"],
-        ] {
-            let Commands::Propose(args) = Cli::try_parse_from(base.iter().copied().chain(bad)).unwrap().command else {
-                panic!("expected propose")
-            };
-            assert!(payload_for(args.command.unwrap()).is_err(), "{bad:?}");
-        }
-        let yes_no_with_file_count = [
-            "boss",
-            "propose",
-            "done",
-            "--outcome",
-            "blocked",
-            "--summary",
-            "s",
-            "--question",
-            "Approve?",
-            "--answer-type",
-            "yes-no",
-            "--explanation",
-            explanation::tests::VALID,
-            "--file-count",
-            "48",
-            "--file-count-limit",
-            "30",
-        ];
-        let Commands::Propose(args) = Cli::try_parse_from(yes_no_with_file_count).unwrap().command else {
             panic!("expected propose")
         };
         assert!(payload_for(args.command.unwrap()).is_err());
