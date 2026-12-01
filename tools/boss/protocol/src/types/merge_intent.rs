@@ -60,6 +60,9 @@ pub const MERGE_INTENT_REASON_ATTEMPT_ENDED: &str = "attempt_ended";
 pub const MERGE_INTENT_REASON_REMERGE_LIMIT: &str = "remerge_limit";
 /// GitHub refused the merge the engine re-requested.
 pub const MERGE_INTENT_REASON_REMERGE_REFUSED: &str = "remerge_refused";
+/// GitHub could not be reached to re-request the merge, repeatedly. Unlike
+/// a refusal, nothing was said about the PR.
+pub const MERGE_INTENT_REASON_REMERGE_UNANSWERED: &str = "remerge_unanswered";
 
 /// The standing merge request on a work item, as shown on its card.
 ///

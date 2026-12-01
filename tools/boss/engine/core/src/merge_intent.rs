@@ -21,11 +21,12 @@ use boss_execution_contracts::ExecutionPublisher;
 use boss_protocol::{
     MERGE_INTENT_LAPSED, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_ATTEMPT_ENDED,
     MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION, MERGE_INTENT_REASON_NO_DECISION,
-    MERGE_INTENT_REASON_REMERGE_LIMIT, MERGE_INTENT_REASON_REMERGE_REFUSED, MergeIntent, ReviewSection, Task, WorkItem,
+    MERGE_INTENT_REASON_REMERGE_LIMIT, MERGE_INTENT_REASON_REMERGE_REFUSED, MERGE_INTENT_REASON_REMERGE_UNANSWERED,
+    MergeIntent, ReviewSection, Task, WorkItem,
 };
 
 use crate::merge_mechanism::MergeMechanism;
-use crate::merge_when_ready::DirectMergeExecutor;
+use crate::merge_when_ready::{DirectMergeExecutor, MergeNotAnswered};
 use crate::work::{
     MergeIntentEnd, MergeIntentRearm, MergeIntentRemediation, MergeIntentReviewClearance, PendingMergeCheck, WorkDb,
 };
@@ -35,6 +36,31 @@ use crate::work::{
 /// bounded by its own budget; this bounds a merge that keeps being accepted
 /// and keeps not completing.
 pub(crate) const MAX_AUTOMATIC_MERGES: i64 = 3;
+
+/// How many settles in a row may find GitHub unreachable before the request
+/// ends. A momentary outage must not cancel a person's Merge click; an
+/// outage that outlasts this many settles is reported as what it is.
+pub(crate) const MAX_UNANSWERED_REMERGES: u32 = 5;
+
+/// Consecutive re-requests that got no answer from GitHub, per request.
+/// Kept in memory: a restart gives a request a fresh allowance, which only
+/// delays the sentence a long outage ends with.
+static UNANSWERED_REMERGES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn note_unanswered_remerge(intent_id: &str) -> u32 {
+    let mut counts = UNANSWERED_REMERGES.lock().unwrap_or_else(|e| e.into_inner());
+    let count = counts.entry(intent_id.to_owned()).or_insert(0);
+    *count += 1;
+    *count
+}
+
+fn forget_unanswered_remerges(intent_id: &str) {
+    UNANSWERED_REMERGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(intent_id);
+}
 
 /// Why a merge may be requested again without asking the person.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +104,11 @@ struct Facts {
     remediation: MergeIntentRemediation,
     /// What the automatic review concluded about the current head.
     review: MergeIntentReviewClearance,
+    /// The fixes that succeeded account for every step from the approved
+    /// head to the current one, so the head moved by the engine's own hand.
+    /// A fix that was started is not enough: a failed attempt, or a push
+    /// beside a successful one, leaves a step nothing accounts for.
+    head_accounted_for: bool,
     /// The product merges through GitHub directly, so the engine can request
     /// the merge again. A Trunk product is resubmitted by its own standing
     /// submission; once that has ended there is nothing here to resubmit it.
@@ -131,12 +162,13 @@ fn decide(intent: &MergeIntent, current_head: Option<&str>, facts: Facts) -> Out
         });
     };
     let unchanged = approved == current;
-    let fixes = match (remediation.ci_fixes > 0, remediation.conflict_resolutions > 0) {
+    let started = match (remediation.ci_fixes > 0, remediation.conflict_resolutions > 0) {
         (true, true) => Some("automatic CI and conflict fixes changed the PR"),
         (true, false) => Some("an automatic CI fix changed the PR"),
         (false, true) => Some("an automatic conflict fix changed the PR"),
         (false, false) => None,
     };
+    let fixes = started.filter(|_| facts.head_accounted_for);
     // The request sticks when the PR is what was approved, or when only the
     // engine's own fixes changed it and the automatic review cleared the
     // result. A head that moved with no fix to account for it never does.
@@ -181,6 +213,10 @@ fn decide(intent: &MergeIntent, current_head: Option<&str>, facts: Facts) -> Out
     let heads = format!("({} → {})", short(approved), short(current));
     // What to do and why come first: a card shows about two lines of this.
     let (reason, detail) = match fixes {
+        None if started.is_some() => (
+            MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
+            format!("Review before merging again: the PR changed beyond what the automatic fixes account for {heads}."),
+        ),
         None => (
             MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
             format!("Review before merging again: the PR changed without an automatic fix {heads}."),
@@ -355,9 +391,11 @@ async fn settle(
         .get_pr_status_snapshot(&candidate.work_item_id)?
         .and_then(|snapshot| snapshot.head_sha)
         .filter(|sha| !sha.is_empty());
+    let chain = db.merge_intent_head_chain(&intent, current_head.as_deref())?;
     let facts = Facts {
         remediation: db.merge_intent_remediation(&intent)?,
-        review: db.merge_intent_review_clearance(&candidate.work_item_id)?,
+        review: db.merge_intent_review_clearance(&candidate.work_item_id, chain.as_deref())?,
+        head_accounted_for: chain.is_some(),
         can_remerge: merges_directly(db, &candidate.product_id),
     };
     match decide(&intent, current_head.as_deref(), facts) {
@@ -399,7 +437,37 @@ async fn remerge(
 ) -> anyhow::Result<Option<Settled>> {
     let accepted = match executor.execute_matching_head(&candidate.pr_url, Some(&head)).await {
         Ok(accepted) => accepted,
+        Err(err) if err.downcast_ref::<MergeNotAnswered>().is_some() => {
+            // No answer is not a refusal: the request stands and the next
+            // settle asks again, until the outage has outlasted the bound.
+            let message = format!("{err:#}");
+            let tries = note_unanswered_remerge(&intent.id);
+            tracing::warn!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                head_sha = %head,
+                error = %message,
+                tries,
+                "merge intent: GitHub did not answer the merge requested again for a standing request",
+            );
+            if tries < MAX_UNANSWERED_REMERGES {
+                return Ok(None);
+            }
+            forget_unanswered_remerges(&intent.id);
+            let end = MergeIntentEnd {
+                status: MERGE_INTENT_LAPSED,
+                reason: MERGE_INTENT_REASON_REMERGE_UNANSWERED,
+                detail: Some(format!(
+                    "Merge again when ready: GitHub did not answer {tries} automatic requests to merge at {} ({}).",
+                    short(&head),
+                    first_line(&message)
+                )),
+                decided_head_sha: Some(head),
+            };
+            return Ok(db.end_merge_intent(&intent.id, &end)?.then_some(Settled::Ended(end)));
+        }
         Err(err) => {
+            forget_unanswered_remerges(&intent.id);
             // GitHub's answer is the reason; the card shows its first line.
             let message = format!("{err:#}");
             tracing::warn!(
@@ -422,6 +490,7 @@ async fn remerge(
             return Ok(db.end_merge_intent(&intent.id, &end)?.then_some(Settled::Ended(end)));
         }
     };
+    forget_unanswered_remerges(&intent.id);
     match db.record_merge_intent_rearm(&intent.id, &accepted.head_sha) {
         Ok(MergeIntentRearm::Recorded { automatic_merges }) => Ok(Some(Settled::Remerged {
             head: accepted.head_sha,
@@ -509,6 +578,8 @@ mod tests {
         merges: Mutex<Vec<String>>,
         disarms: Mutex<usize>,
         refuse_with: Mutex<Option<String>>,
+        /// How many requests fail to get an answer before GitHub answers.
+        unanswered: Mutex<u32>,
         /// Runs while GitHub is being called, before it answers.
         during_merge: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
@@ -532,6 +603,15 @@ mod tests {
             self.merges.lock().unwrap().push(head.clone());
             if let Some(during) = self.during_merge.lock().unwrap().take() {
                 during();
+            }
+            {
+                let mut unanswered = self.unanswered.lock().unwrap();
+                if *unanswered > 0 {
+                    *unanswered -= 1;
+                    return Err(anyhow::Error::new(MergeNotAnswered::new(
+                        "gh pr merge failed: HTTP 502: Bad Gateway",
+                    )));
+                }
             }
             match self.refuse_with.lock().unwrap().clone() {
                 Some(message) => Err(anyhow::anyhow!(message)),
@@ -571,6 +651,7 @@ mod tests {
         Facts {
             remediation,
             review,
+            head_accounted_for: true,
             can_remerge: true,
         }
     }
@@ -581,6 +662,7 @@ mod tests {
         Facts {
             remediation,
             review: MergeIntentReviewClearance::ReviewedClean,
+            head_accounted_for: true,
             can_remerge: false,
         }
     }
@@ -1201,8 +1283,7 @@ mod tests {
         // The fix lands on a new head, which retires the queue-side attempt
         // the way the poller's reaper does, but required CI has not finished
         // on the new head yet.
-        f.db.mark_ci_remediation_abandoned(&attempt.id, "merge_queue_trigger_superseded")
-            .unwrap();
+        f.db.mark_ci_remediation_succeeded(&attempt.id, Some(FIXED)).unwrap();
         f.probe(FIXED, "in_progress");
         f.settle().await;
         assert!(f.standing().is_some(), "CI is still running on the fixed head");
@@ -1686,7 +1767,7 @@ mod tests {
         assert!(sentence.ends_with("then merge again."), "{sentence}");
         f.deliver(&findings);
 
-        // The CI fix that follows used to take the sentence off the card.
+        // A CI-fix revision and the head move it causes must not take the ended request's sentence off the card.
         let ci_revision = f.revision(&format!("{CREATED_VIA_CI_FIX_PREFIX}attempt"));
         f.deliver(&ci_revision);
         f.probe(FIXED, "success");
@@ -1779,6 +1860,173 @@ mod tests {
         // The refusal is the answer: it is not retried on the next probe.
         f.settle().await;
         assert_eq!(f.github.merges().len(), 1);
+    }
+
+    fn conflict_attempt(f: &Fixture, before: &str, base: &str) -> String {
+        f.db.insert_conflict_resolution(
+            ConflictResolutionInsertInput::builder()
+                .product_id(&f.candidate.product_id)
+                .work_item_id(&f.candidate.work_item_id)
+                .pr_url(PR)
+                .pr_number(42)
+                .head_branch("feature")
+                .base_branch("main")
+                .base_sha_at_trigger(base)
+                .head_sha_before(before)
+                .build(),
+        )
+        .unwrap()
+        .unwrap()
+        .id
+    }
+
+    fn ci_attempt(f: &Fixture, before: &str) -> String {
+        f.db.insert_ci_remediation(
+            CiRemediationInsertInput::builder()
+                .product_id(&f.candidate.product_id)
+                .work_item_id(&f.candidate.work_item_id)
+                .pr_url(PR)
+                .pr_number(42)
+                .head_branch("feature")
+                .head_sha_at_trigger(before)
+                .attempt_kind("fix")
+                .consumes_budget(1)
+                .failed_checks("[]")
+                .failure_kind("pr_branch_ci")
+                .build(),
+        )
+        .unwrap()
+        .unwrap()
+        .id
+    }
+
+    const OUTSIDE: &str = "ddddddd4444444444444444444444444444444dd";
+
+    #[tokio::test]
+    async fn a_failed_attempt_does_not_account_for_an_outside_push() {
+        let f = fixture(APPROVED);
+        let requested = f.request_accepted(APPROVED);
+        f.attempt_ended();
+        let attempt = conflict_attempt(&f, APPROVED, "base");
+        f.db.mark_conflict_resolution_failed(&attempt, "worker_gave_up")
+            .unwrap();
+        f.db.clear_chore_blocked_merge_conflict(&f.candidate.work_item_id, PR)
+            .unwrap();
+        // Someone outside the engine pushes; the review of that head is clean.
+        f.probe(OUTSIDE, "success");
+        f.settle().await;
+
+        assert!(f.github.merges().is_empty(), "the approval was for different content");
+        let shown = f.on_card().unwrap();
+        assert_eq!(shown.id, requested.id);
+        assert_eq!(shown.status, MERGE_INTENT_NEEDS_REVIEW);
+        assert_eq!(
+            shown.reason.as_deref(),
+            Some(MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_outside_push_after_a_successful_fix_is_not_merged() {
+        let f = fixture(APPROVED);
+        f.request_accepted(APPROVED);
+        f.attempt_ended();
+        let attempt = conflict_attempt(&f, APPROVED, "base");
+        f.db.mark_conflict_resolution_succeeded(&attempt, Some(FIXED)).unwrap();
+        f.probe(OUTSIDE, "success");
+        f.settle().await;
+
+        assert!(f.github.merges().is_empty());
+        let shown = f.on_card().unwrap();
+        assert_eq!(
+            shown.reason.as_deref(),
+            Some(MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION)
+        );
+        assert!(
+            shown
+                .detail
+                .unwrap()
+                .contains("beyond what the automatic fixes account for")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_no_op_skip_does_not_clear_an_earlier_fix_nobody_reviewed() {
+        let f = fixture(APPROVED);
+        f.request_accepted(APPROVED);
+        f.attempt_ended();
+        // A substantive conflict fix whose review stopped at the cycle cap.
+        let conflict = conflict_attempt(&f, APPROVED, "base");
+        f.db.mark_conflict_resolution_succeeded(&conflict, Some(FIXED)).unwrap();
+        f.observe(FIXED, "fail");
+        f.skip_review(FIXED, REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP);
+        // CI is red; a pure-rebase CI fix moves the head again and is skipped as a no-op.
+        let ci = ci_attempt(&f, FIXED);
+        f.db.mark_ci_remediation_succeeded(&ci, Some(RESOLVED)).unwrap();
+        f.observe(RESOLVED, "success");
+        f.skip_review(RESOLVED, REVIEW_GATE_OUTCOME_SKIPPED_NOOP);
+        f.settle().await;
+
+        assert!(f.github.merges().is_empty(), "the unreviewed change is not laundered");
+        let shown = f.on_card().unwrap();
+        assert_eq!(shown.status, MERGE_INTENT_NEEDS_REVIEW);
+        assert_eq!(shown.reason.as_deref(), Some(MERGE_INTENT_REASON_NO_DECISION));
+    }
+
+    #[tokio::test]
+    async fn a_no_op_skip_after_a_cleared_fix_is_merged_again() {
+        let f = fixture(APPROVED);
+        f.request_accepted(APPROVED);
+        f.attempt_ended();
+        let conflict = conflict_attempt(&f, APPROVED, "base");
+        f.db.mark_conflict_resolution_succeeded(&conflict, Some(FIXED)).unwrap();
+        f.observe(FIXED, "fail");
+        f.mark_head_reviewed_clean(FIXED);
+        let ci = ci_attempt(&f, FIXED);
+        f.db.mark_ci_remediation_succeeded(&ci, Some(RESOLVED)).unwrap();
+        f.observe(RESOLVED, "success");
+        f.skip_review(RESOLVED, REVIEW_GATE_OUTCOME_SKIPPED_NOOP);
+        f.settle().await;
+        assert_eq!(f.github.merges(), [RESOLVED]);
+    }
+
+    #[tokio::test]
+    async fn a_merge_github_never_answered_is_asked_for_again_on_the_next_settle() {
+        let f = fixture(APPROVED);
+        let requested = f.request_accepted(APPROVED);
+        f.attempt_ended();
+        *f.github.unanswered.lock().unwrap() = 1;
+        f.settle().await;
+        assert_eq!(f.github.merges(), [APPROVED]);
+        assert_eq!(
+            f.standing().unwrap().id,
+            requested.id,
+            "an outage does not cancel the click"
+        );
+        assert!(f.submitted_head().is_none());
+        f.settle().await;
+        assert_eq!(f.github.merges().len(), 2);
+        assert_eq!(f.submitted_head().as_deref(), Some(APPROVED));
+        assert_eq!(f.standing().unwrap().automatic_merges, 1);
+    }
+
+    #[tokio::test]
+    async fn an_outage_that_outlasts_the_bound_ends_the_request_without_blaming_a_refusal() {
+        let f = fixture(APPROVED);
+        f.request_accepted(APPROVED);
+        f.attempt_ended();
+        *f.github.unanswered.lock().unwrap() = u32::MAX;
+        for _ in 0..MAX_UNANSWERED_REMERGES {
+            assert!(f.standing().is_some());
+            f.settle().await;
+        }
+        assert!(f.standing().is_none());
+        let shown = f.on_card().unwrap();
+        assert_eq!(shown.status, MERGE_INTENT_LAPSED);
+        assert_eq!(shown.reason.as_deref(), Some(MERGE_INTENT_REASON_REMERGE_UNANSWERED));
+        let sentence = shown.detail.unwrap();
+        assert!(sentence.contains("did not answer 5 automatic requests"), "{sentence}");
+        assert!(!sentence.contains("refused"), "{sentence}");
     }
 
     #[tokio::test]

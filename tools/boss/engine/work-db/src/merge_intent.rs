@@ -956,14 +956,119 @@ impl WorkDb {
     /// What the automatic review concluded about the PR head last stored for
     /// `work_item_id`, read from the same verdict the card's review badge is
     /// built from.
-    pub fn merge_intent_review_clearance(&self, work_item_id: &str) -> Result<MergeIntentReviewClearance> {
+    ///
+    /// `chain` is the heads the engine's own fixes took the PR through, from
+    /// the approved head to the current one ([`Self::merge_intent_head_chain`]).
+    /// A no-op skip of the current head counts as nothing to review only
+    /// when each head back along `chain` is itself a no-op skip until it
+    /// reaches the approved head or a head the review cleared. A skip that
+    /// follows a head nobody judged (a review skipped at the cycle cap, say)
+    /// does not launder that head's change.
+    pub fn merge_intent_review_clearance(
+        &self,
+        work_item_id: &str,
+        chain: Option<&[String]>,
+    ) -> Result<MergeIntentReviewClearance> {
         let conn = self.connect()?;
         let outcome = crate::review_badge::current_head_gate_outcome(&conn, work_item_id)?;
         Ok(match outcome.as_deref() {
             Some(crate::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN) => MergeIntentReviewClearance::ReviewedClean,
-            Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_NOOP) => MergeIntentReviewClearance::NothingToReview,
+            Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_NOOP) => {
+                let Some(chain) = chain else {
+                    return Ok(MergeIntentReviewClearance::NotCleared);
+                };
+                for (index, head) in chain.iter().enumerate().rev() {
+                    if index == 0 {
+                        // Back at the head the person approved.
+                        return Ok(MergeIntentReviewClearance::NothingToReview);
+                    }
+                    match crate::review_badge::gate_outcome_at_head(&conn, work_item_id, head)?.as_deref() {
+                        Some(crate::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN) if index + 1 < chain.len() => {
+                            return Ok(MergeIntentReviewClearance::NothingToReview);
+                        }
+                        Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_NOOP) => {}
+                        _ => return Ok(MergeIntentReviewClearance::NotCleared),
+                    }
+                }
+                MergeIntentReviewClearance::NotCleared
+            }
             _ => MergeIntentReviewClearance::NotCleared,
         })
+    }
+
+    /// The heads the PR went through between the one `intent` approved and
+    /// `current_head`, if the engine's own fixes account for every step:
+    /// `[approved, .., current]`. Each hop is a fix that succeeded and
+    /// recorded the head it started from and the head it produced, taken
+    /// from `ci_remediations` and `conflict_resolutions`. `None` when a step
+    /// is missing or ambiguous (a fix that failed or pushed nothing, a push
+    /// the engine did not make, two fixes from the same head to different
+    /// heads), so a head that moved for any other reason is never put down
+    /// to a fix.
+    pub fn merge_intent_head_chain(
+        &self,
+        intent: &MergeIntent,
+        current_head: Option<&str>,
+    ) -> Result<Option<Vec<String>>> {
+        let (Some(approved), Some(current)) = (intent.approved_head_sha.as_deref(), current_head) else {
+            return Ok(None);
+        };
+        if approved == current {
+            return Ok(Some(vec![approved.to_owned()]));
+        }
+        let conn = self.connect()?;
+        let mut hops: Vec<(String, String)> = Vec::new();
+        let mut collect = |sql: &str, ci: bool| -> Result<()> {
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map(params![intent.work_item_id, intent.requested_at], |row| {
+                Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?))
+            })?;
+            for row in rows {
+                if let (Some(before), Some(after)) = row? {
+                    let before = if ci {
+                        crate::merge_queue_rebounce_pr_head(&before).to_owned()
+                    } else {
+                        before
+                    };
+                    if !before.is_empty() && !after.is_empty() && before != after {
+                        hops.push((before, after));
+                    }
+                }
+            }
+            Ok(())
+        };
+        collect(
+            "SELECT head_sha_at_trigger, head_sha_after FROM ci_remediations
+             WHERE work_item_id = ?1 AND status = 'succeeded'
+               AND CAST(created_at AS INTEGER) >= CAST(?2 AS INTEGER)",
+            true,
+        )?;
+        collect(
+            "SELECT head_sha_before, head_sha_after FROM conflict_resolutions
+             WHERE work_item_id = ?1 AND status = 'succeeded'
+               AND CAST(created_at AS INTEGER) >= CAST(?2 AS INTEGER)",
+            false,
+        )?;
+        let mut chain = vec![approved.to_owned()];
+        let mut at = approved.to_owned();
+        while at != current {
+            let mut next: Vec<&str> = hops
+                .iter()
+                .filter(|(before, _)| *before == at)
+                .map(|(_, after)| after.as_str())
+                .collect();
+            next.sort_unstable();
+            next.dedup();
+            let [after] = next[..] else {
+                return Ok(None);
+            };
+            if chain.iter().any(|seen| seen == after) {
+                return Ok(None);
+            }
+            chain.push(after.to_owned());
+            at = after.to_owned();
+        }
+        Ok(Some(chain))
     }
 
     /// Log every merge request that has ended since the last call, and
@@ -2088,6 +2193,87 @@ mod tests {
         );
     }
 
+    impl Fixture {
+        /// A conflict resolution that started from `before`.
+        fn conflict_from(&self, before: &str) -> String {
+            self.db
+                .insert_conflict_resolution(
+                    ConflictResolutionInsertInput::builder()
+                        .product_id(&self.product)
+                        .work_item_id(&self.task)
+                        .pr_url(PR)
+                        .pr_number(42)
+                        .head_branch("feature")
+                        .base_branch("main")
+                        .base_sha_at_trigger(format!("base-{before}"))
+                        .head_sha_before(before)
+                        .build(),
+                )
+                .unwrap()
+                .unwrap()
+                .id
+        }
+
+        /// A PR-branch CI fix that started from `before`.
+        fn ci_fix_from(&self, before: &str) -> String {
+            self.db
+                .insert_ci_remediation(
+                    CiRemediationInsertInput::builder()
+                        .product_id(&self.product)
+                        .work_item_id(&self.task)
+                        .pr_url(PR)
+                        .pr_number(42)
+                        .head_branch("feature")
+                        .head_sha_at_trigger(before)
+                        .attempt_kind("fix")
+                        .consumes_budget(1)
+                        .failed_checks("[]")
+                        .failure_kind("pr_branch_ci")
+                        .build(),
+                )
+                .unwrap()
+                .unwrap()
+                .id
+        }
+    }
+
+    #[test]
+    fn the_head_chain_needs_every_step_from_the_approved_head_to_the_current_one() {
+        let f = fixture();
+        let intent = f.request();
+        let chain = |head: &str| f.db.merge_intent_head_chain(&intent, Some(head)).unwrap();
+        assert_eq!(chain("head-1"), Some(vec!["head-1".to_owned()]), "nothing moved");
+        assert_eq!(chain("head-2"), None, "a move with no fix to account for it");
+
+        // A conflict resolution that failed without pushing accounts for nothing.
+        let failed = f.conflict_from("head-1");
+        f.db.mark_conflict_resolution_failed(&failed, "worker_gave_up").unwrap();
+        assert_eq!(chain("head-9"), None, "an outside push after a failed attempt");
+
+        // Started but never finished: no head was produced either.
+        f.ci_fix_from("head-1");
+        assert_eq!(chain("head-9"), None);
+    }
+
+    #[test]
+    fn a_push_beside_a_successful_fix_is_not_accounted_for() {
+        let f = fixture();
+        let intent = f.request();
+        let conflict = f.conflict_from("head-1");
+        f.db.mark_conflict_resolution_succeeded(&conflict, Some("head-2"))
+            .unwrap();
+        let ci = f.ci_fix_from("head-2");
+        f.db.mark_ci_remediation_succeeded(&ci, Some("head-3")).unwrap();
+        let chain = |head: &str| f.db.merge_intent_head_chain(&intent, Some(head)).unwrap();
+        assert_eq!(
+            chain("head-3"),
+            Some(vec!["head-1".to_owned(), "head-2".to_owned(), "head-3".to_owned()])
+        );
+        assert_eq!(chain("head-2").unwrap().len(), 2, "a shorter prefix is also a chain");
+        assert_eq!(chain("head-4"), None, "someone pushed after the last fix");
+        assert_eq!(f.db.merge_intent_head_chain(&intent, None).unwrap(), None);
+    }
+
     #[test]
     fn the_review_clears_a_head_only_with_a_clean_verdict_or_a_no_op_skip() {
         use crate::{
@@ -2118,7 +2304,8 @@ mod tests {
             )
             .unwrap();
         };
-        let clearance = |f: &Fixture| f.db.merge_intent_review_clearance(&f.task).unwrap();
+        let unchanged = ["head-1".to_owned()];
+        let clearance = |f: &Fixture| f.db.merge_intent_review_clearance(&f.task, Some(&unchanged)).unwrap();
 
         let f = fixture();
         assert_eq!(clearance(&f), MergeIntentReviewClearance::NotCleared, "never reviewed");

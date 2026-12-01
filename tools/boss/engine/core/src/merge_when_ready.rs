@@ -83,6 +83,50 @@ pub struct DirectMergeSuccess {
     pub head_sha: String,
 }
 
+/// The merge command got no answer from GitHub: `gh` did not run, or the
+/// request failed on the network, a server error or a rate limit. Nothing
+/// was said about the PR, so a caller that must not give up on a person's
+/// request can try again, unlike a refusal (a head that moved, a PR that is
+/// not mergeable), which is GitHub's answer.
+#[derive(Debug)]
+pub struct MergeNotAnswered(String);
+
+impl std::fmt::Display for MergeNotAnswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MergeNotAnswered {}
+
+impl MergeNotAnswered {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+/// Whether `gh`'s output says the request never got an answer from GitHub.
+fn is_transient_gh_failure(output: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "timeout",
+        "timed out",
+        "connection",
+        "could not resolve host",
+        "network is unreachable",
+        "tls handshake",
+        "unexpected eof",
+        "http 5",
+        "internal server error",
+        "bad gateway",
+        "service unavailable",
+        "gateway time-out",
+        "rate limit",
+        "abuse detection",
+    ];
+    let output = output.to_ascii_lowercase();
+    MARKERS.iter().any(|marker| output.contains(marker))
+}
+
 /// Perform "Merge When Ready" for `pr_url`.
 ///
 /// Shells out to `gh pr merge --auto --squash <pr_url>`, binding the request
@@ -105,7 +149,12 @@ pub async fn gh_merge_when_ready_matching_head(
     pr_url: &str,
     expected_head_sha: Option<&str>,
 ) -> Result<DirectMergeSuccess> {
-    orchestrate(&GithubMergeClient, pr_url, expected_head_sha).await
+    orchestrate(&GithubMergeClient, pr_url, expected_head_sha)
+        .await
+        .map_err(|err| match err.downcast_ref::<MergeFailure>() {
+            Some(MergeFailure::NotAnswered(message)) => anyhow::Error::new(MergeNotAnswered::new(message.clone())),
+            _ => err,
+        })
 }
 
 #[path = "merge_orchestration.rs"]
@@ -463,7 +512,7 @@ async fn run_merge_command(pr_url: &str, head_sha: &str, mode: MergeMode) -> Res
         .await
         .map_err(|err| {
             tracing::warn!(?err, pr_url, "could not run GitHub merge command");
-            MergeFailure::Other
+            MergeFailure::NotAnswered(format!("failed to spawn `gh pr merge`: {err}"))
         })?;
     tracing::info!(
         pr_url,
@@ -480,6 +529,12 @@ async fn run_merge_command(pr_url: &str, head_sha: &str, mode: MergeMode) -> Res
         String::from_utf8_lossy(&output.stdout)
     );
     tracing::warn!(pr_url, %output, "GitHub refused merge command");
+    if is_transient_gh_failure(&output) {
+        return Err(MergeFailure::NotAnswered(format!(
+            "gh pr merge failed: {}",
+            output.trim()
+        )));
+    }
     Err(MergeFailure::classify(&output))
 }
 
