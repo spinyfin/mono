@@ -49,6 +49,54 @@ fn clear_dispatch_failed_stamp(conn: &Connection, id: &str) -> Result<()> {
 
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// Prefer outstanding review obligations over unrelated newer executions.
+    pub fn dispatch_failure_requires_review_recovery(&self, id: &str) -> Result<bool> {
+        if !self.primary_pr_awaits_review(id)? {
+            return Ok(false);
+        }
+        let batch_owed = {
+            let conn = self.connect()?;
+            let due = super::review_recovery_eligibility::dispatch_failed_review_due_sql("?1");
+            conn.query_row(&format!("SELECT {due}"), [id], |row| row.get::<_, bool>(0))?
+        };
+        if batch_owed || self.dispatch_failed_review_guide_is_owed(id)? || self.legacy_review_is_owed(id)? {
+            return Ok(true);
+        }
+        let conn = self.connect()?;
+        let ids = super::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
+        let kind: Option<String> = conn
+            .query_row(
+                &format!(
+                    "SELECT kind FROM work_executions
+                WHERE id IN ({ids}) AND kind <> 'progression'
+                  AND status = 'failed' AND started_at IS NULL
+                ORDER BY created_at DESC, id DESC LIMIT 1"
+                ),
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(kind.is_none_or(|kind| matches!(kind.as_str(), "pr_review" | "pr_review_guide")))
+    }
+
+    /// Count permanent attempts, including repeated failures of a reused CI row.
+    pub fn count_recent_dispatch_failure_attempts(&self, id: &str, since: i64) -> Result<i64> {
+        let conn = self.connect()?;
+        let ids = super::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
+        Ok(conn.query_row(
+            &format!(
+                "SELECT COALESCE(SUM(MAX(
+                CASE WHEN e.status IN ('orphaned', 'abandoned', 'failed', 'cancelled')
+                          AND CAST(e.created_at AS INTEGER) >= ?2 THEN 1 ELSE 0 END,
+                (SELECT COUNT(*) FROM work_runs r WHERE r.execution_id = e.id
+                    AND r.status = 'failed' AND CAST(r.created_at AS INTEGER) >= ?2)
+            )), 0) FROM work_executions e WHERE e.id IN ({ids}) AND e.kind <> 'progression'"
+            ),
+            params![id, since],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Capture a bounced review before preparation changes its status.
     pub fn board_launch_restores_review(&self, id: &str) -> Result<bool> {
         let conn = self.connect()?;

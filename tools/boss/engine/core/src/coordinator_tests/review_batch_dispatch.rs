@@ -13,7 +13,7 @@ fn batch(db: &WorkDb) -> Vec<WorkExecution> {
     batch_at(db, &root.id, "head-sha")
 }
 
-fn batch_at(db: &WorkDb, root_id: &str, target_sha: &str) -> Vec<WorkExecution> {
+pub(super) fn batch_at(db: &WorkDb, root_id: &str, target_sha: &str) -> Vec<WorkExecution> {
     let classification = ReviewClassification::builder()
         .changed_files(vec!["src/lib.rs".to_owned()])
         .complexity_flags(vec![])

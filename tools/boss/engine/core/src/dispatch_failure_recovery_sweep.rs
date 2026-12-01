@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use boss_protocol::{ExecutionKind, RequestExecutionInput};
+use boss_protocol::RequestExecutionInput;
 
 use crate::coordinator::ExecutionCoordinator;
 use crate::dispatch_events::{DispatchEvent, DispatchEventSink, Outcome, Stage};
@@ -166,23 +166,17 @@ pub async fn run_one_pass_with_pr_checker(
         };
         let churn_cutoff = now_epoch_secs - churn_window_secs;
 
-        let latest_kind = match work_db.latest_non_progression_execution_kind(&work_item_id) {
-            Ok(kind) => kind,
+        let is_pr_review_candidate = match work_db.dispatch_failure_requires_review_recovery(&work_item_id) {
+            Ok(owed) => owed,
             Err(err) => {
-                tracing::warn!(
-                    work_item_id = %work_item_id,
-                    ?err,
-                    "dispatch-failure recovery sweep: failed to read latest execution kind; skipping item",
-                );
+                tracing::warn!(work_item_id = %work_item_id, ?err, "failed to classify dispatch recovery");
                 continue;
             }
         };
-        let is_pr_review_candidate = work_db.primary_pr_awaits_review(&work_item_id).unwrap_or(false)
-            && latest_kind.is_none_or(|kind| matches!(kind, ExecutionKind::PrReview | ExecutionKind::PrReviewGuide));
         let recent_count = if is_pr_review_candidate {
             work_db.count_recent_review_dispatch_failures(&work_item_id, churn_cutoff)
         } else {
-            work_db.count_recent_terminal_executions(&work_item_id, churn_cutoff, None)
+            work_db.count_recent_dispatch_failure_attempts(&work_item_id, churn_cutoff)
         };
         let recent_terminal = match recent_count {
             Ok(n) => n,
@@ -339,6 +333,7 @@ mod tests {
     use crate::test_support::*;
     use crate::work::PreStartFailureOutcome;
     use crate::work::{CreateChoreInput, CreateExecutionInput, ExecutionStatus, TaskStatus, WorkDb, WorkItemPatch};
+    use boss_protocol::ExecutionKind;
 
     // `NoopCube` and `NoopRunner` come from `crate::test_support::*`.
 
@@ -755,6 +750,11 @@ mod tests {
 
     #[tokio::test]
     async fn guide_retry_exhaustion_stamps_owner_and_sweep_recovers_on_same_build() {
+        assert_guide_recovery_with_newer_ci(false).await;
+        assert_guide_recovery_with_newer_ci(true).await;
+    }
+
+    async fn assert_guide_recovery_with_newer_ci(clear_stamp: bool) {
         use crate::work::{FakePrStateChecker, PrOpenState};
         let (_dir, db) = open_db();
         let root = create_active_chore(&db, &create_product(&db), "guide host outage");
@@ -811,6 +811,33 @@ mod tests {
                 .unwrap()
                 .failed_pre_start
         );
+        let newer_ci = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(root.clone())
+                    .kind(ExecutionKind::CiRemediation)
+                    .status(ExecutionStatus::Failed)
+                    .build(),
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET created_at = CAST(strftime('%s','now') AS INTEGER) + 1 WHERE id = ?1",
+                [&newer_ci.id],
+            )
+            .unwrap();
+        if clear_stamp {
+            db.record_pre_start_host(&newer_ci.id, "local").unwrap();
+            assert!(get_task(&db, &root).dispatch_failed_reason.is_none());
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE pr_review_guide_attempts SET finished_at = '1' WHERE id = ?1",
+                    [&attempt.id],
+                )
+                .unwrap();
+        }
         make_failure_old(&db, &root, DISPATCH_FAILURE_RECOVERY_MIN_AGE_SECS + 60);
         let sink = RecordingDispatchEventSink::new();
         let coordinator = make_coordinator(db.clone(), 1);
@@ -1014,6 +1041,22 @@ mod tests {
             after_bounce.dispatch_failed_reason.as_deref(),
             Some("cube_repo_ensure_failed")
         );
+        let newer_ci = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(chore.id.clone())
+                    .kind(ExecutionKind::CiRemediation)
+                    .status(ExecutionStatus::Failed)
+                    .build(),
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET created_at = CAST(strftime('%s','now') AS INTEGER) + 1 WHERE id = ?1",
+                [&newer_ci.id],
+            )
+            .unwrap();
         let failed_batch = db.review_batch(&batch.id).unwrap().unwrap();
         assert_eq!(failed_batch.status, ReviewBatchStatus::Failed);
 
@@ -1336,5 +1379,40 @@ mod tests {
                 .iter()
                 .any(|execution| execution.kind == ExecutionKind::PrReview)
         );
+        assert_eq!(newest_live.pre_start_failure_count, 0);
+        assert!(newest_live.dispatch_not_before.is_none());
+        assert!(newest_live.last_error.is_none());
+        for attempt in 2..=DISPATCH_FAILURE_RECOVERY_CHURN_GUARD_THRESHOLD {
+            db.claim_execution_for_dispatch(&ci.id).unwrap();
+            let (_, _, retry) = db
+                .record_pre_start_failure(&ci.id, "worker-1", None, "still down", &[std::time::Duration::ZERO])
+                .unwrap();
+            assert!(matches!(retry, PreStartFailureOutcome::Retry { .. }));
+            db.claim_execution_for_dispatch(&ci.id).unwrap();
+            let (_, _, failure) = db
+                .record_pre_start_failure(&ci.id, "worker-1", None, "still down", &[std::time::Duration::ZERO])
+                .unwrap();
+            assert!(matches!(failure, PreStartFailureOutcome::PermanentFail));
+            db.bounce_dispatch_failed_to_backlog_for_kind(
+                &chore.id,
+                "no_eligible_host",
+                "down",
+                Some(ExecutionKind::CiRemediation),
+            )
+            .unwrap();
+            make_failure_old(&db, &chore.id, DISPATCH_FAILURE_RECOVERY_MIN_AGE_SECS + 60);
+            assert_eq!(
+                db.count_recent_dispatch_failure_attempts(&chore.id, 0).unwrap(),
+                attempt
+            );
+            let outcome = run_one_pass(&db, make_coordinator(db.clone(), 1), sink.as_ref()).await;
+            if attempt < DISPATCH_FAILURE_RECOVERY_CHURN_GUARD_THRESHOLD {
+                assert_eq!(outcome.redispatched, 1);
+            } else {
+                assert_eq!(outcome.redispatched, 0);
+                assert_eq!(outcome.churn_skipped, 1);
+                assert_eq!(db.get_execution(&ci.id).unwrap().status, ExecutionStatus::Failed);
+            }
+        }
     }
 }
