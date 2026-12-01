@@ -35,6 +35,21 @@ impl From<serde_json::Value> for DriverRuntimeState {
     }
 }
 
+/// Declares [`ExecutionKind`] and its `ALL` list from one variant list, so
+/// a new variant cannot be left out of `ALL`.
+macro_rules! execution_kind_enum {
+    ($(#[$em:meta])* pub enum $name:ident { $( $(#[$vm:meta])* $variant:ident ),+ $(,)? }) => {
+        $(#[$em])*
+        pub enum $name { $( $(#[$vm])* $variant ),+ }
+
+        impl $name {
+            /// Every variant, generated from the enum definition.
+            pub const ALL: &'static [$name] = &[$($name::$variant),+];
+        }
+    };
+}
+
+execution_kind_enum! {
 /// Discriminator for the `work_executions.kind` column.  Exhaustive
 /// match enforces that every callsite handles new variants explicitly —
 /// adding a new kind here produces a compile error at every kind-keyed
@@ -80,6 +95,8 @@ pub enum ExecutionKind {
     Progression,
     RevisionImplementation,
     TaskImplementation,
+}
+
 }
 
 impl ExecutionKind {

@@ -168,6 +168,7 @@ const DROP_VIEWS: &str = "DROP VIEW IF EXISTS progression_candidates;
          DROP VIEW IF EXISTS progression_dependency_cycles;
          DROP VIEW IF EXISTS progression_candidate_base;
          DROP VIEW IF EXISTS progression_run_state;
+         DROP VIEW IF EXISTS progression_driver_streak_executions;
          DROP VIEW IF EXISTS progression_live_tasks;
          DROP VIEW IF EXISTS progression_live_execution_tasks;
          DROP VIEW IF EXISTS progression_ladder_families;
@@ -197,11 +198,12 @@ const INFRASTRUCTURE_FAILED: &str = "('failed','orphaned','abandoned')";
 /// Whether progression execution `x` failed before its driver started. The
 /// durable marker includes slot collisions without counting them in the
 /// driver's pre-start streak. Session identities are transient teardown state.
-/// Keep the start-time and pre-start-count fallbacks for older executions.
+/// Missing start time also covers legacy pre-start failures; a historical retry
+/// counter must never override evidence that the agent later started.
 pub(crate) fn launch_failed_sql(x: &str) -> String {
     format!(
         "({x}.status = 'failed' AND ({x}.launch_failed = 1
-          OR {x}.pre_start_failure_count > 0 OR {x}.started_at IS NULL))"
+          OR {x}.started_at IS NULL))"
     )
 }
 
@@ -606,9 +608,11 @@ fn in_cooldown_sql(a: &str, cooldown: &str, completed_only: bool) -> String {
 /// ended in infrastructure failure, so the sweep stops nominating it (and the
 /// engine asks the owner: `progression_ladder`). Runs from before the owner's
 /// last "keep trying" answer (`progression_ladder.reset_at`) do not count, and
-/// neither does a run that failed to launch ([`launch_failed_sql`]) or died
-/// from a host-environment error ([`environment_failed_sql`]): neither is
-/// evidence about the item.
+/// neither does a run that failed to launch ([`launch_failed_sql`]), died from
+/// a host-environment error ([`environment_failed_sql`]), or belonged to a
+/// cross-item driver post-start failure streak
+/// (`progression_driver_streak_executions`): none of those is evidence about
+/// the item.
 fn infrastructure_failing_sql(a: &str) -> String {
     let attempt = attempt_sql("fx", a);
     let non_item_failure = environment_or_launch_failed_sql("fx");
@@ -617,6 +621,7 @@ fn infrastructure_failing_sql(a: &str) -> String {
             format!(
                 "COALESCE((SELECT fx.status FROM work_executions fx
                            WHERE {attempt} AND NOT {non_item_failure}
+                             AND NOT EXISTS (SELECT 1 FROM progression_driver_streak_executions ds WHERE ds.execution_id = fx.id)
                              AND (CAST(fx.created_at AS INTEGER) >
                                   COALESCE((SELECT l.reset_at FROM progression_ladder l
                                             WHERE l.work_item_id = {a}.id), 0)
@@ -709,6 +714,7 @@ fn views_sql() -> String {
     let c6 = "(NOT s.in_cooldown AND s.launch_backoff_until IS NULL AND NOT s.infrastructure_failing AND NOT s.create_budget_exhausted)";
     let create_budget_exhausted = create_budget_exhausted_sql("t", &max_creates, &create_window);
     let run_state = run_state_select(&cooldown);
+    let driver_streak_view = crate::post_start_streak::progression_driver_streak_executions_view_sql();
     let prereq_edges = prereq_task_edges_sql();
     let dependency_waiting = dependency_waiting_view_sql();
     let dependency_cycles = crate::work_dependencies::cycle::members_sql();
@@ -716,6 +722,10 @@ fn views_sql() -> String {
         "{DROP_VIEWS}
 
          CREATE VIEW progression_dependency_cycles AS {dependency_cycles};
+
+         -- Progression executions belonging to a cross-item driver post-start
+         -- failure streak; excluded from per-item infrastructure-failure strikes.
+         {driver_streak_view};
 
          -- Open `blocks` edges, including project members for cycle detection.
          CREATE VIEW progression_prereq_task_edges AS

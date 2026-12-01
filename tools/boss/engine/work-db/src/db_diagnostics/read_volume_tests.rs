@@ -23,6 +23,12 @@ fn seeded(rows: usize) -> (tempfile::TempDir, WorkDb) {
 fn reads_of(db: &WorkDb, work: impl FnOnce(&rusqlite::Connection)) -> HoldReads {
     // A reader is a new connection with an empty cache, as a bulk RPC gets.
     let reader = db.reader().unwrap();
+    // Load the schema before measuring the query itself, so its size does not
+    // turn a primary-key seek into a tracked table read. The data cache stays cold.
+    {
+        let conn = reader.connect().unwrap();
+        conn.prepare("SELECT id FROM read_probe LIMIT 0").unwrap();
+    }
     let conn = reader.connect().unwrap();
     let id = unsafe { conn.handle() } as usize;
     work(&conn);
@@ -55,7 +61,7 @@ fn a_table_walk_is_charged_to_its_statement_and_a_seek_is_not() {
             .unwrap();
         assert_eq!(tag, "tag2000");
     });
-    // A new connection also reads the schema before its first statement.
+    // With the schema loaded, a seek reads only the index path and row.
     assert!(
         seek.pages * 10 < scan.pages,
         "a primary-key seek reads a fraction of the walk: {seek:?} vs {scan:?}"

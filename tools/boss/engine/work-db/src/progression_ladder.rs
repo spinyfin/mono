@@ -42,7 +42,7 @@
 //! matching, so a run that cannot be told apart from the last escalates rather
 //! than looping silently.
 //!
-//! ## Failed launches
+//! ## Failures that do not blame the item
 //!
 //! A progression run whose agent never started (the spawn or its confirmation
 //! failed) is not an attempt on the item: no agent looked at it. A run that
@@ -54,9 +54,12 @@
 //! blame the items. The item is retried when its separate launch backoff ends,
 //! and the wait is reported by `WorkDb::progression_launch_backoff`.
 //!
-//! A question this rung filed while failed launches or environment failures
-//! were still counted has no premise once they are not. Each pass withdraws
-//! such a question ([`retract_unwarranted_questions`]) and puts the item back
+//! Cross-item driver streak failures are also excluded: the driver, rather
+//! than an isolated item, is failing across its newest five runs.
+//!
+//! A question this rung filed while launch, environment, or driver-streak
+//! failures were still counted has no premise once they are not. Each pass
+//! withdraws such a question ([`retract_unwarranted_questions`]) and puts the item back
 //! as "keep trying" would, without the owner having to answer it. A question
 //! whose two runs did start and then died for a reason about the item is
 //! untouched.
@@ -216,12 +219,17 @@ pub struct LadderRun {
     /// on the item, so the infrastructure-failure rung does not count it.
     #[builder(default)]
     pub environment_failed: bool,
+    /// The run belonged to a cross-item post-start driver failure streak. The
+    /// fault is the driver, not the item, so the infrastructure-failure rung
+    /// does not count it.
+    #[builder(default)]
+    pub driver_streak_failed: bool,
 }
 
 impl LadderRun {
     /// True when this run is not evidence about the item.
     fn skipped_as_item_failure(&self) -> bool {
-        self.launch_failed || self.environment_failed
+        self.launch_failed || self.environment_failed || self.driver_streak_failed
     }
 
     fn infrastructure_failure(&self) -> bool {
@@ -435,7 +443,8 @@ fn runs_since(conn: &Connection, item_id: &str, since: Floor) -> Result<Vec<Ladd
                  ORDER BY p.created_at DESC, p.id DESC LIMIT 1),
                 NULLIF({error_sql}, ''),
                 CAST(x.created_at AS INTEGER),
-                {launch_failed}
+                {launch_failed},
+                EXISTS (SELECT 1 FROM progression_driver_streak_executions ds WHERE ds.execution_id = x.id)
          FROM work_executions x
          WHERE x.work_item_id = ?1 AND x.kind = 'progression'
            AND x.status IN ('completed', 'failed', 'orphaned', 'abandoned')
@@ -463,6 +472,7 @@ fn runs_since(conn: &Connection, item_id: &str, since: Floor) -> Result<Vec<Ladd
             .created_at(row.get(7)?)
             .launch_failed(row.get(8)?)
             .environment_failed(environment_failed)
+            .driver_streak_failed(row.get(9)?)
             .build())
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -564,8 +574,8 @@ pub(crate) fn run_pass<T>(
 }
 
 /// `operator_questions.withdrawn_reason` of a question the engine took back
-/// because the runs it counted were failed launches.
-pub(crate) const WITHDRAWN_LAUNCH_FAILURES_NOT_COUNTED: &str = "launch_failures_not_counted";
+/// because the runs it counted were launch, environment, or driver-streak failures.
+pub(crate) const WITHDRAWN_NON_ITEM_FAILURES: &str = "non_item_failures_not_counted";
 
 /// What [`retract_unwarranted_questions`] did.
 #[derive(Debug, Default)]
@@ -584,8 +594,8 @@ pub(crate) struct LadderRetraction {
 ///
 /// The one way an asked item stops being infrastructure-failing without an
 /// answer is that the runs the question counted are not counted any more:
-/// they were failed launches or host-environment errors, which say nothing
-/// about the item (see the module documentation). The question's premise
+/// they were failed launches, host-environment errors, or cross-item driver
+/// streak failures, which say nothing about the item (see the module documentation). The question's premise
 /// ("crashed or timed out twice in a row while looking at this item") was
 /// never true of them, so the engine takes its own question back instead of
 /// leaving the item parked on it. The ladder's reset point is not moved: there
@@ -619,7 +629,7 @@ pub(crate) fn retract_unwarranted_questions(
             savepoint.execute(
                 "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = ?2
                  WHERE id = ?1 AND status = 'open'",
-                params![question_id, WITHDRAWN_LAUNCH_FAILURES_NOT_COUNTED],
+                params![question_id, WITHDRAWN_NON_ITEM_FAILURES],
             )?;
             restore_prior(
                 &savepoint,
