@@ -111,17 +111,21 @@ struct TokenUsageOverTimeView: View {
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, minHeight: 160)
                     } else {
-                        LazyVGrid(
-                            columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
-                            alignment: .leading,
-                            spacing: 12
-                        ) {
-                            tokensCard(mapper)
-                            workCard(mapper)
-                            normalizedCard(mapper)
-                            mixCard(mapper)
+                        Grid(alignment: .topLeading, horizontalSpacing: 12, verticalSpacing: 12) {
+                            GridRow {
+                                tokensCard(mapper)
+                                workCard(mapper)
+                            }
+                            GridRow {
+                                normalizedCard(mapper)
+                                mixCard(mapper)
+                            }
                             if estimateUsd {
-                                usdCard(mapper)
+                                GridRow {
+                                    usdCard(mapper)
+                                    Color.clear
+                                        .gridCellUnsizedAxes([.horizontal, .vertical])
+                                }
                             }
                         }
                     }
@@ -486,7 +490,7 @@ private struct UsageChartCard<Accessory: View, Content: View>: View {
             content()
         }
         .padding(12)
-        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.2)))
     }
