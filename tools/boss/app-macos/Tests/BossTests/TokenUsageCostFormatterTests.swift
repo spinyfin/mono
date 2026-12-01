@@ -14,6 +14,8 @@ final class TokenUsageCostFormatterTests: XCTestCase {
         name: String = "Fix cursor flicker",
         workItemId: String = "task_1",
         driver: String? = "claude",
+        caveats: [UsageCaveat] = [],
+        convention: InputConvention = .unknown,
         usd: Double? = nil,
         unsplit: Bool = false
     ) -> CostTopRow {
@@ -32,6 +34,8 @@ final class TokenUsageCostFormatterTests: XCTestCase {
             status: "completed",
             totalTokens: total,
             driver: driver,
+            caveats: caveats,
+            inputConvention: convention,
             estimatedUsd: usd,
             unsplitCacheWrite: unsplit,
             model: "opus"
@@ -50,11 +54,13 @@ final class TokenUsageCostFormatterTests: XCTestCase {
         zero: UInt32 = 0,
         partial: Bool = false,
         usd: Double? = nil,
-        usdPartial: Bool = false
+        usdPartial: Bool = false,
+        containsGross: Bool = false
     ) -> CostMeasurement {
         CostMeasurement(
             usageUnavailable: [],
             tokensPartial: partial,
+            containsGross: containsGross,
             agentActiveMs: 90_000,
             cacheCreationTokens: cacheWrite,
             cacheReadTokens: cacheRead,
@@ -74,7 +80,9 @@ final class TokenUsageCostFormatterTests: XCTestCase {
         overall: CostMeasurement,
         revisions: UInt32 = 0,
         executions: [ExecutionCostRow] = [],
-        gaps: [String] = []
+        gaps: [String] = [],
+        firstRunCreatedAtEpochS: Int64? = nil,
+        lastRunCreatedAtEpochS: Int64? = nil
     ) -> TaskCostReport {
         TaskCostReport(
             workItemId: "task_1",
@@ -84,7 +92,9 @@ final class TokenUsageCostFormatterTests: XCTestCase {
             name: "Fix cursor flicker",
             overall: overall,
             pricingGaps: gaps,
-            revisionsIncluded: revisions
+            revisionsIncluded: revisions,
+            firstRunCreatedAtEpochS: firstRunCreatedAtEpochS,
+            lastRunCreatedAtEpochS: lastRunCreatedAtEpochS
         )
     }
 
@@ -144,6 +154,8 @@ final class TokenUsageCostFormatterTests: XCTestCase {
         let row = try XCTUnwrap(report.rows.first)
         XCTAssertNil(row.cacheCreationTokens, "a null class stays unknown")
         XCTAssertEqual(row.driver, "codex")
+        XCTAssertTrue(row.caveats.isEmpty, "omitted caveats decode as empty")
+        XCTAssertEqual(row.inputConvention, .unknown)
         XCTAssertNil(row.estimatedUsd)
         XCTAssertNil(row.model)
         XCTAssertFalse(row.unsplitCacheWrite, "omitted by the engine when false")
@@ -177,6 +189,9 @@ final class TokenUsageCostFormatterTests: XCTestCase {
         let report = try XCTUnwrap(TaskCostReport.parse(json))
         XCTAssertEqual(report.revisionsIncluded, 0)
         XCTAssertNil(report.shortId)
+        XCTAssertFalse(report.overall.containsGross)
+        XCTAssertNil(report.firstRunCreatedAtEpochS)
+        XCTAssertNil(report.lastRunCreatedAtEpochS)
     }
 
     // MARK: - Top runs rows
@@ -239,6 +254,19 @@ final class TokenUsageCostFormatterTests: XCTestCase {
             ["tokens_partial"],
             "the cache-write pricing caveat only matters when an estimate is shown"
         )
+        let fromEngine = topRow(caveats: [
+            UsageCaveat(code: "subagents_excluded", detail: nil),
+            UsageCaveat(code: "tokens_partial", detail: nil),
+            UsageCaveat(code: "unsplit_cache_write", detail: nil),
+        ])
+        XCTAssertEqual(
+            TokenUsageFormatter.topRunCaveats(fromEngine, estimateRequested: true).map(\.code),
+            ["subagents_excluded", "tokens_partial", "unsplit_cache_write"]
+        )
+        XCTAssertEqual(
+            TokenUsageFormatter.topRunCaveats(fromEngine, estimateRequested: false).map(\.code),
+            ["subagents_excluded", "tokens_partial"]
+        )
     }
 
     func testRankingKeepsTheEnginesOrderAndNumbersFromOne() {
@@ -295,13 +323,25 @@ final class TokenUsageCostFormatterTests: XCTestCase {
         XCTAssertTrue(TokenUsageFormatter.topRunsHeadline(two).hasPrefix("Top 2 runs by total tokens"))
     }
 
-    func testMixedConventionNoteNeedsCodexNextToAnotherDriver() {
-        let mixed = topReport(rows: [topRow(runId: "a", driver: "codex"), topRow(runId: "b", driver: "claude")])
+    func testMixedConventionNoteNeedsGrossNextToNetAndIgnoresUnknown() {
+        let mixed = topReport(rows: [
+            topRow(runId: "a", convention: .gross),
+            topRow(runId: "b", convention: .net),
+        ])
         XCTAssertNotNil(TokenUsageFormatter.topRunsMixedConventionNote(mixed))
-        let codexOnly = topReport(rows: [topRow(runId: "a", driver: "codex"), topRow(runId: "b", driver: "codex")])
-        XCTAssertNil(TokenUsageFormatter.topRunsMixedConventionNote(codexOnly))
-        let noCodex = topReport(rows: [topRow(runId: "a", driver: "claude"), topRow(runId: "b", driver: nil)])
-        XCTAssertNil(TokenUsageFormatter.topRunsMixedConventionNote(noCodex))
+        let grossOnly = topReport(rows: [
+            topRow(runId: "a", convention: .gross),
+            topRow(runId: "b", convention: .gross),
+        ])
+        XCTAssertNil(TokenUsageFormatter.topRunsMixedConventionNote(grossOnly))
+        let grossAndUnknown = topReport(rows: [
+            topRow(runId: "a", convention: .gross),
+            topRow(runId: "b", driver: nil, convention: .unknown),
+        ])
+        XCTAssertNil(
+            TokenUsageFormatter.topRunsMixedConventionNote(grossAndUnknown),
+            "an unknown convention is not a second convention"
+        )
     }
 
     // MARK: - Work-item cost
@@ -319,6 +359,15 @@ final class TokenUsageCostFormatterTests: XCTestCase {
         XCTAssertEqual(summary.activeTime, "1m 30s")
         XCTAssertNil(summary.usd, "no USD row until the estimate toggle is on")
         XCTAssertNil(summary.usdNote)
+        XCTAssertFalse(summary.total.display.contains("gross"))
+    }
+
+    func testCodexItemTotalIsMarkedGross() {
+        let summary = TokenUsageFormatter.workItemCostSummary(
+            report(overall: measurement(containsGross: true)),
+            estimateUsd: false
+        )
+        XCTAssertTrue(summary.total.display.contains("gross"))
     }
 
     func testRevisionsSentence() {
@@ -544,6 +593,54 @@ final class TokenUsageCostFormatterTests: XCTestCase {
     }
 
     @MainActor
+    func testOpenInTokenUsageBeforeFirstResponseDoesNotJumpUnbounded() {
+        let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        model.engine.simulateConnectedForTesting = true
+        model.isConnected = true
+        model.requestWorkItemCost(workItemId: "task_a", estimateUsd: false)
+        let requestId = model.workItemCosts["task_a"]?.pendingRequestId
+        XCTAssertNotNil(requestId)
+        XCTAssertNil(model.workItemCosts["task_a"]?.report)
+
+        model.openWorkItemInTokenUsage(workItemId: "task_a")
+        XCTAssertNil(model.tokenUsageFocus, "must not jump all-history before the report lands")
+        XCTAssertEqual(model.pendingTokenUsageOpenWorkItemId, "task_a")
+
+        var loaded = report(
+            overall: measurement(),
+            firstRunCreatedAtEpochS: 100,
+            lastRunCreatedAtEpochS: 250
+        )
+        loaded.workItemId = "task_a"
+        model.receiveWorkItemCost(loaded, requestId: requestId)
+        XCTAssertEqual(model.tokenUsageFocus?.workItemId, "task_a")
+        XCTAssertEqual(model.tokenUsageFocus?.firstRunCreatedAtEpochS, 100)
+        XCTAssertEqual(model.tokenUsageFocus?.lastRunCreatedAtEpochS, 250)
+        XCTAssertNil(model.pendingTokenUsageOpenWorkItemId)
+    }
+
+    @MainActor
+    func testOpenInTokenUsageWithNoRunsIsDistinctFromUnloaded() throws {
+        let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        model.engine.simulateConnectedForTesting = true
+        model.isConnected = true
+        model.requestWorkItemCost(workItemId: "task_a", estimateUsd: false)
+        let requestId = model.workItemCosts["task_a"]?.pendingRequestId
+        var empty = report(overall: measurement(measured: 0, runsTotal: 0))
+        empty.workItemId = "task_a"
+        model.receiveWorkItemCost(empty, requestId: requestId)
+        XCTAssertNotNil(model.workItemCosts["task_a"]?.report)
+        XCTAssertNil(model.workItemCosts["task_a"]?.report?.firstRunCreatedAtEpochS)
+
+        model.openWorkItemInTokenUsage(workItemId: "task_a")
+        let request = try XCTUnwrap(model.tokenUsageFocus)
+        XCTAssertEqual(request.workItemId, "task_a")
+        XCTAssertNil(request.firstRunCreatedAtEpochS)
+        XCTAssertNil(request.lastRunCreatedAtEpochS)
+        XCTAssertNil(TokenUsageFocus.jumpBounds(from: request))
+    }
+
+    @MainActor
     func testFocusRequestIsDistinctPerAsk() {
         let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
         model.requestTokenUsageFocus(workItemId: "task_a")
@@ -555,22 +652,49 @@ final class TokenUsageCostFormatterTests: XCTestCase {
     }
 
     func testFocusJumpQueryIsUnscopedAllHistory() {
-        XCTAssertTrue(TokenUsageFocus.queryMatchesJump(focusJumpQuery()))
+        let request = TokenUsageFocusRequest(workItemId: "task_1")
+        XCTAssertTrue(TokenUsageFocus.queryMatchesJump(focusJumpQuery(), request: request))
         var filtered = focusJumpQuery()
         filtered.filters = [UsageFilter(dimension: .driver, values: ["claude"])]
         XCTAssertFalse(
-            TokenUsageFocus.queryMatchesJump(filtered),
+            TokenUsageFocus.queryMatchesJump(filtered, request: request),
             "a filtered all-history query is not the jump's query"
         )
         var grouped = focusJumpQuery()
         grouped.groupBy = [.driver]
-        XCTAssertFalse(TokenUsageFocus.queryMatchesJump(grouped))
+        XCTAssertFalse(TokenUsageFocus.queryMatchesJump(grouped, request: request))
         var recent = focusJumpQuery()
         recent.sinceEpochS = 1_784_000_000
-        XCTAssertFalse(TokenUsageFocus.queryMatchesJump(recent))
+        XCTAssertFalse(TokenUsageFocus.queryMatchesJump(recent, request: request))
         var experiment = focusJumpQuery()
         experiment.experiment = "batched_search"
-        XCTAssertFalse(TokenUsageFocus.queryMatchesJump(experiment))
+        XCTAssertFalse(TokenUsageFocus.queryMatchesJump(experiment, request: request))
+        var rolledDown = focusJumpQuery()
+        rolledDown.rollUpRevisions = false
+        XCTAssertFalse(
+            TokenUsageFocus.queryMatchesJump(rolledDown, request: request),
+            "a leftover all-history report with roll-up off is not the jump's query"
+        )
+    }
+
+    func testFocusJumpRangeCoversTheItemsRunSpan() throws {
+        let request = TokenUsageFocusRequest(
+            workItemId: "task_1",
+            firstRunCreatedAtEpochS: 100,
+            lastRunCreatedAtEpochS: 250
+        )
+        let bounds = try XCTUnwrap(TokenUsageFocus.jumpBounds(from: request))
+        XCTAssertEqual(bounds.since, 100)
+        XCTAssertEqual(bounds.until, 251)
+        var matching = focusJumpQuery()
+        matching.sinceEpochS = 100
+        matching.untilEpochS = 251
+        XCTAssertTrue(TokenUsageFocus.queryMatchesJump(matching, request: request))
+        XCTAssertFalse(
+            TokenUsageFocus.queryMatchesJump(focusJumpQuery(), request: request),
+            "all-history is not the jump's query when the item has a run span"
+        )
+        XCTAssertNil(TokenUsageFocus.jumpBounds(from: TokenUsageFocusRequest(workItemId: "task_1")))
     }
 
     func testFocusSettlementWaitsForMatchingReport() {

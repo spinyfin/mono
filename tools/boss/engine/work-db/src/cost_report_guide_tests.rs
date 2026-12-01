@@ -201,7 +201,21 @@ fn a_completed_review_guide_run_is_in_the_window_and_task_cost_records_with_its_
     let for_task = db.cost_records_for_work_item(&task).unwrap();
     let kinds: Vec<&str> = for_task.iter().map(|record| record.execution_kind.as_str()).collect();
     assert_eq!(kinds, ["chore_implementation", "pr_review_guide"]);
-    assert_eq!(for_task[1], *guide, "both fetches project the guide run identically");
+    let mut expected = guide.clone();
+    expected.driver = for_task[1].driver.clone();
+    assert_eq!(
+        for_task[1], expected,
+        "both fetches project the guide run identically aside from driver resolution"
+    );
+    assert!(
+        guide.driver.is_none(),
+        "the window fetch leaves a NULL launch tuple as stored"
+    );
+    assert_eq!(
+        for_task[1].driver.as_deref(),
+        Some("codex"),
+        "the work-item fetch resolves a NULL review-guide launch tuple"
+    );
 }
 
 #[test]

@@ -151,6 +151,7 @@ extension ChatViewModel {
             return
         }
         _ = workItemCosts[key]?.receive(report, requestId: requestId)
+        fulfillPendingTokenUsageOpen(for: key)
     }
 
     func receiveWorkItemCostError(message: String, requestId: String?) -> Bool {
@@ -164,8 +165,45 @@ extension ChatViewModel {
 
     /// Ask the Token Usage window to show one work item's runs. The caller
     /// opens the window; the window applies and clears the request.
-    func requestTokenUsageFocus(workItemId: String) {
-        tokenUsageFocus = TokenUsageFocusRequest(workItemId: workItemId)
+    func requestTokenUsageFocus(
+        workItemId: String,
+        firstRunCreatedAtEpochS: Int64? = nil,
+        lastRunCreatedAtEpochS: Int64? = nil
+    ) {
+        tokenUsageFocus = TokenUsageFocusRequest(
+            workItemId: workItemId,
+            firstRunCreatedAtEpochS: firstRunCreatedAtEpochS,
+            lastRunCreatedAtEpochS: lastRunCreatedAtEpochS
+        )
+    }
+
+    /// Open Token Usage for a work item. Issues the jump immediately when the
+    /// cost report is already loaded, including the no-runs case (nil span).
+    /// While the first report is still in flight, records the intent and waits:
+    /// jumping now would fall back to unscoped all-history.
+    func openWorkItemInTokenUsage(workItemId: String) {
+        if let report = workItemCosts[workItemId]?.report {
+            pendingTokenUsageOpenWorkItemId = nil
+            requestTokenUsageFocus(
+                workItemId: workItemId,
+                firstRunCreatedAtEpochS: report.firstRunCreatedAtEpochS,
+                lastRunCreatedAtEpochS: report.lastRunCreatedAtEpochS
+            )
+            return
+        }
+        pendingTokenUsageOpenWorkItemId = workItemId
+        tokenUsageFocus = nil
+    }
+
+    private func fulfillPendingTokenUsageOpen(for workItemId: String) {
+        guard pendingTokenUsageOpenWorkItemId == workItemId else { return }
+        pendingTokenUsageOpenWorkItemId = nil
+        guard let report = workItemCosts[workItemId]?.report else { return }
+        requestTokenUsageFocus(
+            workItemId: workItemId,
+            firstRunCreatedAtEpochS: report.firstRunCreatedAtEpochS,
+            lastRunCreatedAtEpochS: report.lastRunCreatedAtEpochS
+        )
     }
 
     func receiveTokenUsageSeries(_ report: TokenUsageSeriesReport, requestId: String?) {

@@ -53,17 +53,31 @@ extension TokenUsageFormatter {
         return figure
     }
 
-    /// The caveats the top-runs reply carries: partial classes and the
-    /// single-rate cache-write pricing. Codes match the rows report's.
+    /// The caveats the top-runs reply carries. USD-only codes stay hidden
+    /// when the estimate toggle is off. An older engine that omitted `caveats`
+    /// still surfaces partial classes and unsplit cache-write from the flags.
     static func topRunCaveats(_ row: CostTopRow, estimateRequested: Bool) -> [UsageCaveat] {
-        var caveats: [UsageCaveat] = []
-        if row.tokensPartial {
-            caveats.append(UsageCaveat(code: "tokens_partial", detail: nil))
+        let source: [UsageCaveat]
+        if row.caveats.isEmpty {
+            var fallback: [UsageCaveat] = []
+            if row.tokensPartial {
+                fallback.append(UsageCaveat(code: "tokens_partial", detail: nil))
+            }
+            if estimateRequested, row.unsplitCacheWrite {
+                fallback.append(UsageCaveat(code: "unsplit_cache_write", detail: nil))
+            }
+            source = fallback
+        } else {
+            source = row.caveats
         }
-        if estimateRequested, row.unsplitCacheWrite {
-            caveats.append(UsageCaveat(code: "unsplit_cache_write", detail: nil))
+        return source.filter { caveat in
+            switch caveat.code {
+            case "unsplit_cache_write", "estimate_only":
+                return estimateRequested
+            default:
+                return true
+            }
         }
-        return caveats
     }
 
     /// SF Symbol for a caveat code; unknown codes get a generic icon so an
@@ -117,12 +131,17 @@ extension TokenUsageFormatter {
         return "Top \(runs) by total tokens · \(rangeSentence(sinceEpochS: report.sinceEpochS, untilEpochS: report.untilEpochS))"
     }
 
-    /// Codex input already includes cache reads, so ranking its runs by total
-    /// against other drivers is not like for like. Same warning the Breakdown
-    /// shows when its rows mix conventions.
+    /// Gross-input runs mixed with net-input runs are not like for like when
+    /// ranked by total. Same rule as `TokenUsageTree.mixesInputConventions`:
+    /// unknown conventions are ignored, never treated as a second convention.
     static func topRunsMixedConventionNote(_ report: TopCostReport) -> String? {
-        let drivers = Set(report.rows.map { $0.driver ?? "" })
-        guard drivers.contains("codex"), drivers.count > 1 else { return nil }
+        var seen = Set<InputConvention>()
+        for row in report.rows {
+            if row.inputConvention != .unknown {
+                seen.insert(row.inputConvention)
+            }
+        }
+        guard seen.contains(.gross), seen.contains(.net) else { return nil }
         return "Codex input already includes cache reads, so ranking by Total is not comparable across drivers."
     }
 
@@ -164,7 +183,7 @@ extension TokenUsageFormatter {
 
     static func workItemCostSummary(_ report: TaskCostReport, estimateUsd: Bool) -> WorkItemCostSummary {
         let overall = report.overall
-        let total = measurementTotal(overall, dominantCaveat: nil)
+        let total = measurementTotal(overall, containsGross: overall.containsGross, dominantCaveat: nil)
         let classes = [
             ClassFigure(title: "Input", figure: measurementClass(overall.inputTokens, measurement: overall)),
             ClassFigure(title: "Output", figure: measurementClass(overall.outputTokens, measurement: overall)),
@@ -212,7 +231,11 @@ extension TokenUsageFormatter {
                 kind: row.kind,
                 status: row.status,
                 models: row.models.isEmpty ? "model not recorded" : row.models.joined(separator: ", "),
-                total: measurementTotal(row.measurement, dominantCaveat: nil),
+                total: measurementTotal(
+                    row.measurement,
+                    containsGross: row.measurement.containsGross,
+                    dominantCaveat: nil
+                ),
                 runs: runsRatio(measured: row.measurement.runsMeasured, total: row.measurement.runsTotal)
             )
         }

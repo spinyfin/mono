@@ -54,6 +54,22 @@ struct WorkItemCostSection: View {
         model.requestWorkItemCost(workItemId: workItemId, estimateUsd: estimateUsd)
     }
 
+    private var openTokenUsageHelp: String {
+        if state.report == nil {
+            if state.loading {
+                return "Waiting for this item's cost report"
+            }
+            if state.error != nil {
+                return "Cost report failed; refresh before opening Token Usage"
+            }
+            return "Cost has not loaded yet"
+        }
+        if state.report?.firstRunCreatedAtEpochS == nil {
+            return "This item has no recorded runs; Token Usage will open unscoped"
+        }
+        return "Show this item's runs in the Token Usage window"
+    }
+
     private var header: some View {
         HStack(spacing: 8) {
             Text("Cost").font(.headline)
@@ -70,12 +86,13 @@ struct WorkItemCostSection: View {
             .disabled(!model.isConnected)
             .help(model.isConnected ? "Refresh cost" : "Waiting for engine connection")
             Button("Open in Token Usage") {
-                model.requestTokenUsageFocus(workItemId: workItemId)
+                model.openWorkItemInTokenUsage(workItemId: workItemId)
                 openWindow(id: "token-usage")
             }
             .buttonStyle(.link)
             .font(.caption)
-            .help("Show this item's runs in the Token Usage window")
+            .disabled(state.report == nil)
+            .help(openTokenUsageHelp)
             .accessibilityIdentifier("work-item-cost-open-token-usage")
         }
     }

@@ -1373,7 +1373,11 @@ fn format_measurement_tokens(value: &CostMeasurement) -> String {
     if value.runs_measured == 0 && value.runs_unmeasured > 0 {
         "unknown".into()
     } else {
-        format_token_total(value.total_tokens, value.tokens_partial)
+        let mut text = format_token_total(value.total_tokens, value.tokens_partial);
+        if value.contains_gross {
+            text.push_str(" (gross)");
+        }
+        text
     }
 }
 

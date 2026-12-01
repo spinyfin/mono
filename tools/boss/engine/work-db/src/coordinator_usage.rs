@@ -1412,7 +1412,8 @@ pub(super) fn query_coordinator_cost_records(
                 model, driver, input_tokens, output_tokens,
                 cache_creation_tokens, cache_read_tokens,
                 agent_active_ms, usage_unavailable,
-                cache_creation_5m_tokens, cache_creation_1h_tokens
+                cache_creation_5m_tokens, cache_creation_1h_tokens,
+                launched_model
          FROM coordinator_usage_slices
          WHERE bucket_start_epoch_s >= ?1 AND bucket_start_epoch_s < ?2
          ORDER BY bucket_start_epoch_s ASC, id ASC",
@@ -1439,6 +1440,7 @@ fn map_cost_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
         created_at_epoch_s: row.get(3)?,
         work_item_short_id: None,
         model: row.get(5)?,
+        execution_model: row.get(15)?,
         reasoning: None,
         effort_level: None,
         input_tokens: row.get(7)?,
@@ -1625,6 +1627,7 @@ mod tests {
         let records = db.cost_records_for_window(0, 10_000).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].execution_kind, COORDINATOR_USAGE_KIND);
+        assert_eq!(records[0].execution_model.as_deref(), Some("opus"));
         assert_eq!(records[0].input_tokens, Some(1_000));
         assert_eq!(records[0].output_tokens, Some(200));
         assert_eq!(records[0].cache_creation_tokens, Some(500));

@@ -10,7 +10,8 @@
 use std::collections::BTreeSet;
 
 use boss_protocol::{
-    CallStats, CostMeasurement, RunCoverage, RunToolCalls, ToolCallClass, ToolCallClassAverage, ToolCallStats,
+    CallStats, CostMeasurement, InputConvention, RunCoverage, RunToolCalls, ToolCallClass, ToolCallClassAverage,
+    ToolCallStats,
 };
 
 /// The USD outcome for one run.
@@ -76,6 +77,7 @@ pub struct RunSample<'a> {
     pub agent_active_ms: Option<i64>,
     pub usage_unavailable: Option<&'a str>,
     pub usd: UsdOutcome,
+    pub convention: InputConvention,
 }
 
 /// Running totals for one set of runs, folded in one pass.
@@ -96,6 +98,7 @@ pub struct RunFold {
     priced_usd: f64,
     usd_partial: bool,
     unsplit_cache_write_runs: u32,
+    contains_gross: bool,
 }
 
 impl RunFold {
@@ -112,6 +115,9 @@ impl RunFold {
         self.measured += 1;
         if coverage == RunCoverage::Zero {
             self.zero += 1;
+        }
+        if run.convention == InputConvention::Gross {
+            self.contains_gross = true;
         }
         let tokens = run.tokens;
         for (name, value, sum) in [
@@ -167,6 +173,7 @@ impl RunFold {
             .total_tokens(self.input + self.output + self.cache_creation + self.cache_read)
             .maybe_estimated_usd((self.priced_runs > 0).then_some(self.priced_usd))
             .unsplit_cache_write_runs(self.unsplit_cache_write_runs)
+            .contains_gross(self.contains_gross)
             .build()
     }
 }
@@ -354,6 +361,7 @@ mod tests {
             agent_active_ms: Some(10),
             usage_unavailable: None,
             usd,
+            convention: InputConvention::Unknown,
         }
     }
 
@@ -438,5 +446,33 @@ mod tests {
         assert!(!m.estimated_usd_partial);
         assert_eq!(m.estimated_usd, Some(1.5));
         assert_eq!(m.unsplit_cache_write_runs, 1);
+    }
+
+    #[test]
+    fn measured_gross_runs_mark_the_total() {
+        let mut fold = RunFold::default();
+        fold.add(&RunSample {
+            tokens: all(1),
+            agent_active_ms: Some(1),
+            usage_unavailable: None,
+            usd: UsdOutcome::NotRequested,
+            convention: InputConvention::Gross,
+        });
+        fold.add(&sample(all(1), UsdOutcome::NotRequested));
+        assert!(fold.finish().contains_gross);
+    }
+
+    #[test]
+    fn unmeasured_gross_runs_do_not_mark_the_total() {
+        let mut fold = RunFold::default();
+        fold.add(&RunSample {
+            tokens: RunTokens::default(),
+            agent_active_ms: None,
+            usage_unavailable: None,
+            usd: UsdOutcome::NotRequested,
+            convention: InputConvention::Gross,
+        });
+        fold.add(&sample(all(1), UsdOutcome::NotRequested));
+        assert!(!fold.finish().contains_gross);
     }
 }
