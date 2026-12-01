@@ -37,6 +37,11 @@ invocations:
     output_groups:
       - clippy_checks
     build_flags:
+      # CI builds the Checkleft executable in opt for its Wasmtime runtime.
+      # Do not inherit that mode for linting: even metadata-only compilation
+      # otherwise optimizes dependency MIR before serializing it. Keep this
+      # override on both the aspect build and artifact cquery, after CI flags.
+      - "--compilation_mode=fastbuild"
       # Linting needs dependency metadata, not optimized object code. Paired with
       # the rules_rust Clippy metadata patch for binary and test targets.
       - "--@rules_rust//rust/settings:pipelined_compilation=true"

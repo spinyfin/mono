@@ -19,8 +19,10 @@ set -euo pipefail
 # much slower because its embedded wasmtime/Cranelift JIT runs unoptimized
 # (~17x slower per docs/investigations/checkleft-lib-test-wasm-compile-timeout.md),
 # which costs more than the re-analysis a shared fastbuild config would save.
-# checkleft's own bazel invocations read CI_BAZEL_FLAGS, so the analysis cache
-# stays shared.
+# checkleft's own bazel invocations read CI_BAZEL_FLAGS. lint/rust overrides
+# compilation_mode to fastbuild for its metadata-only build and artifact query:
+# optimizing dependency MIR adds work even without object code generation.
+# The Checkleft executable and its Wasmtime runtime remain optimized.
 # Do not set CI_BAZEL_VERIFY_ONLY: ci-strip is not used here.
 CI_BAZEL_STEP_FLAGS="--compilation_mode=opt"
 CI_REMOTE_EXECUTION_ALLOWED=1
