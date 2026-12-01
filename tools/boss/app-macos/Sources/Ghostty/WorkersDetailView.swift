@@ -286,7 +286,9 @@ struct WorkerSlotView: View, @MainActor Equatable {
     /// other closure.
     let terminalContent: WorkerTerminalContent?
 
-    typealias WorkerTerminalContent = @MainActor (GhosttyRuntime, TerminalPaneSession, Bool) -> AnyView
+    /// Arguments: runtime, session, live-state-present, surface-visible. The
+    /// visibility is computed once in `terminal(_:)` for both branches.
+    typealias WorkerTerminalContent = @MainActor (GhosttyRuntime, TerminalPaneSession, Bool, Bool) -> AnyView
 
     init(
         runtime: GhosttyRuntime,
@@ -356,19 +358,18 @@ struct WorkerSlotView: View, @MainActor Equatable {
     }
 
     private func terminal(_ session: TerminalPaneSession) -> some View {
-        Group {
+        // The surface stays mounted at opacity 0 under a placeholder or
+        // viewer-missing card; only its rendering stops.
+        let surfaceVisible = Self.surfaceVisible(isCellVisible: isCellVisible, bodyKind: snapshot.bodyKind)
+        return Group {
             if let terminalContent {
-                terminalContent(runtime, session, snapshot.live != nil)
+                terminalContent(runtime, session, snapshot.live != nil, surfaceVisible)
             } else {
                 WorkerPaneTerminalView(
                     runtime: runtime,
                     session: session,
                     liveStatePresent: snapshot.live != nil,
-                    // The surface stays mounted at opacity 0 under a
-                    // placeholder or viewer-missing card.
-                    isSurfaceVisible: Self.surfaceVisible(
-                        isCellVisible: isCellVisible, bodyKind: snapshot.bodyKind
-                    )
+                    isSurfaceVisible: surfaceVisible
                 )
             }
         }

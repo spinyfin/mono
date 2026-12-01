@@ -8,6 +8,7 @@ use boss_protocol::{DoingSection, ExecutionKind, FrontendEvent, LiveWorkerState,
 
 use super::ServerState;
 use super::queued_dispatch::{DispatchGate, classify_queued_dispatch};
+use super::republish_coalescer::ReopenOnDrop;
 use boss_work_db::WorkDb;
 
 impl ServerState {
@@ -80,30 +81,18 @@ impl ServerState {
             return;
         }
 
-        /// Reopens the coalescer on any exit that skips the RUNNING -> IDLE
-        /// transition: a panic, the state being gone, or the future being
-        /// dropped. Without it every later request would only mark DIRTY.
-        struct ReopenOnExit(std::sync::Weak<ServerState>, bool);
-        impl Drop for ReopenOnExit {
-            fn drop(&mut self) {
-                if self.1
-                    && let Some(state) = self.0.upgrade()
-                {
-                    state.queued_dispatch_coalesce_state.reset();
-                }
-            }
-        }
-
+        // Armed before the spawn so a task dropped before its first poll
+        // (runtime shutdown with the task still queued) still reopens it.
         let weak = Arc::downgrade(self);
+        let mut reopen = ReopenOnDrop::armed(weak.clone(), |s: &ServerState| &s.queued_dispatch_coalesce_state);
         handle.spawn(async move {
-            let mut reopen = ReopenOnExit(weak.clone(), true);
             loop {
                 let Some(state) = weak.upgrade() else {
                     return;
                 };
                 state.republish_queued_dispatch_if_changed().await;
                 if !state.queued_dispatch_coalesce_state.finish_pass() {
-                    reopen.1 = false;
+                    reopen.disarm();
                     return;
                 }
             }

@@ -31,7 +31,7 @@ final class WorkerSlotViewLifecycleTests: XCTestCase {
                 interactivePoolSize: 16, automationPoolSize: 8, reviewPoolSize: 16
             )
         }
-        func rootView(placeholder: Bool) -> some View {
+        func rootView(placeholder: Bool, cellVisible: Bool = true) -> some View {
             AgentSurfaceCollection(
                 runIds: grid.renderRunIds(attached: workspace.viewersByRunId.keys),
                 layout: grid.layout,
@@ -45,8 +45,10 @@ final class WorkerSlotViewLifecycleTests: XCTestCase {
                         live: nil,
                         isPlaceholder: placeholder, cachedPersona: nil, viewerAttachFailure: nil
                     ),
-                    terminalContent: { _, session, _ in
-                        AnyView(TerminalProbe(sessionId: session.id, recorder: recorder))
+                    isCellVisible: cellVisible,
+                    terminalContent: { _, session, _, surfaceVisible in
+                        recorder.lastSurfaceVisible = surfaceVisible
+                        return AnyView(TerminalProbe(sessionId: session.id, recorder: recorder))
                     }
                 )
                 .equatable()
@@ -61,6 +63,28 @@ final class WorkerSlotViewLifecycleTests: XCTestCase {
         XCTAssertEqual(recorder.created, 1)
         XCTAssertEqual(recorder.dismantled, 0)
         XCTAssertTrue(grid.placement(for: "run-a", area: area).visible)
+
+        XCTAssertEqual(recorder.lastSurfaceVisible, true)
+
+        // Agents screen hidden / cell on an unselected page: the surface
+        // stays mounted but is told it cannot be seen.
+        host.rootView = rootView(placeholder: false, cellVisible: false)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(recorder.lastSurfaceVisible, false)
+        XCTAssertEqual(recorder.created, 1)
+        XCTAssertEqual(recorder.dismantled, 0)
+
+        // Visible again.
+        host.rootView = rootView(placeholder: false)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(recorder.lastSurfaceVisible, true)
+
+        // Placeholder body on a visible cell: still not rendering.
+        host.rootView = rootView(placeholder: true)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(recorder.lastSurfaceVisible, false)
+        XCTAssertEqual(recorder.created, 1)
+        XCTAssertEqual(recorder.dismantled, 0)
 
         // Placeholder (engine-released cell still holding the surface).
         host.rootView = rootView(placeholder: true)
@@ -103,6 +127,7 @@ private final class TerminalRecorder {
     var created = 0
     var dismantled = 0
     var sessionIds: [String] = []
+    var lastSurfaceVisible: Bool?
 }
 
 private struct TerminalProbe: NSViewRepresentable {

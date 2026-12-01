@@ -1,6 +1,7 @@
 //! Lock-free single-flight state for queued-dispatch republish bursts: at
 //! most one pass runs and one trailing pass is remembered.
 
+use std::sync::Weak;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 const IDLE: u8 = 0;
@@ -62,6 +63,42 @@ impl RepublishCoalescer {
     }
 }
 
+/// Reopens the coalescer when a pass ends without reaching
+/// [`RepublishCoalescer::finish_pass`]: a panic, the owner being gone, or the
+/// future being dropped, including before its first poll. Build it
+/// synchronously, before the pass is spawned, so the future owns it from the
+/// moment the state moved to RUNNING.
+pub(super) struct ReopenOnDrop<S> {
+    owner: Weak<S>,
+    coalescer: fn(&S) -> &RepublishCoalescer,
+    armed: bool,
+}
+
+impl<S> ReopenOnDrop<S> {
+    pub(super) fn armed(owner: Weak<S>, coalescer: fn(&S) -> &RepublishCoalescer) -> Self {
+        Self {
+            owner,
+            coalescer,
+            armed: true,
+        }
+    }
+
+    /// The pass reached IDLE through `finish_pass`; do nothing on drop.
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl<S> Drop for ReopenOnDrop<S> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Some(owner) = self.owner.upgrade()
+        {
+            (self.coalescer)(&owner).reset();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,5 +143,34 @@ mod tests {
         assert!(!c.request());
         c.reset();
         assert!(c.request());
+    }
+
+    struct Owner(RepublishCoalescer);
+
+    #[test]
+    fn future_dropped_before_first_poll_reopens_the_coalescer() {
+        let owner = std::sync::Arc::new(Owner(RepublishCoalescer::default()));
+        assert!(owner.0.request());
+        // Mirrors the spawn site: the guard is built before the future and
+        // moved into it, so dropping the never-polled future still resets.
+        let mut guard = ReopenOnDrop::armed(std::sync::Arc::downgrade(&owner), |o: &Owner| &o.0);
+        let fut = async move {
+            guard.disarm();
+        };
+        assert!(!owner.0.request(), "stuck RUNNING until the guard drops");
+        drop(fut);
+        assert!(owner.0.request(), "a new pass can start after the drop");
+    }
+
+    #[test]
+    fn disarmed_guard_leaves_state_alone() {
+        let owner = std::sync::Arc::new(Owner(RepublishCoalescer::default()));
+        assert!(owner.0.request());
+        let mut guard = ReopenOnDrop::armed(std::sync::Arc::downgrade(&owner), |o: &Owner| &o.0);
+        assert!(!owner.0.finish_pass());
+        guard.disarm();
+        drop(guard);
+        assert!(owner.0.request());
+        assert!(!owner.0.request(), "disarmed drop did not reset a running pass");
     }
 }
