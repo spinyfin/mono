@@ -536,7 +536,9 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                     tracing::warn!(work_item_id = %work_item_id, ?err, "merge_when_ready: could not drop the refused request's confirmation");
                 }
             }
-            if boss_engine_runtime::merge_mechanism::is_push_restriction_error(&message) {
+            if let Some(merge_when_ready::MergeFailure::PushRestriction { github_output }) =
+                err.downcast_ref::<merge_when_ready::MergeFailure>()
+            {
                 let _ = work_db.create_attention_item(boss_work_db::CreateAttentionItemInput {
                     work_item_id: Some(work_item_id.clone()),
                     kind: boss_engine_runtime::merge_mechanism::PUSH_RESTRICTION_ATTENTION_KIND.to_owned(),
@@ -544,7 +546,7 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                     body_markdown: boss_engine_runtime::merge_mechanism::render_push_restriction_attention_body(
                         &product_name,
                         &product_slug,
-                        &message,
+                        github_output,
                     ),
                     execution_id: None,
                     status: None,

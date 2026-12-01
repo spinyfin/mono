@@ -570,13 +570,25 @@ impl WorkDb {
         pr_url: &str,
         approved_head_sha: Option<&str>,
     ) -> Result<MergeIntent> {
-        self.record_merge_request(work_item_id, pr_url, approved_head_sha, false)
+        self.record_merge_request(work_item_id, pr_url, approved_head_sha, false, None)
     }
 
     /// Hold a merge locally when GitHub cannot queue it. The waiting marker
     /// and approved head commit atomically, so restart cannot lose the request.
     pub fn record_waiting_merge_intent(&self, work_item_id: &str, pr_url: &str, head_sha: &str) -> Result<MergeIntent> {
-        self.record_merge_request(work_item_id, pr_url, Some(head_sha), true)
+        self.record_merge_request(work_item_id, pr_url, Some(head_sha), true, None)
+    }
+
+    /// Transfer the precise submission a disarm raced with to a local wait.
+    /// A later replacement must never be retired by the older re-arm result.
+    pub fn record_waiting_merge_rearm(
+        &self,
+        work_item_id: &str,
+        pr_url: &str,
+        head_sha: &str,
+        github_intent_id: &str,
+    ) -> Result<MergeIntent> {
+        self.record_merge_request(work_item_id, pr_url, Some(head_sha), true, Some(github_intent_id))
     }
 
     fn record_merge_request(
@@ -585,6 +597,7 @@ impl WorkDb {
         pr_url: &str,
         approved_head_sha: Option<&str>,
         waiting: bool,
+        rearmed_intent: Option<&str>,
     ) -> Result<MergeIntent> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -599,6 +612,21 @@ impl WorkDb {
                 current,
                 "The work item moved on before its merge request could be saved."
             );
+        }
+        if let Some(intent_id) = rearmed_intent {
+            let retired = tx.execute(
+                "UPDATE github_merge_intents SET status = 'waiting_for_checks'
+                 WHERE id = ?1 AND work_item_id = ?2 AND pr_url = ?3 AND status = 'active'",
+                params![intent_id, work_item_id, pr_url],
+            )?;
+            anyhow::ensure!(
+                retired == 1,
+                "A newer merge request replaced the request being re-armed."
+            );
+            tx.execute(
+                "UPDATE tasks SET merge_queue_state = NULL, merge_queue_detail = NULL WHERE id = ?1 AND pr_url = ?2",
+                params![work_item_id, pr_url],
+            )?;
         }
         let recorded = record_merge_intent_in_tx(&tx, work_item_id, pr_url, approved_head_sha)?;
         let id = recorded.id;

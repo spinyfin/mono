@@ -19,7 +19,12 @@ impl DirectMergeExecutor for Executor {
         let head = head.expect("approved head");
         self.heads.lock().unwrap().push(head.into());
         if let Some(failure) = self.failure {
-            anyhow::bail!(failure);
+            return Err(match failure {
+                "permission" => super::super::MergeFailure::Permission.into(),
+                "policy" => super::super::MergeFailure::BranchRules.into(),
+                "waiting" => WaitingForChecks { head_sha: head.into() }.into(),
+                _ => anyhow::anyhow!(failure),
+            });
         }
         Ok(DirectMergeSuccess { head_sha: head.into() })
     }
@@ -117,7 +122,7 @@ async fn failed_or_conflicting_or_changed_pr_pauses_visibly() {
             "failed" => observed.state = PrLifecycleState::Open(OpenPrStatus::ci_failing(vec![])),
             "conflict" => observed.state = PrLifecycleState::Open(OpenPrStatus::conflict_only()),
             "head" => observed.head_ref_oid = Some("new-head".into()),
-            _ => executor.failure = Some("GitHub did not allow the merge. Check repository permissions."),
+            _ => executor.failure = Some("permission"),
         }
         for _ in 0..2 {
             resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor).await;
@@ -152,4 +157,42 @@ async fn readiness_without_a_live_request_never_merges() {
     )
     .await;
     assert!(executor.heads.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn temporary_network_failure_preserves_approval_for_next_sweep() {
+    let (_dir, db, candidate, mut executor) = fixture();
+    executor.failure = Some("temporary GitHub connection failure");
+    let observed = probe(&candidate, OpenPrStatus::clean());
+    resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor).await;
+    assert!(
+        db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+            .unwrap()
+            .is_some()
+    );
+    executor.failure = None;
+    resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor).await;
+    assert!(
+        db.get_active_github_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn repeated_policy_or_contradictory_wait_refusals_pause_once() {
+    for failure in ["policy", "waiting"] {
+        let (_dir, db, candidate, mut executor) = fixture();
+        executor.failure = Some(failure);
+        let observed = probe(&candidate, OpenPrStatus::clean());
+        for _ in 0..4 {
+            resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor).await;
+        }
+        assert_eq!(executor.heads.lock().unwrap().len(), 1);
+        assert!(
+            db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+                .unwrap()
+                .is_none()
+        );
+    }
 }

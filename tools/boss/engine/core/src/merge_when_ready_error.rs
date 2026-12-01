@@ -1,7 +1,7 @@
 //! Classify merge refusals once, without exposing GitHub command output in cards.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum MergeFailure {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeFailure {
     AlreadyClean,
     AutoMergeDisabled,
     Pending,
@@ -10,6 +10,12 @@ pub(super) enum MergeFailure {
     Permission,
     HeadChanged,
     Other,
+    PushRestriction { github_output: String },
+    BranchRules,
+    Draft,
+    ReviewRequired,
+    ChangesRequested,
+    FailedChecks,
 }
 
 impl MergeFailure {
@@ -17,14 +23,25 @@ impl MergeFailure {
         let text = output.to_ascii_lowercase();
         if text.contains("is in clean status") {
             Self::AlreadyClean
-        } else if text.contains("auto merge is not allowed for this repository") {
+        } else if text.contains("auto merge is not allowed for this repository")
+            || text.contains("is in unstable status")
+            || text.contains("has_hooks")
+            || text.contains("is in has hooks status")
+            || text.contains("protected branch rules not configured")
+        {
             Self::AutoMergeDisabled
-        } else if text.contains("head commit") || text.contains("head sha") {
+        } else if text.contains("head commit")
+            || text.contains("head sha")
+            || text.contains("head branch was modified")
+            || text.contains("expected head")
+        {
             Self::HeadChanged
         } else if text.contains("conflict") || text.contains("cannot be cleanly created") {
             Self::Conflict
         } else if text.contains("closed") || text.contains("not open") {
             Self::Closed
+        } else if text.contains("rate limit") || text.contains("rate_limit") {
+            Self::Other
         } else if text.contains("resource not accessible")
             || text.contains("permission")
             || text.contains("bad credentials")
@@ -32,6 +49,10 @@ impl MergeFailure {
             || text.contains("http 401")
         {
             Self::Permission
+        } else if crate::merge_mechanism::is_push_restriction_error(output) {
+            Self::PushRestriction {
+                github_output: output.to_owned(),
+            }
         } else if text.contains("checks")
             || text.contains("base branch policy prohibits")
             || text.contains("protected branch")
@@ -54,6 +75,13 @@ impl std::fmt::Display for MergeFailure {
             Self::Conflict => "Resolve the PR conflicts before merging again.",
             Self::Closed => "This PR is closed and cannot be merged.",
             Self::Permission => "GitHub did not allow the merge. Check your sign-in and repository permissions.",
+            Self::BranchRules | Self::PushRestriction { .. } => {
+                "GitHub's branch rules are blocking this merge. Check the PR on GitHub."
+            }
+            Self::Draft => "Mark the PR ready for review before merging.",
+            Self::ReviewRequired => "This PR needs an approving review before it can merge.",
+            Self::ChangesRequested => "Address the requested review changes before merging again.",
+            Self::FailedChecks => "Required checks failed. Fix them before merging again.",
             Self::HeadChanged => "The PR changed since the merge was requested. Review it and merge again.",
         })
     }
@@ -89,7 +117,16 @@ where
     let first = if ready { MergeMode::Direct } else { MergeMode::Auto };
     match run(first).await {
         Ok(()) => Ok(true),
-        Err(MergeFailure::AlreadyClean | MergeFailure::AutoMergeDisabled) if first == MergeMode::Auto => {
+        Err(err)
+            if first == MergeMode::Auto
+                && !matches!(
+                    err,
+                    MergeFailure::Conflict
+                        | MergeFailure::Closed
+                        | MergeFailure::Permission
+                        | MergeFailure::HeadChanged
+                ) =>
+        {
             match run(MergeMode::Direct).await {
                 Ok(()) => Ok(true),
                 Err(MergeFailure::Pending) => Ok(false),
@@ -98,12 +135,22 @@ where
         }
         Err(MergeFailure::Pending) if first == MergeMode::Direct => match run(MergeMode::Auto).await {
             Ok(()) => Ok(true),
-            Err(MergeFailure::AlreadyClean) => match run(MergeMode::Direct).await {
-                Ok(()) => Ok(true),
-                Err(MergeFailure::Pending) => Ok(false),
-                Err(err) => Err(err),
-            },
-            Err(MergeFailure::AutoMergeDisabled) => Ok(false),
+            Err(MergeFailure::AutoMergeDisabled | MergeFailure::Pending) => Ok(false),
+            Err(err)
+                if !matches!(
+                    err,
+                    MergeFailure::Conflict
+                        | MergeFailure::Closed
+                        | MergeFailure::Permission
+                        | MergeFailure::HeadChanged
+                ) =>
+            {
+                match run(MergeMode::Direct).await {
+                    Ok(()) => Ok(true),
+                    Err(MergeFailure::Pending) => Ok(false),
+                    Err(err) => Err(err),
+                }
+            }
             Err(err) => Err(err),
         },
         Err(err) => Err(err),
@@ -189,6 +236,7 @@ mod tests {
             ("Pull request is not mergeable: conflicts", MergeFailure::Conflict),
             ("GraphQL: Pull request is closed", MergeFailure::Closed),
             ("GraphQL: Unexpected problem", MergeFailure::Other),
+            ("HTTP 403: API rate limit exceeded", MergeFailure::Other),
         ] {
             let failure = MergeFailure::classify(text);
             assert_eq!(failure, expected);
@@ -196,13 +244,57 @@ mod tests {
             assert_eq!(
                 attempt_merge(false, |_| {
                     count += 1;
-                    std::future::ready(Err(failure))
+                    std::future::ready(Err(failure.clone()))
                 })
                 .await,
-                Err(expected)
+                Err(expected.clone())
             );
-            assert_eq!(count, 1);
+            assert_eq!(count, if expected == MergeFailure::Other { 2 } else { 1 });
             assert!(!failure.to_string().contains("GraphQL"));
         }
+    }
+}
+
+#[cfg(test)]
+mod wording_tests {
+    use super::*;
+    #[tokio::test]
+    async fn unavailable_auto_merge_wordings_fall_back() {
+        for text in [
+            "Pull request is in unstable status",
+            "Pull request has_hooks",
+            "Protected branch rules not configured",
+        ] {
+            assert_eq!(MergeFailure::classify(text), MergeFailure::AutoMergeDisabled);
+            let mut calls = vec![];
+            assert_eq!(
+                attempt_merge(false, |mode| {
+                    calls.push(mode);
+                    std::future::ready(if mode == MergeMode::Auto {
+                        Err(MergeFailure::classify(text))
+                    } else {
+                        Ok(())
+                    })
+                })
+                .await,
+                Ok(true)
+            );
+            assert_eq!(calls, [MergeMode::Auto, MergeMode::Direct]);
+        }
+    }
+    #[test]
+    fn expected_head_and_push_restriction_wordings_are_typed() {
+        for text in [
+            "Head branch was modified. Review and try the merge again.",
+            "expected head did not match",
+        ] {
+            assert_eq!(MergeFailure::classify(text), MergeFailure::HeadChanged);
+        }
+        assert_eq!(
+            MergeFailure::classify("GH013: repository rule violations"),
+            MergeFailure::PushRestriction {
+                github_output: "GH013: repository rule violations".into()
+            }
+        );
     }
 }

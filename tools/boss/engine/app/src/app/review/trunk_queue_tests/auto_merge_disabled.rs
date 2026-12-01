@@ -88,3 +88,61 @@ async fn disabled_auto_merge_accepts_a_durable_waiting_request() {
         );
     }
 }
+
+struct PushRestrictedExecutor;
+#[async_trait::async_trait]
+impl merge_when_ready::DirectMergeExecutor for PushRestrictedExecutor {
+    async fn execute(&self, _: &str) -> anyhow::Result<merge_when_ready::DirectMergeSuccess> {
+        Err(merge_when_ready::MergeFailure::PushRestriction {
+            github_output: "GH013: repository rule violations".into(),
+        }
+        .into())
+    }
+    async fn disarm(&self, _: &str) -> anyhow::Result<()> {
+        panic!("unused")
+    }
+}
+
+#[tokio::test]
+async fn typed_push_restriction_creates_attention_item() {
+    let server = MockServer::start().await;
+    let (state, _temp) =
+        test_server_state_with_direct_executor(trunk_client_for(server.uri()), Some(Arc::new(PushRestrictedExecutor)));
+    let product = create_test_product_with_repo(&state.work_db, "widget", Some("git@github.com:acme/widget.git"));
+    let chore = create_test_chore_manual(&state.work_db, product.id.clone(), "merge-widget");
+    state
+        .work_db
+        .update_work_item(
+            &chore.id,
+            WorkItemPatch {
+                status: Some("in_review".into()),
+                pr_url: Some("https://github.com/acme/widget/pull/42".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let sink = make_session_sink();
+    handle_merge_when_ready(
+        dispatch_ctx(&state, &sink),
+        FrontendRequest::MergeWhenReady {
+            confirmed_revisions: vec![],
+            work_item_id: chore.id.clone(),
+        },
+    )
+    .await;
+    let reply = tokio::time::timeout(Duration::from_secs(2), sink.next())
+        .await
+        .unwrap()
+        .unwrap();
+    let FrontendEvent::WorkError { message } = reply.payload else {
+        panic!("expected merge refusal")
+    };
+    assert!(!message.contains("GH013"), "raw output must stay off the card");
+    let items = state.work_db.list_attention_items_for_work_item(&chore.id).unwrap();
+    let item = items
+        .iter()
+        .find(|item| item.kind == boss_engine_runtime::merge_mechanism::PUSH_RESTRICTION_ATTENTION_KIND)
+        .expect("push restriction attention");
+    assert!(item.body_markdown.contains("GH013"));
+    assert!(item.body_markdown.contains("merge_mechanism=trunk_queue"));
+}

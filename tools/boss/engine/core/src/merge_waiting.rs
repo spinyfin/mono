@@ -1,6 +1,6 @@
 //! Continue the same approved head through the existing merge poller.
 
-use super::{DirectMergeExecutor, WaitingForChecks};
+use super::{DirectMergeExecutor, MergeFailure, WaitingForChecks};
 use crate::work::{GithubMergeIntentInsertInput, MergeIntentEnd, PendingMergeCheck, WorkDb};
 use anyhow::Result;
 use boss_execution_contracts::ExecutionPublisher;
@@ -114,8 +114,34 @@ async fn resume(
             Ok(true)
         }
         // Checks can restart between the probe and GitHub's merge command.
-        Err(err) if err.is::<WaitingForChecks>() => Ok(false),
-        Err(err) => pause(format!("Merge paused: {err}")),
+        Err(err) if err.is::<WaitingForChecks>() => {
+            // A clean poll contradicted the executor. Do not silently retry
+            // this request forever if GitHub repeatedly disagrees.
+            pause("Merge paused: GitHub still reports pending checks after they passed. Check the PR on GitHub, then merge again.".into())
+        }
+        Err(err)
+            if matches!(
+                err.downcast_ref::<MergeFailure>(),
+                Some(
+                    MergeFailure::Conflict
+                        | MergeFailure::Closed
+                        | MergeFailure::Permission
+                        | MergeFailure::HeadChanged
+                        | MergeFailure::BranchRules
+                        | MergeFailure::PushRestriction { .. }
+                        | MergeFailure::Draft
+                        | MergeFailure::ReviewRequired
+                        | MergeFailure::ChangesRequested
+                        | MergeFailure::FailedChecks
+                )
+            ) =>
+        {
+            pause(format!("Merge paused: {err}"))
+        }
+        Err(err) => {
+            tracing::warn!(?err, "temporary merge failure; keeping approved request active");
+            Ok(false)
+        }
     }
 }
 
