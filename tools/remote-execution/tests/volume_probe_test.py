@@ -397,6 +397,25 @@ class VolumeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 start(self.fixture(temp, port=9111), "/x")
 
+    def test_sweep_survives_killpg_permission_error(self):
+        probe = Probe("fake volume", timeout=0.1, command=["/bin/sleep", "120"])
+        with mock.patch("volume_probe.os.killpg", side_effect=PermissionError):
+            sweep([probe])
+        self.assertEqual(probe.kind, "timeout")
+        self.assertFalse(probe.up)
+
+    def test_crashed_loop_exits_even_when_logging_fails(self):
+        with tempfile.TemporaryDirectory() as temp:
+            monitor = Monitor(dict(paths=["/volume"], log_dir=temp))
+            with mock.patch.object(monitor, "loop", side_effect=RuntimeError("boom")), \
+                    mock.patch("builtins.print", side_effect=OSError("disk full")), \
+                    mock.patch("volume_exporter.os._exit") as exit_process:
+                try:
+                    monitor.run()
+                except OSError:
+                    pass
+            exit_process.assert_called_once_with(1)
+
     def test_loopback_check_survives_failed_tailscale_bind(self):
         with tempfile.TemporaryDirectory() as temp:
             config = self.fixture(temp, listen_address="203.0.113.1", paths=["/"])

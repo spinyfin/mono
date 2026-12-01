@@ -4,6 +4,7 @@
 import argparse
 import http.server
 import json
+import os
 import socket
 import threading
 import time
@@ -44,6 +45,20 @@ class Monitor:
         self.capture.start()
 
     def run(self):
+        # The process must not outlive its probe loop: with the loop dead the
+        # HTTP side would keep answering "unavailable" and launchd would never
+        # restart it.
+        try:
+            self.loop()
+        except BaseException as error:
+            # The exit is unconditional: the crash may itself come from a full
+            # disk, in which case this log write raises too.
+            try:
+                print(f"monitor loop crashed: {error!r}", flush=True)
+            finally:
+                os._exit(1)
+
+    def loop(self):
         while True:
             with self.condition:
                 self.sweeping = True

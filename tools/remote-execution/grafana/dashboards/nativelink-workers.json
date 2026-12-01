@@ -2911,7 +2911,7 @@
         },
         "overrides": []
       },
-      "description": "Each configured worker/cache path must answer within 2 seconds. Alert after 60 seconds without a successful response. TCC captures: ~/Library/Logs/nativelink-volume/tcc-*.log on this host."
+      "description": "Each configured worker/cache path must answer within 2 seconds. Alert after 60 seconds without any response (success or error); quick errors are shown in the probe errors panel. TCC captures: ~/Library/Logs/nativelink-volume/tcc-*.log on this host."
     },
     {
       "id": 61,

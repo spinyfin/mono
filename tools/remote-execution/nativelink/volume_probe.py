@@ -67,7 +67,8 @@ class Probe:
             self.pending = False
             try:
                 os.killpg(self.child.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except OSError:
+                # ESRCH, or EPERM on macOS when the group is only a zombie.
                 pass
             # No wait(), communicate(), or Popen context manager here.
 
