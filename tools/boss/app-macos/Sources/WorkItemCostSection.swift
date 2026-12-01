@@ -9,6 +9,7 @@ struct WorkItemCostSection: View {
     let workItemId: String
 
     @AppStorage(TokenUsageEstimatePreference.key, store: BossDefaults.store) private var estimateUsd = false
+    @AppStorage("workItemCostDetailsExpanded", store: BossDefaults.store) private var detailsExpanded = false
     @Environment(\.openWindow) private var openWindow
 
     private var state: WorkItemCostSessionState {
@@ -27,8 +28,10 @@ struct WorkItemCostSection: View {
             if let report = state.report {
                 // While a re-request is in flight the estimate is hidden rather than shown as
                 // "no estimate": the cached reply may predate the toggle's current setting.
-                content(TokenUsageFormatter.workItemCostSummary(report, estimateUsd: estimateUsd && !state.loading))
-                    .opacity(state.error != nil ? 0.55 : 1)
+                if detailsExpanded {
+                    content(TokenUsageFormatter.workItemCostSummary(report, estimateUsd: estimateUsd && !state.loading))
+                        .opacity(state.error != nil ? 0.55 : 1)
+                }
             } else if state.loading {
                 ProgressView().controlSize(.small)
             } else if !model.isConnected {
@@ -71,9 +74,59 @@ struct WorkItemCostSection: View {
     }
 
     private var header: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                summaryHeader
+                Spacer(minLength: 4)
+                controls
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                summaryHeader
+                HStack {
+                    Spacer(minLength: 0)
+                    controls
+                }
+            }
+        }
+    }
+
+    private var summaryHeader: some View {
+        HStack(spacing: 6) {
+            Button {
+                detailsExpanded.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: detailsExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                    Text("Cost").font(.headline)
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Cost details")
+            .accessibilityValue(detailsExpanded ? "Expanded" : "Collapsed")
+            .help(detailsExpanded ? "Hide cost details" : "Show cost details")
+            .accessibilityIdentifier("work-item-cost-disclosure")
+            if let report = state.report {
+                let summary = TokenUsageFormatter.workItemCostSummary(report, estimateUsd: estimateUsd && !state.loading)
+                Text(summary.total.display)
+                    .font(.callout.weight(.semibold))
+                    .monospacedDigit()
+                    .help("Total tokens")
+                Text(summary.compactRuns)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func openTokenUsage() {
+        model.openWorkItemInTokenUsage(workItemId: workItemId)
+        openWindow(id: "token-usage")
+    }
+
+    private var controls: some View {
         HStack(spacing: 8) {
-            Text("Cost").font(.headline)
-            Spacer()
             Toggle("Estimated USD", isOn: $estimateUsd)
                 .toggleStyle(.checkbox)
                 .font(.caption)
@@ -85,16 +138,14 @@ struct WorkItemCostSection: View {
             .buttonStyle(.borderless)
             .disabled(!model.isConnected)
             .help(model.isConnected ? "Refresh cost" : "Waiting for engine connection")
-            Button("Open in Token Usage") {
-                model.openWorkItemInTokenUsage(workItemId: workItemId)
-                openWindow(id: "token-usage")
-            }
-            .buttonStyle(.link)
-            .font(.caption)
-            .disabled(state.report == nil)
-            .help(openTokenUsageHelp)
-            .accessibilityIdentifier("work-item-cost-open-token-usage")
+            Button("Open in Token Usage", action: openTokenUsage)
+                .buttonStyle(.link)
+                .font(.caption)
+                .disabled(state.report == nil)
+                .help(openTokenUsageHelp)
+                .accessibilityIdentifier("work-item-cost-open-token-usage")
         }
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     @ViewBuilder
@@ -157,7 +208,7 @@ struct WorkItemCostSection: View {
                     .foregroundStyle(.orange)
             }
             if !summary.executions.isEmpty {
-                Text("By execution")
+                Text("By execution · top 5 by tokens")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .padding(.top, 2)
@@ -176,6 +227,11 @@ struct WorkItemCostSection: View {
                             .foregroundStyle(execution.total.isUnknown ? .secondary : .primary)
                             .monospacedDigit()
                     }
+                }
+                if summary.remainingExecutions > 0 {
+                    Button("\(summary.remainingExecutions) more… Open in Token Usage", action: openTokenUsage)
+                        .buttonStyle(.link)
+                        .font(.caption)
                 }
             }
         }

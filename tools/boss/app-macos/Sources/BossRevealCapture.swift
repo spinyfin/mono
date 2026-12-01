@@ -55,6 +55,10 @@ enum BossRevealCapture {
 
     static func start(updateModel: UpdateModel) {
         guard let state, let path = BossCaptureArgs.shared.captureTo else { return }
+        if state == "work-item-cost" {
+            BossWorkItemCostCapture.start(path: path)
+            return
+        }
         if state == "markdown-navigation" {
             BossMarkdownNavigationCapture.start(path: path)
             return
