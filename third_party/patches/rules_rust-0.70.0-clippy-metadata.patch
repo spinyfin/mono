@@ -1,0 +1,74 @@
+diff --git a/rust/private/rustc.bzl b/rust/private/rustc.bzl
+--- a/rust/private/rustc.bzl
++++ b/rust/private/rustc.bzl
+@@ -700,6 +700,7 @@
+         lint_files,
+         stamp = False,
+         force_depend_on_objects = False,
++        force_depend_on_metadata = False,
+         experimental_use_cc_common_link = False,
+         include_link_flags = True):
+     """Gather's the inputs and required input information for a rustc action
+@@ -721,6 +722,7 @@
+             https://docs.bazel.build/versions/main/user-manual.html#flag--stamp
+         force_depend_on_objects (bool, optional): Forces dependencies of this rule to be objects rather than
+             metadata, even for libraries. This is used in rustdoc tests.
++        force_depend_on_metadata (bool, optional): Use available dependency metadata for non-linking actions, including binary and test linting.
+         experimental_use_cc_common_link (bool, optional): Whether rules_rust uses cc_common.link to link
+             rust binaries.
+         include_link_flags (bool, optional): Whether to include flags like `-l` that instruct the linker to search for a library.
+@@ -771,7 +773,7 @@
+     linkstamp_outs = []
+ 
+     transitive_crate_outputs = dep_info.transitive_crate_outputs
+-    if _depend_on_metadata(crate_info, force_depend_on_objects):
++    if force_depend_on_metadata or _depend_on_metadata(crate_info, force_depend_on_objects):
+         transitive_crate_outputs = dep_info.transitive_metadata_outputs
+ 
+     nolinkstamp_compile_direct_inputs = []
+@@ -941,6 +943,7 @@
+         use_json_output = False,
+         build_metadata = False,
+         force_depend_on_objects = False,
++        force_depend_on_metadata = False,
+         skip_expanding_rustc_env = False,
+         require_explicit_unstable_features = False,
+         error_format = None,
+@@ -977,6 +980,7 @@
+         use_json_output (bool): Have rustc emit json and process_wrapper parse json messages to output rendered output.
+         build_metadata (bool): Generate CLI arguments for building *only* .rmeta files. This requires use_json_output.
+         force_depend_on_objects (bool): Force using `.rlib` object files instead of metadata (`.rmeta`) files even if they are available.
++        force_depend_on_metadata (bool): Use available dependency metadata for non-linking actions, including binary and test linting.
+         skip_expanding_rustc_env (bool): Whether to skip expanding CrateInfo.rustc_env_attr
+         require_explicit_unstable_features (bool): Whether to require all unstable features to be explicitly opted in to using `-Zallow-features=...`.
+         error_format (str, optional): Error format to pass to the `--error-format` command line argument. If set to None, uses the "_error_format" entry in `attr`.
+@@ -1210,7 +1214,7 @@
+             include_link_flags = include_link_flags,
+         )
+ 
+-    use_metadata = _depend_on_metadata(crate_info, force_depend_on_objects)
++    use_metadata = force_depend_on_metadata or _depend_on_metadata(crate_info, force_depend_on_objects)
+ 
+     # These always need to be added, even if not linking this crate.
+     add_crate_link_flags(rustc_flags, dep_info, force_all_deps_direct, use_metadata)
+diff --git a/rust/private/clippy.bzl b/rust/private/clippy.bzl
+--- a/rust/private/clippy.bzl
++++ b/rust/private/clippy.bzl
+@@ -153,6 +153,9 @@
+         dep_info,
+         build_info,
+         lint_files,
++        # Clippy emits metadata, even for binaries and tests. Do not wait for
++        # dependency codegen; proc macros and non-pipelined crates still use objects.
++        force_depend_on_metadata = True,
+     )
+ 
+     if clippy_diagnostics_file:
+@@ -178,6 +181,7 @@
+         build_env_files = build_env_files,
+         build_flags_files = build_flags_files,
+         emit = ["dep-info", "metadata"],
++        force_depend_on_metadata = True,
+         skip_expanding_rustc_env = True,
+         use_json_output = bool(clippy_diagnostics_file),
+         error_format = error_format,

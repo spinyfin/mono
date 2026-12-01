@@ -2,8 +2,8 @@ id: lint/rust
 mode: declarative
 runtime: declarative-v1
 api_version: v1
-# Six minutes covers a cold-cache clippy-aspect build as well as a shared Bazel
-# server-lock wait, while the host ceiling still bounds a wedged invocation.
+# The ten-minute deadline includes target discovery, the metadata-only Clippy
+# build, artifact lookup, and any shared Bazel server-lock wait.
 limits:
   timeout_ms: 600000
 include:
@@ -37,6 +37,9 @@ invocations:
     output_groups:
       - clippy_checks
     build_flags:
+      # Linting needs dependency metadata, not optimized object code. Paired with
+      # the rules_rust Clippy metadata patch for binary and test targets.
+      - "--@rules_rust//rust/settings:pipelined_compilation=true"
       - "--@rules_rust//rust/settings:capture_clippy_output=true"
       - "--@rules_rust//rust/settings:clippy_error_format=json"
       - "--@rules_rust//rust/settings:clippy_flags={{severity_deny_flag}}"
