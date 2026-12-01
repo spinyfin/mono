@@ -73,6 +73,26 @@ pub(crate) fn migrate_review_scope_decisions(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const PR_LINKS_MIGRATION_ID: &str = "20261201_0600_review_scope_decision_pr_links";
+
+/// Adds the PR link and title to each persisted decision row. They are plain
+/// reference columns: nothing binds the decision chore to the PR lifecycle.
+pub(crate) fn migrate_review_scope_decision_pr_links(conn: &Connection) -> Result<()> {
+    for column in ["pr_url", "pr_title"] {
+        let present: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('pr_review_scope_decisions') WHERE name = ?1",
+            params![column],
+            |row| row.get(0),
+        )?;
+        if present == 0 {
+            conn.execute_batch(&format!(
+                "ALTER TABLE pr_review_scope_decisions ADD COLUMN {column} TEXT"
+            ))?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct PartitionedFindings {
     pub ordinary: Vec<ConsolidatedFinding>,
@@ -475,10 +495,11 @@ fn canonical_finding_ids(findings: &[ConsolidatedFinding]) -> Vec<String> {
         .collect()
 }
 
-/// Card title: names the PR and its work item, never the finding (which the
-/// item underneath already says).
-fn decision_title(pr_number: i64, work_item_name: &str) -> String {
-    let name = work_item_name.trim();
+/// Card title: names the PR by number and title, never the finding (which the
+/// item underneath already says). The caller passes the PR title, or the
+/// owning work item's name when no PR title is known.
+fn decision_title(pr_number: i64, pr_title: &str) -> String {
+    let name = pr_title.trim();
     let shown: String = if name.chars().count() > TITLE_NAME_MAX_CHARS {
         let mut cut: String = name.chars().take(TITLE_NAME_MAX_CHARS).collect();
         cut.truncate(cut.trim_end().len());
@@ -503,16 +524,39 @@ fn question_text(pr_number: i64, finding_count: usize) -> String {
     }
 }
 
-fn question_explanation(pr_number: i64, finding_count: usize) -> String {
-    let found = if finding_count == 1 {
-        "a finding that goes beyond what the PR set out to do, so it was left out of the automatic revision"
+fn question_explanation(finding_count: usize) -> String {
+    let (lead, each) = if finding_count == 1 {
+        ("This finding was left out of the automatic revision.", "Add it")
     } else {
-        "findings that go beyond what the PR set out to do, so they were left out of the automatic revision"
+        (
+            "These findings were left out of the automatic revision.",
+            "For each one, add it",
+        )
     };
     format!(
-        "A review of PR #{pr_number} found {found}. For each one, add it to a revision of this PR, drop it, or \
-         propose it as separate work. Leaving this unanswered does not block the rest of the revision or the PR."
+        "{lead} {each} to a revision of this PR, drop it, or propose it as separate work. Leaving this \
+         unanswered does not block the rest of the revision or the PR."
     )
+}
+
+/// Title of the PR as last recorded at the start of a run on the review
+/// target or the cycle root, if any run captured one.
+fn recorded_pr_title(conn: &Connection, work_item_ids: &[&str]) -> Result<Option<String>> {
+    for id in work_item_ids {
+        let title: Option<String> = conn
+            .query_row(
+                "SELECT pr_title_before FROM work_executions
+                 WHERE work_item_id = ?1 AND pr_title_before IS NOT NULL AND TRIM(pr_title_before) <> ''
+                 ORDER BY created_at DESC, id DESC LIMIT 1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(title) = title {
+            return Ok(Some(title));
+        }
+    }
+    Ok(None)
 }
 
 fn non_empty(text: &str) -> Option<String> {
@@ -968,7 +1012,8 @@ impl WorkDb {
         // The work item that owns the PR is the cycle root; fall back to the
         // task the review ran against if the root row cannot be read.
         let owner = query_task(&tx, cycle_root_id)?.unwrap_or_else(|| origin.clone());
-        let name = decision_title(pr_number, &owner.name);
+        let pr_title = recorded_pr_title(&tx, &[origin.id.as_str(), cycle_root_id])?;
+        let name = decision_title(pr_number, pr_title.as_deref().unwrap_or(&owner.name));
         let question_text = question_text(pr_number, findings.len());
         let chore = insert_chore_with_project_in_tx(
             &tx,
@@ -995,8 +1040,8 @@ impl WorkDb {
                 "INSERT OR IGNORE INTO pr_review_scope_decisions
                  (id, product_id, work_item_id, decision_task_id, proposal_id, pr_number, review_round,
                   finding_id, finding_file, finding_title, finding_key, severity, scope_reason,
-                  trigger_a, trigger_b, trigger_c, trigger_d, answer, raised_at, answered_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, NULL)",
+                  trigger_a, trigger_b, trigger_c, trigger_d, answer, raised_at, answered_at, pr_url, pr_title)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, NULL, ?20, ?21)",
                 params![
                     next_id("rsd"),
                     origin.product_id,
@@ -1017,6 +1062,8 @@ impl WorkDb {
                     trigger_d,
                     ANSWER_UNANSWERED,
                     raised_at,
+                    non_empty(pr_url),
+                    pr_title.as_deref().and_then(non_empty),
                 ],
             )?;
         }
@@ -1041,7 +1088,7 @@ impl WorkDb {
                     work_item_name: non_empty(&owner.name),
                 },
             ),
-            explanation: question_explanation(pr_number, findings.len()),
+            explanation: question_explanation(findings.len()),
         };
         insert_scope_question(&tx, &chore.id, &execution.id, proposal_id, &question)?;
         park_decision_chore(&tx, &chore.id, &question_text)?;
@@ -1452,7 +1499,7 @@ mod tests {
     }
 
     #[test]
-    fn decision_title_names_the_pr_and_truncates_a_long_work_item_name() {
+    fn decision_title_names_the_pr_and_truncates_a_long_pr_title() {
         assert_eq!(
             decision_title(7, "  Add repechage brackets "),
             "Scope decision for PR #7: Add repechage brackets"
@@ -1476,8 +1523,14 @@ mod tests {
             question_text(9, 3),
             "3 review findings go beyond what PR #9 set out to do. What should happen to each?"
         );
-        assert!(question_explanation(9, 1).contains("a finding that goes beyond"));
-        assert!(question_explanation(9, 3).contains("findings that go beyond"));
+        let one = question_explanation(1);
+        let many = question_explanation(3);
+        assert!(one.starts_with("This finding was left out of the automatic revision."));
+        assert!(many.starts_with("These findings were left out of the automatic revision."));
+        for text in [&one, &many] {
+            assert!(!text.contains("goes beyond") && !text.contains("go beyond") && !text.contains("found a"));
+            assert!(text.contains("does not block"));
+        }
     }
 
     #[test]

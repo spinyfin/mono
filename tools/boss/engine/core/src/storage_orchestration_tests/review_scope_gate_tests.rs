@@ -216,6 +216,18 @@ fn stage_verdict(
 fn mixed_verdict_files_ordinary_revision_and_one_scope_decision() {
     let (_dir, db) = open_db();
     let (root_id, proposal_id) = stage_verdict(&db, "head-sha", mixed_verdict_payload, "mixed-verdict");
+    // The PR's own title differs from the work item's name; the card must use it.
+    let implementation = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(root_id.clone())
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::Completed)
+                .build(),
+        )
+        .unwrap();
+    db.set_execution_pr_title_before(&implementation.id, "Add bracket seeding")
+        .unwrap();
 
     let created = apply_verdict(&db, &proposal_id, &open_head("head-sha"))
         .unwrap()
@@ -241,8 +253,26 @@ fn mixed_verdict_files_ordinary_revision_and_one_scope_decision() {
     assert_eq!(decision.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
     assert_eq!(read_task(&db, &root_id).status, TaskStatus::InReview);
 
-    // The card names the PR and the work item that owns it, not the finding.
-    assert_eq!(decision.name, "Scope decision for PR #42: review target");
+    // The card names the PR by number and title (not the work item's name, and
+    // not the finding).
+    assert_eq!(decision.name, "Scope decision for PR #42: Add bracket seeding");
+    assert!(!decision.name.contains("review target"), "{}", decision.name);
+
+    // The owner and PR links are persisted on the decision row itself.
+    let (row_owner, row_pr_url, row_pr_title): (String, Option<String>, Option<String>) = raw(&db)
+        .query_row(
+            "SELECT work_item_id, pr_url, pr_title FROM pr_review_scope_decisions WHERE decision_task_id = ?1",
+            params![decision_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(row_owner, root_id);
+    assert_eq!(row_pr_url.as_deref(), Some(super::PR_URL));
+    assert_eq!(row_pr_title.as_deref(), Some("Add bracket seeding"));
+    assert_eq!(
+        decision.pr_url, None,
+        "the decision chore is not bound to the PR lifecycle"
+    );
     assert!(
         !decision.name.contains("repechage"),
         "the title must not repeat the finding: {}",
@@ -258,6 +288,13 @@ fn mixed_verdict_files_ordinary_revision_and_one_scope_decision() {
         "A review finding goes beyond what PR #42 set out to do. What should happen to it?"
     );
     assert_eq!(decision.blocked_detail.as_deref(), Some(question.text.as_str()));
+    assert!(
+        question
+            .explanation
+            .starts_with("This finding was left out of the automatic revision."),
+        "{}",
+        question.explanation
+    );
     assert!(
         !question.explanation.contains("repechage"),
         "the finding is stated once, on the item: {}",
