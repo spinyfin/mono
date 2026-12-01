@@ -907,6 +907,16 @@ impl WorkDb {
                  WHERE id = ?2 AND status IN ('pending', 'running')",
                 params![now, member.id],
             )?;
+            if member.attempt >= 2 {
+                // The dead-member candidate query skips leaves already on
+                // their last attempt, so nothing else will evaluate quorum
+                // for this permanently settled role.
+                let registry = boss_engine_driver::DriverRegistry::default();
+                let mut pending = PendingEvents::new();
+                super::review_batches::try_advance_review_batch_quorum_in_tx(&tx, &batch.id, &registry, &mut pending)?;
+                commit_and_publish(tx, pending, &self.event_bus)?;
+                return Ok(ReviewBatchDispatchFailure::MemberMarked);
+            }
             tx.commit()?;
             return Ok(ReviewBatchDispatchFailure::MemberMarked);
         }

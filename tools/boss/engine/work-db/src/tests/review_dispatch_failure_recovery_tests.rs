@@ -743,3 +743,87 @@ async fn stamp_dispatch_failed_preserving_status_writes_audit_and_board_change()
         boss_event_bus::Event::WorkItemChanged { task_id, .. } if task_id == root
     ));
 }
+
+/// Build a collecting batch whose `codex` leaf is on its last attempt and has
+/// not started, while the other leaves already settled with `others`.
+fn batch_with_last_attempt_leaf(
+    db: &WorkDb,
+    root: &str,
+    others: &[(ReviewBatchMemberRole, ReviewBatchMemberStatus)],
+) -> (ReviewBatch, WorkExecution) {
+    let last = pr_review_exec(db, root);
+    let mut inputs = Vec::new();
+    for (role, status) in others {
+        let exec = pr_review_exec(db, root);
+        db.force_started_at_for_test(&exec.id, 1).unwrap();
+        inputs.push(member_input(*role, exec.id, *status));
+    }
+    inputs.push(member_input(
+        ReviewBatchMemberRole::CodexReviewer,
+        last.id.clone(),
+        ReviewBatchMemberStatus::Pending,
+    ));
+    let (batch, _) = db.create_review_batch(input(root), &inputs).unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE pr_review_batch_members SET attempt = 2 WHERE execution_id = ?1",
+            [&last.id],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'failed', finished_at = '1' WHERE id = ?1",
+            [&last.id],
+        )
+        .unwrap();
+    (batch, last)
+}
+
+#[test]
+fn last_attempt_pre_start_failure_advances_quorum_to_the_supervisor() {
+    let (_dir, db, root) = open_db_with_pr();
+    let (batch, last) = batch_with_last_attempt_leaf(
+        &db,
+        &root,
+        &[
+            (ReviewBatchMemberRole::ClaudeReviewer, ReviewBatchMemberStatus::Reported),
+            (ReviewBatchMemberRole::GrokReviewer, ReviewBatchMemberStatus::Reported),
+        ],
+    );
+    assert_eq!(
+        db.fail_review_batch_for_dispatch_failure(&last.id, "no_eligible_host", "down")
+            .unwrap(),
+        ReviewBatchDispatchFailure::MemberMarked
+    );
+    assert_eq!(
+        db.review_batch(&batch.id).unwrap().unwrap().status,
+        ReviewBatchStatus::Supervising
+    );
+    assert!(
+        db.review_batch_members(&batch.id)
+            .unwrap()
+            .iter()
+            .any(|member| member.role == ReviewBatchMemberRole::Supervisor)
+    );
+}
+
+#[test]
+fn last_attempt_pre_start_failure_fails_a_batch_without_quorum() {
+    let (_dir, db, root) = open_db_with_pr();
+    let (batch, last) = batch_with_last_attempt_leaf(
+        &db,
+        &root,
+        &[(ReviewBatchMemberRole::ClaudeReviewer, ReviewBatchMemberStatus::Reported)],
+    );
+    assert_eq!(
+        db.fail_review_batch_for_dispatch_failure(&last.id, "no_eligible_host", "down")
+            .unwrap(),
+        ReviewBatchDispatchFailure::MemberMarked
+    );
+    assert_eq!(
+        db.review_batch(&batch.id).unwrap().unwrap().status,
+        ReviewBatchStatus::Failed
+    );
+}

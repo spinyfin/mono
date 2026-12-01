@@ -159,8 +159,10 @@ impl ExecutionCoordinator {
             false
         };
 
-        // Stamp the owning task for cooldown recovery. PR-bound primary
-        // items stay in Review; implementation failures move to Backlog.
+        // Stamp the owning task for cooldown recovery. A failed `pr_review`
+        // start moves a PR-bound primary item to `in_review`; any other
+        // PR-bound failure is stamped in place, and implementation failures
+        // move to Backlog.
         // A `progression` run is never the reason its item failed to
         // dispatch: it only reads the item, so its own start failure
         // must not move or stamp that item. A started sibling, supervisor,

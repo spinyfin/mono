@@ -166,10 +166,17 @@ pub async fn run_one_pass_with_pr_checker(
         };
         let churn_cutoff = now_epoch_secs - churn_window_secs;
 
-        let latest_kind = work_db
-            .latest_non_progression_execution_kind(&work_item_id)
-            .ok()
-            .flatten();
+        let latest_kind = match work_db.latest_non_progression_execution_kind(&work_item_id) {
+            Ok(kind) => kind,
+            Err(err) => {
+                tracing::warn!(
+                    work_item_id = %work_item_id,
+                    ?err,
+                    "dispatch-failure recovery sweep: failed to read latest execution kind; skipping item",
+                );
+                continue;
+            }
+        };
         let is_pr_review_candidate = work_db.primary_pr_awaits_review(&work_item_id).unwrap_or(false)
             && latest_kind.is_none_or(|kind| matches!(kind, ExecutionKind::PrReview | ExecutionKind::PrReviewGuide));
         let recent_count = if is_pr_review_candidate {
@@ -330,6 +337,7 @@ mod tests {
     use crate::dispatch_events::RecordingDispatchEventSink;
     use crate::sweep_loop::SweepOutcome;
     use crate::test_support::*;
+    use crate::work::PreStartFailureOutcome;
     use crate::work::{CreateChoreInput, CreateExecutionInput, ExecutionStatus, TaskStatus, WorkDb, WorkItemPatch};
 
     // `NoopCube` and `NoopRunner` come from `crate::test_support::*`.
@@ -1247,6 +1255,15 @@ mod tests {
     /// review batch.
     #[tokio::test]
     async fn pr_bound_ci_remediation_failure_is_requeued_not_reviewed() {
+        assert_failed_ci_remediation_requeued("todo").await;
+    }
+
+    #[tokio::test]
+    async fn active_pr_bound_ci_remediation_failure_is_requeued_not_reviewed() {
+        assert_failed_ci_remediation_requeued("active").await;
+    }
+
+    async fn assert_failed_ci_remediation_requeued(task_status: &str) {
         let (_dir, db) = open_db();
         let chore = db
             .create_chore(
@@ -1259,7 +1276,7 @@ mod tests {
         db.update_work_item(
             &chore.id,
             WorkItemPatch {
-                status: Some("todo".to_owned()),
+                status: Some(task_status.to_owned()),
                 pr_url: Some("https://github.com/test/repo/pull/77".to_owned()),
                 ..Default::default()
             },
@@ -1274,6 +1291,12 @@ mod tests {
                     .build(),
             )
             .unwrap();
+        db.claim_execution_for_dispatch(&ci.id).unwrap();
+        let (failed, _, outcome) = db
+            .record_pre_start_failure(&ci.id, "worker-1", None, "no eligible host", &[])
+            .unwrap();
+        assert!(matches!(outcome, PreStartFailureOutcome::PermanentFail));
+        assert_eq!(failed.status, ExecutionStatus::Failed);
         assert!(
             db.bounce_dispatch_failed_to_backlog_for_kind(
                 &chore.id,
@@ -1293,15 +1316,21 @@ mod tests {
         assert_eq!(outcome.redispatched, 1);
         assert_eq!(outcome.review_not_admitted, 0);
         let task = get_task(&db, &chore.id);
-        assert_eq!(task.status, TaskStatus::Todo);
+        let expected = if task_status == "todo" {
+            TaskStatus::Todo
+        } else {
+            TaskStatus::Active
+        };
+        assert_eq!(task.status, expected);
         assert!(task.dispatch_failed_reason.is_none());
         assert!(db.review_batches_for_cycle_root(&chore.id).unwrap().is_empty());
         let executions = db.list_executions(Some(&chore.id)).unwrap();
-        assert!(
-            executions
-                .iter()
-                .any(|execution| execution.id == ci.id && execution.kind == ExecutionKind::CiRemediation)
-        );
+        let newest_live = executions
+            .iter()
+            .find(|execution| !execution.status.is_terminal())
+            .expect("a dispatchable execution must exist");
+        assert_eq!(newest_live.kind, ExecutionKind::CiRemediation);
+        assert_eq!(newest_live.id, ci.id, "the failed attempt is retried in place");
         assert!(
             !executions
                 .iter()
