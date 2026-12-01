@@ -410,6 +410,56 @@ async fn a_transient_lane_failure_is_retried_until_remediation_starts() {
     assert_eq!(lane.asked().len(), 2, "dedups once the hand-off succeeded");
 }
 
+/// A fault that outlasts several sweeps keeps the eviction owed: no sentinel,
+/// no attention item, no CI spend — until the lane recovers, and then exactly
+/// one hand-off completes.
+#[tokio::test]
+async fn repeated_transient_lane_failures_leave_the_eviction_owed_until_recovery() {
+    let (_tmp, db) = crate::test_support::open_db();
+    let (_, task_id) = seed_intent(&db, "queue-conflict-transient-repeated", 2097);
+    let evidence = conflict_eviction(Some(github_reads(2097, OpenPrStatus::clean())));
+    let retryable = || QueueConflictHandoff::RetryableFailure {
+        reason: "the rebase task could not be created".to_owned(),
+    };
+    let lane = RecordingLane::answering_sequence([
+        retryable(),
+        retryable(),
+        retryable(),
+        retryable(),
+        QueueConflictHandoff::RevisionSpawned,
+    ]);
+    let mut pr = EvictedPr::new(2097, Arc::clone(&evidence), Arc::clone(&lane));
+
+    pr.sweep_through_the_eviction(&db).await;
+    for _ in 0..3 {
+        let outcome = pr.sweep(&db).await;
+        assert_eq!(outcome.merge_side_evictions, 0);
+    }
+    assert_eq!(lane.asked().len(), 4, "every sweep asks the lane again");
+    assert_ne!(
+        intent_state(&db, &task_id).as_deref(),
+        Some(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT),
+        "no sentinel while the failures are retryable",
+    );
+    assert!(attention_kinds(&db, &task_id).is_empty());
+    assert_eq!(ci_ledger_state(&db, &task_id), (0, 0), "no CI remediation");
+
+    let recovered = pr.sweep(&db).await;
+    assert_eq!(recovered.merge_side_evictions, 1);
+    assert_eq!(recovered.evictions_detected, 0);
+    assert_eq!(
+        intent_state(&db, &task_id).as_deref(),
+        Some(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT),
+    );
+    assert_eq!(attention_kinds(&db, &task_id).len(), 1);
+    assert_eq!(ci_ledger_state(&db, &task_id), (0, 0));
+
+    for _ in 0..2 {
+        assert_eq!(pr.sweep(&db).await.merge_side_evictions, 0);
+    }
+    assert_eq!(lane.asked().len(), 5, "no further asks after the hand-off");
+}
+
 /// A sibling-in-queue eviction ("conflicted with #N") on a PR GitHub reports
 /// MERGEABLE with green CI must go to the conflict lane with the colliding PR
 /// number preserved, spend no CI budget, and dedup across subsequent sweeps.

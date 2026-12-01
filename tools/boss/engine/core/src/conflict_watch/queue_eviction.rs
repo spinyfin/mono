@@ -28,15 +28,23 @@
 use boss_engine_merge_poller::QueueConflictHandoff;
 use boss_execution_contracts::ExecutionPublisher;
 
+use super::ConflictSpawn;
 use crate::merge_poller::{PrLifecycleProbe, stored_pr_number};
 use crate::work::{
     CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE, CONFLICT_EVENT_SOURCE_TRUNK_QUEUE_EVICTION, ConflictResolution,
-    ConflictResolutionInsertInput, PendingMergeCheck, PrStateChecker, WorkDb,
+    ConflictResolutionInsertInput, PendingMergeCheck, PrStateChecker, REVISION_CREATE_FAILED_REASON,
+    REVISION_CREATE_TRANSIENT_REASON, WorkDb,
 };
 
 /// `failure_reason` stamped on an attempt this path ends to make room for a
 /// fresh one.
 const SUPERSEDED_REASON: &str = "superseded_by_queue_eviction";
+
+/// Consecutive transient revision-creation failures tolerated for one PR head
+/// before the eviction is reported as not started. A transient failure retries
+/// on the next sweep without spending churn budget, so without a cap a fault
+/// that never clears would add a ledger row every sweep indefinitely.
+const MAX_TRANSIENT_CREATE_FAILURES: usize = 5;
 
 fn not_started(reason: &str) -> QueueConflictHandoff {
     QueueConflictHandoff::NotStarted {
@@ -82,6 +90,20 @@ pub(crate) async fn on_queue_conflict_eviction(
     if let Err(handoff) = clear_dead_attempts(work_db, candidate) {
         return handoff;
     }
+    match consecutive_transient_failures(work_db, candidate, probe) {
+        Ok(count) if count >= MAX_TRANSIENT_CREATE_FAILURES => {
+            return not_started("creating the rebase task kept failing for this PR head");
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(
+                work_item_id = %candidate.work_item_id,
+                ?err,
+                "conflict_watch: could not count earlier rebase-task failures after a queue eviction",
+            );
+            return retryable_failure("the engine could not check earlier rebase attempts");
+        }
+    }
     let attempt = match insert_attempt(work_db, candidate, probe) {
         Ok(attempt) => attempt,
         Err(handoff) => return handoff,
@@ -89,7 +111,7 @@ pub(crate) async fn on_queue_conflict_eviction(
     // Conflict pre-empts CI: a CI-fix attempt still open for this PR would
     // race the rebase for the same branch.
     super::supersede_stale_ci_remediation(work_db, publisher, candidate).await;
-    if super::spawn_conflict_revision_for_queue_eviction(
+    let outcome = super::spawn_conflict_revision_for_queue_eviction(
         work_db,
         publisher,
         pr_checker,
@@ -98,18 +120,30 @@ pub(crate) async fn on_queue_conflict_eviction(
         &attempt,
         colliding_pr,
     )
-    .await
-    {
-        tracing::info!(
-            work_item_id = %candidate.work_item_id,
-            pr_url = %candidate.pr_url,
-            attempt_id = %attempt.id,
-            ?colliding_pr,
-            "conflict_watch: spawned a merge-conflict revision for a queue conflict eviction",
-        );
-        QueueConflictHandoff::RevisionSpawned
-    } else {
-        retryable_failure("the rebase task could not be created")
+    .await;
+    match outcome {
+        ConflictSpawn::Spawned => {
+            tracing::info!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                attempt_id = %attempt.id,
+                ?colliding_pr,
+                "conflict_watch: spawned a merge-conflict revision for a queue conflict eviction",
+            );
+            QueueConflictHandoff::RevisionSpawned
+        }
+        ConflictSpawn::Deferred => retryable_failure("the rebase task could not be created"),
+        ConflictSpawn::Transient => retryable_failure("the rebase task could not be created"),
+        ConflictSpawn::Refused(why) => {
+            tracing::warn!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                attempt_id = %attempt.id,
+                reason = %why,
+                "conflict_watch: the revision gate refused a queue-eviction conflict revision",
+            );
+            not_started(&format!("the rebase task could not be created: {why}"))
+        }
     }
 }
 
@@ -135,14 +169,17 @@ fn clear_dead_attempts(work_db: &WorkDb, candidate: &PendingMergeCheck) -> Resul
         {
             return Err(QueueConflictHandoff::AlreadyInFlight);
         }
-        if let Err(err) = work_db.abandon_conflict_resolution_for_supersede(&attempt.id, SUPERSEDED_REASON) {
-            tracing::warn!(
-                work_item_id = %candidate.work_item_id,
-                attempt_id = %attempt.id,
-                ?err,
-                "conflict_watch: failed to end a dead conflict attempt superseded by a queue eviction",
-            );
-        }
+        work_db
+            .abandon_conflict_resolution_for_supersede(&attempt.id, SUPERSEDED_REASON)
+            .map_err(|err| {
+                tracing::warn!(
+                    work_item_id = %candidate.work_item_id,
+                    attempt_id = %attempt.id,
+                    ?err,
+                    "conflict_watch: failed to end a dead conflict attempt superseded by a queue eviction",
+                );
+                retryable_failure("the engine could not end an earlier rebase attempt")
+            })?;
         super::close_superseded_moot_revision(
             work_db,
             &candidate.work_item_id,
@@ -191,32 +228,58 @@ fn insert_attempt(
         None => {
             // A churn-stopped row is freed too: the insert's own churn guard
             // decides afresh, so a stop from hours ago cannot pin this head.
-            for row in key_holders(work_db, candidate, probe) {
-                // A failed attempt, or one whose revision could not be created,
-                // keeps its status and reason: the insert's churn guard counts
-                // the former and ignores the latter, so only the key is freed.
-                let create_failed = row
+            // Any failure to inspect or free a holder is the database's, not
+            // a durable verdict, so it is retried rather than reported.
+            let release_failed = |what: &str, id: &str, err: anyhow::Error| {
+                tracing::warn!(
+                    work_item_id = %candidate.work_item_id,
+                    attempt_id = %id,
+                    ?err,
+                    "conflict_watch: {what} for a queue eviction",
+                );
+                retryable_failure("the engine could not clear an earlier rebase attempt for this PR head")
+            };
+            let holders = key_holders(work_db, candidate, probe)
+                .map_err(|err| release_failed("could not list attempts", "", err))?;
+            // An attempt the revision gate refused is a standing verdict for
+            // this head: another attempt would be refused the same way, so
+            // report it instead of adding a ledger row per sweep.
+            if let Some(refused) = holders.iter().find(|row| {
+                row.status == "abandoned"
+                    && row
+                        .failure_reason
+                        .as_deref()
+                        .is_some_and(|reason| reason.starts_with(REVISION_CREATE_FAILED_REASON))
+            }) {
+                let detail = refused
                     .failure_reason
                     .as_deref()
-                    .is_some_and(|reason| reason.starts_with("revision_create_failed"));
+                    .and_then(|reason| reason.split_once(": ").map(|(_, rest)| rest))
+                    .unwrap_or("the revision could not be created");
+                return Err(not_started(&format!("the rebase task could not be created: {detail}")));
+            }
+            for row in holders {
+                // A failed attempt, or one whose revision could not be created
+                // for a transient reason, keeps its status and reason: the
+                // insert's churn guard counts the former and ignores the
+                // latter, so only the key is freed.
+                let create_transient = row
+                    .failure_reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.starts_with(REVISION_CREATE_TRANSIENT_REASON));
                 let freed = match row.status.as_str() {
                     "succeeded" => work_db.invalidate_stale_succeeded_conflict_resolution(&row.id, SUPERSEDED_REASON),
                     "failed" => work_db.release_conflict_resolution_key(&row.id),
-                    "abandoned" if create_failed => work_db.release_conflict_resolution_key(&row.id),
+                    "abandoned" if create_transient => work_db.release_conflict_resolution_key(&row.id),
                     "abandoned" => work_db.abandon_conflict_resolution_for_supersede(&row.id, SUPERSEDED_REASON),
                     _ => continue,
                 };
-                if let Err(err) = freed {
-                    tracing::warn!(
-                        work_item_id = %candidate.work_item_id,
-                        attempt_id = %row.id,
-                        ?err,
-                        "conflict_watch: failed to free a finished conflict attempt holding this PR head",
-                    );
-                }
+                freed.map_err(|err| {
+                    release_failed("failed to free a finished attempt holding this PR head", &row.id, err)
+                })?;
             }
-            // Nothing that can clear on its own is left holding the key, so a
-            // second collision is durable, not a reason to retry forever.
+            // Every holder was inspected and freed without error, so a second
+            // collision is durable, not a reason to retry forever.
             insert()
                 .map_err(record_failed)?
                 .ok_or_else(|| not_started("an earlier rebase attempt for this exact PR head could not be cleared"))?
@@ -231,22 +294,59 @@ fn insert_attempt(
 }
 
 /// Every attempt row of the work item that occupies this probe's
-/// `(base, head)` key.
-fn key_holders(work_db: &WorkDb, candidate: &PendingMergeCheck, probe: &PrLifecycleProbe) -> Vec<ConflictResolution> {
-    let mut rows = work_db
-        .list_conflict_resolutions(None, &[], Some(&candidate.work_item_id), None)
-        .unwrap_or_default();
+/// `(base, head)` key. A lookup error is returned, never read as "no holders".
+fn key_holders(
+    work_db: &WorkDb,
+    candidate: &PendingMergeCheck,
+    probe: &PrLifecycleProbe,
+) -> anyhow::Result<Vec<ConflictResolution>> {
+    let mut rows = work_db.list_conflict_resolutions(None, &[], Some(&candidate.work_item_id), None)?;
     // The listing leaves Merge-click rebase rows out; they share the key space.
     rows.extend(
         work_db
-            .latest_conflict_resolution_for_source(&candidate.work_item_id, CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE)
-            .ok()
-            .flatten(),
+            .latest_conflict_resolution_for_source(&candidate.work_item_id, CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE)?,
     );
     rows.retain(|row| {
         row.base_sha_at_trigger.is_some()
             && row.base_sha_at_trigger == probe.base_ref_oid
             && row.head_sha_before == probe.head_ref_oid
     });
-    rows
+    Ok(rows)
+}
+
+fn created_secs(row: &ConflictResolution) -> i64 {
+    row.created_at.parse().unwrap_or(0)
+}
+
+/// Consecutive transient revision-creation failures already recorded for this
+/// PR head: the transient rows newer than the newest attempt that ended any
+/// other way.
+fn consecutive_transient_failures(
+    work_db: &WorkDb,
+    candidate: &PendingMergeCheck,
+    probe: &PrLifecycleProbe,
+) -> anyhow::Result<usize> {
+    let rows = work_db.list_conflict_resolutions(None, &[], Some(&candidate.work_item_id), None)?;
+    let on_head = |row: &&ConflictResolution| {
+        row.event_source == CONFLICT_EVENT_SOURCE_TRUNK_QUEUE_EVICTION && row.head_sha_before == probe.head_ref_oid
+    };
+    let is_transient = |row: &ConflictResolution| {
+        row.status == "abandoned"
+            && row
+                .failure_reason
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with(REVISION_CREATE_TRANSIENT_REASON))
+    };
+    let newest_other = rows
+        .iter()
+        .filter(on_head)
+        .filter(|row| !is_transient(row))
+        .map(created_secs)
+        .max();
+    Ok(rows
+        .iter()
+        .filter(on_head)
+        .filter(|row| is_transient(row))
+        .filter(|row| newest_other.is_none_or(|other| created_secs(row) > other))
+        .count())
 }

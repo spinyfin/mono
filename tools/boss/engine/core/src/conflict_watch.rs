@@ -1419,7 +1419,8 @@ pub async fn on_conflict_detected_with(
                         colliding_pr: None,
                     },
                 )
-                .await;
+                .await
+                .spawned();
                 if spawned {
                     minted_revision = true;
                     task_unblocked_for_revision =
@@ -1880,6 +1881,7 @@ pub(crate) async fn spawn_conflict_revision_after_ladder(
         },
     )
     .await
+    .spawned()
 }
 
 /// Queue-eviction counterpart of [`spawn_conflict_revision_after_ladder`],
@@ -1893,7 +1895,7 @@ pub(crate) async fn spawn_conflict_revision_for_queue_eviction(
     probe: &PrLifecycleProbe,
     attempt: &crate::work::ConflictResolution,
     colliding_pr: Option<u64>,
-) -> bool {
+) -> ConflictSpawn {
     spawn_conflict_revision_inner(
         work_db,
         publisher,
@@ -1909,6 +1911,37 @@ pub(crate) async fn spawn_conflict_revision_for_queue_eviction(
     .await
 }
 
+/// How an attempt to create a conflict revision ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConflictSpawn {
+    /// The revision exists and is stamped on the attempt.
+    Spawned,
+    /// Nothing was created and nothing was refused: the attempt is gone or
+    /// finished, or a live revision already covers the PR.
+    Deferred,
+    /// Creation failed for a reason that can clear on its own (a database
+    /// error, a failed PR-state probe). The attempt was abandoned with
+    /// [`crate::work::REVISION_CREATE_TRANSIENT_REASON`].
+    Transient,
+    /// The revision gate refused durably (no PR, merged, closed, or the
+    /// chain root is gone). Retrying cannot help; the attempt was abandoned
+    /// with [`crate::work::REVISION_CREATE_FAILED_REASON`].
+    Refused(String),
+}
+
+impl ConflictSpawn {
+    fn spawned(&self) -> bool {
+        matches!(self, Self::Spawned)
+    }
+}
+
+/// Whether `create_revision` failed because the parent can never take a
+/// revision (as opposed to a failure that a later attempt can get past).
+fn is_durable_create_refusal(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<crate::work::RevisionGateError>().is_some()
+        || err.chain().any(|cause| cause.to_string().starts_with("unknown task:"))
+}
+
 async fn spawn_conflict_revision_inner(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
@@ -1917,16 +1950,18 @@ async fn spawn_conflict_revision_inner(
     probe: &PrLifecycleProbe,
     attempt: &crate::work::ConflictResolution,
     options: ConflictRevisionSpawnOptions,
-) -> bool {
+) -> ConflictSpawn {
     let Ok(Some(attempt)) = work_db.get_conflict_resolution(&attempt.id) else {
-        return false;
+        return ConflictSpawn::Deferred;
     };
     if !matches!(attempt.status.as_str(), "pending" | "running") {
-        return false;
+        return ConflictSpawn::Deferred;
     }
-    let spawned =
+    let outcome =
         maybe_spawn_conflict_revision(work_db, publisher, pr_checker, candidate, probe, &attempt, options).await;
-    if spawned && blocking_signal::unblock_for_revision(work_db, SignalKind::MergeConflict, candidate, &attempt.id) {
+    if outcome.spawned()
+        && blocking_signal::unblock_for_revision(work_db, SignalKind::MergeConflict, candidate, &attempt.id)
+    {
         publisher
             .publish_work_item_changed(
                 &candidate.product_id,
@@ -1935,7 +1970,7 @@ async fn spawn_conflict_revision_inner(
             )
             .await;
     }
-    spawned
+    outcome
 }
 
 /// Create the engine-triggered revision that delivers the conflict fix and
@@ -1953,9 +1988,10 @@ async fn spawn_conflict_revision_inner(
 /// otherwise try to dispatch). The parent stays `blocked: merge_conflict`;
 /// the poller's merged/closed handling reconciles it on a later sweep.
 ///
-/// Returns `true` when the revision was successfully created and
-/// `revision_task_id` was stamped; `false` on any failure (attempt
-/// abandoned). The caller uses this to decide whether to flip the parent
+/// Returns [`ConflictSpawn::Spawned`] when the revision was successfully
+/// created and `revision_task_id` was stamped; any other outcome means no
+/// revision exists, and a failed create abandoned the attempt with a
+/// transient or durable reason. The caller uses this to decide whether to flip the parent
 /// back to `in_review` or leave it `blocked: merge_conflict`.
 ///
 /// `use_small_agent_profile` selects rung 2 — a bounded residue rung 1
@@ -1980,7 +2016,7 @@ async fn maybe_spawn_conflict_revision(
     probe: &PrLifecycleProbe,
     attempt: &crate::work::ConflictResolution,
     options: ConflictRevisionSpawnOptions,
-) -> bool {
+) -> ConflictSpawn {
     let ConflictRevisionSpawnOptions {
         use_small_agent_profile,
         colliding_pr,
@@ -2008,7 +2044,7 @@ async fn maybe_spawn_conflict_revision(
             "deferred",
             "a conflict revision is already live, or its absence could not be verified",
         );
-        return false;
+        return ConflictSpawn::Deferred;
     }
     let base_branch = probe
         .base_ref_name
@@ -2059,8 +2095,14 @@ async fn maybe_spawn_conflict_revision(
                 "spawn_failed",
                 &format!("create revision: {err:#}"),
             );
+            let durable = is_durable_create_refusal(&err);
+            let reason_prefix = if durable {
+                crate::work::REVISION_CREATE_FAILED_REASON
+            } else {
+                crate::work::REVISION_CREATE_TRANSIENT_REASON
+            };
             if let Err(abandon_err) =
-                work_db.mark_conflict_resolution_abandoned(&attempt.id, &format!("revision_create_failed: {err:#}"))
+                work_db.mark_conflict_resolution_abandoned(&attempt.id, &format!("{reason_prefix}: {err:#}"))
             {
                 tracing::warn!(
                     attempt_id = %attempt.id,
@@ -2068,7 +2110,11 @@ async fn maybe_spawn_conflict_revision(
                     "conflict_watch: failed to abandon attempt after create_revision failure",
                 );
             }
-            return false;
+            return if durable {
+                ConflictSpawn::Refused(format!("{err:#}"))
+            } else {
+                ConflictSpawn::Transient
+            };
         }
     };
 
@@ -2132,7 +2178,7 @@ async fn maybe_spawn_conflict_revision(
     // `revision_implementation` execution promptly rather than waiting for
     // the next opportunistic kick.
     publisher.kick_scheduler();
-    true
+    ConflictSpawn::Spawned
 }
 
 /// Symmetric resolution path: retire the active `conflict_resolutions`

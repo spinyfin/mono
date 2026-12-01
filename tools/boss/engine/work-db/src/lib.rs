@@ -144,6 +144,18 @@ pub const CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE: &str = "ci_merge_rebase";
 /// toward the conflict churn guard like any other conflict attempt.
 pub const CONFLICT_EVENT_SOURCE_TRUNK_QUEUE_EVICTION: &str = "trunk_queue_eviction";
 
+/// `failure_reason` prefix on a conflict attempt abandoned because the
+/// revision gate refused to create its revision (the chain root has no PR, is
+/// already merged or closed, or no longer exists). The refusal is durable:
+/// retrying cannot change it, so the attempt counts toward the churn guard.
+pub const REVISION_CREATE_FAILED_REASON: &str = "revision_create_failed";
+/// `failure_reason` prefix on a conflict attempt abandoned because creating
+/// its revision failed for a reason that can clear on its own (a database
+/// error, a failed PR-state probe). No fix was attempted, so such a queue
+/// eviction attempt is left out of the churn budget and its `(base, head)`
+/// key is released for the retry.
+pub const REVISION_CREATE_TRANSIENT_REASON: &str = "revision_create_transient";
+
 /// Sliding window for the orphan-active redispatch churn guard: the
 /// 4th orphan-redispatch for a given work item inside one hour is
 /// skipped and a warning is logged instead.

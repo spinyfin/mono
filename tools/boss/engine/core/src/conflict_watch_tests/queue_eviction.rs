@@ -311,12 +311,50 @@ async fn a_transient_spawn_failure_returns_retryable_and_succeeds_on_retry() {
     assert_eq!(conflict_revisions(&db, &chore).len(), 1);
 }
 
+/// Revisions of `chore` minted by the CI-fix lane.
+fn ci_fix_revisions(db: &WorkDb, chore: &str) -> i64 {
+    db.connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM tasks
+              WHERE kind = 'revision' AND parent_task_id = ?1 AND created_via LIKE 'ci-fix:%'",
+            [chore],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn ci_remediation_rows(db: &WorkDb, chore: &str) -> i64 {
+    db.connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM ci_remediations WHERE work_item_id = ?1",
+            [chore],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
 #[tokio::test]
 async fn repeated_transient_spawn_failures_do_not_exhaust_the_churn_budget() {
+    use crate::work::{TRUNK_INTENT_SUPERSEDED_BY_CONFLICT, TrunkMergeIntentInsertInput};
+
     let dir = tempdir().unwrap();
     let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/2091";
     let (product, chore) = make_in_review(&db, "C-queue-evict-repeat-fail", pr);
+    db.insert_trunk_merge_intent(
+        TrunkMergeIntentInsertInput::builder()
+            .work_item_id(chore.as_str())
+            .pr_url(pr)
+            .pr_number(2091)
+            .repo("foo/bar")
+            .target_branch("main")
+            .initial_trunk_state("failed")
+            .build(),
+    )
+    .unwrap()
+    .expect("no prior intent");
     let publisher = RecordingPublisher::default();
 
     for round in 0..4 {
@@ -333,8 +371,21 @@ async fn repeated_transient_spawn_failures_do_not_exhaust_the_churn_budget() {
             matches!(handoff, QueueConflictHandoff::RetryableFailure { .. }),
             "round {round}: got {handoff:?}",
         );
+        // A retryable answer leaves the eviction owed: the lane writes no
+        // dedup sentinel and starts no CI remediation of its own.
+        assert_ne!(
+            db.get_active_trunk_merge_intent(&chore)
+                .unwrap()
+                .unwrap()
+                .last_trunk_state
+                .as_deref(),
+            Some(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT),
+            "round {round}: no sentinel while the failure is retryable",
+        );
+        assert_eq!(ci_fix_revisions(&db, &chore), 0, "round {round}");
+        assert_eq!(ci_remediation_rows(&db, &chore), 0, "round {round}");
+        assert!(conflict_revisions(&db, &chore).is_empty(), "round {round}");
     }
-    assert!(conflict_revisions(&db, &chore).is_empty());
 
     let recovered = evict(&db, &publisher, &product, &chore, pr).await;
     assert_eq!(recovered, QueueConflictHandoff::RevisionSpawned);
@@ -345,6 +396,138 @@ async fn repeated_transient_spawn_failures_do_not_exhaust_the_churn_budget() {
             .any(|a| a.failure_reason.as_deref() == Some(crate::work::CHURN_GUARD_REASON)),
         "no attempt may be stopped by the churn guard",
     );
+
+    // A later sweep of the same eviction adds nothing.
+    assert_eq!(
+        evict(&db, &publisher, &product, &chore, pr).await,
+        QueueConflictHandoff::AlreadyInFlight
+    );
+    assert_eq!(conflict_revisions(&db, &chore).len(), 1);
+    assert_eq!(ci_fix_revisions(&db, &chore), 0);
+    assert_eq!(ci_remediation_rows(&db, &chore), 0);
+}
+
+#[tokio::test]
+async fn a_transient_failure_that_never_clears_is_reported_after_a_bounded_number_of_tries() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/2094";
+    let (product, chore) = make_in_review(&db, "C-queue-evict-transient-cap", pr);
+    let publisher = RecordingPublisher::default();
+    let cand = candidate(&product, &chore, pr);
+    let probe = mergeable_probe(pr);
+    let sweep = || on_queue_conflict_eviction(&db, &publisher, &FailingPrChecker, &cand, &probe, None);
+
+    for round in 0..5 {
+        let handoff = sweep().await;
+        assert!(
+            matches!(handoff, QueueConflictHandoff::RetryableFailure { .. }),
+            "round {round}: got {handoff:?}",
+        );
+    }
+    let capped = sweep().await;
+    assert!(
+        matches!(capped, QueueConflictHandoff::NotStarted { .. }),
+        "got {capped:?}"
+    );
+    let rows = attempts(&db, &chore).len();
+    assert_eq!(rows, 5, "the capped sweep adds no further ledger row");
+    assert!(conflict_revisions(&db, &chore).is_empty());
+}
+
+#[tokio::test]
+async fn a_durable_gate_refusal_is_reported_once_and_adds_no_rows_on_later_sweeps() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/2095";
+    let (product, chore) = make_in_review(&db, "C-queue-evict-gate-refusal", pr);
+    db.update_work_item(
+        &chore,
+        WorkItemPatch {
+            status: Some("done".into()),
+            ..WorkItemPatch::default()
+        },
+    )
+    .unwrap();
+    let publisher = RecordingPublisher::default();
+
+    let first = evict(&db, &publisher, &product, &chore, pr).await;
+    assert!(
+        matches!(first, QueueConflictHandoff::NotStarted { .. }),
+        "got {first:?}"
+    );
+    let rows = attempts(&db, &chore);
+    assert_eq!(rows.len(), 1);
+    assert!(
+        rows[0]
+            .failure_reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with(crate::work::REVISION_CREATE_FAILED_REASON)),
+        "a gate refusal is stamped durable, got {:?}",
+        rows[0].failure_reason,
+    );
+
+    for _ in 0..3 {
+        let again = evict(&db, &publisher, &product, &chore, pr).await;
+        assert!(
+            matches!(again, QueueConflictHandoff::NotStarted { .. }),
+            "got {again:?}"
+        );
+    }
+    assert_eq!(attempts(&db, &chore).len(), 1, "later sweeps add no ledger rows");
+    assert!(conflict_revisions(&db, &chore).is_empty());
+}
+
+#[tokio::test]
+async fn a_database_error_while_freeing_a_key_holder_is_retried_not_reported_as_durable() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/2096";
+    let (product, chore) = make_in_review(&db, "C-queue-evict-free-error", pr);
+    let publisher = RecordingPublisher::default();
+    let probe = mergeable_probe(pr);
+    let seeded = db
+        .insert_conflict_resolution(crate::work::ConflictResolutionInsertInput {
+            product_id: product.clone(),
+            work_item_id: chore.clone(),
+            pr_url: pr.to_owned(),
+            pr_number: 2096,
+            head_branch: probe.head_ref_name.clone().unwrap_or_default(),
+            base_branch: probe.base_ref_name.clone().unwrap_or_default(),
+            base_sha_at_trigger: probe.base_ref_oid.clone(),
+            head_sha_before: probe.head_ref_oid.clone(),
+        })
+        .unwrap()
+        .expect("seed attempt");
+    db.mark_conflict_resolution_failed(&seeded.id, "earlier worker failed")
+        .unwrap();
+
+    // Writes that free the held key fail until the trigger is dropped.
+    db.connect()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER inject_release_failure BEFORE UPDATE ON conflict_resolutions
+             BEGIN SELECT RAISE(ABORT, 'injected sqlite contention'); END;",
+        )
+        .unwrap();
+    for round in 0..3 {
+        let handoff = evict(&db, &publisher, &product, &chore, pr).await;
+        assert!(
+            matches!(handoff, QueueConflictHandoff::RetryableFailure { .. }),
+            "round {round}: a failure to free the key is retryable, got {handoff:?}",
+        );
+        assert!(conflict_revisions(&db, &chore).is_empty());
+    }
+
+    db.connect()
+        .unwrap()
+        .execute_batch("DROP TRIGGER inject_release_failure;")
+        .unwrap();
+    assert_eq!(
+        evict(&db, &publisher, &product, &chore, pr).await,
+        QueueConflictHandoff::RevisionSpawned
+    );
+    assert_eq!(conflict_revisions(&db, &chore).len(), 1);
 }
 
 #[tokio::test]

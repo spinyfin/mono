@@ -203,7 +203,7 @@ impl WorkDb {
         // cycles. Deferral records are excluded for the same reason: a
         // `deferred` row, open or ended, records a conflict nobody tried to
         // resolve. So is a queue-eviction attempt whose revision could not be
-        // created (`revision_create_failed`): no fix was attempted, and
+        // created for a transient reason (`revision_create_transient`): no fix was attempted, and
         // counting infrastructure retries would exhaust the budget before
         // the first real attempt.
         let churn_tripped = if is_ci_merge_rebase {
@@ -218,12 +218,13 @@ impl WorkDb {
                     AND deferral_end_reason IS NULL
                     AND NOT (event_source = ?4
                              AND status = 'abandoned'
-                             AND failure_reason LIKE 'revision_create_failed%')",
+                             AND failure_reason LIKE ?5 || '%')",
                 params![
                     input.work_item_id,
                     cutoff_secs,
                     CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE,
-                    CONFLICT_EVENT_SOURCE_TRUNK_QUEUE_EVICTION
+                    CONFLICT_EVENT_SOURCE_TRUNK_QUEUE_EVICTION,
+                    crate::REVISION_CREATE_TRANSIENT_REASON
                 ],
                 |row| row.get(0),
             )?;
