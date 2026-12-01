@@ -508,6 +508,8 @@ fn run_tool_invocation(
 }
 
 /// Args for a `bazel query` that resolves labels; always led by `startup_flags`.
+/// CI per-command flags (`CI_BAZEL_FLAGS`) stay off query: that command does
+/// not register `--compilation_mode` / `--config=ci-strip`.
 fn aspect_query_args(startup_flags: &[String], query: String) -> Vec<String> {
     let mut args = startup_flags.to_vec();
     args.extend([
@@ -705,9 +707,11 @@ fn run_bazel_aspect_invocation(
 
     // 2. Build the targets with the aspect. Exit semantics from the manifest
     //    classify the build's exit code (typically `0 → findings, default → error`).
-    // CI's per-command flags (`--config=ci-<os>` and the host-sized disk-cache
-    // GC cap) lead the build and cquery so this build writes to the same capped
-    // cache as every other CI bazel invocation. See `ci_bazel_flags`.
+    // CI's per-command flags (`--config=ci-<os>`, the host-sized disk-cache
+    // GC cap, and the step's `--compilation_mode` / `--config=ci-strip`) lead
+    // the build and cquery so this build writes to the same capped cache and
+    // shares the analysis cache with every other CI bazel invocation. See
+    // `ci_bazel_flags`. These flags stay off `query` (see `aspect_query_args`).
     let aspect_flags = aspect_invocation_flags(super::ci_bazel_flags(), aspect);
     let expanded_build_flags: Vec<String> = aspect
         .build_flags

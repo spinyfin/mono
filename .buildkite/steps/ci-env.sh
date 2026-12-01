@@ -81,13 +81,14 @@ fi
 #
 # Analysis-affecting flags this step's main bazel command uses (--config,
 # -c / --compilation_mode, --define) are appended so the bootstrap
-# `bazel build //tools/repobin:repobin` and `repobin install` keep the same
-# analysis cache as the command that follows. A step may set
-# CI_BAZEL_STEP_FLAGS before sourcing; otherwise bazel-step-flags.sh fills
-# them in from CI_BAZEL_VERIFY_ONLY (see that file). They are appended here
-# rather than baked into the assignment below so CI_BAZEL_FLAGS never
-# hard-codes --config=ci-strip: release builds share this variable and must
-# keep their symbols.
+# `bazel build //tools/repobin:repobin` keeps the same analysis cache as
+# the command that follows. `repobin install` only writes bin/ symlinks;
+# each later `bin/<tool>` dispatch builds with REPOBIN_BAZEL_FLAGS (this
+# same flag set). A step may set CI_BAZEL_STEP_FLAGS before sourcing;
+# otherwise bazel-step-flags.sh fills them in from CI_BAZEL_VERIFY_ONLY
+# (see that file). They are appended here rather than baked into the
+# assignment below so CI_BAZEL_FLAGS never hard-codes --config=ci-strip:
+# release builds share this variable and must keep their symbols.
 export CI_BAZEL_FLAGS="--config=ci-${OS_TYPE} --experimental_disk_cache_gc_max_size=${CI_DISK_CACHE_GC_MAX_SIZE}${CI_REMOTE_BAZEL_FLAGS:+ ${CI_REMOTE_BAZEL_FLAGS}}"
 # shellcheck source=bazel-step-flags.sh
 source "$(dirname "${BASH_SOURCE[0]}")/bazel-step-flags.sh"
@@ -459,10 +460,12 @@ binary_path() {
 # on first use, since a lease cannot afford a bazel build). Keep the two in
 # step: bin/checkleft must mean the same binary there as it does here.
 #
-# Both invocations go through CI_BAZEL_FLAGS / REPOBIN_BAZEL_FLAGS (including
-# CI_BAZEL_STEP_FLAGS) so they share the analysis cache with the step's main
-# build. repobin's hardcoded --compilation_mode=opt is overridden by the
-# trailing --compilation_mode from those flags.
+# The bootstrap `bazel build //tools/repobin:repobin` goes through
+# CI_BAZEL_FLAGS (including CI_BAZEL_STEP_FLAGS) so it shares the analysis
+# cache with the step's main build. `repobin install` only writes bin/
+# symlinks; it does not invoke bazel. Each later `bin/<tool>` dispatch
+# builds with REPOBIN_BAZEL_FLAGS (the same flag set), which overrides
+# repobin's hardcoded --compilation_mode=opt.
 echo "+++ installing repobin tools into bin/"
 bazel build //tools/repobin:repobin
 ./bazel-bin/tools/repobin/repobin install --bin-dir bin/ --no-defaults

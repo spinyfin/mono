@@ -3,8 +3,8 @@
 # Tests for .buildkite/steps/bazel-step-flags.sh, the library ci-env.sh uses
 # to pick analysis-affecting flags that tool-install shares with the step's
 # main bazel command. Also greps the step scripts that source ci-env.sh so a
-# verify-only step cannot forget CI_BAZEL_VERIFY_ONLY=1 and a release step
-# cannot forget --compilation_mode=opt.
+# verify-only step cannot forget CI_BAZEL_VERIFY_ONLY=1 and a checkleft or
+# release step cannot forget --compilation_mode=opt.
 
 set -euo pipefail
 
@@ -47,7 +47,7 @@ expect_resolve() {
   fi
 }
 
-expect_resolve "--compilation_mode=fastbuild" "default (checks / unspecified)"
+expect_resolve "--compilation_mode=fastbuild" "default (unspecified)"
 expect_resolve "--config=ci-strip --compilation_mode=fastbuild" \
   "CI_BAZEL_VERIFY_ONLY=1 matches bazel_verify_only" \
   "CI_BAZEL_VERIFY_ONLY=1"
