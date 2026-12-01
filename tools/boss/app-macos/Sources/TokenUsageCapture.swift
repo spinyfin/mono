@@ -140,6 +140,7 @@ enum TokenUsageCapture {
         // The isolated defaults suite leaves the saved Estimated USD
         // preference unchanged.
         BossDefaults.store.set(true, forKey: TokenUsageEstimatePreference.key)
+        BossDefaults.store.set(true, forKey: WorkItemCostDetailsPreference.key)
         model.startIfNeeded()
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             let captureWindow = NSWindow(

@@ -1,5 +1,9 @@
 import SwiftUI
 
+enum WorkItemCostDetailsPreference {
+    static let key = "workItemCostDetailsExpanded"
+}
+
 /// A work item's lifetime cost, from the engine's `get_work_item_cost_report`
 /// with the item's revisions rolled up: tokens by class, runs, and an estimated
 /// USD figure when the shared Estimated USD toggle is on. The engine computes
@@ -9,7 +13,7 @@ struct WorkItemCostSection: View {
     let workItemId: String
 
     @AppStorage(TokenUsageEstimatePreference.key, store: BossDefaults.store) private var estimateUsd = false
-    @AppStorage("workItemCostDetailsExpanded", store: BossDefaults.store) private var detailsExpanded = false
+    @AppStorage(WorkItemCostDetailsPreference.key, store: BossDefaults.store) private var detailsExpanded = false
     @Environment(\.openWindow) private var openWindow
 
     private var state: WorkItemCostSessionState {
@@ -74,20 +78,12 @@ struct WorkItemCostSection: View {
     }
 
     private var header: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 8) {
-                summaryHeader
-                Spacer(minLength: 4)
-                controls
-            }
-            VStack(alignment: .leading, spacing: 6) {
-                summaryHeader
-                HStack {
-                    Spacer(minLength: 0)
-                    controls
-                }
-            }
+        HStack(spacing: 6) {
+            summaryHeader
+            Spacer(minLength: 0)
+            controls
         }
+        .lineLimit(1)
     }
 
     private var summaryHeader: some View {
@@ -108,16 +104,18 @@ struct WorkItemCostSection: View {
             .accessibilityIdentifier("work-item-cost-disclosure")
             if let report = state.report {
                 let summary = TokenUsageFormatter.workItemCostSummary(report, estimateUsd: estimateUsd && !state.loading)
-                Text(summary.total.display)
+                Text(summary.compactTotal)
                     .font(.callout.weight(.semibold))
                     .monospacedDigit()
-                    .help("Total tokens")
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help("Total tokens: \(summary.total.display)")
                 Text(summary.compactRuns)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .help(summary.runs)
             }
         }
-        .fixedSize(horizontal: true, vertical: false)
     }
 
     private func openTokenUsage() {
@@ -127,22 +125,18 @@ struct WorkItemCostSection: View {
 
     private var controls: some View {
         HStack(spacing: 8) {
-            Toggle("Estimated USD", isOn: $estimateUsd)
+            Toggle("Est. USD", isOn: $estimateUsd)
+                .accessibilityLabel("Estimated USD")
+                .help("Estimated USD")
                 .toggleStyle(.checkbox)
                 .font(.caption)
-            Button {
-                request()
-            } label: {
-                Image(systemName: "arrow.clockwise")
+            Button(action: openTokenUsage) {
+                Image(systemName: "arrow.up.forward.square")
             }
-            .buttonStyle(.borderless)
-            .disabled(!model.isConnected)
-            .help(model.isConnected ? "Refresh cost" : "Waiting for engine connection")
-            Button("Open in Token Usage", action: openTokenUsage)
-                .buttonStyle(.link)
-                .font(.caption)
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Open in Token Usage")
                 .disabled(state.report == nil)
-                .help(openTokenUsageHelp)
+                .help("Open in Token Usage. \(openTokenUsageHelp)")
                 .accessibilityIdentifier("work-item-cost-open-token-usage")
         }
         .fixedSize(horizontal: true, vertical: false)
@@ -151,6 +145,13 @@ struct WorkItemCostSection: View {
     @ViewBuilder
     private func content(_ summary: TokenUsageFormatter.WorkItemCostSummary) -> some View {
         VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Button("Refresh cost", systemImage: "arrow.clockwise", action: request)
+                    .buttonStyle(.borderless)
+                    .disabled(!model.isConnected)
+                    .help(model.isConnected ? "Refresh cost" : "Waiting for engine connection")
+                Spacer()
+            }
             HStack(alignment: .firstTextBaseline) {
                 Text("Total tokens")
                     .font(.caption)
@@ -208,7 +209,7 @@ struct WorkItemCostSection: View {
                     .foregroundStyle(.orange)
             }
             if !summary.executions.isEmpty {
-                Text("By execution · top 5 by tokens")
+                Text("By execution · top \(TokenUsageFormatter.maxExecutionRows) by tokens")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .padding(.top, 2)

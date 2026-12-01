@@ -36,7 +36,7 @@ enum BossWorkItemCostCapture {
             firstRunCreatedAtEpochS: 1_799_900_000, lastRunCreatedAtEpochS: 1_800_000_000
         ))
         BossDefaults.store.set(false, forKey: TokenUsageEstimatePreference.key)
-        BossDefaults.store.set(CommandLine.arguments.contains("--capture-cost-expanded"), forKey: "workItemCostDetailsExpanded")
+        BossDefaults.store.set(CommandLine.arguments.contains("--capture-cost-expanded"), forKey: WorkItemCostDetailsPreference.key)
         let captureWindow = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 360, height: 1000),
             styleMask: [.titled], backing: .buffered, defer: false
