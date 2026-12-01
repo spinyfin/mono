@@ -94,6 +94,62 @@ final class ResumableUpdateDownloaderTests: XCTestCase {
         XCTAssertEqual(partialFiles(), [])
     }
 
+    func testCancelledCorruptResumePreservesNewerPartial() async throws {
+        let payload = ResumableDownloadTests.makePayload(150_000, seed: 25)
+        let host = try FakeReleaseHost(payload: payload, drops: [60_000])
+        defer { host.server.stop() }
+        host.corruptWhenRanged(fromOffset: 60_000)
+        let store = PartialDownloadStore(directory: partialDir)
+        let newer = AssetDownloadRequest(url: host.url, version: "1.0.29", expectedSize: payload.count)
+        let saved = Data(payload.prefix(1_024))
+        let extracted = ExtractLog()
+        let downloader = makeDownloader(payload: payload, extracted: extracted, onExtract: {
+            // Supersede this task while verification is running, as a newer stage does.
+            withUnsafeCurrentTask { $0?.cancel() }
+            let partial = try store.reset(newer)
+            try saved.write(to: partial.file)
+        })
+        let update = update(for: host, payload)
+
+        let outcome = await Task { await downloader.download(update) }.value
+
+        guard case .failed(let reason) = outcome else { return XCTFail("expected failure, got \(outcome)") }
+        XCTAssertTrue(reason.contains("extraction failed"), reason)
+        XCTAssertEqual(extracted.zips.count, 1, "cancelled verification must not restart the pipeline")
+        XCTAssertNotEqual(extracted.zips.first, payload)
+        XCTAssertEqual(host.requests.count, 2, "only the original request and damaged resume")
+        XCTAssertEqual(partialFiles(), ["1.0.29.json", "1.0.29.part"])
+        XCTAssertEqual(try Data(contentsOf: store.current(for: newer).file), saved)
+    }
+
+    func testCancelledTransferDoesNotPrepareOrPrunePartials() async throws {
+        let store = PartialDownloadStore(directory: partialDir)
+        let url = URL(string: "https://example.invalid/asset.zip")!
+        let newer = AssetDownloadRequest(url: url, version: "1.0.29", expectedSize: 10)
+        let partial = try store.reset(newer)
+        let saved = Data([1, 2, 3])
+        try saved.write(to: partial.file)
+        let transfer = ResumableTransfer(
+            store: store, policy: DownloadRetryPolicy(), stallTimeout: 10, sleep: { _ in })
+
+        let cancelled = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            do {
+                _ = try await transfer.run(
+                    AssetDownloadRequest(url: url, version: "1.0.28", expectedSize: 10), onProgress: { _ in })
+                return false
+            } catch is CancellationError {
+                return true
+            } catch {
+                return false
+            }
+        }.value
+
+        XCTAssertTrue(cancelled)
+        XCTAssertEqual(partialFiles(), ["1.0.29.json", "1.0.29.part"])
+        XCTAssertEqual(try Data(contentsOf: partial.file), saved)
+    }
+
     func testFileThatKeepsFailingVerificationIsNeverStaged() async throws {
         let payload = ResumableDownloadTests.makePayload(150_000, seed: 23)
         let host = try FakeReleaseHost(payload: payload, drops: [60_000])
@@ -156,7 +212,8 @@ final class ResumableUpdateDownloaderTests: XCTestCase {
     private func makeDownloader(
         payload: Data,
         policy: DownloadRetryPolicy = DownloadRetryPolicy(jitterFraction: 0),
-        extracted: ExtractLog
+        extracted: ExtractLog,
+        onExtract: @escaping @Sendable () throws -> Void = {}
     ) -> UpdateDownloader {
         UpdateDownloader(
             updatesDirectory: updatesDir,
@@ -168,6 +225,7 @@ final class ResumableUpdateDownloaderTests: XCTestCase {
                 extract: { zip, dest in
                     let data = try Data(contentsOf: zip)
                     extracted.record(data)
+                    try onExtract()
                     guard data == payload else {
                         throw BundleOperationError(tool: "ditto", status: 1, message: "damaged archive")
                     }
