@@ -627,7 +627,7 @@ fn review_due_sql() -> String {
     let deferred_admission = format!(
         "({root_upkeep}
           AND EXISTS(SELECT 1 FROM family f
-                     JOIN tasks marked ON marked.id = f.id
+                     CROSS JOIN tasks marked ON marked.id = f.id
                      CROSS JOIN work_attention_items ai INDEXED BY work_attention_items_work_item_idx
                        ON ai.work_item_id = f.id
                      WHERE f.root = root.id
@@ -667,16 +667,6 @@ fn review_due_sql() -> String {
          OR {deferred_admission}
          OR ({root_upkeep} AND {needs_readmission})
          OR {dispatch_failed}
-         OR EXISTS(SELECT 1 FROM pr_review_batches b
-                   WHERE b.id = (SELECT latest.id FROM pr_review_batches latest
-                                 WHERE latest.cycle_root_id = root.id AND latest.phase = 'pre_merge'
-                                 ORDER BY latest.created_at DESC, latest.generation DESC, latest.id DESC LIMIT 1)
-                     AND b.status = 'failed'
-                     AND b.target_sha = NULLIF(root.pr_head_sha, '')
-                     AND b.generation >= {cap}
-                     AND NOT EXISTS(SELECT 1 FROM pr_review_verdicts v2
-                                    WHERE v2.batch_id = b.id AND v2.gate_outcome != '{stale_head}')
-                     AND {none_started})
          OR {recoverable_dead_pr_review}"
     )
 }
