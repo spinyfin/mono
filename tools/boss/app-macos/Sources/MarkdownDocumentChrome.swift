@@ -271,6 +271,28 @@ extension EnvironmentValues {
     }
 }
 
+/// Whether the column's `onAppear` must bump the highlight generation. Only an
+/// unprepared document needs it; a prepared one supplies parsed chunks up front.
+enum MarkdownAppearHighlightNudge {
+    static func isNeeded(matchingPrepared: PreparedMarkdownDocument?) -> Bool {
+        matchingPrepared == nil
+    }
+}
+
+/// Optional callback fired when the document's first chunk (plain or collapsed)
+/// appears. Generic hook so callers can measure click-to-content time without
+/// the renderer knowing about them.
+private struct MarkdownFirstChunkAppearKey: EnvironmentKey {
+    static var defaultValue: (@MainActor () -> Void)? { nil }
+}
+
+extension EnvironmentValues {
+    var markdownFirstChunkAppear: (@MainActor () -> Void)? {
+        get { self[MarkdownFirstChunkAppearKey.self] }
+        set { self[MarkdownFirstChunkAppearKey.self] = newValue }
+    }
+}
+
 /// The scrolling document column: find bar, rich header, and the shared markdown
 /// render core, over the tokenized document ground. Reads the comment
 /// environment injected by an enclosing `.withComments()` (when present) and
@@ -290,6 +312,7 @@ private struct MarkdownDocumentColumn: View {
     let documentURL: URL?
     let initialFragment: String?
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.markdownFirstChunkAppear) private var firstChunkAppear
     @Environment(\.markdownRepositoryContext) private var repositoryContext
     let projectShortID: String
     let clickStartTime: Date?
@@ -462,7 +485,7 @@ private struct MarkdownDocumentColumn: View {
             // StructuredText re-parses only when its tagged markup changes. A
             // prepared document supplies its parsed chunks up front, so bumping
             // here would re-parse and re-lay-out every visible chunk for nothing.
-            if matchingPrepared == nil {
+            if MarkdownAppearHighlightNudge.isNeeded(matchingPrepared: matchingPrepared) {
                 highlightGeneration &+= 1
             }
             if findState.isActive {
@@ -630,6 +653,14 @@ private struct MarkdownDocumentColumn: View {
 
     @ViewBuilder
     private func chunkView(_ entry: RenderedMarkdownChunk) -> some View {
+        chunkContent(entry)
+            .onAppear {
+                if entry.id == 0 { firstChunkAppear?() }
+            }
+    }
+
+    @ViewBuilder
+    private func chunkContent(_ entry: RenderedMarkdownChunk) -> some View {
         switch entry.chunk {
         case .plain(let text):
             DocumentStructuredText(
@@ -1032,7 +1063,6 @@ private struct DocumentStructuredText: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .onAppear {
             appearProbe?.record(chunkIndex)
-            if chunkIndex == 0 { NavigatorBriefSwitchSignpost.end() }
         }
     }
 }

@@ -159,6 +159,86 @@ final class NavigatorLayoutTests: XCTestCase {
         )
     }
 
+    func testBriefPreviewControllerSourceOverloadLeavesLoadingForDocumentsWithoutFoldHeadings() async throws {
+        let cache = PreparedMarkdownCache(maxEntries: 8, maxTotalBytes: 1024 * 1024)
+        var loadCalls = 0
+        let controller = NavigatorBriefPreviewController(cache: cache) { key in
+            await MainActor.run {
+                loadCalls += 1
+                return PreparedMarkdownDocument.prepare(
+                    source: key.source, collapsedHeadings: key.collapsedHeadings, baseURL: key.baseURL
+                )
+            }
+        }
+        func waitReady(_ source: String) async throws {
+            let deadline = Date().addingTimeInterval(5)
+            while controller.state?.preparedDocument?.key.source != source, Date() < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertEqual(controller.state?.preparedDocument?.key.source, source)
+        }
+        let plain = "# Plain brief\n\nNo fold heading."
+        let resolve: @Sendable (String) -> Set<String> = { _ in [] }
+
+        // Cold document with an empty heading result must still load.
+        controller.select(source: plain, documentID: "a", resolveHeadings: resolve)
+        XCTAssertTrue(controller.state?.isLoading == true)
+        try await waitReady(plain)
+        XCTAssertEqual(loadCalls, 1)
+
+        // Already-cached document (fresh controller, shared cache): heading
+        // completion consults the cache instead of staying on .loading.
+        let second = NavigatorBriefPreviewController(cache: cache) { _ in
+            XCTFail("loader must not run for a cached document")
+            return PreparedMarkdownDocument(
+                key: PreparedMarkdownKey(source: "", collapsedHeadings: [], baseURL: nil),
+                chunks: [], parsed: [], editorialTopSpacings: [], documentMeasure: 0
+            )
+        }
+        second.select(source: plain, documentID: "a", resolveHeadings: resolve)
+        let deadline = Date().addingTimeInterval(5)
+        while second.state?.preparedDocument == nil, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertNotNil(second.state?.preparedDocument)
+    }
+
+    func testBriefPreviewControllerWarmSwitchBackSkipsLoading() async throws {
+        let cache = PreparedMarkdownCache(maxEntries: 8, maxTotalBytes: 1024 * 1024)
+        let controller = NavigatorBriefPreviewController(cache: cache) { key in
+            await MainActor.run {
+                PreparedMarkdownDocument.prepare(
+                    source: key.source, collapsedHeadings: key.collapsedHeadings, baseURL: key.baseURL
+                )
+            }
+        }
+        let resolve: @Sendable (String) -> Set<String> = { _ in [] }
+        func settle(_ source: String) async throws {
+            let deadline = Date().addingTimeInterval(5)
+            while controller.state?.preparedDocument?.key.source != source, Date() < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        controller.select(source: "# A\n\nOne.", documentID: "a", resolveHeadings: resolve)
+        try await settle("# A\n\nOne.")
+        controller.select(source: "# B\n\nTwo.", documentID: "b", resolveHeadings: resolve)
+        try await settle("# B\n\nTwo.")
+        controller.select(source: "# A\n\nOne.", documentID: "a", resolveHeadings: resolve)
+        XCTAssertEqual(controller.state?.preparedDocument?.key.source, "# A\n\nOne.")
+    }
+
+    func testBriefPreviewRequestIgnoresHeadingDetection() {
+        let hard = "# \(RevisionBriefCollapsibleHeadings.hardRule)\n\nBody."
+        XCTAssertEqual(
+            NavigatorBriefPreviewRequest(source: hard, documentID: "d"),
+            NavigatorBriefPreviewRequest(source: hard, documentID: "d")
+        )
+        XCTAssertNotEqual(
+            NavigatorBriefPreviewRequest(source: hard, documentID: "d"),
+            NavigatorBriefPreviewRequest(source: hard, documentID: "e")
+        )
+    }
+
     func testBriefPreviewControllerShowsImmediateLoadingRejectsStaleRepliesAndCaches() async throws {
         let cache = PreparedMarkdownCache(maxEntries: 8, maxTotalBytes: 1024 * 1024)
         var pending: [PreparedMarkdownKey: [CheckedContinuation<PreparedMarkdownDocument, Never>]] = [:]

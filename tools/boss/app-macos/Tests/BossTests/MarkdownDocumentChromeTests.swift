@@ -62,6 +62,14 @@ final class MarkdownDocumentChromeTests: XCTestCase {
     /// false so transcript bubbles, comment cards, release notes, and the
     /// find bar keep compact system-font markdown unless a caller sets the
     /// key (only the document-column chunk ForEach does).
+    func testAppearHighlightNudgeOnlyForUnpreparedDocuments() {
+        XCTAssertTrue(MarkdownAppearHighlightNudge.isNeeded(matchingPrepared: nil))
+        let prepared = PreparedMarkdownDocument.prepare(
+            source: "# T\n\nBody.", collapsedHeadings: [], baseURL: nil
+        )
+        XCTAssertFalse(MarkdownAppearHighlightNudge.isNeeded(matchingPrepared: prepared))
+    }
+
     func testEditorialStyleDefaultsOff() {
         XCTAssertFalse(EnvironmentValues().markdownEditorialStyle)
     }

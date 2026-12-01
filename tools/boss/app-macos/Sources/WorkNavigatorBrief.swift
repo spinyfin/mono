@@ -1,27 +1,41 @@
 import os
 import SwiftUI
 
-/// Click-to-first-content timing for Navigator brief switches. Begins in the
-/// document picker setter and ends when the first chunk of the new document
-/// appears, so Instruments (subsystem `com.boss.app`, category
-/// `NavigatorBriefSwitch`) shows the end-to-end delay rather than parse cost.
+/// Click-to-first-content timing for one Navigator brief switch. Begins in the
+/// document picker setter and ends when the first chunk (plain or collapsed) of
+/// the requested document appears, so Instruments (subsystem `com.boss.app`,
+/// category `NavigatorBriefSwitch`) shows the end-to-end delay rather than parse
+/// cost. Scoped to the requested document: a first chunk from any other viewer
+/// or document never ends the interval, and a superseded request is recorded as
+/// cancelled rather than as a success.
 @MainActor
-enum NavigatorBriefSwitchSignpost {
-    private static let signposter = OSSignposter(
+final class NavigatorBriefSwitchSignpost {
+    private let signposter = OSSignposter(
         subsystem: "com.boss.app", category: "NavigatorBriefSwitch"
     )
-    private static var pending: OSSignpostIntervalState?
+    private var pending: (documentID: String, state: OSSignpostIntervalState)?
 
-    static func begin() {
-        end()
-        pending = signposter.beginInterval("briefSwitch")
+    func begin(documentID: String) {
+        if let pending {
+            signposter.emitEvent("briefSwitchCancelled")
+            signposter.endInterval("briefSwitch", pending.state)
+        }
+        pending = (documentID, signposter.beginInterval("briefSwitch"))
     }
 
-    static func end() {
-        guard let state = pending else { return }
-        signposter.endInterval("briefSwitch", state)
-        pending = nil
+    func end(documentID: String) {
+        guard let pending, pending.documentID == documentID else { return }
+        signposter.endInterval("briefSwitch", pending.state)
+        self.pending = nil
     }
+}
+
+/// What the preview is a function of: the document and its text. Heading
+/// detection is deliberately not part of it, so evaluating the view body never
+/// parses markdown.
+struct NavigatorBriefPreviewRequest: Equatable {
+    let source: String
+    let documentID: String
 }
 
 /// Owns asynchronous preparation and caching for the Navigator brief preview.
@@ -115,8 +129,15 @@ final class NavigatorBriefPreviewController: ObservableObject {
         source: String,
         documentID: String?,
         baseURL: URL? = nil,
-        resolveHeadings: @escaping @Sendable (String) -> Set<String>
+        resolveHeadings: @escaping @Sendable (String) -> Set<String> = {
+            RevisionBriefCollapsibleHeadings.collapsedByDefault(in: $0)
+        }
     ) {
+        // Already showing, loading or resolving this exact request.
+        if let state, state.key.source == source, state.key.baseURL == baseURL,
+           documentID == currentDocumentID {
+            return
+        }
         if let known = headingsMemo[source] {
             select(
                 PreparedMarkdownKey(source: source, collapsedHeadings: known, baseURL: baseURL),
@@ -143,9 +164,13 @@ final class NavigatorBriefPreviewController: ObservableObject {
             }
             if self.headingsMemo.count >= 32 { self.headingsMemo.removeAll() }
             self.headingsMemo[source] = headings
-            self.select(
+            // Forced: the placeholder key may equal the resolved key (no
+            // fold headings), and heading completion must still consult the
+            // cache and start the loader.
+            self.prepare(
                 PreparedMarkdownKey(source: source, collapsedHeadings: headings, baseURL: baseURL),
-                documentID: documentID
+                documentID: documentID,
+                headingsJustResolved: true
             )
         }
     }
@@ -158,7 +183,15 @@ final class NavigatorBriefPreviewController: ObservableObject {
     /// detached and the parse in a later main-actor turn, under a fresh
     /// generation number.
     func select(_ key: PreparedMarkdownKey, documentID: String? = nil) {
-        if let state, state.key == key {
+        prepare(key, documentID: documentID, headingsJustResolved: false)
+    }
+
+    private func prepare(
+        _ key: PreparedMarkdownKey,
+        documentID: String?,
+        headingsJustResolved: Bool
+    ) {
+        if let state, state.key == key, !(headingsJustResolved && state.isLoading) {
             currentDocumentID = documentID
             return
         }
@@ -198,6 +231,7 @@ struct WorkNavigatorBrief: View {
     /// True while the editor (not the preview) is showing; the preview is not
     /// refreshed per keystroke, only when the user returns to it.
     @State private var editorShown = false
+    @State private var signpost = NavigatorBriefSwitchSignpost()
     private var model: ChatViewModel { context.model }
     private var root: WorkTask { context.root }
     private var document: WorkTask { model.navigatorDocumentTask(for: root) }
@@ -212,26 +246,28 @@ struct WorkNavigatorBrief: View {
             }
     }
 
-    /// While the editor is showing, `text` is the live draft and the preview is
-    /// not refreshed, so heading detection (a full parse) is skipped per keystroke.
-    private var previewKey: PreparedMarkdownKey {
-        let text = model.navigatorBriefText(for: document)
-        return PreparedMarkdownKey(
-            source: text,
-            collapsedHeadings: editorShown
-                ? [] : RevisionBriefCollapsibleHeadings.collapsedByDefault(in: text),
-            baseURL: nil
+    private var previewRequest: NavigatorBriefPreviewRequest {
+        NavigatorBriefPreviewRequest(
+            source: model.navigatorBriefText(for: document),
+            documentID: document.id
         )
     }
 
-    /// The ready document, which may briefly lag `previewKey` for a same-document
+    /// The ready document, which may briefly lag the request for a same-document
     /// source change; the viewer renders the prepared document's own source.
     private var preparedForCurrentDocument: PreparedMarkdownDocument? {
         preview.state?.preparedDocument
     }
 
+    /// The single preparation path: heading detection runs off the main actor
+    /// inside the controller, never in `body` or a click handler. The preview is
+    /// not refreshed while the editor shows (the text is a live draft).
+    private func requestPreview(_ request: NavigatorBriefPreviewRequest) {
+        preview.select(source: request.source, documentID: request.documentID)
+    }
+
     var body: some View {
-        let key = previewKey
+        let request = previewRequest
         let prepared = preparedForCurrentDocument
         let isLoading = prepared == nil
         VStack(alignment: .leading, spacing: 8) {
@@ -254,17 +290,20 @@ struct WorkNavigatorBrief: View {
                 onReload: { model.reloadNavigatorBrief(document) }
             )
         }
+        .environment(\.markdownFirstChunkAppear, { [signpost, documentID = request.documentID] in
+            signpost.end(documentID: documentID)
+        })
         .onAppear {
             if !model.navigatorBriefIsEditing(document.id) {
-                preview.select(key, documentID: document.id)
+                requestPreview(request)
             }
         }
-        .onChange(of: key) { _, newKey in
+        .onChange(of: request) { _, newRequest in
             guard !editorShown else { return }
-            preview.select(newKey, documentID: document.id)
+            requestPreview(newRequest)
         }
         .onChange(of: editorShown) { _, shown in
-            if !shown { preview.select(previewKey, documentID: document.id) }
+            if !shown { requestPreview(previewRequest) }
         }
     }
 
@@ -273,15 +312,13 @@ struct WorkNavigatorBrief: View {
             Picker("Document", selection: Binding(
                 get: { model.navigatorDocument(for: root.id) },
                 set: { next in
-                    NavigatorBriefSwitchSignpost.begin()
                     model.setNavigatorDocument(next, rootID: root.id)
                     let nextDoc = model.navigatorDocumentTask(for: root)
-                    let nextText = model.navigatorBriefText(for: nextDoc)
-                    preview.select(
-                        source: nextText,
-                        documentID: nextDoc.id,
-                        resolveHeadings: { RevisionBriefCollapsibleHeadings.collapsedByDefault(in: $0) }
-                    )
+                    signpost.begin(documentID: nextDoc.id)
+                    requestPreview(NavigatorBriefPreviewRequest(
+                        source: model.navigatorBriefText(for: nextDoc),
+                        documentID: nextDoc.id
+                    ))
                 }
             )) {
                 Text("Original brief").tag(NavigatorBriefDocument.original)
