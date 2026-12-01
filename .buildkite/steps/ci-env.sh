@@ -23,12 +23,15 @@ OS_TYPE=$(uname -s | tr '[:upper:]' '[:lower:]')
 # is passed on the command line after --config=ci-<os>, which is where bazel
 # lets it override the rc file's value. Nothing here falls back to the 3T
 # value: if the cache's filesystem cannot be determined, the step fails.
+# On Darwin the cache is on an external volume; if that volume is not mounted
+# the step fails immediately and never tries to mkdir the mount point under
+# /Volumes.
 # shellcheck source=disk-cache-gc-cap.sh
 source "$(dirname "${BASH_SOURCE[0]}")/disk-cache-gc-cap.sh"
 
 CI_BAZELRC=".ci.bazelrc"
 if ! CI_DISK_CACHE_DIR="$(ci_disk_cache_path "$OS_TYPE" "$CI_BAZELRC")" \
-  || ! mkdir -p "$CI_DISK_CACHE_DIR" \
+  || ! ci_disk_cache_ensure_dir "$CI_DISK_CACHE_DIR" \
   || ! CI_DISK_CACHE_FS_TOTAL_KB="$(ci_disk_cache_fs_total_kb "$CI_DISK_CACHE_DIR")" \
   || ! CI_DISK_CACHE_GC_MAX_SIZE="$(ci_disk_cache_gc_cap_from_total_kb "$CI_DISK_CACHE_FS_TOTAL_KB")"; then
   echo "^^^ +++"
