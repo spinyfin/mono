@@ -941,7 +941,7 @@ fn stale_head_retry_tombstones_scope_decision_raised_by_failed_prior_pass() {
     // A prior pass raised the decision and failed before its bookkeeping
     // commit; then the PR head moved before the retry.
     let prior_decision = db
-        .test_raise_review_scope_gate_decision(&root, &root_id, &proposal_id, 42, &[scoped_c2_finding()])
+        .test_raise_review_scope_gate_decision(&root, &root_id, &proposal_id, 42, super::PR_URL, &[scoped_c2_finding()])
         .unwrap();
     assert_eq!(
         db.review_scope_stats(&Default::default()).unwrap().totals.findings_held,
