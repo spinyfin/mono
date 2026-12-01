@@ -15,6 +15,13 @@ XCODE_TEST_ENV = {
     "TMPDIR": "__MONO_TEST_PROCESS_TMPDIR__",
 }
 
+def _network_opt_in(env, tags):
+    network_env = dict(env or {})
+    network_env["MONO_TEST_ALLOW_NETWORK"] = "1"
+    network_tags = list(tags or [])
+    network_tags.append("requires-network")
+    return network_env, network_tags
+
 def network_enabled_rust_test(name, env = None, tags = None, **kwargs):
     """Declares a Rust test with the cross-platform external-network opt-in.
 
@@ -24,10 +31,7 @@ def network_enabled_rust_test(name, env = None, tags = None, **kwargs):
       tags: Additional Bazel target tags.
       **kwargs: Remaining arguments forwarded to rust_test.
     """
-    network_env = dict(env or {})
-    network_env["MONO_TEST_ALLOW_NETWORK"] = "1"
-    network_tags = list(tags or [])
-    network_tags.append("requires-network")
+    network_env, network_tags = _network_opt_in(env, tags)
     rust_test(
         name = name,
         env = network_env,
@@ -104,10 +108,7 @@ def network_enabled_twin_test(name, env = None, tags = None, **kwargs):
       tags: Additional Bazel target tags.
       **kwargs: Remaining arguments forwarded to twin_test.
     """
-    network_env = dict(env or {})
-    network_env["MONO_TEST_ALLOW_NETWORK"] = "1"
-    network_tags = list(tags or [])
-    network_tags.append("requires-network")
+    network_env, network_tags = _network_opt_in(env, tags)
     twin_test(
         name = name,
         env = network_env,

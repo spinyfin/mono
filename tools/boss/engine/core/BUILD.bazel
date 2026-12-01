@@ -213,11 +213,11 @@ twin_test(
     ],
 )
 
-# Same compiled binary as :engine_lib_test (zero extra rustc / Clippy
-# action). A second `rust_test(crate = ":runtime")` recompiled the whole
-# engine crate for a live probe that only needs different env, data, and
-# a test-name filter — that duplicate compile blew the lint/rust budget
-# whenever engine sources changed.
+# Reuses :engine_lib_test's compiled binary (no extra rustc or Clippy action).
+# Keep this a twin_test: a separate `rust_test(crate = ":runtime")` would
+# compile the whole engine crate a second time, and checkleft's lint/rust
+# Clippy expansion would compile it again whenever engine sources change, for
+# a probe that needs only different env, data, and a test-name filter.
 network_enabled_twin_test(
     name = "codex_guard_live_test",
     size = "small",

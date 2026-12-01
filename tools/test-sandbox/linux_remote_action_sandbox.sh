@@ -23,8 +23,9 @@
 #     directory when the action ends.
 #   - No network: a new network namespace with loopback only. An action whose
 #     environment carries MONO_TEST_ALLOW_NETWORK=1 keeps the host network.
-#     That is the variable `network_enabled_rust_test` sets, and the one the
-#     test wrapper reads for the same purpose on macOS.
+#     That is the variable `_network_opt_in` sets (used by
+#     `network_enabled_rust_test` and `network_enabled_twin_test`), and the
+#     one the test wrapper reads for the same purpose on macOS.
 #   - /home and /run are empty. /run holds the user's D-Bus and systemd
 #     sockets, the ssh and gpg agents and other daemons' sockets; a read-only
 #     mount does not stop a connect(), so they are removed from view. The DNS
