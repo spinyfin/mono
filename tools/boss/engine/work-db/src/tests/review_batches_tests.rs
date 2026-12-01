@@ -25,6 +25,9 @@ mod revision_focus;
 #[path = "review_hold_settlement_tests.rs"]
 mod hold_settlement;
 
+#[path = "review_drivers_tests.rs"]
+mod review_drivers;
+
 fn classification() -> ReviewClassification {
     ReviewClassification::builder()
         .changed_files(vec!["tools/boss/engine/pr-review/src/parsing.rs".to_owned()])
@@ -56,6 +59,7 @@ fn member(role: ReviewBatchMemberRole, execution_id: Option<String>) -> ReviewBa
         .attempt(1)
         .provider_effort("medium")
         .requested_driver(match role {
+            ReviewBatchMemberRole::AgyReviewer => "agy",
             ReviewBatchMemberRole::ClaudeReviewer => "claude",
             ReviewBatchMemberRole::CodexReviewer => "codex",
             ReviewBatchMemberRole::GrokReviewer => "grok",
@@ -148,6 +152,7 @@ fn member_with(
         .attempt(attempt)
         .provider_effort("medium")
         .requested_driver(match role {
+            ReviewBatchMemberRole::AgyReviewer => "agy",
             ReviewBatchMemberRole::ClaudeReviewer => "claude",
             ReviewBatchMemberRole::CodexReviewer => "codex",
             ReviewBatchMemberRole::GrokReviewer => "grok",

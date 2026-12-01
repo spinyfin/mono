@@ -14,6 +14,7 @@ use anyhow::{Result, bail};
 use boss_protocol::{
     CreateAttentionItemInput, DeltaRereviewBatchArm, ExecutionKind, ExecutionStatus, ReviewBatch, ReviewBatchMember,
     ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase, ReviewBatchStatus, ReviewClassification,
+    ReviewDrivers,
 };
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
@@ -356,7 +357,8 @@ fn member_role_is_valid_for_phase(phase: ReviewBatchPhase, role: ReviewBatchMemb
     match phase {
         ReviewBatchPhase::PreMerge => matches!(
             role,
-            ReviewBatchMemberRole::ClaudeReviewer
+            ReviewBatchMemberRole::AgyReviewer
+                | ReviewBatchMemberRole::ClaudeReviewer
                 | ReviewBatchMemberRole::CodexReviewer
                 | ReviewBatchMemberRole::GrokReviewer
                 | ReviewBatchMemberRole::Supervisor
@@ -381,7 +383,8 @@ fn validate_member_input(phase: ReviewBatchPhase, member: &ReviewBatchMemberCrea
 fn leaf_reviewer_role(role: ReviewBatchMemberRole) -> bool {
     matches!(
         role,
-        ReviewBatchMemberRole::ClaudeReviewer
+        ReviewBatchMemberRole::AgyReviewer
+            | ReviewBatchMemberRole::ClaudeReviewer
             | ReviewBatchMemberRole::CodexReviewer
             | ReviewBatchMemberRole::GrokReviewer
     )
@@ -416,26 +419,28 @@ fn resolve_member_input(
         .build())
 }
 
-const NEW_BATCH_LEAF_ROLES: [(ReviewBatchMemberRole, &str); 2] = [
-    (ReviewBatchMemberRole::ClaudeReviewer, "claude"),
-    (ReviewBatchMemberRole::CodexReviewer, "codex"),
-];
-
+/// Build the two leaf members from the persisted reviewer pair. The pair is
+/// independent of the reviewed row's driver and model: a Codex-authored PR
+/// still gets whatever two reviewers are configured, including another Codex
+/// leaf. Running batches keep the members written at dispatch.
 fn leaf_member_inputs(
     classification: &ReviewClassification,
     execution_ids: &[String],
+    pair: &ReviewDrivers,
 ) -> Result<Vec<ReviewBatchMemberCreateInput>> {
-    if execution_ids.len() != NEW_BATCH_LEAF_ROLES.len() {
+    if execution_ids.len() != pair.drivers.len() {
         bail!(
             "review batch dispatch requires exactly {} leaf execution ids",
-            NEW_BATCH_LEAF_ROLES.len()
+            pair.drivers.len()
         );
     }
     let registry = boss_engine_driver::DriverRegistry::default();
-    NEW_BATCH_LEAF_ROLES
-        .into_iter()
+    pair.drivers
+        .iter()
         .zip(execution_ids)
-        .map(|((role, driver), execution_id)| {
+        .map(|(driver, execution_id)| {
+            let role = ReviewBatchMemberRole::from_leaf_driver_slug(driver)
+                .ok_or_else(|| anyhow::anyhow!("review batch driver {driver:?} is not a leaf reviewer"))?;
             resolve_member_input(&registry, driver, role, classification, execution_id.clone())
         })
         .collect()
@@ -686,7 +691,8 @@ fn review_batch_members_in(conn: &rusqlite::Connection, batch_id: &str) -> Resul
 /// Historical leaf vocabulary; only roles persisted in a batch participate.
 /// `ReviewBatchMemberRole::Supervisor` and `PostMergeReviewer` are never part
 /// of the leaf quorum.
-const LEAF_REVIEWER_ROLES: [ReviewBatchMemberRole; 3] = [
+const LEAF_REVIEWER_ROLES: [ReviewBatchMemberRole; 4] = [
+    ReviewBatchMemberRole::AgyReviewer,
     ReviewBatchMemberRole::ClaudeReviewer,
     ReviewBatchMemberRole::CodexReviewer,
     ReviewBatchMemberRole::GrokReviewer,
@@ -1867,8 +1873,10 @@ impl WorkDb {
     }
 
     /// Atomically create an immutable pre-merge batch and the two ready leaf
-    /// executions. The durable member policy, rather than mutable task driver
-    /// or effort settings, controls every later spawn and retry.
+    /// executions from the persisted reviewer pair. The durable member policy,
+    /// rather than the reviewed row's driver or model, controls every later
+    /// spawn and retry. Changing the pair affects newly dispatched batches
+    /// only; a batch already collecting keeps its persisted members.
     pub fn create_pre_merge_review_batch(
         &self,
         input: ReviewBatchCreateInput,
@@ -2105,11 +2113,14 @@ impl WorkDb {
             None => super::resolve_repo_for_work_item(&tx, &input.cycle_root_id)?
                 .ok_or_else(|| anyhow::anyhow!("cannot start review batch: repository is unresolved"))?,
         };
-        let member_count = if input.single_reviewer_light {
-            1
+        // Light single-reviewer batches always use Claude, so the configured
+        // pair is only loaded (and validated) for full two-reviewer batches.
+        let pair = if input.single_reviewer_light {
+            None
         } else {
-            NEW_BATCH_LEAF_ROLES.len()
+            Some(super::review_drivers::load_review_drivers_conn(&tx)?)
         };
+        let member_count = pair.as_ref().map_or(1, |pair| pair.drivers.len());
         let executions = (0..member_count)
             .map(|_| {
                 insert_execution(
@@ -2127,14 +2138,15 @@ impl WorkDb {
             .iter()
             .map(|execution| execution.id.clone())
             .collect::<Vec<_>>();
-        let members = if input.single_reviewer_light {
-            let registry = boss_engine_driver::DriverRegistry::default();
-            vec![super::review_batch_solo::solo_pre_merge_member_input(
-                &registry,
-                execution_ids[0].clone(),
-            )?]
-        } else {
-            leaf_member_inputs(&input.classification, &execution_ids)?
+        let members = match &pair {
+            None => {
+                let registry = boss_engine_driver::DriverRegistry::default();
+                vec![super::review_batch_solo::solo_pre_merge_member_input(
+                    &registry,
+                    execution_ids[0].clone(),
+                )?]
+            }
+            Some(pair) => leaf_member_inputs(&input.classification, &execution_ids, pair)?,
         };
         let (batch, _) = create_review_batch_in_tx(&tx, input, &members, generation, explicit)?;
         resolve_admission_deferred_attention_for_cycle_in_tx(&tx, &batch.cycle_root_id, &batch.target_sha)?;
@@ -2401,8 +2413,8 @@ impl WorkDb {
                    AND current_batch.phase = 'pre_merge'
                    AND other_batch.phase = 'pre_merge'
                    AND current_batch.cycle_root_id = other_batch.cycle_root_id
-                   AND current.role IN ('claude_reviewer', 'codex_reviewer', 'grok_reviewer', 'supervisor')
-                   AND other.role IN ('claude_reviewer', 'codex_reviewer', 'grok_reviewer', 'supervisor')
+                   AND current.role IN ('agy_reviewer', 'claude_reviewer', 'codex_reviewer', 'grok_reviewer', 'supervisor')
+                   AND other.role IN ('agy_reviewer', 'claude_reviewer', 'codex_reviewer', 'grok_reviewer', 'supervisor')
                    AND (current.batch_id != other.batch_id
                         OR current.role != 'supervisor'
                         OR other.role != 'supervisor')",
@@ -2455,7 +2467,7 @@ impl WorkDb {
                AND {not_held}
                AND (
                    (
-                     member.role IN ('claude_reviewer', 'codex_reviewer', 'grok_reviewer')
+                     member.role IN ('agy_reviewer', 'claude_reviewer', 'codex_reviewer', 'grok_reviewer')
                      AND member.attempt < 2
                    )
                    OR (batch.single_reviewer != 0 AND member.role = 'claude_reviewer')
@@ -2758,7 +2770,7 @@ impl WorkDb {
                      FROM pr_review_batch_members member
                      JOIN work_executions we ON we.id = member.execution_id
                      WHERE member.batch_id = b.id
-                       AND member.role IN ('claude_reviewer', 'codex_reviewer', 'grok_reviewer')
+                       AND member.role IN ('agy_reviewer', 'claude_reviewer', 'codex_reviewer', 'grok_reviewer')
                        AND member.status IN ('pending', 'running', 'failed')
                        AND member.attempt < 2
                        AND NOT EXISTS (

@@ -190,7 +190,7 @@ impl WorkDb {
     ///    `requested_driver`. The batch's durable member policy — not the
     ///    review pool's fixed driver — is what `compose_worker_spawn`
     ///    launches a leaf on (`resolve_batch_reviewer_spawn`), so the
-    ///    `codex` and `grok` leaves of a fan-out batch run on a `review-N`
+    ///    `agy`, `codex` and `grok` leaves of a fan-out batch run on a `review-N`
     ///    slot whose pool policy says `claude`. Resolving them through the
     ///    pool policy pointed the events-socket normaliser at the wrong
     ///    dialect: every hook event a Grok leaf sent was rejected with
