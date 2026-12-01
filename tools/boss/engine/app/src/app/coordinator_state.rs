@@ -73,6 +73,9 @@ pub(super) struct CoordinatorState {
     /// request is refused instead of stacking a second handoff wait.
     #[builder(default)]
     pub(super) reset_in_flight: Arc<AtomicBool>,
+    /// Threshold and cooldown for automatic context-size rotation.
+    #[builder(default)]
+    pub(super) size_rotation_gate: Arc<StdMutex<boss_engine_runtime::coordinator_tmux::size_rotation::CoordinatorSizeRotationGate>>,
     /// The handoff credential delivery to the coordinator's main inbox that
     /// awaits confirmation, keyed to the session it targets, so adoption and
     /// `boss handoff show --redeliver` do not queue the same credential twice for one
@@ -152,6 +155,7 @@ impl CoordinatorState {
         chat_delivery_timeout: Option<std::time::Duration>,
         tmux_override: Option<boss_tmux::Tmux>,
         working_directory_override: Option<PathBuf>,
+        usage_recorder: Option<Arc<boss_engine_runtime::coordinator_usage::CoordinatorUsageRecorder>>,
     ) -> Self {
         Self::builder()
             .model(work.coordinator_model.clone())
@@ -162,6 +166,7 @@ impl CoordinatorState {
             .maybe_chat_delivery_timeout(chat_delivery_timeout)
             .maybe_tmux_override(tmux_override)
             .maybe_working_directory_override(working_directory_override)
+            .maybe_usage_recorder(usage_recorder)
             .maybe_fixture(CoordinatorFixture::for_socket(work.frontend_socket_path.as_deref()))
             .build()
     }

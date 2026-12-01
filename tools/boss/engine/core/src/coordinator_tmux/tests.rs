@@ -179,6 +179,7 @@ fn spawn_ctx<'a>(
         app_pid: None,
         engine_socket_path: None,
         experiment_arms: None,
+        auto_compact_window: None,
         backend: CoordinatorBackend::Terminal,
         chat: None,
     }

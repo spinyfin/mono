@@ -22,6 +22,7 @@ mod authorization;
 mod chat;
 mod chat_parity;
 mod latency;
+mod size_rotation;
 
 /// Models a live coordinator tmux server: answers the read-only probes,
 /// records every call, and adopts the spawn token of a `new-session` so a

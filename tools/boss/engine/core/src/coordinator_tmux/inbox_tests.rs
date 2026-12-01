@@ -497,3 +497,24 @@ async fn receipt_winning_confirm_still_correlates_claude_uuid_to_end_turn() {
         .unwrap();
     tokio::time::timeout(Duration::from_secs(1), wait).await.unwrap();
 }
+
+#[test]
+fn relay_launch_command_appends_autocompact_only_when_requested() {
+    let input = Path::new("/tmp/boss-session.coordinator-input");
+    let control = relay_launch_command(input, "claude", "opus");
+    assert!(
+        !control.contains("--autocompact"),
+        "default coordinator launch must not set --autocompact: {control}"
+    );
+    assert_eq!(
+        control,
+        relay_launch_command_with_autocompact(input, "claude", "opus", None)
+    );
+
+    let treated = relay_launch_command_with_autocompact(input, "claude", "opus", Some(COORDINATOR_AUTO_COMPACT_WINDOW));
+    assert_eq!(
+        treated,
+        format!("{control} --autocompact '150k'"),
+        "treated launch must append --autocompact '150k' without altering any other flag"
+    );
+}

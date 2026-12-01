@@ -77,3 +77,30 @@ async fn a_replacement_session_records_the_arms_in_force_at_the_new_spawn() {
         "a new session records the arms resolved at its own spawn"
     );
 }
+
+#[tokio::test]
+async fn start_new_passes_autocompact_flag_only_when_auto_compact_window_is_set() {
+    let (db, tmux, server, dir) = fixture(FakeTmux::new(vec![], None, "0"));
+    let control = spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe);
+    ensure_for_attach(&control).await.unwrap();
+    let control_cmd = new_session_command(&server.calls()).expect("control new-session");
+    assert!(
+        !control_cmd.contains("--autocompact"),
+        "control coordinator launch must omit --autocompact: {control_cmd}"
+    );
+
+    let (db, tmux, server, dir) = fixture(FakeTmux::new(vec![], None, "0"));
+    let mut treated = spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe);
+    treated.experiment_arms = Some(r#"{"coordinator_autocompact":"treatment"}"#);
+    treated.auto_compact_window = Some(inbox::COORDINATOR_AUTO_COMPACT_WINDOW);
+    let created = ensure_for_attach(&treated).await.unwrap();
+    assert_eq!(
+        created.experiment_arms.as_deref(),
+        Some(r#"{"coordinator_autocompact":"treatment"}"#)
+    );
+    let treated_cmd = new_session_command(&server.calls()).expect("treated new-session");
+    assert!(
+        treated_cmd.contains("--autocompact '150k'"),
+        "treated coordinator launch must pass --autocompact '150k': {treated_cmd}"
+    );
+}

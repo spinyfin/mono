@@ -816,31 +816,57 @@ fn the_store_ships_every_experiment_inert() {
 
 #[test]
 fn the_store_resolves_coordinator_arms_from_the_live_flags() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let mut flags = crate::test_support::splitting_experiment_flags("laneless", "laneless_ab_split");
-    flags.extend([
-        crate::test_support::experiment_switch("coordinator"),
-        crate::test_support::experiment_split("coordinator_ab_split"),
-    ]);
-    let store = FeatureFlagsStore::with_registries(
-        tmp.path().join("flags.toml"),
-        flags,
-        vec![
-            experiment("laneless", None),
-            experiment("coordinator", Some(ExperimentLane::CoordinatorContext)),
-        ],
+    let (_tmp, store) = store();
+    assert!(
+        store.resolve_coordinator_experiment_arms().is_empty(),
+        "coordinator-lane experiments ship inert"
     );
-    store.set("laneless", true).unwrap();
-    assert!(store.resolve_coordinator_experiment_arms().is_empty());
-    store.set("laneless_ab_split", false).unwrap();
+    store.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
+    store.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
+    assert!(
+        store.resolve_coordinator_experiment_arms().is_empty(),
+        "laneless experiments do not appear on the coordinator arm set"
+    );
     assert_eq!(store.resolve_coordinator_experiment_arms().encode(), "{}");
 
-    store.set("coordinator", true).unwrap();
-    store.set("coordinator_ab_split", false).unwrap();
-    let arms = store.resolve_coordinator_experiment_arms();
-    assert!(arms.is_treated("coordinator"));
-    assert!(arms.get("laneless").is_none());
+    store.set(COORDINATOR_SIZE_ROTATION_EXPERIMENT, true).unwrap();
+    assert_eq!(
+        store.experiment_state(COORDINATOR_SIZE_ROTATION_EXPERIMENT),
+        ExperimentState::All
+    );
+    assert_eq!(
+        store.resolve_coordinator_experiment_arms().encode(),
+        r#"{"coordinator_size_rotation":"treatment"}"#
+    );
+
+    // Enabling coordinator_autocompact wins the coordinator_context lane and
+    // holds coordinator_size_rotation.
+    store.set(COORDINATOR_AUTOCOMPACT_EXPERIMENT, true).unwrap();
+    assert_eq!(
+        store.experiment_state(COORDINATOR_AUTOCOMPACT_EXPERIMENT),
+        ExperimentState::All
+    );
+    assert_eq!(
+        store.experiment_state(COORDINATOR_SIZE_ROTATION_EXPERIMENT),
+        ExperimentState::Held {
+            holder: COORDINATOR_AUTOCOMPACT_EXPERIMENT,
+        }
+    );
+    assert_eq!(
+        store.resolve_coordinator_experiment_arms().encode(),
+        r#"{"coordinator_autocompact":"treatment"}"#
+    );
+
+    // Master switch stops both at once.
     store.set(TOKEN_EXPERIMENTS_FLAG, false).unwrap();
+    assert_eq!(
+        store.experiment_state(COORDINATOR_AUTOCOMPACT_EXPERIMENT),
+        ExperimentState::Off
+    );
+    assert_eq!(
+        store.experiment_state(COORDINATOR_SIZE_ROTATION_EXPERIMENT),
+        ExperimentState::Off
+    );
     assert!(store.resolve_coordinator_experiment_arms().is_empty());
 }
 

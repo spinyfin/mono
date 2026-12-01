@@ -24,6 +24,7 @@ pub mod chat_backend;
 pub mod chat_delivery;
 pub mod inbox;
 pub mod reset_handoff;
+pub mod size_rotation;
 pub mod version;
 pub use version::coordinator_working_directory;
 
@@ -79,6 +80,9 @@ pub struct CoordinatorSpawn<'a> {
     /// leaves the field unrecorded; callers that resolve flags pass the
     /// encoding, including `"{}"` when nothing is running.
     pub(crate) experiment_arms: Option<&'a str>,
+    /// Optional `--autocompact` window passed to `claude` on the terminal
+    /// backend (for example `"150k"`). `None` leaves the launch line unchanged.
+    pub(crate) auto_compact_window: Option<&'a str>,
     /// Backend selected when creating a fresh coordinator session. Defaults to
     /// [`CoordinatorBackend::Terminal`].
     #[builder(default)]
@@ -575,18 +579,34 @@ pub async fn recreate_after_confirmation_with_chat(
             None => bail!("coordinator tmux session exists without the metadata singleton token"),
         }
     }
+    let (trigger, failed_check, observed, threshold) = match reason {
+        CoordinatorRecreateReason::ContextSizeRotation => (
+            "context_size_rotation",
+            "coordinator_context_size",
+            "exceeded".to_owned(),
+            "150000_tokens",
+        ),
+        CoordinatorRecreateReason::ModelMismatch
+        | CoordinatorRecreateReason::OperatorReset
+        | CoordinatorRecreateReason::AutoUpgrade => (
+            "operator_confirmation",
+            "operator_confirmation",
+            "confirmed".to_owned(),
+            "explicit_confirmation_required",
+        ),
+    };
     recreate_and_record(
         spawn,
         CoordinatorRecreateContext {
             path: CoordinatorRecreatePath {
-                trigger: "operator_confirmation",
+                trigger,
                 reason: CoordinatorStartReason::Recreate(reason).audit_label(),
             },
             liveness: CoordinatorLivenessEvidence {
                 verdict: "not_evaluated",
-                failed_check: "operator_confirmation",
-                observed: "confirmed".to_owned(),
-                threshold: "explicit_confirmation_required",
+                failed_check,
+                observed,
+                threshold,
                 auth_state: CoordinatorChatAuthState::Unknown,
             },
             old_record: &record,
