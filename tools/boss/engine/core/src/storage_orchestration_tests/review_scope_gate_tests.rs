@@ -826,3 +826,102 @@ fn list_operator_questions_resolves_by_question_id() {
     assert_eq!(by_question_id.len(), 1);
     assert_eq!(by_question_id[0].question.id, *question_id);
 }
+
+#[test]
+fn stale_head_retry_tombstones_scope_decision_raised_by_failed_prior_pass() {
+    let (_dir, db) = open_db();
+    let (root_id, proposal_id) = stage_verdict(&db, "head-old", scoped_only_verdict_payload, "stale-retry");
+    let root = read_task(&db, &root_id);
+
+    // A prior pass raised the decision and failed before its bookkeeping
+    // commit; then the PR head moved before the retry.
+    let prior_decision = db
+        .test_raise_review_scope_gate_decision(&root, &root_id, &proposal_id, 42, &[scoped_c2_finding()])
+        .unwrap();
+    assert_eq!(
+        db.review_scope_stats(&Default::default()).unwrap().totals.findings_held,
+        1
+    );
+
+    let created = apply_verdict(&db, &proposal_id, &open_head("head-new")).unwrap();
+    assert!(created.is_none());
+
+    assert!(live_scope_decision_id(&db, &root_id).is_none());
+    let deleted_at: Option<String> = raw(&db)
+        .query_row(
+            "SELECT deleted_at FROM tasks WHERE id = ?1",
+            params![prior_decision.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        deleted_at.is_some(),
+        "stale-head retry must tombstone the parked decision"
+    );
+    let stats = db.review_scope_stats(&Default::default()).unwrap();
+    assert_eq!(stats.totals.decisions_raised, 0);
+    assert_eq!(stats.totals.findings_held, 0);
+}
+
+#[test]
+fn delta_rereview_prior_round_omits_scope_expanding_findings() {
+    let (_dir, db) = open_db();
+    let (root_id, proposal_id) = stage_verdict(&db, "head-r1", mixed_verdict_payload, "delta-prior-mixed");
+    apply_verdict(&db, &proposal_id, &open_head("head-r1")).unwrap();
+
+    let round = db
+        .latest_prior_pre_merge_review_round(&root_id, super::PR_URL, None)
+        .unwrap()
+        .expect("round 1 recorded an informative verdict");
+    let ids: Vec<_> = round.findings.iter().filter_map(|f| f.id.as_deref()).collect();
+    assert_eq!(
+        ids,
+        vec!["C1"],
+        "the held scope finding must not be carried into the delta brief"
+    );
+}
+
+#[test]
+fn delta_rereview_prior_round_after_scoped_only_round_carries_no_findings_or_summary() {
+    let (_dir, db) = open_db();
+    let (root_id, proposal_id) = stage_verdict(&db, "head-r1", scoped_only_verdict_payload, "delta-prior-scoped");
+    apply_verdict(&db, &proposal_id, &open_head("head-r1")).unwrap();
+
+    let round = db
+        .latest_prior_pre_merge_review_round(&root_id, super::PR_URL, None)
+        .unwrap()
+        .expect("round 1 recorded an informative verdict");
+    assert!(round.findings.is_empty());
+    assert!(
+        round.summary.is_none(),
+        "the prior summary narrates the held finding and must not reach the delta brief"
+    );
+}
+
+#[test]
+fn delta_round_two_reemitting_held_finding_mints_no_revision_and_keeps_one_decision() {
+    let (_dir, db) = open_db();
+    let (root_id, round1) = stage_verdict(&db, "head-r1", scoped_only_verdict_payload, "delta-r1");
+    assert!(apply_verdict(&db, &round1, &open_head("head-r1")).unwrap().is_none());
+    let decision = live_scope_decision_id(&db, &root_id).expect("round 1 raises the decision");
+
+    let round2 = stage_verdict_on(&db, &root_id, "head-r2", scoped_only_verdict_payload, "delta-r2");
+    let created = apply_verdict(&db, &round2, &open_head("head-r2")).unwrap();
+    assert!(created.is_none(), "a re-emitted held finding must not mint a revision");
+
+    assert_eq!(
+        live_scope_decision_id(&db, &root_id).as_deref(),
+        Some(decision.as_str())
+    );
+    assert_eq!(read_task(&db, &decision).status, TaskStatus::Blocked);
+    let live_decisions: i64 = raw(&db)
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE created_via LIKE ?1 AND deleted_at IS NULL",
+            params![format!("{CREATED_VIA_PREFIX}{root_id}:%")],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(live_decisions, 1, "no second decision chore may be raised");
+    let stats = db.review_scope_stats(&Default::default()).unwrap();
+    assert_eq!(stats.totals.findings_held, 1);
+}
