@@ -1157,6 +1157,7 @@ dependencies = [
 name = "boss-engine-network-verification"
 version = "0.1.0"
 dependencies = [
+ "bazel-support",
  "bon",
  "boss-engine-storage-values",
  "boss-http-retry",

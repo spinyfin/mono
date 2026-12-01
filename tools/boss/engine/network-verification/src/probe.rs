@@ -420,6 +420,14 @@ async fn capabilities_query(
     trust_anchor_pem: Option<&str>,
     options: &ProbeOptions,
 ) -> Result<Answer, String> {
+    let request = match capabilities_request(options) {
+        Ok(request) => request,
+        Err(_) => {
+            return Ok(Answer::Inconclusive(
+                "the build's request headers cannot be represented as gRPC metadata".to_owned(),
+            ));
+        }
+    };
     let channel = match endpoint.scheme {
         Scheme::Grpcs => {
             // The shared HTTP client is where the process-wide TLS crypto
@@ -447,7 +455,6 @@ async fn capabilities_query(
         .ready()
         .await
         .map_err(|error| format!("gRPC channel not ready: {error}"))?;
-    let request = capabilities_request(options)?;
     let answer = client
         .unary::<GetCapabilitiesRequest, ServerCapabilities, _>(
             request,
@@ -489,8 +496,8 @@ fn answer_from_status(code: tonic::Code, message: &str) -> Result<Answer, String
             "remote-execution capabilities query failed: {code:?}: {message}"
         )),
         tonic::Code::Unauthenticated | tonic::Code::PermissionDenied => Ok(Answer::Inconclusive(format!(
-            "remote-execution capabilities query was rejected with gRPC status {code:?} (the probe sends no \
-             credentials, so this does not show a build's own requests succeed)"
+            "remote-execution capabilities query was rejected with gRPC status {code:?}; this does not \
+             establish that the build's authentication and permissions work"
         ))),
         code => Ok(Answer::Inconclusive(format!(
             "remote-execution capabilities query answered with gRPC status {code:?}, which does not show it \
@@ -655,6 +662,56 @@ mod tests {
             printed.contains("authorization") && !printed.contains("s3cret"),
             "{printed}"
         );
+    }
+
+    #[tokio::test]
+    async fn invalid_request_metadata_is_inconclusive_without_sending_a_request() {
+        for headers in [
+            vec![("bad name".into(), "private-token".into())],
+            vec![("authorization".into(), "private-token\n".into())],
+        ] {
+            let options = ProbeOptions {
+                headers,
+                ..ProbeOptions::default()
+            };
+            let answer = capabilities_query(&local(Scheme::Grpc, 1), Duration::from_secs(1), None, &options).await;
+            assert!(matches!(answer, Ok(Answer::Inconclusive(_))));
+        }
+        let (_listener, port) = listener().await;
+        let probe = prober()
+            .probe_with(
+                &local(Scheme::Grpc, port),
+                &ProbeOptions {
+                    headers: vec![("bad name".into(), "private-token".into())],
+                    ..ProbeOptions::default()
+                },
+            )
+            .await;
+        assert!(probe.operation.as_ref().unwrap().inconclusive);
+        assert!(probe.reachable());
+        assert!(!probe.confirms_recovery_from(FailureClass::RemoteExecution));
+        assert!(!probe.summary().contains("private-token"));
+    }
+
+    #[test]
+    fn command_line_headers_reach_the_capabilities_request() {
+        let invocation = crate::BazelInvocation::from_failure_text(
+            "Ran `bazel test --remote_header=x-key=secret --remote_exec_header='authorization=Bearer private token' //...` and failed",
+        );
+        let remote =
+            crate::bazel_remote_endpoints(&[], None, &|_| crate::RcFile::Missing, &invocation, "linux").unwrap();
+        let options = ProbeOptions {
+            instance_name: remote.instance_name,
+            headers: remote
+                .executor_headers
+                .iter()
+                .map(|(name, value)| (name.into(), value.into()))
+                .collect(),
+        };
+        let request = capabilities_request(&options).unwrap();
+        assert_eq!(request.metadata().get("x-key").unwrap(), "secret");
+        assert_eq!(request.metadata().get("authorization").unwrap(), "Bearer private token");
+        assert!(!format!("{invocation:?} {options:?}").contains("private token"));
     }
 
     #[tokio::test]

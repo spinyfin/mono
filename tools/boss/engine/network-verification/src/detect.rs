@@ -225,6 +225,9 @@ impl FailureClass {
 /// A network or infrastructure failure recognised in failure text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkFailure {
+    /// Several service authorities occur on the failing line; none may be
+    /// substituted with a configured default to claim recovery.
+    pub ambiguous_endpoint: bool,
     pub class: FailureClass,
     /// The endpoint the text named, when it named one.
     pub endpoint: Option<Endpoint>,
@@ -268,6 +271,7 @@ const HOST_INTRODUCERS: &[&str] = &[
     "error connecting to ",
     "failed to connect to ",
     "connecting to ",
+    "talking to ",
 ];
 
 fn first_marker(haystack: &str, markers: &[&str]) -> Option<usize> {
@@ -310,8 +314,8 @@ pub fn detect(text: &str) -> Option<NetworkFailure> {
 
     let (class, at) = remote_execution
         .map(|at| (FailureClass::RemoteExecution, at))
-        .or_else(|| github.map(|at| (FailureClass::GitHub, at)))
         .or_else(|| model_api.map(|at| (FailureClass::ModelApi, at)))
+        .or_else(|| github.map(|at| (FailureClass::GitHub, at)))
         .or(transport)
         .or_else(|| grpc_unavailable.map(|at| (FailureClass::ServiceUnavailable, at)))?;
 
@@ -319,6 +323,15 @@ pub fn detect(text: &str) -> Option<NetworkFailure> {
         .map(|endpoint| with_known_service_port(class, endpoint))
         .or_else(|| default_endpoint(class));
     Some(NetworkFailure {
+        ambiguous_endpoint: {
+            let (start, end) = line_bounds(text, at);
+            let endpoints = service_endpoints(&text[start..end], Urls::Any);
+            endpoints.first().is_some_and(|first| {
+                endpoints
+                    .iter()
+                    .any(|endpoint| endpoint.host != first.host || endpoint.port != first.port)
+            })
+        },
         class,
         endpoint,
         excerpt: excerpt_at(text, at),
@@ -333,13 +346,28 @@ pub fn detect(text: &str) -> Option<NetworkFailure> {
 /// their service is reached at.
 fn failing_endpoint(text: &str, class: FailureClass, at: usize) -> Option<Endpoint> {
     let (start, end) = line_bounds(text, at);
-    let (urls, urls_first) = match class {
+    let urls = match class {
         // A remote-execution service is reached over gRPC; an http(s) URL in
         // its failure is a link, not the executor.
-        FailureClass::RemoteExecution | FailureClass::ServiceUnavailable => (Urls::Grpc, true),
-        _ => (Urls::Any, false),
+        FailureClass::RemoteExecution | FailureClass::ServiceUnavailable => Urls::Grpc,
+        _ => Urls::Any,
     };
-    let on_line = find_endpoint(&text[start..end], urls, urls_first);
+    let line = &text[start..end];
+    // A model API must be named as the API server, rather than merely
+    // linked in the surrounding failure prose.
+    if class == FailureClass::ModelApi {
+        return introduced_host_endpoint(line).or_else(|| {
+            let lower = line.to_ascii_lowercase();
+            ["api server at ", "api server: ", "api endpoint: "]
+                .iter()
+                .find_map(|marker| {
+                    lower
+                        .find(marker)
+                        .and_then(|at| service_endpoint(&line[at + marker.len()..], Urls::Any))
+                })
+        });
+    }
+    let on_line = service_endpoint(line, urls);
     if class == FailureClass::GitHub {
         return on_line.filter(|endpoint| is_github_host(&endpoint.host));
     }
@@ -348,7 +376,7 @@ fn failing_endpoint(text: &str, class: FailureClass, at: usize) -> Option<Endpoi
         let before = &before[before.rfind('\n').map_or(0, |i| i + 1)..];
         let after = text[end..].trim_start_matches('\n');
         let after = &after[..after.find('\n').unwrap_or(after.len())];
-        find_endpoint(&format!("{before}\n{after}"), Urls::Grpc, true)
+        service_endpoint(&format!("{before}\n{after}"), Urls::Grpc)
     })
 }
 
@@ -375,12 +403,72 @@ fn github_failure_line(text: &str) -> Option<usize> {
         if !line.to_ascii_lowercase().contains("github.com") || !is_transport_failure(line) {
             continue;
         }
-        let other_host = find_endpoint(line, Urls::None, false).is_some_and(|endpoint| !is_github_host(&endpoint.host));
-        if !other_host {
+        if service_endpoint(line, Urls::Any).is_some_and(|endpoint| is_github_host(&endpoint.host)) {
             return Some(at);
         }
     }
     None
+}
+
+/// Select only an unambiguous service authority. GitHub resource links are
+/// context, except for git remotes and the API authority.
+fn service_endpoint(text: &str, urls: Urls) -> Option<Endpoint> {
+    let endpoints = service_endpoints(text, urls);
+    let first = endpoints.first()?;
+    endpoints
+        .iter()
+        .all(|endpoint| endpoint.host == first.host && endpoint.port == first.port)
+        .then(|| first.clone())
+}
+
+fn service_endpoints(text: &str, urls: Urls) -> Vec<Endpoint> {
+    let mut endpoints = Vec::new();
+    for (at, _) in text.match_indices("://") {
+        let start = text[..at]
+            .rfind(|c: char| !c.is_ascii_alphanumeric())
+            .map_or(0, |i| i + 1);
+        let Some(scheme) = Scheme::from_url_scheme(&text[start..at]).filter(|s| urls.allows(*s)) else {
+            continue;
+        };
+        let Some(endpoint) = authority_endpoint(scheme, &text[at + 3..]) else {
+            continue;
+        };
+        let url = text[start..].split_whitespace().next().unwrap_or_default();
+        if is_github_host(&endpoint.host) && endpoint.host != "api.github.com" {
+            let lower = text.to_ascii_lowercase();
+            let git_operation = [
+                "unable to access",
+                "git fetch",
+                "git clone",
+                "git ls-remote",
+                "git push",
+                "git pull",
+            ]
+            .iter()
+            .any(|marker| lower.contains(marker));
+            if url.contains("/pull/") || url.contains("/issues/") || !git_operation {
+                continue;
+            }
+        }
+        endpoints.push(endpoint);
+    }
+    if let Some(address) = find_endpoint(text, Urls::None, false) {
+        // Bazel can print the failed numeric socket and its executor URL
+        // together; that socket is not a second URL authority.
+        let executor_socket = text.contains("remote_executor")
+            && address.host.parse::<std::net::IpAddr>().is_ok()
+            && endpoints.iter().any(|endpoint| {
+                matches!(endpoint.scheme, Scheme::Grpc | Scheme::Grpcs) && endpoint.port == address.port
+            });
+        if !executor_socket
+            && !endpoints
+                .iter()
+                .any(|endpoint| endpoint.host == address.host && (address.port == 0 || endpoint.port == address.port))
+        {
+            endpoints.push(address);
+        }
+    }
+    endpoints
 }
 
 fn is_github_host(host: &str) -> bool {
@@ -424,6 +512,17 @@ fn with_known_service_port(class: FailureClass, endpoint: Endpoint) -> Endpoint 
 fn excerpt_at(text: &str, at: usize) -> String {
     let (start, end) = line_bounds(text, at);
     let line = text.get(start..end).unwrap_or(text).trim();
+    if ["--remote_header", "--remote_exec_header", "--remote_cache_header"]
+        .iter()
+        .any(|flag| line.contains(flag))
+    {
+        let service = if line.to_ascii_lowercase().contains("cache") {
+            "cache "
+        } else {
+            ""
+        };
+        return format!("Bazel remote {service}service failure (command line with request headers redacted)");
+    }
     match line.char_indices().nth(EXCERPT_CHARS) {
         Some((cut, _)) => format!("{}…", &line[..cut]),
         None => line.to_owned(),
@@ -653,7 +752,7 @@ pub fn host_platform_config() -> &'static str {
 /// How a failed Bazel command was invoked, as far as its recorded text shows:
 /// the command and the flags on its command line that decide which remote
 /// services it used.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct BazelInvocation {
     /// `build`, `test`, ... when the text shows a command line.
     pub command: Option<String>,
@@ -666,6 +765,15 @@ pub struct BazelInvocation {
     /// option, or a remote flag with no value), so the configuration the
     /// command used cannot be established.
     pub unmodelled: bool,
+}
+
+impl fmt::Debug for BazelInvocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BazelInvocation")
+            .field("command", &self.command)
+            .field("unmodelled", &self.unmodelled)
+            .finish_non_exhaustive()
+    }
 }
 
 const BAZEL_COMMANDS: &[&str] = &[
@@ -718,12 +826,28 @@ impl BazelInvocation {
         for line in text.lines() {
             // A command quoted in prose or markdown (`` `bazel test //...` ``,
             // `'bazel build //...'`, `$ bazel test //...`) is the same command.
-            let mut words = line.split_whitespace().map(command_word);
+            let Some(at) = line.find("bazel") else { continue };
+            let wrapper = line[..at].chars().next_back().filter(|c| matches!(c, '`' | '\'' | '"'));
+            let command_line = &line[at..];
+            let complete_wrapper = wrapper.is_none_or(|wrapper| command_line.contains(wrapper));
+            let command_line = match wrapper {
+                Some(wrapper) => command_line
+                    .rfind(wrapper)
+                    .map_or(command_line, |end| &command_line[..end]),
+                None => command_line,
+            };
+            let Ok(parsed) = bazel_support::shell_split(command_line) else {
+                if command_line.starts_with("bazel") {
+                    found.unmodelled = true;
+                }
+                continue;
+            };
+            let mut words = parsed.iter().map(String::as_str).peekable();
             if !words.any(|word| matches!(word.rsplit('/').next(), Some("bazel" | "bazelisk"))) {
                 continue;
             }
             // Startup options sit between `bazel` and the command.
-            let mut unmodelled = false;
+            let mut unmodelled = !complete_wrapper || command_line.trim_end().ends_with('\\');
             let mut after_flag = false;
             let mut command = None;
             for word in words.by_ref() {
@@ -761,13 +885,22 @@ impl BazelInvocation {
                 };
                 if BOOLEAN_REMOTE_FLAGS.contains(&name) {
                     invocation.flags.push(format!("--{flag}"));
-                } else if is_header_flag(name) {
-                    // A header value has spaces and is a credential: the
-                    // recorded line cannot be trusted to carry it whole.
-                    invocation.unmodelled = true;
-                } else if REMOTE_FLAGS.contains(&name) {
+                } else if REMOTE_FLAGS.contains(&name) || is_header_flag(name) {
                     match value.or_else(|| words.next().map(str::to_owned)) {
-                        Some(value) => invocation.flags.push(format!("--{name}={value}")),
+                        Some(value)
+                            if !value.starts_with("--") && !value.contains(['…', '\n']) && !value.ends_with("...") =>
+                        {
+                            if is_header_flag(name)
+                                && (value.contains(['$', '`'])
+                                    || words.peek().is_some_and(|word| {
+                                        !["--", "//", "@", ":"].iter().any(|prefix| word.starts_with(prefix))
+                                    }))
+                            {
+                                invocation.unmodelled = true;
+                            }
+                            invocation.flags.push(format!("--{name}={value}"));
+                        }
+                        Some(_) => invocation.unmodelled = true,
                         None => invocation.unmodelled = true,
                     }
                 }
@@ -780,13 +913,6 @@ impl BazelInvocation {
 
 fn is_header_flag(name: &str) -> bool {
     matches!(name, "remote_header" | "remote_exec_header" | "remote_cache_header")
-}
-
-/// A word of a command line shown in text, without the quoting and prompt
-/// punctuation prose puts around it.
-fn command_word(word: &str) -> &str {
-    word.trim_start_matches('$')
-        .trim_matches(|c: char| matches!(c, '\'' | '"' | '(' | ')' | '<' | '>' | ',' | ';' | '`'))
 }
 
 /// One line of a Bazel rc file: `command[:config] args...`.
@@ -1081,6 +1207,7 @@ pub fn bazel_remote_endpoints(
 
 #[cfg(test)]
 mod tests {
+    include!("detect_review_tests.rs");
     use super::*;
 
     fn found(text: &str) -> NetworkFailure {

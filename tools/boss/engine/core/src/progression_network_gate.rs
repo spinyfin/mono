@@ -80,6 +80,7 @@
 //! agent, which is refused the repair verbs and a blind restart, and so asks
 //! the owner. A failed required check ran on a CI machine and is not this
 //! gate's business either.
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -112,9 +113,8 @@ pub struct NetworkGateConfig {
     pub references: Vec<Endpoint>,
     /// Fresh probes one pass may make. Stored results are not counted.
     pub max_probes_per_pass: usize,
-    /// The engine's `ANTHROPIC_BASE_URL` override, when set: where a claude
-    /// worker's model-API requests go instead of `api.anthropic.com`.
-    pub anthropic_base_url: Option<String>,
+    /// Effective model service URLs supplied by the registered drivers.
+    pub model_api_urls: HashMap<String, String>,
 }
 
 impl Default for NetworkGateConfig {
@@ -124,9 +124,16 @@ impl Default for NetworkGateConfig {
             cadence: ProbeCadence::default(),
             references: default_references(),
             max_probes_per_pass: 8,
-            anthropic_base_url: std::env::var("ANTHROPIC_BASE_URL")
-                .ok()
-                .filter(|url| !url.trim().is_empty()),
+            model_api_urls: boss_engine_driver::DriverRegistry::shared()
+                .slugs()
+                .filter_map(|slug| {
+                    let driver = boss_engine_driver::DriverRegistry::shared().get(slug)?;
+                    let url = driver.model_api_base_url(&|name| {
+                        std::env::var(name).ok().filter(|value| !value.trim().is_empty())
+                    })?;
+                    Some((slug.to_owned(), url))
+                })
+                .collect(),
         }
     }
 }
@@ -213,9 +220,16 @@ impl Suspect {
     }
 }
 
-/// The probes one pass has in hand, by endpoint key. `None` marks an endpoint
+/// The probes one pass has in hand, by endpoint and request fingerprint. `None` marks a request
 /// this pass could not probe (no stored result and no room for a fresh one).
 type ProbeBook = HashMap<String, Option<EndpointProbe>>;
+
+// Transport and outage identity remains endpoint-wide. Application evidence
+// is reusable only for the same effective request, without storing secrets.
+fn probe_key(endpoint: &Endpoint, options: &ProbeOptions) -> String {
+    let bytes = serde_json::to_vec(&(&options.instance_name, &options.headers)).expect("string serialization");
+    format!("{}#request={:x}", endpoint.key(), Sha256::digest(bytes))
+}
 
 impl NetworkGate<SystemProber> {
     /// The production gate: real probes from this machine, the live GitHub PR
@@ -315,7 +329,7 @@ impl<P: Prober + 'static> NetworkGate<P> {
                 return false;
             }
             match &suspect.endpoint {
-                Some(endpoint) => matches!(book.get(&endpoint.key()), Some(Some(probe)) if !probe.reachable()),
+                Some(endpoint) => matches!(book.get(&probe_key(endpoint, &suspect.probe_options)), Some(Some(probe)) if !probe.reachable()),
                 None => true,
             }
         });
@@ -385,6 +399,7 @@ impl<P: Prober + 'static> NetworkGate<P> {
                     // service's scheme. Otherwise a bare address is probed the
                     // way Bazel talks to a scheme-less service, as a guess.
                     let (endpoint, scheme_inferred) = match failure.endpoint.clone() {
+                        _ if failure.ambiguous_endpoint => (None, false),
                         Some(named) if remote_execution => {
                             let (endpoint, inferred) = named.as_remote_execution(&services);
                             (Some(endpoint), inferred)
@@ -413,17 +428,30 @@ impl<P: Prober + 'static> NetworkGate<P> {
                             | FailureClass::GitHub
                             | FailureClass::ModelApi
                     );
-                    if generic && (local_endpoint || endpoint.is_none()) {
+                    if generic && !failure.ambiguous_endpoint && (local_endpoint || endpoint.is_none()) {
                         cleared.insert(candidate.work_item_id);
                         continue;
                     }
                     let custom_auth = remote.as_ref().is_some_and(|remote| remote.custom_auth);
                     let probe_options = remote
                         .as_ref()
+                        .filter(|_| {
+                            endpoint.as_ref().is_some_and(|endpoint| {
+                                services
+                                    .iter()
+                                    .any(|service| endpoint.host == service.host && endpoint.port == service.port)
+                            })
+                        })
                         .map(|remote| {
-                            let cache = remote.cache.as_ref().map(Endpoint::key);
-                            let for_cache = endpoint.as_ref().map(Endpoint::key) == cache
-                                && remote.executor.as_ref().map(Endpoint::key) != cache;
+                            let matches = |service: &Option<Endpoint>| {
+                                endpoint
+                                    .as_ref()
+                                    .zip(service.as_ref())
+                                    .is_some_and(|(endpoint, service)| {
+                                        endpoint.host == service.host && endpoint.port == service.port
+                                    })
+                            };
+                            let for_cache = matches(&remote.cache) && (about_cache || !matches(&remote.executor));
                             ProbeOptions {
                                 instance_name: remote.instance_name.clone(),
                                 headers: if for_cache {
@@ -467,13 +495,7 @@ impl<P: Prober + 'static> NetworkGate<P> {
     /// the driver that ran the failed work. `None` for a driver whose API is
     /// not known, which leaves the failure unverified.
     fn model_api_endpoint(&self, driver: Option<&str>) -> Option<Endpoint> {
-        match driver? {
-            "claude" => match &self.config.anthropic_base_url {
-                Some(url) => Endpoint::parse(url),
-                None => Endpoint::parse("https://api.anthropic.com"),
-            },
-            _ => None,
-        }
+        Endpoint::parse(self.config.model_api_urls.get(driver?)?)
     }
 
     /// Put the probe of every endpoint in the book: the stored one while it is
@@ -492,7 +514,7 @@ impl<P: Prober + 'static> NetworkGate<P> {
         let host = boss_protocol::LOCAL_HOST_ID;
         let mut to_probe: Vec<(Endpoint, ProbeOptions)> = Vec::new();
         for (endpoint, options) in endpoints {
-            let key = endpoint.key();
+            let key = probe_key(endpoint, options);
             if book.contains_key(&key) {
                 continue;
             }
@@ -532,7 +554,7 @@ impl<P: Prober + 'static> NetworkGate<P> {
             let prober = self.prober.clone();
             probes.spawn(async move {
                 let probe = prober.probe_with(&endpoint, &options).await;
-                (endpoint.key(), probe)
+                (probe_key(&endpoint, &options), probe)
             });
         }
         while let Some(joined) = probes.join_next().await {
@@ -660,7 +682,12 @@ impl Apply {
         }
 
         let endpoint_probe = match &suspect.endpoint {
-            Some(endpoint) => match self.book.get(&endpoint.key()).cloned().flatten() {
+            Some(endpoint) => match self
+                .book
+                .get(&probe_key(endpoint, &suspect.probe_options))
+                .cloned()
+                .flatten()
+            {
                 Some(probe) => Some(probe),
                 // No room to probe this endpoint in this pass: hold the item
                 // as it is and look again on the next one.
@@ -680,7 +707,12 @@ impl Apply {
         let general = GeneralReachability {
             references: applicable
                 .iter()
-                .filter_map(|reference| self.book.get(&reference.key()).cloned().flatten())
+                .filter_map(|reference| {
+                    self.book
+                        .get(&probe_key(reference, &ProbeOptions::default()))
+                        .cloned()
+                        .flatten()
+                })
                 .collect(),
         };
         // An endpoint that answers is transient whatever else is going on.
@@ -889,6 +921,7 @@ pub fn network_signal_health_issue(signal: &NetworkSignal, now_epoch_secs: i64) 
 
 #[cfg(test)]
 mod tests {
+    include!("progression_network_gate_review_tests.rs");
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -923,6 +956,7 @@ mod tests {
         request_failing: Arc<Mutex<HashSet<String>>>,
         /// The options each endpoint was probed with, in order.
         options: Arc<Mutex<Vec<(String, ProbeOptions)>>>,
+        request_options_failing: Arc<Mutex<HashSet<String>>>,
     }
 
     impl FakeProber {
@@ -967,7 +1001,16 @@ mod tests {
     impl Prober for FakeProber {
         async fn probe_with(&self, endpoint: &Endpoint, options: &ProbeOptions) -> EndpointProbe {
             self.options.lock().unwrap().push((endpoint.key(), options.clone()));
-            self.probe(endpoint).await
+            let mut probe = self.probe(endpoint).await;
+            if self
+                .request_options_failing
+                .lock()
+                .unwrap()
+                .contains(&probe_key(endpoint, options))
+            {
+                probe.operation = Some(Stage::failed(1, "instance unavailable"));
+            }
+            probe
         }
 
         async fn probe(&self, endpoint: &Endpoint) -> EndpointProbe {
@@ -1033,7 +1076,19 @@ mod tests {
             },
             references: references(),
             max_probes_per_pass: 8,
-            anthropic_base_url: None,
+            model_api_urls: boss_engine_driver::DriverRegistry::shared()
+                .slugs()
+                .map(|slug| {
+                    (
+                        slug.to_owned(),
+                        boss_engine_driver::DriverRegistry::shared()
+                            .get(slug)
+                            .unwrap()
+                            .model_api_base_url(&|_| None)
+                            .unwrap(),
+                    )
+                })
+                .collect(),
         })
     }
 
@@ -1872,7 +1927,7 @@ mod tests {
     async fn a_claude_model_api_outage_is_raised_and_a_base_url_override_is_the_endpoint_probed() {
         let fx = fx_with(NetworkGateConfig {
             references: references(),
-            anthropic_base_url: Some("https://llm-gateway.corp.example".to_owned()),
+            model_api_urls: HashMap::from([("claude".into(), "https://llm-gateway.corp.example".into())]),
             ..NetworkGateConfig::default()
         });
         fx.prober.set_down(&["https://llm-gateway.corp.example:443"]);
@@ -2192,7 +2247,7 @@ mod tests {
         fx.db
             .record_network_probe(
                 "local",
-                HUB,
+                &probe_key(&Endpoint::parse(HUB).unwrap(), &ProbeOptions::default()),
                 true,
                 &serde_json::to_string(&answered).unwrap(),
                 NOW - 10_800,
@@ -2212,7 +2267,13 @@ mod tests {
 
         // The same answer, taken inside the probe interval, is shared.
         fx.db
-            .record_network_probe("local", HUB, true, &serde_json::to_string(&answered).unwrap(), NOW - 30)
+            .record_network_probe(
+                "local",
+                &probe_key(&Endpoint::parse(HUB).unwrap(), &ProbeOptions::default()),
+                true,
+                &serde_json::to_string(&answered).unwrap(),
+                NOW - 30,
+            )
             .unwrap();
         let (gated, _) = fx.pass(NOW).await;
         assert_eq!((fx.prober.calls(), gated.retried), (0, 1), "{gated:?}");

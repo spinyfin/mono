@@ -5,6 +5,7 @@ edition.workspace = true
 workspace = "../../../.."
 
 [dependencies]
+bazel-support = { path = "../../../../lib/rust/bazel_support" }
 boss-engine-storage-values = { path = "../storage-values" }
 boss-http-retry = { path = "../../http_retry" }
 bon = { workspace = true }
