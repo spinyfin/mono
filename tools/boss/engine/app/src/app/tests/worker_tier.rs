@@ -873,7 +873,7 @@ fn worker_tier_gate_handoff_write_is_audited() {
         .build()
         .unwrap();
     let pid = runtime.block_on(async {
-        let (server_state, _dir) = enforcing_state("exec_handoff_worker");
+        let (server_state, dir) = enforcing_state("exec_handoff_worker");
         server_state
             .work_db
             .record_coordinator_tmux_spawn_intent("boss-coordinator", "token", "opus", None)
@@ -883,45 +883,14 @@ fn worker_tier_gate_handoff_write_is_audited() {
             .coordinator_handoff_authorization()
             .unwrap()
             .unwrap();
-        let mut child = std::process::Command::new("/bin/sh")
-            .args([
-                "-c",
-                // `read` is a shell builtin. Piped stdin without a writer close
-                // keeps this process as `/bin/sh` with the original argv, so the
-                // credential stays visible for redaction. `sleep` is an external
-                // binary: a missing PATH entry or a shell exec of it would exit
-                // or rewrite argv before the audit ran.
-                "read x; :",
-                "boss",
-                "handoff",
-                "write",
-                "--authorization",
-                credential.as_str(),
-                "-",
-            ])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        // Wait for the child itself to report readiness, then keep it alive
+        // through the audit. On macOS /bin/sh re-execs the selected shell:
+        // seeing the launcher's argv does not mean that exec has finished,
+        // and reading argv during it can report "unavailable".
+        let mut child = boss_engine_runtime::test_support::spawn_setsid_sleeper(dir.path(), |command| {
+            command.args(["boss", "handoff", "write", "--authorization", credential.as_str(), "-"]);
+        });
         let pid = child.id() as libc::pid_t;
-        let started = std::time::Instant::now();
-        loop {
-            // A freshly forked child can still expose the test runner's argv
-            // before exec installs the shell fixture's command line.
-            if boss_engine_utils::process_args::command(pid as u32)
-                .is_some_and(|argv| argv.contains(&format!("--authorization {credential}")))
-            {
-                break;
-            }
-            assert!(
-                child.try_wait().unwrap().is_none(),
-                "handoff argv fixture exited before its command line was readable"
-            );
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(2),
-                "handoff argv fixture command line never became readable"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
         server_state.worker_registry.unregister(self_pid());
         server_state
             .worker_registry
