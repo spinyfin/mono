@@ -815,6 +815,23 @@ pub const CLAUDE_LEAN_PERMISSION_ACKNOWLEDGEMENTS: &[(&str, bool)] = &[
     ("skipAutoPermissionPrompt", true),
 ];
 
+/// The pane-shell environment a Claude worker launch runs under. Always
+/// unsets `ANTHROPIC_API_KEY` (so the worker authenticates via OAuth
+/// credentials, never a stray key from the user's shell profile; the engine
+/// keeps the var in its own process for pane-summary LLM calls, so the unset
+/// is scoped to the worker pane shell). A treated `ranged_reads` launch also
+/// lowers the per-read output cap as a backstop to the ranged-read gate.
+fn spawn_env(options: &LaunchOptions) -> Vec<EnvDirective> {
+    let mut env = vec![EnvDirective::Unset("ANTHROPIC_API_KEY".to_owned())];
+    if options.ranged_reads {
+        env.push(EnvDirective::Set(
+            crate::experiment_guards::READ_OUTPUT_CAP_ENV.to_owned(),
+            crate::experiment_guards::RANGED_READS_OUTPUT_TOKEN_CAP.to_string(),
+        ));
+    }
+    env
+}
+
 /// Build the argv passed to `claude` for a worker launch.
 ///
 /// Shared between [`ClaudeDriver::spawn_invocation_with_options`] and the
@@ -1033,14 +1050,7 @@ impl AgentDriver for ClaudeDriver {
         cmd.push('\n');
         let cmd = super::initial_prompt::launcher_command(CLAUDE_DESCRIPTOR.config_dir, &cmd);
         SpawnPlan {
-            // Claude must authenticate via OAuth credentials
-            // (~/.claude/.credentials.json), not a stray ANTHROPIC_API_KEY
-            // inherited from the user's shell profile (or `launchctl
-            // setenv`) — that produces "Auth conflict: Using
-            // ANTHROPIC_API_KEY instead of Anthropic Console key." The
-            // engine needs the var in its own process for pane-summary LLM
-            // calls, so this unset is scoped to the worker pane shell only.
-            env: vec![EnvDirective::Unset("ANTHROPIC_API_KEY".to_owned())],
+            env: spawn_env(options),
             command: cmd,
         }
     }
@@ -2725,6 +2735,47 @@ mod tests {
             "lean Claude spawn still auto-compacts; got: {}",
             treated.command
         );
+    }
+
+    #[test]
+    fn ranged_reads_lowers_the_read_output_cap_and_nothing_else() {
+        let req = SpawnRequest {
+            model: "sonnet",
+            effort: Some("high"),
+            settings_path: None,
+            non_opus_auto_mode: false,
+            permission_mode_override: None,
+            run_id: None,
+        };
+        let control = ClaudeDriver.spawn_invocation(req);
+        assert_eq!(control.env, vec![EnvDirective::Unset("ANTHROPIC_API_KEY".to_owned())]);
+
+        let treated = ClaudeDriver.spawn_invocation_with_options(
+            req,
+            &LaunchOptions {
+                ranged_reads: true,
+                ..LaunchOptions::default()
+            },
+        );
+        assert_eq!(treated.command, control.command, "the cap is an env var, not a flag");
+        assert_eq!(
+            treated.env,
+            vec![
+                EnvDirective::Unset("ANTHROPIC_API_KEY".to_owned()),
+                EnvDirective::Set("CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS".to_owned(), "10000".to_owned()),
+            ],
+        );
+
+        // The CI-watch guard is a hook, never a launch-line or env change.
+        let ci_watch = ClaudeDriver.spawn_invocation_with_options(
+            req,
+            &LaunchOptions {
+                ci_watch_guard: true,
+                ..LaunchOptions::default()
+            },
+        );
+        assert_eq!(ci_watch.command, control.command);
+        assert_eq!(ci_watch.env, control.env);
     }
 
     #[test]

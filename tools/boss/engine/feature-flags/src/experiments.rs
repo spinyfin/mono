@@ -50,6 +50,7 @@ pub const BATCHED_SEARCH_EXPERIMENT: &str = "batched_search";
 /// key is never reused; launch records still carry it for historical reads.
 pub const WORKER_AUTOCOMPACT_EXPERIMENT: &str = "worker_autocompact";
 
+
 /// A surface on which at most one experiment may be assigned at a time.
 ///
 /// Two experiments that rewrite the same instructions, or reshape the same
@@ -314,6 +315,7 @@ pub fn retired_experiment(key: &str) -> Option<&'static RetiredExperiment> {
 pub fn is_retired_experiment(key: &str) -> bool {
     retired_experiment(key).is_some()
 }
+
 
 /// What the flags say an experiment is doing right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

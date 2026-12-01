@@ -311,3 +311,109 @@ fn revision_task_kind_adds_gh_pr_create_guard_even_with_wrong_execution_kind() {
         "revision guard must produce a block decision: {guard_cmd}",
     );
 }
+
+// ── experiment guards layered onto the PreToolUse array ───────────────
+
+fn pre_tool_use_for(input: &WorkerSetupInput, options: &crate::driver::LaunchOptions) -> Vec<serde_json::Value> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(&render_settings_json_with_options(input, &ClaudeDriver, options)).unwrap();
+    parsed["hooks"]["PreToolUse"]
+        .as_array()
+        .expect("PreToolUse array")
+        .clone()
+}
+
+fn matchers_and_commands(pre: &[serde_json::Value]) -> Vec<(String, String)> {
+    pre.iter()
+        .map(|e| {
+            (
+                e["matcher"].as_str().unwrap_or_default().to_owned(),
+                e["hooks"][0]["command"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn experiment_guards_append_after_every_existing_hook_and_leave_them_untouched() {
+    let input = sample_input();
+    let baseline = pre_tool_use_for(&input, &crate::driver::LaunchOptions::default());
+    assert_eq!(baseline.len(), 6, "default options keep today's chore composition");
+
+    let both = crate::driver::LaunchOptions {
+        ranged_reads: true,
+        ci_watch_guard: true,
+        ..crate::driver::LaunchOptions::default()
+    };
+    let layered = pre_tool_use_for(&input, &both);
+    assert_eq!(layered.len(), baseline.len() + 2);
+    assert_eq!(
+        &layered[..baseline.len()],
+        &baseline[..],
+        "existing hooks, in order, unchanged"
+    );
+
+    let extra = matchers_and_commands(&layered[baseline.len()..]);
+    assert!(
+        extra
+            .iter()
+            .any(|(m, c)| m == "Read" && c.contains("boss-read-range-guard")),
+        "{extra:?}"
+    );
+    assert!(
+        extra
+            .iter()
+            .any(|(m, c)| m == "Bash" && c.contains("boss-ci-watch-guard")),
+        "{extra:?}"
+    );
+}
+
+#[test]
+fn each_experiment_guard_is_added_alone_by_its_own_option() {
+    let input = sample_input();
+    let reads = pre_tool_use_for(
+        &input,
+        &crate::driver::LaunchOptions {
+            ranged_reads: true,
+            ..crate::driver::LaunchOptions::default()
+        },
+    );
+    assert_eq!(reads.len(), 7);
+    let ci = pre_tool_use_for(
+        &input,
+        &crate::driver::LaunchOptions {
+            ci_watch_guard: true,
+            ..crate::driver::LaunchOptions::default()
+        },
+    );
+    assert_eq!(ci.len(), 7);
+}
+
+#[test]
+fn experiment_guards_compose_with_the_revision_guards() {
+    let mut input = sample_input();
+    input.execution_kind = "revision_implementation".into();
+    let both = crate::driver::LaunchOptions {
+        ranged_reads: true,
+        ci_watch_guard: true,
+        ..crate::driver::LaunchOptions::default()
+    };
+    assert_eq!(
+        pre_tool_use_for(&input, &both).len(),
+        9,
+        "7 revision hooks + the two experiment guards"
+    );
+}
+
+#[test]
+fn a_non_standard_worker_never_gets_an_experiment_guard() {
+    let both = crate::driver::LaunchOptions {
+        ranged_reads: true,
+        ci_watch_guard: true,
+        ..crate::driver::LaunchOptions::default()
+    };
+    let mut input = sample_input();
+    input.worker_kind = WorkerKind::Reviewer;
+    let plain = pre_tool_use_for(&input, &crate::driver::LaunchOptions::default());
+    assert_eq!(pre_tool_use_for(&input, &both), plain);
+}

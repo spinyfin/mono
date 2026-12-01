@@ -81,3 +81,37 @@ pub(crate) fn sample_input() -> WorkerSetupInput {
         slim_worker_brief: false,
     }
 }
+
+/// Run a guard script end to end: write `script` as `name` into a scratch
+/// directory, feed `stdin` to `python3 <script>`, and return the
+/// `(decision, reason)` pair from the JSON it prints. Panics when the script
+/// exits non-zero or prints anything that is not a JSON decision.
+pub(crate) fn run_guard_script(name: &str, script: &str, stdin: &str) -> (String, String) {
+    use std::io::Write as _;
+    let script_dir = TempDir::new().unwrap();
+    let path = script_dir.path().join(name);
+    std::fs::write(&path, script).unwrap();
+    let mut child = std::process::Command::new("python3")
+        .arg(&path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("python3 must be available");
+    child.stdin.as_mut().unwrap().write_all(stdin.as_bytes()).unwrap();
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{name} exited {:?}\nstderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|err| panic!("{name} produced invalid JSON: {err}\nstdout={stdout}"));
+    (
+        parsed["decision"].as_str().unwrap_or("missing").to_owned(),
+        parsed["reason"].as_str().unwrap_or_default().to_owned(),
+    )
+}

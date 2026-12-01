@@ -25,6 +25,7 @@ pub use boundary_control::BoundaryControl;
 
 mod bounded_command;
 pub mod discovery;
+pub mod experiment_guards;
 pub mod git_store_guard;
 pub mod hook_settings;
 pub mod initial_prompt;
@@ -1998,6 +1999,10 @@ pub struct LaunchOptions {
     /// push path skips the gate for this run only. `false` (the default) keeps
     /// every pre-push checkleft gate enforced.
     pub skip_prepush_checkleft_gate: bool,
+    /// Lower the per-read output cap (see [`experiment_guards`]); the engine arms the ranged-read gate.
+    pub ranged_reads: bool,
+    /// The engine arms the CI-watch gate (see [`experiment_guards`]).
+    pub ci_watch_guard: bool,
 }
 
 /// Driver-neutral inputs for the [`Capability::Spawn`] capability. Every
