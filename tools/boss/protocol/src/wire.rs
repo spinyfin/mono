@@ -2,15 +2,6 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::dispatch_focus::{DispatchFocusAction, DispatchFocusState};
-use crate::engine_app::{EngineToAppRequest, EngineToAppResponse};
-use crate::health_wire::EngineHealthReport;
-use crate::host_registry_wire::HostSnapshot;
-use crate::hosted_pane_status::HostedPaneStatus;
-use crate::live_worker_state::LiveWorkerState;
-use crate::metrics_wire::MetricLiveEntry;
-use crate::tmux_worker_status::TmuxWorkerStatus;
-
 mod type_imports;
 use crate::{BoardRefusalAction, BoardRefusalCode};
 use type_imports::*;
@@ -20,20 +11,6 @@ pub use topics::*;
 
 mod envelope;
 pub use envelope::{FrontendEventEnvelope, FrontendRequestEnvelope, TaskListQuery, UnpopulatePreservedTask};
-
-fn default_pool_size() -> i64 {
-    1
-}
-
-/// Serde default for [`FrontendRequest::ProbeRun`]'s `interrupt` field.
-///
-/// `true`, so a payload written before the field existed gets the
-/// interrupting behaviour rather than the old wait-for-a-boundary one. That
-/// direction is deliberate: the boundary-only path is the one that silently
-/// lost probes, so an unspecified request must not opt into it by accident.
-fn default_probe_interrupt() -> bool {
-    true
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -2233,6 +2210,16 @@ pub enum FrontendRequest {
         project_id: String,
     },
 
+    /// The human decision that lifts a `worker_recovery_permanent_error` /
+    /// `worker_recovery_exhausted` dispatch gate on an open attention item
+    /// (`attn_…`) — see `WorkDb::resolve_worker_recovery_attention`. Once
+    /// resolved, the gated work item becomes a candidate for auto-redispatch
+    /// again. Refuses any other attention kind, and any item that is not
+    /// currently `open`. Replies with [`FrontendEvent::AttentionItemUpdated`].
+    ResolveWorkerRecoveryAttention {
+        id: String,
+    },
+
     /// Inverse of [`Self::DeleteWorkItem`]: clear the `deleted_at`
     /// tombstone on a soft-deleted task, making it visible again. The
     /// `id` accepts a canonical `task_…` id or a friendly short id
@@ -2973,7 +2960,8 @@ pub use events::{FrontendEvent, FrontendEventWorkerVisitor};
 mod invalidation;
 pub use invalidation::{InvalidationClass, MAX_RUNTIME_PATCH_ITEMS, WorkRuntimePatchItem};
 
-// Snapshot / pool-summary DTOs: split out to keep this file under the size limit.
+// Snapshot / pool-summary DTOs: split out to keep this file under the size limit
+// and re-exported so external `boss_protocol::{..}` paths are unchanged.
 mod snapshot_wire;
 pub use snapshot_wire::{
     FeatureFlagSnapshot, OffsiteBackupSettings, OperatorDecisionNotification, SettingSnapshot, TrunkQueueCheckDto,
