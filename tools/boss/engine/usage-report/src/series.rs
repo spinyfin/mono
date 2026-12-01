@@ -652,6 +652,9 @@ impl<'a> CellAcc<'a> {
     fn add_completed_task(&mut self, task: &CompletedTaskFact<'a>) {
         self.tasks_completed += 1;
         for facts in task.chain_runs {
+            if !facts.contributes_token_coverage() {
+                continue;
+            }
             self.tasks_completed_cost.add(&facts.sample());
         }
     }

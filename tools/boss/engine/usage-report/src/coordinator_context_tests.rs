@@ -209,26 +209,24 @@ fn the_window_total_still_equals_the_sum_of_its_parts() {
 
 #[test]
 fn an_event_only_coordinator_slice_does_not_count_as_an_unmeasured_run() {
-    let report = build(
-        &window(),
-        &records(
-            vec![
-                tokens(run("r_worker", "e_worker", "t1", BASE_EPOCH_S), 100, 20, 10, 200),
-                slice(
-                    "a1",
-                    SESSION_A,
-                    BASE_EPOCH_S + 10,
-                    Some(4),
-                    Some(173_801),
-                    Some(1),
-                    Some(2),
-                ),
-                // Production shape: rounds None, every token class NULL.
-                slice("a2", SESSION_A, BASE_EPOCH_S + 7_000, None, None, Some(1), Some(0)),
-            ],
-            vec![task("t1", "t1", 1)],
-        ),
+    let mut recs = records(
+        vec![
+            tokens(run("r_worker", "e_worker", "t1", BASE_EPOCH_S), 100, 20, 10, 200),
+            slice(
+                "a1",
+                SESSION_A,
+                BASE_EPOCH_S + 10,
+                Some(4),
+                Some(173_801),
+                Some(1),
+                Some(2),
+            ),
+            // Production shape: rounds None, every token class NULL.
+            slice("a2", SESSION_A, BASE_EPOCH_S + 7_000, None, None, Some(1), Some(0)),
+        ],
+        vec![task("t1", "t1", 1)],
     );
+    let report = build(&window(), &recs);
 
     assert_eq!(report.overall.runs_unmeasured, 0);
     assert_eq!(report.coverage.runs_unmeasured, 0);
@@ -251,6 +249,18 @@ fn an_event_only_coordinator_slice_does_not_count_as_an_unmeasured_run() {
         coordinator_session(&report, SESSION_A).runs[1].coverage,
         boss_protocol::RunCoverage::Unmeasured,
         "the slice itself still has no token classes"
+    );
+
+    // Attribute the same slices to a task to exercise its spend-class buckets.
+    for run in &mut recs.runs {
+        run.owning_task_id = Some("t1".into());
+    }
+    let attributed = build(&window(), &recs);
+    let buckets = &attributed.tasks[0].by_spend_class;
+    assert!(buckets.iter().all(|bucket| bucket.measurement.runs_unmeasured == 0));
+    assert_eq!(
+        buckets.iter().map(|bucket| bucket.measurement.runs_total).sum::<u32>(),
+        attributed.overall.runs_total
     );
 }
 

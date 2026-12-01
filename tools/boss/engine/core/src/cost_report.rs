@@ -333,15 +333,14 @@ const NO_VALUE_LABEL: &str = "(none)";
 const NO_TASK_NAME: &str = "(no task)";
 const NO_MODEL_GAP_LABEL: &str = "(no model recorded)";
 
-/// A coordinator hour that recorded no tokens and no capture gap: the
-/// production event-only shape (a compaction or inbound turn with no model
-/// call). It is not a token-measurement unit and must not count as an
-/// unmeasured run. Cost records do not carry event counts, so the gap
-/// column is what distinguishes this from an unreadable transcript.
+/// A coordinator hour with a recorded event but no model calls, token
+/// classes, or capture gap is not a token-measurement unit.
 fn is_event_only_coordinator_record(record: &CostRunRecord) -> bool {
     record.execution_kind == boss_protocol::COORDINATOR_USAGE_KIND
+        && record.rounds.is_none()
         && !run_tokens(record).is_measured()
         && record.usage_unavailable.is_none()
+        && (record.compactions.is_some() || record.inbound_turns.is_some())
 }
 
 /// Folds one record into `fold`. `gaps` collects the distinct unpriced model
@@ -1178,6 +1177,7 @@ mod tests {
         event_only.execution_kind = boss_protocol::COORDINATOR_USAGE_KIND.to_owned();
         event_only.work_item_id = boss_protocol::COORDINATOR_USAGE_KIND.to_owned();
         event_only.driver = Some("claude".to_owned());
+        event_only.inbound_turns = Some(1);
 
         let window = build_window_cost_report(
             0,
@@ -1201,6 +1201,29 @@ mod tests {
         assert_eq!(top.excluded_unmeasured_count, 0);
         assert!(top.unmeasured_coordinator.is_empty());
         assert_eq!(top.rows.len(), 2);
+    }
+
+    #[test]
+    fn duration_only_coordinator_slices_stay_unmeasured() {
+        let mut duration = record("coord_duration", "coord_sess_a");
+        duration.execution_kind = boss_protocol::COORDINATOR_USAGE_KIND.to_owned();
+        duration.agent_active_ms = Some(1_000);
+        let mut event = duration.clone();
+        event.run_id = "coord_event".into();
+        event.compactions = Some(1);
+        let mut round = event.clone();
+        round.run_id = "coord_round".into();
+        round.execution_id = "coord_sess_b".into();
+        round.rounds = Some(1);
+
+        let records = [duration, event, round];
+        let window = build_window_cost_report(0, i64::MAX, &records, false, 0);
+        assert_eq!(window.overall.runs_total, 2);
+        assert_eq!(window.overall.runs_unmeasured, 2);
+        let top = build_top_cost_report(0, i64::MAX, 10, &records, false, 0);
+        assert_eq!(top.excluded_unmeasured_count, 2);
+        assert_eq!(top.unmeasured_coordinator.len(), 2);
+        assert!(top.rows.is_empty());
     }
 
     fn caveat_codes(row: &CostTopRow) -> Vec<&str> {

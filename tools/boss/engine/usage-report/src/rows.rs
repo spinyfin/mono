@@ -276,6 +276,9 @@ fn coordinator_measure(runs: &[&RunFacts<'_>]) -> Option<CostMeasurement> {
 fn spend_class_buckets(runs: &[&RunFacts<'_>]) -> Vec<CostBucket> {
     let mut by_class: BTreeMap<SpendClass, RunFold> = BTreeMap::new();
     for facts in runs {
+        if !facts.contributes_token_coverage() {
+            continue;
+        }
         by_class.entry(facts.spend_class).or_default().add(&facts.sample());
     }
     let mut buckets: Vec<CostBucket> = by_class
