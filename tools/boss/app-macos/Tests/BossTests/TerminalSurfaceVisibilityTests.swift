@@ -97,6 +97,24 @@ final class TerminalSurfaceVisibilityTests: XCTestCase {
         XCTAssertEqual(host.lastDispatchedOcclusionVisible, true)
     }
 
+    /// A quiet capture renders off screen from a window that is ordered in
+    /// but usually covered by other apps, so the window's own state must not
+    /// stop its terminals: a stopped surface is captured blank.
+    func testCaptureInstanceDrawsWhateverItsWindowState() {
+        let covered = HostWindowVisibilityOverride(
+            hasWindow: true, isWindowVisible: false, isMiniaturized: false, isAppHidden: false
+        )
+        XCTAssertFalse(covered.allowsDrawing(isCaptureMode: false))
+        XCTAssertTrue(covered.allowsDrawing(isCaptureMode: true))
+        XCTAssertTrue(Self.onScreen.allowsDrawing(isCaptureMode: false))
+        XCTAssertTrue(Self.onScreen.allowsDrawing(isCaptureMode: true))
+
+        let noWindow = HostWindowVisibilityOverride(
+            hasWindow: false, isWindowVisible: true, isMiniaturized: false, isAppHidden: false
+        )
+        XCTAssertFalse(noWindow.allowsDrawing(isCaptureMode: true))
+    }
+
     func testTornDownSurfaceNeverRenders() {
         let host = makeHost(session: makeSession("run-vis-teardown"))
         host.windowVisibilityOverrideForTesting = Self.onScreen

@@ -134,6 +134,19 @@ struct HostWindowVisibilityOverride: Equatable {
     var isWindowVisible: Bool
     var isMiniaturized: Bool
     var isAppHidden: Bool
+
+    /// Whether a surface SwiftUI has on show can be drawn in this window.
+    ///
+    /// A quiet capture instance is the exception to the window rules: it
+    /// renders its view tree off screen, and its window is ordered in but
+    /// never brought forward, so it usually sits covered by other apps'
+    /// windows. What the window server can see says nothing about what gets
+    /// captured, and a stopped surface would be captured blank.
+    func allowsDrawing(isCaptureMode: Bool) -> Bool {
+        guard hasWindow else { return false }
+        if isCaptureMode { return true }
+        return isWindowVisible && !isMiniaturized && !isAppHidden
+    }
 }
 
 final class GhosttyTerminalHostView: NSView {
@@ -738,18 +751,17 @@ final class GhosttyTerminalHostView: NSView {
         guard logicalSurfaceVisible || isClaimedInAuxiliaryContainer else { return false }
 
         if let override = windowVisibilityOverrideForTesting {
-            return override.hasWindow
-                && override.isWindowVisible
-                && !override.isMiniaturized
-                && !override.isAppHidden
+            return override.allowsDrawing(isCaptureMode: false)
         }
 
         guard let window else { return false }
-        if window.isMiniaturized || (NSApp?.isHidden ?? false) { return false }
-        // A quiet capture instance draws into a window that is never put on
-        // screen, so its occlusion state says nothing about what is captured.
-        if !window.isVisible { return BossCaptureArgs.shared.isCaptureMode }
-        return window.occlusionState.contains(.visible)
+        let state = HostWindowVisibilityOverride(
+            hasWindow: true,
+            isWindowVisible: window.isVisible && window.occlusionState.contains(.visible),
+            isMiniaturized: window.isMiniaturized,
+            isAppHidden: NSApp?.isHidden ?? false
+        )
+        return state.allowsDrawing(isCaptureMode: BossCaptureArgs.shared.isCaptureMode)
     }
 
     /// Tell libghostty whether this surface can be seen.
