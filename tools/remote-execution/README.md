@@ -19,8 +19,15 @@ What decides whether a build executes remotely is elsewhere: [`.buildkite/README
 | `grafana/dashboards/nativelink-overview.json`            | `/var/lib/grafana/dashboards/` on the hub (root)             | NativeLink Overview Grafana dashboard (file-provisioned via `/etc/grafana/provisioning/dashboards/nativelink.yaml`).                                                                                |
 | `grafana/dashboards/nativelink-workers.json`             | `/var/lib/grafana/dashboards/`                               | NativeLink Workers dashboard, captured from the hub.                                                                                                                                                |
 | `grafana/dashboards/buildkite-pipelines.json`            | `/var/lib/grafana/dashboards/`                               | Buildkite pipelines dashboard, captured from the hub.                                                                                                                                               |
-| `grafana/provisioning/nativelink.yaml`                   | `/etc/grafana/provisioning/dashboards/`                      | File dashboard provider for all three dashboards.                                                                                                                                                   |
+| `grafana/provisioning/nativelink.yaml`                   | `/etc/grafana/provisioning/dashboards/`                      | File dashboard provider for every dashboard in /var/lib/grafana/dashboards/.                                                                                                                        |
 | `grafana/alerting/nativelink-hub.yaml`                   | `/etc/grafana/provisioning/alerting/` on the hub (root)      | Grafana Unified Alerting rules for store health timeouts, `/status`, connected workers, timeouts/kills, decoded-size errors, `/mnt/cache` fullness, hub restart loops, and monitoring availability. |
+| `fseventsd/fseventsd_exporter.py`                        | `~/.local/lib/fseventsd-monitor/` on each Mac                | fseventsd's memory footprint, restarts and file-event volume by path prefix, on port 9112 ("fseventsd monitoring").                                                                                 |
+| `fseventsd/install-fseventsd-monitor.py`                 | run on each Mac, as the logged-in user                       | Installs the exporter, its config and its launchd agent `com.brianduff.fseventsd-monitor`. No root.                                                                                                 |
+| `fseventsd/fseventsd_clients.py`                         | `/usr/local/libexec/fseventsd-monitor/` on each Mac (root)   | Root-only: which processes have Mach connections to fseventsd (the holders of event streams).                                                                                                       |
+| `fseventsd/com.brianduff.fseventsd-clients.plist`        | `/Library/LaunchDaemons/` on each Mac (root)                 | Root-only: runs `fseventsd_clients.py` every five minutes.                                                                                                                                          |
+| `grafana/dashboards/mac-fseventsd.json`                  | `/var/lib/grafana/dashboards/`                               | Mac fseventsd dashboard: footprint, restarts and event rate by path prefix, per host.                                                                                                               |
+| `grafana/alerting/mac-fseventsd.yaml`                    | `/etc/grafana/provisioning/alerting/` on the hub (root)      | Alert rules for the start of an fseventsd runaway, a footprint above an eighth of RAM, and the exporter going missing.                                                                              |
+| `grafana/preview-fseventsd-alerts.py`                    | run on the hub                                               | Previews those three rules against Grafana's evaluator with synthetic series.                                                                                                                       |
 | `nativelink/worker-macos.json5`                          | `~/nativelink/worker-macos.json5` on each Mac                | The worker. The same file on every Mac.                                                                                                                                                             |
 | `nativelink/com.brianduff.nativelink.plist`              | `~/Library/LaunchAgents/` on each Mac                        | Starts the worker and sets what differs per Mac.                                                                                                                                                    |
 | `nativelink/action-env.sh`                               | `~/nativelink/action-env.sh` on each Mac                     | Wraps every action: picks the Xcode and SDK the action asks for.                                                                                                                                    |
@@ -295,6 +302,88 @@ A planned hub restart is one change of `nativelink_hub_start_time_seconds`, afte
 **Client Mac watchdog stops.** `dev-remote-workspace-status.sh` writes watchdog stops only to local `$TMPDIR/dev-remote-watchdog.log` on each developer Mac. Developer laptops are not scraped by Prometheus on `headcrash`, run no exporter or log shipper, and `headcrash` runs no Loki or Pushgateway. Collecting client watchdog stops centrally would require either a lightweight local textfile/exporter on each Mac scraped over Tailscale, or a small push endpoint (Prometheus Pushgateway or Loki) on `headcrash` with a non-blocking log-shipper on each Mac.
 
 Neither exporter binds anything but loopback. Copying the files onto the host is in "Installing or updating hub files"; identical content is a no-op and does not restart the hub.
+
+## fseventsd monitoring
+
+`fseventsd` on the Macs has grown past the RAM of the host: on 2026-11-30 its physical footprint was 19 GB on `rascal` and 10 GB on `arbitrary` (16 GB machines, both up 10 days 22 hours), nearly all of it compressed or swapped. Each Mac runs an exporter that records the footprint over time and where the file events come from, so that the cause can be found from data. Nothing here changes `fseventsd`, excludes a directory from it, or restarts it.
+
+**What runs where.** `fseventsd/fseventsd_exporter.py` runs on every Mac as the launchd agent `com.brianduff.fseventsd-monitor`, as the logged-in user, and listens on `127.0.0.1:9112` and on the host's Tailscale address. Prometheus on `headcrash` scrapes it every 30 s as job `fseventsd`, with the same `instance` label as the `node` job. The dashboard is **Mac fseventsd** (`grafana/dashboards/mac-fseventsd.json`) and the alert rules are in `grafana/alerting/mac-fseventsd.yaml`.
+
+**What it measures, without root.**
+
+- `fseventsd_phys_footprint_bytes` and `fseventsd_compressed_bytes` are `top`'s MEM and CMPRS columns for the `fseventsd` process, sampled once a minute. `top` is setuid root, which is why it can read a root-owned process; `footprint`, `vmmap` and libproc's `proc_pid_rusage` all refuse (`EPERM`) for another user's process. `top` prints rounded sizes: whole megabytes up to 9999 MB, whole gigabytes above that.
+- `fseventsd_resident_bytes`, `fseventsd_cpu_seconds_total`, `fseventsd_pid` and `fseventsd_start_time_seconds` come from `ps`. A change of the start time is a restart; `fseventsd_up` is 0 when no process is found, and `fseventsd_monitor_footprint_up` is 0 when a process is found but `top` gave no footprint (the "monitoring unavailable" alert fires on either).
+- `fseventsd_threads`, `fseventsd_ports`, `fseventsd_mach_messages_sent_total` and the page-fault counters are `top`'s too. Every client stream adds a thread and ports in `fseventsd`.
+- `fseventsd_event_ids_total` is the host's newest FSEvents event id (`FSEventsGetCurrentEventId`). Its rate is the event volume of the whole host and does not depend on the exporter's own stream. Ids advance about five times faster than events reach a stream (measured on `rascal`: 12,800 to 36,700 ids per second against 2,300 to 8,200 delivered).
+- `fseventsd_monitor_events_total{prefix}` counts the events an `FSEventStream` on `/` delivers, by path prefix. Each event is counted once, under the longest exported prefix of its directory, so the series partition the events and a subtree is a regex on the label.
+- `fseventsd_monitor_stream_drops_total{reason}` counts events `fseventsd` or the kernel marked as dropped before delivery. While it rises, the per-prefix counts undercount.
+- `fseventsd_log_events_total{event}` and `fseventsd_client_registrations_total{process}` come from `fseventsd`'s own messages in the unified log, which an admin user can follow without root (`log stream --predicate 'subsystem == "com.apple.fsevents"'`). `fseventsd` logs `fsevent_add_client: no bundle id available for pid N` for every stream registered by a process without a bundle id, which on a CI host is nearly every client; the exporter looks the pid up and counts the registration under its command name (30 names at most). That is how often each command opens a stream, not which streams are open now. Its errors are counted by kind. One kind matters most: `event_table_too_large` is the message `event table has grown too large. (filled 196608 / mask 0x3ffff)`, logged once within minutes of the start of each of the three runaways of 2026-11-30 and on no host that stayed small.
+
+**How the prefixes stay bounded.** The exporter does not know in advance which directories are busy, so it learns them. A prefix is exported once it carries 2% of a minute's events (and at least 200) for two minutes in a row; it then starts at zero and stays. What it carried before stays under its exported ancestor, or `other`, so counters never jump. A prefix may reach four components below `/Users/<user>` or `/Volumes/<volume>`, and three elsewhere; `/private/var/folders` and `/private/tmp` are one bucket each. Each `/Users/<user>` and `/Volumes/<volume>` is exported the first time an event names it (eight at most), so a volume's share is reported however small it is. Below those a prefix is skipped when its lasting children carry nearly all of it, so `~/nativelink` and `~/nativelink/v1.8` are not labels and `~/nativelink/v1.8/work` is. The children of a directory that has had more than 48 distinct children are never exported (Bazel sandboxes, test directories), and neither is a directory named by a UUID (NativeLink's `work/<action>` directories): their events stay with the parent. At most 40 label values exist per exporter process. The exporter never opens, lists or stats the paths it counts: they are only strings from the event stream.
+
+**What it costs.** Measured on `rascal` on 2026-11-30 under CI load (12,800 to 36,700 event ids per second):
+
+- The exporter itself used 1.0% to 3.1% of one core and 26 MB resident. `top` is the largest fixed part: about 0.25 s of CPU per sample, one sample a minute.
+- The subscription costs `fseventsd` CPU: 3.6 to 4.2 µs per event id without the exporter's stream, 7.0 to 7.5 µs with it. That is 5% to 12% of one core at the rates above. `fseventsd`'s footprint was 5.2 to 5.7 MB without the stream and 5.5 to 6.6 MB with it. Asking for directory-level events instead of file-level ones, a shorter or longer latency, and a higher QoS for the delivery queue each measured the same.
+- If handling events ever takes more than a quarter of a core over a minute, the exporter stops its stream for ten minutes (`fseventsd_monitor_throttles_total`), so that it cannot become a client `fseventsd` has to queue for.
+
+To keep the process figures and drop the subscription on a host, re-run the installer with `--config '{"stream": false}'`; `"log_stream": false` stops it following the log. On `determinist`, whose `fseventsd` was already in a runaway when the exporter arrived, the footprint grew at the same rate with the stream on (107 to 156 MB a minute) and off (107 to 141 MB a minute): the subscription is not what makes it grow.
+
+**Installing or updating the exporter on a Mac.** No root, and nothing but the exporter is restarted. The Tailscale address is the one `node_exporter` already listens on:
+
+```sh
+REPO=<checkout>/tools/remote-execution/fseventsd
+ADDRESS=$(sed -n 's/^--web.listen-address=\(.*\):9100$/\1/p' /opt/homebrew/etc/node_exporter.args)
+/usr/bin/python3 "$REPO/install-fseventsd-monitor.py" --listen-address "$ADDRESS"
+```
+
+It copies the exporter to `~/.local/lib/fseventsd-monitor/`, writes `fseventsd-monitor.json` next to it and `~/Library/LaunchAgents/com.brianduff.fseventsd-monitor.plist`, restarts the agent and prints the first sample. The log is `~/Library/Logs/fseventsd-monitor/exporter.log`; it names each prefix as it is exported. To check or stop it:
+
+```sh
+launchctl print gui/$(id -u)/com.brianduff.fseventsd-monitor | grep -E 'state =|pid =|last exit'
+curl -s http://127.0.0.1:9112/metrics | grep -E '^fseventsd_(up|phys_footprint_bytes|monitor_stream_up) '
+launchctl bootout gui/$(id -u)/com.brianduff.fseventsd-monitor
+```
+
+**Which processes hold event streams right now (root only).** The log shows registrations by command-line tools, not which streams are still open, nor a client that has stopped reading. For that: a client of `fseventsd` is on the other end of one of its Mach ports, and only root can read the port space of a root-owned daemon: `lsmp -p <fseventsd pid>` answers `task_for_pid() failed` for anyone else. So this is a separate program, `fseventsd/fseventsd_clients.py`, that a launchd daemon runs as root every five minutes. It runs `lsmp` once, counts the ports by the process on the other end, and writes `/private/var/run/fseventsd-clients.json`; the unprivileged exporter serves that as `fseventsd_client_ports{process}`, `fseventsd_client_processes{process}` and `fseventsd_client_queued_messages{process}` while it is less than 30 minutes old. The census is of Mach connections, so it also lists the daemons every process talks to (`launchd`, `logd`, `notifyd`). The ones to look at are a process with many ports, one whose count keeps growing, and above all one with messages queued: `fseventsd` delivers events as Mach messages, so a queue that stays full belongs to a client that has stopped reading its stream. Until it is installed the dashboard's table of connections is empty and everything else works.
+
+The collector has not been run as root on these hosts yet: its parser is written against the format strings in the `lsmp` binary of macOS 27, not against real output for `fseventsd`. Read what `--print` shows on the first run before trusting the series.
+
+It needs these commands on each Mac, by someone who can `sudo` there. The program is installed root-owned, outside any home directory, so that no unprivileged user can change what root runs:
+
+```sh
+REPO=<checkout>/tools/remote-execution/fseventsd
+sudo install -d -o root -g wheel -m 755 /usr/local/libexec/fseventsd-monitor
+sudo install -o root -g wheel -m 755 "$REPO/fseventsd_clients.py" /usr/local/libexec/fseventsd-monitor/fseventsd_clients.py
+# Look at what it finds before scheduling it.
+sudo /usr/bin/python3 /usr/local/libexec/fseventsd-monitor/fseventsd_clients.py --print
+sudo install -o root -g wheel -m 644 "$REPO/com.brianduff.fseventsd-clients.plist" /Library/LaunchDaemons/com.brianduff.fseventsd-clients.plist
+sudo launchctl bootstrap system /Library/LaunchDaemons/com.brianduff.fseventsd-clients.plist
+```
+
+To remove it: `sudo launchctl bootout system/com.brianduff.fseventsd-clients`, then delete the plist, `/usr/local/libexec/fseventsd-monitor` and `/private/var/run/fseventsd-clients.json`. Its log is `/private/var/log/fseventsd-clients.log`.
+
+**Prometheus and Grafana on the hub.** The scrape job is prepared by the helper the volume probe uses (`nativelink/volume-scrape-config.py`), from the Macs the `node` job already lists, so a Mac added there is picked up by re-running this. The helper writes a new file and installs nothing:
+
+```sh
+REPO=<checkout>/tools/remote-execution
+python3 "$REPO/nativelink/volume-scrape-config.py" --job fseventsd --port 9112 --scrape-interval 30s --scrape-timeout 10s /etc/prometheus/prometheus.yml /tmp/prometheus.fseventsd.yml
+promtool check config /tmp/prometheus.fseventsd.yml
+sudo cp -p /etc/prometheus/prometheus.yml "/etc/prometheus/prometheus.yml.bak-$(date +%Y%m%d-%H%M%S)"
+sudo install -o root -g root -m 644 /tmp/prometheus.fseventsd.yml /etc/prometheus/prometheus.yml
+sudo systemctl reload prometheus
+
+python3 "$REPO/grafana/preview-fseventsd-alerts.py" "$REPO/grafana/alerting/mac-fseventsd.yaml" http://localhost:3000
+sudo install -o grafana -g grafana -m 644 "$REPO/grafana/dashboards/mac-fseventsd.json" /var/lib/grafana/dashboards/mac-fseventsd.json
+sudo install -o root -g grafana -m 640 "$REPO/grafana/alerting/mac-fseventsd.yaml" /etc/grafana/provisioning/alerting/mac-fseventsd.yaml
+sudo systemctl restart grafana-server.service
+```
+
+The dashboard is picked up by the existing file provider within 30 s; only the alert rules need the Grafana restart. `preview-fseventsd-alerts.py` evaluates the three rules with synthetic series through Grafana's `/api/v1/eval` and changes nothing: the footprint rule must stay Normal at 233 MB and at exactly 2 GB of 16 GB and fire at 2.1 GB, 10 GB and 19 GB; the overflow rule must fire for one message and not for none; the monitoring rule must stay Normal when healthy and fire for a failed scrape, a missing `fseventsd` process and a sample more than 300 s old.
+
+**The alerts.** `mac-fseventsd-event-table-overflow` fires as soon as `fseventsd` logs that its event table has grown too large, and stays firing for an hour. That message is the earliest sign of a runaway there is: on `determinist` the footprint was 233 MB 26 minutes before it and grew by about 115 MB a minute after it, with `fseventsd` using a whole core whatever the event rate. `mac-fseventsd-footprint-high` fires when the footprint has been above 12.5% of the host's RAM for 10 minutes (2 GB on these hosts, about 20 minutes into a runaway). On 2026-11-30 a freshly started `fseventsd` was 4 to 6 MB, one up between 4 hours and 6 days was 26 to 37 MB, and one up 10 days 23 hours was 233 MB; the two hosts in trouble were at 10 GB and 19 GB. `mac-fseventsd-monitor-missing` fires after 5 minutes without a scrape, without an `fseventsd` process, or with a sample more than 300 s old, and for a host with no data at all. All three route like the hub's rules: Grafana's default receiver is `empty`, so they show in Grafana's Alerting UI and page nobody until a contact point exists.
+
+A restart of `fseventsd` empties the footprint and discards what there was to look at. If the alert fires, read the dashboard first: which prefixes the events came from, how the footprint grew against the event rate, and (with the root collector installed) which processes are connected.
 
 ## Recovery
 

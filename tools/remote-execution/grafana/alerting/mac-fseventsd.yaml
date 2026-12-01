@@ -1,0 +1,233 @@
+# Grafana Unified Alerting rules for fseventsd on the Mac CI hosts.
+#
+# Installed at /etc/grafana/provisioning/alerting/mac-fseventsd.yaml on
+# headcrash. Grafana loads provisioning files under
+# /etc/grafana/provisioning/alerting/ on startup (or via
+# `sudo systemctl restart grafana-server.service`). The series come from
+# fseventsd_exporter.py on each Mac (Prometheus job fseventsd).
+#
+# Thresholds are grounded in what was measured on the six 16 GB Macs on
+# 2026-11-30:
+#   - Footprint: a freshly started fseventsd was 4-6 MB (rascal, skaffen),
+#     one up 4.5 h to 6 days was 26-37 MB (zakalwe, anaplian), and one up
+#     10 days 23 h was 233 MB (determinist). The two that prompted this
+#     monitoring were 19 GB (rascal) and 10 GB (arbitrary) after 10 days
+#     22 h, with 17.5 GB and 11.0 GB of swap in use. 12.5% of RAM (2 GB on
+#     these hosts) is more than 8x the largest footprint seen on a host that
+#     was not in trouble and a fifth of the smaller of the two that were, so
+#     it fires while the host still has memory to investigate with. `for:
+#     10m` rides out a single odd sample (the exporter samples once a minute).
+#   - Event table overflow: fseventsd logged "event table has grown too
+#     large. (filled 196608 / mask 0x3ffff)" once on each of the three hosts
+#     whose footprint ran away that day (rascal 18:27:22, arbitrary 20:54:32,
+#     determinist 23:02:27 local) and on none of the three that stayed small.
+#     On determinist the footprint was 233 MB 26 minutes before the message
+#     and grew by about 115 MB a minute after it, with fseventsd using a
+#     whole core. So one message is the alert. The one-hour window keeps it
+#     firing until the footprint rule (2 GB, reached in about 20 minutes)
+#     has taken over.
+#   - Monitoring missing: the exporter samples every 60 s and Prometheus
+#     scrapes every 30 s, so a sample older than 300 s is five missed
+#     samples. fseventsd itself restarts in well under a second (launchd
+#     respawned it in 7 ms on rascal), so `for: 5m` of "no fseventsd process"
+#     is not a restart.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: mac_fseventsd
+    folder: NativeLink
+    interval: 1m
+    rules:
+      - uid: mac-fseventsd-footprint-high
+        title: Mac fseventsd memory footprint high
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: PBFA97CFB590B2093
+            model:
+              expr: >-
+                fseventsd_phys_footprint_bytes / fseventsd_monitor_host_memory_bytes
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 0.125
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - B
+                  reducer:
+                    params: []
+                    type: last
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: B
+              type: threshold
+        dashboardUid: mac-fseventsd
+        panelId: 4
+        noDataState: OK
+        execErrState: Alerting
+        for: 10m
+        annotations:
+          summary: "fseventsd on {{ $labels.instance }} is using more than 12.5% of the host's RAM"
+          description: >-
+            fseventsd's physical footprint on {{ $labels.instance }} has been
+            above an eighth of physical memory for 10 minutes. It reached 19 GB
+            on a 16 GB host on 2026-11-30, most of it compressed or swapped.
+            The Mac fseventsd dashboard shows which path prefixes the events
+            come from and how the footprint has grown. Do not restart
+            fseventsd as a fix without recording what the dashboard shows
+            first: a restart discards the evidence.
+        labels:
+          severity: warning
+          service: mac-ci
+        isPaused: false
+      - uid: mac-fseventsd-event-table-overflow
+        title: Mac fseventsd event table overflow
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 3600
+              to: 0
+            datasourceUid: PBFA97CFB590B2093
+            model:
+              expr: >-
+                max by (instance) (increase(fseventsd_log_events_total{event="event_table_too_large"}[1h]))
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 3600
+              to: 0
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 0.5
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - B
+                  reducer:
+                    params: []
+                    type: last
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: B
+              type: threshold
+        dashboardUid: mac-fseventsd
+        panelId: 28
+        noDataState: OK
+        execErrState: Alerting
+        for: 0s
+        annotations:
+          summary: "fseventsd on {{ $labels.instance }} logged that its event table has grown too large"
+          description: >-
+            fseventsd on {{ $labels.instance }} logged "event table has grown
+            too large" in the last hour. On 2026-11-30 that message came
+            within minutes of the start of each of three runaways, after
+            which the footprint grew by 80 to 115 MB a minute and fseventsd
+            used a whole core. The Mac fseventsd dashboard shows the
+            footprint, the event sources and what else fseventsd logged
+            around that time.
+        labels:
+          severity: critical
+          service: mac-ci
+        isPaused: false
+      - uid: mac-fseventsd-monitor-missing
+        title: Mac fseventsd monitoring unavailable
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: PBFA97CFB590B2093
+            model:
+              expr: >-
+                max by (instance) (
+                  label_replace(up{job="fseventsd"} == bool 0, "check", "scrape", "", "")
+                  or label_replace(fseventsd_up == bool 0, "check", "process", "", "")
+                  or label_replace(fseventsd_monitor_footprint_up == bool 0, "check", "footprint", "", "")
+                  or label_replace((time() - fseventsd_monitor_last_sample_timestamp_seconds) > bool 300, "check", "sample", "", "")
+                )
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params:
+                      - 0.5
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params:
+                      - B
+                  reducer:
+                    params: []
+                    type: last
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: B
+              type: threshold
+        dashboardUid: mac-fseventsd
+        panelId: 27
+        noDataState: Alerting
+        execErrState: Alerting
+        for: 5m
+        annotations:
+          summary: "fseventsd monitoring on {{ $labels.instance }} has been unavailable for 5m"
+          description: >-
+            Prometheus cannot scrape the fseventsd exporter on
+            {{ $labels.instance }}, the exporter found no fseventsd process,
+            or its last sample is more than 300 s old. The footprint alert
+            cannot be trusted for that host until this is restored: check
+            `launchctl print gui/$(id -u)/com.brianduff.fseventsd-monitor` and
+            ~/Library/Logs/fseventsd-monitor/exporter.log on the host.
+        labels:
+          severity: warning
+          service: mac-ci
+        isPaused: false

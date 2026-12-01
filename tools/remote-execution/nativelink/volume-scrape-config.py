@@ -4,6 +4,10 @@
 Run on the Prometheus host (Python 3 + PyYAML). Validate the output with
 promtool before installing it and reloading Prometheus; this script does
 not install files or signal services.
+
+Without options it prepares the volume probe's job. --job and --port prepare
+the job of another exporter that runs on every Mac (the fseventsd exporter:
+--job fseventsd --port 9112).
 """
 
 import argparse
@@ -12,25 +16,26 @@ from pathlib import Path
 import yaml
 
 
-def configure(config):
+def configure(config, job="nativelink-volume", port=9111, scrape_interval="15s",
+              scrape_timeout="5s"):
     targets = []
-    for job in config["scrape_configs"]:
-        if job["job_name"] != "node":
+    for existing in config["scrape_configs"]:
+        if existing["job_name"] != "node":
             continue
-        for group in job.get("static_configs", []):
+        for group in existing.get("static_configs", []):
             labels = group.get("labels", {})
             if labels.get("platform") != "macos":
                 continue
             targets.append(dict(
-                targets=[address.rsplit(":", 1)[0] + ":9111"
+                targets=[f"{address.rsplit(':', 1)[0]}:{port}"
                          for address in group["targets"]],
                 labels=dict(instance=labels["instance"])))
     if not targets:
         raise ValueError("No Mac targets in the existing node scrape job")
-    jobs = [job for job in config["scrape_configs"]
-            if job["job_name"] != "nativelink-volume"]
-    jobs.append(dict(job_name="nativelink-volume", scrape_interval="15s",
-                     scrape_timeout="5s", static_configs=targets))
+    jobs = [existing for existing in config["scrape_configs"]
+            if existing["job_name"] != job]
+    jobs.append(dict(job_name=job, scrape_interval=scrape_interval,
+                     scrape_timeout=scrape_timeout, static_configs=targets))
     return dict(config, scrape_configs=jobs)
 
 
@@ -38,6 +43,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source")
     parser.add_argument("destination")
+    parser.add_argument("--job", default="nativelink-volume")
+    parser.add_argument("--port", type=int, default=9111)
+    parser.add_argument("--scrape-interval", default="15s")
+    parser.add_argument("--scrape-timeout", default="5s")
     args = parser.parse_args()
     config = yaml.safe_load(Path(args.source).read_text())
-    Path(args.destination).write_text(yaml.safe_dump(configure(config), sort_keys=False))
+    configured = configure(config, args.job, args.port, args.scrape_interval, args.scrape_timeout)
+    Path(args.destination).write_text(yaml.safe_dump(configured, sort_keys=False))
