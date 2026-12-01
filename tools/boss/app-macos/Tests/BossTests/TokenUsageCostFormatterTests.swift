@@ -593,33 +593,6 @@ final class TokenUsageCostFormatterTests: XCTestCase {
     }
 
     @MainActor
-    func testOpenInTokenUsageBeforeFirstResponseDoesNotJumpUnbounded() {
-        let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
-        model.engine.simulateConnectedForTesting = true
-        model.isConnected = true
-        model.requestWorkItemCost(workItemId: "task_a", estimateUsd: false)
-        let requestId = model.workItemCosts["task_a"]?.pendingRequestId
-        XCTAssertNotNil(requestId)
-        XCTAssertNil(model.workItemCosts["task_a"]?.report)
-
-        model.openWorkItemInTokenUsage(workItemId: "task_a")
-        XCTAssertNil(model.tokenUsageFocus, "must not jump all-history before the report lands")
-        XCTAssertEqual(model.pendingTokenUsageOpenWorkItemId, "task_a")
-
-        var loaded = report(
-            overall: measurement(),
-            firstRunCreatedAtEpochS: 100,
-            lastRunCreatedAtEpochS: 250
-        )
-        loaded.workItemId = "task_a"
-        model.receiveWorkItemCost(loaded, requestId: requestId)
-        XCTAssertEqual(model.tokenUsageFocus?.workItemId, "task_a")
-        XCTAssertEqual(model.tokenUsageFocus?.firstRunCreatedAtEpochS, 100)
-        XCTAssertEqual(model.tokenUsageFocus?.lastRunCreatedAtEpochS, 250)
-        XCTAssertNil(model.pendingTokenUsageOpenWorkItemId)
-    }
-
-    @MainActor
     func testOpenInTokenUsageWithNoRunsIsDistinctFromUnloaded() throws {
         let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
         model.engine.simulateConnectedForTesting = true

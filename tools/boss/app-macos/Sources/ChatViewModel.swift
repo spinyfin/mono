@@ -667,9 +667,6 @@ final class ChatViewModel: ObservableObject {
     /// A pending request to show one work item's runs in the Token Usage window.
     /// The window consumes it (sets it back to nil) when it applies it.
     @Published var tokenUsageFocus: TokenUsageFocusRequest?
-    /// Work item whose Token Usage jump is waiting for its cost report so the
-    /// window can open over that item's run span instead of all-history.
-    var pendingTokenUsageOpenWorkItemId: String?
 
     /// Engine feature-flag snapshot, sourced from `list_feature_flags`
     /// on debug-pane open and kept in sync via `feature_flag_set`

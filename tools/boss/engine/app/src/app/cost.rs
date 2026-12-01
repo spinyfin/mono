@@ -12,10 +12,8 @@ use super::*;
 /// Minimum spacing between background coordinator usage refreshes.
 const COORDINATOR_USAGE_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(2);
 
-use boss_usage_report::{
-    PricedTokens, UsageRowsQuery, UsageSeriesQuery, UsdEstimateResult, UsdEstimator, build_usage_rows_report,
-    build_usage_series_report,
-};
+use boss_engine_runtime::cost_pricing::RateTableUsdEstimator;
+use boss_usage_report::{UsageRowsQuery, UsageSeriesQuery, build_usage_rows_report, build_usage_series_report};
 
 impl ServerState {
     /// Refresh coordinator usage in the background and return immediately, so
@@ -182,10 +180,11 @@ pub(super) async fn handle_get_cost_window_report(ctx: Dispatch, req: FrontendRe
     };
     server_state.spawn_coordinator_usage_refresh();
     {
-        let records = match work_db.cost_records_for_window(since_epoch_s, until_epoch_s) {
+        let mut records = match work_db.cost_records_for_window(since_epoch_s, until_epoch_s) {
             Ok(records) => records,
             Err(err) => return send_work_error(&sink, &request_id, &err),
         };
+        work_db.resolve_cost_record_drivers(&mut records);
         let generated_at_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
         let report = boss_engine_runtime::cost_report::build_window_cost_report(
             since_epoch_s,
@@ -221,16 +220,7 @@ pub(super) async fn handle_get_top_cost_consumers(ctx: Dispatch, req: FrontendRe
             Ok(records) => records,
             Err(err) => return send_work_error(&sink, &request_id, &err),
         };
-        // Resolve NULL launch tuples only on the rows that will rank, so the
-        // window report does not pay a per-execution lookup.
-        let ranking = boss_engine_runtime::cost_report::top_measured_indices(&records, limit);
-        if !ranking.is_empty() {
-            let mut ranking_records: Vec<_> = ranking.iter().map(|&i| records[i].clone()).collect();
-            work_db.resolve_cost_record_drivers(&mut ranking_records);
-            for (index, resolved) in ranking.into_iter().zip(ranking_records) {
-                records[index].driver = resolved.driver;
-            }
-        }
+        work_db.resolve_cost_record_drivers(&mut records);
         let generated_at_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
         let report = boss_engine_runtime::cost_report::build_top_cost_report(
             since_epoch_s,
@@ -333,33 +323,6 @@ fn experiment_list_entry(listing: boss_feature_flags::ExperimentListing) -> boss
         .build()
 }
 
-struct EngineUsdEstimator;
-
-impl UsdEstimator for EngineUsdEstimator {
-    fn estimate_usd(&self, model: &str, tokens: PricedTokens) -> Option<f64> {
-        self.estimate_usd_detailed(model, tokens).map(|est| est.usd)
-    }
-
-    fn estimate_usd_detailed(&self, model: &str, tokens: PricedTokens) -> Option<UsdEstimateResult> {
-        let price = boss_engine_runtime::cost_pricing::price_for_model(model)?;
-        let est = boss_engine_runtime::cost_pricing::estimate_usd_detailed(
-            price,
-            tokens.input,
-            tokens.output,
-            tokens.cache_creation,
-            tokens.cache_creation_5m,
-            tokens.cache_creation_1h,
-            tokens.cache_read,
-        )?;
-        Some(UsdEstimateResult {
-            usd: est.usd,
-            unsplit_cache_write: est.used_unsplit_cache_write_rate,
-        })
-    }
-}
-
-const ENGINE_USD_ESTIMATOR: EngineUsdEstimator = EngineUsdEstimator;
-
 /// Run-grain usage rows for the window. The engine constants the report
 /// depends on (capture start, retention bound, rate table) are handed to the
 /// pure builder as data, so the builder crate owns none of them.
@@ -402,7 +365,7 @@ pub(super) async fn handle_get_token_usage_rows(ctx: Dispatch, req: FrontendRequ
         Ok(records) => records,
         Err(err) => return send_work_error(&sink, &request_id, &err),
     };
-    let report = build_usage_rows_report(&query, &records, estimate_usd.then_some(&ENGINE_USD_ESTIMATOR));
+    let report = build_usage_rows_report(&query, &records, estimate_usd.then_some(&RateTableUsdEstimator));
     send_response(&sink, &request_id, FrontendEvent::TokenUsageRows { report });
 }
 
@@ -448,7 +411,7 @@ pub(super) async fn handle_get_token_usage_series(ctx: Dispatch, req: FrontendRe
         Ok(records) => records,
         Err(err) => return send_work_error(&sink, &request_id, &err),
     };
-    let report = build_usage_series_report(&query, &records, estimate_usd.then_some(&ENGINE_USD_ESTIMATOR));
+    let report = build_usage_series_report(&query, &records, estimate_usd.then_some(&RateTableUsdEstimator));
     send_response(&sink, &request_id, FrontendEvent::TokenUsageSeries { report });
 }
 
