@@ -1282,6 +1282,47 @@ mod tests {
         assert!(open.iter().all(|a| a.kind != ATTENTION_KIND_PR_BINDING_REPAIR));
     }
 
+    #[tokio::test]
+    async fn merged_non_default_own_pr_files_one_row_after_clearing_the_binding() {
+        use boss_engine_storage_values::attention_kinds::PR_MERGED_UNSUPPORTED_BASE;
+        let (_dir, db) = open_db();
+        let (_, task_id, _) = mis_bound_followup(&db, ORIGIN);
+        assert!(db.list_attention_items_for_work_item(&task_id).unwrap().is_empty());
+        db.connect()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER require_cleared_binding BEFORE INSERT ON work_attention_items
+                 WHEN NEW.kind = 'pr_merged_unsupported_base'
+                   AND EXISTS (SELECT 1 FROM tasks WHERE id = NEW.work_item_id
+                               AND pr_url IS NOT NULL AND pr_url != '')
+                 BEGIN SELECT RAISE(ABORT, 'binding must be cleared before filing'); END;",
+            )
+            .unwrap();
+        let verifier = MapVerifier(HashMap::from([(1757, "boss/exec_foreign".into())]));
+        let checker = FakePrStateChecker::always(PrOpenState::Merged)
+            .with_base(crate::work::PrBaseVerdict::Refused("feature base".into()));
+        let outcome = run_one_pass(
+            &db,
+            &FixedDetector(PrStatus::Merged { url: OWN.into() }, StdMutex::default()),
+            &verifier,
+            Arc::new(checker),
+            &RecordingDocRefresher::default(),
+            &mut HashMap::new(),
+        )
+        .await;
+        assert_eq!(task(&db, &task_id).pr_url, None);
+        assert_eq!(outcome.unresolved, 1, "{outcome:?}");
+        let open: Vec<_> = db
+            .list_attention_items_for_work_item(&task_id)
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.status == "open")
+            .collect();
+        assert_eq!(open.len(), 1, "{open:?}");
+        assert_eq!(open[0].kind, PR_MERGED_UNSUPPORTED_BASE);
+        assert!(open[0].body_markdown.starts_with(&format!("{OWN}:")), "{open:?}");
+    }
+
     /// When the park does not succeed, the old binding is still in place, so a
     /// `pr_merged_unsupported_base` row would be resolved by that binding on
     /// the next reconciliation. It must not be filed until the real clear.

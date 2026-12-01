@@ -1670,15 +1670,17 @@ async fn revision_implementation_skips_the_base_guard() {
     assert!(db.list_attention_items(&execution_id).unwrap().is_empty());
 }
 
-/// The exemptions for an already-bound PR and for a revision must hold on the
-/// merged path too: a merged PR on a non-default base is a normal stacked
-/// delivery there, not a refusal.
+/// Which finalizer entry point an exemption check drives.
 #[derive(Clone, Copy, Debug)]
 enum MergedEntry {
     Transition,
     DeclaredDelivery,
 }
 
+/// The exemptions for an already-bound PR and for a revision must hold on the
+/// merged path too: a merged PR on a non-default base is a normal stacked
+/// delivery there, not a refusal.
+///
 /// Run one finalizer on its own fixture so the first entry point cannot
 /// terminalize the execution and short-circuit the second.
 async fn assert_merged_exemption_holds(db: &Arc<WorkDb>, work_item_id: &str, execution_id: &str, entry: MergedEntry) {
@@ -1701,21 +1703,20 @@ async fn assert_merged_exemption_holds(db: &Arc<WorkDb>, work_item_id: &str, exe
         }
         MergedEntry::DeclaredDelivery => handler.finalize_declared_delivery(&execution).await,
     };
-    assert!(
-        !matches!(
-            outcome,
-            StopOutcome::MergedUnsupportedBaseRefused { .. }
-                | StopOutcome::PrBaseRefused { .. }
-                | StopOutcome::DbError
-                | StopOutcome::DetectorFailed
-        ),
-        "{entry:?}: {outcome:?}"
-    );
-    assert_ne!(
-        db.get_execution(execution_id).unwrap().status,
-        ExecutionStatus::Failed,
-        "{entry:?}"
-    );
+    assert_eq!(outcome, StopOutcome::PrMerged { pr_url: OWN_PR.into() }, "{entry:?}");
+    let execution = db.get_execution(execution_id).unwrap();
+    assert_eq!(execution.status, ExecutionStatus::Completed, "{entry:?}");
+    assert_eq!(execution.pr_url.as_deref(), Some(OWN_PR), "{entry:?}");
+    let task = task_row(db, work_item_id);
+    assert_eq!(task.status, TaskStatus::Done, "{entry:?}");
+    assert!(task.completed_at.is_some(), "{entry:?}");
+    if execution.kind == ExecutionKind::RevisionImplementation {
+        assert_eq!(task.pr_url, None, "{entry:?}: revisions use the chain root's PR");
+        let parent = task_row(db, task.parent_task_id.as_deref().unwrap());
+        assert_eq!(parent.pr_url.as_deref(), Some(OWN_PR), "{entry:?}");
+    } else {
+        assert_eq!(task.pr_url.as_deref(), Some(OWN_PR), "{entry:?}");
+    }
     assert!(
         db.list_attention_items_for_work_item(work_item_id)
             .unwrap()
@@ -1738,10 +1739,6 @@ async fn already_bound_pr_skips_the_merged_base_guard() {
             )
             .unwrap();
         assert_merged_exemption_holds(&db, &chore_id, &execution_id, entry).await;
-        let WorkItem::Chore(task) = db.get_work_item(&chore_id).unwrap() else {
-            panic!("expected chore")
-        };
-        assert_eq!(task.pr_url.as_deref(), Some(OWN_PR), "{entry:?}: the bound PR is kept");
     }
 }
 
