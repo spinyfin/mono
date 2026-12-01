@@ -745,157 +745,11 @@ async fn serve_scoped(
 
     // A coordinator has no worker run to pull it through the ordinary tmux
     // adoption pass. Watch its singleton independently so an exited Claude
-    // child is recreated by the engine even while the app is closed. The
-    // helper never creates an absent singleton; first creation remains tied
-    // to app registration, after that app has prepared the session files.
-    let coordinator_supervisor_state = server_state.clone();
-    boss_task_scope::spawn(async move {
-        let mut restart_failures = boss_engine_runtime::coordinator_tmux::CoordinatorRestartFailures::new();
-        // Short first delay so a registration-time attach miss is retried
-        // promptly; later passes set delay from the pass outcome.
-        let mut delay = Duration::from_millis(500);
-        loop {
-            tokio::time::sleep(delay).await;
-            let program = match coordinator_supervisor_state.tmux_preflight.read() {
-                Ok(guard) => match &*guard {
-                    boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready { program, .. }
-                    | boss_engine_runtime::tmux_preflight::TmuxPreflight::ReadyUnknown { program } => program.clone(),
-                    boss_engine_runtime::tmux_preflight::TmuxPreflight::Unavailable { .. } => {
-                        delay = boss_engine_runtime::coordinator_tmux::CoordinatorRestartFailures::BACKOFF_CAP;
-                        continue;
-                    }
-                },
-                Err(_) => {
-                    tracing::error!("coordinator tmux supervisor stopped: preflight lock poisoned");
-                    return;
-                }
-            };
-            let Ok(tmux) = coordinator_supervisor_state.tmux_from_program(program) else {
-                tracing::error!("coordinator tmux supervisor stopped: preflight supplied an invalid path");
-                return;
-            };
-            let legacy_tmux = boss_tmux::Tmux::for_legacy_label_server(tmux.program().to_path_buf()).ok();
-            // Only the lock-held span is computed here; any await that can
-            // raise an attention (note_coordinator_restart_failure /
-            // raise_coordinator_restart_churn_attention) happens after the
-            // guard drops below, so a slow attention publish never blocks
-            // coordinator attach/recreate.
-            let (restart, active_tmux) = {
-                let _guard = coordinator_supervisor_state.coordinator_tmux_lock.lock().await;
-                let working_directory = match coordinator_supervisor_state.coordinator_session_directory() {
-                    Ok(path) => Some(path),
-                    Err(error) => {
-                        tracing::warn!(
-                            error = %format!("{error:#}"),
-                            "coordinator tmux supervisor: session directory not ready"
-                        );
-                        None
-                    }
-                };
-                let active_tmux =
-                    boss_engine_runtime::coordinator_tmux::resolve_active_handle(&tmux, legacy_tmux.as_ref())
-                        .await
-                        .clone();
-                let experiment_arms =
-                    sessions::coordinator_experiment_arms(&coordinator_supervisor_state.feature_flags);
-                let restart = match working_directory {
-                    Some(working_directory) => Some(
-                        boss_engine_runtime::coordinator_tmux::restart_if_dead(
-                            &boss_engine_runtime::coordinator_tmux::CoordinatorSpawn::builder()
-                                .work_db(coordinator_supervisor_state.work_db.as_ref())
-                                .tmux(&active_tmux)
-                                .create_tmux(&tmux)
-                                .model(&coordinator_supervisor_state.coordinator_model)
-                                .working_directory(&working_directory)
-                                .version_probe(&boss_engine_runtime::coordinator_tmux::RealClaudeVersionProbe)
-                                .design_docs(&coordinator_supervisor_state.design_docs)
-                                .maybe_engine_socket_path(coordinator_supervisor_state.coordinator_engine_socket())
-                                .experiment_arms(experiment_arms.as_str())
-                                .build(),
-                            restart_failures.restart_churn(),
-                        )
-                        .await,
-                    ),
-                    None => None,
-                };
-                (restart, active_tmux)
-            };
-            match restart {
-                None => {
-                    delay =
-                        note_coordinator_restart_failure(&mut restart_failures, &coordinator_supervisor_state).await;
-                }
-                Some(Ok(Some(record))) => {
-                    let churn = restart_failures.record_restart();
-                    if churn.notify {
-                        raise_coordinator_restart_churn_attention(&coordinator_supervisor_state).await;
-                    }
-                    tracing::warn!(
-                        restart_churn = restart_failures.restart_churn(),
-                        delay_secs = churn.delay.as_secs(),
-                        "coordinator tmux supervisor: recreated a dead coordinator session"
-                    );
-                    crate::app::sessions::request_coordinator_attachment(
-                        coordinator_supervisor_state.clone(),
-                        &tmux,
-                        record,
-                    )
-                    .await;
-                    delay = churn.delay;
-                }
-                Some(Ok(None)) => {
-                    restart_failures.record_success();
-                    delay = Duration::from_secs(10);
-                    let app_registered = coordinator_supervisor_state.app_session.lock().await.is_some();
-                    let record = coordinator_supervisor_state
-                        .work_db
-                        .coordinator_tmux_record()
-                        .ok()
-                        .flatten();
-                    if let Some(record) = record.as_ref() {
-                        crate::app::sessions::refresh_coordinator_pid(
-                            &coordinator_supervisor_state,
-                            &active_tmux,
-                            record,
-                        )
-                        .await;
-                    } else {
-                        coordinator_supervisor_state.clear_boss_pid();
-                    }
-                    // Capture runs in the background so a slow transcript read
-                    // never delays attach and liveness handling.
-                    coordinator_supervisor_state.spawn_coordinator_usage_refresh();
-                    if let (true, Some(record)) = (app_registered, record) {
-                        let attached = coordinator_supervisor_state
-                            .coordinator_attached_spawn_token
-                            .lock()
-                            .expect("coordinator attached token mutex poisoned")
-                            .clone();
-                        if attached.as_deref() != Some(record.spawn_token.as_str()) {
-                            crate::app::sessions::request_coordinator_attachment(
-                                coordinator_supervisor_state.clone(),
-                                &active_tmux,
-                                record,
-                            )
-                            .await;
-                        } else {
-                            crate::app::sessions::refresh_coordinator_update_available(
-                                coordinator_supervisor_state.clone(),
-                                &active_tmux,
-                                record,
-                            )
-                            .await;
-                        }
-                    }
-                }
-                Some(Err(error)) => {
-                    tracing::warn!(error = %format!("{error:#}"), "coordinator tmux supervisor pass failed");
-                    delay =
-                        note_coordinator_restart_failure(&mut restart_failures, &coordinator_supervisor_state).await;
-                }
-            }
-        }
-    });
+    // child or failed chat session is recreated by the engine even while the
+    // app is closed. The helper never creates an absent singleton; first
+    // creation remains tied to app registration, after that app has prepared
+    // the session files.
+    spawn_coordinator_supervisor(server_state.clone());
 
     pre_bind.mark("tmux_preflight");
 
@@ -2909,6 +2763,7 @@ async fn serve_scoped(
                 tracing::info!(signal, "shutdown signal received; preserving workers");
                 boss_engine_runtime::audit::record_shutdown(format!("signal:{signal}"));
                 boss_task_scope::shutdown().await;
+                server_state.shutdown_coordinator_chat().await;
                 boss_engine_runtime::ladder_lease_registry::release_all_on_shutdown(server_state.cube_client.as_ref()).await;
                 server_state
                     .shutdown_workers()
@@ -2930,6 +2785,7 @@ async fn serve_scoped(
                 tracing::info!("shutdown rpc accepted; preserving workers");
                 boss_engine_runtime::audit::record_shutdown("rpc");
                 boss_task_scope::shutdown().await;
+                server_state.shutdown_coordinator_chat().await;
                 boss_engine_runtime::ladder_lease_registry::release_all_on_shutdown(server_state.cube_client.as_ref()).await;
                 server_state
                     .shutdown_workers()

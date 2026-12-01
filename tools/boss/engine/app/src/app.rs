@@ -1126,12 +1126,11 @@ struct ServerState {
     /// it. See [`selected_product`].
     #[builder(default)]
     selected_product: StdMutex<Option<selected_product::SelectedProductReport>>,
-    /// The chat service for the coordinator's native chat backend, if one is
-    /// running. Empty in production until the coordinator lifecycle starts a
-    /// chat-backed coordinator; the `CoordinatorChat` RPC answers "not
-    /// running" while it is. See [`coordinator_chat`].
+    /// Native chat backend slot. See [`coordinator_chat`].
     #[builder(default)]
-    coordinator_chat: StdMutex<Option<Arc<dyn boss_engine_coordinator_chat::ChatBackend>>>,
+    coordinator_chat: StdMutex<coordinator_chat::CoordinatorChatSlot>,
+    /// Optional `BOSS_COORDINATOR_ACP_ADAPTER_CMD` override.
+    coordinator_acp_adapter_cmd: Option<Vec<String>>,
     /// Liveness signal for the engine→app push channel. Tracks the
     /// consecutive-send-failure streak so a wedged/saturated outbound
     /// queue surfaces as a single engine-health issue instead of only
@@ -1385,20 +1384,6 @@ impl ServerState {
         *self.hub_stream.lock().expect("hub_stream lock") = stream;
     }
 
-    /// The running coordinator chat service, if there is one.
-    fn coordinator_chat(&self) -> Option<Arc<dyn boss_engine_coordinator_chat::ChatBackend>> {
-        self.coordinator_chat.lock().expect("coordinator_chat lock").clone()
-    }
-
-    /// Makes `backend` the chat service the `CoordinatorChat` RPC talks to.
-    /// Nothing in the engine starts one yet, so only tests install one; the
-    /// coordinator lifecycle will install and clear it as the coordinator's
-    /// chat backend starts and stops.
-    #[cfg(test)]
-    fn set_coordinator_chat(&self, backend: Option<Arc<dyn boss_engine_coordinator_chat::ChatBackend>>) {
-        *self.coordinator_chat.lock().expect("coordinator_chat lock") = backend;
-    }
-
     /// Construct `ServerState` with optional collaborator overrides.
     /// Production (via [`server::serve`]) passes
     /// [`ServerStateOverrides::default`] and gets the real
@@ -1578,6 +1563,7 @@ impl ServerState {
         let automation_pool_size = cfg.work.automation_pool_size as u8;
         let review_pool_size = cfg.work.review_pool_size as u8;
         let coordinator_model = cfg.work.coordinator_model.clone();
+        let coordinator_acp_adapter_cmd = cfg.work.coordinator_acp_adapter_cmd.clone();
         let topic_broker = Arc::new(TopicBroker::default());
         let work_revision = Arc::new(AtomicU64::new(0));
         let publisher_impl = Arc::new(
@@ -2053,6 +2039,7 @@ impl ServerState {
                 .automation_pool_size(automation_pool_size)
                 .review_pool_size(review_pool_size)
                 .coordinator_model(coordinator_model)
+                .maybe_coordinator_acp_adapter_cmd(coordinator_acp_adapter_cmd)
                 .syspolicyd_health(Arc::new(
                     boss_engine_runtime::syspolicyd_monitor::SyspolicydHealth::new(),
                 ))

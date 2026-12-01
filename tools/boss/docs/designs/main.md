@@ -50,7 +50,7 @@ are recorded in [`v2-design-risks`](v2-design-risks.md).
 - Native rendering of PR diffs, comments, or CI dashboards. Review
   trampolines to github.com.
 - Auto-merge from the app. Humans merge on GitHub.
-- A general ACP / SDK client. V2 is terminal-embed only.
+- A general ACP / SDK client for workers. Workers remain terminal-embed only; the coordinator alone may use a structured ACP client behind `coordinator_native_chat` (see [`native-swiftui-coordinator-chat-panel`](native-swiftui-coordinator-chat-panel.md)), with all tool execution staying inside unmodified Claude Code.
 - Cross-product tasks (a single work item that spans products).
 - Pre-emption of running tasks.
 - Dynamic worker pool sizing. The pool is fixed at 8.
@@ -67,7 +67,9 @@ Done in the UI.
 ### Boss session
 
 The single coordinating Claude Code session. Runs in its own
-libghostty pane; uses `bossctl` to plan, decompose, dispatch, and
+libghostty pane by default, or behind the default-off
+`coordinator_native_chat` flag over an ACP adapter (`boss-agent-host` and the Claude ACP adapter) while keeping tool execution inside unmodified
+Claude Code; uses `bossctl` to plan, decompose, dispatch, and
 probe workers. Bootstrapped with a contract that forbids it from doing
 implementation work directly.
 
@@ -667,7 +669,7 @@ Phasing follows the work-execution rollout (Phase A through G); see
   noted but not used).
 - Pre-emption of running work.
 - Dynamic worker pool sizing.
-- ACP / SDK-based workers.
+- ACP / SDK-based workers (only the coordinator has an optional ACP chat backend, and tool execution remains in unmodified Claude Code).
 - Webhooks (Boss has no public endpoint; all GitHub state is polled).
 - Cross-host / remote execution.
 - Cube `change *`, `stack *`, `pr *`, `graph`, `doctor` commands —

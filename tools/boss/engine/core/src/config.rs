@@ -118,6 +118,12 @@ pub const DEFAULT_ENABLE_DISPATCH_READY_BUS: bool = false;
 /// higher tier — no code change required.
 pub const DEFAULT_COORDINATOR_MODEL: &str = "opus";
 
+/// Environment variable naming the ACP adapter command for the chat-backed
+/// coordinator (e.g. `node /path/to/claude-agent-acp/dist/index.js` or
+/// `/path/to/claude-agent-acp`). Parsed with shell quoting (`shlex::split`).
+/// When unset or blank, preflight searches `PATH` for `claude-agent-acp`.
+pub const COORDINATOR_ACP_ADAPTER_CMD_ENV: &str = "BOSS_COORDINATOR_ACP_ADAPTER_CMD";
+
 #[derive(Debug, Clone)]
 pub struct CubeConfig {
     pub command: String,
@@ -269,6 +275,11 @@ pub struct WorkConfig {
     /// higher tier without a code change.
     #[builder(default = DEFAULT_COORDINATOR_MODEL.to_owned())]
     pub coordinator_model: String,
+    /// Optional explicit command line (program + args) for the Claude ACP
+    /// adapter used when the coordinator runs on the chat backend. Loaded from
+    /// [`COORDINATOR_ACP_ADAPTER_CMD_ENV`]; `None` falls back to finding
+    /// `claude-agent-acp` on `PATH` during chat backend preflight.
+    pub coordinator_acp_adapter_cmd: Option<Vec<String>>,
     /// Hub listener, host credentials and server TLS identity. Inert until
     /// listen, credentials directory and TLS cert/key are all set. Test
     /// fixtures isolate this via [`crate::hub::HubConfig::isolate_for_fixture`]
@@ -330,6 +341,13 @@ impl WorkConfig {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_COORDINATOR_MODEL.to_owned());
+        let coordinator_acp_adapter_cmd = match lookup_string(&lookup, COORDINATOR_ACP_ADAPTER_CMD_ENV) {
+            Some(raw) if !raw.trim().is_empty() => {
+                let (program, args) = parse_command_line(COORDINATOR_ACP_ADAPTER_CMD_ENV, raw)?;
+                Some(std::iter::once(program).chain(args).collect())
+            }
+            _ => None,
+        };
         Ok(WorkConfig::builder()
             .cwd(cwd)
             .db_path(db_path)
@@ -348,6 +366,7 @@ impl WorkConfig {
             .enable_dispatch_ready_bus(enable_dispatch_ready_bus)
             .progression(progression)
             .coordinator_model(coordinator_model)
+            .maybe_coordinator_acp_adapter_cmd(coordinator_acp_adapter_cmd)
             .hub(crate::hub::HubConfig::load_from(&lookup)?)
             .build())
     }
@@ -1237,5 +1256,51 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(huge_secs.contains("BOSS_PROGRESSION_COOLDOWN_SECS"), "{huge_secs}");
+    }
+
+    #[test]
+    fn coordinator_acp_adapter_cmd_defaults_to_none_and_parses_shell_quoted_command() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let db_path = tempdir.path().join("state.db");
+
+        let config = WorkConfig::load_from(|k| match k {
+            "BOSS_DB_PATH" => Some(OsString::from(&db_path)),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(config.coordinator_acp_adapter_cmd, None);
+
+        let blank = WorkConfig::load_from(|k| match k {
+            "BOSS_DB_PATH" => Some(OsString::from(&db_path)),
+            super::COORDINATOR_ACP_ADAPTER_CMD_ENV => Some(OsString::from("   ")),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(blank.coordinator_acp_adapter_cmd, None);
+
+        let parsed = WorkConfig::load_from(|k| match k {
+            "BOSS_DB_PATH" => Some(OsString::from(&db_path)),
+            super::COORDINATOR_ACP_ADAPTER_CMD_ENV => {
+                Some(OsString::from("node '/opt/acp adapter/index.js' --verbose"))
+            }
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            parsed.coordinator_acp_adapter_cmd,
+            Some(vec![
+                "node".to_owned(),
+                "/opt/acp adapter/index.js".to_owned(),
+                "--verbose".to_owned(),
+            ])
+        );
+
+        let err = WorkConfig::load_from(|k| match k {
+            "BOSS_DB_PATH" => Some(OsString::from(&db_path)),
+            super::COORDINATOR_ACP_ADAPTER_CMD_ENV => Some(OsString::from("node 'unclosed")),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains(super::COORDINATOR_ACP_ADAPTER_CMD_ENV));
     }
 }

@@ -60,7 +60,7 @@ pub struct HostEndpoint {
 
 /// Why the service could not attach to the host.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum ConnectError {
+pub enum ConnectError {
     /// The thing at the socket is not the agent host the engine launched.
     /// Retrying cannot change that.
     #[error("{0}")]
@@ -72,7 +72,7 @@ pub(super) enum ConnectError {
 
 /// Why a connection to the host ended.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum LinkError {
+pub enum LinkError {
     #[error("the agent host closed the connection")]
     Closed,
     #[error("reading from the agent host failed: {0}")]
@@ -86,7 +86,7 @@ pub(super) enum LinkError {
 
 /// One framed line received from the agent host.
 #[derive(Debug)]
-pub(super) enum HostFrame {
+pub enum HostFrame {
     /// A journal record from either direction.
     Record(WireRecord),
     /// The socket-only takeover boundary emitted after the host has fenced the
@@ -95,7 +95,7 @@ pub(super) enum HostFrame {
 }
 
 /// One verified connection, past its handshake.
-pub(super) struct HostConnection {
+pub struct HostConnection {
     reader: OwnedReadHalf,
     writer: OwnedWriteHalf,
     framer: LineFramer,
@@ -106,7 +106,7 @@ pub(super) struct HostConnection {
 impl HostConnection {
     /// Connects, verifies the peer, and asks for the journal from `replay_from`
     /// with opt-in takeover fencing.
-    pub(super) async fn connect(
+    pub async fn connect(
         endpoint: &HostEndpoint,
         replay_from: u64,
         write_hook: Option<WriteHook>,
@@ -135,7 +135,7 @@ impl HostConnection {
 
     /// The next host frames, at least one. Cancel-safe: bytes read are
     /// kept in the connection, so a read that loses a `select!` loses nothing.
-    pub(super) async fn read_frames(&mut self) -> Result<Vec<HostFrame>, LinkError> {
+    pub async fn read_frames(&mut self) -> Result<Vec<HostFrame>, LinkError> {
         loop {
             let read = self.reader.read(&mut self.chunk).await.map_err(LinkError::Read)?;
             if read == 0 {
@@ -173,7 +173,7 @@ impl HostConnection {
 
     /// Writes one line for the agent. The host journals it and echoes it back
     /// as a record, which is how the reducer sees what the service sent.
-    pub(super) async fn write_line(&mut self, line: &str) -> Result<(), LinkError> {
+    pub async fn write_line(&mut self, line: &str) -> Result<(), LinkError> {
         if let Some(hook) = &self.write_hook
             && !hook.allow(line)
         {

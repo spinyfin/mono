@@ -92,6 +92,9 @@ pub struct FeatureFlagSpec {
     pub capability_id: Option<&'static str>,
 }
 
+/// Selects the ACP chat backend for the next coordinator session start or reset.
+pub const COORDINATOR_NATIVE_CHAT_FLAG: &str = "coordinator_native_chat";
+
 /// Single-place registry. Add new flags here, then read them at the
 /// consumer site with [`FeatureFlagsStore::is_enabled`]. The slice is
 /// `const` so the compiler enforces "one place to register a flag" —
@@ -670,6 +673,17 @@ pub const REGISTRY: &[FeatureFlagSpec] = &[
         description: "Run `investigation_routing` as an A/B experiment on half of PR families, chosen by a stable hash of the PR family and the experiment key. A work item and all of its revisions, reviews and guides share one arm. On: half of families are treated and the rest are control. Off: every family is treated. Has no effect while `investigation_routing` is off. DEFAULT ON, so switching `investigation_routing` on starts the split; turn this off to treat every family.",
         category: EXPERIMENT_FLAG_CATEGORY,
         default_enabled: true,
+        capability_id: None,
+    },
+    FeatureFlagSpec {
+        name: COORDINATOR_NATIVE_CHAT_FLAG,
+        description: "Run the coordinator session on the ACP chat backend (`boss-agent-host` + Claude ACP adapter) \
+             instead of an interactive terminal pane on the next coordinator start or reset (does not kill a running \
+             coordinator). DEFAULT OFF — not usable outside isolated engines until the native chat panel can send \
+             messages and answer permission requests. Disable and reset the coordinator to return to the terminal \
+             backend.",
+        category: "coordinator",
+        default_enabled: false,
         capability_id: None,
     },
 ];
@@ -1454,5 +1468,25 @@ mod tests {
         assert!(reg.is_present("example_capability"));
         // A different one is still absent.
         assert!(!reg.is_present("other_cap"));
+    }
+
+    #[test]
+    fn coordinator_native_chat_flag_is_registered_and_defaults_off() {
+        let spec = REGISTRY
+            .iter()
+            .find(|spec| spec.name == COORDINATOR_NATIVE_CHAT_FLAG)
+            .expect("coordinator_native_chat must be in REGISTRY");
+        assert!(!spec.default_enabled);
+        assert!(
+            spec.description.contains("isolated engines"),
+            "description must warn against enabling outside isolated engines: {}",
+            spec.description
+        );
+        let tmp = TempDir::new().unwrap();
+        let store = make_store(&tmp);
+        store.load().unwrap();
+        assert!(!store.is_enabled(COORDINATOR_NATIVE_CHAT_FLAG));
+        store.set(COORDINATOR_NATIVE_CHAT_FLAG, true).unwrap();
+        assert!(store.is_enabled(COORDINATOR_NATIVE_CHAT_FLAG));
     }
 }

@@ -1251,6 +1251,7 @@ dependencies = [
  "boss-engine-codex-rollout-retention",
  "boss-engine-comment-classifier",
  "boss-engine-completion",
+ "boss-engine-coordinator-chat",
  "boss-engine-day-rotated-log",
  "boss-engine-design-docs",
  "boss-engine-dispatch",
