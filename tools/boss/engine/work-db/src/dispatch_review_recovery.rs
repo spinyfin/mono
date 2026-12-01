@@ -30,8 +30,8 @@ pub(super) fn restore_review_in(conn: &Connection, id: &str, actor: &str) -> Res
 
 /// Clear the failure stamp without touching status (an active owner whose
 /// guide failed keeps running).
-fn clear_dispatch_failed_stamp(conn: &Connection, id: &str) -> Result<()> {
-    crate::task_status_audit::execute(
+fn clear_dispatch_failed_stamp(conn: &Connection, id: &str) -> Result<bool> {
+    let updated = crate::task_status_audit::execute(
         conn,
         "clear_dispatch_failed_stamp",
         "engine",
@@ -44,11 +44,20 @@ fn clear_dispatch_failed_stamp(conn: &Connection, id: &str) -> Result<()> {
         id,
         super::review_batches::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
     )?;
-    Ok(())
+    Ok(updated > 0)
 }
 
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// Drop a leftover `dispatch_failed_*` stamp without changing status.
+    /// Used when the recovery sweep cannot re-enable the owner (it is
+    /// `in_review` or `blocked`) and leaving the stamp would keep blocking
+    /// review admission.
+    pub fn clear_dispatch_failed_stamp(&self, work_item_id: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        clear_dispatch_failed_stamp(&conn, work_item_id)
+    }
+
     /// Prefer outstanding review obligations over unrelated newer executions.
     pub fn dispatch_failure_requires_review_recovery(&self, id: &str) -> Result<bool> {
         if !self.primary_pr_awaits_review(id)? {

@@ -1750,6 +1750,51 @@ pub(crate) fn request_execution_in_tx_with_pr_checker<F: FnOnce(&str) -> bool>(
     Ok(execution)
 }
 
+/// Clear `blocked: ci_failure` / `ci_failure_exhausted` so a retry can
+/// leave Blocked. Shared by the failed-start re-queue and the stale
+/// ci_remediation retry so both paths match the bossctl `work start`
+/// contract. A no-op when the owner is not blocked on CI.
+fn clear_ci_failure_block_on_start(conn: &Connection, work_item_id: &str, actor: &str) -> Result<()> {
+    let now = now_string();
+    let rows_cleared = crate::task_status_audit::execute(
+        conn,
+        "explicit_start_ci_failure_clear",
+        actor,
+        "UPDATE tasks
+     SET status             = 'todo',
+         blocked_reason     = NULL,
+         blocked_attempt_id = NULL,
+         last_status_actor  = ?3,
+         updated_at         = ?2
+     WHERE id               = ?1
+       AND deleted_at       IS NULL
+       AND status           = 'blocked'
+       AND blocked_reason   IN ('ci_failure', 'ci_failure_exhausted')",
+        params![work_item_id, now, actor],
+    )?;
+    if rows_cleared > 0 {
+        // Clear matching task_blocked_signals rows and insert a
+        // ci_failure_suppression so the CI watch does not
+        // immediately re-flip the task before the worker pushes
+        // a fix. Mirrors what update_work_item_as_actor does when
+        // a human drags the card out of the Blocked column.
+        conn.execute(
+            "UPDATE task_blocked_signals
+         SET cleared_at = ?2
+         WHERE work_item_id = ?1
+           AND reason IN ('ci_failure', 'ci_failure_exhausted')
+           AND cleared_at IS NULL",
+            params![work_item_id, now],
+        )?;
+        record_ci_failure_suppression_in_tx(conn, work_item_id, &now)?;
+        tracing::info!(
+            work_item_id = %work_item_id,
+            "RequestExecution: cleared ci_failure block for bossctl retry path",
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
     pending: &mut PendingEvents,
     conn: &Connection,
@@ -2125,10 +2170,26 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
             && e.pre_start_failure_count > 0
             && e.started_at.is_none()
     }) {
-        super::dispatch::requeue_ci_remediation_in_place(conn, existing, preferred_workspace_id.clone(), true)?;
+        if !defer_start_effects {
+            clear_ci_failure_block_on_start(conn, &work_item_id, actor)?;
+        }
+        // Sweep recovery and explicit/board retries get a fresh pre-start
+        // budget. Other automatic callers keep the existing count so an
+        // unstamped owner cannot reset the counter on every request.
+        let reset_start_failure = force
+            || explicit_start
+            || defer_start_effects
+            || audit_basis.as_deref() == Some("dispatch_failure_recovery");
+        super::dispatch::requeue_ci_remediation_in_place(
+            conn,
+            existing,
+            preferred_workspace_id.clone(),
+            reset_start_failure,
+        )?;
         tracing::info!(
             work_item_id = %work_item_id,
             execution_id = %existing.id,
+            reset_start_failure,
             decision = "requeue_failed_start_ci_remediation",
             "RequestExecution: re-queued ci_remediation that failed before starting",
         );
@@ -2246,43 +2307,7 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
                 // (the UI set it before firing RequestExecution), so the
                 // WHERE guard is a no-op.
                 if !defer_start_effects {
-                    let now = now_string();
-                    let rows_cleared = crate::task_status_audit::execute(
-                        conn,
-                        "explicit_start_ci_failure_clear",
-                        actor,
-                        "UPDATE tasks
-                     SET status             = 'todo',
-                         blocked_reason     = NULL,
-                         blocked_attempt_id = NULL,
-                         last_status_actor  = ?3,
-                         updated_at         = ?2
-                     WHERE id               = ?1
-                       AND deleted_at       IS NULL
-                       AND status           = 'blocked'
-                       AND blocked_reason   IN ('ci_failure', 'ci_failure_exhausted')",
-                        params![work_item_id, now, actor],
-                    )?;
-                    if rows_cleared > 0 {
-                        // Clear matching task_blocked_signals rows and insert a
-                        // ci_failure_suppression so the CI watch does not
-                        // immediately re-flip the task before the worker pushes
-                        // a fix. Mirrors what update_work_item_as_actor does when
-                        // a human drags the card out of the Blocked column.
-                        conn.execute(
-                            "UPDATE task_blocked_signals
-                         SET cleared_at = ?2
-                         WHERE work_item_id = ?1
-                           AND reason IN ('ci_failure', 'ci_failure_exhausted')
-                           AND cleared_at IS NULL",
-                            params![work_item_id, now],
-                        )?;
-                        record_ci_failure_suppression_in_tx(conn, &work_item_id, &now)?;
-                        tracing::info!(
-                            work_item_id = %work_item_id,
-                            "RequestExecution: cleared ci_failure block for bossctl retry path",
-                        );
-                    }
+                    clear_ci_failure_block_on_start(conn, &work_item_id, actor)?;
                 }
                 // Re-queue: move the stale cube_workspace_id into
                 // preferred_workspace_id so the dispatcher can attempt to

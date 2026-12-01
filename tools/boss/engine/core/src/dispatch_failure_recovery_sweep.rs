@@ -281,6 +281,8 @@ pub async fn run_one_pass_with_pr_checker(
                         ) {
                             tracing::warn!(?err, "could not file review recovery attention");
                     }
+                } else {
+                    release_stranded_non_review_stamp(work_db, &work_item_id);
                 }
                 continue;
             }
@@ -321,6 +323,38 @@ pub async fn run_one_pass_with_pr_checker(
     }
 
     outcome
+}
+
+/// Re-enable only matches todo/active. A stamp left on in_review or blocked
+/// (from an earlier todo/active failure, or from older behaviour) therefore
+/// returns `Ok(None)` and would otherwise loop every pass, blocking review
+/// admission. Clear that leftover stamp; a remaining never-started failure
+/// stays on the execution for an explicit retry.
+fn release_stranded_non_review_stamp(work_db: &WorkDb, work_item_id: &str) {
+    let owner = match work_db.get_work_item(work_item_id) {
+        Ok(boss_protocol::WorkItem::Task(task) | boss_protocol::WorkItem::Chore(task)) => task,
+        _ => return,
+    };
+    if !matches!(
+        owner.status,
+        boss_protocol::TaskStatus::InReview | boss_protocol::TaskStatus::Blocked
+    ) || owner.dispatch_failed_reason.is_none()
+    {
+        return;
+    }
+    match work_db.clear_dispatch_failed_stamp(work_item_id) {
+        Ok(true) => tracing::info!(
+            work_item_id = %work_item_id,
+            status = %owner.status,
+            "dispatch-failure recovery sweep: cleared leftover stamp on an owner re-enable cannot recover",
+        ),
+        Ok(false) => {}
+        Err(err) => tracing::warn!(
+            work_item_id = %work_item_id,
+            ?err,
+            "dispatch-failure recovery sweep: failed to clear leftover non-review stamp",
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -1414,5 +1448,77 @@ mod tests {
                 assert_eq!(db.get_execution(&ci.id).unwrap().status, ExecutionStatus::Failed);
             }
         }
+    }
+
+    /// A stamp applied while todo/active and later moved to in_review cannot
+    /// be recovered by re-enable. The leftover stamp must be cleared so it
+    /// does not block review admission on every later pass.
+    #[tokio::test]
+    async fn stamped_in_review_owner_with_failed_ci_clears_leftover_stamp() {
+        let (_dir, db) = open_db();
+        let chore = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(create_product(&db))
+                    .name("stamped then reviewed")
+                    .build(),
+            )
+            .unwrap();
+        db.update_work_item(
+            &chore.id,
+            WorkItemPatch {
+                pr_url: Some("https://github.com/test/repo/pull/88".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ci = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(chore.id.clone())
+                    .kind(ExecutionKind::CiRemediation)
+                    .status(ExecutionStatus::Ready)
+                    .build(),
+            )
+            .unwrap();
+        db.claim_execution_for_dispatch(&ci.id).unwrap();
+        let (_, _, outcome) = db
+            .record_pre_start_failure(&ci.id, "worker-1", None, "no eligible host", &[])
+            .unwrap();
+        assert!(matches!(outcome, PreStartFailureOutcome::PermanentFail));
+        assert!(
+            db.bounce_dispatch_failed_to_backlog_for_kind(
+                &chore.id,
+                "no_eligible_host",
+                "down",
+                Some(ExecutionKind::CiRemediation),
+            )
+            .unwrap()
+        );
+        assert!(get_task(&db, &chore.id).dispatch_failed_reason.is_some());
+        db.update_work_item(
+            &chore.id,
+            WorkItemPatch {
+                status: Some("in_review".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        make_failure_old(&db, &chore.id, DISPATCH_FAILURE_RECOVERY_MIN_AGE_SECS + 60);
+
+        let db = Arc::new(db);
+        let coordinator = make_coordinator(db.clone(), 1);
+        let sink = Arc::new(RecordingDispatchEventSink::new());
+        let outcome = run_one_pass(db.as_ref(), coordinator, sink.as_ref()).await;
+
+        assert_eq!(outcome.redispatched, 0);
+        assert!(get_task(&db, &chore.id).dispatch_failed_reason.is_none());
+        assert_eq!(get_task(&db, &chore.id).status, TaskStatus::InReview);
+        assert_eq!(db.get_execution(&ci.id).unwrap().status, ExecutionStatus::Failed);
+        assert!(
+            !db.list_dispatch_failed_recovery_candidates(0)
+                .unwrap()
+                .contains(&chore.id)
+        );
     }
 }
