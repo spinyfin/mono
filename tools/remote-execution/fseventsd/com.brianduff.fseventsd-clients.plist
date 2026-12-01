@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  ROOT ONLY. launchd daemon for fseventsd_clients.py, which lists the
+  processes with Mach connections to fseventsd (the holders of event
+  streams). Install as /Library/LaunchDaemons/com.brianduff.fseventsd-clients.plist,
+  owned by root; the runbook (../README.md, "fseventsd monitoring") has the
+  sudo commands. Nothing else in this directory needs root.
+
+  The program is installed root-owned under /usr/local/libexec, not run from
+  a user's home, so that no unprivileged user can change what root runs.
+-->
+<dict>
+  <key>Label</key>
+  <string>com.brianduff.fseventsd-clients</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>/usr/local/libexec/fseventsd-monitor/fseventsd_clients.py</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartInterval</key>
+  <integer>300</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>/private/var/log/fseventsd-clients.log</string>
+  <key>StandardErrorPath</key>
+  <string>/private/var/log/fseventsd-clients.log</string>
+</dict>
+</plist>
