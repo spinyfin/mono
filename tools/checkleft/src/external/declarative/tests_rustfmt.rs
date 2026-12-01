@@ -120,8 +120,15 @@ fn rustfmt_linelist_unformatted_file_produces_finding() {
         f.message
     );
     assert!(
-        f.remediations.iter().any(|r| r.contains("cargo fmt")),
-        "remediation should mention cargo fmt; got: {:?}",
+        f.remediations
+            .iter()
+            .any(|r| r.contains("checkleft fix") && r.contains("rustfmt")),
+        "remediation should mention checkleft fix and rustfmt; got: {:?}",
+        f.remediations
+    );
+    assert!(
+        !f.remediations.iter().any(|r| r.contains("cargo fmt")),
+        "remediation must not suggest cargo fmt; got: {:?}",
         f.remediations
     );
 }
