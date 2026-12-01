@@ -1116,7 +1116,9 @@ fn expired_live_holder_is_quarantined_without_signals_or_reset() {
         }
     }
     let (tempdir, database_path) = with_database_path();
-    let (_, root) = seed_pool(&tempdir, &database_path, 1, None);
+    let source = super::support::mono_source_path(&tempdir.path().join("workspaces"));
+    std::fs::create_dir_all(source.join(".jj")).unwrap();
+    let (_, root) = seed_pool(&tempdir, &database_path, 1, Some(source));
     let old = root.join("mono-agent-001");
     let first_runner = lease_runner_for(&old, "abc1234");
     let first = run_with_dependencies(
@@ -1174,6 +1176,128 @@ fn expired_live_holder_is_quarantined_without_signals_or_reset() {
         .unwrap();
     assert_eq!(quarantine["processes"]["survivors"][0]["pid"], holder.0.id());
     assert!(quarantine["processes"]["killed"].as_array().unwrap().is_empty());
+
+    // A later lease must leave the occupied
+    // quarantined row alone: no jj command runs in it (the scripted runner
+    // only expects the fresh workspace's commands), its quarantine is not
+    // cleared, and its unhealthy_since clock does not restart.
+    let since_before = old_record[0].unhealthy_since_epoch_s;
+    let _ample = crate::app::disk::testing::with_reading(AMPLE_TEST_VOLUME);
+    let third = root.join("mono-agent-003");
+    let staging = root.join(".incoming-mono-agent-003");
+    let third_runner = FakeRunner::new(vec![
+        ExpectedCommand::workspace_add_mono(&root, &staging),
+        ExpectedCommand::ok(third.clone(), "jj", &["git", "fetch"], ""),
+        ExpectedCommand::ok(
+            third.clone(),
+            "jj",
+            &["git", "remote", "list"],
+            "origin\tgit@github.com:spinyfin/mono.git\n",
+        ),
+        ExpectedCommand::ok(
+            third.clone(),
+            "jj",
+            &["bookmark", "set", "main", "-r", "main@origin", "--allow-backwards"],
+            "",
+        ),
+        ExpectedCommand::ok(third.clone(), "jj", &["new", "main@origin"], ""),
+        ExpectedCommand::ok(
+            third.clone(),
+            "jj",
+            &["log", "--no-graph", "-r", "@", "-T", "commit_id.short()"],
+            "9999999",
+        ),
+    ]);
+    let latest = run_with_dependencies(
+        Cli::parse_from(["cube", "workspace", "lease", "mono", "--task", "holder-regression"]),
+        Some(&database_path),
+        &third_runner,
+    )
+    .unwrap();
+    third_runner.assert_exhausted();
+    assert_eq!(latest.payload["workspace"]["workspace_id"], "mono-agent-003");
+    let store = Store::open_at(&database_path).unwrap();
+    let old_after = store
+        .list_workspaces_filtered(&WorkspaceListFilter {
+            repo: Some("mono"),
+            workspace_id: Some("mono-agent-001"),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(old_after[0].health_status, Some(WorkspaceHealth::Quarantined));
+    assert_eq!(old_after[0].unhealthy_since_epoch_s, since_before);
+    let quarantines = audit_events(&tempdir)
+        .iter()
+        .filter(|e| e["event"] == "workspace.processes_quarantined")
+        .count();
+    assert_eq!(quarantines, 1, "an already-quarantined row is not re-audited");
+    assert!(
+        !audit_events(&tempdir)
+            .iter()
+            .any(|e| e["event"] == "workspace.quarantine_cleared"),
+        "quarantine must not be cleared under a live holder",
+    );
+}
+
+#[test]
+fn lease_does_not_quarantine_a_row_reserved_for_retention_cleanup() {
+    use super::support::lease_runner_for;
+    use crate::app::dispatch::run_with_dependencies;
+    use crate::cli::Cli;
+    use crate::metadata::WorkspaceHealth;
+    use crate::store::WorkspaceListFilter;
+    use clap::Parser;
+
+    struct Holder(std::process::Child);
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let (tempdir, database_path) = with_database_path();
+    let (_, root) = seed_pool(&tempdir, &database_path, 1, None);
+    let reserved = root.join("mono-agent-001");
+    {
+        let store = Store::open_at(&database_path).unwrap();
+        store
+            .update_workspace_health("mono", "mono-agent-001", WorkspaceHealth::Dirty)
+            .unwrap();
+        assert!(store.begin_retention_cleanup("mono", "mono-agent-001", 1_000).unwrap());
+    }
+    // Stands in for the jj/sh subprocess cube itself runs in a reserved row.
+    let _own_subprocess = Holder(
+        std::process::Command::new("sleep")
+            .arg("300")
+            .current_dir(&reserved)
+            .spawn()
+            .unwrap(),
+    );
+    let other = root.join("mono-agent-002");
+    std::fs::create_dir_all(other.join(".jj")).unwrap();
+    let runner = lease_runner_for(&other, "def5678");
+    let leased = run_with_dependencies(
+        Cli::parse_from(["cube", "workspace", "lease", "mono", "--task", "reserved-row"]),
+        Some(&database_path),
+        &runner,
+    )
+    .unwrap();
+    runner.assert_exhausted();
+    assert_eq!(leased.payload["workspace"]["workspace_id"], "mono-agent-002");
+    let store = Store::open_at(&database_path).unwrap();
+    let row = store
+        .list_workspaces_filtered(&WorkspaceListFilter {
+            repo: Some("mono"),
+            workspace_id: Some("mono-agent-001"),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(row[0].health_status, Some(WorkspaceHealth::Dirty));
+    assert!(
+        !audit_events(&tempdir)
+            .iter()
+            .any(|e| e["event"] == "workspace.processes_quarantined"),
+    );
 }
 
 #[test]

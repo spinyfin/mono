@@ -24,7 +24,7 @@ use crate::app::errors::{
     CubeError, JJ_NO_REMOTE_BOOKMARK_SIGNATURE, JJ_REVISION_DOESNT_EXIST_SIGNATURE, Result, RunResult,
 };
 use crate::app::jj::network_cmd_timeout;
-use crate::app::process_guard::{SweepPhase, ensure_no_live_processes, sweep_is_noteworthy, sweep_json};
+use crate::app::process_guard::{audit_sweep, ensure_no_live_processes, sweep_json};
 use crate::app::store_gc::store_gc_lock_path;
 use crate::app::util::repo_lock_path;
 
@@ -347,17 +347,7 @@ pub(super) fn purge_workspace_trees(
         };
         let removal_allowed = verification.is_ok();
         let sweep = verification.unwrap_or_else(|refusal| refusal.report);
-        if sweep_is_noteworthy(&sweep, SweepPhase::Remove) {
-            audit!(
-                database_path,
-                "workspace.processes_reaped",
-                repo = repo,
-                workspace_id = workspace_id,
-                phase = "remove",
-                refused = !removal_allowed,
-                processes = sweep_json(&sweep),
-            );
-        }
+        audit_sweep(database_path, repo, &workspace_id, "remove", &sweep);
         if !removal_allowed {
             let reason = sweep.verification_error();
             let detail = reason.clone().unwrap_or_else(|| sweep.survivor_summary());

@@ -5,11 +5,11 @@ use super::support::{
 use clap::Parser;
 use tempfile::TempDir;
 
+use crate::app::dispatch::run_with_dependencies;
+use crate::app::errors::CubeError;
 use crate::cli::Cli;
 use crate::metadata::WorkspaceState;
-use crate::store::{Store, WorkspaceListFilter};
-
-use crate::app::dispatch::run_with_dependencies;
+use crate::store::{CleanupResult, CleanupStatus, Store, WorkspaceListFilter};
 
 /// Regression for the 2026-07-16 "dirty-reclaim guard hard-fails the
 /// lease call, then the next lease destroys the 'protected' work
@@ -471,6 +471,136 @@ fn force_release_clears_quarantine_on_free_workspace() {
     assert_eq!(row.state, crate::metadata::WorkspaceState::Free);
     assert_eq!(row.health_status, None);
     assert_eq!(row.last_release_reason.as_deref(), Some("quarantine-cleared"));
+}
+
+fn seed_free_quarantined_workspace(
+    workspace_root: &std::path::Path,
+    database_path: &std::path::Path,
+    workspace_path: &std::path::Path,
+) -> Store {
+    seed_mono_repo(workspace_root, database_path);
+    let mut store = Store::open_at(database_path).unwrap();
+    store
+        .sync_workspaces(
+            "mono",
+            &[crate::metadata::WorkspaceCandidate {
+                workspace_id: "mono-agent-001".to_string(),
+                workspace_path: workspace_path.to_path_buf(),
+            }],
+        )
+        .unwrap();
+    store
+        .update_workspace_health("mono", "mono-agent-001", crate::metadata::WorkspaceHealth::Quarantined)
+        .unwrap();
+    store
+}
+
+fn quarantined_row(store: &Store) -> crate::metadata::WorkspaceRecord {
+    store
+        .list_workspaces_filtered(&WorkspaceListFilter {
+            workspace_id: Some("mono-agent-001"),
+            ..Default::default()
+        })
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("row present")
+}
+
+/// Force-release must read the cleanup mark after `clear_workspace_quarantine`
+/// returns false: a quarantined row reserved via `begin_retention_cleanup`
+/// stays quarantined, keeps the running mark, and gets the in-progress message.
+#[test]
+fn force_release_refuses_quarantined_workspace_with_running_retention_cleanup() {
+    let (tempdir, database_path) = with_database_path();
+    let workspace_root = tempdir.path().join("workspaces");
+    let workspace_path = workspace_root.join("mono-agent-001");
+    std::fs::create_dir_all(workspace_path.join(".jj")).expect("workspace dir");
+
+    {
+        let store = seed_free_quarantined_workspace(&workspace_root, &database_path, &workspace_path);
+        assert!(store.begin_retention_cleanup("mono", "mono-agent-001", 1_000).unwrap());
+    }
+
+    let error = run_with_dependencies(
+        Cli::parse_from(["cube", "workspace", "force-release", "mono-agent-001"]),
+        Some(&database_path),
+        &FakeRunner::default(),
+    )
+    .expect_err("force-release must refuse while retention cleanup is running");
+    match error {
+        CubeError::InvalidArgument(message) => {
+            assert!(
+                message.contains("in progress") && message.contains("once it finishes"),
+                "{message}"
+            );
+        }
+        other => panic!("expected InvalidArgument, got {other:?}"),
+    }
+
+    let store = Store::open_at(&database_path).unwrap();
+    let row = quarantined_row(&store);
+    assert_eq!(row.state, WorkspaceState::Free);
+    assert_eq!(row.health_status, Some(crate::metadata::WorkspaceHealth::Quarantined));
+    assert_eq!(
+        store.get_workspace_cleanup_status("mono", "mono-agent-001").unwrap(),
+        Some(CleanupStatus::Running)
+    );
+    assert!(
+        !audit_events(&tempdir)
+            .iter()
+            .any(|event| event["event"] == "workspace.quarantine_cleared"),
+        "running cleanup must not emit quarantine_cleared"
+    );
+}
+
+/// A failed cleanup mark is no longer running: force-release must say so, leave
+/// quarantine and the failed mark in place, and not emit `quarantine_cleared`.
+#[test]
+fn force_release_refuses_quarantined_workspace_with_failed_cleanup() {
+    let (tempdir, database_path) = with_database_path();
+    let workspace_root = tempdir.path().join("workspaces");
+    let workspace_path = workspace_root.join("mono-agent-001");
+    std::fs::create_dir_all(workspace_path.join(".jj")).expect("workspace dir");
+
+    {
+        let store = seed_free_quarantined_workspace(&workspace_root, &database_path, &workspace_path);
+        assert!(store.begin_retention_cleanup("mono", "mono-agent-001", 1_000).unwrap());
+        store
+            .finish_workspace_cleanup("mono", "mono-agent-001", CleanupResult::Failed, 1_000, 1_100)
+            .unwrap();
+    }
+
+    let error = run_with_dependencies(
+        Cli::parse_from(["cube", "workspace", "force-release", "mono-agent-001"]),
+        Some(&database_path),
+        &FakeRunner::default(),
+    )
+    .expect_err("force-release must refuse a failed cleanup mark");
+    match error {
+        CubeError::InvalidArgument(message) => {
+            assert!(
+                message.contains("failed cleanup") && !message.contains("in progress"),
+                "{message}"
+            );
+        }
+        other => panic!("expected InvalidArgument, got {other:?}"),
+    }
+
+    let store = Store::open_at(&database_path).unwrap();
+    let row = quarantined_row(&store);
+    assert_eq!(row.state, WorkspaceState::Free);
+    assert_eq!(row.health_status, Some(crate::metadata::WorkspaceHealth::Quarantined));
+    assert_eq!(
+        store.get_workspace_cleanup_status("mono", "mono-agent-001").unwrap(),
+        Some(CleanupStatus::Failed)
+    );
+    assert!(
+        !audit_events(&tempdir)
+            .iter()
+            .any(|event| event["event"] == "workspace.quarantine_cleared"),
+        "failed cleanup must not emit quarantine_cleared"
+    );
 }
 
 /// The dirty guard must NOT fire on the steady-state happy path:

@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use workspace_procs::{ReapReport, Scope, WorkspaceProcessTable, reap};
 
 use crate::app::errors::{CubeError, Result};
+use crate::audit;
 
 /// How long a release or removal waits for `SIGTERM` to take effect before
 /// escalating to `SIGKILL`. Short: everything a run leaves behind is a tool
@@ -150,6 +151,24 @@ pub(super) fn ensure_no_live_processes_or(
     on_refusal: impl FnOnce(&ReapReport),
 ) -> Result<ReapReport> {
     ensure_no_live_processes(table, workspace_id, workspace_path).map_err(|refusal| {
+        on_refusal(&refusal.report);
+        refusal.error
+    })
+}
+
+/// Sweep a staged leftover whose original path has since been re-minted for a
+/// new workspace. Only the staged tree is swept: the Bazel output base derived
+/// from the original path now belongs to the new checkout, so it must not be
+/// followed or signalled.
+pub(super) fn ensure_reused_leftover_removal(
+    table: &dyn WorkspaceProcessTable,
+    workspace_id: &str,
+    staged: &Path,
+    on_refusal: impl FnOnce(&ReapReport),
+) -> Result<ReapReport> {
+    let mut scope = Scope::for_workspace(staged);
+    scope.include_bazel_output_bases = false;
+    ensure_scope(table, workspace_id, staged, &scope).map_err(|refusal| {
         on_refusal(&refusal.report);
         refusal.error
     })
@@ -298,6 +317,30 @@ pub(super) fn sweep_json(report: &ReapReport) -> Value {
             }))
             .collect::<Vec<_>>(),
     })
+}
+
+/// Audit a removal- or retention-time sweep that killed something or left a
+/// survivor; a quiet sweep is the normal case and not worth a line. `refused`
+/// is always derived from the sweep so every phase reports it identically.
+pub(super) fn audit_sweep(
+    database_path: Option<&Path>,
+    repo: &str,
+    workspace_id: &str,
+    phase: &str,
+    sweep: &ReapReport,
+) {
+    if !sweep_is_noteworthy(sweep, SweepPhase::Remove) {
+        return;
+    }
+    audit!(
+        database_path,
+        "workspace.processes_reaped",
+        repo = repo,
+        workspace_id = workspace_id,
+        phase = phase,
+        refused = !sweep.is_clean(),
+        processes = sweep_json(sweep),
+    );
 }
 
 #[cfg(test)]
@@ -543,6 +586,41 @@ mod verification_tests {
         assert!(report.error.is_some());
         assert!(sweep_is_noteworthy(&report, SweepPhase::Remove));
         assert_eq!(sweep_json(&report)["error"], "process list unavailable");
+    }
+    #[test]
+    fn reused_leftover_sweep_ignores_the_reused_workspaces_bazel_output_base() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let staged = root.join(".removing-ws");
+        let base = root.join("cache/base");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::os::unix::fs::symlink(base.join("execroot/_main/bazel-out"), staged.join("bazel-out")).unwrap();
+        let original = root.join("ws");
+        let table = StaticProcessTable::new(
+            vec![
+                fake_process(40, 1, "output-base-occupant", base.join("sandbox").to_str()),
+                fake_process(50, 1, "new-holder", original.to_str()),
+                fake_process(70, 1, "staged-holder", staged.to_str()),
+            ],
+            900,
+        );
+        let report = ensure_reused_leftover_removal(&table, "ws", &staged, |_| {}).unwrap();
+        assert_eq!(report.killed_pids(), vec![70]);
+        assert!(table.is_alive(40), "the reused workspace owns the output base now");
+        assert!(table.is_alive(50));
+
+        // Control: the non-reused staged removal still follows the output base.
+        let table = StaticProcessTable::new(
+            vec![fake_process(
+                40,
+                1,
+                "output-base-occupant",
+                base.join("sandbox").to_str(),
+            )],
+            900,
+        );
+        let report = ensure_staged_removal(&table, "ws", &staged, &original, |_| {}).unwrap();
+        assert_eq!(report.killed_pids(), vec![40]);
     }
     #[test]
     fn spared_server_is_noteworthy_on_removal() {

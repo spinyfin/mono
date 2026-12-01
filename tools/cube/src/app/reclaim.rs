@@ -82,8 +82,7 @@ use crate::app::errors::Result;
 use crate::app::health::probe_workspace_reuse;
 use crate::app::jj::{self, budgeted_timeout, cleanup_workspace_logs, workspace_path_exists};
 use crate::app::process_guard::{
-    SweepPhase, ensure_no_live_processes_or, ensure_staged_removal, inspect_workspace_processes, sweep_is_noteworthy,
-    sweep_json,
+    audit_sweep, ensure_reused_leftover_removal, ensure_staged_removal, inspect_workspace_processes,
 };
 use crate::app::util::repo_lock_path;
 use workspace_procs::WorkspaceProcessTable;
@@ -744,11 +743,24 @@ fn reap_removal_leftover(
     if staged_path.exists() {
         if record.workspace_path.exists() {
             // The id was reused: only the old staging tree belongs to this
-            // leftover. Its original Bazel identity now belongs to the new row.
-            let sweep = ensure_no_live_processes_or(process_table, &record.workspace_id, &staged_path, |refused| {
-                audit_processes_reaped(database_path, record, "remove-leftover", refused);
+            // leftover. Its original Bazel identity now belongs to the new row, so the
+            // sweep does not follow the staged tree's bazel-out symlink.
+            let sweep = ensure_reused_leftover_removal(process_table, &record.workspace_id, &staged_path, |refused| {
+                audit_sweep(
+                    database_path,
+                    &record.repo,
+                    &record.workspace_id,
+                    "remove-leftover",
+                    refused,
+                );
             })?;
-            audit_processes_reaped(database_path, record, "remove-leftover", &sweep);
+            audit_sweep(
+                database_path,
+                &record.repo,
+                &record.workspace_id,
+                "remove-leftover",
+                &sweep,
+            );
             fs::remove_dir_all(&staged_path).map_err(|source| crate::app::errors::CubeError::WorkspaceDirRemove {
                 path: staged_path.clone(),
                 source,
@@ -777,21 +789,10 @@ fn reap_staged_leftover(
     staged: &Path,
     cache: &BazelUserRootCache<'_>,
 ) -> Result<()> {
-    let audit_sweep = |sweep: &workspace_procs::ReapReport| {
-        if sweep_is_noteworthy(sweep, SweepPhase::Remove) {
-            audit!(
-                database_path,
-                "workspace.processes_reaped",
-                repo = repo.repo,
-                workspace_id = id,
-                phase = "remove-leftover",
-                refused = !sweep.is_clean(),
-                processes = sweep_json(sweep)
-            );
-        }
-    };
-    let sweep = ensure_staged_removal(table, id, staged, original, audit_sweep)?;
-    audit_sweep(&sweep);
+    let audit_leftover =
+        |sweep: &workspace_procs::ReapReport| audit_sweep(database_path, &repo.repo, id, "remove-leftover", sweep);
+    let sweep = ensure_staged_removal(table, id, staged, original, audit_leftover)?;
+    audit_leftover(&sweep);
     if let CleanupOutcome::Failed(error) = cleanup_output_base_for_workspace(cache, original) {
         return Err(crate::app::errors::CubeError::InvalidArgument(format!(
             "output-base cleanup for {id} failed: {error}"
@@ -854,28 +855,6 @@ fn stage_prepared_workspace(
     Ok(staged_path)
 }
 
-/// Audit a removal-time process sweep that killed something or left a
-/// survivor; a quiet sweep is the normal case and not worth a line.
-fn audit_processes_reaped(
-    database_path: Option<&Path>,
-    record: &WorkspaceRecord,
-    phase: &str,
-    sweep: &workspace_procs::ReapReport,
-) {
-    if !sweep_is_noteworthy(sweep, SweepPhase::Remove) {
-        return;
-    }
-    audit!(
-        database_path,
-        "workspace.processes_reaped",
-        repo = record.repo,
-        workspace_id = record.workspace_id,
-        phase = phase,
-        refused = !sweep.is_clean(),
-        processes = sweep_json(sweep),
-    );
-}
-
 /// Unlink a workspace already staged out of circulation by
 /// [`stage_prepared_workspace`], and clear up everything else it left
 /// behind.
@@ -903,10 +882,22 @@ fn remove_workspace_from_disk(
         staged_path,
         &record.workspace_path,
         |refused| {
-            audit_processes_reaped(database_path, record, "remove-staged", refused);
+            audit_sweep(
+                database_path,
+                &record.repo,
+                &record.workspace_id,
+                "remove-staged",
+                refused,
+            );
         },
     )?;
-    audit_processes_reaped(database_path, record, "remove-staged", &sweep);
+    audit_sweep(
+        database_path,
+        &record.repo,
+        &record.workspace_id,
+        "remove-staged",
+        &sweep,
+    );
     let before = DiskSpace::probe(&repo_record.workspace_root).ok();
     fs::remove_dir_all(staged_path).map_err(|source| crate::app::errors::CubeError::WorkspaceDirRemove {
         path: staged_path.to_path_buf(),
