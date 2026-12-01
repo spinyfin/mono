@@ -20,8 +20,8 @@ rust_library(
     visibility = ["//tools/checkleft/preinstalled-bundle:__pkg__"],
     deps = [
         "//tools/checkleft/sdk:checkleft_check_sdk",
-        "@@rules_rust++crate+mono_crates__serde_json-1.0.154//:serde_json",
-        "@@rules_rust++crate+mono_crates__syn-2.0.117//:syn",
+        "@mono_crates//:serde_json-1.0.154",
+        "@mono_crates//:syn-2.0.117",
     ] + all_crate_deps(normal = True),
 )
 
@@ -39,9 +39,9 @@ rust_test(
     ),
     deps = [
         "//tools/checkleft/sdk:checkleft_check_sdk",
-        "@@rules_rust++crate+mono_crates__serde_json-1.0.154//:serde_json",
-        "@@rules_rust++crate+mono_crates__syn-2.0.117//:syn",
-        "@@rules_rust++crate+mono_crates__tempfile-3.27.0//:tempfile",
+        "@mono_crates//:serde_json-1.0.154",
+        "@mono_crates//:syn-2.0.117",
+        "@mono_crates//:tempfile-3.27.0",
     ] + all_crate_deps(
         normal = True,
         normal_dev = True,

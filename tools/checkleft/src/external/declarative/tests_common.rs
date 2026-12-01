@@ -81,7 +81,10 @@ pub(super) fn declarative_lint_findings(stdout: &[u8], input_file: &str) -> Vec<
 }
 
 pub(super) fn workspace_root() -> std::path::PathBuf {
-    let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    // Read at run time. `env!("CARGO_MANIFEST_DIR")` would bake the absolute
+    // path of the compile action's working directory into the test binary.
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set when a test runs");
+    let mut dir = std::path::PathBuf::from(manifest_dir);
     loop {
         if dir.join("MODULE.bazel").exists() {
             return dir;

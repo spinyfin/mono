@@ -31,7 +31,7 @@ rust_test(
     ),
     deps = [
         "//tools/checkleft/sdk:checkleft_check_sdk",
-        "@@rules_rust++crate+mono_crates__tempfile-3.27.0//:tempfile",
+        "@mono_crates//:tempfile-3.27.0",
     ] + all_crate_deps(
         normal = True,
         normal_dev = True,

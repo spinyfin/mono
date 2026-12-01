@@ -1,0 +1,2 @@
+# EXPERIMENT (not for merging): see repo.bzl. This package only holds the
+# repository rule that MODULE.bazel loads; it declares no targets.
