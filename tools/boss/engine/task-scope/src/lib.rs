@@ -7,9 +7,12 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::panic::Location;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use tokio::sync::Notify;
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
@@ -18,15 +21,27 @@ tokio::task_local! {
     static CURRENT: Arc<Shared>;
 }
 
+/// How long scope shutdown waits for tasks to drain before giving up. Tasks
+/// stuck in synchronous work cannot be aborted, and an unbounded wait here
+/// would run ahead of (and defeat) the engine's bounded runtime shutdown.
+pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct Entry {
+    abort: Option<AbortHandle>,
+    spawned_at: &'static Location<'static>,
+}
+
 #[derive(Default)]
 struct State {
-    closed: bool,
     next_id: u64,
-    tasks: HashMap<u64, Option<AbortHandle>>,
+    tasks: HashMap<u64, Entry>,
 }
 
 #[derive(Default)]
 struct Shared {
+    /// Flips once per engine lifetime; kept outside the registry mutex so the
+    /// per-poll check in `Tracked` does not contend on it.
+    closed: AtomicBool,
     state: Mutex<State>,
     changed: Notify,
 }
@@ -34,9 +49,9 @@ struct Shared {
 impl Shared {
     fn cancel(&self) {
         let tasks: Vec<_> = {
-            let mut state = self.state.lock().unwrap();
-            state.closed = true;
-            state.tasks.values().filter_map(Clone::clone).collect()
+            let state = self.state.lock().unwrap();
+            self.closed.store(true, Ordering::Release);
+            state.tasks.values().filter_map(|entry| entry.abort.clone()).collect()
         };
         // Tokio can drop a cancelled task synchronously during runtime teardown.
         // Never hold the registry lock while running task destructors.
@@ -51,15 +66,37 @@ impl Shared {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if self.state.lock().unwrap().closed {
+            if self.closed.load(Ordering::Acquire) {
                 return;
             }
             changed.await;
         }
     }
 
-    async fn shutdown(&self) {
+    /// Cancel everything and wait for tasks to drain, up to `timeout`. On
+    /// expiry the stragglers are logged and left to the runtime's own bounded
+    /// teardown.
+    async fn shutdown(&self, timeout: Duration) {
         self.cancel();
+        if tokio::time::timeout(timeout, self.drained()).await.is_err() {
+            let stuck: Vec<String> = self
+                .state
+                .lock()
+                .unwrap()
+                .tasks
+                .values()
+                .map(|entry| entry.spawned_at.to_string())
+                .collect();
+            tracing::error!(
+                remaining = stuck.len(),
+                ?timeout,
+                spawned_at = ?stuck,
+                "engine task scope did not drain before the deadline; continuing shutdown"
+            );
+        }
+    }
+
+    async fn drained(&self) {
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -86,7 +123,7 @@ impl Drop for Owner {
 pub async fn run<F: Future>(future: F) -> F::Output {
     let owner = Owner(Arc::default());
     let output = CURRENT.scope(owner.0.clone(), future).await;
-    owner.0.shutdown().await;
+    owner.0.shutdown(DRAIN_TIMEOUT).await;
     output
 }
 
@@ -95,11 +132,12 @@ pub async fn run<F: Future>(future: F) -> F::Output {
 /// Call from the scope's owning future, never from one of its spawned tasks.
 pub async fn shutdown() {
     if let Ok(shared) = CURRENT.try_with(Arc::clone) {
-        shared.shutdown().await;
+        shared.shutdown(DRAIN_TIMEOUT).await;
     }
 }
 
 /// Tokio-compatible spawn that inherits the current engine's task ownership.
+#[track_caller]
 pub fn spawn<F>(future: F) -> JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
@@ -119,6 +157,7 @@ where
 
 /// Spawn into a caller-owned join set while retaining engine shutdown ownership.
 /// Dropping the set aborts its children; the scope also waits for their cleanup.
+#[track_caller]
 pub fn spawn_into<F>(set: &mut JoinSet<F::Output>, future: F) -> AbortHandle
 where
     F: Future + Send + 'static,
@@ -140,6 +179,7 @@ where
 /// scope. Unlike pure blocking work, these handlers can poll timers and spawn
 /// children, so they must cancel and drain before the runtime's drivers stop.
 /// Synchronous portions finish their current poll before cancellation is seen.
+#[track_caller]
 pub fn spawn_blocking_future<F>(future: F) -> JoinHandle<Option<F::Output>>
 where
     F: Future + Send + 'static,
@@ -166,6 +206,7 @@ where
     )
 }
 
+#[track_caller]
 fn register<F, H>(
     shared: Arc<Shared>,
     future: F,
@@ -176,11 +217,18 @@ fn register<F, H>(
     // Reserve before spawning so shutdown also waits for registrations in
     // flight. Spawning into a closing runtime can synchronously drop the future,
     // so both spawn and abort must happen outside the registry lock.
+    let spawned_at = Location::caller();
     let id = {
         let mut state = shared.state.lock().unwrap();
         let id = state.next_id;
         state.next_id += 1;
-        state.tasks.insert(id, None);
+        state.tasks.insert(
+            id,
+            Entry {
+                abort: None,
+                spawned_at,
+            },
+        );
         id
     };
     let task = spawn(Tracked {
@@ -194,9 +242,11 @@ fn register<F, H>(
         let mut state = shared.state.lock().unwrap();
         // A fast task may already have completed and removed its reservation.
         if let Some(entry) = state.tasks.get_mut(&id) {
-            *entry = Some(abort_handle.clone());
+            entry.abort = Some(abort_handle.clone());
         }
-        state.closed
+        // `cancel` sets `closed` while holding this lock, so either it saw the
+        // handle above or we observe `closed` here.
+        shared.closed.load(Ordering::Acquire)
     };
     if closed {
         abort_handle.abort();
@@ -216,7 +266,7 @@ impl<F: Future> Future for Tracked<F> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // A spawn racing cancellation must never start new engine work.
-        if self.suspend_when_closed && self.shared.state.lock().unwrap().closed {
+        if self.suspend_when_closed && self.shared.closed.load(Ordering::Acquire) {
             return Poll::Pending;
         }
         self.future.as_mut().unwrap().as_mut().poll(cx)
