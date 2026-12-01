@@ -1,4 +1,11 @@
 //! Shared data-directory guard, used by every driver.
+//!
+//! Threat model: prevent cooperative workers accidentally accessing Boss state
+//! (and, for Antigravity, <process home>/.gemini) via ordinary paths, placements,
+//! link-following reads, and scanned wrappers. Obfuscated/assembled paths,
+//! freshly fetched/written code, and post-check background actions are outside
+//! scope; untrusted agents would need runtime enforcement. See
+//! tools/boss/docs/designs/antigravity-driver-fourth-driver-google-gemini-cli.md#hook-adapter-fail-closed-on-anything-unrecognised.
 
 #[cfg(test)]
 #[path = "path_guard_tests.rs"]

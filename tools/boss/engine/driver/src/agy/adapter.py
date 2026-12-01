@@ -316,6 +316,12 @@ def authorized(policy, canonical, overwrite=None):
     emit(approval_for_call(policy, canonical), overwrite=overwrite)
 
 
+# Threat model: prevent cooperative workers accidentally accessing Boss state or
+# <process home>/.gemini through ordinary path spellings, placements, link reads,
+# and scanned wrappers. Obfuscated/assembled paths, freshly fetched/written code,
+# and post-check background actions are outside scope; untrusted agents would
+# need runtime enforcement. See tools/boss/docs/designs/
+# antigravity-driver-fourth-driver-google-gemini-cli.md#hook-adapter-fail-closed-on-anything-unrecognised.
 # REVIEWER_BLOCKED_FRAGMENT
 # COMMAND_TOKENIZER_FRAGMENT
 # NESTED_SHELL_BODIES_FRAGMENT
