@@ -991,6 +991,8 @@ pub(crate) fn render_rubric_section(scope: &ReviewScope) -> String {
              function/line/hunk where possible) and state **concretely what to \
              change**. Vague findings are not acceptable.\n\
              \n\
+             Antigravity command-guard deliberate-evasion bypasses are low severity and not blocking; ordinary command spellings a cooperative worker could hit accidentally remain real findings (see tools/boss/docs/designs/antigravity-driver-fourth-driver-google-gemini-cli.md#hook-adapter-fail-closed-on-anything-unrecognised).\n\
+             \n\
              Review for:\n\
              \n\
              - **Critical correctness** — logic errors, broken invariants, \

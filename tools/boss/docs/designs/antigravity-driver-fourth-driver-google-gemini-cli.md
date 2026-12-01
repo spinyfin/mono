@@ -243,6 +243,10 @@ Deny `BypassSandbox: true`; decode and check server, tool, and arguments for bot
 
 Loaded-hook error cases and missing discovery are different: validate the chain at spawn and detect later disarming, reusing Codex's chain-attestation precedent. Qualify failure behavior on the selected review-mode binary; crash/timeout/malformed-output measurements in the shared-HOME study used the skip flag. Test these cases plus unknown verdicts, wrappers, absolute paths, redirects, MCP variants, bypass requests, child calls, and stdin submission using harmless scratch fixtures.
 
+**Command-guard threat model — decided 2026-12-01.** The lexical command guard prevents accidental access by cooperative workers to `BOSS_DATA_DIR` (including `state.db`) and `<process home>/.gemini`. It is accident prevention, not containment of a worker deliberately evading the check. Expected coverage includes straightforward spellings of protected paths, common copy/move/link/archive placements, link-following reads, and wrappers whose bodies are scanned.
+
+Obfuscated or assembled paths (for example, an `awk` program joining path fragments), execution of freshly fetched or written code (for example, `git clone <url> /tmp/r` followed by `/tmp/r/run`), and actions taken after the check by background processes are outside this threat model. Runtime enforcement is not being built now. If the threat model changes, for example to running untrusted agents, the route is to run approved commands under a seatbelt profile denying `file-read*` and `file-write*` on `BOSS_DATA_DIR` and `<process home>/.gemini`, following [`tools/test-sandbox/hermetic_test_wrapper.sh`](../../../test-sandbox/hermetic_test_wrapper.sh).
+
 ### Soft-deny detection (Risk 3b)
 
 An ungranted interactive call **blocks on a dialog**, with no matching `PostToolUse` or `Stop`. Headless soft-denial exits 0 with empty stdout and a stderr notice, also **without `Stop`**. Neither is a clean turn boundary. Interactive rule/hook denial instead yields `PreToolUse`, no `PostToolUse`, and an idle `Stop` with empty error; all 62 measured denials followed that sequence (permission study, §9).
