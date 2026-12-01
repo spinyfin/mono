@@ -571,20 +571,14 @@ fn bazel_query_set(labels: &[String]) -> String {
         .join(" ")
 }
 
-/// Crate-inheriting same-package rdeps of `targets` whose rule kind matches `kinds`.
-///
-/// `#[cfg(test)]` modules are compiled only by the library's crate-inheriting
-/// `rust_test`. Other same-package tests `deps` the library and would each
-/// Clippy-compile a separate crate; expanding to them exhausts the lint budget
-/// on large packages without covering additional library test modules.
-/// Opt-in tests (`manual`, `requires-credentials`) that crate-inherit are
-/// included regardless of tags: a duplicate `crate =` compile of a library
-/// already in the lint set belongs in a `twin_test` of the default test, not
-/// in a checkleft tag exclusion.
+/// Same-package direct rdeps of `targets` whose rule kind matches `kinds`,
+/// regardless of tags (`manual` and `requires-credentials` tests are included).
+/// A test that only needs different env or data than the default test should be
+/// a `twin_test` of it, so it adds no second compile to this expansion.
 fn aspect_test_rdeps_query(kinds: &[String], targets: &[String]) -> String {
     let kinds = kinds.join("|");
     format!(
-        "attr(crate, \".+\", kind(\"{kinds}\", same_pkg_direct_rdeps(set({}))))",
+        "kind(\"{kinds}\", same_pkg_direct_rdeps(set({})))",
         bazel_query_set(targets)
     )
 }
@@ -634,7 +628,12 @@ fn run_bazel_aspect_invocation(
     //    resolves each source file to the rule(s) listing it in srcs. Files that
     //    bazel does not know (not in any package) would fail the query; tolerate
     //    partial results via --keep_going (exit 3 = partial success).
-    let query = format!("same_pkg_direct_rdeps(set({}))", bazel_query_set(files));
+    let set = files
+        .iter()
+        .map(|file| format!("'{}'", file.replace('\'', "")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let query = format!("same_pkg_direct_rdeps(set({set}))");
     let query_args = aspect_query_args(&startup_flags, query);
     let query_output = spawn(context, &bazel, &query_args, &invocation.id)?;
     if !matches!(query_output.exit_code, Some(0) | Some(3)) {
