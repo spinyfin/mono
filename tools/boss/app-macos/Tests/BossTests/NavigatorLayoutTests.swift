@@ -131,4 +131,187 @@ final class NavigatorLayoutTests: XCTestCase {
             }
         }
     }
+
+    func testBriefPreviewControllerShowsImmediateLoadingRejectsStaleRepliesAndCaches() async throws {
+        let cache = PreparedMarkdownCache(maxEntries: 8, maxTotalBytes: 1024 * 1024)
+        var pending: [PreparedMarkdownKey: [CheckedContinuation<PreparedMarkdownDocument, Never>]] = [:]
+        var loadCalls = 0
+        let controller = NavigatorBriefPreviewController(cache: cache) { key in
+            await withCheckedContinuation { continuation in
+                Task { @MainActor in
+                    loadCalls += 1
+                    pending[key, default: []].append(continuation)
+                }
+            }
+        }
+        func waitUntil(_ label: String, predicate: () -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(5)
+            while !predicate(), Date() < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertTrue(predicate(), "Timed out waiting for \(label)")
+        }
+
+        let keyA = PreparedMarkdownKey(source: "# Historical ask\n\nFindings.", collapsedHeadings: [], baseURL: nil)
+        let keyB = PreparedMarkdownKey(source: "# Original brief\n\nDetails.", collapsedHeadings: [], baseURL: nil)
+
+        // Switching to a cold document immediately enters loading with no stale document.
+        controller.select(keyA)
+        XCTAssertTrue(controller.state?.isLoading == true)
+        XCTAssertNil(controller.state?.preparedDocument)
+        XCTAssertEqual(controller.state?.key, keyA)
+        let genA = controller.generation
+
+        try await waitUntil("load A started") { loadCalls == 1 && !(pending[keyA]?.isEmpty ?? true) }
+
+        // Rapidly switch to B before A finishes: loading switches to B immediately.
+        controller.select(keyB)
+        XCTAssertTrue(controller.state?.isLoading == true)
+        XCTAssertNil(controller.state?.preparedDocument)
+        XCTAssertEqual(controller.state?.key, keyB)
+        XCTAssertGreaterThan(controller.generation, genA)
+
+        try await waitUntil("load B started") { loadCalls == 2 && !(pending[keyB]?.isEmpty ?? true) }
+
+        // A late reply for A must NOT overwrite the newer B selection.
+        let preparedA = PreparedMarkdownDocument.prepare(source: keyA.source, collapsedHeadings: [], baseURL: nil)
+        let contA = try XCTUnwrap(pending[keyA]?.removeFirst())
+        contA.resume(returning: preparedA)
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(controller.state?.key, keyB)
+        XCTAssertTrue(controller.state?.isLoading == true, "late reply for A must not overwrite B")
+
+        // Completing B renders B and caches it.
+        let preparedB = PreparedMarkdownDocument.prepare(source: keyB.source, collapsedHeadings: [], baseURL: nil)
+        let contB = try XCTUnwrap(pending[keyB]?.removeFirst())
+        contB.resume(returning: preparedB)
+        try await waitUntil("B ready") { controller.state?.preparedDocument?.key == keyB }
+        XCTAssertFalse(controller.state?.isLoading == true)
+
+        // Switch to A (still uncached because stale reply was discarded), finish A,
+        // then switch back to B: B must be an immediate cache hit with zero loader calls.
+        controller.select(keyA)
+        XCTAssertTrue(controller.state?.isLoading == true)
+        try await waitUntil("reload A started") { loadCalls == 3 && !(pending[keyA]?.isEmpty ?? true) }
+        let contA2 = try XCTUnwrap(pending[keyA]?.removeFirst())
+        contA2.resume(returning: preparedA)
+        try await waitUntil("A ready") { controller.state?.preparedDocument?.key == keyA }
+
+        let callsBeforeWarmSwitch = loadCalls
+        controller.select(keyB)
+        XCTAssertEqual(loadCalls, callsBeforeWarmSwitch, "cached document must not re-invoke loader")
+        XCTAssertFalse(controller.state?.isLoading == true, "cache hit must render immediately without loading state")
+        XCTAssertEqual(controller.state?.preparedDocument?.key, keyB)
+
+        // Remote or local description edit changes the key and invalidates automatically.
+        let editedB = PreparedMarkdownKey(source: "# Original brief\n\nUpdated details.", collapsedHeadings: [], baseURL: nil)
+        controller.select(editedB)
+        XCTAssertTrue(controller.state?.isLoading == true, "changed source must invalidate cache")
+        XCTAssertNil(controller.state?.preparedDocument)
+        try await waitUntil("edited B started") { loadCalls == callsBeforeWarmSwitch + 1 && !(pending[editedB]?.isEmpty ?? true) }
+        let preparedEditedB = PreparedMarkdownDocument.prepare(source: editedB.source, collapsedHeadings: [], baseURL: nil)
+        let contEditedB = try XCTUnwrap(pending[editedB]?.removeFirst())
+        contEditedB.resume(returning: preparedEditedB)
+        try await waitUntil("edited B ready") { controller.state?.preparedDocument?.key == editedB }
+    }
+
+    func testPreparedMarkdownCollapsesHardRuleAndPreservesFindings() {
+        let source = RevisionBriefCaptureFixture.engineShaped
+        let collapsed = RevisionBriefCollapsibleHeadings.collapsedByDefault(in: source)
+        XCTAssertEqual(collapsed, [RevisionBriefCollapsibleHeadings.hardRule])
+
+        let prepared = PreparedMarkdownDocument.prepare(
+            source: source,
+            collapsedHeadings: collapsed,
+            baseURL: nil
+        )
+        let legacyChunks = MarkdownHeadingSections.chunks(in: source, collapsibleHeadings: collapsed)
+        XCTAssertEqual(prepared.chunks, legacyChunks)
+
+        let foldedHeadings = prepared.chunks.compactMap { chunk -> String? in
+            if case .collapsible(let heading, _) = chunk { return heading }
+            return nil
+        }
+        XCTAssertEqual(foldedHeadings, [RevisionBriefCollapsibleHeadings.hardRule])
+        XCTAssertTrue(
+            prepared.chunks.contains {
+                if case .plain(let text) = $0 { return text.contains("### [high]") }
+                return false
+            },
+            "findings below HARD RULE must remain visible"
+        )
+        XCTAssertTrue(
+            prepared.chunks.contains {
+                if case .plain(let text) = $0 { return text.contains("### [medium]") }
+                return false
+            },
+            "subsequent findings must remain visible"
+        )
+    }
+
+    func testDocumentPickerKeepsHistoricalAskSelectableAfterSwitchingToOriginal() {
+        let root = NavigatorTestFixture.task()
+        var rev1 = NavigatorTestFixture.task("rev1", rootID: "root")
+        rev1.revisionSeq = 1
+        let m = model([root, rev1])
+        m.navigator.historicalDocumentByRoot[root.id] = rev1.id
+        m.setNavigatorDocument(.historical, rootID: root.id)
+        XCTAssertTrue(WorkNavigatorBrief(context: context(m)).hasMultipleDocuments)
+        m.setNavigatorDocument(.original, rootID: root.id)
+        XCTAssertTrue(
+            WorkNavigatorBrief(context: context(m)).hasMultipleDocuments,
+            "switching from historical ask to original brief must keep historical ask reachable"
+        )
+        XCTAssertTrue(
+            WorkNavigatorBrief.hasMultipleDocuments(
+                rootID: "root",
+                askID: nil,
+                document: .original,
+                historicalID: "rev1"
+            )
+        )
+    }
+
+    func testBriefPreviewControllerKeepsReadyDocumentForSameDocumentUpdates() async throws {
+        let cache = PreparedMarkdownCache(maxEntries: 8, maxTotalBytes: 1024 * 1024)
+        var loadCalls = 0
+        let controller = NavigatorBriefPreviewController(cache: cache) { key in
+            await MainActor.run {
+                loadCalls += 1
+                return PreparedMarkdownDocument.prepare(source: key.source, collapsedHeadings: [], baseURL: nil)
+            }
+        }
+        func waitUntil(_ label: String, predicate: () -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(5)
+            while !predicate(), Date() < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertTrue(predicate(), "Timed out waiting for \(label)")
+        }
+        let v1 = PreparedMarkdownKey(source: "# Brief\n\nOne.", collapsedHeadings: [], baseURL: nil)
+        let v2 = PreparedMarkdownKey(source: "# Brief\n\nTwo.", collapsedHeadings: [], baseURL: nil)
+        let other = PreparedMarkdownKey(source: "# Other\n\nThree.", collapsedHeadings: [], baseURL: nil)
+
+        // Cold selection shows loading, then ready.
+        controller.select(v1, documentID: "doc")
+        XCTAssertTrue(controller.state?.isLoading == true)
+        try await waitUntil("v1 ready") { controller.state?.preparedDocument?.key == v1 }
+
+        // Same-document source change keeps v1 on screen until v2 is ready.
+        controller.select(v2, documentID: "doc")
+        XCTAssertEqual(controller.state?.preparedDocument?.key, v1)
+        try await waitUntil("v2 ready") { controller.state?.preparedDocument?.key == v2 }
+
+        // A different document goes straight to loading with no stale content.
+        controller.select(other, documentID: "other")
+        XCTAssertTrue(controller.state?.isLoading == true)
+        XCTAssertNil(controller.state?.preparedDocument)
+        try await waitUntil("other ready") { controller.state?.preparedDocument?.key == other }
+
+        // Warm switch back is a synchronous cache hit with no further loads.
+        let calls = loadCalls
+        controller.select(v2, documentID: "doc")
+        XCTAssertEqual(controller.state?.preparedDocument?.key, v2)
+        XCTAssertEqual(loadCalls, calls)
+    }
 }

@@ -894,6 +894,7 @@ struct GitHubAccountSection: View {
 /// Inline markdown preview/edit for a work-item description. Save is
 /// explicit; the caller owns dirty text so a remote update cannot wipe it.
 struct WorkItemBriefEditor: View {
+    let documentID: String
     let title: String
     let source: String
     @Binding var draft: String
@@ -901,37 +902,55 @@ struct WorkItemBriefEditor: View {
     let remoteChanged: Bool
     let readOnly: Bool
     var showsAgentNotice: Bool = false
-    /// Optional document control placed beside Preview/Edit in the single
+    /// Optional document control placed beside Edit/Preview in the single
     /// header row, replacing the plain title.
     var headerLeading: AnyView? = nil
+    /// Pre-parsed markdown prepared by the caller's cache/loader.
+    var preparedDocument: PreparedMarkdownDocument? = nil
+    /// True while a cold document is being prepared asynchronously.
+    var isLoadingPreview: Bool = false
+    /// Reports whether the editor (rather than the preview) is showing.
+    var onEditorVisibilityChange: (Bool) -> Void = { _ in }
     var onEdit: () -> Void
     var onCancel: () -> Void
     var onSave: () -> Void
     var onReload: () -> Void
     @State private var showsEditor = false
 
+    private var collapsedHeadings: Set<String> {
+        RevisionBriefCollapsibleHeadings.collapsedByDefault(in: draft)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
                 if let headerLeading { headerLeading } else { Text(title).font(.headline) }
-                Spacer()
-                Picker("Mode", selection: $showsEditor) {
-                    Text("Preview").tag(false)
-                    Text("Edit").tag(true)
+                Spacer(minLength: 8)
+                Button {
+                    if showsEditor {
+                        showsEditor = false
+                    } else {
+                        showsEditor = true
+                        onEdit()
+                    }
+                } label: {
+                    Label(
+                        showsEditor ? "Preview" : "Edit",
+                        systemImage: showsEditor ? "eye" : "pencil"
+                    )
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .fixedSize()
+                .controlSize(.small)
                 .disabled(readOnly)
-                .onChange(of: showsEditor) { _, editing in
-                    if editing { onEdit() }
-                }
+                .help(showsEditor ? "Preview \(title.lowercased())" : "Edit \(title.lowercased())")
+                .accessibilityIdentifier("navigator-brief-edit-toggle")
                 if isEditing || showsEditor {
                     Button("Cancel") {
                         showsEditor = false
                         onCancel()
                     }
+                    .controlSize(.small)
                     Button("Save", action: onSave)
+                        .controlSize(.small)
                         .keyboardShortcut(.defaultAction)
                         .disabled(readOnly || draft == source)
                         .accessibilityIdentifier("navigator-brief-save")
@@ -960,16 +979,44 @@ struct WorkItemBriefEditor: View {
                     .frame(minHeight: 120)
                     .disabled(readOnly)
                     .accessibilityIdentifier("navigator-brief-editor")
+            } else if isLoadingPreview {
+                VStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Loading \(title.lowercased())…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                .frame(minHeight: 80)
+                .background(BossMarkdownPalette.ground)
+                .accessibilityIdentifier("navigator-brief-loading")
             } else {
-                MarkdownDocumentChrome(title: title, source: draft, commentsEnabled: false, compact: true)
-                    .frame(maxWidth: .infinity, minHeight: 80, alignment: .topLeading)
+                // Render the prepared document's own source so a same-document
+                // update keeps the previous content on screen until the new one
+                // is ready. Identity is scoped to the viewer so per-document
+                // state (sections, scroll, find) never leaks across documents.
+                MarkdownDocumentChrome(
+                    title: title,
+                    source: preparedDocument?.key.source ?? draft,
+                    commentsEnabled: false,
+                    collapsedByDefaultHeadings: preparedDocument?.key.collapsedHeadings ?? collapsedHeadings,
+                    compact: true,
+                    preparedDocument: preparedDocument
+                )
+                .id(documentID)
+                .frame(maxWidth: .infinity, minHeight: 80, alignment: .topLeading)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onChange(of: documentID) { _, _ in
+            showsEditor = isEditing
+        }
         .onChange(of: isEditing) { _, editing in
             if editing { showsEditor = true }
             if !editing && draft == source { showsEditor = false }
         }
+        .onChange(of: showsEditor) { _, shown in onEditorVisibilityChange(shown) }
         .onAppear { if isEditing { showsEditor = true } }
     }
 }

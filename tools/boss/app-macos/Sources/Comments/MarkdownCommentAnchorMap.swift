@@ -46,6 +46,17 @@ enum MarkdownCommentAnchorMap {
             flashing: CommentAnchor?,
             baseURL: URL?
         ) -> [ChunkAnchors] {
+            if highlighted.isEmpty && flashing == nil {
+                if self.source != source || self.headings != headings || self.baseURL != baseURL {
+                    projection = nil
+                }
+                if self.highlighted != highlighted || self.flashing != flashing || value.count != chunks.count {
+                    self.highlighted = highlighted
+                    self.flashing = flashing
+                    value = Array(repeating: .empty, count: chunks.count)
+                }
+                return value
+            }
             let projectionIsCurrent = self.source == source
                 && self.headings == headings
                 && self.baseURL == baseURL
