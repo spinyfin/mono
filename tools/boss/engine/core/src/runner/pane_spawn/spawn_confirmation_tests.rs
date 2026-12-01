@@ -709,8 +709,9 @@ async fn an_ordinary_cancel_during_prompt_confirmation_never_presses_return() {
 async fn agy_blocking_dialog_refusal_is_read_from_the_control_dir() {
     let workspace = TempDir::new().unwrap();
     let homes = workspace.path().join("agy-homes");
-    let _homes = crate::driver::test_support::agy_homes_override(&homes);
+    // Acquire the Codex home lock before the shared Agy/Grok home lock.
     let (spawner, _weak, _cfg, work_db) = spawn_test_env(&workspace);
+    let _homes = crate::driver::test_support::agy_homes_override(&homes);
     let run_id = "exec-agy-dialog-1";
     let control = homes.join(run_id).join("control");
     std::fs::create_dir_all(&control).unwrap();
@@ -741,8 +742,9 @@ async fn agy_blocking_dialog_refusal_is_read_from_the_control_dir() {
 async fn agy_spawn_error_includes_cli_status_and_stderr_from_the_control_dir() {
     let workspace = TempDir::new().unwrap();
     let homes = workspace.path().join("agy-homes");
-    let _homes = crate::driver::test_support::agy_homes_override(&homes);
+    // Acquire the Codex home lock before the shared Agy/Grok home lock.
     let (spawner, _weak, _cfg, work_db) = spawn_test_env(&workspace);
+    let _homes = crate::driver::test_support::agy_homes_override(&homes);
     let run_id = "exec-agy-early-exit";
     let control = homes.join(run_id).join("control");
     std::fs::create_dir_all(&control).unwrap();

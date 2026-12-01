@@ -1,0 +1,18 @@
+diff --git a/toolchain/zig-wrapper.zig b/toolchain/zig-wrapper.zig
+--- a/toolchain/zig-wrapper.zig
++++ b/toolchain/zig-wrapper.zig
+@@ -220,6 +220,14 @@ fn parseArgs(
+     try env.put("ZIG_LOCAL_CACHE_DIR", CACHE_DIR);
+     try env.put("ZIG_GLOBAL_CACHE_DIR", CACHE_DIR);
+ 
++    // Match Bazel's native C++ actions even when rustc invokes the linker.
++    // Clang uses PWD for the DWARF compilation directory of the musl CRT
++    // and libunwind objects Zig builds internally; an absent PWD otherwise
++    // embeds the sandbox's absolute path in the final Rust executable.
++    if (builtin.os.tag == .linux and run_mode == RunMode.cc) {
++        try env.put("PWD", "/proc/self/cwd");
++    }
++
+     // args is the path to the zig binary and args to it.
+     var args = ArrayListUnmanaged([]const u8){};
+     try args.appendSlice(arena, &[_][]const u8{zig_exe});

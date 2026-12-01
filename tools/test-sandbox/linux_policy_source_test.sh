@@ -47,3 +47,29 @@ for key in \
   grep -Fqx "test --test_env=${key}=" "${bazelrc}"
   grep -Fq "${key}" "${wrapper}"
 done
+
+# Capture bubblewrap's arguments without needing nested namespaces. A logical
+# PWD must be resolved before bubblewrap changes its own working directory.
+fixture="${TEST_TMPDIR:?}/remote-cwd"
+mkdir -p "${fixture}/work"
+# Bash 3.2 creates heredoc files outside the macOS test's writable directory.
+printf '%s\n' \
+  '#!/bin/bash' \
+  'while [[ "$#" -gt 0 ]]; do' \
+  '  if [[ "$1" == "--chdir" ]]; then' \
+  '    printf "%s\n" "$2"' \
+  '    exit 0' \
+  '  fi' \
+  '  shift' \
+  'done' \
+  'exit 1' > "${fixture}/bwrap"
+chmod +x "${fixture}/bwrap"
+sed "s|^BWRAP=/usr/bin/bwrap$|BWRAP=${fixture}/bwrap|" "${remote_sandbox}" > "${fixture}/sandbox.sh"
+physical_cwd="$(pwd -P)"
+ln -s "${physical_cwd}" "${fixture}/logical-cwd"
+actual="$(PWD="${fixture}/logical-cwd" NL_ACTION_DIRECTORY="${fixture}" bash "${fixture}/sandbox.sh" /bin/true)"
+[[ "${actual}" == "${physical_cwd}" ]]
+if [[ -d /proc/self/cwd ]]; then
+  actual="$(PWD=/proc/self/cwd NL_ACTION_DIRECTORY="${fixture}" bash "${fixture}/sandbox.sh" /bin/true)"
+  [[ "${actual}" == "${physical_cwd}" ]]
+fi

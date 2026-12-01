@@ -7,13 +7,21 @@ def _impl(ctx):
     errors = []
     if len(actions) != 1:
         errors.append("expected one Clippy action, got %s" % len(actions))
-    suffix = ".rmeta" if ctx.attr.metadata else ".rlib"
+
+    # rules_rs's rules_rust emits "hollow" `*_meta.rlib` files as dependency
+    # metadata; the pipelined rules_rust it replaced emitted `.rmeta`.
+    def is_metadata(name):
+        return name.endswith(".rmeta") or name.endswith("_meta.rlib")
+
+    def matches(name):
+        return is_metadata(name) if ctx.attr.metadata else (name.endswith(".rlib") and not is_metadata(name))
+
     for action in actions:
         inputs = [f.basename for f in action.inputs.to_list() if f.basename.startswith("libdependency-")]
-        if not inputs or any([not f.endswith(suffix) for f in inputs]):
+        if not inputs or any([not matches(f) for f in inputs]):
             errors.append("Clippy must consume dependency metadata, got %s" % inputs)
         externs = [arg for arg in action.argv if arg.startswith("--extern=dependency=")]
-        if len(externs) != 1 or not externs[0].endswith(suffix):
+        if len(externs) != 1 or not matches(externs[0]):
             errors.append("Clippy extern must name metadata, got %s" % externs)
         macros = [arg for arg in action.argv if arg.startswith("--extern=fixture_macro=")]
         if len(macros) != 1 or not any([macros[0].endswith(ext) for ext in [".dylib", ".so", ".dll"]]):

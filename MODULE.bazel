@@ -176,6 +176,16 @@ worker_zsh_repository(name = "worker_zsh")
 # which cross-compile C/C++ code from any host to a fully-static musl binary.
 bazel_dep(name = "hermetic_cc_toolchain", version = "4.1.0")
 
+# Zig builds musl CRT and libunwind objects during linking. Match Bazel's Linux
+# C++ action environment so their DWARF records a stable compilation directory,
+# including when the caller is rustc rather than a native cc rule.
+single_version_override(
+    module_name = "hermetic_cc_toolchain",
+    patch_strip = 1,
+    patches = ["//third_party/patches:hermetic_cc_toolchain-4.1.0-linux-pwd.patch"],
+    version = "4.1.0",
+)
+
 apple_cc_configure = use_extension(
     "@build_bazel_apple_support//crosstool:setup.bzl",
     "apple_cc_configure_extension",
@@ -445,6 +455,10 @@ crate.annotation(
     patch_args = ["-p1"],
     patches = ["//third_party/patches:witx-0.9.1-runtime-manifest-dir.patch"],
     repositories = ["mono_crates_rs"],
+    # An absolute sandbox path would give separate metadata/object compilations
+    # different crate identities; keep the package path execroot-relative.
+    rustc_env = {"CARGO_MANIFEST_DIR": "external/rules_rs++crate+mono_crates_rs__witx-0.9.1"},
+    version = "0.9.1",
 )
 
 # The build scripts of these three procedural macros do nothing but export
