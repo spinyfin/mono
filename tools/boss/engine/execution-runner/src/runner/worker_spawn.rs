@@ -621,6 +621,34 @@ fn load_batch_leaf_reports(
     Ok(reports)
 }
 
+/// Render the supervisor's initial consolidation prompt for a review batch from
+/// the accepted leaf reports persisted for it. This is the single production
+/// path the supervisor spawn uses; tests call it to prove leaf reports (for
+/// example an agy leaf's) reach the consolidation input.
+pub fn render_batch_supervisor_prompt(
+    work_db: &WorkDb,
+    cycle_root_id: &str,
+    review_brief: &crate::pr_review::ReviewBriefPacket,
+    destination: &crate::pr_review::ReviewerReportDestination,
+    repo_slug: &str,
+) -> anyhow::Result<String> {
+    let reports = load_batch_leaf_reports(work_db, cycle_root_id, &destination.batch_id)
+        .context("loading accepted leaf reports for supervisor prompt")?;
+    let mut configured_roles = work_db
+        .review_batch_members(&destination.batch_id)?
+        .iter()
+        .filter_map(|member| crate::pr_review::SupervisorSourceRole::from_member_role(member.role))
+        .collect::<Vec<_>>();
+    configured_roles.dedup();
+    Ok(crate::pr_review::render_supervisor_initial_prompt(
+        review_brief,
+        destination,
+        &reports,
+        &configured_roles,
+        repo_slug,
+    ))
+}
+
 /// Batch members carry the exact policy chosen when the immutable target was
 /// created. This intentionally bypasses review-pool Claude/strong defaults so
 /// a leaf remains on its assigned provider even if task settings change later.
@@ -1618,23 +1646,13 @@ pub async fn compose_worker_spawn(
                 None => None,
             };
             let prompt = match report_destination.as_ref() {
-                Some((ReviewBatchMemberRole::Supervisor, _, destination)) => {
-                    let reports = load_batch_leaf_reports(work_db, &cycle_root_id, &destination.batch_id)
-                        .context("loading accepted leaf reports for supervisor prompt")?;
-                    let mut configured_roles = work_db
-                        .review_batch_members(&destination.batch_id)?
-                        .iter()
-                        .filter_map(|member| crate::pr_review::SupervisorSourceRole::from_member_role(member.role))
-                        .collect::<Vec<_>>();
-                    configured_roles.dedup();
-                    crate::pr_review::render_supervisor_initial_prompt(
-                        &review_brief,
-                        destination,
-                        &reports,
-                        &configured_roles,
-                        &reviewer_repo_slug,
-                    )
-                }
+                Some((ReviewBatchMemberRole::Supervisor, _, destination)) => render_batch_supervisor_prompt(
+                    work_db,
+                    &cycle_root_id,
+                    &review_brief,
+                    destination,
+                    &reviewer_repo_slug,
+                )?,
                 Some((ReviewBatchMemberRole::PostMergeReviewer, _, destination)) => {
                     crate::pr_review::render_post_merge_reviewer_initial_prompt(
                         &review_brief,
