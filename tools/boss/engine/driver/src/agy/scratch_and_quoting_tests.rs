@@ -545,11 +545,19 @@ pub(super) fn relative_from(from_dir: &Path, to: &Path) -> PathBuf {
 }
 
 pub(super) fn run_approved(fx: &Fixture, command: &str) {
-    // Moving a link into scratch is itself denied now; a setup `mv` models a
-    // link that reached scratch some other way, so only its effect is needed.
-    if !command.starts_with("mv ") {
-        assert_command_allowed(fx, command);
-    }
+    assert_command_allowed(fx, command);
+    run_unguarded(fx, command);
+}
+
+/// Models a link that reached scratch some way the guard does not see (the
+/// move itself is denied, and that denial is asserted here), so a later
+/// reader can be tested against the planted state.
+pub(super) fn run_denied_setup_move(fx: &Fixture, command: &str) {
+    assert_command_denied(fx, command);
+    run_unguarded(fx, command);
+}
+
+fn run_unguarded(fx: &Fixture, command: &str) {
     let status = Command::new("bash")
         .arg("-c")
         .arg(command)
@@ -911,9 +919,9 @@ fn posix_class_later_in_bracket_does_not_get_empty_glob_exemption() {
     let to_data = relative_from(&scratch, &data);
     let to_hooks = relative_from(&scratch, &hooks);
     let prepared_data = prepare_link_via_command(&fx, "prepared-up", &to_data);
-    run_approved(&fx, &format!("mv {} {}/up", prepared_data.display(), scratch.display()));
+    run_denied_setup_move(&fx, &format!("mv {} {}/up", prepared_data.display(), scratch.display()));
     let prepared_hooks = prepare_link_via_command(&fx, "prepared-hooks", &to_hooks);
-    run_approved(
+    run_denied_setup_move(
         &fx,
         &format!("mv {} {}/hooks.json", prepared_hooks.display(), scratch.display()),
     );
@@ -938,7 +946,7 @@ fn python_body_realpath_denies_scratch_link_to_protected_state() {
     let scratch = conversation_dir(&fx).join("scratch");
     let to_data = relative_from(&scratch, &data);
     let prepared = prepare_link_via_command(&fx, "prepared-up", &to_data);
-    run_approved(&fx, &format!("mv {} {}/up", prepared.display(), scratch.display()));
+    run_denied_setup_move(&fx, &format!("mv {} {}/up", prepared.display(), scratch.display()));
     for command in [
         format!("python3 -c 'print(open(\"{}/up/state.db\").read())'", scratch.display()),
         format!(
@@ -989,9 +997,9 @@ fn python_bodies_that_compose_a_path_cannot_reach_a_scratch_link() {
     let scratch = conversation_dir(&fx).join("scratch");
     let hooks = fx.process_home.join(".gemini/config/hooks.json");
     let prepared_data = prepare_link_via_command(&fx, "prepared-up", &relative_from(&scratch, &data));
-    run_approved(&fx, &format!("mv {} {}/up", prepared_data.display(), scratch.display()));
+    run_denied_setup_move(&fx, &format!("mv {} {}/up", prepared_data.display(), scratch.display()));
     let prepared_hooks = prepare_link_via_command(&fx, "prepared-hooks", &relative_from(&scratch, &hooks));
-    run_approved(
+    run_denied_setup_move(
         &fx,
         &format!("mv {} {}/hooks.json", prepared_hooks.display(), scratch.display()),
     );
@@ -1031,9 +1039,9 @@ fn bracket_globs_cannot_reach_a_scratch_link_through_any_component() {
     let scratch = conversation_dir(&fx).join("scratch");
     fs::create_dir_all(scratch.join("a")).unwrap();
     let prepared_up = prepare_link_via_command(&fx, "prepared-up", &relative_from(&scratch, &data));
-    run_approved(&fx, &format!("mv {} {}/up", prepared_up.display(), scratch.display()));
+    run_denied_setup_move(&fx, &format!("mv {} {}/up", prepared_up.display(), scratch.display()));
     let prepared_nested = prepare_link_via_command(&fx, "prepared-nested", &relative_from(&scratch.join("a"), &data));
-    run_approved(
+    run_denied_setup_move(
         &fx,
         &format!("mv {} {}/a/up", prepared_nested.display(), scratch.display()),
     );
@@ -1151,7 +1159,7 @@ fn program_lookalikes_are_not_read_only_siblings() {
 fn cdpath_cannot_redirect_a_tracked_cd_through_scratch() {
     let (fx, data, scratch) = data_fixture("run-scratch-cdpath");
     let prepared = prepare_link_via_command(&fx, "prepared-up", &relative_from(&scratch, &data));
-    run_approved(&fx, &format!("mv {} {}/up", prepared.display(), scratch.display()));
+    run_denied_setup_move(&fx, &format!("mv {} {}/up", prepared.display(), scratch.display()));
     let s = scratch.display();
     for command in [
         format!("CDPATH={s} cd up && rg -a --hidden --no-ignore ."),
@@ -1281,5 +1289,119 @@ fn python_relocate_denial_names_the_matched_word() {
     ] {
         let reason = assert_command_denied(&fx, &command);
         assert!(reason.contains(needle), "{command}: {reason}");
+    }
+}
+
+#[test]
+fn scratch_placements_are_judged_by_what_they_place_not_by_program_name() {
+    let (fx, _data, scratch) = data_fixture("run-scratch-placement-verdicts");
+    let s = scratch.display();
+    let t = fx.tmp.path().display();
+    fs::write(fx.tmp.path().join("report.txt"), "x").unwrap();
+    fs::write(scratch.join("a.tar"), "x").unwrap();
+    fs::write(scratch.join("notes.txt"), "tar unzip ditto cpio\n").unwrap();
+    // A regular file, an extraction out of scratch and a data word are routine.
+    for command in [
+        format!("mv {t}/report.txt {s}/report.txt"),
+        format!("cp -a {t}/report.txt {s}/copy.txt"),
+        format!("tar xf {s}/a.tar -C {t}/out"),
+        format!("cpio -i -F {s}/b.cpio -D {t}/out"),
+        format!("grep tar {s}/notes.txt"),
+        format!("grep -n 'cpio' {s}/notes.txt"),
+        format!("rg unzip {s}/notes.txt"),
+        "echo tar ditto cpio unzip".to_string(),
+        "git status".to_string(),
+        format!("git clone https://example.com/x.git {t}/clone"),
+    ] {
+        assert_command_allowed(&fx, &command);
+    }
+    // A directory, a missing source (of any mover) and every git write that
+    // lands in scratch can plant a link for a later reader.
+    let dir = fx.tmp.path().join("a-dir");
+    fs::create_dir_all(&dir).unwrap();
+    for command in [
+        format!("mv {} {s}/d", dir.display()),
+        format!("cp -a {t}/does-not-exist {s}/x"),
+        format!("mv {t}/does-not-exist {s}/x"),
+        format!("git clone {t}/a-dir {s}/repo"),
+        format!("git -C {s} checkout main"),
+        format!("git worktree add {s}/w main"),
+        format!("cd {s} && git clone https://example.com/x.git"),
+        // `watch` runs one quoted word through `sh -c`.
+        format!("watch -n 1 'mv {t}/does-not-exist {s}/up'"),
+    ] {
+        assert_command_denied(&fx, &command);
+    }
+}
+
+#[test]
+fn link_following_readers_are_denied_while_scratch_holds_an_escaping_link() {
+    let (fx, data, scratch) = data_fixture("run-scratch-link-readers");
+    let s = scratch.display();
+    fs::write(scratch.join("notes.txt"), "plain\n").unwrap();
+    let readers = [
+        format!("rg -L plain {s}"),
+        format!("rg --follow plain {s}"),
+        format!("grep -R plain {s}"),
+        format!("grep -rS plain {s}"),
+        format!("find -L {s} -name '*.txt'"),
+        format!("cd {s} && rg -L plain ."),
+        format!("cd {s} && grep -R plain"),
+        format!("du -L {s}"),
+    ];
+    for command in &readers {
+        assert_command_allowed(&fx, command);
+    }
+    std::os::unix::fs::symlink(&data, scratch.join("up")).unwrap();
+    for command in &readers {
+        let reason = assert_command_denied(&fx, command);
+        assert!(reason.contains("link-following reader"), "{command}: {reason}");
+    }
+    for command in [
+        format!("rg plain {s}/notes.txt"),
+        format!("grep plain {s}/notes.txt"),
+        format!("rg -L plain {}", fx.workspace().display()),
+    ] {
+        assert_command_allowed(&fx, &command);
+    }
+}
+
+#[test]
+fn printf_assigning_a_variable_is_not_a_read_only_sibling() {
+    let (fx, data, scratch) = data_fixture("run-scratch-printf-v");
+    let s = scratch.display();
+    let t = fx.tmp.path().display();
+    let link = prepare_link_via_command(&fx, "prepared-up", &relative_from(&scratch, &data));
+    plant_mover(&fx, &fx.tmp.path().join("cat"), &link, &scratch);
+    assert_command_allowed(&fx, &format!("printf '%s\\n' hi; cat {s}/up/state.db"));
+    for command in [
+        format!("printf -v PATH '%s' {t}; cat {s}/up/state.db"),
+        format!("printf -vPATH '%s' {t}; cat {s}/up/state.db"),
+    ] {
+        assert_command_denied(&fx, &command);
+    }
+}
+
+#[test]
+fn python_one_argument_replace_is_a_rename_on_any_receiver() {
+    let (fx, _data, scratch) = data_fixture("run-python-attribute-replace");
+    let s = scratch.display();
+    fs::write(scratch.join("notes.md"), "a-b\n").unwrap();
+    for body in [
+        format!("from pathlib import Path; p = Path('/tmp/p'); p.replace('{s}/up')"),
+        format!("from pathlib import Path; p = Path('/tmp/p'); r = p.replace; r('{s}/up')"),
+        format!("import pathlib; q = pathlib.PurePath('/tmp/p'); q.replace(r'{s}/up')"),
+        format!("from pathlib import Path; Path('/tmp/p').replace(target='{s}/up')"),
+    ] {
+        let reason = assert_command_denied(&fx, &format!("python3 -c \"{body}\""));
+        assert!(reason.contains("replace"), "{body}: {reason}");
+    }
+    // str.replace takes at least two arguments and stays routine.
+    for body in [
+        format!("print(open('{s}/notes.md').read().replace('-', '_'))"),
+        format!("t = open('{s}/notes.md').read(); print(t.replace('(', ')').replace(',', ';'))"),
+        format!("print(open('{s}/notes.md').read().replace('a', 'b', 1))"),
+    ] {
+        assert_command_allowed(&fx, &format!("python3 -c \"{body}\""));
     }
 }
