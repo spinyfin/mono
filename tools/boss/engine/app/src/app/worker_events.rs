@@ -831,7 +831,13 @@ pub(super) async fn dispatch_live_worker_state(
     server_state
         .live_worker_states
         .record_turn_evidence(run_id, &incoming.event);
-    let prior_activity = server_state.live_worker_states.get(slot_id).map(|s| s.activity);
+    let prior_state = server_state.live_worker_states.get(slot_id);
+    let prior_activity = prior_state.as_ref().map(|s| s.activity);
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let has_background_task = server_state.agy_background_tasks.live_runs().contains(run_id);
+    let was_hung = prior_state
+        .as_ref()
+        .and_then(|state| server_state.worker_hung_since(state, has_background_task, now));
     // Applied in the worker's emission order (`ingress_seq`), so a `Stop`
     // whose ingress task was slower than the next turn's `PreToolUse`
     // cannot land second and rewind the slot to Idle mid-tool-call.
@@ -861,11 +867,19 @@ pub(super) async fn dispatch_live_worker_state(
     let changed = applied.repaired || matches!(applied.outcome, ApplyEventOutcome::Applied { changed: true });
     let new_state = server_state.live_worker_states.get(slot_id);
     let new_activity = new_state.as_ref().map(|s| s.activity);
+    let is_hung = new_state
+        .as_ref()
+        .and_then(|state| server_state.worker_hung_since(state, has_background_task, now));
     // A main-session resume changes the published wait overlay (the snapshot
     // hides the wait caption during an active turn) even when activity is
     // unchanged, e.g. a late Stop that proves a resume or a subagent that
     // already made the slot read Working, so broadcast on `resumed_after` too.
-    if changed || applied.resumed_after.is_some() {
+    // The reducer intentionally deduplicates timestamp-only progress. Its
+    // raw state has no hung overlay, though: a poll or model response can
+    // clear the published warning while activity and current_tool stay the
+    // same. Compare the same classifier the snapshot and sweeps use so that
+    // fresh progress reaches the board without waiting for a timer transition.
+    if changed || applied.resumed_after.is_some() || was_hung != is_hung {
         server_state.broadcast_live_worker_states().await;
     }
     // Fan out the matching trigger to the per-slot live-status loop.

@@ -11,6 +11,9 @@ use boss_protocol::WorkerEvent;
 
 const SLOT: u8 = 1;
 
+#[path = "hung_progress_broadcast.rs"]
+mod hung_progress_broadcast;
+
 #[tokio::test]
 async fn yielded_control_checkpoint_survives_persistence_and_resume() {
     let (state, _dir) = test_server_state();
