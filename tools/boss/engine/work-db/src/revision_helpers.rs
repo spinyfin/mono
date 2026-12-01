@@ -103,6 +103,10 @@ impl WorkDb {
             provenance,
         )?;
         commit_and_publish(tx, pending, self.event_bus())?;
+        // Best-effort: the revision exists whether or not this is logged.
+        if let Err(err) = crate::merge_intent::trace_kept_through_fix_revision(&conn, &task) {
+            tracing::warn!(revision_task_id = %task.id, ?err, "merge intent: could not trace a kept request");
+        }
         Ok(task)
     }
 }

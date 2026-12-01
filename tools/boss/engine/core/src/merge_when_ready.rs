@@ -225,6 +225,7 @@ pub async fn disarm_stopped_merge(
                         }
                     }
                 } else {
+                    trace_auto_merge_turned_off(db, candidate, false);
                     Ok(db
                         .complete_merge_disarm(&candidate.work_item_id, &candidate.pr_url)?
                         .then_some("merge_disarm_completed"))
@@ -234,12 +235,13 @@ pub async fn disarm_stopped_merge(
             // off (auto-merge was switched off elsewhere): ask GitHub rather
             // than guess from the error wording, which is not a stable contract.
             Err(err) if matches!(executor.auto_merge_enabled(&candidate.pr_url).await, Ok(false)) => {
-                tracing::info!(
+                tracing::debug!(
                     work_item_id = %candidate.work_item_id,
                     pr_url = %candidate.pr_url,
                     ?err,
-                    "auto-merge is already off on GitHub; disarm obligation met"
+                    "`gh pr merge --disable-auto` failed because nothing was armed"
                 );
+                trace_auto_merge_turned_off(db, candidate, true);
                 Ok(db
                     .complete_merge_disarm(&candidate.work_item_id, &candidate.pr_url)?
                     .then_some("merge_disarm_completed"))
@@ -269,6 +271,31 @@ pub async fn disarm_stopped_merge(
             tracing::warn!(?err, work_item_id = %candidate.work_item_id, "could not stop GitHub auto-merge")
         }
     }
+}
+
+/// Log that GitHub auto-merge is off for a stopped merge attempt, with the
+/// reason the attempt stopped and whether the request behind it still stands.
+/// GitHub's own timeline records this only as "manually disabled" by the
+/// engine's account, so the engine log has to say what it was for.
+fn trace_auto_merge_turned_off(
+    db: &crate::work::WorkDb,
+    candidate: &crate::work::PendingMergeCheck,
+    already_off: bool,
+) {
+    let reason = db.merge_stopped_reason(&candidate.work_item_id).ok().flatten();
+    let request_standing = db
+        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+        .ok()
+        .flatten()
+        .is_some();
+    tracing::info!(
+        work_item_id = %candidate.work_item_id,
+        pr_url = %candidate.pr_url,
+        reason = reason.as_deref().unwrap_or("the merge attempt was stopped"),
+        already_off,
+        merge_request_standing = request_standing,
+        "merge_when_ready: GitHub auto-merge turned off for a stopped merge attempt",
+    );
 }
 
 /// Continue the user's standing request, never a merge inferred from readiness.

@@ -541,6 +541,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: merge_intent::migrate_dequeue_tracking,
         },
         Migration {
+            id: merge_intent::REARM_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: merge_intent::migrate_rearm,
+        },
+        Migration {
             id: merge_intent::MIGRATION_ID.into(),
             legacy_version: None,
             apply: merge_intent::migrate,

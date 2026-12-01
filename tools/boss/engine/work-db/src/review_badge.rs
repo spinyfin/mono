@@ -687,8 +687,7 @@ pub(crate) fn review_due_heads_sql(placeholders: &str, key: ReviewKey) -> String
 /// can `EXPLAIN` the same statement the board runs. Every input is covered by
 /// the board review cache epoch; volatile readiness is [`review_due_sql`].
 pub(crate) fn current_heads_sql(placeholders: &str, key: ReviewKey) -> String {
-    let informative_outcomes = informative_gate_outcomes_sql();
-    let all_outcomes = current_head_gate_outcomes_sql();
+    let verdict = current_head_verdict_id_sql();
     let family = review_family_cte(placeholders, key);
     format!(
         "{family}
@@ -707,15 +706,45 @@ pub(crate) fn current_heads_sql(placeholders: &str, key: ReviewKey) -> String {
                                                    ORDER BY e.finished_at DESC, e.id DESC LIMIT 1)
                                       AND (we.pr_head_after IS NULL OR we.pr_head_after = v.head_sha)))
          FROM owners o JOIN tasks root ON root.id = o.id
-         LEFT JOIN pr_review_verdicts v ON v.id = (
+         LEFT JOIN pr_review_verdicts v ON v.id = {verdict}
+         WHERE NULLIF(root.pr_url, '') IS NOT NULL"
+    )
+}
+
+/// SQL scalar over `root` (a PR owner's `tasks` row) and the `family` CTE:
+/// the id of the verdict that settles the owner's observed PR head. The
+/// newest informative verdict for that exact head wins; failing one, the
+/// newest skip. The one definition of "the verdict at the current head",
+/// shared by the card projection and [`current_head_gate_outcome`].
+fn current_head_verdict_id_sql() -> String {
+    let informative_outcomes = informative_gate_outcomes_sql();
+    let all_outcomes = current_head_gate_outcomes_sql();
+    format!(
+        "(
              SELECT rv.id FROM pr_review_verdicts rv
              JOIN family f ON f.id = rv.work_item_id AND f.root = root.id
              WHERE rv.head_sha = NULLIF(root.pr_head_sha, '')
                AND rv.gate_outcome IN ({all_outcomes})
              ORDER BY (rv.gate_outcome IN ({informative_outcomes})) DESC, rv.created_at DESC, rv.id DESC LIMIT 1
-         )
-         WHERE NULLIF(root.pr_url, '') IS NOT NULL"
+         )"
     )
+}
+
+/// The gate outcome of the verdict that settles `owner_id`'s observed PR
+/// head, or `None` when the owner has no bound PR, no observed head, or no
+/// verdict for that head. Unlike the card's `ai_review_state`, this keeps a
+/// no-op skip apart from a skip at the review-cycle cap.
+pub(super) fn current_head_gate_outcome(conn: &Connection, owner_id: &str) -> Result<Option<String>> {
+    let family = review_family_cte("?1", ReviewKey::Owner);
+    let verdict = current_head_verdict_id_sql();
+    let sql = format!(
+        "{family}
+         SELECT v.gate_outcome
+         FROM owners o JOIN tasks root ON root.id = o.id
+         JOIN pr_review_verdicts v ON v.id = {verdict}
+         WHERE NULLIF(root.pr_url, '') IS NOT NULL"
+    );
+    Ok(conn.query_row(&sql, [owner_id], |row| row.get(0)).optional()?)
 }
 
 /// Production SQL for [`fetch_badge_histories`]. Exposed so the query-plan test

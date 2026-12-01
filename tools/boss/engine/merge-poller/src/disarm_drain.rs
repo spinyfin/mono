@@ -2,6 +2,16 @@
 use super::host::SweepHost;
 use super::*;
 
+/// Log every merge request that ended since the last pass. Most endings are
+/// made by triggers on `tasks`, which cannot log, so without this a request
+/// can end with nothing in the engine log to say when or why. Runs on every
+/// pass, candidates or not: the card whose request ended may be on no list.
+pub(crate) fn trace_ended_merge_requests(work_db: &WorkDb) {
+    if let Err(err) = work_db.trace_ended_merge_intents() {
+        tracing::warn!(?err, "merge poller: failed to trace ended merge requests");
+    }
+}
+
 /// Turn off GitHub auto-merge for every `disarm_pending` intent, including
 /// cards the ordinary candidate lists never visit (deletion sign-off, parked,
 /// moved, rebound). Driven from the intent, not from task status.

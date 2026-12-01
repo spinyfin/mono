@@ -23,6 +23,10 @@
   hold is released by, what a completion records, and what to compare when
   one stays held with nothing running):
   [`tools/boss/docs/revision-review-hold.md`](revision-review-hold.md)
+- Merge intent (why a Merge click outlives its attempt, when the engine
+  turns GitHub auto-merge off and requests the merge again, what ends a
+  request, and the log record for each):
+  [`tools/boss/docs/merge-intent.md`](merge-intent.md)
 - Execution recovery pointers (the three bookmarks per execution, how they
   get damaged, and how dispatch reconciles or retires them):
   [`tools/boss/docs/execution-recovery-pointers.md`](execution-recovery-pointers.md)

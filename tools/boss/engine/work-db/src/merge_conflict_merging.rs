@@ -346,12 +346,61 @@ pub(crate) fn stop(conn: &Connection, id: &str, reason: &str) -> Result<bool> {
         if let Some(request) = standing_request {
             forget_confirmed_request(conn, &request)?;
         }
-        conn.execute(
+        let disarm_queued = conn.execute(
             "UPDATE github_merge_intents SET status = ?2 WHERE work_item_id = ?1 AND status = 'active'",
             params![id, DISARM_PENDING],
-        )?;
+        )? > 0;
+        trace_attempt_stopped(conn, id, reason, disarm_queued)?;
     }
     Ok(changed)
+}
+
+/// Log that the merge attempt on `id` was stopped, why, whether GitHub
+/// auto-merge is about to be turned off for it, and whether the request
+/// behind it still stands.
+///
+/// Stopping an attempt does not end the request: that record decides, once
+/// the item is mergeable again, whether the merge is requested again. Logged
+/// where the attempt stops so the auto-merge that is about to be turned off
+/// on GitHub has a cause on record.
+pub(crate) fn trace_attempt_stopped(conn: &Connection, id: &str, reason: &str, disarm_queued: bool) -> Result<()> {
+    let request_standing: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM merge_intents WHERE work_item_id = ?1 AND status = 'active')",
+        [id],
+        |row| row.get(0),
+    )?;
+    tracing::info!(
+        work_item_id = id,
+        reason,
+        github_auto_merge_disarm_queued = disarm_queued,
+        merge_request_standing = request_standing,
+        "{}",
+        if request_standing {
+            "merge intent: request kept; its merge attempt was stopped"
+        } else {
+            "merge attempt stopped; no merge request stands behind it"
+        },
+    );
+    Ok(())
+}
+
+/// Why the merge attempt on `id` was stopped, as the card says it: the
+/// paused label [`stop`] wrote. `None` once that label has been cleared.
+fn stopped_reason(conn: &Connection, id: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT CASE WHEN json_valid(merge_queue_detail)
+                    THEN COALESCE(json_extract(merge_queue_detail, '$.paused_label'),
+                                  json_extract(merge_queue_detail, '$.status_label')) END
+             FROM tasks WHERE id = ?1
+               AND CASE WHEN json_valid(merge_queue_detail)
+                   THEN json_extract(merge_queue_detail, '$.source') IN ('conflict_resolution', 'ci_merge_rebase')
+                   ELSE 0 END",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten())
 }
 
 /// Drop a stopped-merge explanation once the thing it explained has ended
@@ -468,6 +517,13 @@ impl WorkDb {
         }
         crate::commit_and_publish(tx, pending, self.event_bus())?;
         Ok(cleared)
+    }
+
+    /// Why the merge attempt on `id` was stopped, in the words on its card.
+    /// `None` when no stopped-merge explanation is on the card any more.
+    pub fn merge_stopped_reason(&self, id: &str) -> Result<Option<String>> {
+        let conn = self.connect()?;
+        stopped_reason(&conn, id)
     }
 
     pub fn stop_merge_conflict_resolution(&self, id: &str, reason: &str) -> Result<bool> {
@@ -961,24 +1017,32 @@ mod tests {
     fn requested_merge_stays_visible_through_resolution_and_polling() {
         let (db, product, id, attempt) = fixture(true);
         for state in [None, Some("auto_merge_enabled")] {
-            db.update_task_pr_poll_state(
-                &id,
-                PrPollStateInput {
-                    caller: "merge_conflict_test",
-                    ci_required_state: "success",
-                    review_required_state: "approved",
-                    ci_required_detail: None,
-                    review_required_detail: None,
-                    merge_queue_state: state,
-                    merge_queue_detail: None,
-                    preserve_merge_queue_state: false,
-                    pr_mergeable_state: "conflicting",
-                    pr_merge_state_status: None,
-                    pr_head_sha: Some("old-head"),
-                    pr_updated_at: None,
-                },
-            )
-            .unwrap();
+            let outcome = db
+                .update_task_pr_poll_state(
+                    &id,
+                    PrPollStateInput {
+                        caller: "merge_conflict_test",
+                        ci_required_state: "success",
+                        review_required_state: "approved",
+                        ci_required_detail: None,
+                        review_required_detail: None,
+                        merge_queue_state: state,
+                        merge_queue_detail: None,
+                        preserve_merge_queue_state: false,
+                        pr_mergeable_state: "conflicting",
+                        pr_merge_state_status: None,
+                        pr_head_sha: Some("old-head"),
+                        pr_updated_at: None,
+                    },
+                )
+                .unwrap();
+            // The caller logs lane changes from this: a preserved lane must
+            // not read as a move to whatever GitHub's probe reported.
+            assert_eq!(
+                outcome.prior_merge_queue_state.as_deref(),
+                Some(RESOLVING_MERGE_CONFLICT)
+            );
+            assert_eq!(outcome.merge_queue_state.as_deref(), Some(RESOLVING_MERGE_CONFLICT));
             let task = card(&db, &product, &id);
             assert_eq!(task.status, TaskStatus::InReview);
             assert_eq!(task.review_section, None);
