@@ -510,21 +510,24 @@ fn bazel_resolution_inputs_sha256(repo_root: &Path) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// Resolve a Bazel label to its built executable, building it at most once per
-/// process for a given state of the workspace's Bazel inputs.
+/// Resolve a Bazel label to its built executable. A label in an external
+/// repository is built at most once per process for a given state of the
+/// workspace's Bazel inputs.
 ///
 /// Several checks declare the same tool (`format/bazel` and `lint/bazel` both
-/// run buildifier), and they run concurrently. Resolving per check meant each
-/// one ran its own `bazel build` and `bazel cquery` for the same label, and
-/// every one of those commands queues for the workspace's single Bazel server.
-/// The first caller for a label now does that work; callers that arrive while
-/// it runs wait for it, and later callers reuse the path.
+/// run buildifier) and run concurrently. Each resolution is a `bazel build` and
+/// a `bazel cquery`, and every Bazel command queues for the workspace's single
+/// server, so the first caller for a label does that work and callers that
+/// arrive while it runs wait for it and reuse the path.
 ///
-/// The slot is keyed on the label and on the contents of the files that decide
-/// what the label resolves to, so a `checkleft fix` pass that rewrites one of
-/// them is followed by a fresh resolution rather than the earlier answer. A
-/// failed resolution is not remembered: the next caller tries again and reports
-/// its own error.
+/// The slot is keyed on the label and on the contents of the workspace files
+/// that decide which external repository version a label resolves to (see
+/// [`BAZEL_RESOLUTION_INPUTS`]), so a pass that rewrites one of them is
+/// followed by a fresh resolution. A label in the main repository is never
+/// remembered: its BUILD files, sources and loaded `.bzl` files are inputs that
+/// no fixed file list covers, and a `checkleft fix` pass may rewrite them. A
+/// failed resolution is not remembered: the next caller tries again and
+/// reports its own error.
 pub(crate) fn resolve_bazel_target_executable(
     repo_root: &Path,
     target: &str,
@@ -595,6 +598,13 @@ pub(super) fn wait_for_bazel_tool_resolutions(max_wait: std::time::Duration) -> 
     *count == 0
 }
 
+/// Whether `target` names a target in an external repository (`@repo//...`),
+/// as opposed to the main repository (`//...`, `:name`, `@//...`, `@@//...`).
+fn is_external_repository_label(target: &str) -> bool {
+    let repo = target.trim_start_matches('@');
+    target.starts_with('@') && !repo.starts_with("//") && !repo.is_empty()
+}
+
 /// [`resolve_bazel_target_executable`] with the build step supplied, so the
 /// sharing can be tested without a Bazel workspace.
 fn resolve_bazel_target_executable_with(
@@ -603,6 +613,9 @@ fn resolve_bazel_target_executable_with(
     build: impl FnOnce() -> Result<PathBuf>,
 ) -> Result<PathBuf> {
     let _in_flight = ResolutionInFlight::enter();
+    if !is_external_repository_label(target) {
+        return build();
+    }
     let key = ResolvedToolKey {
         repo_root: repo_root.to_owned(),
         target: target.to_owned(),
@@ -761,6 +774,27 @@ mod tests {
         std::fs::write(repo.path().join("MODULE.bazel.lock"), "{}\n").unwrap();
         resolve("@tools//:fmt").unwrap();
         assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 6);
+    }
+
+    #[test]
+    fn main_repository_tools_are_resolved_afresh_every_time() {
+        // A tool built from this repository's own sources can change between
+        // fix passes in ways no fixed input list captures, so it is rebuilt.
+        let repo = tempfile::tempdir().unwrap();
+        let builds = std::sync::atomic::AtomicUsize::new(0);
+        for target in ["//tools:fmt", ":fmt", "@//tools:fmt", "@@//tools:fmt"] {
+            let before = builds.load(std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..2 {
+                resolve_bazel_target_executable_with(repo.path(), target, || {
+                    let n = builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(PathBuf::from(format!("/out/fmt-{n}")))
+                })
+                .unwrap();
+            }
+            assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst) - before, 2, "{target}");
+        }
+        assert!(is_external_repository_label("@tools//:fmt"));
+        assert!(is_external_repository_label("@@tools+//:fmt"));
     }
 
     #[test]

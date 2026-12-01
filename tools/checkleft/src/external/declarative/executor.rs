@@ -613,8 +613,11 @@ fn aspect_target_query(files: &[String], test_rdeps_kinds: &[String]) -> String 
 /// `<path prefix>/<name>` (for example `bazel-out/<config>/bin/<pkg>/<file>`),
 /// the same form `cquery --output=files` prints.
 ///
-/// Fails when the stream holds no build events at all, so a caller can tell an
-/// unreadable stream from a build that produced no files in those groups.
+/// Files a group lists inline (rather than as named sets) are included too.
+///
+/// Fails when the stream holds no build events, or no target completion events,
+/// so a caller can tell an unreadable stream from a build that produced no files
+/// in those groups.
 pub(super) fn output_group_files_from_build_events(events: &str, output_groups: &[String]) -> Result<Vec<String>> {
     use std::collections::{BTreeSet, HashMap};
 
@@ -632,9 +635,24 @@ pub(super) fn output_group_files_from_build_events(events: &str, output_groups: 
             .collect()
     }
 
+    fn file_path(file: &serde_json::Value) -> Option<String> {
+        let name = file.get("name")?.as_str()?;
+        let mut path: Vec<&str> = file
+            .get("pathPrefix")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        path.push(name);
+        Some(path.join("/"))
+    }
+
     let mut sets: HashMap<String, FileSet> = HashMap::new();
     let mut roots: Vec<String> = Vec::new();
+    let mut inline_files: Vec<String> = Vec::new();
     let mut saw_event = false;
+    let mut saw_completion = false;
     for (index, line) in events.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() {
@@ -654,18 +672,7 @@ pub(super) fn output_group_files_from_build_events(events: &str, output_groups: 
                 .and_then(serde_json::Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter_map(|file| {
-                    let name = file.get("name")?.as_str()?;
-                    let mut path: Vec<&str> = file
-                        .get("pathPrefix")
-                        .and_then(serde_json::Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(serde_json::Value::as_str)
-                        .collect();
-                    path.push(name);
-                    Some(path.join("/"))
-                })
+                .filter_map(file_path)
                 .collect();
             let children = named
                 .and_then(|named| named.get("fileSets"))
@@ -676,6 +683,7 @@ pub(super) fn output_group_files_from_build_events(events: &str, output_groups: 
         }
 
         if id.get("targetCompleted").is_some() {
+            saw_completion = true;
             for group in event
                 .pointer("/completed/outputGroup")
                 .and_then(serde_json::Value::as_array)
@@ -688,6 +696,16 @@ pub(super) fn output_group_files_from_build_events(events: &str, output_groups: 
                     .is_some_and(|name| output_groups.iter().any(|wanted| wanted == name));
                 if wanted {
                     roots.extend(group.get("fileSets").map(set_ids).unwrap_or_default());
+                    // `--experimental_build_event_output_group_mode` can ask for
+                    // a group's files inline instead of as named sets.
+                    inline_files.extend(
+                        group
+                            .get("inlineFiles")
+                            .and_then(serde_json::Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(file_path),
+                    );
                 }
             }
         }
@@ -695,8 +713,13 @@ pub(super) fn output_group_files_from_build_events(events: &str, output_groups: 
     if !saw_event {
         bail!("the build event stream contains no events");
     }
+    if !saw_completion {
+        // Without completion events the stream says nothing about which files
+        // the groups produced; an empty answer would read as "no findings".
+        bail!("the build event stream contains no target completion events");
+    }
 
-    let mut files = BTreeSet::new();
+    let mut files: BTreeSet<String> = inline_files.into_iter().collect();
     let mut visited = BTreeSet::new();
     let mut pending = roots;
     while let Some(set_id) = pending.pop() {
@@ -729,7 +752,45 @@ fn run_bazel_aspect_invocation(
     files: &[String],
     effective_severity: Option<Severity>,
 ) -> Result<Vec<Finding>> {
-    let bazel = PathBuf::from("bazel");
+    run_bazel_aspect_invocation_with(
+        Path::new("bazel"),
+        context,
+        invocation,
+        aspect,
+        files,
+        effective_severity,
+    )
+}
+
+/// [`run_bazel_aspect_invocation`] with the Bazel launcher supplied, so the
+/// command sequence can be tested against a stand-in launcher.
+#[cfg(test)]
+pub(super) fn run_bazel_aspect_with_launcher(
+    bazel: &Path,
+    repo_root: &Path,
+    invocation: &Invocation,
+    aspect: &BazelAspectInvocation,
+    files: &[String],
+    effective_severity: Option<Severity>,
+) -> Result<Vec<Finding>> {
+    let context = CheckExecutionContext {
+        repo_root,
+        check_id: "lint/rust",
+        deadline: CheckDeadline::new(60_000),
+        environment: None,
+        binaries: None,
+    };
+    run_bazel_aspect_invocation_with(bazel, context, invocation, aspect, files, effective_severity)
+}
+
+fn run_bazel_aspect_invocation_with(
+    bazel: &Path,
+    context: CheckExecutionContext<'_>,
+    invocation: &Invocation,
+    aspect: &BazelAspectInvocation,
+    files: &[String],
+    effective_severity: Option<Severity>,
+) -> Result<Vec<Finding>> {
     // CI's startup flags (--bazelrc, --max_idle_secs, ...) MUST prefix every
     // invocation below -- omitting them (or drifting from the wrapper `bazel()`
     // that CI scripts use) makes bazel spin up a second server for this same
@@ -738,14 +799,14 @@ fn run_bazel_aspect_invocation(
 
     // 1. Map changed files to the targets that own them, and — when the manifest
     //    names `test_rdeps_kinds` — to the same-package test targets that depend
-    //    on those. Both come from one `bazel query`: every Bazel command is a
-    //    round trip through the workspace's single-command server, so asking
-    //    twice doubled the time spent queueing for it. Files that bazel does not
+    //    on those. Both come from one `bazel query`, because every Bazel command
+    //    is a round trip through the workspace's single-command server and each
+    //    one queues for it. Files that bazel does not
     //    know (not in any package) would fail the query; tolerate partial
     //    results via --keep_going (exit 3 = partial success).
     let query_output = spawn(
         context,
-        &bazel,
+        bazel,
         &aspect_query_args(&startup_flags, aspect_target_query(files, &aspect.test_rdeps_kinds)),
         &invocation.id,
     )?;
@@ -761,7 +822,7 @@ fn run_bazel_aspect_invocation(
         );
         spawn(
             context,
-            &bazel,
+            bazel,
             &aspect_query_args(&startup_flags, aspect_target_query(files, &[])),
             &invocation.id,
         )?
@@ -849,7 +910,7 @@ fn run_bazel_aspect_invocation(
     let mut build_only_flags = expanded_build_flags.clone();
     build_only_flags.push(format!("--build_event_json_file={}", build_events.path().display()));
     let build_args = aspect_build_args(&startup_flags, &aspect_flags, &build_only_flags, &targets);
-    let build_output = spawn(context, &bazel, &build_args, &invocation.id)?;
+    let build_output = spawn(context, bazel, &build_args, &invocation.id)?;
     match invocation.exit.classify(build_output.exit_code) {
         ExitOutcome::Ok => return Ok(Vec::new()),
         ExitOutcome::Findings => {}
@@ -880,7 +941,7 @@ fn run_bazel_aspect_invocation(
                 "could not read output-group files from the build event stream; falling back to cquery"
             );
             let cquery_args = aspect_cquery_args(&startup_flags, &aspect_flags, &expanded_build_flags, &targets);
-            let cquery_output = spawn(context, &bazel, &cquery_args, &invocation.id)?;
+            let cquery_output = spawn(context, bazel, &cquery_args, &invocation.id)?;
             if cquery_output.exit_code != Some(0) {
                 bail!(
                     "bazel_aspect invocation `{}`: artifact discovery (cquery --output=files) failed (exit {}): {}",
