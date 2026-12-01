@@ -439,6 +439,20 @@ async fn repair_candidate(
                         ?err,
                         "pr-binding-repair sweep: failed to file merged-unsupported-base attention",
                     );
+                    // The binding is already cleared, so nothing will retry this
+                    // candidate. Leave a visible card rather than a silent gap.
+                    upsert_attention(
+                        work_db,
+                        candidate,
+                        ATTENTION_KIND_PR_BINDING_UNRESOLVED,
+                        "Bound to a PR this work item did not open",
+                        &format!(
+                            "The engine cleared a wrong binding to {bound}; the PR on this work item's branch, \
+                             {own_pr_url}, merged into a branch other than the repository default ({reason}) and \
+                             cannot be bound. Decide how to deliver this work.",
+                            bound = candidate.bound_pr_url,
+                        ),
+                    );
                 }
                 return parked;
             }
@@ -1266,6 +1280,49 @@ mod tests {
         );
         assert!(open.iter().all(|a| a.kind != ATTENTION_KIND_PR_BINDING_UNRESOLVED));
         assert!(open.iter().all(|a| a.kind != ATTENTION_KIND_PR_BINDING_REPAIR));
+    }
+
+    /// When the park does not succeed, the old binding is still in place, so a
+    /// `pr_merged_unsupported_base` row would be resolved by that binding on
+    /// the next reconciliation. It must not be filed until the real clear.
+    #[tokio::test]
+    async fn merged_non_default_own_pr_files_no_row_when_the_park_fails() {
+        use boss_engine_storage_values::attention_kinds::PR_MERGED_UNSUPPORTED_BASE;
+        let (_dir, db) = open_db();
+        let (_, task_id, _) = mis_bound_followup(&db, ORIGIN);
+        db.connect()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_unbind BEFORE UPDATE OF pr_url ON tasks
+                 WHEN NEW.pr_url IS NULL
+                 BEGIN SELECT RAISE(ABORT, 'injected park failure'); END;",
+            )
+            .unwrap();
+        let verifier = MapVerifier(HashMap::from([(1757, "boss/exec_foreign".into())]));
+        let checker = FakePrStateChecker::always(PrOpenState::Merged)
+            .with_base(crate::work::PrBaseVerdict::Refused("feature base".into()));
+        let outcome = run_one_pass(
+            &db,
+            &FixedDetector(PrStatus::Merged { url: OWN.into() }, StdMutex::default()),
+            &verifier,
+            Arc::new(checker),
+            &RecordingDocRefresher::default(),
+            &mut HashMap::new(),
+        )
+        .await;
+        assert_eq!(outcome.unresolved, 0, "{outcome:?}");
+        assert_eq!(
+            task(&db, &task_id).pr_url.as_deref(),
+            Some(ORIGIN),
+            "the binding is untouched"
+        );
+        assert!(
+            db.list_attention_items_for_work_item(&task_id)
+                .unwrap()
+                .iter()
+                .all(|a| a.kind != PR_MERGED_UNSUPPORTED_BASE),
+            "no merged-base row may be filed while the old binding remains"
+        );
     }
 
     /// Second primary execution on `task_id` (a resume / bounce-back), newer

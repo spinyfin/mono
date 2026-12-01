@@ -346,19 +346,31 @@ impl WorkDb {
         if recorded {
             return Ok(());
         }
+        // Remember the PR the work item already holds, if any. Reconciliation
+        // treats a *different* binding as the evidence a human took over, but
+        // the pre-existing binding is not corrective evidence and must not
+        // silently clear a card raised against another PR.
+        let bound_at_raise: Option<String> = tx
+            .query_row("SELECT pr_url FROM tasks WHERE id = ?1", params![work_item_id], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .flatten()
+            .filter(|url: &String| !url.is_empty());
         let now = now_string();
         tx.execute(
             "INSERT INTO work_attention_items (
                 id, execution_id, work_item_id, kind, status, title, body_markdown, created_at,
-                resolved_at, last_raised_at
-             ) VALUES (?1, NULL, ?2, ?3, 'open', ?4, ?5, ?6, NULL, ?6)",
+                resolved_at, last_raised_at, bound_pr_url_at_raise
+             ) VALUES (?1, NULL, ?2, ?3, 'open', ?4, ?5, ?6, NULL, ?6, ?7)",
             params![
                 next_id("attn"),
                 work_item_id,
                 PR_MERGED_UNSUPPORTED_BASE,
                 "PR merged into an unsupported base",
                 Self::merged_unsupported_base_detail(pr_url, reason),
-                now
+                now,
+                bound_at_raise
             ],
         )?;
         tx.commit()?;
@@ -384,6 +396,31 @@ impl WorkDb {
                 now_string(),
                 work_item_id,
                 boss_engine_storage_values::attention_kinds::PR_BASE_REFUSED
+            ],
+        )?)
+    }
+
+    /// Resolve late PR recovery's own open `pr_base_refused` row for this
+    /// exact PR (no execution, body `{pr_url}: {reason}`). The abandoned-branch
+    /// sweep calls this when it files `abandoned_branch_no_pr` for the same PR,
+    /// so one refused-open-PR condition never leaves two open cards. Matches
+    /// the URL by exact prefix, so `/pull/8` does not match `/pull/80`.
+    pub fn resolve_late_recovery_pr_base_refused_attention(&self, work_item_id: &str, pr_url: &str) -> Result<usize> {
+        let conn = self.connect()?;
+        let prefix = format!("{pr_url}:");
+        Ok(conn.execute(
+            "UPDATE work_attention_items
+             SET status = 'resolved', resolved_at = ?1
+             WHERE work_item_id = ?2
+               AND kind = ?3
+               AND status = 'open'
+               AND execution_id IS NULL
+               AND substr(body_markdown, 1, length(?4)) = ?4",
+            params![
+                now_string(),
+                work_item_id,
+                boss_engine_storage_values::attention_kinds::PR_BASE_REFUSED,
+                prefix
             ],
         )?)
     }

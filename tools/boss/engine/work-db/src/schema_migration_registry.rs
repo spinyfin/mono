@@ -259,6 +259,16 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
+            id: "20261201_0300_attention_bound_pr_at_raise".into(),
+            legacy_version: None,
+            apply: |conn| {
+                if !table_has_column(conn, "work_attention_items", "bound_pr_url_at_raise")? {
+                    conn.execute_batch("ALTER TABLE work_attention_items ADD COLUMN bound_pr_url_at_raise TEXT")?;
+                }
+                Ok(())
+            },
+        },
+        Migration {
             id: "20261118_0918_board_runtime_epoch_run_finished".into(),
             legacy_version: None,
             apply: queued_display::migrate,

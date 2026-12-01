@@ -789,6 +789,13 @@ async fn bind_and_record(
                  is cleared by reconciliation once a human binds the PR.",
                 execution_id = candidate.execution_id,
             );
+            // This sweep owns the open-refused-PR card. Late PR recovery may have
+            // filed its own `pr_base_refused` row for the same PR first; resolve
+            // it so the one condition is not shown twice (late recovery skips
+            // re-filing once this row names the PR).
+            if let Err(err) = work_db.resolve_late_recovery_pr_base_refused_attention(&candidate.work_item_id, pr_url) {
+                tracing::warn!(?err, "could not resolve late recovery's base refusal row");
+            }
             let title = "PR exists but does not target the default branch";
             if upsert_work_item_attention_if_changed(
                 work_db,
@@ -1022,7 +1029,7 @@ mod tests {
 
     use super::*;
     use crate::dispatch_events::{NoopDispatchEventSink, RecordingDispatchEventSink};
-    use crate::test_support::{create_test_chore_manual, create_test_product_with_repo, open_db};
+    use crate::test_support::{create_test_chore_manual, create_test_product_with_repo, open_db, open_db_arc};
     use crate::work::WorkItemPatch;
 
     const GRACE_SECS: i64 = TERMINATION_GRACE_SECS;
@@ -1260,47 +1267,92 @@ mod tests {
         }
     }
 
-    /// Late PR recovery owns the `{url}: {reason}` `pr_base_refused` row for an
-    /// open refused PR. The sweep must leave that row alone on every pass, so the
-    /// two paths never resolve and re-file each other's row.
+    /// One refused open PR is one condition with one owner. Late PR recovery
+    /// and this sweep both observe it; alternating the two real entry points,
+    /// in either starting order, must leave exactly one open card for the PR,
+    /// stop writing rows after the first cycle, and publish once.
     #[tokio::test]
-    async fn sweep_leaves_late_recovery_base_refusal_row_untouched() {
+    async fn late_recovery_and_sweep_leave_one_open_card_per_refused_pr() {
         use crate::work::{FakePrStateChecker, PrBaseVerdict, PrOpenState};
-        let (_dir, db) = open_db();
-        let (chore_id, _exec_id) = make_candidate_chore(&db, "late-owned-refusal");
+        use boss_engine_completion::tests::{StubPrDetector, TestHarness};
+        use boss_engine_storage_values::attention_kinds::{ATTENTION_KIND_ABANDONED_BRANCH_NO_PR, PR_BASE_REFUSED};
+
         let url = "https://github.com/foo/bar/pull/12";
-        let late_id = db
-            .upsert_work_item_attention(
-                &chore_id,
-                boss_engine_storage_values::attention_kinds::PR_BASE_REFUSED,
-                "PR must target the default branch",
-                &format!("{url}: feature base"),
-            )
-            .unwrap();
-        let creator = QueuePrAutoCreator::new(vec![]);
-        let sink = NoopDispatchEventSink;
-        let mut failures = HashMap::new();
-        for _ in 0..3 {
-            run_one_pass(
-                &db,
-                &FixedPrDetector(PrStatus::Fresh { url: url.into() }),
-                &creator,
+        for late_first in [true, false] {
+            let (_dir, db) = open_db_arc();
+            let (chore_id, exec_id) = make_candidate_chore(&db, "one-owner");
+            let checker = || -> Arc<dyn crate::work::PrStateChecker> {
                 Arc::new(
                     FakePrStateChecker::always(PrOpenState::Open)
                         .with_base(PrBaseVerdict::Refused("feature base".into())),
-                ),
-                &sink,
-                &mut failures,
-            )
-            .await;
-            let items = db.list_attention_items_for_work_item(&chore_id).unwrap();
-            let refused: Vec<_> = items
+                )
+            };
+            let status = PrStatus::Fresh { url: url.into() };
+            let harness = TestHarness::new(db.clone(), StubPrDetector::ok_status(status.clone()));
+            let handler = harness.handler.with_pr_state_checker(checker());
+            let publisher = harness.publisher.clone();
+            let candidate = crate::work::LatePrCandidate {
+                execution_id: exec_id.clone(),
+                work_item_id: chore_id.clone(),
+                repo_remote_url: "git@github.com:foo/bar.git".into(),
+                branch_naming: boss_protocol::BranchNaming::BossExecPrefix,
+                worker_branch_prefix: None,
+            };
+            let creator = QueuePrAutoCreator::new(vec![]);
+            let sink = NoopDispatchEventSink;
+            let mut failures = HashMap::new();
+            let mut totals = Vec::new();
+            for _ in 0..2 {
+                if late_first {
+                    assert!(matches!(
+                        handler.recheck_for_pr_late(&candidate).await,
+                        crate::completion::StopOutcome::PrBaseRefused { .. }
+                    ));
+                }
+                run_one_pass(
+                    &db,
+                    &FixedPrDetector(status.clone()),
+                    &creator,
+                    checker(),
+                    &sink,
+                    &mut failures,
+                )
+                .await;
+                if !late_first {
+                    assert!(matches!(
+                        handler.recheck_for_pr_late(&candidate).await,
+                        crate::completion::StopOutcome::PrBaseRefused { .. }
+                    ));
+                }
+                let items = db.list_attention_items_for_work_item(&chore_id).unwrap();
+                let open: Vec<_> = items
+                    .iter()
+                    .filter(|a| {
+                        a.status == "open"
+                            && (a.kind == PR_BASE_REFUSED || a.kind == ATTENTION_KIND_ABANDONED_BRANCH_NO_PR)
+                            && a.body_markdown.contains(&format!("{url}:"))
+                    })
+                    .collect();
+                assert_eq!(open.len(), 1, "late_first={late_first}: one open card: {items:?}");
+                assert_eq!(open[0].kind, ATTENTION_KIND_ABANDONED_BRANCH_NO_PR);
+                totals.push(items.len());
+            }
+            assert_eq!(
+                totals[0], totals[1],
+                "late_first={late_first}: no new rows after the first cycle"
+            );
+            let publishes = publisher
+                .events
+                .lock()
+                .await
                 .iter()
-                .filter(|a| a.kind == boss_engine_storage_values::attention_kinds::PR_BASE_REFUSED)
-                .collect();
-            assert_eq!(refused.len(), 1, "no new pr_base_refused rows: {items:?}");
-            assert_eq!(refused[0].id, late_id);
-            assert_eq!(refused[0].status, "open");
+                .filter(|(_, _, reason)| reason == PR_BASE_REFUSED)
+                .count();
+            assert_eq!(
+                publishes,
+                usize::from(late_first),
+                "late_first={late_first}: publish count"
+            );
         }
     }
 

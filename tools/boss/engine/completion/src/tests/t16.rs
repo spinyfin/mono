@@ -1201,6 +1201,47 @@ async fn late_recovery_checks_base_for_fresh_and_merged_prs() {
     }
 }
 
+/// The abandoned-branch sweep owns the open-refused-PR condition once its
+/// `abandoned_branch_no_pr` row names the PR; late recovery must not raise a
+/// second `pr_base_refused` card or publish for it.
+#[tokio::test]
+async fn late_recovery_skips_filing_when_the_sweep_already_names_the_pr() {
+    use crate::work::{FakePrStateChecker, PrBaseVerdict, PrOpenState};
+    let (_dir, db, _, work_item_id, execution_id) = abandoned_execution_fixture();
+    db.upsert_external_tracker_attention(
+        &work_item_id,
+        boss_engine_storage_values::attention_kinds::ATTENTION_KIND_ABANDONED_BRANCH_NO_PR,
+        "PR exists but does not target the default branch",
+        &format!("Execution finished: {OWN_PR}: feature/parent. Retarget the PR."),
+    )
+    .unwrap();
+    let TestHarness { handler, publisher, .. } = TestHarness::new(
+        db.clone(),
+        StubPrDetector::ok_status(PrStatus::Fresh { url: OWN_PR.into() }),
+    );
+    let handler = handler.with_pr_state_checker(Arc::new(
+        FakePrStateChecker::always(PrOpenState::Open).with_base(PrBaseVerdict::Refused("feature/parent".into())),
+    ));
+    let candidate = crate::work::LatePrCandidate {
+        execution_id,
+        work_item_id: work_item_id.clone(),
+        repo_remote_url: "git@github.com:spinyfin/mono.git".into(),
+        branch_naming: BranchNaming::BossExecPrefix,
+        worker_branch_prefix: None,
+    };
+    assert!(matches!(
+        handler.recheck_for_pr_late(&candidate).await,
+        StopOutcome::PrBaseRefused { .. }
+    ));
+    assert!(
+        db.list_attention_items_for_work_item(&work_item_id)
+            .unwrap()
+            .iter()
+            .all(|item| item.kind != boss_engine_storage_values::attention_kinds::PR_BASE_REFUSED)
+    );
+    assert!(publisher.events.lock().await.is_empty());
+}
+
 #[tokio::test]
 async fn late_recovery_dedupes_an_identical_open_base_refusal() {
     use crate::work::{FakePrStateChecker, PrBaseVerdict, PrOpenState};
@@ -1632,7 +1673,15 @@ async fn revision_implementation_skips_the_base_guard() {
 /// The exemptions for an already-bound PR and for a revision must hold on the
 /// merged path too: a merged PR on a non-default base is a normal stacked
 /// delivery there, not a refusal.
-async fn assert_merged_exemption_holds(db: &Arc<WorkDb>, work_item_id: &str, execution_id: &str) {
+#[derive(Clone, Copy, Debug)]
+enum MergedEntry {
+    Transition,
+    DeclaredDelivery,
+}
+
+/// Run one finalizer on its own fixture so the first entry point cannot
+/// terminalize the execution and short-circuit the second.
+async fn assert_merged_exemption_holds(db: &Arc<WorkDb>, work_item_id: &str, execution_id: &str, entry: MergedEntry) {
     use crate::work::{FakePrStateChecker, PrBaseVerdict, PrOpenState};
     let handler = TestHarness::new(
         db.clone(),
@@ -1644,49 +1693,119 @@ async fn assert_merged_exemption_holds(db: &Arc<WorkDb>, work_item_id: &str, exe
     ));
     let execution = db.get_execution(execution_id).unwrap();
     assert!(handler.guard_merged_pr_base(&execution, OWN_PR).await.is_none());
-    let transition = handler
-        .finalize_pr_transition(execution_id, OWN_PR.into(), WorkerPrCompletionTarget::Done, "test")
-        .await;
+    let outcome = match entry {
+        MergedEntry::Transition => {
+            handler
+                .finalize_pr_transition(execution_id, OWN_PR.into(), WorkerPrCompletionTarget::Done, "test")
+                .await
+        }
+        MergedEntry::DeclaredDelivery => handler.finalize_declared_delivery(&execution).await,
+    };
     assert!(
-        !matches!(transition, StopOutcome::MergedUnsupportedBaseRefused { .. }),
-        "{transition:?}"
+        !matches!(
+            outcome,
+            StopOutcome::MergedUnsupportedBaseRefused { .. }
+                | StopOutcome::PrBaseRefused { .. }
+                | StopOutcome::DbError
+                | StopOutcome::DetectorFailed
+        ),
+        "{entry:?}: {outcome:?}"
     );
-    let delivery = handler
-        .finalize_declared_delivery(&db.get_execution(execution_id).unwrap())
-        .await;
-    assert!(
-        !matches!(delivery, StopOutcome::MergedUnsupportedBaseRefused { .. }),
-        "{delivery:?}"
+    assert_ne!(
+        db.get_execution(execution_id).unwrap().status,
+        ExecutionStatus::Failed,
+        "{entry:?}"
     );
-    assert_ne!(db.get_execution(execution_id).unwrap().status, ExecutionStatus::Failed);
     assert!(
         db.list_attention_items_for_work_item(work_item_id)
             .unwrap()
             .iter()
-            .all(|item| item.kind != boss_engine_storage_values::attention_kinds::PR_MERGED_UNSUPPORTED_BASE)
+            .all(|item| item.kind != boss_engine_storage_values::attention_kinds::PR_MERGED_UNSUPPORTED_BASE),
+        "{entry:?}"
     );
 }
 
 #[tokio::test]
 async fn already_bound_pr_skips_the_merged_base_guard() {
+    for entry in [MergedEntry::Transition, MergedEntry::DeclaredDelivery] {
+        let workspace = tempdir().unwrap();
+        let (_dir, db, _, chore_id, execution_id) = followup_fixture(workspace.path());
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_url = ?2 WHERE id = ?1",
+                rusqlite::params![chore_id, OWN_PR],
+            )
+            .unwrap();
+        assert_merged_exemption_holds(&db, &chore_id, &execution_id, entry).await;
+        let WorkItem::Chore(task) = db.get_work_item(&chore_id).unwrap() else {
+            panic!("expected chore")
+        };
+        assert_eq!(task.pr_url.as_deref(), Some(OWN_PR), "{entry:?}: the bound PR is kept");
+    }
+}
+
+#[tokio::test]
+async fn revision_implementation_skips_the_merged_base_guard() {
+    for entry in [MergedEntry::Transition, MergedEntry::DeclaredDelivery] {
+        let workspace = tempdir().unwrap();
+        let (_dir, db, _product_id, revision_id, execution_id) =
+            revision_fixture(workspace.path(), OWN_PR, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_merged_exemption_holds(&db, &revision_id, &execution_id, entry).await;
+    }
+}
+
+/// A merged-base refusal raised while the work item already holds a different
+/// PR must stay open: that pre-existing binding is not a human taking over.
+#[tokio::test]
+async fn merged_base_refusal_with_a_preexisting_binding_survives_reconciliation() {
+    use crate::work::{FakePrStateChecker, PrBaseVerdict, PrOpenState};
+    const HELD_PR: &str = "https://github.com/spinyfin/mono/pull/7";
     let workspace = tempdir().unwrap();
     let (_dir, db, _, chore_id, execution_id) = followup_fixture(workspace.path());
     db.connect()
         .unwrap()
         .execute(
             "UPDATE tasks SET pr_url = ?2 WHERE id = ?1",
-            rusqlite::params![chore_id, OWN_PR],
+            rusqlite::params![chore_id, HELD_PR],
         )
         .unwrap();
-    assert_merged_exemption_holds(&db, &chore_id, &execution_id).await;
-}
-
-#[tokio::test]
-async fn revision_implementation_skips_the_merged_base_guard() {
-    let workspace = tempdir().unwrap();
-    let (_dir, db, _product_id, revision_id, execution_id) =
-        revision_fixture(workspace.path(), OWN_PR, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-    assert_merged_exemption_holds(&db, &revision_id, &execution_id).await;
+    let handler = TestHarness::new(
+        db.clone(),
+        StubPrDetector::ok_status(PrStatus::Merged { url: OWN_PR.into() }),
+    )
+    .handler
+    .with_pr_state_checker(Arc::new(
+        FakePrStateChecker::always(PrOpenState::Merged).with_base(PrBaseVerdict::Refused("feature base".into())),
+    ));
+    let execution = db.get_execution(&execution_id).unwrap();
+    assert!(matches!(
+        handler.guard_merged_pr_base(&execution, OWN_PR).await,
+        Some(StopOutcome::MergedUnsupportedBaseRefused { .. })
+    ));
+    let open_rows = || {
+        db.list_attention_items_for_work_item(&chore_id)
+            .unwrap()
+            .into_iter()
+            .filter(|item| {
+                item.kind == boss_engine_storage_values::attention_kinds::PR_MERGED_UNSUPPORTED_BASE
+                    && item.status == "open"
+            })
+            .count()
+    };
+    assert_eq!(open_rows(), 1);
+    db.reconcile_stale_attention_signals().unwrap();
+    assert_eq!(open_rows(), 1, "the existing binding must not clear the refusal");
+    db.update_work_item(
+        &chore_id,
+        crate::work::WorkItemPatch {
+            pr_url: Some("https://github.com/spinyfin/mono/pull/11".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.reconcile_stale_attention_signals().unwrap();
+    assert_eq!(open_rows(), 0, "a replacement binding is the human takeover");
 }
 
 /// A merged PR on a non-default base cannot be retargeted, so declared

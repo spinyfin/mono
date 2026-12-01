@@ -147,11 +147,11 @@ impl WorkerCompletionHandler {
     /// file a `pr_merged_unsupported_base` attention naming the unsupported
     /// base, and leave the work item unfinished so dependents stay blocked.
     /// An already-recorded row for this PR skips the error log and the
-    /// attention upsert. `guard_pr_base` and declared-delivery callers have
-    /// already probed GitHub; `recheck_for_pr_late` skips its probe only
-    /// for a non-live execution. A live execution is always failed, even
-    /// when the attention already exists; a database error from that write
-    /// is returned as [`StopOutcome::DbError`].
+    /// attention insert. Only a live execution is failed, even when the
+    /// attention already exists; a database error from that write is
+    /// returned as [`StopOutcome::DbError`]. Late recovery passes terminal
+    /// executions, so there it only files the attention and returns the
+    /// outcome.
     pub(super) async fn refuse_merged_unsupported_base(
         &self,
         execution: &crate::work::WorkExecution,

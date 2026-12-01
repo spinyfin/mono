@@ -261,12 +261,34 @@ fn unclearable_pr_base_attention_migration_resolves_legacy_rows() {
     let db = WorkDb::open(path.clone()).unwrap();
     let product = create_test_product_named(&db, "legacy-migration").id;
     let chore = create_test_chore(&db, product.clone(), "Do the thing").id;
-    let sibling = create_test_chore(&db, product, "Sibling").id;
+    let sibling = create_test_chore(&db, product.clone(), "Sibling").id;
     db.upsert_work_item_attention(&chore, PR_BASE_REFUSED, "t", "Cannot bind https://x/pull/1: stale")
         .unwrap();
     db.upsert_work_item_attention(&chore, ATTENTION_KIND_PR_BINDING_REPAIR, "t", "legacy")
         .unwrap();
     db.upsert_work_item_attention(&sibling, PR_BASE_REFUSED, "t", "https://x/pull/2: PR targets `feature`")
+        .unwrap();
+    // Negative cases: an execution-scoped row whose body merely starts with
+    // `Cannot bind`, and a `pr_binding_repair` row on a task that still holds a PR.
+    let scoped_execution = seed_execution_for_chore(&db, &product, "scoped");
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO work_attention_items (id, execution_id, work_item_id, kind, status, title, body_markdown, created_at, last_raised_at)
+             VALUES ('attn_scoped', ?1, NULL, ?2, 'open', 't', 'Cannot bind https://x/pull/3: scoped', '1', '1')",
+            rusqlite::params![scoped_execution, PR_BASE_REFUSED],
+        )
+        .unwrap();
+    let holder = create_test_chore(&db, product, "Holder").id;
+    db.update_work_item(
+        &holder,
+        WorkItemPatch {
+            pr_url: Some("https://x/pull/4".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.upsert_work_item_attention(&holder, ATTENTION_KIND_PR_BINDING_REPAIR, "t", "still bound")
         .unwrap();
     db.connect()
         .unwrap()
@@ -283,6 +305,44 @@ fn unclearable_pr_base_attention_migration_resolves_legacy_rows() {
         open_item_of_kind(&db, &sibling, PR_BASE_REFUSED).is_some(),
         "a late-recovery row must survive the migration"
     );
+    assert_eq!(
+        status_of(&db, "attn_scoped"),
+        "open",
+        "an execution-scoped `Cannot bind` row must survive the migration"
+    );
+    assert!(
+        open_item_of_kind(&db, &holder, ATTENTION_KIND_PR_BINDING_REPAIR).is_some(),
+        "a repair row on a task that still holds a PR must survive the migration"
+    );
+}
+
+/// A merged-base row filed while the work item already holds a different PR is
+/// not cleared by that pre-existing binding; only a later, different binding is
+/// the evidence a human took over.
+#[test]
+fn merged_unsupported_base_row_survives_the_preexisting_binding_until_a_new_bind() {
+    use boss_engine_storage_values::attention_kinds::PR_MERGED_UNSUPPORTED_BASE;
+    let (db, _product, chore) = chore_fixture("merged-base-preexisting-binding");
+    let bind = |url: &str| {
+        db.update_work_item(
+            &chore,
+            WorkItemPatch {
+                pr_url: Some(url.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    };
+    let held = "https://github.com/foo/bar/pull/7";
+    let merged = "https://github.com/foo/bar/pull/9";
+    bind(held);
+    db.file_merged_unsupported_base_attention(&chore, merged, "feature/parent")
+        .unwrap();
+    assert_eq!(db.reconcile_stale_attention_signals().unwrap().attentions_resolved, 0);
+    assert!(open_item_of_kind(&db, &chore, PR_MERGED_UNSUPPORTED_BASE).is_some());
+    bind("https://github.com/foo/bar/pull/11");
+    assert_eq!(db.reconcile_stale_attention_signals().unwrap().attentions_resolved, 1);
+    assert!(open_item_of_kind(&db, &chore, PR_MERGED_UNSUPPORTED_BASE).is_none());
 }
 
 // ── resolve_worker_signal_attentions_for_execution ─────────────────────────
