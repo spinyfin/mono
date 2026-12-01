@@ -607,10 +607,17 @@ impl WorkDb {
     /// task in its chain, with the number of revision tasks folded in. A
     /// revision's own review guides count with it. Backs the app's per-item cost
     /// section, which reports what the item cost all in.
+    ///
+    /// The walk includes tombstoned revisions: archiving a pending revision
+    /// does not un-spend its tokens, and a descendant reachable only through
+    /// a tombstone still belongs to the lifetime total.
     pub fn cost_records_for_work_item_with_revisions(&self, work_item_id: &str) -> Result<(Vec<CostRunRecord>, u32)> {
         let conn = self.connect()?;
         let mut task_ids = vec![work_item_id.to_owned()];
-        task_ids.extend(chain_helpers::collect_chain_revision_ids(&conn, work_item_id)?);
+        task_ids.extend(chain_helpers::collect_chain_revision_ids_including_deleted(
+            &conn,
+            work_item_id,
+        )?);
         let revisions = u32::try_from(task_ids.len() - 1).unwrap_or(u32::MAX);
         let source = cost_record_source();
         let owned = execution_owned_by_any_sql("?1");
@@ -1884,6 +1891,41 @@ mod tests {
         let (leaf, leaf_revisions) = db.cost_records_for_work_item_with_revisions("rev_b").unwrap();
         assert_eq!(leaf.len(), 1, "a revision's own cost does not pull in its parent");
         assert_eq!(leaf_revisions, 0);
+    }
+
+    #[test]
+    fn cost_records_with_revisions_count_tombstoned_revisions_and_descendants() {
+        let (_dir, db) = open_db();
+        let product_id = create_product(&db);
+        let conn = db.connect().unwrap();
+        insert_task(&conn, "root", &product_id, "chore", None);
+        insert_task(&conn, "rev_tombstoned", &product_id, "revision", Some("root"));
+        insert_task(&conn, "rev_nested", &product_id, "revision", Some("rev_tombstoned"));
+        conn.execute("UPDATE tasks SET deleted_at = '9' WHERE id = 'rev_tombstoned'", [])
+            .unwrap();
+        insert_run(&conn, "run_root", "exec_root", "root", "chore_implementation", 100);
+        insert_run(
+            &conn,
+            "run_tombstoned",
+            "exec_tombstoned",
+            "rev_tombstoned",
+            "revision_implementation",
+            200,
+        );
+        insert_run(
+            &conn,
+            "run_nested",
+            "exec_nested",
+            "rev_nested",
+            "revision_implementation",
+            300,
+        );
+        drop(conn);
+
+        let (records, revisions) = db.cost_records_for_work_item_with_revisions("root").unwrap();
+        let run_ids: Vec<&str> = records.iter().map(|record| record.run_id.as_str()).collect();
+        assert_eq!(run_ids, ["run_root", "run_tombstoned", "run_nested"]);
+        assert_eq!(revisions, 2);
     }
 
     #[test]

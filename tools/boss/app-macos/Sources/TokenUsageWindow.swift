@@ -116,12 +116,20 @@ struct TokenUsageWindow: View {
     @State private var preserveFiltersOnNextExperimentChange = false
     @State private var rollUpRevisions: Bool
     @AppStorage(TokenUsageEstimatePreference.key, store: BossDefaults.store) private var storedEstimateUsd = false
-    /// Capture scenes never read or write the stored preference, so a
-    /// screenshot is the same whatever the operator last chose.
+    /// Capture scenes use a fixed estimate setting, independent of the
+    /// saved preference.
     @State private var captureEstimateUsd: Bool
     /// A work item the window was asked to show (from a work-item cost
     /// section), held until the breakdown that contains it arrives.
     @State private var pendingFocusWorkItemId: String?
+    /// Query last sent for rows, and the generation that sent it, so a jump
+    /// settles only against the reply for that query — never a leftover
+    /// filtered all-history tree.
+    @State private var lastIssuedRowsQuery: TokenUsageQuery?
+    @State private var lastIssuedRowsGeneration: UInt64 = 0
+    @State private var lastAcceptedRowsGeneration: UInt64 = 0
+    /// Set when the jump's matching report is truncated and the item is absent.
+    @State private var focusMissedBecauseTruncated = false
     @State private var selectedFilterValues: [UsageDimension: Set<String>] = [:]
     @State private var selection: Set<TokenUsageTableNode.ID> = []
     @State private var sortOrder: [KeyPathComparator<TokenUsageTableNode>] = [
@@ -275,6 +283,7 @@ struct TokenUsageWindow: View {
             }
         }
         .onChange(of: queryFingerprint) { _, _ in
+            focusMissedBecauseTruncated = false
             guard hasAppeared else { return }
             debounceRefresh()
         }
@@ -304,6 +313,9 @@ struct TokenUsageWindow: View {
         }
         .onChange(of: chatModel.tokenUsage.report) { _, report in
             rebuildTree(from: report)
+            if chatModel.tokenUsage.generation == lastIssuedRowsGeneration {
+                lastAcceptedRowsGeneration = lastIssuedRowsGeneration
+            }
             applyCaptureSelection()
             applyPendingFocus(report)
             if tab == .breakdown, let report {
@@ -1012,6 +1024,11 @@ struct TokenUsageWindow: View {
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
+                if focusMissedBecauseTruncated {
+                    Text("The work item is not among the newest \(report.runCap) runs shown, so it cannot be selected. Narrow the range or add a filter.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
                 if let overlapNote = TokenUsageFormatter.overlappingExecutionFooterSentence(for: report.coverage) {
                     Text(overlapNote)
                         .font(.caption)
@@ -1167,7 +1184,7 @@ struct TokenUsageWindow: View {
             try? await Task.sleep(nanoseconds: 150_000_000)
             guard !Task.isCancelled else { return }
             guard chatModel.isConnected else { return }
-            chatModel.requestTokenUsage(makeQuery())
+            issueRowsQuery()
             if tab == .topRuns { requestTopRuns() }
             if tab == .overTime && (seriesInvalidated || seriesFingerprint != lastSeriesFingerprint) {
                 requestSeries()
@@ -1182,10 +1199,18 @@ struct TokenUsageWindow: View {
     /// series and experiment outcomes only while their respective tabs show.
     private func requestAll() {
         guard chatModel.isConnected else { return }
-        chatModel.requestTokenUsage(makeQuery())
+        issueRowsQuery()
         if tab == .overTime { requestSeries() }
         if tab == .topRuns { requestTopRuns() }
         if tab == .experiments { requestExperimentComparison() }
+    }
+
+    private func issueRowsQuery() {
+        let query = makeQuery()
+        chatModel.requestTokenUsage(query)
+        guard chatModel.tokenUsage.pendingRequestId != nil else { return }
+        lastIssuedRowsQuery = query
+        lastIssuedRowsGeneration = chatModel.tokenUsage.generation
     }
 
     /// Top runs share the window's range and estimate toggle and nothing else.
@@ -1315,26 +1340,49 @@ struct TokenUsageWindow: View {
         guard let request = chatModel.tokenUsageFocus else { return }
         chatModel.tokenUsageFocus = nil
         pendingFocusWorkItemId = request.workItemId
+        focusMissedBecauseTruncated = false
         tab = .breakdown
         range = .all
         groupPrimary = nil
         groupSecondary = nil
+        selectedExperiment = nil
+        selectedComparisonTarget = nil
         selectedFilterValues = [:]
         rollUpRevisions = true
         selection = []
         applyPendingFocus(chatModel.tokenUsage.report)
     }
 
-    /// Select the pending item when the tree holds it. A reply for the all-time
-    /// range that still lacks it means the item has no runs to show, so the
-    /// request is dropped rather than held forever.
+    /// Select the pending item only once a report for the jump's own query
+    /// has been accepted and its tree rebuilt. A leftover all-history report
+    /// (filtered, grouped, or from before this window issued a query) is
+    /// ignored. Absence in a truncated matching report is not treated as
+    /// "the item has no runs".
     private func applyPendingFocus(_ report: TokenUsageRowsReport?) {
-        guard let pending = pendingFocusWorkItemId, let report else { return }
-        if let node = TokenUsageTree.workItemNode(workItemId: pending, in: roots) {
-            selection = [node.id]
+        guard let pending = pendingFocusWorkItemId else { return }
+        let matchesIntendedQuery = lastAcceptedRowsGeneration == lastIssuedRowsGeneration
+            && lastIssuedRowsQuery.map(TokenUsageFocus.queryMatchesJump) == true
+            && TokenUsageFocus.queryMatchesJump(makeQuery())
+        let itemPresent = TokenUsageTree.workItemNode(workItemId: pending, in: roots) != nil
+        switch TokenUsageFocus.outcome(
+            itemPresent: itemPresent,
+            report: report,
+            matchesIntendedQuery: matchesIntendedQuery
+        ) {
+        case .wait:
+            return
+        case .select:
+            if let node = TokenUsageTree.workItemNode(workItemId: pending, in: roots) {
+                selection = [node.id]
+            }
             pendingFocusWorkItemId = nil
-        } else if report.sinceEpochS == 0 {
+            focusMissedBecauseTruncated = false
+        case .drop:
             pendingFocusWorkItemId = nil
+            focusMissedBecauseTruncated = false
+        case .truncated:
+            pendingFocusWorkItemId = nil
+            focusMissedBecauseTruncated = true
         }
     }
 

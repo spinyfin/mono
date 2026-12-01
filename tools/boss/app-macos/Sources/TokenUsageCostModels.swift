@@ -226,3 +226,44 @@ struct TokenUsageFocusRequest: Equatable, Sendable {
     var workItemId: String
     var token: UUID = UUID()
 }
+
+/// Whether a pending "Open in Token Usage" jump should select, wait, drop, or
+/// surface a truncated miss. Extracted so the keep/drop decision is a pure
+/// function of the matching report, not of whatever tree was on screen before
+/// the jump reset the query.
+enum TokenUsageFocusOutcome: Equatable, Sendable {
+    /// The item is in the tree of a report that matches the jump's query.
+    case select
+    /// Hold the request until that matching report arrives.
+    case wait
+    /// A complete matching report does not contain the item, so it has no runs.
+    case drop
+    /// A matching report was truncated and does not contain the item: absence
+    /// is not proof that the item has no runs.
+    case truncated
+}
+
+enum TokenUsageFocus {
+    /// The jump asks for unscoped all-history rows: no grouping, no filters,
+    /// no experiment, window starting at epoch 0.
+    static func queryMatchesJump(_ query: TokenUsageQuery) -> Bool {
+        query.sinceEpochS == 0
+            && query.filters.isEmpty
+            && query.groupBy.isEmpty
+            && query.experiment == nil
+    }
+
+    /// `matchesIntendedQuery` is true only for the unscoped all-history report
+    /// issued (or already accepted) for this jump — never for a leftover
+    /// filtered or grouped all-history tree.
+    static func outcome(
+        itemPresent: Bool,
+        report: TokenUsageRowsReport?,
+        matchesIntendedQuery: Bool
+    ) -> TokenUsageFocusOutcome {
+        guard matchesIntendedQuery, let report else { return .wait }
+        if itemPresent { return .select }
+        if report.truncated { return .truncated }
+        return .drop
+    }
+}

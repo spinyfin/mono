@@ -137,8 +137,8 @@ enum TokenUsageCapture {
             fputs("work-item-cost capture requires --capture-work-item-id <id>\n", stderr)
             exit(1)
         }
-        // The isolated instance has its own defaults suite, so this never
-        // touches the operator's preference.
+        // The isolated defaults suite leaves the saved Estimated USD
+        // preference unchanged.
         BossDefaults.store.set(true, forKey: TokenUsageEstimatePreference.key)
         model.startIfNeeded()
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {

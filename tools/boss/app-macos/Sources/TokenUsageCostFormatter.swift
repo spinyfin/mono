@@ -10,8 +10,8 @@ extension TokenUsageFormatter {
 
     // MARK: - Top runs
 
-    /// "T12 Fix cursor flicker" for a task, "(no task) · comment_1" for a run
-    /// whose execution is not bound to one.
+    /// `T<short id> <name>` for a task; `(no task) · <work item id>` for a
+    /// run not bound to one.
     static func workItemLabel(shortId: Int64?, workItemId: String, name: String) -> String {
         if let shortId {
             return "T\(shortId) \(name)"

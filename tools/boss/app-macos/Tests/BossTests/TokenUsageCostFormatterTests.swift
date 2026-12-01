@@ -553,4 +553,120 @@ final class TokenUsageCostFormatterTests: XCTestCase {
         model.requestTokenUsageFocus(workItemId: "task_a")
         XCTAssertNotEqual(model.tokenUsageFocus, first, "asking again for the same item is a new request")
     }
+
+    func testFocusJumpQueryIsUnscopedAllHistory() {
+        XCTAssertTrue(TokenUsageFocus.queryMatchesJump(focusJumpQuery()))
+        var filtered = focusJumpQuery()
+        filtered.filters = [UsageFilter(dimension: .driver, values: ["claude"])]
+        XCTAssertFalse(
+            TokenUsageFocus.queryMatchesJump(filtered),
+            "a filtered all-history query is not the jump's query"
+        )
+        var grouped = focusJumpQuery()
+        grouped.groupBy = [.driver]
+        XCTAssertFalse(TokenUsageFocus.queryMatchesJump(grouped))
+        var recent = focusJumpQuery()
+        recent.sinceEpochS = 1_784_000_000
+        XCTAssertFalse(TokenUsageFocus.queryMatchesJump(recent))
+        var experiment = focusJumpQuery()
+        experiment.experiment = "batched_search"
+        XCTAssertFalse(TokenUsageFocus.queryMatchesJump(experiment))
+    }
+
+    func testFocusSettlementWaitsForMatchingReport() {
+        let filteredAllHistory = focusRowsReport(sinceEpochS: 0, truncated: false)
+        XCTAssertEqual(
+            TokenUsageFocus.outcome(
+                itemPresent: false,
+                report: filteredAllHistory,
+                matchesIntendedQuery: false
+            ),
+            .wait,
+            "a leftover filtered all-history tree must not drop the jump"
+        )
+        XCTAssertEqual(
+            TokenUsageFocus.outcome(itemPresent: false, report: nil, matchesIntendedQuery: false),
+            .wait
+        )
+        XCTAssertEqual(
+            TokenUsageFocus.outcome(itemPresent: true, report: filteredAllHistory, matchesIntendedQuery: false),
+            .wait,
+            "presence in a stale tree is not a settle"
+        )
+    }
+
+    func testFocusSettlementSelectsWhenMatchingReportContainsItem() {
+        XCTAssertEqual(
+            TokenUsageFocus.outcome(
+                itemPresent: true,
+                report: focusRowsReport(sinceEpochS: 0, truncated: false),
+                matchesIntendedQuery: true
+            ),
+            .select
+        )
+    }
+
+    func testFocusSettlementDropsOnlyWhenMatchingReportIsComplete() {
+        XCTAssertEqual(
+            TokenUsageFocus.outcome(
+                itemPresent: false,
+                report: focusRowsReport(sinceEpochS: 0, truncated: false),
+                matchesIntendedQuery: true
+            ),
+            .drop
+        )
+    }
+
+    func testFocusSettlementTreatsTruncatedMissAsTruncatedNotNoRuns() {
+        XCTAssertEqual(
+            TokenUsageFocus.outcome(
+                itemPresent: false,
+                report: focusRowsReport(sinceEpochS: 0, truncated: true),
+                matchesIntendedQuery: true
+            ),
+            .truncated
+        )
+        XCTAssertEqual(
+            TokenUsageFocus.outcome(
+                itemPresent: true,
+                report: focusRowsReport(sinceEpochS: 0, truncated: true),
+                matchesIntendedQuery: true
+            ),
+            .select
+        )
+    }
+
+    private func focusJumpQuery() -> TokenUsageQuery {
+        TokenUsageQuery(
+            sinceEpochS: 0,
+            untilEpochS: 1_784_000_000,
+            filters: [],
+            groupBy: [],
+            rollUpRevisions: true,
+            estimateUsd: false
+        )
+    }
+
+    private func focusRowsReport(sinceEpochS: Int64, truncated: Bool) -> TokenUsageRowsReport {
+        TokenUsageRowsReport(
+            captureStartEpochS: 1,
+            coverage: UsageCoverage(
+                runsComplete: 0, runsPartial: 0, runsTotal: 0,
+                runsUnmeasured: 0, runsZero: 0, byCaveat: [], notes: [], runsPriceable: nil
+            ),
+            generatedAtEpochS: 3,
+            overall: measurement(),
+            runCap: 5_000,
+            sinceEpochS: sinceEpochS,
+            spansCaptureBoundary: false,
+            truncated: truncated,
+            untilEpochS: 4,
+            dimensionValues: [],
+            groupBy: [],
+            groups: [],
+            pricingGaps: [],
+            taskless: [],
+            tasks: []
+        )
+    }
 }
