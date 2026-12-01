@@ -561,6 +561,30 @@ fn aspect_cquery_args(
     args
 }
 
+/// Tags matching the default CI `bazel test` exclusion. Clippy test-rdep
+/// expansion must not pick up `manual` / `requires-credentials` tests: they
+/// often `crate =` the same library as the default test (a second full
+/// compile of a large crate) and are already omitted from default CI tests.
+const TEST_RDEPS_EXCEPT_TAGS: &str = "manual|requires-credentials";
+
+fn bazel_query_set(labels: &[String]) -> String {
+    labels
+        .iter()
+        .map(|label| format!("'{}'", label.replace('\'', "")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Same-package test rdeps of `targets`, minus opt-in / credential-only tests.
+fn aspect_test_rdeps_query(kinds: &[String], targets: &[String]) -> String {
+    let kinds = kinds.join("|");
+    let tests = format!(
+        "kind(\"{kinds}\", same_pkg_direct_rdeps(set({})))",
+        bazel_query_set(targets)
+    );
+    format!("{tests} except attr(tags, \"{TEST_RDEPS_EXCEPT_TAGS}\", {tests})")
+}
+
 /// Expand `{{severity_deny_flag}}` in a single `build_flags` entry.
 ///
 /// Returns `Some(expanded)` to keep the entry (with the template replaced), or
@@ -653,13 +677,7 @@ fn run_bazel_aspect_invocation(
     //     matching targets exist (or the query fails), proceed with just the
     //     non-test targets. The kinds are joined with `|` as a bazel kind() regex.
     if !aspect.test_rdeps_kinds.is_empty() && !targets.is_empty() {
-        let targets_set = targets
-            .iter()
-            .map(|t| format!("'{}'", t.replace('\'', "")))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let kinds = aspect.test_rdeps_kinds.join("|");
-        let test_query = format!("kind(\"{kinds}\", same_pkg_direct_rdeps(set({targets_set})))");
+        let test_query = aspect_test_rdeps_query(&aspect.test_rdeps_kinds, &targets);
         let test_query_args = aspect_query_args(&startup_flags, test_query);
         let test_query_output = spawn(context, &bazel, &test_query_args, &invocation.id)?;
         if matches!(test_query_output.exit_code, Some(0) | Some(3)) {

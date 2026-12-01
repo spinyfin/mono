@@ -115,6 +115,36 @@ fn ci_flags_follow_the_subcommand_and_precede_other_flags() {
 }
 
 #[test]
+fn aspect_test_rdeps_query_excludes_manual_and_credential_tests() {
+    let query = aspect_test_rdeps_query(
+        &["rust_test".to_owned()],
+        &["//tools/boss/engine/core:runtime".to_owned()],
+    );
+    assert_eq!(
+        query,
+        "kind(\"rust_test\", same_pkg_direct_rdeps(set('//tools/boss/engine/core:runtime'))) \
+except attr(tags, \"manual|requires-credentials\", \
+kind(\"rust_test\", same_pkg_direct_rdeps(set('//tools/boss/engine/core:runtime'))))"
+    );
+}
+
+#[test]
+fn aspect_test_rdeps_query_joins_kinds_and_quotes_each_target() {
+    let query = aspect_test_rdeps_query(
+        &["rust_test".to_owned(), "rust_doc_test".to_owned()],
+        &["//pkg:lib".to_owned(), "//pkg:bin".to_owned()],
+    );
+    assert!(
+        query.starts_with("kind(\"rust_test|rust_doc_test\", same_pkg_direct_rdeps(set('//pkg:lib' '//pkg:bin')))"),
+        "kinds must be a kind() regex and targets a quoted set; got {query}"
+    );
+    assert!(
+        query.contains("except attr(tags, \"manual|requires-credentials\""),
+        "opt-in tests must be excluded from Clippy test-rdep expansion; got {query}"
+    );
+}
+
+#[test]
 fn conflicting_version_selectors_fail_with_actionable_error() {
     let repo = tempfile::tempdir().unwrap();
     std::fs::write(repo.path().join(".bazelversion"), "7.4.1").unwrap();
