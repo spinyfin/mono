@@ -550,7 +550,7 @@ fn read_bazelrc_file(
         return;
     };
 
-    let logical_lines = match bazel_support::logical_bazelrc_lines(&contents) {
+    let logical_lines = match crate::bazelrc_lex::logical_bazelrc_lines(&contents) {
         Ok(lines) => lines,
         Err(_) => {
             let sha = file_sha256(&canonical).unwrap_or_default();
@@ -564,7 +564,7 @@ fn read_bazelrc_file(
     };
 
     for (_line_no, raw_line) in logical_lines {
-        let tokens = match bazel_support::shell_split(&raw_line) {
+        let tokens = match crate::bazelrc_lex::shell_split(&raw_line) {
             Ok(tokens) => tokens,
             Err(_) => {
                 let trimmed = raw_line.trim();
@@ -620,6 +620,9 @@ fn collect_module_bazel_referenced_files(repo_root: &Path) -> BTreeSet<String> {
         return BTreeSet::new();
     };
     let mut out = BTreeSet::new();
+    let mut bzl_queue = Vec::new();
+    let mut visited_bzl = HashSet::new();
+
     for literal in extract_double_quoted_literals(&contents) {
         let normalized = literal.strip_prefix("@@").unwrap_or(&literal);
         if !normalized.starts_with("//") {
@@ -628,23 +631,134 @@ fn collect_module_bazel_referenced_files(repo_root: &Path) -> BTreeSet<String> {
         if let Some(rel_path) = source_label_to_path(normalized) {
             let abs = repo_root.join(&rel_path);
             if abs.is_file() {
-                out.insert(slash_path(&rel_path));
+                let rel_str = slash_path(&rel_path);
+                if rel_str.ends_with(".bzl") && visited_bzl.insert(rel_str.clone()) {
+                    bzl_queue.push(rel_str.clone());
+                }
+                out.insert(rel_str);
             }
         }
-        if let Some(rest) = normalized.strip_prefix("//") {
-            let pkg = rest.split_once(':').map_or(rest, |(pkg, _)| pkg);
-            let pkg_dir = if pkg.is_empty() {
-                repo_root.to_path_buf()
-            } else {
-                repo_root.join(pkg)
-            };
-            for candidate in ["BUILD.bazel", "BUILD"] {
-                let candidate_abs = pkg_dir.join(candidate);
-                if candidate_abs.is_file()
-                    && let Ok(rel) = candidate_abs.strip_prefix(repo_root)
-                {
-                    out.insert(slash_path(rel));
+        record_package_build_files(repo_root, normalized, &mut out);
+    }
+
+    // Follow first-party `load(...)` chains from MODULE.bazel extension `.bzl`
+    // files (e.g. `load(":codex_cli_version.bzl", ...)` or `load("//pkg:defs.bzl", ...)`).
+    while let Some(bzl_rel) = bzl_queue.pop() {
+        let Ok(bzl_text) = fs::read_to_string(repo_root.join(&bzl_rel)) else {
+            continue;
+        };
+        let bzl_pkg = Path::new(&bzl_rel).parent().map(slash_path).unwrap_or_default();
+        for load_label in extract_bzl_load_labels(&bzl_text) {
+            let normalized = load_label.strip_prefix("@@").unwrap_or(&load_label);
+            let resolved_label = if let Some(local_file) = normalized.strip_prefix(':') {
+                if bzl_pkg.is_empty() {
+                    format!("//:{local_file}")
+                } else {
+                    format!("//{bzl_pkg}:{local_file}")
                 }
+            } else if normalized.starts_with("//") {
+                normalized.to_string()
+            } else {
+                continue;
+            };
+
+            if let Some(rel_path) = source_label_to_path(&resolved_label) {
+                let abs = repo_root.join(&rel_path);
+                if abs.is_file() {
+                    let rel_str = slash_path(&rel_path);
+                    if rel_str.ends_with(".bzl") && visited_bzl.insert(rel_str.clone()) {
+                        bzl_queue.push(rel_str.clone());
+                    }
+                    out.insert(rel_str);
+                }
+            }
+            record_package_build_files(repo_root, &resolved_label, &mut out);
+        }
+    }
+
+    out
+}
+
+fn record_package_build_files(repo_root: &Path, normalized_label: &str, out: &mut BTreeSet<String>) {
+    if let Some(rest) = normalized_label.strip_prefix("//") {
+        let pkg = rest.split_once(':').map_or(rest, |(pkg, _)| pkg);
+        let pkg_dir = if pkg.is_empty() {
+            repo_root.to_path_buf()
+        } else {
+            repo_root.join(pkg)
+        };
+        for candidate in ["BUILD.bazel", "BUILD"] {
+            let candidate_abs = pkg_dir.join(candidate);
+            if candidate_abs.is_file()
+                && let Ok(rel) = candidate_abs.strip_prefix(repo_root)
+            {
+                out.insert(slash_path(rel));
+            }
+        }
+    }
+}
+
+/// Extract the first string literal argument from every `load(...)` call in a
+/// Starlark `.bzl` file (handles both single-line and multi-line `load(\n "...").`).
+fn extract_bzl_load_labels(contents: &str) -> Vec<String> {
+    let mut stripped = String::with_capacity(contents.len());
+    for line in contents.lines() {
+        let mut in_s = false;
+        let mut in_d = false;
+        let mut esc = false;
+        for ch in line.chars() {
+            if esc {
+                stripped.push(ch);
+                esc = false;
+                continue;
+            }
+            if ch == '\\' && (in_s || in_d) {
+                stripped.push(ch);
+                esc = true;
+                continue;
+            }
+            if ch == '\'' && !in_d {
+                in_s = !in_s;
+            } else if ch == '"' && !in_s {
+                in_d = !in_d;
+            } else if ch == '#' && !in_s && !in_d {
+                break;
+            }
+            stripped.push(ch);
+        }
+        stripped.push('\n');
+    }
+
+    let mut out = Vec::new();
+    let bytes = stripped.as_bytes();
+    let mut idx = 0;
+    while let Some(rel_pos) = stripped[idx..].find("load(") {
+        let pos = idx + rel_pos;
+        let preceded_by_ident = pos > 0 && {
+            let prev = bytes[pos - 1];
+            prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'.'
+        };
+        idx = pos + "load(".len();
+        if preceded_by_ident {
+            continue;
+        }
+        let rest = stripped[idx..].trim_start();
+        let Some(quote) = rest.chars().next().filter(|&c| c == '"' || c == '\'') else {
+            continue;
+        };
+        let mut label = String::new();
+        let mut escaped = false;
+        for ch in rest[1..].chars() {
+            if escaped {
+                label.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == quote {
+                out.push(label);
+                break;
+            } else {
+                label.push(ch);
             }
         }
     }
@@ -711,27 +825,52 @@ fn is_stamped_build(build_flags: &[String], bazelrc_lines: &[String]) -> bool {
 }
 
 fn read_repo_head(repo_root: &Path) -> Option<String> {
-    if let Some(sha) = run_head_cmd("git", &["rev-parse", "HEAD"], repo_root) {
+    if let Some(sha) = read_git_head_for_exact_root(repo_root) {
         return Some(sha);
     }
     // Cube secondary jj workspaces have no `.git/` at the workspace root; fall
-    // back to `jj` before giving up and skipping the cache for stamped builds.
-    run_head_cmd("jj", &["log", "-r", "@", "--no-graph", "-T", "commit_id"], repo_root)
-}
-
-fn run_head_cmd(program: &str, args: &[&str], repo_root: &Path) -> Option<String> {
-    let output = Command::new(program)
-        .args(args)
-        .current_dir(repo_root)
+    // back to `jj` with `--ignore-working-copy` so reading the cache key never
+    // snapshots the working copy or mutates the workspace op log.
+    let mut cmd = Command::new("jj");
+    cmd.arg("--ignore-working-copy")
+        .arg("-R")
+        .arg(repo_root)
+        .args(["log", "-r", "@", "--no-graph", "-T", "commit_id"])
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        .stderr(Stdio::null());
+    let output = cmd.output().ok()?;
     if !output.status.success() {
         return None;
     }
     let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
     (!sha.is_empty()).then_some(sha)
+}
+
+fn read_git_head_for_exact_root(repo_root: &Path) -> Option<String> {
+    let mut cmd = Command::new("git");
+    cmd.args(["rev-parse", "--show-toplevel", "HEAD"])
+        .current_dir(repo_root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // Prevent git from walking upward into an unrelated enclosing git repo
+    // (for example, a non-git or jj workspace nested inside a parent repo).
+    if let Some(parent) = repo_root.parent() {
+        cmd.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut lines = stdout.lines();
+    let toplevel = lines.next()?.trim();
+    let sha = lines.next()?.trim();
+    if toplevel.is_empty() || sha.is_empty() {
+        return None;
+    }
+    let canon_root = fs::canonicalize(repo_root).ok()?;
+    let canon_toplevel = fs::canonicalize(toplevel).ok()?;
+    (canon_toplevel == canon_root).then(|| sha.to_string())
 }
 
 #[cfg(test)]
@@ -985,5 +1124,84 @@ mod tests {
         let ignore: BTreeSet<String> = parse_bazelignore(root);
         let files = list_package_files(root, "tools/checkleft", &ignore).unwrap();
         assert_eq!(files, vec!["BUILD.bazel", "src/main.rs"]);
+    }
+
+    #[test]
+    fn stamped_build_does_not_resolve_enclosing_parent_git_repo() {
+        use std::process::Command;
+
+        let temp = TempDir::new().unwrap();
+        let parent_repo = temp.path().join("enclosing-git-repo");
+        let nested_workspace = parent_repo.join("nested-non-git-workspace");
+        fs::create_dir_all(&nested_workspace).unwrap();
+
+        let init = Command::new("git")
+            .arg("init")
+            .current_dir(&parent_repo)
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "git init failed: {:?}", init);
+        let symref = Command::new("git")
+            .args(["symbolic-ref", "HEAD", "refs/heads/main"])
+            .current_dir(&parent_repo)
+            .output()
+            .unwrap();
+        assert!(symref.status.success(), "git symbolic-ref failed: {:?}", symref);
+        let commit = Command::new("git")
+            .args(["-c", "user.email=t@t.com", "-c", "user.name=T"])
+            .args(["commit", "--allow-empty", "-m", "initial"])
+            .current_dir(&parent_repo)
+            .output()
+            .unwrap();
+        assert!(commit.status.success(), "git commit failed: {:?}", commit);
+
+        assert!(
+            super::read_repo_head(&parent_repo).is_some(),
+            "exact git repo root must resolve HEAD"
+        );
+        assert_eq!(
+            super::read_repo_head(&nested_workspace),
+            None,
+            "nested non-git directory must not inherit enclosing parent git repo HEAD"
+        );
+    }
+
+    #[test]
+    fn module_bazel_extension_transitive_bzl_load_changes_env_key() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("tools/ext")).unwrap();
+        fs::create_dir_all(root.join("tools/shared")).unwrap();
+        fs::write(
+            root.join("MODULE.bazel"),
+            "ext = use_extension(\"//tools/ext:ext.bzl\", \"my_ext\")\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tools/ext/ext.bzl"),
+            "load(\":version.bzl\", \"VER\")\nload(\"//tools/shared:defs.bzl\", \"DEF\")\n",
+        )
+        .unwrap();
+        fs::write(root.join("tools/ext/version.bzl"), "VER = \"1.0\"\n").unwrap();
+        fs::write(root.join("tools/shared/defs.bzl"), "DEF = \"a\"\n").unwrap();
+
+        let refs = collect_module_bazel_referenced_files(root);
+        assert!(refs.contains("tools/ext/ext.bzl"));
+        assert!(refs.contains("tools/ext/version.bzl"));
+        assert!(refs.contains("tools/shared/defs.bzl"));
+
+        let flags = vec!["--compilation_mode=opt".to_string()];
+        let k1 = compute_env_key(5, root, "//tools/checkleft:checkleft", &flags, &[]).unwrap();
+
+        fs::write(root.join("tools/ext/version.bzl"), "VER = \"2.0\"\n").unwrap();
+        let k2 = compute_env_key(5, root, "//tools/checkleft:checkleft", &flags, &[]).unwrap();
+        assert_ne!(k1, k2, "editing transitively loaded :version.bzl must change env_key");
+
+        fs::write(root.join("tools/shared/defs.bzl"), "DEF = \"b\"\n").unwrap();
+        let k3 = compute_env_key(5, root, "//tools/checkleft:checkleft", &flags, &[]).unwrap();
+        assert_ne!(
+            k2, k3,
+            "editing transitively loaded //tools/shared:defs.bzl must change env_key"
+        );
     }
 }

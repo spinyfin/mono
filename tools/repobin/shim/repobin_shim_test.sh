@@ -540,15 +540,86 @@ fi
 kill "$bg_pid" 2>/dev/null || true
 pass "bazel child processes do not inherit flock fd 9"
 
-# 22. shim-repobin/ is pruned to REPOBIN_SHIM_MAX_CACHE_ENTRIES.
+# 22. shim-repobin/ prunes by last-used time (LRU) and respects the grace window.
 prune_cache="$tmp/prune-shim-cache"
 for rev in 1 2 3 4 5; do
   printf '%s\n' "fn main() { /* prune-rev-$rev */ }" > "$cached_ws_a/tools/repobin/src/main.rs"
-  run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$prune_cache" REPOBIN_SHIM_MAX_CACHE_ENTRIES=3 bin/checkleft run
+  run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$prune_cache" REPOBIN_SHIM_MAX_CACHE_ENTRIES=3 REPOBIN_SHIM_PRUNE_GRACE_SECS=0 bin/checkleft run
   [[ $rc -eq 0 ]] || fail "prune rev $rev failed ($rc): $(cat "$tmp/stderr")"
 done
 kept_count="$(find "$prune_cache/shim-repobin" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d '[:space:]')"
 [[ "$kept_count" -eq 3 ]] || fail "expected shim-repobin to be pruned to 3 entries, got $kept_count"
-pass "shim-repobin cache prunes evicted entries"
+pass "shim-repobin cache prunes evicted entries when outside grace window"
+
+# 23. Grace window protects recently used entries from concurrent eviction, and
+#     warm hits update .last-used so hot entries survive LRU eviction.
+grace_cache="$tmp/grace-shim-cache"
+for rev in 1 2 3 4; do
+  printf '%s\n' "fn main() { /* grace-rev-$rev */ }" > "$cached_ws_a/tools/repobin/src/main.rs"
+  run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$grace_cache" REPOBIN_SHIM_MAX_CACHE_ENTRIES=2 REPOBIN_SHIM_PRUNE_GRACE_SECS=60 bin/checkleft run
+  [[ $rc -eq 0 ]] || fail "grace rev $rev failed ($rc): $(cat "$tmp/stderr")"
+done
+grace_kept="$(find "$grace_cache/shim-repobin" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d '[:space:]')"
+[[ "$grace_kept" -eq 4 ]] || fail "grace window must protect recently used entries from eviction, got $grace_kept"
+
+lru_cache="$tmp/lru-shim-cache"
+for rev in 1 2 3; do
+  printf '%s\n' "fn main() { /* lru-rev-$rev */ }" > "$cached_ws_a/tools/repobin/src/main.rs"
+  run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$lru_cache" REPOBIN_SHIM_MAX_CACHE_ENTRIES=3 REPOBIN_SHIM_PRUNE_GRACE_SECS=0 bin/checkleft run
+  [[ $rc -eq 0 ]] || fail "lru rev $rev failed ($rc): $(cat "$tmp/stderr")"
+done
+# Age all three entries so rev 1 is oldest, then warm-hit rev 1 to refresh its .last-used.
+perl -e '
+  my ($dir) = @ARGV;
+  opendir(my $dh, $dir) or die $!;
+  my @ds = sort grep { !/^\./ && -d "$dir/$_" } readdir($dh);
+  closedir($dh);
+  my $t = time() - 300;
+  for my $d (@ds) {
+    utime($t, $t, "$dir/$d/.last-used", "$dir/$d");
+    $t += 10;
+  }
+' "$lru_cache/shim-repobin"
+printf '%s\n' "fn main() { /* lru-rev-1 */ }" > "$cached_ws_a/tools/repobin/src/main.rs"
+rm -f "$bazel_log"
+run_in "$cached_ws_a" env PATH="$decoy_dir:$nobazel_dir" REPOBIN_CACHE_DIR="$lru_cache" bin/checkleft run
+[[ $rc -eq 0 ]] || fail "lru rev-1 warm hit failed ($rc): $(cat "$tmp/stderr")"
+[[ ! -e "$bazel_log" ]] || fail "lru rev-1 warm hit unexpectedly invoked bazel"
+# Add rev 4 with max=3: rev-1 (recently hit) must survive!
+printf '%s\n' "fn main() { /* lru-rev-4 */ }" > "$cached_ws_a/tools/repobin/src/main.rs"
+run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$lru_cache" REPOBIN_SHIM_MAX_CACHE_ENTRIES=3 REPOBIN_SHIM_PRUNE_GRACE_SECS=0 bin/checkleft run
+[[ $rc -eq 0 ]] || fail "lru rev-4 failed ($rc): $(cat "$tmp/stderr")"
+# Confirm rev-1 is still a warm hit without bazel.
+printf '%s\n' "fn main() { /* lru-rev-1 */ }" > "$cached_ws_a/tools/repobin/src/main.rs"
+rm -f "$bazel_log"
+run_in "$cached_ws_a" env PATH="$decoy_dir:$nobazel_dir" REPOBIN_CACHE_DIR="$lru_cache" bin/checkleft run
+[[ $rc -eq 0 ]] || fail "lru rev-1 should have survived eviction ($rc): $(cat "$tmp/stderr")"
+[[ ! -e "$bazel_log" ]] || fail "hot lru rev-1 was evicted instead of cold entry"
+pass "shim cache respects grace window and evicts LRU entries rather than hot ones"
+
+# 24. Inherited --action_env variables in .bazelrc and transitively loaded
+#     extension .bzl files invalidate the shim cache key.
+env_cache="$tmp/env-shim-cache"
+mkdir -p "$cached_ws_a/tools/ext"
+printf '%s\n' 'build --action_env=CUSTOM_TOOL_FLAG' > "$cached_ws_a/.bazelrc"
+printf '%s\n' 'module(name = "mono")' 'ext = use_extension("//tools/ext:ext.bzl", "my_ext")' > "$cached_ws_a/MODULE.bazel"
+printf '%s\n' 'load(":ver.bzl", "VER")' > "$cached_ws_a/tools/ext/ext.bzl"
+printf '%s\n' 'VER = "1"' > "$cached_ws_a/tools/ext/ver.bzl"
+rm -f "$bazel_log"
+run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$env_cache" CUSTOM_TOOL_FLAG=alpha bin/checkleft run
+[[ $rc -eq 0 ]] || fail "action_env initial run failed ($rc): $(cat "$tmp/stderr")"
+[[ -f "$bazel_log" ]] || fail "action_env initial run did not invoke bazel"
+# Changing CUSTOM_TOOL_FLAG must invalidate shim key.
+rm -f "$bazel_log"
+run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$env_cache" CUSTOM_TOOL_FLAG=beta bin/checkleft run
+[[ $rc -eq 0 ]] || fail "action_env changed run failed ($rc): $(cat "$tmp/stderr")"
+[[ -f "$bazel_log" ]] || fail "changing --action_env variable value did not invalidate shim cache"
+# Editing transitively loaded :ver.bzl must invalidate shim key.
+printf '%s\n' 'VER = "2"' > "$cached_ws_a/tools/ext/ver.bzl"
+rm -f "$bazel_log"
+run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$env_cache" CUSTOM_TOOL_FLAG=beta bin/checkleft run
+[[ $rc -eq 0 ]] || fail "transitive bzl edit run failed ($rc): $(cat "$tmp/stderr")"
+[[ -f "$bazel_log" ]] || fail "editing transitively loaded .bzl file did not invalidate shim cache"
+pass "inherited --action_env values and transitive extension .bzl loads invalidate shim cache"
 
 echo "all repobin shim checks passed"

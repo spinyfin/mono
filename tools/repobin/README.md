@@ -46,8 +46,10 @@ CI, repobin builds inside a per-repo dedicated output base
 cross-process `flock` (`$REPOBIN_CACHE_DIR/locks/build-<repo-id>.lock`) so
 concurrent workspaces share a single build and never queue behind or flip the
 analysis cache of a workspace's own `bazel test` server. Evicted manifest
-entries are pruned from `$REPOBIN_CACHE_DIR/binaries/`, and targets with
-non-trivial `.runfiles` execute in place from the output base. A _repo cache_
+entries are pruned from `$REPOBIN_CACHE_DIR/binaries/` under a short global
+index lock (`$REPOBIN_CACHE_DIR/locks/cache-index.lock`), and targets with
+non-trivial `.runfiles` are cached in place with executable and runfiles
+SHA-256 verification so warm runs still skip Bazel. A _repo cache_
 backs default mode: HEAD-tracking and pinned checkouts live in separate slots,
 refreshes are gated by a fetch stamp and `git ls-remote`, and concurrent
 invocations serialise on a per-cache `flock`.

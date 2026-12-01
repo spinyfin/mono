@@ -111,13 +111,17 @@ pub(crate) fn plan_from_target<B: BazelAdapter>(
         });
     }
 
-    // Snapshot the full input set (witness hashes and glob directory listings)
-    // *before* invoking Bazel so we can verify nothing mutated mid-build before
-    // publishing into the shared cache.
+    // Snapshot the full input set (normalized source closure, witness hashes,
+    // and glob directory listings) *before* invoking Bazel so we can re-query
+    // and verify neither the dependency closure nor any input mutated mid-build
+    // before publishing into the shared cache.
     let pre_snapshot = if cache_root.is_some() && env_key_pre.is_some() {
         match bazel.resolve_source_files(repo_root, target) {
-            Ok(source_files) => dispatch_cache::collect_witnesses_and_globs(repo_root, target, &source_files)
-                .map(|collected| (source_files, collected)),
+            Ok(source_files) => {
+                let closure = dispatch_cache::normalize_source_closure(repo_root, &source_files);
+                let collected = dispatch_cache::collect_witnesses_and_globs(repo_root, target, &source_files);
+                closure.zip(collected)
+            }
             Err(error) => {
                 trace(format_args!(
                     "dispatch-cache pre-build source query failed, skipping cache record: {error}"
@@ -136,12 +140,28 @@ pub(crate) fn plan_from_target<B: BazelAdapter>(
     bazel.build(repo_root, target)?;
     let mut executable_path = bazel.resolve_executable(repo_root, target)?;
 
-    if let (Some(root), Some(key_pre), Some((source_files, inputs_pre))) =
+    if let (Some(root), Some(key_pre), Some((closure_pre, inputs_pre))) =
         (cache_root, env_key_pre.as_deref(), pre_snapshot)
     {
         let env_key_post = compute_env_key(CACHE_VERSION, repo_root, target, &build_flags, &startup_flags);
-        let inputs_post = dispatch_cache::collect_witnesses_and_globs(repo_root, target, &source_files);
-        if env_key_post.as_deref() == Some(key_pre) && inputs_post.as_ref() == Some(&inputs_pre) {
+        let post_snapshot = match bazel.resolve_source_files(repo_root, target) {
+            Ok(source_files_post) => {
+                let closure_post = dispatch_cache::normalize_source_closure(repo_root, &source_files_post);
+                let inputs_post = dispatch_cache::collect_witnesses_and_globs(repo_root, target, &source_files_post);
+                closure_post.zip(inputs_post)
+            }
+            Err(error) => {
+                trace(format_args!(
+                    "dispatch-cache post-build source query failed, skipping cache record: {error}"
+                ));
+                None
+            }
+        };
+        let post_matches = matches!(
+            &post_snapshot,
+            Some((closure_post, inputs_post)) if closure_post == &closure_pre && inputs_post == &inputs_pre
+        );
+        if env_key_post.as_deref() == Some(key_pre) && post_matches {
             match dispatch_cache::record_snapshot_in(root, target, key_pre, &executable_path, &inputs_pre) {
                 Ok(Some(cached_path)) => {
                     executable_path = cached_path;
@@ -153,7 +173,7 @@ pub(crate) fn plan_from_target<B: BazelAdapter>(
             }
         } else {
             trace(format_args!(
-                "dispatch-cache inputs changed during build of {target}; running fresh binary without caching"
+                "dispatch-cache inputs or dependency closure changed during build of {target}; running fresh binary without caching"
             ));
         }
     }
@@ -778,6 +798,113 @@ mod tests {
         assert!(
             crate::dispatch_cache::lookup_in(&cache_root, &repo_root, target, &key_v1).is_none(),
             "binary built from lock-v2 must never be cached under stale pre-lock lock-v1 key"
+        );
+    }
+
+    #[test]
+    fn build_edit_between_pre_query_and_witness_hash_skips_publishing() {
+        struct ClosureRaceBazel {
+            build_file: PathBuf,
+            src_main: PathBuf,
+            src_dep: PathBuf,
+            exe: PathBuf,
+            source_queries: AtomicUsize,
+        }
+
+        impl BazelAdapter for ClosureRaceBazel {
+            fn build(&self, _repo_root: &Path, _target: &str) -> Result<(), crate::app::RepobinError> {
+                fs::write(&self.exe, b"binary-with-new-dep").unwrap();
+                Ok(())
+            }
+
+            fn resolve_executable(
+                &self,
+                _repo_root: &Path,
+                _target: &str,
+            ) -> Result<PathBuf, crate::app::RepobinError> {
+                Ok(self.exe.clone())
+            }
+
+            fn resolve_source_files(
+                &self,
+                _repo_root: &Path,
+                _target: &str,
+            ) -> Result<Vec<PathBuf>, crate::app::RepobinError> {
+                let call = self.source_queries.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    // Simulate a BUILD edit adding a new dependency *after* the pre-build
+                    // query read the old BUILD file, right before collect_witnesses_and_globs
+                    // hashes BUILD.bazel. Both pre and post hashes of BUILD.bazel will match
+                    // the new text, so only re-querying post-build detects the expanded closure.
+                    fs::write(
+                        &self.build_file,
+                        b"rust_binary(name = \"checkleft\", srcs = [\"src/main.rs\"], deps = [\"//lib/dep\"])\n",
+                    )
+                    .unwrap();
+                    fs::write(&self.src_dep, b"pub fn dep() -> &'static str { \"v1\" }\n").unwrap();
+                    Ok(vec![self.src_main.clone()])
+                } else {
+                    Ok(vec![self.src_main.clone(), self.src_dep.clone()])
+                }
+            }
+        }
+
+        let temp = TempDir::new().unwrap();
+        let cache_root = temp.path().join("cache");
+        let repo_root = temp.path().join("repo");
+        let target = "//tools/checkleft:checkleft";
+        let exe = repo_root.join("bazel-bin/tools/checkleft/checkleft");
+        let build_file = repo_root.join("tools/checkleft/BUILD.bazel");
+        let src_main = repo_root.join("tools/checkleft/src/main.rs");
+        let src_dep = repo_root.join("lib/dep/src/lib.rs");
+
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(src_main.parent().unwrap()).unwrap();
+        fs::create_dir_all(src_dep.parent().unwrap()).unwrap();
+        fs::write(
+            &build_file,
+            b"rust_binary(name = \"checkleft\", srcs = [\"src/main.rs\"])\n",
+        )
+        .unwrap();
+        fs::write(&src_main, b"fn main() {}\n").unwrap();
+
+        let bazel = ClosureRaceBazel {
+            build_file,
+            src_main,
+            src_dep,
+            exe: exe.clone(),
+            source_queries: AtomicUsize::new(0),
+        };
+
+        let plan = plan_from_target(
+            &bazel,
+            Some(&cache_root),
+            &repo_root,
+            "checkleft",
+            target,
+            &repo_root,
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(
+            bazel.source_queries.load(Ordering::SeqCst),
+            2,
+            "plan_from_target must query source closure both before and after build"
+        );
+        assert_eq!(
+            plan.executable_path, exe,
+            "incomplete closure race must run fresh binary directly without publishing"
+        );
+        assert!(
+            !cache_root.join("manifests").exists()
+                || fs::read_dir(cache_root.join("manifests")).unwrap().next().is_none(),
+            "nothing may be published into manifests/ when pre- and post-build closures differ"
+        );
+        assert!(
+            !cache_root.join("binaries").exists()
+                || fs::read_dir(cache_root.join("binaries")).unwrap().next().is_none(),
+            "nothing may be published into binaries/ when pre- and post-build closures differ"
         );
     }
 }

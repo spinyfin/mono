@@ -24,6 +24,7 @@ pub(crate) const CACHE_VERSION: u32 = 5;
 const MANIFESTS_SUBDIR: &str = "manifests";
 const BINARIES_SUBDIR: &str = "binaries";
 const LOCKS_SUBDIR: &str = "locks";
+const CACHE_INDEX_LOCK_FILE: &str = "cache-index.lock";
 const CACHED_BIN_NAME: &str = "bin";
 const MAX_MANIFEST_ENTRIES: usize = 32;
 
@@ -32,6 +33,13 @@ struct ManifestFile {
     version: u32,
     target: String,
     entries: Vec<ManifestEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct InPlaceExecutable {
+    path: PathBuf,
+    sha256: String,
+    runfiles_digest: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +52,11 @@ struct ManifestEntry {
     /// list for every witnessed package whose BUILD/BUILD.bazel calls `glob(`.
     #[serde(default)]
     glob_packages: BTreeMap<String, Vec<String>>,
+    /// When present, the target has non-trivial sibling `.runfiles` and runs
+    /// in place from this verified executable path (e.g. inside repobin's
+    /// dedicated output base) instead of being copied to `binaries/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    in_place_executable: Option<InPlaceExecutable>,
 }
 
 #[derive(Debug)]
@@ -80,10 +93,21 @@ pub fn lookup_in(cache_root: &Path, repo_root: &Path, target: &str, env_key: &st
             continue;
         }
 
-        let bin = binary_path(cache_root, &entry.content_key);
-        if !is_executable_file(&bin) {
-            continue;
-        }
+        let bin = if let Some(in_place) = &entry.in_place_executable {
+            if !is_executable_file(&in_place.path)
+                || file_sha256(&in_place.path).as_deref() != Some(in_place.sha256.as_str())
+                || compute_runfiles_digest(&in_place.path).as_deref() != Some(in_place.runfiles_digest.as_str())
+            {
+                continue;
+            }
+            in_place.path.clone()
+        } else {
+            let bin = binary_path(cache_root, &entry.content_key);
+            if !is_executable_file(&bin) {
+                continue;
+            }
+            bin
+        };
 
         let globs_match = entry.glob_packages.iter().all(|(pkg_dir, expected_files)| {
             let actual = glob_memo
@@ -138,8 +162,13 @@ pub fn record_in(
 /// evict any cached binary directories no longer referenced by any manifest.
 ///
 /// Targets with non-trivial sibling `.runfiles` trees or `.runfiles_manifest`
-/// entries are skipped (`Ok(None)`) so they execute in place from the Bazel
-/// output base with their runfiles intact.
+/// entries are recorded as verified in-place manifest entries (checking both
+/// the executable SHA-256 and the runfiles digest on lookup) so warm runs skip
+/// Bazel while keeping their runfiles intact.
+///
+/// A short global `locks/cache-index.lock` serializes staging, manifest
+/// read-modify-write, and pruning across repositories without holding the
+/// global lock across Bazel builds.
 pub(crate) fn record_snapshot_in(
     cache_root: &Path,
     target: &str,
@@ -147,15 +176,47 @@ pub(crate) fn record_snapshot_in(
     executable_path: &Path,
     inputs: &CollectedInputs,
 ) -> Result<Option<PathBuf>, RepobinError> {
+    record_snapshot_in_with_hook(cache_root, target, env_key, executable_path, inputs, || {})
+}
+
+fn record_snapshot_in_with_hook<F: FnOnce()>(
+    cache_root: &Path,
+    target: &str,
+    env_key: &str,
+    executable_path: &Path,
+    inputs: &CollectedInputs,
+    after_stage: F,
+) -> Result<Option<PathBuf>, RepobinError> {
     if !executable_path.is_file() || inputs.witnesses.is_empty() {
         return Ok(None);
     }
-    if has_non_trivial_runfiles(executable_path) {
-        return Ok(None);
-    }
+
+    let in_place_executable = if has_non_trivial_runfiles(executable_path) {
+        let Some(exe_sha) = file_sha256(executable_path) else {
+            return Ok(None);
+        };
+        let Some(runfiles_digest) = compute_runfiles_digest(executable_path) else {
+            return Ok(None);
+        };
+        Some(InPlaceExecutable {
+            path: executable_path.to_path_buf(),
+            sha256: exe_sha,
+            runfiles_digest,
+        })
+    } else {
+        None
+    };
 
     let content_key = compute_content_key(env_key, &inputs.witnesses, &inputs.glob_packages);
-    let cached_bin = stage_cached_binary(cache_root, &content_key, executable_path)?;
+    let _index_lock = lock_exclusive_file(&cache_root.join(LOCKS_SUBDIR), CACHE_INDEX_LOCK_FILE, None)?;
+
+    let resolved_bin = if in_place_executable.is_some() {
+        executable_path.to_path_buf()
+    } else {
+        stage_cached_binary(cache_root, &content_key, executable_path)?
+    };
+
+    after_stage();
 
     let mpath = manifest_path(cache_root, target);
     if let Some(parent) = mpath.parent() {
@@ -183,6 +244,7 @@ pub(crate) fn record_snapshot_in(
             content_key,
             witnesses: inputs.witnesses.clone(),
             glob_packages: inputs.glob_packages.clone(),
+            in_place_executable,
         },
     );
     manifest.entries.truncate(MAX_MANIFEST_ENTRIES);
@@ -196,7 +258,7 @@ pub(crate) fn record_snapshot_in(
     write_atomic(&mpath, &serialized)?;
     prune_unreferenced_binaries(cache_root);
 
-    Ok(Some(cached_bin))
+    Ok(Some(resolved_bin))
 }
 
 fn prune_unreferenced_binaries(cache_root: &Path) {
@@ -216,7 +278,9 @@ fn prune_unreferenced_binaries(cache_root: &Path) {
             && manifest.version == CACHE_VERSION
         {
             for item in manifest.entries {
-                referenced.insert(item.content_key);
+                if item.in_place_executable.is_none() {
+                    referenced.insert(item.content_key);
+                }
             }
         }
     }
@@ -304,10 +368,95 @@ fn dir_has_non_trivial_runfiles(dir: &Path, canon_exe: &Path) -> bool {
     false
 }
 
+/// Compute a deterministic SHA-256 over the runfiles backing `executable_path`
+/// (preferring `<exe>.runfiles_manifest`, falling back to `<exe>.runfiles/`).
+/// Returns `None` if a referenced runfile is missing or unreadable so warm
+/// lookups fall back to Bazel instead of serving a broken or stale runfiles tree.
+fn compute_runfiles_digest(executable_path: &Path) -> Option<String> {
+    let mut manifest_os = OsString::from(executable_path.as_os_str());
+    manifest_os.push(".runfiles_manifest");
+    let manifest_path = PathBuf::from(manifest_os);
+    if let Ok(contents) = fs::read_to_string(&manifest_path) {
+        let mut entries: Vec<(String, String)> = Vec::new();
+        for raw_line in contents.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let (rlocation, target) = match line.split_once(' ') {
+                Some((k, v)) => (k.to_string(), v.trim().to_string()),
+                None => (line.to_string(), String::new()),
+            };
+            entries.push((rlocation, target));
+        }
+        entries.sort();
+
+        let mut hasher = Sha256::new();
+        update_framed(&mut hasher, "runfiles_kind", b"manifest");
+        update_framed(&mut hasher, "count", &(entries.len() as u64).to_le_bytes());
+        for (rlocation, target) in entries {
+            update_framed(&mut hasher, "rlocation", rlocation.as_bytes());
+            if target.is_empty() {
+                update_framed(&mut hasher, "empty_target", b"");
+            } else {
+                let sha = file_sha256(Path::new(&target))?;
+                update_framed(&mut hasher, "target_sha", sha.as_bytes());
+            }
+        }
+        return Some(hex_digest(hasher));
+    }
+
+    let mut runfiles_os = OsString::from(executable_path.as_os_str());
+    runfiles_os.push(".runfiles");
+    let runfiles_dir = PathBuf::from(runfiles_os);
+    if !runfiles_dir.is_dir() {
+        return None;
+    }
+
+    let mut files = BTreeMap::new();
+    collect_runfiles_dir_hashes(&runfiles_dir, &runfiles_dir, &mut files)?;
+    let mut hasher = Sha256::new();
+    update_framed(&mut hasher, "runfiles_kind", b"tree");
+    update_framed(&mut hasher, "count", &(files.len() as u64).to_le_bytes());
+    for (rel, sha) in files {
+        update_framed(&mut hasher, "rel", rel.as_bytes());
+        update_framed(&mut hasher, "sha", sha.as_bytes());
+    }
+    Some(hex_digest(hasher))
+}
+
+fn collect_runfiles_dir_hashes(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) -> Option<()> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if meta.file_type().is_dir() {
+            collect_runfiles_dir_hashes(root, &path, out)?;
+        } else {
+            let rel = path.strip_prefix(root).ok()?;
+            let sha = file_sha256(&path)?;
+            out.insert(slash_path(rel), sha);
+        }
+    }
+    Some(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CollectedInputs {
     pub(crate) witnesses: BTreeMap<String, String>,
     pub(crate) glob_packages: BTreeMap<String, Vec<String>>,
+}
+
+/// Normalize a raw `resolve_source_files` vector into a sorted set of
+/// repo-relative paths for deterministic pre/post-build closure comparison.
+pub(crate) fn normalize_source_closure(repo_root: &Path, source_files: &[PathBuf]) -> Option<BTreeSet<String>> {
+    let canonical_repo_root = fs::canonicalize(repo_root).ok();
+    let mut closure = BTreeSet::new();
+    for source_path in source_files {
+        let rel = to_repo_rel_path(repo_root, canonical_repo_root.as_deref(), source_path)?;
+        closure.insert(rel);
+    }
+    Some(closure)
 }
 
 pub(crate) fn collect_witnesses_and_globs(
@@ -821,6 +970,7 @@ mod tests {
                 content_key: "deadbeef".into(),
                 witnesses: BTreeMap::from([("BUILD.bazel".into(), "00".into())]),
                 glob_packages: BTreeMap::new(),
+                in_place_executable: None,
             }],
         };
         fs::write(&entry, serde_json::to_vec(&bad).unwrap()).unwrap();
@@ -880,7 +1030,9 @@ mod tests {
     }
 
     #[test]
-    fn non_trivial_runfiles_skip_caching_while_trivial_manifest_caches() {
+    fn non_trivial_runfiles_cache_in_place_and_invalidate_on_binary_or_runfile_change() {
+        use std::os::unix::fs::PermissionsExt;
+
         let temp = TempDir::new().unwrap();
         let cache_root = temp.path().join("cache");
         let repo_root = temp.path().join("repo");
@@ -888,38 +1040,148 @@ mod tests {
         let exe = repo_root.join("bazel-bin/tools/tool/tool");
         let build = repo_root.join("tools/tool/BUILD.bazel");
         let manifest = repo_root.join("bazel-bin/tools/tool/tool.runfiles_manifest");
+        let repo_mapping = repo_root.join("bazel-bin/tools/tool/repo_mapping");
 
         touch(&exe, "#!/bin/sh\necho ok\n");
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
         touch(&build, "rust_binary(...)");
+        touch(&repo_mapping, "");
         // Trivial manifest: only the executable itself and _repo_mapping (as Bazel emits for all binaries).
         touch(
             &manifest,
             &format!(
-                "_main/tools/tool/tool {}\n_repo_mapping /tmp/repo_mapping\n",
-                exe.display()
+                "_main/tools/tool/tool {}\n_repo_mapping {}\n",
+                exe.display(),
+                repo_mapping.display()
             ),
         );
 
         let env_key = env_key_for(&repo_root, target);
-        let cached = record_in(&cache_root, &repo_root, target, &env_key, &exe, &[]).unwrap();
-        assert!(cached.is_some(), "trivial runfiles manifest must still cache");
+        let cached = record_in(&cache_root, &repo_root, target, &env_key, &exe, &[])
+            .unwrap()
+            .expect("trivial runfiles manifest must stage binary");
+        assert!(
+            cached.starts_with(cache_root.join("binaries")),
+            "trivial runfiles target must stage into binaries/"
+        );
 
-        // Adding an actual data file in runfiles_manifest must skip caching.
+        // Adding an actual data file in runfiles_manifest caches an in-place manifest
+        // entry pointing at `exe` (not copied into `binaries/`) so warm runs skip Bazel.
         let data_file = repo_root.join("tools/tool/data.txt");
-        touch(&data_file, "hello");
+        touch(&data_file, "hello-v1");
         touch(
             &manifest,
             &format!(
-                "_main/tools/tool/tool {}\n_main/tools/tool/data.txt {}\n_repo_mapping /tmp/repo_mapping\n",
+                "_main/tools/tool/tool {}\n_main/tools/tool/data.txt {}\n_repo_mapping {}\n",
                 exe.display(),
-                data_file.display()
+                data_file.display(),
+                repo_mapping.display()
             ),
         );
-        let skipped = record_in(&cache_root, &repo_root, target, &env_key, &exe, &[]).unwrap();
-        assert!(
-            skipped.is_none(),
-            "target with non-trivial runfiles must skip caching and run from output base"
+        let in_place = record_in(&cache_root, &repo_root, target, &env_key, &exe, &[])
+            .unwrap()
+            .expect("non-trivial runfiles target must record in-place manifest entry");
+        assert_eq!(
+            in_place, exe,
+            "non-trivial runfiles target must execute in place rather than copying into binaries/"
         );
+        assert_eq!(
+            lookup_in(&cache_root, &repo_root, target, &env_key),
+            Some(exe.clone()),
+            "warm lookup for intact in-place runfiles target must hit without Bazel"
+        );
+
+        // Mutating a runfile on disk (e.g. another branch overwriting the dedicated
+        // output base) must invalidate the in-place hit even if `exe` bytes are unchanged.
+        touch(&data_file, "hello-v2");
+        assert!(
+            lookup_in(&cache_root, &repo_root, target, &env_key).is_none(),
+            "changed runfile content must invalidate in-place runfiles hit"
+        );
+
+        // Restoring data_file restores hit; overwriting `exe` must also invalidate.
+        touch(&data_file, "hello-v1");
+        assert_eq!(lookup_in(&cache_root, &repo_root, target, &env_key), Some(exe.clone()));
+        touch(&exe, "#!/bin/sh\necho overwritten\n");
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            lookup_in(&cache_root, &repo_root, target, &env_key).is_none(),
+            "overwritten in-place binary must invalidate cache hit"
+        );
+    }
+
+    #[test]
+    fn concurrent_repos_same_target_serialize_stage_manifest_and_prune() {
+        use std::sync::mpsc;
+        use std::thread;
+
+        let temp = TempDir::new().unwrap();
+        let cache_root = temp.path().join("cache");
+        let target = "//tools/cli:cli";
+
+        let repo_a = temp.path().join("repo-a");
+        let exe_a = repo_a.join("bazel-bin/tools/cli/cli");
+        touch(&repo_a.join("MODULE.bazel"), "module(name = \"repo_a\")\n");
+        touch(&repo_a.join("tools/cli/BUILD.bazel"), "rust_binary(name = \"cli\")\n");
+        touch(&repo_a.join("tools/cli/src/main.rs"), "fn main() { /* a */ }\n");
+        touch(&exe_a, "binary-repo-a");
+
+        let repo_b = temp.path().join("repo-b");
+        let exe_b = repo_b.join("bazel-bin/tools/cli/cli");
+        touch(&repo_b.join("MODULE.bazel"), "module(name = \"repo_b\")\n");
+        touch(&repo_b.join("tools/cli/BUILD.bazel"), "rust_binary(name = \"cli\")\n");
+        touch(&repo_b.join("tools/cli/src/main.rs"), "fn main() { /* b */ }\n");
+        touch(&exe_b, "binary-repo-b");
+
+        let env_a = env_key_for(&repo_a, target);
+        let env_b = env_key_for(&repo_b, target);
+        let inputs_a = super::collect_witnesses_and_globs(&repo_a, target, &[repo_a.join("tools/cli/src/main.rs")])
+            .expect("inputs_a");
+        let inputs_b = super::collect_witnesses_and_globs(&repo_b, target, &[repo_b.join("tools/cli/src/main.rs")])
+            .expect("inputs_b");
+
+        let (staged_tx, staged_rx) = mpsc::channel();
+        let cache_a = cache_root.clone();
+        let repo_a_clone = repo_a.clone();
+        let env_a_clone = env_a.clone();
+        let thread_a = thread::spawn(move || {
+            // Different repo identities acquire distinct per-repo build locks.
+            let _build_lock_a = super::acquire_build_lock(&cache_a, &repo_a_clone, target).unwrap();
+            super::record_snapshot_in_with_hook(&cache_a, target, &env_a_clone, &exe_a, &inputs_a, move || {
+                // Signal repo B right after repo A stages its binary, before A writes its manifest.
+                staged_tx.send(()).unwrap();
+                thread::sleep(Duration::from_millis(80));
+            })
+            .unwrap()
+            .expect("staged_a")
+        });
+
+        let cache_b = cache_root.clone();
+        let repo_b_clone = repo_b.clone();
+        let env_b_clone = env_b.clone();
+        let thread_b = thread::spawn(move || {
+            let _build_lock_b = super::acquire_build_lock(&cache_b, &repo_b_clone, target).unwrap();
+            staged_rx.recv().unwrap();
+            super::record_snapshot_in(&cache_b, target, &env_b_clone, &exe_b, &inputs_b)
+                .unwrap()
+                .expect("staged_b")
+        });
+
+        let staged_a = thread_a.join().unwrap();
+        let staged_b = thread_b.join().unwrap();
+
+        assert!(
+            staged_a.exists(),
+            "repo B prune must not delete repo A's freshly staged binary"
+        );
+        assert!(staged_b.exists(), "repo B's staged binary must exist");
+
+        let hit_a = lookup_in(&cache_root, &repo_a, target, &env_a).expect("repo A manifest entry preserved");
+        let hit_b = lookup_in(&cache_root, &repo_b, target, &env_b).expect("repo B manifest entry preserved");
+        assert_eq!(hit_a, staged_a);
+        assert_eq!(hit_b, staged_b);
+        assert_eq!(fs::read_to_string(&hit_a).unwrap(), "binary-repo-a");
+        assert_eq!(fs::read_to_string(&hit_b).unwrap(), "binary-repo-b");
     }
 
     #[test]
