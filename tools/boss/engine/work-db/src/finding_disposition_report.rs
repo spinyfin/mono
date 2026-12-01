@@ -261,7 +261,13 @@ impl WorkDb {
     /// sent to revision workers) select the same non-deleted revision cohort
     /// created in the requested window. Each disposition bucket's rate divides
     /// by the cohort's total sent findings (its share of reviewed findings).
+    ///
+    /// `filter.rows_only` skips the sent-finding scan and returns empty
+    /// statistics — use [`Self::finding_disposition_rows`] from `boss task show`.
     pub fn finding_disposition_report(&self, filter: &FindingDispositionFilter) -> Result<FindingDispositionReport> {
+        if filter.rows_only {
+            return self.finding_disposition_rows(filter);
+        }
         let conn = self.connect()?;
         let scope = resolve_work_item_scope(&conn, filter)?;
         let unfiltered = rows_matching(&conn, filter, scope.as_deref())?;
@@ -303,6 +309,26 @@ impl WorkDb {
             filter: filter.clone(),
             rows,
             stats,
+        })
+    }
+
+    /// Disposition rows matching `filter`, without scanning revision
+    /// descriptions for sent-finding statistics.
+    pub fn finding_disposition_rows(&self, filter: &FindingDispositionFilter) -> Result<FindingDispositionReport> {
+        let conn = self.connect()?;
+        let scope = resolve_work_item_scope(&conn, filter)?;
+        let unfiltered = rows_matching(&conn, filter, scope.as_deref())?;
+        let matches_disposition = |row: &FindingDispositionRow| {
+            filter
+                .disposition
+                .as_ref()
+                .is_none_or(|value| &row.disposition == value)
+        };
+        let rows: Vec<_> = unfiltered.into_iter().filter(matches_disposition).collect();
+        Ok(FindingDispositionReport {
+            filter: filter.clone(),
+            rows,
+            stats: FindingDispositionStats::default(),
         })
     }
 
@@ -745,6 +771,47 @@ mod tests {
             (with_chain.stats.findings_total, with_chain.stats.rejected_total),
             (2, 1)
         );
+    }
+
+    #[test]
+    fn rows_only_skips_sent_finding_descriptions() {
+        let (db, revision_id, execution_id, _) = fixture_with_revision("rows-only");
+        reject(
+            &db,
+            &revision_id,
+            &execution_id,
+            "f_1",
+            FindingDisposition::RejectedPremise,
+        );
+        let full = db
+            .finding_disposition_report(&FindingDispositionFilter::default())
+            .unwrap();
+        assert_eq!(full.stats.findings_total, 2, "fixture description lists two findings");
+        assert_eq!(full.rows.len(), 1);
+
+        let rows_only = db
+            .finding_disposition_rows(&FindingDispositionFilter {
+                work_item_id: Some(revision_id.clone()),
+                rows_only: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rows_only.rows.len(), 1);
+        assert_eq!(rows_only.rows[0].finding_id, "f_1");
+        assert_eq!(
+            rows_only.stats,
+            FindingDispositionStats::default(),
+            "rows-only must not scan revision descriptions for sent findings"
+        );
+
+        let via_filter = db
+            .finding_disposition_report(&FindingDispositionFilter {
+                rows_only: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(via_filter.stats.findings_total, 0);
+        assert_eq!(via_filter.rows.len(), 1);
     }
 
     #[test]

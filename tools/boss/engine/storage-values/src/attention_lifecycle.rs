@@ -486,6 +486,13 @@ pub const ATTENTION_LIFECYCLES: &[AttentionLifecycle] = &[
          `applying`, and resolves it itself on the pass that actually lands the verdict.",
     ),
     entry(
+        REVIEW_HELD_BACK_REJECTIONS_ATTENTION_KIND,
+        ClearedBy::HumanDecision,
+        "A later review round re-raised standing rejections without new evidence and the engine \
+         minted no revision. The disagreement is for the owner to adjudicate against the stored \
+         evidence; a later successful review pass does not mean those rejections were confirmed.",
+    ),
+    entry(
         PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
         ClearedBy::ProducerReconciles,
         "Review admission resolves this item itself, for the cycle root and every revision held on \

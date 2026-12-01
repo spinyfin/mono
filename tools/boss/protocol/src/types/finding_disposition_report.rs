@@ -36,6 +36,11 @@ pub struct FindingDispositionFilter {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[builder(default)]
     pub include_chain_revisions: bool,
+    /// Skip the sent-finding scan and rejection statistics. `boss task show`
+    /// only needs the disposition rows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[builder(default)]
+    pub rows_only: bool,
 }
 
 /// One recorded disposition, with the work item it came from.

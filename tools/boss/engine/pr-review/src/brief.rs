@@ -468,8 +468,13 @@ fn render_rejected_findings(findings: &[RejectedFindingContext]) -> String {
              worker recorded why each is wrong, and the engine kept the record). **Do NOT raise any of \
              them again** — the same finding, or the same concern worded differently — unless you can \
              give NEW evidence that the worker's evidence is wrong or no longer holds (a `file:line` \
-             that contradicts it, a failing command, a test). If you do, say what is new in the \
-             finding's detail. Repeating the original claim is not new evidence:\n",
+             that contradicts it, a failing command, a test). If you do, start the finding's detail \
+             with a labelled line exactly like this:\n\n\
+             New evidence:\n\
+             <file:line, failing command, or test; say what is new>\n\n\
+             The engine only treats a re-raise as new evidence when that labelled `New evidence:` line \
+             is present and is not a negation (`No new evidence:` or `New evidence: none` does not \
+             count). Repeating the original claim is not new evidence:\n",
         );
         for finding in standing {
             out.push_str(&describe(finding));
@@ -687,6 +692,10 @@ mod tests {
         );
         assert!(block.contains("Do NOT raise any of them again"), "{block}");
         assert!(block.contains("NEW evidence"), "{block}");
+        assert!(
+            block.contains("New evidence:"),
+            "reviewers must be told to emit the labelled line the engine parses: {block}"
+        );
         assert!(block.contains("`f_dup` [high] Stored events duplicate on re-sync (raised by claude_reviewer)"));
         assert!(
             block.contains("printed 0"),

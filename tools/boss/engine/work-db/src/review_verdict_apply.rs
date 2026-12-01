@@ -12,7 +12,9 @@ use boss_protocol::{
     CreateRevisionInput, ProposalKind, ProposalState, ReasoningMode, ReviewVerdictProposalPayload, WorkerProposal,
 };
 
-pub use boss_engine_storage_values::attention_kinds::REVIEW_VERDICT_BATCH_NOT_APPLYING_ATTENTION_KIND;
+pub use boss_engine_storage_values::attention_kinds::{
+    REVIEW_HELD_BACK_REJECTIONS_ATTENTION_KIND, REVIEW_VERDICT_BATCH_NOT_APPLYING_ATTENTION_KIND,
+};
 
 /// Immutable GitHub compare inputs loaded by storage and observed by the review service.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +66,14 @@ pub struct ReviewVerdictApplication {
 pub struct ReviewVerdictBelowBarComment {
     pub pr_url: String,
     pub body: String,
+}
+
+/// Side-effects recorded with a landed review verdict.
+struct ReviewVerdictCommitExtras<'a> {
+    remediating_task_id: Option<&'a str>,
+    extra_orphan_ids: &'a [String],
+    held_back_finding_ids: &'a [String],
+    held_back_attention_body: Option<&'a str>,
 }
 
 /// Count from one apply pass.
@@ -441,6 +451,18 @@ impl WorkDb {
             .as_ref()
             .map(|task| vec![task.id.clone()])
             .unwrap_or_default();
+        let silenced: Vec<_> = previously_rejected.iter().filter(|row| row.silenced).cloned().collect();
+        let held_back_ids: Vec<String> = silenced
+            .iter()
+            .map(crate::review_scope_gate::HeldBackRejection::recorded_id)
+            .map(str::to_owned)
+            .collect();
+        let held_back_attention_body = (remediating_task.is_none()
+            && !stale_head
+            && deletion_signoff.is_empty()
+            && !duplicate_head
+            && !silenced.is_empty())
+        .then(|| crate::review_scope_gate::render_held_back_attention_body(&silenced));
         let (applied_ref, applied_by_this_call) = self.commit_applied_review_verdict(
             &proposal,
             &batch,
@@ -451,8 +473,12 @@ impl WorkDb {
                 revision_warranted: original_revision_warranted,
                 gate_outcome,
             },
-            remediating_task.as_ref().map(|task| task.id.as_str()),
-            &extra_orphans,
+            ReviewVerdictCommitExtras {
+                remediating_task_id: remediating_task.as_ref().map(|task| task.id.as_str()),
+                extra_orphan_ids: &extra_orphans,
+                held_back_finding_ids: &held_back_ids,
+                held_back_attention_body: held_back_attention_body.as_deref(),
+            },
         )?;
 
         if applied_ref.is_some()
@@ -660,9 +686,14 @@ impl WorkDb {
         batch: &boss_protocol::ReviewBatch,
         verdict: &boss_pr_review::SupervisorVerdict,
         input: ReviewVerdictInput,
-        remediating_task_id: Option<&str>,
-        extra_orphan_ids: &[String],
+        extras: ReviewVerdictCommitExtras<'_>,
     ) -> Result<(Option<String>, bool)> {
+        let ReviewVerdictCommitExtras {
+            remediating_task_id,
+            extra_orphan_ids,
+            held_back_finding_ids,
+            held_back_attention_body,
+        } = extras;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current_state: Option<String> = tx
@@ -740,6 +771,20 @@ impl WorkDb {
             }
             inserted
         };
+
+        tx.execute(
+            "UPDATE pr_review_verdicts SET held_back_finding_ids_json = ?2 WHERE id = ?1",
+            params![verdict_id, serde_json::to_string(held_back_finding_ids)?],
+        )?;
+        if let Some(body) = held_back_attention_body {
+            crate::workitems::upsert_refreshing_work_item_attention_in_tx(
+                &tx,
+                &batch.cycle_root_id,
+                REVIEW_HELD_BACK_REJECTIONS_ATTENTION_KIND,
+                "Reviewer re-raised previously rejected findings with no new evidence",
+                body,
+            )?;
+        }
 
         let now = now_string();
         let mut pending = PendingEvents::new();

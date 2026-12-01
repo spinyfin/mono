@@ -1,5 +1,16 @@
 use super::*;
 
+pub(crate) const HELD_BACK_FINDING_IDS_MIGRATION_ID: &str = "20261201_1800_held_back_finding_ids";
+
+pub(crate) fn migrate_held_back_finding_ids(conn: &Connection) -> Result<()> {
+    if !super::schema_init::table_has_column(conn, "pr_review_verdicts", "held_back_finding_ids_json")? {
+        conn.execute_batch(
+            "ALTER TABLE pr_review_verdicts ADD COLUMN held_back_finding_ids_json TEXT NOT NULL DEFAULT '[]';",
+        )?;
+    }
+    Ok(())
+}
+
 /// The reviewer completed and produced qualifying findings — a revision was
 /// warranted per the severity gate, and (barring a later
 /// `revision_creation_failed` amendment) one was created.

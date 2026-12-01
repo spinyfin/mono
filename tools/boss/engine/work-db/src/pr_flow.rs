@@ -832,7 +832,7 @@ impl WorkDb {
                 execution_id,
                 question,
             )?);
-        } else {
+        } else if raised_confirmation_question.is_none() {
             park_task_for_worker_failure_basis(&tx, &work_item_id, trimmed, basis, &now, question)?;
         }
 

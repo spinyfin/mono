@@ -670,6 +670,11 @@ mod tests {
         };
         assert_eq!(task.status, TaskStatus::Blocked);
         assert_eq!(task.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+        assert_eq!(
+            task.blocked_detail.as_deref(),
+            Some("Confirm that these review findings were wrongly raised?"),
+            "raising the decision already parks; the worker-failure path must not fold the explanation into blocked_detail"
+        );
 
         let questions = db.list_operator_questions(&revision_id).unwrap();
         assert_eq!(questions.len(), 1, "engine must raise one open decision: {questions:?}");

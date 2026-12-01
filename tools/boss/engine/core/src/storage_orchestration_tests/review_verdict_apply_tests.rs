@@ -17,7 +17,9 @@ use crate::work::{
     ReviewBatchMemberCreateInput, ReviewFindingsFollowupInsert, ReviewVerdictApplyStats, SubmitWorkerProposalInput,
     WorkDb, is_informative_gate_outcome,
 };
-use boss_engine_storage_values::attention_kinds::REVIEW_VERDICT_BATCH_NOT_APPLYING_ATTENTION_KIND;
+use boss_engine_storage_values::attention_kinds::{
+    REVIEW_HELD_BACK_REJECTIONS_ATTENTION_KIND, REVIEW_VERDICT_BATCH_NOT_APPLYING_ATTENTION_KIND,
+};
 use boss_protocol::{CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX, CREATED_VIA_PR_REVIEW_PREFIX};
 use boss_protocol::{CreateExecutionInput, ExecutionKind, ExecutionStatus, Task, WorkItem};
 use rusqlite::params;
@@ -201,13 +203,28 @@ fn clean_verdict_payload(batch_id: &str, target_sha: &str) -> String {
 }
 
 fn findings_verdict_payload(batch_id: &str, target_sha: &str) -> String {
-    finding_verdict_payload(batch_id, target_sha, "high", "correctness")
+    findings_verdict_payload_with_detail(batch_id, target_sha, "Out of bounds read.")
+}
+
+fn findings_verdict_payload_with_detail(batch_id: &str, target_sha: &str, detail: &str) -> String {
+    finding_verdict_payload_with_detail(batch_id, target_sha, "high", "correctness", detail)
 }
 
 /// A pre-merge verdict carrying the one finding `claude-1` reported, at `severity` in `category`.
 fn finding_verdict_payload(batch_id: &str, target_sha: &str, severity: &str, category: &str) -> String {
+    finding_verdict_payload_with_detail(batch_id, target_sha, severity, category, "Out of bounds read.")
+}
+
+fn finding_verdict_payload_with_detail(
+    batch_id: &str,
+    target_sha: &str,
+    severity: &str,
+    category: &str,
+    detail: &str,
+) -> String {
+    let detail = serde_json::to_string(detail).unwrap();
     format!(
-        r#"{{"batch_id":"{batch_id}","verdict":{{"batch_id":"{batch_id}","pr_url":"{PR_URL}","target_sha":"{target_sha}","phase":"pre_merge","summary":"One high-severity defect.","revision_warranted":true,"findings":[{{"id":"C1","severity":"{severity}","category":"{category}","confidence":"high","file":"src/lib.rs","title":"Unchecked index","detail":"Out of bounds read.","sources":["claude-1"]}}],"contradictions":[]}}}}"#
+        r#"{{"batch_id":"{batch_id}","verdict":{{"batch_id":"{batch_id}","pr_url":"{PR_URL}","target_sha":"{target_sha}","phase":"pre_merge","summary":"One high-severity defect.","revision_warranted":true,"findings":[{{"id":"C1","severity":"{severity}","category":"{category}","confidence":"high","file":"src/lib.rs","title":"Unchecked index","detail":{detail},"sources":["claude-1"]}}],"contradictions":[]}}}}"#
     )
 }
 
@@ -2714,44 +2731,26 @@ fn applying_the_same_below_bar_verdict_twice_posts_one_comment() {
     assert_eq!(comments.lock().unwrap().len(), 1);
 }
 
-#[test]
-fn re_raised_rejected_finding_is_held_back_without_new_evidence() {
-    let (_dir, db) = open_db();
-    let product = create_test_product(&db);
-    let cycle_root = create_test_chore_manual(&db, product.id, "review target");
-    bind_open_pr(&db, &cycle_root.id);
-
-    let (_batch, proposal_id) = stage_findings_verdict(&db, &cycle_root.id, "head-sha");
-    let first = apply_verdict(
-        &db,
-        &proposal_id,
-        &FakePrStateChecker::always(PrOpenState::Open).with_head_sha("head-sha"),
-    )
-    .unwrap()
-    .expect("first round mints a revision");
-    let first_revision = read_task(&db, &first);
-    assert!(
-        first_revision.description.contains("Unchecked index"),
-        "{}",
-        first_revision.description
-    );
-
-    raw(&db)
+fn insert_standing_disposition(db: &WorkDb, work_item_id: &str, owner_answer: Option<&str>) {
+    raw(db)
         .execute(
             "INSERT INTO pr_review_finding_dispositions
                  (id, proposal_id, work_item_id, pr_url, review_round, finding_id, severity,
                   reviewer_sources_json, disposition, evidence, triggered_confirmation,
-                  created_at, updated_at)
+                  owner_answer, created_at, updated_at)
              VALUES ('fdp_standing', 'wp_standing', ?1, ?2, 1, 'C1', 'high', '[]',
-                     'rejected_premise', 'src/lib.rs:12 already bounds the index', 0, '1', '1')",
-            rusqlite::params![first, PR_URL],
+                     'rejected_premise', 'src/lib.rs:12 already bounds the index', 0,
+                     ?3, '1', '1')",
+            rusqlite::params![work_item_id, PR_URL, owner_answer],
         )
         .unwrap();
+}
 
+fn stage_reraise_verdict(db: &WorkDb, cycle_root_id: &str, target_sha: &str, detail: &str, key: &str) -> String {
     let supervisor = db
         .create_execution(
             CreateExecutionInput::builder()
-                .work_item_id(cycle_root.id.clone())
+                .work_item_id(cycle_root_id.to_owned())
                 .kind(ExecutionKind::PrReview)
                 .status(ExecutionStatus::Ready)
                 .build(),
@@ -2760,7 +2759,7 @@ fn re_raised_rejected_finding_is_held_back_without_new_evidence() {
     let claude = db
         .create_execution(
             CreateExecutionInput::builder()
-                .work_item_id(cycle_root.id.clone())
+                .work_item_id(cycle_root_id.to_owned())
                 .kind(ExecutionKind::PrReview)
                 .status(ExecutionStatus::Completed)
                 .build(),
@@ -2768,7 +2767,7 @@ fn re_raised_rejected_finding_is_held_back_without_new_evidence() {
         .unwrap();
     let (batch, _) = db
         .create_review_batch(
-            batch_input(cycle_root.id.clone(), "head-sha-2"),
+            batch_input(cycle_root_id.to_owned(), target_sha),
             &[
                 member(
                     ReviewBatchMemberRole::ClaudeReviewer,
@@ -2783,20 +2782,55 @@ fn re_raised_rejected_finding_is_held_back_without_new_evidence() {
             ],
         )
         .unwrap();
-    force_batch_supervising(&db, &batch.id);
-    let second_proposal = db
-        .submit_worker_proposal(SubmitWorkerProposalInput {
-            execution_id: &supervisor.id,
-            work_item_id: &cycle_root.id,
-            kind: ProposalKind::ReviewVerdict,
-            payload_json: &findings_verdict_payload(&batch.id, "head-sha-2"),
-            idempotency_key: "verdict-reraise",
-        })
-        .unwrap()
-        .unwrap()
-        .proposal
-        .id;
+    force_batch_supervising(db, &batch.id);
+    db.submit_worker_proposal(SubmitWorkerProposalInput {
+        execution_id: &supervisor.id,
+        work_item_id: cycle_root_id,
+        kind: ProposalKind::ReviewVerdict,
+        payload_json: &findings_verdict_payload_with_detail(&batch.id, target_sha, detail),
+        idempotency_key: key,
+    })
+    .unwrap()
+    .unwrap()
+    .proposal
+    .id
+}
 
+fn mint_first_revision_and_standing(db: &WorkDb, cycle_root_id: &str, owner_answer: Option<&str>) -> String {
+    let (_batch, proposal_id) = stage_findings_verdict(db, cycle_root_id, "head-sha");
+    let first = apply_verdict(
+        db,
+        &proposal_id,
+        &FakePrStateChecker::always(PrOpenState::Open).with_head_sha("head-sha"),
+    )
+    .unwrap()
+    .expect("first round mints a revision");
+    insert_standing_disposition(db, &first, owner_answer);
+    first
+}
+
+#[test]
+fn re_raised_rejected_finding_is_held_back_without_new_evidence() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let cycle_root = create_test_chore_manual(&db, product.id, "review target");
+    bind_open_pr(&db, &cycle_root.id);
+
+    let first = mint_first_revision_and_standing(&db, &cycle_root.id, Some("confirmed"));
+    let first_revision = read_task(&db, &first);
+    assert!(
+        first_revision.description.contains("Unchecked index"),
+        "{}",
+        first_revision.description
+    );
+
+    let second_proposal = stage_reraise_verdict(
+        &db,
+        &cycle_root.id,
+        "head-sha-2",
+        "Out of bounds read.",
+        "verdict-reraise",
+    );
     let second = apply_verdict(
         &db,
         &second_proposal,
@@ -2807,4 +2841,85 @@ fn re_raised_rejected_finding_is_held_back_without_new_evidence() {
         second.is_none(),
         "a re-raised rejected finding without new evidence must not mint another revision"
     );
+    let attentions = db.list_attention_items_for_work_item(&cycle_root.id).unwrap();
+    assert!(
+        attentions
+            .iter()
+            .any(|item| item.kind == REVIEW_HELD_BACK_REJECTIONS_ATTENTION_KIND && item.status == "open"),
+        "all-held-back must raise attention: {attentions:?}"
+    );
+    let body = attentions
+        .iter()
+        .find(|item| item.kind == REVIEW_HELD_BACK_REJECTIONS_ATTENTION_KIND)
+        .unwrap()
+        .body_markdown
+        .clone();
+    assert!(body.contains("src/lib.rs:12 already bounds the index"), "{body}");
+    assert!(body.contains("`C1`"), "{body}");
+    let held_ids: String = raw(&db)
+        .query_row(
+            "SELECT held_back_finding_ids_json FROM pr_review_verdicts
+             WHERE work_item_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 1",
+            rusqlite::params![cycle_root.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(held_ids.contains("C1"), "{held_ids}");
+}
+
+#[test]
+fn overturned_rejection_is_not_held_back() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let cycle_root = create_test_chore_manual(&db, product.id, "review target");
+    bind_open_pr(&db, &cycle_root.id);
+    mint_first_revision_and_standing(&db, &cycle_root.id, Some("overturned"));
+
+    let second_proposal = stage_reraise_verdict(
+        &db,
+        &cycle_root.id,
+        "head-sha-2",
+        "Out of bounds read.",
+        "verdict-overturned",
+    );
+    let second = apply_verdict(
+        &db,
+        &second_proposal,
+        &FakePrStateChecker::always(PrOpenState::Open).with_head_sha("head-sha-2"),
+    )
+    .unwrap();
+    let revision_id = second.expect("an overturned rejection must mint a revision");
+    let description = read_task(&db, &revision_id).description;
+    assert!(description.contains("Unchecked index"), "{description}");
+}
+
+#[test]
+fn re_raise_with_labelled_new_evidence_mints_revision_citing_stored_evidence() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let cycle_root = create_test_chore_manual(&db, product.id, "review target");
+    bind_open_pr(&db, &cycle_root.id);
+    mint_first_revision_and_standing(&db, &cycle_root.id, Some("confirmed"));
+
+    let second_proposal = stage_reraise_verdict(
+        &db,
+        &cycle_root.id,
+        "head-sha-2",
+        "New evidence:\nThe guard at src/lib.rs:12 was removed; an empty input panics at line 18.",
+        "verdict-new-evidence",
+    );
+    let second = apply_verdict(
+        &db,
+        &second_proposal,
+        &FakePrStateChecker::always(PrOpenState::Open).with_head_sha("head-sha-2"),
+    )
+    .unwrap();
+    let revision_id = second.expect("labelled new evidence must mint a revision");
+    let description = read_task(&db, &revision_id).description;
+    assert!(description.contains("## Previously rejected findings"), "{description}");
+    assert!(
+        description.contains("src/lib.rs:12 already bounds the index"),
+        "{description}"
+    );
+    assert!(description.contains("re-filed with new evidence"), "{description}");
 }

@@ -194,13 +194,16 @@ pub(crate) fn partition_findings(
 
 /// A standing (non-overturned) rejection on this review cycle, keyed by
 /// normalized `(file, title)` so a later round can recognise a re-raise.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, bon::Builder)]
+#[builder(on(String, into))]
 pub(crate) struct StandingRejection {
     pub finding_id: String,
     pub title: String,
     pub file: String,
     pub evidence: String,
     pub disposition: String,
+    pub severity: String,
+    pub owner_answer: Option<String>,
 }
 
 impl StandingRejection {
@@ -213,17 +216,66 @@ impl StandingRejection {
 #[derive(Debug, Clone)]
 pub(crate) struct HeldBackRejection {
     pub prior: StandingRejection,
+    /// The re-raise's own finding id, when the supervisor set one.
+    pub finding_id: Option<String>,
     /// True when the finding's detail states new evidence, so it stays in
     /// the revision instead of being held back.
     pub included_with_new_evidence: bool,
+    /// True when the engine dropped this re-raise from the revision.
+    pub silenced: bool,
 }
 
-fn detail_states_new_evidence(detail: &str) -> bool {
-    let lower = detail.to_ascii_lowercase();
-    lower.contains("new evidence")
-        || lower.contains("no longer holds")
-        || lower.contains("worker's evidence is wrong")
-        || lower.contains("previous evidence does not")
+/// A re-raise states new evidence only when it has a labelled `New evidence:`
+/// line whose body is not a negation. Substring matches such as "no new
+/// evidence" or a `file:line` without that label do not count.
+pub(crate) fn detail_states_new_evidence(detail: &str) -> bool {
+    let mut waiting_for_body = false;
+    for raw in detail.lines() {
+        let line = raw.trim();
+        if waiting_for_body {
+            if line.is_empty() {
+                continue;
+            }
+            return evidence_body_is_positive(line);
+        }
+        let Some((label, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let label_norm = label.trim().to_ascii_lowercase();
+        if label_norm == "no new evidence" {
+            return false;
+        }
+        if label_norm != "new evidence" {
+            continue;
+        }
+        let rest = rest.trim();
+        if rest.is_empty() {
+            waiting_for_body = true;
+            continue;
+        }
+        return evidence_body_is_positive(rest);
+    }
+    false
+}
+
+fn evidence_body_is_positive(body: &str) -> bool {
+    let body = body.trim().to_ascii_lowercase();
+    if body.is_empty()
+        || matches!(body.as_str(), "none" | "n/a" | "na" | "no" | "nil" | "not applicable")
+        || body.starts_with("no ")
+        || body.starts_with("none ")
+        || body.starts_with("not ")
+    {
+        return false;
+    }
+    true
+}
+
+fn may_silence_standing_rejection(prior: &StandingRejection) -> bool {
+    match prior.severity.as_str() {
+        "critical" | "high" => prior.owner_answer.as_deref() == Some(ANSWER_CONFIRMED),
+        _ => true,
+    }
 }
 
 /// Standing (non-overturned) rejections on `cycle_root_id` and its revision
@@ -246,7 +298,7 @@ pub(crate) fn standing_rejections_for_cycle(conn: &Connection, cycle_root_id: &s
     }
 
     let mut stmt = conn.prepare(
-        "SELECT work_item_id, finding_id, disposition, evidence
+        "SELECT work_item_id, finding_id, disposition, evidence, severity, owner_answer
          FROM pr_review_finding_dispositions
          WHERE work_item_id IN (SELECT value FROM json_each(?1))
            AND (owner_answer IS NULL OR owner_answer != ?2)
@@ -258,11 +310,13 @@ pub(crate) fn standing_rejections_for_cycle(conn: &Connection, cycle_root_id: &s
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
             row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, Option<String>>(5)?,
         ))
     })?;
     let mut standing = Vec::new();
     for row in rows {
-        let (work_item_id, finding_id, disposition, evidence) = row?;
+        let (work_item_id, finding_id, disposition, evidence, severity, owner_answer) = row?;
         let Some(finding) = parsed_by_task
             .get(&work_item_id)
             .and_then(|parsed| parsed.iter().find(|finding| finding.id == finding_id))
@@ -275,13 +329,17 @@ pub(crate) fn standing_rejections_for_cycle(conn: &Connection, cycle_root_id: &s
             file: finding.file.clone(),
             evidence,
             disposition,
+            severity,
+            owner_answer,
         });
     }
     Ok(standing)
 }
 
 /// Hold back ordinary findings whose `(file, title)` identity matches a
-/// standing rejection, unless the finding's detail states new evidence.
+/// standing rejection, unless the finding's detail states new evidence or
+/// the prior rejection is a critical/high finding the owner has not
+/// confirmed.
 pub(crate) fn hold_back_standing_rejections(
     findings: &[ConsolidatedFinding],
     standing: &[StandingRejection],
@@ -296,19 +354,38 @@ pub(crate) fn hold_back_standing_rejections(
                 ordinary.push(finding.clone());
                 held.push(HeldBackRejection {
                     prior: (*prior).clone(),
+                    finding_id: finding.id.clone(),
                     included_with_new_evidence: true,
+                    silenced: false,
+                });
+            }
+            Some(prior) if may_silence_standing_rejection(prior) => {
+                held.push(HeldBackRejection {
+                    prior: (*prior).clone(),
+                    finding_id: finding.id.clone(),
+                    included_with_new_evidence: false,
+                    silenced: true,
                 });
             }
             Some(prior) => {
+                ordinary.push(finding.clone());
                 held.push(HeldBackRejection {
                     prior: (*prior).clone(),
+                    finding_id: finding.id.clone(),
                     included_with_new_evidence: false,
+                    silenced: false,
                 });
             }
             None => ordinary.push(finding.clone()),
         }
     }
     (ordinary, held)
+}
+
+impl HeldBackRejection {
+    pub(crate) fn recorded_id(&self) -> &str {
+        self.finding_id.as_deref().unwrap_or(self.prior.finding_id.as_str())
+    }
 }
 
 /// Section appended to a revision description so the worker can cite the
@@ -320,15 +397,18 @@ pub(crate) fn render_previously_rejected_section(held: &[HeldBackRejection]) -> 
     let mut out = String::from(
         "\n---\n\n## Previously rejected findings\n\n\
          An earlier revision worker already rejected these with evidence. \
-         The engine is holding back a re-raise that does not state new evidence; \
-         a re-raise that does state new evidence is listed above and also here \
-         so you can cite the existing record.\n\n",
+         The engine is holding back a re-raise that does not state new evidence \
+         on a labelled `New evidence:` line; a re-raise that does, or a \
+         critical/high finding whose rejection the owner has not confirmed, \
+         is listed above and also here so you can cite the existing record.\n\n",
     );
     for row in held {
         let status = if row.included_with_new_evidence {
             "re-filed with new evidence"
-        } else {
+        } else if row.silenced {
             "held back (no new evidence)"
+        } else {
+            "re-filed; prior rejection is not owner-confirmed"
         };
         out.push_str(&format!(
             "- `{id}` [{file}] {title} — previously `{disposition}` ({status}). Stored evidence: {evidence}\n",
@@ -340,6 +420,28 @@ pub(crate) fn render_previously_rejected_section(held: &[HeldBackRejection]) -> 
         ));
     }
     out.push('\n');
+    out
+}
+
+/// Attention body when every re-raise was silenced and no revision is minted.
+pub(crate) fn render_held_back_attention_body(held: &[HeldBackRejection]) -> String {
+    let ids: Vec<&str> = held.iter().map(HeldBackRejection::recorded_id).collect();
+    let mut out = format!(
+        "The latest review re-raised previously rejected findings without a labelled \
+         `New evidence:` line, so the engine did not mint another revision.\n\n\
+         Held-back finding ids: {}\n\n",
+        ids.iter().map(|id| format!("`{id}`")).collect::<Vec<_>>().join(", ")
+    );
+    for row in held {
+        out.push_str(&format!(
+            "- `{id}` [{file}] {title} — previously `{disposition}`. Stored evidence: {evidence}\n",
+            id = row.recorded_id(),
+            file = row.prior.file,
+            title = row.prior.title,
+            disposition = row.prior.disposition,
+            evidence = row.prior.evidence.trim().replace('\n', " "),
+        ));
+    }
     out
 }
 
@@ -1169,6 +1271,8 @@ mod tests {
             file: "src/lib.rs".into(),
             evidence: "src/lib.rs:12 already bounds the index".into(),
             disposition: "rejected_premise".into(),
+            severity: "high".into(),
+            owner_answer: Some(ANSWER_CONFIRMED.into()),
         }];
         let repeat = finding("C9", "src/lib.rs", "Unchecked index", false, None);
         let fresh = finding("C8", "src/other.rs", "New defect", false, None);
@@ -1177,6 +1281,7 @@ mod tests {
         assert_eq!(ordinary[0].id.as_deref(), Some("C8"));
         assert_eq!(held.len(), 1);
         assert!(!held[0].included_with_new_evidence);
+        assert!(held[0].silenced);
         assert!(
             render_previously_rejected_section(&held).contains("src/lib.rs:12 already bounds the index"),
             "held-back section must include the stored evidence"
@@ -1188,6 +1293,62 @@ mod tests {
         assert_eq!(ordinary.len(), 1, "new evidence keeps the finding in the revision");
         assert_eq!(held.len(), 1);
         assert!(held[0].included_with_new_evidence);
+        assert!(!held[0].silenced);
+
+        let mut multiline = finding("C9", "src/lib.rs", "Unchecked index", false, None);
+        multiline.detail =
+            "New evidence:\nThe guard at src/lib.rs:12 was removed; an empty input panics at line 18.".into();
+        let (ordinary, held) = hold_back_standing_rejections(&[multiline], &standing);
+        assert_eq!(
+            ordinary.len(),
+            1,
+            "a New evidence: body on the next line may contain file:line colons"
+        );
+        assert!(held[0].included_with_new_evidence);
+        assert!(!held[0].silenced);
+
+        let mut prompt_compliant = finding("C9", "src/lib.rs", "Unchecked index", false, None);
+        prompt_compliant.detail =
+            "src/lib.rs:12 now removes the bounds check the worker cited; an empty input panics at line 18.".into();
+        let (ordinary, held) = hold_back_standing_rejections(&[prompt_compliant], &standing);
+        assert!(
+            ordinary.is_empty(),
+            "a file:line without a New evidence: label is held back"
+        );
+        assert_eq!(held.len(), 1);
+        assert!(held[0].silenced);
+
+        let mut negated = finding("C9", "src/lib.rs", "Unchecked index", false, None);
+        negated.detail = "no new evidence; the same issue remains".into();
+        let (ordinary, held) = hold_back_standing_rejections(&[negated], &standing);
+        assert!(ordinary.is_empty(), "a negated 'no new evidence' phrase must not pass");
+        assert!(held[0].silenced);
+
+        let mut labelled_none = finding("C9", "src/lib.rs", "Unchecked index", false, None);
+        labelled_none.detail = "New evidence: none".into();
+        let (ordinary, held) = hold_back_standing_rejections(&[labelled_none], &standing);
+        assert!(ordinary.is_empty(), "New evidence: none is a negation");
+        assert!(held[0].silenced);
+
+        let unconfirmed = vec![StandingRejection {
+            finding_id: "C1".into(),
+            title: "Unchecked index".into(),
+            file: "src/lib.rs".into(),
+            evidence: "src/lib.rs:12 already bounds the index".into(),
+            disposition: "rejected_premise".into(),
+            severity: "high".into(),
+            owner_answer: None,
+        }];
+        let unconfirmed_repeat = finding("C9", "src/lib.rs", "Unchecked index", false, None);
+        let (ordinary, held) = hold_back_standing_rejections(&[unconfirmed_repeat], &unconfirmed);
+        assert_eq!(
+            ordinary.len(),
+            1,
+            "unconfirmed high rejections must not silence a re-raise"
+        );
+        assert_eq!(held.len(), 1);
+        assert!(!held[0].silenced);
+        assert!(!held[0].included_with_new_evidence);
     }
 
     #[test]

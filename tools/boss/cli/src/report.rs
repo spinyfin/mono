@@ -73,6 +73,7 @@ async fn run_findings(args: FindingsArgs, ctx: &RunContext) -> Result<(), CliErr
             disposition: args.disposition,
             source: args.source,
             include_chain_revisions: false,
+            rows_only: false,
         },
     )
     .await
