@@ -652,13 +652,16 @@ fn intervention_reason(reason: Option<&str>) -> Option<&'static str> {
 }
 
 /// A human review or merge decision on the root's PR, offered only when the
-/// Review column would put the card in Ready (`classify_review_section`).
-/// That fact already requires an open PR, green required checks, no conflict,
-/// no block and no revision that can still change it. The classifier further
-/// withholds it while automatic review, repair or a merge is in flight, except
-/// on a Ready card where the owner can act now.
+/// Review column would put the card in Ready (`classify_review_section`) and
+/// the PR has no merge conflict. Kanban Ready includes deferred-conflict PRs
+/// (GitHub still reports CONFLICTING) so merge-intent settle can keep a
+/// standing request; Navigator Ready does not. Those cards stay Backlog with
+/// `DeferredConflict` and must not grow a Review or Merge action.
 fn review_attention(root: &Task) -> Option<nav::Attention> {
     if root.review_section != Some(ReviewSection::Ready) {
+        return None;
+    }
+    if root.conflict_resolution_deferred || root.pr_mergeable_state.as_deref() == Some("conflicting") {
         return None;
     }
     let (kind, label) = if root.review_required_state.as_deref() == Some("approved") {
@@ -806,18 +809,17 @@ fn pull_request(
     // Equal binding strings are how the classifier recognises evidence for the
     // current PR, so both sides use the canonical form the evidence was keyed by.
     let binding = evidence.map_or_else(|| pr_url.to_owned(), |(url, _)| url.clone());
-    let conflict = match runtime.and_then(|runtime| {
-        (runtime.dispatch_wait_reason.as_deref() == Some(DISPATCH_WAIT_REASON_CONFLICT_DEFERRED)).then_some(runtime)
-    }) {
-        Some(runtime) => nav::Conflict::Deferred {
+    let conflict = if root.conflict_resolution_deferred {
+        nav::Conflict::Deferred {
             blocker: runtime
-                .dispatch_wait_blocker
-                .as_ref()
+                .and_then(|runtime| runtime.dispatch_wait_blocker.as_ref())
                 .map(|blocker| blocker.work_item_id.clone())
                 .unwrap_or_default(),
-        },
-        None if root.pr_mergeable_state.as_deref() == Some("conflicting") => nav::Conflict::Detected,
-        None => nav::Conflict::None,
+        }
+    } else if root.pr_mergeable_state.as_deref() == Some("conflicting") {
+        nav::Conflict::Detected
+    } else {
+        nav::Conflict::None
     };
     Some(nav::PullRequest {
         evidence: evidence.map(|(url, observed_at)| nav::MergeEvidence {
@@ -860,6 +862,7 @@ fn pull_request(
             _ => nav::MergeFlow::None,
         },
         // Share the Review column's Ready fact; do not re-derive it here.
+        // Navigator Ready still refuses a conflict in `ready_for_owner`.
         review_ready: root.review_section == Some(ReviewSection::Ready),
     })
 }

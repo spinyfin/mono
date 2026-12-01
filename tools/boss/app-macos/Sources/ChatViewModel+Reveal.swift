@@ -6,7 +6,7 @@ extension ChatViewModel {
         if navigator.mode == .navigator {
             if let task = task(withID: taskID), let projection = task.navigator,
                projection.version == 1, let root = self.task(withID: projection.rootTaskId),
-               root.navigator?.root?.knownSection != nil, navigatorIncludes(root) {
+               root.navigator?.root != nil, navigatorIncludes(root) {
                 selectedWorkCardID = root.id
                 selectNavigatorRoot(root.id, askID: taskID != root.id ? taskID : nil)
                 navigatorRevealRootID = root.id

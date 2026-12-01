@@ -13,8 +13,11 @@
 use serde::{Deserialize, Serialize};
 
 /// Bumped when the meaning of an existing field changes, never for an additive one.
-/// Adding a variant is additive: each client-facing enum has an `Unknown`
+/// Adding a variant is additive. Each client-facing enum has an `Unknown`
 /// catch-all so an older Rust client keeps decoding the rest of the card.
+/// The macOS app keeps the raw section string and shows an unrecognized value
+/// in Backlog; it does not disable the navigator. A missing projection or a
+/// version other than 1 still does.
 pub const NAVIGATOR_PROJECTION_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -36,7 +36,9 @@ extension ChatViewModel {
                 return task.sourceAutomationId != nil || task.kind == "revision"
             }
             guard projection.version == 1 else { return false }
-            return projection.rootTaskId != task.id || projection.root?.knownSection != nil
+            // Family roots need a payload. An unrecognized section is still a
+            // payload: bucket it into Backlog rather than hiding the navigator.
+            return projection.rootTaskId != task.id || projection.root != nil
         }) else {
             return "Navigator is unavailable for this engine projection. Use Kanban or update the engine and app."
         }
@@ -49,8 +51,7 @@ extension ChatViewModel {
         let roots = tasks.filter { navigatorIncludes($0) && $0.deletedAt == nil && $0.status != "archived" }
             .compactMap { task -> NavigatorRow? in
                 guard let projection = task.navigator, projection.version == 1,
-                      projection.rootTaskId == task.id, let root = projection.root,
-                      root.knownSection != nil else { return nil }
+                      projection.rootTaskId == task.id, let root = projection.root else { return nil }
                 return NavigatorRow(task: task, projection: root, matchingAskID: nil)
             }
             .sorted {
@@ -65,7 +66,7 @@ extension ChatViewModel {
         }.sorted { $0.id < $1.id }
         let asksByRoot = Dictionary(grouping: matchingAsks, by: { $0.navigator?.rootTaskId ?? $0.id })
         let sections = NavigatorSection.allCases.map { section in
-            let all = roots.filter { $0.projection.knownSection == section }
+            let all = roots.filter { $0.projection.displaySection == section }
             let shown = all.compactMap { row -> NavigatorRow? in
                 guard let query else { return row }
                 if row.task.name.localizedCaseInsensitiveContains(query)
@@ -99,9 +100,11 @@ extension ChatViewModel {
         if !navigatorSections.flatMap(\.rows).contains(where: { $0.id == id }) {
             return "This task is hidden by the current search."
         }
-        if let section = selected.navigator?.root?.knownSection,
-           section != navigator.selectedAtSection || navigatorCollapsed.contains(section) {
-            return "Moved to \(section.title)."
+        if let root = selected.navigator?.root {
+            let section = root.displaySection
+            if section != navigator.selectedAtSection || navigatorCollapsed.contains(section) {
+                return "Moved to \(section.title)."
+            }
         }
         return nil
     }
@@ -118,7 +121,7 @@ extension ChatViewModel {
         let isNewRoot = navigator.selectedRootID != root.id
         if isNewRoot {
             navigator.selectedRootID = root.id
-            navigator.selectedAtSection = detail.knownSection
+            navigator.selectedAtSection = detail.displaySection
             navigator.tab = NavigatorDetailSlot(rawValue: detail.defaultDetail) ?? .activity
             navigator.tabs = [.activity, .history, navigator.tab]
         }
@@ -296,7 +299,8 @@ extension ChatViewModel {
 
     func revealNavigatorSelection() {
         workSearchText = ""
-        guard let section = navigatorSelectedTask?.navigator?.root?.knownSection else { return }
+        guard let root = navigatorSelectedTask?.navigator?.root else { return }
+        let section = root.displaySection
         setNavigatorSection(section, expanded: true)
         navigator.selectedAtSection = section
         navigator.revealGeneration = UUID()
@@ -424,7 +428,7 @@ extension ChatViewModel {
         guard let task = task(withID: row.id) else { return }
         let targetID = task.navigator?.rootTaskId ?? task.id
         if let target = self.task(withID: targetID), navigatorIncludes(target),
-           target.navigator?.root?.knownSection != nil {
+           target.navigator?.root != nil {
             selectWorkCard(target.id)
             selectNavigatorRoot(target.id, askID: task.id != target.id ? task.id : nil)
         } else {

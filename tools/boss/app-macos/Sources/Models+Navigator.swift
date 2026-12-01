@@ -30,8 +30,11 @@ enum NavigatorDetailSlot: String, CaseIterable, Identifiable {
     }
 }
 
-/// Unknown enum strings remain decodable. Only section/version compatibility
-/// gates the navigator; an unfamiliar reason still has an engine-authored label.
+/// Unknown enum strings remain decodable. A missing projection or a version
+/// other than 1 still disables the navigator. An unrecognized section string
+/// stays on the card and is shown in Backlog so an additive variant does not
+/// hide the rest of the list. An unfamiliar reason still has an engine-authored
+/// label.
 struct NavigatorProjection: Decodable, Hashable {
     let version: Int
     let rootTaskId: String
@@ -66,6 +69,9 @@ struct NavigatorRoot: Decodable, Hashable {
         case actionValues = "actions", activityValues = "activities", commandValues = "commands"
     }
     var knownSection: NavigatorSection? { NavigatorSection(rawValue: section) }
+    /// Unrecognized engine sections stay in Backlog. Swift must not invent a
+    /// new section from an unknown string.
+    var displaySection: NavigatorSection { knownSection ?? .backlog }
     var questionCount: Int { actions.filter { $0.kind == "question" || $0.type == "open_input" }.count }
 }
 

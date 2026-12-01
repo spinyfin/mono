@@ -72,7 +72,7 @@ struct NavigatorRowPresentation {
     }
     var accessibilityLabel: String {
         var parts: [String] = [
-            row.projection.knownSection?.title, row.task.kindLabel, row.task.name,
+            row.projection.displaySection.title, row.task.kindLabel, row.task.name,
             row.projection.reasonLabel, project,
             row.task.shortID.map { "ID T\($0)" },
             row.projection.knownSection == .working ? (isWorkerActive ? "Worker active" : "Worker idle") : nil,

@@ -67,9 +67,16 @@ final class NavigatorRowTests: XCTestCase {
         NavigatorTestFixture.snapshot(model, [legacy, NavigatorTestFixture.task("supported")])
         XCTAssertNil(model.navigatorCompatibilityMessage)
         XCTAssertEqual(model.navigatorVisibleRows.map(\.id), ["supported"])
-        NavigatorTestFixture.snapshot(model, [NavigatorTestFixture.task(section: "future_section")])
-        XCTAssertNotNil(model.navigatorCompatibilityMessage)
-        XCTAssertTrue(model.navigatorSections.flatMap(\.rows).isEmpty)
+        let unknown = NavigatorTestFixture.task(section: "future_section")
+        let working = NavigatorTestFixture.task("supported", section: "working")
+        NavigatorTestFixture.snapshot(model, [unknown, working])
+        XCTAssertNil(model.navigatorCompatibilityMessage,
+                     "An unrecognized section must not hide the rest of the navigator")
+        XCTAssertEqual(unknown.navigator?.root?.knownSection, nil)
+        XCTAssertEqual(unknown.navigator?.root?.displaySection, .backlog)
+        let backlogIDs = model.navigatorSections.first { $0.section == .backlog }?.rows.map(\.id) ?? []
+        XCTAssertEqual(backlogIDs, ["root"])
+        XCTAssertEqual(model.navigatorSections.first { $0.section == .working }?.rows.map(\.id), ["supported"])
     }
 
     func testParserCarriesProjectionAndFutureVersionDisablesNavigator() throws {
