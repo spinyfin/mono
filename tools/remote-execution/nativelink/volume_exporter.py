@@ -77,11 +77,13 @@ class Monitor:
             self.wake.set()
             fresh = self.condition.wait_for(lambda: self.generation >= target, timeout=5)
             rows = list(self.rows)
-            # Only a timed-out probe is a stall; a quick failure such as a
-            # missing cache directory is not. A snapshot that is not fresh, is
+            # Only a timed-out probe on a fresh snapshot is a stall; a quick
+            # failure such as a missing cache directory is not. Cached timeout
+            # rows from a monitor that has stopped sweeping are not evidence
+            # the volume is still stalled. A snapshot that is not fresh, is
             # empty, or contains a probe that could not be launched means the
             # volumes were not actually checked: "unavailable", not "stalled".
-            stalled = any(r["kind"] == "timeout" for r in rows)
+            stalled = fresh and any(r["kind"] == "timeout" for r in rows)
             unavailable = (not fresh or not rows
                            or any(r["kind"] == "unavailable" for r in rows))
             return dict(host=self.host, ok=fresh and bool(rows) and all(r["up"] for r in rows),

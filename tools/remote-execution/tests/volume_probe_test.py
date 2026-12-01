@@ -147,10 +147,12 @@ class VolumeTests(unittest.TestCase):
                 self.assertTrue(command[-1].startswith(temp))
                 self.assertEqual(probe.call_args.kwargs["timeout"], 10)
 
-    def stalled_response(self, stalled=True):
+    def stalled_response(self, stalled=True, fresh=True, unavailable=False):
         response = mock.MagicMock()
         response.__enter__.return_value.read.return_value = json.dumps({
-            "ok": not stalled, "stalled": stalled, "paths": ["/fake-volume"],
+            "ok": not stalled and not unavailable, "stalled": stalled,
+            "fresh": fresh, "unavailable": unavailable,
+            "paths": [{"path": "/fake-volume", "kind": "timeout" if stalled else "ok"}],
             "tcc_log": "/internal/tcc.log"}).encode()
         return response
 
@@ -179,7 +181,8 @@ class VolumeTests(unittest.TestCase):
     def test_quick_error_does_not_fail_or_disable(self):
         response = mock.MagicMock()
         response.__enter__.return_value.read.return_value = json.dumps({
-            "ok": False, "stalled": False, "paths": ["/cache"]}).encode()
+            "ok": False, "stalled": False, "fresh": True, "unavailable": False,
+            "paths": ["/cache"]}).encode()
         with mock.patch("volume_agent_hook.urllib.request.urlopen", return_value=response), \
                 mock.patch("volume_agent_hook.sweep") as run:
             self.assertEqual(check(dict(port=19111, paths=["/cache"],
@@ -253,6 +256,60 @@ class VolumeTests(unittest.TestCase):
     def test_unconfirmed_stall_logs_distinct_message_and_keeps_agents(self):
         with mock.patch("volume_agent_hook.urllib.request.urlopen", side_effect=[
                 self.stalled_response(), OSError("second check refused")]), \
+                mock.patch("volume_agent_hook.sweep") as run, \
+                mock.patch("sys.stderr") as err:
+            self.assertEqual(check(dict(port=19111, paths=["/fake-volume"],
+                                       agent_labels=["a"], agent_binary="x")), 1)
+            run.assert_not_called()
+            written = "".join(c.args[0] for c in err.write.call_args_list if c.args)
+            self.assertIn("VOLUME STALL UNCONFIRMED", written)
+            self.assertNotIn("recovered", written)
+
+    def test_stale_timeout_rows_do_not_count_as_stall(self):
+        with tempfile.TemporaryDirectory() as temp:
+            monitor = Monitor(dict(paths=["/volume"], log_dir=temp))
+            hanging = Probe("blocked", timeout=0.1, command=["/bin/sleep", "120"])
+            sweep([hanging])
+            monitor.rows = [hanging.status()]
+            monitor.generation = 1
+            monitor.condition.wait_for = lambda *_a, **_k: False
+            result = monitor.check()
+            self.assertFalse(result["fresh"])
+            self.assertTrue(result["unavailable"])
+            self.assertFalse(result["stalled"])
+            self.assertEqual(result["paths"][0]["kind"], "timeout")
+
+    def test_stale_timeout_snapshot_fails_job_without_disabling_agents(self):
+        stale = self.stalled_response(stalled=True, fresh=False, unavailable=True)
+        with mock.patch("volume_agent_hook.urllib.request.urlopen",
+                        side_effect=[stale, stale]), \
+                mock.patch("volume_agent_hook.sweep") as run, \
+                mock.patch("sys.stderr") as err:
+            self.assertEqual(check(dict(port=19111, paths=["/fake-volume"],
+                                       agent_labels=["a"], agent_binary="x")), 1)
+            run.assert_not_called()
+            written = "".join(c.args[0] for c in err.write.call_args_list if c.args)
+            self.assertIn("VOLUME PROBE UNAVAILABLE", written)
+            self.assertNotIn("recovered", written)
+            self.assertNotIn("VOLUME STALL:", written)
+
+    def test_stale_confirmation_is_unconfirmed_and_keeps_agents(self):
+        with mock.patch("volume_agent_hook.urllib.request.urlopen", side_effect=[
+                self.stalled_response(),
+                self.stalled_response(stalled=True, fresh=False, unavailable=True)]), \
+                mock.patch("volume_agent_hook.sweep") as run, \
+                mock.patch("sys.stderr") as err:
+            self.assertEqual(check(dict(port=19111, paths=["/fake-volume"],
+                                       agent_labels=["a"], agent_binary="x")), 1)
+            run.assert_not_called()
+            written = "".join(c.args[0] for c in err.write.call_args_list if c.args)
+            self.assertIn("VOLUME STALL UNCONFIRMED", written)
+            self.assertNotIn("recovered", written)
+
+    def test_unavailable_confirmation_is_unconfirmed_and_keeps_agents(self):
+        with mock.patch("volume_agent_hook.urllib.request.urlopen", side_effect=[
+                self.stalled_response(),
+                self.stalled_response(stalled=False, fresh=False, unavailable=True)]), \
                 mock.patch("volume_agent_hook.sweep") as run, \
                 mock.patch("sys.stderr") as err:
             self.assertEqual(check(dict(port=19111, paths=["/fake-volume"],

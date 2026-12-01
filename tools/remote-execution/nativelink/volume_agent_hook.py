@@ -17,6 +17,11 @@ def request_check(config):
         return json.load(response)
 
 
+def fresh_stall(result):
+    """True only when a fresh sweep observed a timeout; stale rows do not count."""
+    return bool(result.get("fresh") and result.get("stalled", not result.get("ok")))
+
+
 def check(config):
     """Return 0 to run the job; 1 to fail it, disabling agents only for a sustained stall."""
     try:
@@ -28,35 +33,40 @@ def check(config):
               f"this job without disabling agents; configured paths={config['paths']}",
               file=sys.stderr, flush=True)
         return 1
-    if result.get("unavailable") and not result.get("stalled"):
+    if not result.get("fresh") or (result.get("unavailable") and not result.get("stalled")):
         # The exporter could not check the volumes (no fresh sweep, no
-        # configured paths, or a probe that failed to launch). That is a fault
-        # of the probe, not evidence of a stall: fail the job, keep the agents.
+        # configured paths, or a probe that failed to launch). Cached timeout
+        # rows are not a stall. Fail the job and keep the agents.
         print(f"VOLUME PROBE UNAVAILABLE: host={socket.gethostname()} the exporter did "
               f"not check the volumes: {json.dumps(result)}; failing this job without "
               "disabling agents", file=sys.stderr, flush=True)
         return 1
-    if not result.get("stalled", not result.get("ok")):
+    if not fresh_stall(result):
         if not result.get("ok"):
             print(f"VOLUME WARNING: host={socket.gethostname()} a path answered with an "
                   f"error but did not stall: {json.dumps(result)}", file=sys.stderr, flush=True)
         return 0
     reason = json.dumps(result)
     # One slow sweep fails this job; agents are disabled only when a second
-    # fresh sweep also stalls. If the second request fails, the stall is
-    # unconfirmed and the agents stay enabled.
+    # fresh sweep also stalls. If the second request fails, is stale, or is
+    # unavailable, the stall is unconfirmed and the agents stay enabled.
     try:
-        sustained = request_check(config).get("stalled", True)
+        confirmation = request_check(config)
         confirm_error = None
     except (OSError, ValueError) as error:
-        sustained = False
+        confirmation = None
         confirm_error = error
     if confirm_error is not None:
         print(f"VOLUME STALL UNCONFIRMED: host={socket.gethostname()} {reason}; second "
               f"check failed: {confirm_error}. Failing this job; agents stay enabled.",
               file=sys.stderr, flush=True)
         return 1
-    if not sustained:
+    if confirmation.get("unavailable") or not confirmation.get("fresh"):
+        print(f"VOLUME STALL UNCONFIRMED: host={socket.gethostname()} {reason}; second "
+              f"check was not a fresh sweep: {json.dumps(confirmation)}. Failing this "
+              "job; agents stay enabled.", file=sys.stderr, flush=True)
+        return 1
+    if not confirmation.get("stalled"):
         print(f"VOLUME SLOW: host={socket.gethostname()} {reason}; recovered on a second "
               "sweep. Failing this job; agents stay enabled.", file=sys.stderr, flush=True)
         return 1
