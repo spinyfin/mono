@@ -8,9 +8,9 @@
 //! 2. **Connect** over TCP, several times, recording how many attempts
 //!    succeeded (loss) and how long the fastest took (latency).
 //! 3. **One small real operation**, where the scheme has one: a
-//!    remote-execution capabilities query for `grpc://` (the request Bazel
-//!    itself opens a build with), an HTTP GET for `http(s)://`, and the same
-//!    GET over TLS for `grpcs://`, which completes a verified TLS handshake.
+//!    remote-execution capabilities query for `grpc://` and, over a verified
+//!    TLS channel, `grpcs://` (the request Bazel itself opens a build with),
+//!    and an HTTP GET for `http(s)://`.
 //!
 //! What a probe established is not the same as "reachable". A connect proves
 //! the transport; only the operation proves a service answers. Whether a
@@ -143,6 +143,8 @@ impl EndpointProbe {
     /// - A failure to *resolve a name* passes when the name resolves.
     /// - A failed or reset *connection* passes when a connection is made, or
     ///   the service answered.
+    /// - A failed *TLS handshake* passes only when a request completed over
+    ///   TLS: a bare TCP connect never reaches the handshake.
     pub fn confirms_recovery_from(&self, class: FailureClass) -> bool {
         if !self.reachable() {
             return false;
@@ -152,7 +154,8 @@ impl EndpointProbe {
             None => match class {
                 FailureClass::Dns => true,
                 FailureClass::ConnectionTimeout | FailureClass::ConnectionReset => self.connect_attempts > 0,
-                FailureClass::RemoteExecution
+                FailureClass::TlsHandshake
+                | FailureClass::RemoteExecution
                 | FailureClass::ServiceUnavailable
                 | FailureClass::GitHub
                 | FailureClass::ModelApi => false,
@@ -218,9 +221,13 @@ pub trait Prober: Send + Sync {
 
 /// The production prober: real name resolution, TCP connects and requests,
 /// each under [`ProbeLimits`].
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct SystemProber {
     pub limits: ProbeLimits,
+    /// PEM certificate trusted for `grpcs://` endpoints in place of the
+    /// platform's roots. Production leaves this unset; tests supply the
+    /// certificate of a local TLS server.
+    pub tls_trust_anchor_pem: Option<String>,
 }
 
 impl Prober for SystemProber {
@@ -289,7 +296,13 @@ impl Prober for SystemProber {
 
         let started = Instant::now();
         let operation = match endpoint.scheme {
-            Scheme::Grpc => Some(bounded(limits.operation, capabilities_query(endpoint, limits.operation)).await),
+            Scheme::Grpc | Scheme::Grpcs => Some(
+                bounded(
+                    limits.operation,
+                    capabilities_query(endpoint, limits.operation, self.tls_trust_anchor_pem.as_deref()),
+                )
+                .await,
+            ),
             Scheme::Http | Scheme::Https => Some(
                 bounded(
                     limits.operation,
@@ -297,10 +310,6 @@ impl Prober for SystemProber {
                 )
                 .await,
             ),
-            // A TLS server answers a verified HTTPS handshake and request
-            // whatever protocol runs over it, so this shows the certificate
-            // chain is accepted and something is serving.
-            Scheme::Grpcs => Some(bounded(limits.operation, http_get(endpoint, "https", limits.operation)).await),
             // A bare socket has no request to make: the connect result
             // stands for it.
             Scheme::Tcp | Scheme::Host => None,
@@ -355,24 +364,45 @@ struct ServerCapabilities {}
 
 /// Ask a remote-execution service for its capabilities: the first request a
 /// Bazel build makes of it, and the one that fails when the service is away.
+/// `grpcs://` endpoints are asked over a verified TLS channel (HTTP/2 with
+/// ALPN, as Bazel does), trusting `trust_anchor_pem` when given and the
+/// platform's roots otherwise.
 ///
-/// A status only a serving application sends (`OK`, `UNIMPLEMENTED`, ...)
-/// means a service is answering on the connection. The statuses a client
-/// reports when no answer arrived (`UNAVAILABLE`, `DEADLINE_EXCEEDED`,
-/// `CANCELLED` for its own timeout, and `UNKNOWN` / `INTERNAL` for a broken
-/// transport) mean it is not. `UNAUTHENTICATED` and `PERMISSION_DENIED` mean
-/// something is serving but the probe, which carries no credentials, cannot
-/// tell whether a build's own are accepted: that is an inconclusive answer,
-/// reachable but never proof that a failure has passed (an expired
-/// credential is one of the faults this exists to surface).
-async fn capabilities_query(endpoint: &Endpoint, limit: Duration) -> Result<Answer, String> {
-    let channel = tonic::transport::Endpoint::from_shared(format!("http://{}", authority(endpoint)))
-        .map_err(|error| error.to_string())?
-        .connect_timeout(limit)
-        .timeout(limit)
-        .connect()
-        .await
-        .map_err(|error| format!("gRPC connection failed: {error}"))?;
+/// Only an `OK` answer shows the build's own request would succeed. The
+/// statuses a client reports when no answer arrived (`UNAVAILABLE`,
+/// `DEADLINE_EXCEEDED`, `CANCELLED` for its own timeout, and `UNKNOWN` /
+/// `INTERNAL` for a broken transport) mean the service is not usable. Every
+/// other status (`UNAUTHENTICATED` and `PERMISSION_DENIED` because the probe
+/// carries no credentials, `UNIMPLEMENTED` because something else is serving)
+/// is an answer that proves nothing about a build's own requests: the endpoint
+/// is reachable, but never confirmed.
+async fn capabilities_query(
+    endpoint: &Endpoint,
+    limit: Duration,
+    trust_anchor_pem: Option<&str>,
+) -> Result<Answer, String> {
+    let channel = match endpoint.scheme {
+        Scheme::Grpcs => {
+            // The shared HTTP client is where the process-wide TLS crypto
+            // provider is installed; building it first guarantees one is set.
+            let _ = boss_http_retry::http_client();
+            let tls = tonic::transport::ClientTlsConfig::new();
+            let tls = match trust_anchor_pem {
+                Some(pem) => tls.ca_certificate(tonic::transport::Certificate::from_pem(pem)),
+                None => tls.with_native_roots(),
+            };
+            tonic::transport::Endpoint::from_shared(format!("https://{}", authority(endpoint)))
+                .map_err(|error| error.to_string())
+                .and_then(|channel| channel.tls_config(tls).map_err(|error| error.to_string()))
+        }
+        _ => tonic::transport::Endpoint::from_shared(format!("http://{}", authority(endpoint)))
+            .map_err(|error| error.to_string()),
+    }?
+    .connect_timeout(limit)
+    .timeout(limit)
+    .connect()
+    .await
+    .map_err(|error| format!("gRPC connection failed: {error}"))?;
     let mut client = tonic::client::Grpc::new(channel);
     client
         .ready()
@@ -407,15 +437,19 @@ fn answer_from_status(code: tonic::Code, message: &str) -> Result<Answer, String
             "remote-execution capabilities query was rejected with gRPC status {code:?} (the probe sends no \
              credentials, so this does not show a build's own requests succeed)"
         ))),
-        code => Ok(Answer::Served(format!(
-            "remote-execution capabilities query answered with gRPC status {code:?}"
+        code => Ok(Answer::Inconclusive(format!(
+            "remote-execution capabilities query answered with gRPC status {code:?}, which does not show it \
+             would succeed for a build"
         ))),
     }
 }
 
-/// One unauthenticated GET over `scheme`. Any HTTP response, whatever its
-/// status, shows the service is answering (and, over TLS, that its certificate
-/// is accepted); a connection that never produces one does not.
+/// One unauthenticated GET over `scheme`. A response shows the service is
+/// answering (and, over TLS, that its certificate is accepted), but not every
+/// status shows it would serve a real request: `401` and `403` reject the
+/// probe for want of credentials, so they prove nothing, and a `5xx` is the
+/// service reporting it is not working. A connection that never produces a
+/// response fails the probe.
 async fn http_get(endpoint: &Endpoint, scheme: &str, limit: Duration) -> Result<Answer, String> {
     let url = format!("{scheme}://{}/", authority(endpoint));
     let response = boss_http_retry::http_client()
@@ -425,7 +459,14 @@ async fn http_get(endpoint: &Endpoint, scheme: &str, limit: Duration) -> Result<
         .send()
         .await
         .map_err(|error| format!("HTTP request failed: {}", error.without_url()))?;
-    Ok(Answer::Served(format!("HTTP {}", response.status().as_u16())))
+    let status = response.status().as_u16();
+    match status {
+        401 | 403 => Ok(Answer::Inconclusive(format!(
+            "HTTP {status} (the probe sends no credentials, so this does not show a real request succeeds)"
+        ))),
+        500..=599 => Err(format!("HTTP {status}: the service reports it is not working")),
+        _ => Ok(Answer::Served(format!("HTTP {status}"))),
+    }
 }
 
 #[cfg(test)]
@@ -443,6 +484,7 @@ mod tests {
                 connect_attempts: 2,
                 operation: Duration::from_millis(1500),
             },
+            tls_trust_anchor_pem: None,
         }
     }
 
@@ -512,11 +554,13 @@ mod tests {
             .operation
             .clone()
             .expect("a grpc endpoint is asked for its capabilities");
-        // The stand-in implements no service, so it answers UNIMPLEMENTED: a
-        // gRPC answer, which is what "a service is answering" means.
-        assert!(operation.ok, "{operation:?}");
+        // The stand-in implements no service, so it answers UNIMPLEMENTED:
+        // something is serving, but not the capabilities service, which shows
+        // nothing about whether a build's own requests would succeed.
+        assert!(operation.ok && operation.inconclusive, "{operation:?}");
         assert!(operation.detail.contains("Unimplemented"), "{operation:?}");
         assert!(probe.reachable());
+        assert!(!probe.confirms_recovery_from(FailureClass::RemoteExecution));
     }
 
     #[tokio::test]
@@ -550,8 +594,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn an_http_service_is_asked_one_request_and_any_status_counts_as_an_answer() {
+    async fn http_status_probe(status: u16) -> EndpointProbe {
         let (listener, port) = listener().await;
         let serve = tokio::spawn(async move {
             loop {
@@ -561,21 +604,35 @@ mod tests {
                 tokio::spawn(async move {
                     let mut request = [0u8; 1024];
                     if matches!(stream.read(&mut request).await, Ok(n) if n > 0) {
-                        let _ = stream
-                            .write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-                            .await;
+                        let response = format!("HTTP/1.1 {status} X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                        let _ = stream.write_all(response.as_bytes()).await;
                     }
                 });
             }
         });
-
         let probe = prober().probe(&local(Scheme::Http, port)).await;
         serve.abort();
+        probe
+    }
 
-        let operation = probe.operation.clone().expect("an http endpoint is sent a request");
-        assert!(operation.ok, "{operation:?}");
-        assert_eq!(operation.detail, "HTTP 403");
-        assert!(probe.reachable());
+    #[tokio::test]
+    async fn an_http_status_only_confirms_a_service_when_it_shows_a_real_request_would_work() {
+        let served = http_status_probe(404).await;
+        let operation = served.operation.clone().expect("an http endpoint is sent a request");
+        assert!(operation.ok && !operation.inconclusive, "{operation:?}");
+        assert_eq!(operation.detail, "HTTP 404");
+        assert!(served.confirms_recovery_from(FailureClass::GitHub));
+
+        // The probe carries no credentials, so a rejection proves nothing.
+        for status in [401, 403] {
+            let rejected = http_status_probe(status).await;
+            assert!(rejected.reachable(), "{status}: something is serving");
+            assert!(!rejected.confirms_recovery_from(FailureClass::GitHub), "{status}");
+        }
+        // A service error is the service reporting it is not working.
+        let failing = http_status_probe(503).await;
+        assert!(!failing.reachable(), "{:?}", failing.operation);
+        assert!(!failing.confirms_recovery_from(FailureClass::ModelApi));
     }
 
     #[tokio::test]
@@ -654,10 +711,16 @@ mod tests {
                 assert!(!probe.confirms_recovery_from(class), "{code:?} {class:?}");
             }
         }
-        assert!(matches!(
-            answer_from_status(tonic::Code::Unimplemented, ""),
-            Ok(Answer::Served(_))
-        ));
+        for code in [
+            tonic::Code::Unimplemented,
+            tonic::Code::NotFound,
+            tonic::Code::InvalidArgument,
+        ] {
+            assert!(
+                matches!(answer_from_status(code, ""), Ok(Answer::Inconclusive(_))),
+                "{code:?}"
+            );
+        }
         assert!(answer_from_status(tonic::Code::Unavailable, "down").is_err());
     }
 
@@ -679,6 +742,9 @@ mod tests {
         assert!(!name_only.confirms_recovery_from(FailureClass::ConnectionTimeout));
         assert!(!name_only.confirms_recovery_from(FailureClass::ModelApi));
         assert!(connect_only.confirms_recovery_from(FailureClass::ConnectionReset));
+        // A TCP connect never reaches a TLS handshake.
+        assert!(!connect_only.confirms_recovery_from(FailureClass::TlsHandshake));
+        assert!(answered.confirms_recovery_from(FailureClass::TlsHandshake));
         for class in [
             FailureClass::RemoteExecution,
             FailureClass::GitHub,
@@ -709,6 +775,179 @@ mod tests {
         let operation = probe.operation.clone().expect("a grpcs endpoint is sent a TLS request");
         assert!(!operation.ok, "{operation:?}");
         assert!(!probe.reachable());
+    }
+
+    /// How the stand-in capabilities service answers.
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Ok,
+        Status(tonic::Code),
+        /// A bare HTTP response with no gRPC status, as a front end sends.
+        Http(u16),
+    }
+
+    #[derive(Clone)]
+    struct Capabilities(Reply);
+
+    impl tonic::server::NamedService for Capabilities {
+        const NAME: &'static str = "build.bazel.remote.execution.v2.Capabilities";
+    }
+
+    struct CapabilitiesHandler(Option<tonic::Code>);
+
+    impl tonic::server::UnaryService<GetCapabilitiesRequest> for CapabilitiesHandler {
+        type Response = ServerCapabilities;
+        type Future = tonic::codegen::BoxFuture<tonic::Response<ServerCapabilities>, tonic::Status>;
+
+        fn call(&mut self, _request: tonic::Request<GetCapabilitiesRequest>) -> Self::Future {
+            let code = self.0;
+            Box::pin(async move {
+                match code {
+                    None => Ok(tonic::Response::new(ServerCapabilities {})),
+                    Some(code) => Err(tonic::Status::new(code, "stand-in")),
+                }
+            })
+        }
+    }
+
+    impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::BoxBody>> for Capabilities {
+        type Response = tonic::codegen::http::Response<tonic::body::BoxBody>;
+        type Error = std::convert::Infallible;
+        type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+
+        fn poll_ready(&mut self, _cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: tonic::codegen::http::Request<tonic::body::BoxBody>) -> Self::Future {
+            let reply = self.0;
+            Box::pin(async move {
+                Ok(match reply {
+                    Reply::Http(status) => tonic::codegen::http::Response::builder()
+                        .status(status)
+                        .body(tonic::body::empty_body())
+                        .unwrap(),
+                    Reply::Ok | Reply::Status(_) => {
+                        let code = match reply {
+                            Reply::Status(code) => Some(code),
+                            _ => None,
+                        };
+                        let mut grpc = tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                        grpc.unary(CapabilitiesHandler(code), request).await
+                    }
+                })
+            })
+        }
+    }
+
+    /// A self-signed certificate for 127.0.0.1: the server's identity and the
+    /// trust anchor a client is given for it.
+    fn tls_fixture() -> (tonic::transport::Identity, String) {
+        let key = rcgen::KeyPair::generate().expect("key");
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("params");
+        params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress("127.0.0.1".parse().expect("ip")));
+        let cert = params.self_signed(&key).expect("certificate");
+        (
+            tonic::transport::Identity::from_pem(cert.pem(), key.serialize_pem()),
+            cert.pem(),
+        )
+    }
+
+    /// Probe a `grpcs://` listener that speaks only HTTP/2 over TLS (ALPN h2)
+    /// and answers the capabilities service with `reply`.
+    async fn probe_tls_service(reply: Reply) -> EndpointProbe {
+        let _ = boss_http_retry::http_client();
+        let (identity, trust) = tls_fixture();
+        let (listener, port) = listener().await;
+        let incoming = tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .tls_config(tonic::transport::ServerTlsConfig::new().identity(identity))
+                .unwrap()
+                .add_routes(tonic::service::Routes::new(Capabilities(reply)))
+                .serve_with_incoming(incoming),
+        );
+        let prober = SystemProber {
+            tls_trust_anchor_pem: Some(trust),
+            ..prober()
+        };
+        let probe = prober.probe(&local(Scheme::Grpcs, port)).await;
+        server.abort();
+        probe
+    }
+
+    #[tokio::test]
+    async fn an_h2_only_tls_service_that_answers_the_capabilities_query_confirms_recovery() {
+        let probe = probe_tls_service(Reply::Ok).await;
+
+        let operation = probe
+            .operation
+            .clone()
+            .expect("a grpcs endpoint is asked for its capabilities");
+        assert!(operation.ok && !operation.inconclusive, "{operation:?}");
+        assert!(probe.reachable());
+        assert!(probe.confirms_recovery_from(FailureClass::RemoteExecution));
+        assert!(probe.confirms_recovery_from(FailureClass::TlsHandshake));
+    }
+
+    #[tokio::test]
+    async fn a_tls_service_that_rejects_or_does_not_implement_the_query_never_confirms_recovery() {
+        for code in [
+            tonic::Code::Unauthenticated,
+            tonic::Code::PermissionDenied,
+            tonic::Code::Unimplemented,
+        ] {
+            let probe = probe_tls_service(Reply::Status(code)).await;
+            assert!(probe.reachable(), "{code:?}: something is serving");
+            for class in [FailureClass::RemoteExecution, FailureClass::TlsHandshake] {
+                assert!(!probe.confirms_recovery_from(class), "{code:?} {class:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_https_front_end_status_is_never_taken_for_the_service_recovering() {
+        for status in [401, 403, 503] {
+            let probe = probe_tls_service(Reply::Http(status)).await;
+            assert!(
+                !probe.confirms_recovery_from(FailureClass::RemoteExecution),
+                "{status}: {:?}",
+                probe.operation
+            );
+        }
+        // 503 is the service reporting it is unavailable; 401 and 403 are
+        // answers that prove nothing.
+        assert!(!probe_tls_service(Reply::Http(503)).await.reachable());
+        assert!(probe_tls_service(Reply::Http(401)).await.reachable());
+    }
+
+    #[tokio::test]
+    async fn a_tls_service_whose_certificate_is_not_trusted_is_not_reachable() {
+        let _ = boss_http_retry::http_client();
+        let (identity, _trust) = tls_fixture();
+        let (_, other_trust) = tls_fixture();
+        let (listener, port) = listener().await;
+        let incoming = tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .tls_config(tonic::transport::ServerTlsConfig::new().identity(identity))
+                .unwrap()
+                .add_routes(tonic::service::Routes::new(Capabilities(Reply::Ok)))
+                .serve_with_incoming(incoming),
+        );
+        let prober = SystemProber {
+            tls_trust_anchor_pem: Some(other_trust),
+            ..prober()
+        };
+
+        let probe = prober.probe(&local(Scheme::Grpcs, port)).await;
+        server.abort();
+
+        assert_eq!(probe.connect_successes, 2, "the TCP connection is fine");
+        assert!(!probe.reachable(), "the TLS handshake is not: {:?}", probe.operation);
+        assert!(!probe.confirms_recovery_from(FailureClass::TlsHandshake));
     }
 
     #[test]

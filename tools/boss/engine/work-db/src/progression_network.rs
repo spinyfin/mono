@@ -399,6 +399,10 @@ fn declared_blocker_text(conn: &Connection, execution_id: &str) -> Result<Vec<St
     Ok(words)
 }
 
+/// Gap, in seconds, within which a dispatch failure and an execution's finish
+/// are the same failure rather than two in order.
+const DISPATCH_ORDER_SLACK_SECS: i64 = 1;
+
 /// `description` with the retry note replaced by `note` (or appended).
 fn with_retry_note(description: &str, note: &str) -> String {
     let kept = match description.find(RETRY_NOTE_HEADING) {
@@ -474,12 +478,16 @@ impl WorkDb {
         ) in rows
         {
             let gated = GATED_STUCK_KINDS.contains(&stuck_kind.as_str());
-            // A dispatch that failed after the latest finished execution is
-            // the failure on record, and that execution's error and host say
-            // nothing about it. An item bounced before any execution finished
-            // has only the dispatch error to verify.
-            let dispatch_is_latest =
-                !dispatch_error.trim().is_empty() && (execution_id.is_none() || finished_at < dispatch_failed_at);
+            // A dispatch that failed clearly after the latest finished
+            // execution is the failure on record, and that execution's error
+            // says nothing about it. An item bounced before any execution
+            // finished has only the dispatch error to verify. Both stamps are
+            // whole seconds and a pre-start failure writes them one after the
+            // other, so a gap of one second or less is the same failure and
+            // keeps the execution's own evidence.
+            let dispatch_is_latest = !dispatch_error.trim().is_empty()
+                && (execution_id.is_none()
+                    || finished_at.saturating_add(DISPATCH_ORDER_SLACK_SECS) < dispatch_failed_at);
             let evidence = match execution_id {
                 _ if !gated => None,
                 _ if dispatch_is_latest => {
@@ -487,7 +495,13 @@ impl WorkDb {
                     parts.retain(|part| !part.trim().is_empty());
                     Some(NetworkFailureEvidence {
                         execution_id: String::new(),
-                        host_id: "local".to_owned(),
+                        // Where the latest execution ran when there is one;
+                        // the engine's own machine only when nothing ran.
+                        host_id: if execution_id.is_some() {
+                            host_id
+                        } else {
+                            "local".to_owned()
+                        },
                         workspace_path: None,
                         text: parts.join("\n"),
                     })
@@ -1012,6 +1026,35 @@ mod tests {
         assert!(evidence.text.contains("Could not resolve host"), "{evidence:?}");
         assert!(!evidence.text.contains("remote execution capabilities"), "{evidence:?}");
         assert_eq!(evidence.execution_id, "");
+    }
+
+    #[test]
+    fn a_dispatch_failure_one_second_after_the_execution_finished_is_the_same_failure() {
+        let fx = fx();
+        let (item, execution) = fx.failed("Failed before it started", ERROR, 3);
+        fx.sql(
+            "UPDATE tasks SET status = 'todo', blocked_reason = NULL, dispatch_failed_reason = 'spawn_failed',
+                    dispatch_failed_error = 'worker did not start',
+                    dispatch_failed_at = (SELECT CAST(CAST(finished_at AS INTEGER) + 1 AS TEXT)
+                                          FROM work_executions WHERE id = ?2) WHERE id = ?1",
+            params![item, execution],
+        );
+        fx.sql(
+            "UPDATE task_status_audit SET changed_at = CAST(changed_at AS INTEGER) - 10800 WHERE work_item_id = ?1",
+            [&item],
+        );
+
+        let candidates = fx.db.progression_network_candidates().unwrap();
+
+        let evidence = candidates
+            .iter()
+            .find(|c| c.work_item_id == item)
+            .and_then(|c| c.evidence.clone())
+            .expect("evidence");
+        // The execution's own evidence is kept, and the dispatch error is appended to it.
+        assert_eq!(evidence.execution_id, execution);
+        assert!(evidence.text.contains("remote execution capabilities"), "{evidence:?}");
+        assert!(evidence.text.contains("worker did not start"), "{evidence:?}");
     }
 
     #[test]

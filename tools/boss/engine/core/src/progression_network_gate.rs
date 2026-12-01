@@ -74,17 +74,20 @@
 //! probe to run there, and a probe from this machine would say nothing about
 //! that one. The same holds for an endpoint on the failed work's own machine
 //! (loopback, link-local): a service the work started itself says nothing
-//! about the network. Such an item is recorded as unverified and goes to an
+//! about the network (a loopback executor taken from the build's own Bazel
+//! configuration is the exception: work that ran here reaches it as the
+//! engine does, so it is probed). Such an item is recorded as unverified and goes to an
 //! agent, which is refused the repair verbs and a blind restart, and so asks
 //! the owner. A failed required check ran on a CI machine and is not this
 //! gate's business either.
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use bazel_support::{logical_bazelrc_lines, shell_split};
 use boss_engine_network_verification::{
-    BazelRemoteEndpoints, Endpoint, EndpointProbe, FailureClass, GeneralReachability, NetworkFailure, ProbeCadence,
-    Prober, RetryPolicy, SystemProber, Verdict, bazel_remote_endpoints, decide, default_references, detect,
-    host_platform_config,
+    BazelInvocation, BazelRemoteEndpoints, Endpoint, EndpointProbe, FailureClass, GeneralReachability, NetworkFailure,
+    ProbeCadence, Prober, RcFile, RetryPolicy, SystemProber, Verdict, bazel_remote_endpoints, decide,
+    default_references, detect, host_platform_config,
 };
 use boss_protocol::EngineHealthIssue;
 
@@ -123,8 +126,9 @@ impl Default for NetworkGateConfig {
 }
 
 /// Supplies the remote endpoints the failed build was configured with, given
-/// the workspace it ran in, for a Bazel failure that named none.
-pub type RemoteEndpointSource = Arc<dyn Fn(Option<&str>) -> BazelRemoteEndpoints + Send + Sync>;
+/// the workspace it ran in and the recorded failure text, for a Bazel failure
+/// that named none. `None` when they cannot be established faithfully.
+pub type RemoteEndpointSource = Arc<dyn Fn(Option<&str>, &str) -> Option<BazelRemoteEndpoints> + Send + Sync>;
 
 /// The gate. Generic over the prober so every decision is testable without a
 /// network.
@@ -162,6 +166,8 @@ pub struct NetworkGateOutcome {
 }
 
 /// One item the gate is verifying.
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 struct Suspect {
     work_item_id: String,
     evidence: NetworkFailureEvidence,
@@ -169,9 +175,12 @@ struct Suspect {
     /// The endpoint to probe: the one the failure named, or the host's
     /// configured remote executor for a Bazel failure that named none.
     endpoint: Option<Endpoint>,
-    /// The endpoint is on the failed work's own machine, so nothing probed
-    /// from here can confirm or refute the failure.
+    /// The failure itself names an endpoint on the failed work's own machine
+    /// (a service the work started), so nothing probed from here can confirm
+    /// or refute the failure.
     local_endpoint: bool,
+    /// The endpoint's protocol was inferred from a bare address, not known.
+    scheme_inferred: bool,
 }
 
 impl Suspect {
@@ -189,27 +198,61 @@ type ProbeBook = HashMap<String, Option<EndpointProbe>>;
 
 impl NetworkGate<SystemProber> {
     /// The production gate: real probes from this machine, the live GitHub PR
-    /// checker for restarts, and this user's `~/.bazelrc` as the source of the
-    /// configured remote executor.
+    /// checker for restarts, and the Bazel rc files the failed build read as
+    /// the source of its configured remote executor.
     pub fn system() -> Self {
         Self::new(
             SystemProber::default(),
             Arc::new(GhPrStateChecker),
             NetworkGateConfig::default(),
-            Arc::new(|workspace| {
-                // Bazel reads the workspace rc, then the home rc.
-                let home = std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".bazelrc"));
-                let workspace = workspace.map(|workspace| std::path::Path::new(workspace).join(".bazelrc"));
-                let contents: Vec<String> = [workspace, home]
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|path| std::fs::read_to_string(path).ok())
-                    .collect();
-                let contents: Vec<&str> = contents.iter().map(String::as_str).collect();
-                bazel_remote_endpoints(&contents, host_platform_config())
+            Arc::new(|workspace, failure_text| {
+                // Without the workspace the workspace rc is unknown, and the
+                // configuration the build used cannot be read faithfully.
+                let workspace = workspace?;
+                let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+                // Bazel reads the system rc, the workspace rc, then the home rc.
+                let roots: Vec<String> = [
+                    Some(std::path::PathBuf::from("/etc/bazel.bazelrc")),
+                    Some(std::path::Path::new(workspace).join(".bazelrc")),
+                    home.map(|home| home.join(".bazelrc")),
+                ]
+                .into_iter()
+                .flatten()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect();
+                configured_remote_endpoints(&roots, workspace, failure_text)
             }),
         )
     }
+}
+
+/// Read one Bazel rc file with the repo's shared rc lexer (line continuations,
+/// quoting, comments), so an rc line means here what it means to checkleft.
+fn read_rc_file(path: &str) -> RcFile {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return RcFile::Missing;
+    };
+    let Ok(logical) = logical_bazelrc_lines(&contents) else {
+        return RcFile::Malformed;
+    };
+    let lines: Result<Vec<Vec<String>>, _> = logical.iter().map(|(_, line)| shell_split(line)).collect();
+    match lines {
+        Ok(lines) => RcFile::Lines(lines),
+        Err(_) => RcFile::Malformed,
+    }
+}
+
+/// The remote endpoints the failed build used, from the rc files `roots` (in
+/// the order Bazel reads them) in `workspace` and the invocation the failure
+/// text shows. `None` when they cannot be established faithfully.
+fn configured_remote_endpoints(roots: &[String], workspace: &str, failure_text: &str) -> Option<BazelRemoteEndpoints> {
+    bazel_remote_endpoints(
+        roots,
+        Some(workspace),
+        &read_rc_file,
+        &BazelInvocation::from_failure_text(failure_text),
+        host_platform_config(),
+    )
 }
 
 impl<P: Prober + 'static> NetworkGate<P> {
@@ -293,7 +336,8 @@ impl<P: Prober + 'static> NetworkGate<P> {
                     let remote_execution = failure.class == FailureClass::RemoteExecution;
                     let configured = remote_execution
                         .then(|| {
-                            let configured = (self.remote_endpoints)(evidence.workspace_path.as_deref());
+                            let configured =
+                                (self.remote_endpoints)(evidence.workspace_path.as_deref(), &evidence.text)?;
                             // A failure about the cache is about the cache's
                             // endpoint when the build has one.
                             let about_cache = failure.excerpt.to_ascii_lowercase().contains("cache");
@@ -305,19 +349,29 @@ impl<P: Prober + 'static> NetworkGate<P> {
                         .flatten();
                     // A named bare address in a Bazel failure is the remote
                     // executor's, and is asked what Bazel asks of it.
-                    let endpoint = match failure.endpoint.clone() {
-                        Some(named) if remote_execution => Some(named.as_remote_execution(configured.as_ref())),
-                        Some(named) => Some(named),
-                        None => configured,
+                    let (endpoint, scheme_inferred) = match failure.endpoint.clone() {
+                        Some(named) if remote_execution => {
+                            let (endpoint, inferred) = named.as_remote_execution(configured.as_ref());
+                            (Some(endpoint), inferred)
+                        }
+                        Some(named) => (Some(named), false),
+                        None => (configured, false),
                     };
-                    let local_endpoint = endpoint.as_ref().is_some_and(Endpoint::is_local);
-                    suspects.push(Suspect {
-                        work_item_id: candidate.work_item_id,
-                        evidence,
-                        failure,
-                        endpoint,
-                        local_endpoint,
-                    });
+                    // Only an address the failure text names can be a service
+                    // the work started itself. One taken from the build's own
+                    // configuration is a real service the work reached as
+                    // this machine does, so it is probed.
+                    let local_endpoint = failure.endpoint.as_ref().is_some_and(Endpoint::is_local);
+                    suspects.push(
+                        Suspect::builder()
+                            .work_item_id(candidate.work_item_id)
+                            .evidence(evidence)
+                            .failure(failure)
+                            .maybe_endpoint(endpoint)
+                            .local_endpoint(local_endpoint)
+                            .scheme_inferred(scheme_inferred)
+                            .build(),
+                    );
                 }
                 None => {
                     cleared.insert(candidate.work_item_id);
@@ -542,8 +596,22 @@ impl Apply {
                 return Ok(());
             }
         }
-        let verdict = decide(endpoint_probe.as_ref(), suspect.failure.class, &general);
-        let observation = self.observation(suspect, self.evidence(verdict, endpoint_probe.as_ref(), &general));
+        let decided = decide(endpoint_probe.as_ref(), suspect.failure.class, &general);
+        // A bare address's protocol is a guess. When a connection was made
+        // and only the request failed, the endpoint may speak another
+        // protocol rather than be down, so no outage is declared.
+        let guessed_protocol = decided == Verdict::EndpointOutage
+            && suspect.scheme_inferred
+            && endpoint_probe.as_ref().is_some_and(|probe| probe.connect_successes > 0);
+        let verdict = if guessed_protocol { Verdict::Unverified } else { decided };
+        let mut evidence = self.evidence(verdict, endpoint_probe.as_ref(), &general);
+        if guessed_protocol {
+            evidence.push_str(
+                "\nThe protocol for this address was inferred, not configured, and a connection to it succeeded, \
+                 so the failed request is not called an outage: the service may speak a different protocol.",
+            );
+        }
+        let observation = self.observation(suspect, evidence);
 
         match verdict {
             Verdict::Transient => {
@@ -621,7 +689,7 @@ impl Apply {
     fn evidence(&self, verdict: Verdict, endpoint: Option<&EndpointProbe>, general: &GeneralReachability) -> String {
         let checked = boss_engine_utils::iso8601::format_epoch_iso8601(self.now);
         let endpoint = match endpoint {
-            Some(probe) if verdict == Verdict::Unverified => format!(
+            Some(probe) if verdict == Verdict::Unverified && probe.reachable() => format!(
                 "{}\nThat shows the endpoint answers, but not that what failed would now succeed.",
                 probe.summary()
             ),
@@ -732,6 +800,8 @@ mod tests {
         connect_only: Arc<Mutex<HashSet<String>>>,
         /// Endpoints whose service rejects the probe for want of credentials.
         rejecting: Arc<Mutex<HashSet<String>>>,
+        /// Endpoints that accept connections but fail the request.
+        request_failing: Arc<Mutex<HashSet<String>>>,
     }
 
     impl FakeProber {
@@ -741,6 +811,10 @@ mod tests {
 
         fn set_connect_only(&self, endpoints: &[&str]) {
             *self.connect_only.lock().unwrap() = endpoints.iter().map(|e| (*e).to_owned()).collect();
+        }
+
+        fn set_request_failing(&self, endpoints: &[&str]) {
+            *self.request_failing.lock().unwrap() = endpoints.iter().map(|e| (*e).to_owned()).collect();
         }
 
         fn set_rejecting(&self, endpoints: &[&str]) {
@@ -768,6 +842,7 @@ mod tests {
             let up = !self.down.lock().unwrap().contains(&key);
             let connect_only = self.connect_only.lock().unwrap().contains(&key);
             let rejecting = self.rejecting.lock().unwrap().contains(&key);
+            let request_failing = self.request_failing.lock().unwrap().contains(&key);
             let now_in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_in_flight.fetch_max(now_in_flight, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(30)).await;
@@ -781,7 +856,9 @@ mod tests {
                 connect_millis: up.then_some(785),
                 connect_error: (!up).then(|| "timed out after 5000 ms".to_owned()),
                 operation: (up && has_request).then(|| {
-                    if rejecting {
+                    if request_failing {
+                        Stage::failed(40, "gRPC connection failed: handshake did not complete")
+                    } else if rejecting {
                         Stage::inconclusive(40, "rejected with gRPC status Unauthenticated")
                     } else {
                         Stage::ok(40, "answered")
@@ -825,6 +902,18 @@ mod tests {
     }
 
     fn fx_with(config: NetworkGateConfig) -> Fx {
+        fx_with_source(
+            config,
+            Arc::new(|_, _| {
+                Some(BazelRemoteEndpoints {
+                    executor: Endpoint::parse(HUB),
+                    cache: None,
+                })
+            }),
+        )
+    }
+
+    fn fx_with_source(config: NetworkGateConfig, remote_endpoints: RemoteEndpointSource) -> Fx {
         let (dir, db) = open_db();
         let product = create_test_product(&db).id;
         let prober = FakeProber::default();
@@ -832,10 +921,7 @@ mod tests {
             prober.clone(),
             Arc::new(FakePrStateChecker::always(PrOpenState::Open)),
             config,
-            Arc::new(|_| BazelRemoteEndpoints {
-                executor: Endpoint::parse(HUB),
-                cache: None,
-            }),
+            remote_endpoints,
         );
         Fx {
             _dir: dir,
@@ -1285,7 +1371,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_model_api_failure_that_names_no_host_is_checked_against_the_model_api() {
+    async fn a_model_api_failure_that_names_no_host_is_not_checked_against_the_public_api() {
         let fx = fx();
         let item = fx.failed(
             "Model API unreachable",
@@ -1294,10 +1380,116 @@ mod tests {
 
         let (gated, _) = fx.pass(NOW).await;
 
-        assert_eq!(fx.prober.probed("https://api.anthropic.com:443"), 1);
-        assert_eq!(gated.retried, 1, "{gated:?}");
+        // Which API the worker used is unknown (a gateway override or another
+        // provider), so a healthy public API proves nothing about it.
+        assert_eq!(fx.prober.probed("https://api.anthropic.com:443"), 0);
+        assert_eq!((gated.retried, gated.held), (0, 0), "{gated:?}");
         let record = fx.db.progression_network_record(&item).unwrap().unwrap();
-        assert_eq!(record.endpoint, "https://api.anthropic.com:443");
+        assert_eq!(record.verdict, NetworkVerdict::Unverified);
+    }
+
+    #[tokio::test]
+    async fn a_down_model_gateway_is_an_outage_while_the_public_api_is_healthy() {
+        let fx = fx();
+        fx.prober.set_down(&["https://llm-gateway.corp.example:443"]);
+        let item = fx.failed(
+            "Gateway unreachable",
+            "API Error: Can't reach the API server (ENOTFOUND llm-gateway.corp.example)",
+        );
+
+        let (gated, _) = fx.pass(NOW).await;
+
+        assert_eq!(fx.prober.probed("https://api.anthropic.com:443"), 0);
+        assert_eq!((gated.retried, gated.held), (0, 1), "{gated:?}");
+        let record = fx.db.progression_network_record(&item).unwrap().unwrap();
+        assert_eq!(record.endpoint, "https://llm-gateway.corp.example:443");
+        assert_eq!(record.verdict, NetworkVerdict::EndpointOutage);
+    }
+
+    #[tokio::test]
+    async fn a_named_bare_address_with_no_configured_executor_is_not_called_an_outage_on_a_guessed_protocol() {
+        let fx = fx_with_source(NetworkGateConfig::default(), Arc::new(|_, _| None));
+        fx.prober.set_request_failing(&["grpcs://rbe.example.com:1985"]);
+        let item = fx.failed(
+            "Named executor address",
+            "ERROR: Failed to query remote execution capabilities: connection timed out: rbe.example.com/203.0.113.7:1985",
+        );
+
+        let (gated, _) = fx.pass(NOW).await;
+
+        assert_eq!(
+            fx.prober.probed("grpcs://rbe.example.com:1985"),
+            1,
+            "Bazel's default scheme"
+        );
+        assert!(gated.signals.is_empty(), "{:?}", gated.signals);
+        assert_eq!((gated.retried, gated.held), (0, 0), "{gated:?}");
+        let record = fx.db.progression_network_record(&item).unwrap().unwrap();
+        assert_eq!(record.verdict, NetworkVerdict::Unverified);
+        assert!(record.evidence.contains("inferred"), "{}", record.evidence);
+    }
+
+    fn endpoints_from_files(files: &[(&str, &str)], failure_text: &str) -> Option<(Option<String>, Option<String>)> {
+        let dir = tempfile::tempdir().unwrap();
+        let roots: Vec<String> = files
+            .iter()
+            .map(|(name, contents)| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, contents).unwrap();
+                path.to_string_lossy().into_owned()
+            })
+            .collect();
+        configured_remote_endpoints(&roots, &dir.path().to_string_lossy(), failure_text)
+            .map(|found| (found.executor.map(|e| e.key()), found.cache.map(|e| e.key())))
+    }
+
+    #[test]
+    fn rc_files_are_lexed_with_the_shared_lexer() {
+        let text = "bazel build //...";
+        // A continued line is one line: the later executor overrides the earlier.
+        let continued = "build --remote_executor=grpc://old.example.net:1\n\
+                         build \\\n  --remote_executor=grpc://new.example.net:1\n";
+        assert_eq!(
+            endpoints_from_files(&[("a.bazelrc", continued)], text),
+            Some((Some("grpc://new.example.net:1".to_owned()), None))
+        );
+        // Quoted values keep a `#` and spaces, and quotes around a value are removed.
+        let quoted = "build --remote_executor=\"grpc://quoted.example.net:1\" --remote_header='a b#c'\n";
+        assert_eq!(
+            endpoints_from_files(&[("a.bazelrc", quoted)], text),
+            Some((Some("grpc://quoted.example.net:1".to_owned()), None))
+        );
+        // Syntax the lexer rejects leaves no answer rather than an approximation.
+        for malformed in [
+            "build --remote_header='unterminated\n",
+            "build --remote_executor=grpc://a.example.net:1 \\\n",
+        ] {
+            assert_eq!(
+                endpoints_from_files(&[("a.bazelrc", malformed)], text),
+                None,
+                "{malformed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_loopback_executor_from_the_build_configuration_is_probed_for_work_that_ran_here() {
+        let fx = fx_with_source(
+            NetworkGateConfig::default(),
+            Arc::new(|_, _| {
+                Some(BazelRemoteEndpoints {
+                    executor: Endpoint::parse("grpc://localhost:8980"),
+                    cache: None,
+                })
+            }),
+        );
+        let item = fx.failed("Local bazel-remote", ERROR);
+
+        let (gated, _) = fx.pass(NOW).await;
+
+        assert_eq!(fx.prober.probed("grpc://localhost:8980"), 1);
+        assert_eq!(gated.retried, 1, "{gated:?}");
+        assert!(fx.db.progression_network_record(&item).unwrap().is_some());
     }
 
     #[tokio::test]

@@ -33,8 +33,8 @@ mod detect;
 mod probe;
 
 pub use detect::{
-    BazelRemoteEndpoints, Endpoint, FailureClass, NetworkFailure, Scheme, bazel_remote_endpoints, detect,
-    host_platform_config,
+    BazelInvocation, BazelRemoteEndpoints, Endpoint, FailureClass, NetworkFailure, RcFile, Scheme,
+    bazel_remote_endpoints, detect, host_platform_config,
 };
 pub use probe::{EndpointProbe, ProbeLimits, Prober, Stage, SystemProber};
 

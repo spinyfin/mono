@@ -17,7 +17,7 @@ use std::net::Ipv4Addr;
 
 use boss_engine_storage_values::environment_failure::{
     DNS_FAILURE_MARKERS as DNS_MARKERS, RESET_FAILURE_MARKERS as RESET_MARKERS,
-    TIMEOUT_FAILURE_MARKERS as TIMEOUT_MARKERS, is_environment_unreachable,
+    TIMEOUT_FAILURE_MARKERS as TIMEOUT_MARKERS, is_environment_unreachable, is_transport_failure,
 };
 use serde::{Deserialize, Serialize};
 
@@ -121,27 +121,50 @@ impl Endpoint {
         }
     }
 
-    /// This endpoint as a remote-execution service. A bare `host:port` in a
-    /// Bazel failure is how the JVM prints the address it failed to reach, so
-    /// it is probed the way Bazel talks to it: with the scheme the configured
-    /// executor uses when it is the same service, otherwise gRPC over TLS on
-    /// 443 and plaintext gRPC elsewhere. An endpoint that already has a
-    /// scheme is left alone.
-    pub fn as_remote_execution(self, configured: Option<&Endpoint>) -> Endpoint {
-        if self.scheme != Scheme::Tcp {
-            return self;
+    /// Parse a `--remote_executor` / `--remote_cache` value. Bazel treats a
+    /// value with no scheme as `grpcs`, on port 443 when it names none.
+    pub fn parse_remote_service(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if text.contains("://") {
+            return Self::parse(text);
         }
-        let scheme = match configured {
+        let (host, port) = split_host_port(text)?;
+        Self::new(Scheme::Grpcs, host, port.unwrap_or(443))
+    }
+
+    /// This endpoint as a remote-execution service, and whether its protocol
+    /// was inferred rather than known. A bare `host:port` in a Bazel failure
+    /// is how the JVM prints the address it failed to reach, so it is probed
+    /// the way Bazel talks to it: with the scheme the configured executor uses
+    /// when it is the same service, otherwise gRPC over TLS, which is Bazel's
+    /// default for a scheme-less service. That second case is a guess about
+    /// the protocol, reported as inferred. An endpoint that already has a
+    /// scheme is left alone.
+    pub fn as_remote_execution(self, configured: Option<&Endpoint>) -> (Endpoint, bool) {
+        if self.scheme != Scheme::Tcp {
+            return (self, false);
+        }
+        match configured {
             Some(executor)
                 if matches!(executor.scheme, Scheme::Grpc | Scheme::Grpcs)
                     && (executor.host == self.host || executor.port == self.port) =>
             {
-                executor.scheme
+                (
+                    Endpoint {
+                        scheme: executor.scheme,
+                        ..self
+                    },
+                    false,
+                )
             }
-            _ if self.port == 443 => Scheme::Grpcs,
-            _ => Scheme::Grpc,
-        };
-        Endpoint { scheme, ..self }
+            _ => (
+                Endpoint {
+                    scheme: Scheme::Grpcs,
+                    ..self
+                },
+                true,
+            ),
+        }
     }
 }
 
@@ -171,8 +194,11 @@ pub enum FailureClass {
     Dns,
     /// A connection attempt timed out.
     ConnectionTimeout,
-    /// A connection was refused, reset or failed its TLS handshake, or there was no route.
+    /// A connection was refused or reset, or there was no route.
     ConnectionReset,
+    /// A TLS handshake failed or timed out. Only a request completed over TLS
+    /// shows it has passed: a TCP connect never reaches the handshake.
+    TlsHandshake,
 }
 
 impl FailureClass {
@@ -185,6 +211,7 @@ impl FailureClass {
             FailureClass::Dns => "dns",
             FailureClass::ConnectionTimeout => "connection_timeout",
             FailureClass::ConnectionReset => "connection_reset",
+            FailureClass::TlsHandshake => "tls_handshake",
         }
     }
 }
@@ -207,6 +234,14 @@ const EXCERPT_CHARS: usize = 300;
 /// classifier decides whether the text matches at all.
 const UNREACHABLE_IS_DNS: &[&str] = &["enotfound", "getaddrinfo", "name resolution"];
 const UNREACHABLE_IS_MODEL_API: &[&str] = &["reach the api", "connect to api"];
+/// Which of the shared reset and timeout markers mean a TLS handshake failed.
+const TLS_HANDSHAKE_MARKERS: &[&str] = &[
+    "tls handshake",
+    "ssl handshake",
+    "handshake failure",
+    "handshake timeout",
+    "ssl_error_syscall",
+];
 
 const REMOTE_EXECUTION_DIRECT: &[&str] = &["failed to query remote execution capabilities"];
 const REMOTE_EXECUTION_CONTEXT: &[&str] = &[
@@ -241,23 +276,27 @@ pub fn detect(text: &str) -> Option<NetworkFailure> {
     let unreachable = is_environment_unreachable(text);
     let dns = first_marker(&lower, DNS_MARKERS)
         .or_else(|| unreachable.then(|| first_marker(&lower, UNREACHABLE_IS_DNS)).flatten());
+    let tls = first_marker(&lower, TLS_HANDSHAKE_MARKERS);
     let timeout = first_marker(&lower, TIMEOUT_MARKERS);
     let reset = first_marker(&lower, RESET_MARKERS);
+    // The vocabulary every consumer of transport failures shares.
+    let transport_failure = is_transport_failure(text);
     // The gRPC status is an all-caps token; "service unavailable" in prose is
     // an overloaded service, not a network failure.
     let grpc_unavailable = text.find("UNAVAILABLE");
     let transport = dns
         .map(|at| (FailureClass::Dns, at))
+        .or(tls.map(|at| (FailureClass::TlsHandshake, at)))
         .or(timeout.map(|at| (FailureClass::ConnectionTimeout, at)))
         .or(reset.map(|at| (FailureClass::ConnectionReset, at)))
         .or(unreachable.then_some((FailureClass::ConnectionReset, 0)));
 
     let remote_execution = first_marker(&lower, REMOTE_EXECUTION_DIRECT).or_else(|| {
         first_marker(&lower, REMOTE_EXECUTION_CONTEXT)
-            .filter(|_| transport.is_some() || grpc_unavailable.is_some())
+            .filter(|_| transport_failure || grpc_unavailable.is_some())
             .map(|context| transport.map_or(context, |(_, at)| at))
     });
-    let github = lower.find("github.com").filter(|_| transport.is_some());
+    let github = lower.find("github.com").filter(|_| transport_failure);
     let model_api = first_marker(&lower, UNREACHABLE_IS_MODEL_API).filter(|_| unreachable);
 
     let (class, at) = remote_execution
@@ -277,15 +316,15 @@ pub fn detect(text: &str) -> Option<NetworkFailure> {
     })
 }
 
-/// The endpoint a class implies when the text named none: GitHub's and the
-/// model API's, which are fixed. Anything else needs the configuration of the
-/// failing work, which the caller resolves.
+/// The endpoint a class implies when the text named none: GitHub's, which is
+/// fixed. Anything else needs the configuration of the failing work, which
+/// the caller resolves. A model-API failure that names no host has none: which
+/// API a worker talks to depends on its provider and any base-URL override,
+/// which this module cannot see, so the failure ends unverified rather than
+/// being checked against a service it may not have used.
 fn default_endpoint(class: FailureClass) -> Option<Endpoint> {
     match class {
         FailureClass::GitHub => Endpoint::new(Scheme::Https, "github.com", 443),
-        // Every model request goes to this API, so a failure to reach "the API"
-        // is about this host.
-        FailureClass::ModelApi => Endpoint::new(Scheme::Https, "api.anthropic.com", 443),
         _ => None,
     }
 }
@@ -459,74 +498,298 @@ pub fn host_platform_config() -> &'static str {
     }
 }
 
-/// The remote endpoints a build run with the given Bazel rc files uses. A
-/// Bazel failure often names no endpoint ("Failed to query remote execution
-/// capabilities: connection timed out"), and these are the configuration the
-/// failing build ran under.
-///
-/// `rcs` are the rc files' contents in the order Bazel reads them (workspace,
-/// then home), later lines overriding earlier ones. Only the `build` and
-/// `common` commands are read. A `build:<name>` line applies only when the
-/// config `<name>` is selected: by a `--config=<name>` flag on an applying
-/// line (followed transitively), or as `platform` (the config
-/// `--enable_platform_specific_config` selects). An explicit empty value
-/// (`--remote_executor=`) clears the endpoint, as in Bazel. `import` lines are
-/// not followed.
-pub fn bazel_remote_endpoints(rcs: &[&str], platform: &str) -> BazelRemoteEndpoints {
-    let mut parsed: Vec<(Option<&str>, Vec<&str>)> = Vec::new();
-    for line in rcs.iter().flat_map(|rc| rc.lines()) {
-        let line = line.split('#').next().unwrap_or("");
-        let mut words = line.split_whitespace();
-        let Some(head) = words.next() else { continue };
-        let (command, config) = match head.split_once(':') {
-            Some((command, config)) => (command, Some(config)),
-            None => (head, None),
-        };
-        if matches!(command, "build" | "common") {
-            parsed.push((config, words.collect()));
-        }
-    }
+/// How a failed Bazel command was invoked, as far as its recorded text shows:
+/// the command and the flags on its command line that decide which remote
+/// services it used.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BazelInvocation {
+    /// `build`, `test`, ... when the text shows a command line.
+    pub command: Option<String>,
+    /// `--config=`, `--remote_executor=`, `--remote_cache=` and
+    /// `--[no]enable_platform_specific_config` flags from that command line,
+    /// in order, each with its value joined by `=`.
+    pub flags: Vec<String>,
+}
 
-    let mut active: Vec<&str> = vec![platform];
-    loop {
-        let before = active.len();
-        for (config, flags) in &parsed {
-            if config.is_some_and(|config| !active.contains(&config)) {
+const BAZEL_COMMANDS: &[&str] = &[
+    "build",
+    "test",
+    "run",
+    "coverage",
+    "cquery",
+    "aquery",
+    "query",
+    "fetch",
+    "sync",
+    "mobile-install",
+];
+const REMOTE_FLAGS: &[&str] = &["config", "remote_executor", "remote_cache"];
+
+impl BazelInvocation {
+    /// The last Bazel command line shown in `text` (`bazel test --config=ci
+    /// //...`), or an invocation with no command when none is.
+    pub fn from_failure_text(text: &str) -> Self {
+        let mut found = Self::default();
+        for line in text.lines() {
+            let mut words = line.split_whitespace();
+            if !words.any(|word| matches!(word.rsplit('/').next(), Some("bazel" | "bazelisk"))) {
                 continue;
             }
-            for flag in flags {
-                if let Some(selected) = flag.strip_prefix("--config=")
-                    && !active.contains(&selected)
+            let Some(command) = words.next().filter(|word| BAZEL_COMMANDS.contains(word)) else {
+                continue;
+            };
+            let mut invocation = Self {
+                command: Some(command.to_owned()),
+                flags: Vec::new(),
+            };
+            let mut rest = words;
+            while let Some(word) = rest.next() {
+                let Some(flag) = word.strip_prefix("--") else {
+                    break;
+                };
+                let (name, value) = match flag.split_once('=') {
+                    Some((name, value)) => (name, Some(value.to_owned())),
+                    None => (flag, None),
+                };
+                if matches!(
+                    name,
+                    "enable_platform_specific_config" | "noenable_platform_specific_config"
+                ) {
+                    invocation.flags.push(word.to_owned());
+                } else if REMOTE_FLAGS.contains(&name)
+                    && let Some(value) = value.or_else(|| rest.next().map(str::to_owned))
                 {
-                    active.push(selected);
+                    invocation.flags.push(format!("--{name}={value}"));
                 }
             }
+            found = invocation;
         }
-        if active.len() == before {
-            break;
-        }
+        found
     }
+}
 
-    let mut endpoints = BazelRemoteEndpoints::default();
-    for (config, flags) in &parsed {
-        if config.is_some_and(|config| !active.contains(&config)) {
+/// One line of a Bazel rc file: `command[:config] args...`.
+#[derive(Debug, Clone)]
+struct RcLine {
+    command: String,
+    config: Option<String>,
+    args: Vec<String>,
+}
+
+const MAX_RC_DEPTH: usize = 16;
+
+/// One rc file as the caller read it. The caller owns lexing (continuations,
+/// quoting and comments) so it can share the repo's one Bazel rc lexer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RcFile {
+    /// There is no such file.
+    Missing,
+    /// The file exists but its syntax is not valid.
+    Malformed,
+    /// The file's logical lines, each split into tokens, comments removed.
+    Lines(Vec<Vec<String>>),
+}
+
+/// Read an rc file and everything it imports, in the order Bazel applies the
+/// lines. `None` when the syntax is malformed or a required import is missing:
+/// the configuration cannot then be established faithfully.
+fn read_rc(
+    path: &str,
+    workspace: Option<&str>,
+    read: &dyn Fn(&str) -> RcFile,
+    depth: usize,
+    lines: &mut Vec<RcLine>,
+) -> Option<()> {
+    if depth > MAX_RC_DEPTH {
+        return None;
+    }
+    let file_lines = match read(path) {
+        RcFile::Missing => return Some(()),
+        RcFile::Malformed => return None,
+        RcFile::Lines(file_lines) => file_lines,
+    };
+    for tokens in file_lines {
+        let Some((head, args)) = tokens.split_first() else {
+            continue;
+        };
+        if matches!(head.as_str(), "import" | "try-import") {
+            let [target] = args else { return None };
+            let target = match (target.contains("%workspace%"), workspace) {
+                (true, Some(workspace)) => target.replace("%workspace%", workspace),
+                (true, None) => return None,
+                (false, _) => target.clone(),
+            };
+            if head == "import" && read(&target) == RcFile::Missing {
+                return None;
+            }
+            read_rc(&target, workspace, read, depth + 1, lines)?;
             continue;
         }
-        for flag in flags {
-            let value = |name: &str| {
-                flag.strip_prefix(name)
-                    .and_then(|rest| rest.strip_prefix('='))
-                    .map(|value| value.trim_matches(['\'', '"']))
+        let (command, config) = match head.split_once(':') {
+            Some((command, config)) => (command, Some(config.to_owned())),
+            None => (head.as_str(), None),
+        };
+        lines.push(RcLine {
+            command: command.to_owned(),
+            config,
+            args: args.to_vec(),
+        });
+    }
+    Some(())
+}
+
+/// The commands whose rc lines apply to `command`, as Bazel inherits them.
+fn command_chain(command: &str) -> Vec<&str> {
+    let mut chain = vec!["always", "common"];
+    match command {
+        "build" => chain.push("build"),
+        "coverage" => chain.extend(["build", "test", "coverage"]),
+        "test" | "run" | "cquery" | "aquery" | "mobile-install" => chain.extend(["build", command]),
+        other => chain.push(other),
+    }
+    chain
+}
+
+#[derive(Default)]
+struct RcState {
+    executor: Option<Endpoint>,
+    cache: Option<Endpoint>,
+    platform_specific: bool,
+}
+
+struct RcEvaluation<'a> {
+    lines: Vec<&'a RcLine>,
+    state: RcState,
+}
+
+impl RcEvaluation<'_> {
+    /// Apply `args` in order. A `--config` expands in place, at its position
+    /// among the other options, to the lines of that config. `None` for a
+    /// config no rc file defines (Bazel rejects it), a config cycle, or a
+    /// remote service value that is not an endpoint.
+    fn apply(&mut self, args: &[String], depth: usize) -> Option<()> {
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            let Some(flag) = arg.strip_prefix("--") else {
+                continue;
             };
-            if let Some(value) = value("--remote_executor") {
-                endpoints.executor = Endpoint::parse(value);
-            }
-            if let Some(value) = value("--remote_cache") {
-                endpoints.cache = Endpoint::parse(value);
+            let (name, inline) = match flag.split_once('=') {
+                Some((name, value)) => (name, Some(value.to_owned())),
+                None => (flag, None),
+            };
+            match name {
+                "config" => {
+                    let config = inline.or_else(|| args.next().cloned())?;
+                    self.expand(&config, true, depth)?;
+                }
+                "remote_executor" | "remote_cache" => {
+                    let value = inline.or_else(|| args.next().cloned())?;
+                    let endpoint = match value.trim() {
+                        "" => None,
+                        value => Some(Endpoint::parse_remote_service(value)?),
+                    };
+                    if name == "remote_executor" {
+                        self.state.executor = endpoint;
+                    } else {
+                        self.state.cache = endpoint;
+                    }
+                }
+                "enable_platform_specific_config" => {
+                    self.state.platform_specific = inline.is_none_or(|value| value != "false" && value != "0");
+                }
+                "noenable_platform_specific_config" => self.state.platform_specific = false,
+                _ => {}
             }
         }
+        Some(())
     }
-    endpoints
+
+    fn expand(&mut self, config: &str, required: bool, depth: usize) -> Option<()> {
+        if depth >= MAX_RC_DEPTH {
+            return None;
+        }
+        let selected: Vec<&RcLine> = self
+            .lines
+            .iter()
+            .copied()
+            .filter(|line| line.config.as_deref() == Some(config))
+            .collect();
+        if selected.is_empty() && required {
+            return None;
+        }
+        for line in selected {
+            self.apply(&line.args, depth + 1)?;
+        }
+        Some(())
+    }
+}
+
+/// The remote endpoints the failed Bazel invocation used, from the rc files it
+/// read. A Bazel failure often names no endpoint ("Failed to query remote
+/// execution capabilities: connection timed out"), and these are the
+/// configuration the failing build ran under.
+///
+/// `root_rcs` are the rc files Bazel reads, in order (system, workspace,
+/// home); a file that cannot be read is skipped, as Bazel does for an absent
+/// default rc. The options of the invocation's command apply in file order,
+/// and a `--config` expands where it appears, so a later line overrides what a
+/// config set earlier and an earlier line is overridden by the config a later
+/// one selects. The platform config applies only when
+/// `--enable_platform_specific_config` is on, and the invocation's own flags
+/// apply last. An explicit empty value (`--remote_executor=`) clears the
+/// endpoint. `import` and `try-import` lines are followed.
+///
+/// `None` when the endpoint cannot be established faithfully: malformed rc
+/// syntax, an `import` of a file that is missing, a config no rc file defines,
+/// or an invocation whose command is unknown and whose endpoints differ
+/// between `build` and `test`. The caller then has no endpoint to verify
+/// against and the failure ends unverified rather than checked against an
+/// approximation.
+pub fn bazel_remote_endpoints(
+    root_rcs: &[String],
+    workspace: Option<&str>,
+    read: &dyn Fn(&str) -> RcFile,
+    invocation: &BazelInvocation,
+    platform: &str,
+) -> Option<BazelRemoteEndpoints> {
+    let mut lines = Vec::new();
+    for path in root_rcs {
+        read_rc(path, workspace, read, 0, &mut lines)?;
+    }
+    let for_command = |command: &str| -> Option<BazelRemoteEndpoints> {
+        let chain = command_chain(command);
+        let applicable: Vec<&RcLine> = lines
+            .iter()
+            .filter(|line| chain.contains(&line.command.as_str()))
+            .collect();
+        let mut evaluation = RcEvaluation {
+            lines: applicable.clone(),
+            state: RcState::default(),
+        };
+        for line in applicable.iter().filter(|line| line.config.is_none()) {
+            evaluation.apply(&line.args, 0)?;
+        }
+        let mut platform_expanded = false;
+        if evaluation.state.platform_specific {
+            evaluation.expand(platform, false, 0)?;
+            platform_expanded = true;
+        }
+        evaluation.apply(&invocation.flags, 0)?;
+        if evaluation.state.platform_specific && !platform_expanded {
+            evaluation.expand(platform, false, 0)?;
+        }
+        Some(BazelRemoteEndpoints {
+            executor: evaluation.state.executor,
+            cache: evaluation.state.cache,
+        })
+    };
+    match invocation.command.as_deref() {
+        Some(command) => for_command(command),
+        None => {
+            let build = for_command("build")?;
+            (build == for_command("test")?).then_some(build)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -582,8 +845,8 @@ mod tests {
                 "read tcp 10.0.0.2:55012->203.0.113.9:443: read: connection reset by peer",
                 FailureClass::ConnectionReset,
             ),
-            ("net/http: TLS handshake timeout", FailureClass::ConnectionTimeout),
-            ("remote error: tls handshake failure", FailureClass::ConnectionReset),
+            ("net/http: TLS handshake timeout", FailureClass::TlsHandshake),
+            ("remote error: tls handshake failure", FailureClass::TlsHandshake),
             ("connect ECONNREFUSED 127.0.0.1:8980", FailureClass::ConnectionReset),
         ] {
             assert_eq!(found(text).class, class, "{text}");
@@ -668,29 +931,24 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_remote_execution_address_takes_the_executors_scheme() {
-        let configured = Endpoint::parse("grpcs://hub.example.net:8443");
-        let named = Endpoint::parse("203.0.113.7:8443").unwrap();
-        assert_eq!(
-            named.clone().as_remote_execution(configured.as_ref()).key(),
-            "grpcs://203.0.113.7:8443"
-        );
-        assert_eq!(
-            Endpoint::parse("203.0.113.7:8980")
+    fn a_bare_remote_execution_address_takes_the_executors_scheme_and_otherwise_bazels_default() {
+        let configured = Endpoint::parse("grpc://hub.example.net:8443");
+        let (named, inferred) = Endpoint::parse("203.0.113.7:8443")
+            .unwrap()
+            .as_remote_execution(configured.as_ref());
+        assert_eq!((named.key().as_str(), inferred), ("grpc://203.0.113.7:8443", false));
+        // With no configured executor to match, the scheme is Bazel's default
+        // for a scheme-less service (gRPC over TLS) on any port, and the
+        // protocol is marked as inferred.
+        for port in [443, 8980, 1985] {
+            let (endpoint, inferred) = Endpoint::parse(&format!("203.0.113.7:{port}"))
                 .unwrap()
-                .as_remote_execution(None)
-                .key(),
-            "grpc://203.0.113.7:8980"
-        );
-        assert_eq!(
-            Endpoint::parse("203.0.113.7:443")
-                .unwrap()
-                .as_remote_execution(None)
-                .key(),
-            "grpcs://203.0.113.7:443"
-        );
+                .as_remote_execution(None);
+            assert_eq!(endpoint.key(), format!("grpcs://203.0.113.7:{port}"));
+            assert!(inferred);
+        }
         let schemed = Endpoint::parse("https://api.github.com").unwrap();
-        assert_eq!(schemed.clone().as_remote_execution(None), schemed);
+        assert_eq!(schemed.clone().as_remote_execution(None), (schemed, false));
     }
 
     #[test]
@@ -700,12 +958,16 @@ mod tests {
         assert_eq!(bazel.endpoint, None);
         // A source location is not a host, even beside a network error.
         assert_eq!(found("src/net.rs:42: connection reset by peer").endpoint, None);
-        // GitHub and the model API are the classes whose endpoint is known
-        // without being named.
+        // Which model API a worker talks to depends on its provider and any
+        // base-URL override, so a failure that names none has no endpoint.
+        let model = found("API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)");
+        assert_eq!((model.class, model.endpoint), (FailureClass::ModelApi, None));
+        // A gateway the failure names is the endpoint, not the public API.
         assert_eq!(
-            endpoint("API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"),
-            "https://api.anthropic.com:443"
+            endpoint("API Error: Can't reach the API server (ENOTFOUND llm-gateway.corp.example)"),
+            "https://llm-gateway.corp.example:443"
         );
+        // GitHub's endpoint is known without being named.
         assert_eq!(
             endpoint("gh: connection reset while talking to github.com"),
             "https://github.com:443"
@@ -746,54 +1008,100 @@ mod tests {
         }
     }
 
-    const WORKSPACE_RC: &str = "build:macos --config=dev-remote-endpoint\n\
-                                build:dev-remote-endpoint --remote_executor=\n\
-                                build:dev-remote-endpoint --remote_cache=\n\
-                                build:ci --remote_executor=grpc://ci.example.net:1\n";
-
-    fn endpoints(rcs: &[&str], platform: &str) -> (Option<String>, Option<String>) {
-        let found = bazel_remote_endpoints(rcs, platform);
-        (found.executor.map(|e| e.key()), found.cache.map(|e| e.key()))
+    fn endpoints_of(
+        files: &[(&str, &str)],
+        invocation: &BazelInvocation,
+        platform: &str,
+    ) -> Option<(Option<String>, Option<String>)> {
+        let read = |path: &str| match files.iter().find(|(name, _)| *name == path) {
+            Some((_, contents)) => tokenize(contents),
+            None => RcFile::Missing,
+        };
+        let roots: Vec<String> = [WORKSPACE_RC, HOME_RC]
+            .into_iter()
+            .filter(|root| files.iter().any(|(name, _)| name == root))
+            .map(str::to_owned)
+            .collect();
+        bazel_remote_endpoints(&roots, Some("/ws"), &read, invocation, platform)
+            .map(|found| (found.executor.map(|e| e.key()), found.cache.map(|e| e.key())))
     }
+
+    /// A minimal rc lexer for these tests: the real one is the caller's (see
+    /// the gate's tests, which read real files through it). Handles comments
+    /// and quotes around a whole token only.
+    fn tokenize(contents: &str) -> RcFile {
+        let lines = contents
+            .lines()
+            .map(|line| {
+                line.split_whitespace()
+                    .take_while(|word| !word.starts_with('#'))
+                    .map(|word| word.trim_matches(['\'', '"']).to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        RcFile::Lines(lines)
+    }
+
+    fn command(command: &str) -> BazelInvocation {
+        BazelInvocation {
+            command: Some(command.to_owned()),
+            flags: Vec::new(),
+        }
+    }
+
+    fn executor(files: &[(&str, &str)], invocation: &BazelInvocation, platform: &str) -> Option<String> {
+        endpoints_of(files, invocation, platform).and_then(|(executor, _)| executor)
+    }
+
+    const WORKSPACE_RC: &str = "/ws/.bazelrc";
+    const HOME_RC: &str = "/home/.bazelrc";
 
     #[test]
     fn the_endpoints_are_the_ones_the_selected_configs_set() {
+        let workspace = "build --enable_platform_specific_config\n\
+                         build:macos --config=dev-remote-endpoint\n\
+                         build:dev-remote-endpoint --remote_executor=\n\
+                         build:dev-remote-endpoint --remote_cache=\n\
+                         build:ci --remote_executor=grpc://ci.example.net:1\n";
         let home = "# build --remote_executor=grpc://commented.example.net:1\n\
                     build:dev-remote-endpoint --remote_executor=grpc://hub.example.net:8980 \
                     --remote_cache=grpc://cache.example.net:9090\n";
+        let files = [(WORKSPACE_RC, workspace), (HOME_RC, home)];
         // The workspace rc selects the config on macOS, so its endpoints apply,
         // and the executor and the cache are separate endpoints.
         assert_eq!(
-            endpoints(&[WORKSPACE_RC, home], "macos"),
-            (
+            endpoints_of(&files, &command("build"), "macos"),
+            Some((
                 Some("grpc://hub.example.net:8980".to_owned()),
                 Some("grpc://cache.example.net:9090".to_owned())
-            )
+            ))
         );
-        // On another platform nothing selects it: a config that is defined
-        // but not selected is not the build's.
-        assert_eq!(endpoints(&[WORKSPACE_RC, home], "linux"), (None, None));
-        // A config the failed build did not select is never consulted,
-        // whichever endpoint it names.
-        let unrelated = "build:other --remote_executor=grpc://other.example.net:1\n";
-        assert_eq!(
-            endpoints(&[WORKSPACE_RC, home, unrelated], "macos").0.as_deref(),
-            Some("grpc://hub.example.net:8980")
-        );
+        // On another platform nothing selects it, and a config the build did
+        // not select is never consulted, whichever endpoint it names.
+        assert_eq!(endpoints_of(&files, &command("build"), "linux"), Some((None, None)));
     }
 
     #[test]
     fn an_explicit_empty_value_clears_the_endpoint() {
-        let home = "build:dev-remote-endpoint --remote_executor=grpc://hub.example.net:8980\n\
-                    build:dev-remote-endpoint --remote_executor=\n";
-        assert_eq!(endpoints(&[WORKSPACE_RC, home], "macos"), (None, None));
-        // Plain `build` lines always apply.
-        let plain = "build --remote_executor=grpc://plain.example.net:1\n";
+        let rc = "build --remote_executor=grpc://hub.example.net:8980\n\
+                  build --remote_executor=\n";
         assert_eq!(
-            endpoints(&[plain], "linux").0.as_deref(),
+            endpoints_of(&[(WORKSPACE_RC, rc)], &command("build"), "linux"),
+            Some((None, None))
+        );
+        assert_eq!(
+            executor(
+                &[(WORKSPACE_RC, "build --remote_executor=grpc://plain.example.net:1\n")],
+                &command("build"),
+                "linux"
+            )
+            .as_deref(),
             Some("grpc://plain.example.net:1")
         );
-        assert_eq!(endpoints(&["build --jobs=8\n"], "linux"), (None, None));
+        assert_eq!(
+            endpoints_of(&[(WORKSPACE_RC, "build --jobs=8\n")], &command("build"), "linux"),
+            Some((None, None))
+        );
     }
 
     #[test]
@@ -802,8 +1110,147 @@ mod tests {
                   build:remote --config=hub\n\
                   build:hub --remote_executor=grpc://hub.example.net:8980\n";
         assert_eq!(
-            endpoints(&[rc], "linux").0.as_deref(),
+            executor(&[(WORKSPACE_RC, rc)], &command("build"), "linux").as_deref(),
             Some("grpc://hub.example.net:8980")
         );
+    }
+
+    #[test]
+    fn a_config_expands_where_the_option_that_selects_it_appears() {
+        // The config is selected after `a`, so its `b` wins.
+        let later = "build:remote --remote_executor=grpc://b.example.net:8980\n\
+                     build --remote_executor=grpc://a.example.net:8980 --config=remote\n";
+        assert_eq!(
+            executor(&[(WORKSPACE_RC, later)], &command("build"), "linux").as_deref(),
+            Some("grpc://b.example.net:8980")
+        );
+        // Selected before `a`, so `a` overrides it.
+        let earlier = "build:remote --remote_executor=grpc://b.example.net:8980\n\
+                       build --config=remote --remote_executor=grpc://a.example.net:8980\n";
+        assert_eq!(
+            executor(&[(WORKSPACE_RC, earlier)], &command("build"), "linux").as_deref(),
+            Some("grpc://a.example.net:8980")
+        );
+    }
+
+    #[test]
+    fn the_platform_config_applies_only_when_it_is_enabled() {
+        let rc = "build:linux --remote_executor=grpc://linux.example.net:1\n";
+        assert_eq!(executor(&[(WORKSPACE_RC, rc)], &command("build"), "linux"), None);
+        let enabled = format!("build --enable_platform_specific_config\n{rc}");
+        assert_eq!(
+            executor(&[(WORKSPACE_RC, &enabled)], &command("build"), "linux").as_deref(),
+            Some("grpc://linux.example.net:1")
+        );
+        let command_line = BazelInvocation {
+            command: Some("build".to_owned()),
+            flags: vec!["--enable_platform_specific_config".to_owned()],
+        };
+        assert_eq!(
+            executor(&[(WORKSPACE_RC, rc)], &command_line, "linux").as_deref(),
+            Some("grpc://linux.example.net:1")
+        );
+    }
+
+    #[test]
+    fn a_test_command_reads_its_own_lines_and_an_unknown_command_must_not_depend_on_them() {
+        let rc = "build --remote_executor=grpc://build.example.net:1\n\
+                  test --remote_executor=grpc://test.example.net:1\n";
+        let files = [(WORKSPACE_RC, rc)];
+        assert_eq!(
+            executor(&files, &command("test"), "linux").as_deref(),
+            Some("grpc://test.example.net:1")
+        );
+        assert_eq!(
+            executor(&files, &command("build"), "linux").as_deref(),
+            Some("grpc://build.example.net:1")
+        );
+        // Without the command line, build and test disagree: no faithful answer.
+        assert_eq!(endpoints_of(&files, &BazelInvocation::default(), "linux"), None);
+        let same = "build --remote_executor=grpc://hub.example.net:1\n";
+        assert_eq!(
+            executor(&[(WORKSPACE_RC, same)], &BazelInvocation::default(), "linux").as_deref(),
+            Some("grpc://hub.example.net:1")
+        );
+    }
+
+    #[test]
+    fn the_failed_commands_own_flags_apply_last() {
+        let rc = "build:ci --remote_executor=grpc://ci.example.net:1\n\
+                  build --remote_executor=grpc://plain.example.net:1\n";
+        let invocation = BazelInvocation::from_failure_text(
+            "bazel test --config=ci //tools/... exited 34\nERROR: Failed to query remote execution capabilities",
+        );
+        assert_eq!(invocation.command.as_deref(), Some("test"));
+        assert_eq!(invocation.flags, vec!["--config=ci".to_owned()]);
+        assert_eq!(
+            executor(&[(WORKSPACE_RC, rc)], &invocation, "linux").as_deref(),
+            Some("grpc://ci.example.net:1")
+        );
+        let spaced = BazelInvocation::from_failure_text("/usr/bin/bazel build --remote_executor hub:8980 //...");
+        assert_eq!(spaced.flags, vec!["--remote_executor=hub:8980".to_owned()]);
+    }
+
+    #[test]
+    fn imports_are_followed_and_a_missing_one_leaves_no_answer() {
+        let root = "build --remote_executor=grpc://root.example.net:1\n\
+                    import %workspace%/tools/remote.bazelrc\n";
+        let remote = "build --remote_executor=grpc://imported.example.net:1\n";
+        let files = [(WORKSPACE_RC, root), ("/ws/tools/remote.bazelrc", remote)];
+        assert_eq!(
+            executor(&files, &command("build"), "linux").as_deref(),
+            Some("grpc://imported.example.net:1")
+        );
+        assert_eq!(
+            executor(&files[..1], &command("build"), "linux"),
+            None,
+            "a missing import"
+        );
+        assert_eq!(
+            executor(
+                &[(
+                    WORKSPACE_RC,
+                    "try-import %workspace%/user.bazelrc\nbuild --remote_executor=grpc://a.example.net:1\n"
+                )],
+                &command("build"),
+                "linux"
+            )
+            .as_deref(),
+            Some("grpc://a.example.net:1"),
+            "try-import skips a missing file"
+        );
+    }
+
+    #[test]
+    fn a_scheme_less_value_is_grpcs_and_the_space_separated_form_is_read() {
+        for rc in [
+            "build --remote_executor=hub.example.net:8980\n",
+            "build --remote_executor hub.example.net:8980\n",
+        ] {
+            assert_eq!(
+                executor(&[(WORKSPACE_RC, rc)], &command("build"), "linux").as_deref(),
+                Some("grpcs://hub.example.net:8980"),
+                "{rc}"
+            );
+        }
+        assert_eq!(
+            Endpoint::parse_remote_service("hub.example.net").unwrap().key(),
+            "grpcs://hub.example.net:443"
+        );
+    }
+
+    #[test]
+    fn a_configuration_that_cannot_be_read_faithfully_gives_no_answer() {
+        for rc in [
+            "build --remote_executor=grpc://a.example.net:1 --config=undefined\n",
+            "build --remote_executor=unix:/tmp/sock\n",
+            "build:a --config=b\nbuild:b --config=a\nbuild --config=a\n",
+        ] {
+            assert_eq!(
+                endpoints_of(&[(WORKSPACE_RC, rc)], &command("build"), "linux"),
+                None,
+                "{rc}"
+            );
+        }
     }
 }

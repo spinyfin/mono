@@ -141,6 +141,30 @@ mod tests {
     }
 
     #[test]
+    fn transport_failures_are_the_unreachable_dns_timeout_and_reset_vocabulary() {
+        for text in [
+            "getaddrinfo ENOTFOUND api.example.org",
+            "curl: (6) Could not resolve host: example.org",
+            "dial tcp 203.0.113.9:443: i/o timeout",
+            "read tcp 10.0.0.2:55012->203.0.113.9:443: connection reset by peer",
+            "remote error: tls handshake failure",
+        ] {
+            assert!(is_transport_failure(text), "expected a transport failure for: {text}");
+        }
+        for text in [
+            "Error code: 503 - service unavailable",
+            "rate_limit_error: rate limit exceeded",
+            "//tools/widget:widget_test TIMEOUT in 300.1s",
+            "the pane died",
+        ] {
+            assert!(
+                !is_transport_failure(text),
+                "did not expect a transport failure for: {text}"
+            );
+        }
+    }
+
+    #[test]
     fn genuine_item_failures_do_not_match() {
         for text in [
             "the pane died",

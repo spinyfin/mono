@@ -15,4 +15,5 @@ tokio = { workspace = true, features = ["net", "time"] }
 tonic = { workspace = true }
 
 [dev-dependencies]
+rcgen = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "rt"] }
