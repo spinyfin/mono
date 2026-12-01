@@ -721,3 +721,24 @@ pub(super) fn init_repo_with_branch(path: &Path, branch: &str) {
 pub(super) fn no_processes() -> workspace_procs_testing::StaticProcessTable {
     workspace_procs_testing::StaticProcessTable::new(vec![], 900)
 }
+
+/// An unrelated process can exit between enumeration and reading its cwd.
+/// Keep that input deterministic instead of depending on host process churn.
+pub(super) fn unrelated_unreadable_process() -> workspace_procs_testing::StaticProcessTable {
+    workspace_procs_testing::StaticProcessTable::new(
+        vec![workspace_procs_testing::fake_process(41, 1, "exiting", None)],
+        900,
+    )
+}
+
+pub(super) fn run_fixture_workspace(
+    cli: crate::cli::Cli,
+    database_path: Option<&Path>,
+    runner: &dyn CommandRunner,
+    processes: &dyn workspace_procs::WorkspaceProcessTable,
+) -> Result<crate::app::errors::RunResult> {
+    let crate::cli::Command::Workspace { command } = cli.command else {
+        panic!("expected a workspace command");
+    };
+    crate::app::workspace::run_workspace_with_process_table(command, database_path, runner, processes)
+}

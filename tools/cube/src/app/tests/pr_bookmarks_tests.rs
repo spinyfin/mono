@@ -336,7 +336,12 @@ impl LeaseEntry {
         let runner = GithubRunner::new(&self.f.runner);
         let lease =
             <crate::cli::Cli as clap::Parser>::parse_from(["cube", "workspace", "lease", "mono", "--task", "t"]);
-        crate::app::dispatch::run_with_dependencies(lease, Some(&self.db), &runner)
+        super::support::run_fixture_workspace(
+            lease,
+            Some(&self.db),
+            &runner,
+            &super::support::unrelated_unreadable_process(),
+        )
     }
 
     fn cached_health(&self, workspace_id: &str) -> Option<String> {

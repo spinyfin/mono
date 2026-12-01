@@ -455,6 +455,34 @@ impl RealCommandRunner {
 
     /// Apply the environment cube wants on every subprocess it spawns.
     fn configure_env(cmd: &mut Command) {
+        if Path::new(cmd.get_program())
+            .file_name()
+            .is_some_and(|name| name == "jj")
+        {
+            // Concurrent leases and collection share Git's packed-ref lock.
+            // Its one-second default fails under load: real `jj new` calls
+            // measured 3.29s at p99 and 8.35s maximum across 50 stress runs.
+            // Ten seconds covers that observed maximum with 1.65s margin;
+            // the subprocess deadline still bounds the whole operation.
+            // Both Git and jj's gix backend read the indexed variables; gix
+            // does not read the older GIT_CONFIG_PARAMETERS representation.
+            // Preserve existing entries and an explicit lock-wait override.
+            // Leave malformed counts intact for Git/gix to diagnose.
+            let count = std::env::var_os("GIT_CONFIG_COUNT").map_or(Some(0), |value| {
+                value.to_str().and_then(|value| value.parse::<usize>().ok())
+            });
+            if let Some(count) = count
+                && let Some(next) = count.checked_add(1)
+                && !(0..count).any(|index| {
+                    std::env::var(format!("GIT_CONFIG_KEY_{index}"))
+                        .is_ok_and(|key| key.eq_ignore_ascii_case("core.packedRefsTimeout"))
+                })
+            {
+                cmd.env("GIT_CONFIG_COUNT", next.to_string());
+                cmd.env(format!("GIT_CONFIG_KEY_{count}"), "core.packedRefsTimeout");
+                cmd.env(format!("GIT_CONFIG_VALUE_{count}"), "10000");
+            }
+        }
         // When cube's own stdout is not a terminal (e.g. piped by worker
         // automation), tell subprocesses to suppress ANSI colour codes and
         // interactive chrome. NO_COLOR is the cross-ecosystem standard; both

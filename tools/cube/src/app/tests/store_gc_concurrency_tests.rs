@@ -1,7 +1,7 @@
 //! Real shared-store commands and lease dispatch during a slow collection.
 use super::*;
-use crate::app::dispatch::run_with_dependencies;
 use crate::app::store_gc::{Collection, StoreGcOutcome, gc_repo_store, record_store_gc_outcome, store_gc_attention};
+use crate::app::tests::support::{no_processes, run_fixture_workspace};
 use crate::cli::Cli;
 use crate::command_runner::JjGate;
 use crate::metadata::RepoRecord;
@@ -32,6 +32,8 @@ struct Runner {
     cut: Option<String>,
     collector_active: Option<Arc<AtomicBool>>,
     collection_start: Option<Arc<Barrier>>,
+    #[builder(default)]
+    require_shared_rewrite: bool,
 }
 
 impl CommandRunner for Runner {
@@ -46,6 +48,15 @@ impl CommandRunner for Runner {
             return Ok(String::new());
         }
         let reported_program = invocation.program.clone();
+        if self.require_shared_rewrite
+            && invocation.program == "jj"
+            && invocation.args.iter().any(|arg| arg == "abandon")
+        {
+            // The scale fixture's expensive rewrite must admit leases while
+            // it prepares, independently of how quickly this host finishes.
+            let _reader = JjGate::shared(&JjGate::path(&self.data_dir), Duration::ZERO)
+                .expect("large operation rewrites must not exclude leases during preparation");
+        }
         let mut invocation = invocation.clone();
         if invocation.program == "jj" {
             if invocation.args.iter().any(|arg| arg == "gc")
@@ -147,6 +158,145 @@ fn runner(f: &Fixture) -> Runner {
 }
 
 #[test]
+fn collection_keeps_loose_git_refs_available_to_concurrent_imports() {
+    let _env = crate::app::tests::support::ENV_MUTEX.lock().unwrap();
+    let f = Fixture::new();
+    let loose_main = f.root.join(".git/refs/heads/main");
+    let before = std::fs::read(&loose_main).unwrap();
+    // Model a writer between creating its object directory and renaming its
+    // temporary object into it. Git prune must not remove that directory.
+    let object_dir = (0..256)
+        .map(|prefix| f.root.join(format!(".git/objects/{prefix:02x}")))
+        .find(|path| !path.exists())
+        .unwrap();
+    std::fs::create_dir(&object_dir).unwrap();
+    // Automatic maintenance may already be disabled by an earlier pass.
+    f.runner
+        .run(&RealCommandRunner::invocation(
+            &f.root,
+            "git",
+            &["config", "maintenance.auto", "false"],
+        ))
+        .unwrap();
+    crate::app::store_gc_integrity::disable_git_auto_maintenance(&f.runner, &f.root).unwrap();
+    // Keep relative alternates valid through the temporary object view.
+    std::fs::create_dir(f._dir.path().join("alternate")).unwrap();
+    std::fs::create_dir_all(f.root.join(".git/objects/info")).unwrap();
+    std::fs::write(f.root.join(".git/objects/info/alternates"), "../../../alternate\n").unwrap();
+    // User packing settings must coexist with the collector's overrides.
+    f.runner
+        .run(&RealCommandRunner::invocation(
+            &f.root,
+            "git",
+            &["config", "repack.writeBitmaps", "true"],
+        ))
+        .unwrap();
+    let config = std::fs::read(f.root.join(".git/config")).unwrap();
+    // Model a writer after writing an object but before publishing a ref.
+    let unpublished = f._dir.path().join("unpublished");
+    std::fs::write(&unpublished, "concurrent object\n").unwrap();
+    let object = f
+        .runner
+        .run(&RealCommandRunner::invocation(
+            &f.root,
+            "git",
+            &["hash-object", "-w", unpublished.to_str().unwrap()],
+        ))
+        .unwrap();
+    // Strictly precede collection even on a filesystem with coarse mtimes.
+    // This must survive the safety window, not just a same-second comparison.
+    let (prefix, suffix) = object.split_at(2);
+    std::fs::File::open(f.root.join(".git/objects").join(prefix).join(suffix))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+        .unwrap();
+    crate::app::store_gc_integrity::GcIndex::new(&f.root)
+        .unwrap()
+        .collect(&f.runner, &["util", "gc", "--expire", "now"], Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(
+        f.runner
+            .run(&RealCommandRunner::invocation(
+                &f.root,
+                "git",
+                &["cat-file", "-p", &object]
+            ))
+            .unwrap(),
+        "concurrent object",
+        "collection must retain a new object whose writer has not published its ref"
+    );
+    assert_eq!(
+        std::fs::read(&loose_main).expect("collection must not unlink a ref that a concurrent import is reading"),
+        before
+    );
+    assert_eq!(std::fs::read(f.root.join(".git/config")).unwrap(), config);
+    assert!(
+        std::fs::read_dir(f.root.join(".git/objects/pack"))
+            .unwrap()
+            .any(|entry| entry.unwrap().path().extension().is_some_and(|ext| ext == "pack")),
+        "collection must still pack newly written Git objects"
+    );
+    assert!(
+        object_dir.is_dir(),
+        "collection must preserve a concurrent writer's object directory"
+    );
+    assert!(
+        std::fs::read_dir(f.root.join(".git")).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("cube-gc-objects.")),
+        "collection must clean up its temporary object view"
+    );
+}
+
+#[test]
+fn collection_preserves_longer_git_object_retention() {
+    let _env = crate::app::tests::support::ENV_MUTEX.lock().unwrap();
+    for (retention, age_days) in [("30.days.ago", 16), ("never", 40)] {
+        let f = Fixture::new();
+        let unpublished = f._dir.path().join("unpublished");
+        std::fs::write(&unpublished, "retained object\n").unwrap();
+        let object = f
+            .runner
+            .run(&RealCommandRunner::invocation(
+                &f.root,
+                "git",
+                &["hash-object", "-w", unpublished.to_str().unwrap()],
+            ))
+            .unwrap();
+        let (prefix, suffix) = object.split_at(2);
+        let loose = f.root.join(".git/objects").join(prefix).join(suffix);
+        f.runner
+            .run(&RealCommandRunner::invocation(
+                &f.root,
+                "git",
+                &["config", "gc.pruneExpire", retention],
+            ))
+            .unwrap();
+        std::fs::File::open(&loose)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(age_days * 24 * 60 * 60))
+            .unwrap();
+        crate::app::store_gc_integrity::GcIndex::new(&f.root)
+            .unwrap()
+            .collect(&f.runner, &["util", "gc", "--expire", "now"], Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(
+            f.runner
+                .run(&RealCommandRunner::invocation(
+                    &f.root,
+                    "git",
+                    &["cat-file", "-p", &object],
+                ))
+                .unwrap_or_else(|error| panic!("configured retention {retention}: {error}")),
+            "retained object",
+            "configured retention {retention}"
+        );
+    }
+}
+
+#[test]
 fn real_leases_continue_during_collection_and_exclusivity_is_retryable() {
     let _env = crate::app::tests::support::ENV_MUTEX
         .lock()
@@ -209,10 +359,11 @@ fn real_leases_continue_during_collection_and_exclusivity_is_retryable() {
             start.wait();
         }
         let started = Instant::now();
-        let result = run_with_dependencies(
+        let result = run_fixture_workspace(
             Cli::parse_from(["cube", "workspace", "lease", "mono", "--task", "gc contention"]),
             Some(&database),
             &runner(&f),
+            &no_processes(),
         )
         .unwrap();
         let collecting_at_end = collector_active.load(Ordering::SeqCst);
@@ -229,10 +380,11 @@ fn real_leases_continue_during_collection_and_exclusivity_is_retryable() {
     // Release through the real command path before timing reuse again.
     let release = |result: &crate::app::errors::RunResult| {
         let id = result.payload["workspace"]["lease_id"].as_str().expect("lease id");
-        run_with_dependencies(
+        run_fixture_workspace(
             Cli::parse_from(["cube", "workspace", "release", "--lease", id]),
             Some(&database),
             &runner(&f),
+            &no_processes(),
         )
         .unwrap();
     };
@@ -247,10 +399,11 @@ fn real_leases_continue_during_collection_and_exclusivity_is_retryable() {
     )
     .unwrap();
     let started = Instant::now();
-    let error = run_with_dependencies(
+    let error = run_fixture_workspace(
         Cli::parse_from(["cube", "workspace", "lease", "mono", "--task", "gc contention"]),
         Some(&database),
         &runner(&f),
+        &no_processes(),
     )
     .unwrap_err();
     assert!(matches!(error, CubeError::MaintenanceBusy), "{error}");
@@ -279,6 +432,15 @@ fn real_leases_continue_during_collection_and_exclusivity_is_retryable() {
     let _env = crate::app::tests::support::ENV_MUTEX
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    // Prepare enough free workspaces for the simultaneous leases below. A
+    // one-workspace pool measures a queue of serialized cold provisions,
+    // which can exceed the dispatch deadline even without a collector.
+    // Use the real lease/release paths so each slot is registered and reusable.
+    const CONCURRENT_LEASES: usize = 13;
+    let prepared: Vec<_> = (0..CONCURRENT_LEASES).map(|_| lease(None).1).collect();
+    for result in &prepared {
+        release(result);
+    }
     let (scale_baseline, before_gc) = lease(None);
     release(&before_gc);
     eprintln!("lease baseline: small store={baseline:?}, populated store={scale_baseline:?}");
@@ -297,6 +459,7 @@ fn real_leases_continue_during_collection_and_exclusivity_is_retryable() {
     let (resume_tx, resume_rx) = mpsc::channel();
     let collection_start = Arc::new(Barrier::new(2));
     let mut gc_runner = runner(&f);
+    gc_runner.require_shared_rewrite = true;
     gc_runner.collector_active = Some(collector_active.clone());
     gc_runner.collection_start = Some(collection_start.clone());
     gc_runner.cut = Some(cut.clone());
@@ -349,7 +512,7 @@ fn real_leases_continue_during_collection_and_exclusivity_is_retryable() {
     release(&third);
     let mut live_samples = vec![concurrent];
     std::thread::scope(|scope| {
-        let attempts: Vec<_> = (0..13).map(|_| scope.spawn(|| lease(None))).collect();
+        let attempts: Vec<_> = (0..CONCURRENT_LEASES).map(|_| scope.spawn(|| lease(None))).collect();
         for attempt in attempts {
             let (latency, result) = attempt.join().unwrap();
             live_samples.push(latency);
@@ -362,6 +525,11 @@ fn real_leases_continue_during_collection_and_exclusivity_is_retryable() {
         release(&result);
     }
     let report = gc.join().unwrap().unwrap();
+    assert_eq!(
+        pooled(),
+        pooled_before,
+        "concurrent leases must reuse the prepared pool"
+    );
     assert!(
         overlapping_leases.load(Ordering::SeqCst) > 0,
         "must measure leases during the actual collector"
@@ -430,7 +598,8 @@ fn real_leases_continue_during_collection_and_exclusivity_is_retryable() {
 // A staged operation-log rewrite against a real store: live operations during
 // its preparation, an incomplete working-copy refresh, a dirty primary working
 // copy and a racing head. These run against whichever jj is under test; jj
-// 0.26 rewrites in place, so the staged-only assertions apply from 0.27.
+// 0.26 rewrites these small fixtures in place, so their staged-only assertions
+// apply from 0.27. The scale test above stages on every tested version.
 
 type Hook<'a> = Box<dyn Fn(&Fixture, usize) -> Option<CubeError> + 'a>;
 

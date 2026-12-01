@@ -49,9 +49,19 @@
 //!    the collection checkpoint stays reachable. Any validation failure fails
 //!    the upkeep and records a failed audit event; a successful cached read is
 //!    insufficient.
+//!    The collector's Git child leaves refs loose and uses a temporary view
+//!    with symlinked object directories. Git still packs and prunes objects,
+//!    but cannot remove a directory between a concurrent writer's mkdir
+//!    and rename. These overrides are scoped to the collector; repository
+//!    configuration and manual Git GC remain unchanged.
+//!    Git objects retain at least Git's default two-week grace period, even
+//!    when jj operation/view history expires immediately. A writer may have
+//!    created an object without publishing its keep ref yet. Longer configured
+//!    Git retention is preserved; old unreachable objects are still pruned.
 //!
-//! Collectors newer than jj 0.26 prepare the slow rewrite against private
-//! heads under a shared gate. The exclusive step snapshots the primary working
+//! Histories with at least 10,000 operations on jj 0.26, and all histories on
+//! newer collectors, prepare the slow rewrite against private heads under a
+//! shared gate. The exclusive step snapshots the primary working
 //! copy, verifies the original head is unchanged, publishes the prepared head
 //! and refreshes the primary working copy, verifying the head set before and
 //! after (the refresh cannot be pinned to an operation, and jj merges
@@ -62,13 +72,13 @@
 //! `cube workspace list` and the next attempt is due within the hour. The
 //! quarantine is lifted only after the refresh is verified; a failed or
 //! interrupted refresh is recorded durably and completed by the recovery that
-//! readers attempt. jj 0.26 runs the abandon itself under the exclusive
+//! readers attempt. Small histories on jj 0.26 run the abandon under the exclusive
 //! host-wide [`JjGate`] through the head check. Every
 //! `jj` command cube starts
 //! (lease, goto, push, fetch; see `command_runner`) holds the gate shared for
 //! its run, so none of those can load the pre-rewrite head; cube commands
 //! wait at most two seconds, then return a retryable maintenance error.
-//! Abandon has a two-minute deadline. Read-only index warm-up runs afterward
+//! The in-place abandon has a two-minute deadline. Index warm-up runs afterward
 //! under a shared gate with its own five-minute deadline, pinned to the verified
 //! operation so it cannot merge a racing head. Warm-up failure is audited and
 //! non-fatal: independent fresh-index verification still gates collection.
@@ -147,7 +157,7 @@ pub(super) const QUIESCENCE_WAIT: Duration = Duration::from_secs(5 * 60);
 const QUIESCENCE_POLL: Duration = Duration::from_millis(250);
 /// Bound the rewrite while readers are excluded, allowing a large kept DAG.
 /// Timeout kills and reaps the child; heads are checked even on failure.
-/// The scale regression exercises 16,800 retained operations.
+/// Large logs use staged preparation outside this exclusive budget.
 const EXCLUSIVE_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 /// A full rebuild of mono's 18 GiB operation store took 148s. Allow roughly
 /// twice that measured time without extending host-wide reader exclusion.
@@ -765,7 +775,7 @@ pub(super) fn gc_repo_store_with_deadline(
             index
         };
         let mut rewritten_head = None;
-        // New jj rewrites large retained histories slowly. Prepare with
+        // Large histories, and newer jj even on small histories, prepare with
         // private heads while holding only a shared gate; publish only if no
         // live operation has advanced since preparation. Preparation takes
         // minutes, so live operations often advance meanwhile; the pass then
@@ -774,7 +784,7 @@ pub(super) fn gc_repo_store_with_deadline(
             collector_jj
                 .and_then(|v| v.strip_prefix("jj "))
                 .and_then(super::store_gc_integrity::parse_major_minor)
-                .is_some_and(super::store_gc_integrity::uses_staged_rewrite)
+                .is_some_and(|version| super::store_gc_integrity::uses_staged_rewrite(version, before.operations))
         });
         let prepare = |cut: &str| -> Result<Option<rewrite::PreparedRewrite>> {
             rewrite::prepare_with_recovery(runner, database_path, &source, cut)
