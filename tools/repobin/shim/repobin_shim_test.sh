@@ -157,6 +157,15 @@ run_in "$ws" bash tools/repobin/shim/install-workspace-shims.sh
 grep -q 'bin/ ready (0 installed, 3 already present)' "$tmp/stdout" || fail "installer is not idempotent: $(cat "$tmp/stdout")"
 pass "installer is idempotent"
 
+# 1b. REPOBIN_BAZEL_BUILD_FLAGS (step flags) reaches the shim's bazel build.
+rm -f "$bazel_log"
+run_in "$ws" env REPOBIN_BAZEL_BUILD_FLAGS="--compilation_mode=fastbuild --config=ci-strip" bin/checkleft --version
+[[ $rc -eq 0 ]] || fail "bin/checkleft with step build flags exited $rc: $(cat "$tmp/stderr")"
+grep -q -- '--compilation_mode=fastbuild --config=ci-strip' "$bazel_log" || fail "shim dropped REPOBIN_BAZEL_BUILD_FLAGS: $(cat "$bazel_log")"
+run_in "$ws" env REPOBIN_BAZEL_BUILD_FLAGS=" " bin/checkleft --version
+[[ $rc -eq 0 ]] || fail "whitespace-only REPOBIN_BAZEL_BUILD_FLAGS exited $rc: $(cat "$tmp/stderr")"
+pass "REPOBIN_BAZEL_BUILD_FLAGS is forwarded to the shim build (whitespace-only is safe)"
+
 # 2. bin/checkleft dispatches through repobin built from this checkout.
 rm -f "$repobin_log" "$decoy_marker" "$bazel_log"
 run_in "$ws" bin/checkleft run --verbose

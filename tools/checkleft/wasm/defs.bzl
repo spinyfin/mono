@@ -38,7 +38,7 @@ WasmComponentInfo = provider(
 # (fastbuild) guest is an order of magnitude slower and times out on large
 # changesets. repobin already passes `-c opt`, so this matters for any other
 # route to a checkleft binary (a plain `bazel build`/`run`, or a
-# REPOBIN_BAZEL_FLAGS override to fastbuild).
+# REPOBIN_BAZEL_BUILD_FLAGS override to fastbuild, as CI's verify-only steps do).
 def _wasip2_transition_impl(_settings, _attr):
     return {
         "//command_line_option:compilation_mode": "opt",

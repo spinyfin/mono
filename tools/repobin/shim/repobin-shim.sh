@@ -318,7 +318,7 @@ if [[ -n "${REPOBIN_BAZEL_BUILD_FLAGS:-}" ]]; then
   # shellcheck disable=SC2206
   step_build_flags=(${REPOBIN_BAZEL_BUILD_FLAGS})
   set +f
-  build_flags+=("${step_build_flags[@]}")
+  build_flags+=(${step_build_flags[@]+"${step_build_flags[@]}"})
 fi
 
 repo_id="$(compute_repo_id)"
