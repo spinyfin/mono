@@ -1,0 +1,54 @@
+diff -ruN a/cargo/private/cargo_build_script.bzl b/cargo/private/cargo_build_script.bzl
+--- a/cargo/private/cargo_build_script.bzl
++++ b/cargo/private/cargo_build_script.bzl
+@@ -634,14 +634,6 @@
+         if not env["AR"]:
+             env["AR"] = cc_toolchain.ar_executable
+ 
+-        if paths.basename(env["AR"]).find("libtool") != -1:
+-            # cc-rs passes cq and s, and llvm-ar enables deterministic archives by default.
+-            # Empty ARFLAGS provides the rcsD behavior used by @llvm's C++ toolchain
+-            # without passing a second archive operation to llvm-ar.
+-            env["AR"] = ctx.file._llvm_ar.path
+-            env["ARFLAGS"] = ""
+-            toolchain_tools.append(ctx.attr._llvm_ar[DefaultInfo].files)
+-
+         # Populate CFLAGS and CXXFLAGS that cc-rs relies on when building from source, in particular
+         # to determine the deployment target when building for apple platforms (`macosx-version-min`
+         # for example, itself derived from the `macos_minimum_os` Bazel argument).
+@@ -1028,11 +1020,6 @@
+         ),
+         "_experimental_symlink_execroot": attr.label(
+             default = Label("//cargo/settings:experimental_symlink_execroot"),
+-        ),
+-        "_llvm_ar": attr.label(
+-            allow_single_file = True,
+-            default = Label("@llvm//tools:llvm-ar"),
+-            cfg = "exec",
+         ),
+         "_out_dir_volatile_file_basenames": attr.label(
+             default = Label("//cargo/settings:out_dir_volatile_file_basenames"),
+diff -ruN a/cargo/private/cargo_build_script_runner/bin.rs b/cargo/private/cargo_build_script_runner/bin.rs
+--- a/cargo/private/cargo_build_script_runner/bin.rs
++++ b/cargo/private/cargo_build_script_runner/bin.rs
+@@ -167,7 +167,19 @@
+     }
+ 
+     if let Some(ar_path) = env::var_os("AR") {
+-        command.env("AR", exec_root.join(ar_path));
++        // The default OSX toolchain uses libtool as ar_executable not ar.
++        // This doesn't work when used as $AR, so simply don't set it - tools will probably fall back to
++        // /usr/bin/ar which is probably good enough.
++        let file_name = Path::new(&ar_path)
++            .file_name()
++            .ok_or_else(|| "Failed while getting file name".to_string())?
++            .to_string_lossy();
++        if file_name.contains("libtool") {
++            command.env_remove("AR");
++            command.env_remove("ARFLAGS");
++        } else {
++            command.env("AR", exec_root.join(ar_path));
++        }
+     }
+ 
+     // replace env vars with a ${pwd} prefix with the exec_root

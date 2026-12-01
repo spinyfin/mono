@@ -5,50 +5,52 @@ module(
 bazel_dep(name = "platforms", version = "1.0.0")
 bazel_dep(name = "rules_cc", version = "0.2.17")
 bazel_dep(name = "buildifier_prebuilt", version = "7.3.1")
-bazel_dep(name = "rules_rust", version = "0.70.0")
 
-# rust_test execution wrapper. Bazel hands a test binary two things purely
-# through the environment that a libtest binary cannot read on its own, so
-# stock rules_rust 0.70.0 silently ignores both:
+# Third-party crate resolution comes from rules_rs instead of rules_rust's
+# crate_universe. rules_rs generates crate targets that only load against its
+# own pinned, patched rules_rust (a fork of 0.75.0), so `@rules_rust` is that
+# repository here, re-exported through rules_rs's module extension.
+bazel_dep(name = "rules_rs", version = "0.2.5")
+
+# rust_test execution wrapper, re-ported onto the pinned rules_rust. Bazel hands
+# a test binary two things purely through the environment that a libtest binary
+# cannot read on its own:
 #
-#   * TESTBRIDGE_TEST_ONLY — `bazel test --test_filter=…` is accepted and then
-#     does nothing; the whole suite runs and reports PASSED, which is worse
-#     than an error because it looks like the filter worked.
-#   * TEST_SHARD_INDEX / TEST_TOTAL_SHARDS / TEST_SHARD_STATUS_FILE —
-#     `shard_count` silently re-runs the full suite N times.
+#   * TESTBRIDGE_TEST_ONLY: `bazel test --test_filter=...` is accepted and then
+#     does nothing; the whole suite runs and reports PASSED.
+#   * TEST_SHARD_INDEX / TEST_TOTAL_SHARDS / TEST_SHARD_STATUS_FILE.
 #
-# The patch runs every rust_test through a small wrapper that translates both
-# into libtest arguments (filter → positional substring filter; sharding →
-# `--list` + partition + `--exact`), composes them (the filter is applied
-# during enumeration, so shards partition the filtered set), and fails loudly
-# on every path where it cannot honour the request rather than reporting a
-# green run that executed something other than what was asked for.
-# Sharding remains opt-in behind `experimental_enable_sharding` (backport of
-# rules_rust#3774); `--test_filter` support is unconditional.
+# The pinned rules_rust already carries rules_rust#3774 (opt-in sharding behind
+# `experimental_enable_sharding`), but its wrapper ignores the filter and is
+# only used when sharding is on. The patch swaps in the wrapper scripts from
+# third_party/patches/rules_rs-rules_rust-test-wrapper.patch and runs every
+# rust_test through them. The older 0.70.0 test-wrapper patch and
+# rules_rust_prost-0.70.0-providers-dict.patch (which only reconciled
+# rules_rust_prost with it) are unused.
 # See docs/investigations/rust-test-sharding-engine-lib-test.md.
-single_version_override(
-    module_name = "rules_rust",
-    patch_strip = 1,
+#
+# Archiver for Cargo build scripts. The Apple C++ toolchain's static-library
+# tool is `libtool`, which the `cc` crate cannot drive as `$AR`. rules_rust
+# 0.70.0 unset `AR` in that case, so a build script fell back to `ar` from the
+# Xcode command-line tools. The pinned rules_rust substitutes `llvm-ar` from
+# the `llvm` module instead, which makes every build script depend on that
+# module's prebuilt toolchain and its LLVM sources (about 760 MB of downloads
+# on macOS). The second patch restores the 0.70.0 behaviour, so the C++
+# toolchain in use is exactly the one mono had.
+rules_rust = use_extension("@rules_rs//rs:rules_rust.bzl", "rules_rust")
+rules_rust.patch(
     patches = [
-        "//third_party/patches:rules_rust-0.70.0-test-wrapper.patch",
-        # Clippy never links; binary/test lint actions can use dependency metadata.
-        "//third_party/patches:rules_rust-0.70.0-clippy-metadata.patch",
+        "//third_party/patches:rules_rs-rules_rust-test-wrapper.patch",
+        "//third_party/patches:rules_rs-rules_rust-build-script-host-ar.patch",
     ],
-    version = "0.70.0",
+    strip = 1,
 )
+use_repo(rules_rust, "rules_rust")
 
-bazel_dep(name = "rules_rust_prost", version = "0.70.0")
-
-# rules_rust_prost 0.70.0 assumes rustc_compile_action returns a list of
-# providers, but the rules_rust patch above (the test-wrapper backport) makes
-# it return a dict, so every proto aspect failed analysis with "Couldn't find
-# a CrateInfo in the list of providers". The patch normalises both shapes.
-single_version_override(
-    module_name = "rules_rust_prost",
-    patch_strip = 1,
-    patches = ["//third_party/patches:rules_rust_prost-0.70.0-providers-dict.patch"],
-    version = "0.70.0",
-)
+# `@rules_rust_prost` compatibility repository: the prost rules live inside
+# rules_rs's rules_rust (`@rules_rust//extensions/prost`).
+rules_rust_prost = use_extension("@rules_rs//rs:rules_rust_prost.bzl", "rules_rust_prost")
+use_repo(rules_rust_prost, "rules_rust_prost")
 
 # Protobuf toolchain for //tools/boss/protocol-spoke. protobuf was already in
 # the resolved graph transitively at this version; declare it so the protoc
@@ -173,6 +175,16 @@ worker_zsh_repository(name = "worker_zsh")
 # which cross-compile C/C++ code from any host to a fully-static musl binary.
 bazel_dep(name = "hermetic_cc_toolchain", version = "4.1.0")
 
+# Zig builds musl CRT and libunwind objects during linking. Match Bazel's Linux
+# C++ action environment so their DWARF records a stable compilation directory,
+# including when the caller is rustc rather than a native cc rule.
+single_version_override(
+    module_name = "hermetic_cc_toolchain",
+    patch_strip = 1,
+    patches = ["//third_party/patches:hermetic_cc_toolchain-4.1.0-linux-pwd.patch"],
+    version = "4.1.0",
+)
+
 apple_cc_configure = use_extension(
     "@build_bazel_apple_support//crosstool:setup.bzl",
     "apple_cc_configure_extension",
@@ -200,7 +212,9 @@ register_toolchains(
     "@zig_sdk//libc_aware/toolchain:linux_arm64_musl",
 )
 
-rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+# mono's own Rust toolchain declaration, unchanged. The extension is the one
+# from rules_rs's rules_rust, re-exported so the root module can reach it.
+rust = use_extension("@rules_rs//rs:rules_rust_reexported_extensions.bzl", "rust")
 rust.toolchain(
     edition = "2024",
     # wasm32-wasip2 is the guest cross-compile target for checkleft external
@@ -281,7 +295,27 @@ rust.toolchain(
     },
     versions = ["1.99.0"],
 )
-use_repo(rust, "rust_toolchains")
+use_repo(
+    rust,
+    "rust_linux_aarch64__stable__cargo",
+    "rust_linux_x86_64__stable__cargo",
+    "rust_macos_aarch64__stable__cargo",
+    "rust_macos_x86_64__stable__cargo",
+    "rust_toolchains",
+)
+
+# rules_rs runs `cargo metadata --no-deps` on the machine running Bazel to list
+# the workspace members. Left alone it provisions a Rust toolchain of its own
+# (1.92.0, with rustfmt, clippy and rust-analyzer) for that and registers it.
+# Hand it the Cargo of the toolchain declared above instead: with a host Cargo
+# and no `toolchains.toolchain` tag, rules_rs declares no toolchain at all.
+rules_rs_toolchains = use_extension("@rules_rs//rs/toolchains:module_extension.bzl", "toolchains")
+rules_rs_toolchains.host_cargo(
+    linux_amd64 = "@rust_linux_x86_64__stable__cargo//:bin/cargo",
+    linux_arm64 = "@rust_linux_aarch64__stable__cargo//:bin/cargo",
+    macos_amd64 = "@rust_macos_x86_64__stable__cargo//:bin/cargo",
+    macos_arm64 = "@rust_macos_aarch64__stable__cargo//:bin/cargo",
+)
 
 # Musl Rust toolchains — registered BEFORE @rust_toolchains//:all so they win
 # during toolchain resolution for platforms that carry @zig_sdk//libc:musl.
@@ -318,27 +352,31 @@ register_toolchains("@rust_toolchains//:all")
 # Registered by the root module, so it wins over rules_rust_prost's default.
 register_toolchains("//third_party/prost:prost_toolchain")
 
-crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
-
-# witx embeds CARGO_MANIFEST_DIR in its phase lookup fallback. An absolute
-# sandbox path gives separate metadata/object compilations different crate
-# identities. Keep the package path execroot-relative; WASI_REPO remains the
-# runtime override for locating the WASI source tree.
-crate.annotation(
-    crate = "witx",
-    repositories = ["mono_crates"],
-    rustc_env = {"CARGO_MANIFEST_DIR": "external/rules_rust++crate+mono_crates__witx-0.9.1"},
-    version = "0.9.1",
-)
+# rules_rs resolves the crate graph from Cargo.lock in Starlark: no Cargo
+# workspace splicing, and the extension is `reproducible`, so MODULE.bazel.lock
+# holds only per-crate registry metadata ("facts") keyed by name and version.
+# No workspace manifest is recorded there.
+crate = use_extension("@rules_rs//rs:extensions.bzl", "crate")
 
 # Feature-detection metadata is temporary, but cargo_build_script exports
 # OUT_DIR to all consumers. Remove the unused probe so per-agent compiler
 # metadata cannot invalidate otherwise identical downstream Rust actions.
 crate.annotation(
+    # rules_rs names the build script `_bs` and keeps it private to the crate's
+    # repository. //third_party/patches:rustix_probe_cleanup_test inspects its
+    # output under the name crate_universe gave it.
+    additive_build_file_content = """
+alias(
+    name = "build_script_build",
+    actual = ":_bs",
+    tags = ["manual"],
+    visibility = ["@@//third_party/patches:__pkg__"],
+)
+""",
     crate = "rustix",
     patch_args = ["-p1"],
     patches = ["//third_party/patches:rustix-1.1.4-clean-probe.patch"],
-    repositories = ["mono_crates"],
+    repositories = ["mono_crates_rs"],
     version = "1.1.4",
 )
 crate.annotation(
@@ -372,7 +410,13 @@ crate.annotation(
         "OPT_LEVEL": "3",
     },
     crate = "libsqlite3-sys",
-    repositories = ["mono_crates"],
+    # The pinned rules_rust scans every rustc output for the absolute path of
+    # the action's working directory and fails the action when it finds it.
+    # This build script bakes `env!("CARGO_MANIFEST_DIR")` into its binary; the
+    # patch reads the variable when the script runs instead.
+    patch_args = ["-p1"],
+    patches = ["//third_party/patches:libsqlite3-sys-0.35.0-runtime-manifest-dir.patch"],
+    repositories = ["mono_crates_rs"],
 )
 
 # Observe SQLite call duration/result without changing busy handling or trace hooks.
@@ -380,7 +424,7 @@ crate.annotation(
     crate = "rusqlite",
     patch_args = ["-p1"],
     patches = ["//third_party/patches:rusqlite-0.37.0-call-observer.patch"],
-    repositories = ["mono_crates"],
+    repositories = ["mono_crates_rs"],
 )
 
 # protoc plugins that generate the boss.spoke.v1 Rust types and tonic services
@@ -390,23 +434,60 @@ crate.annotation(
 crate.annotation(
     crate = "protoc-gen-prost",
     gen_binaries = ["protoc-gen-prost"],
-    repositories = ["mono_crates"],
+    repositories = ["mono_crates_rs"],
 )
 crate.annotation(
     crate = "protoc-gen-tonic",
     gen_binaries = ["protoc-gen-tonic"],
-    repositories = ["mono_crates"],
+    repositories = ["mono_crates_rs"],
+)
+
+# The pinned rules_rust fails a Rust compile whose output contains the absolute
+# path of the action's working directory (on the remote workers that path
+# differs for every action, so such an output is never reproducible). Three
+# more crates behind wasmtime bake one in, like libsqlite3-sys above.
+#
+# witx falls back to `env!("CARGO_MANIFEST_DIR")` in a helper nothing here
+# calls; the patch reads the variable at run time.
+crate.annotation(
+    crate = "witx",
+    patch_args = ["-p1"],
+    patches = ["//third_party/patches:witx-0.9.1-runtime-manifest-dir.patch"],
+    repositories = ["mono_crates_rs"],
+)
+
+# The build scripts of these three procedural macros do nothing but export
+# their OUT_DIR as DEBUG_OUTPUT_DIR, which the macro reads with `env!` for an
+# opt-in "dump the expanded code to a file" debugging aid. Skip the build
+# script and supply a relative directory.
+crate.annotation(
+    crate = "wiggle-macro",
+    gen_build_script = "off",
+    repositories = ["mono_crates_rs"],
+    rustc_env = {"DEBUG_OUTPUT_DIR": "wiggle-debug-output"},
+)
+crate.annotation(
+    crate = "wit-bindgen-rust-macro",
+    gen_build_script = "off",
+    repositories = ["mono_crates_rs"],
+    rustc_env = {"DEBUG_OUTPUT_DIR": "wit-bindgen-debug-output"},
+)
+crate.annotation(
+    crate = "wasmtime-internal-component-macro",
+    gen_build_script = "off",
+    repositories = ["mono_crates_rs"],
+    rustc_env = {"DEBUG_OUTPUT_DIR": "wasmtime-bindgen-debug-output"},
 )
 crate.from_cargo(
-    name = "mono_crates",
-    cargo_lockfile = "//:Cargo.lock",
-    manifests = ["//:Cargo.toml"],
-    # rules_rust's default set plus wasm32-wasip2 so that the guest SDK and its
-    # deps (serde, serde_json, wit-bindgen) resolve for the Component Model
-    # check target built by //tools/checkleft/wasm:defs.bzl. Without wasip2
-    # here, crate_universe marks those deps `@platforms//:incompatible` for the
-    # //platforms:wasm32_wasip2 platform and the guest build fails at analysis.
-    supported_platform_triples = [
+    name = "mono_crates_rs",
+    cargo_lock = "//:Cargo.lock",
+    cargo_toml = "//:Cargo.toml",
+    # The triples crate_universe resolved for, minus x86_64-unknown-nixos-gnu,
+    # which is a rules_rust-only name. wasm32-wasip2 is the guest target of
+    # //tools/checkleft/wasm:defs.bzl. The musl cross-compiles need no entry of
+    # their own: in legacy-platform mode a musl triple selects the same
+    # `@rules_rust//rust/platform:*-linux-gnu` branch as its gnu sibling.
+    platform_triples = [
         "aarch64-apple-darwin",
         "aarch64-unknown-linux-gnu",
         "wasm32-unknown-unknown",
@@ -414,14 +495,22 @@ crate.from_cargo(
         "wasm32-wasip2",
         "x86_64-pc-windows-msvc",
         "x86_64-unknown-linux-gnu",
-        "x86_64-unknown-nixos-gnu",
     ],
+    # Render selects against `@rules_rust//rust/platform:<triple>`, the labels
+    # mono's existing Rust toolchains and platforms already use, instead of
+    # rules_rs's own platform definitions.
+    use_legacy_rules_rust_platforms = True,
 )
-use_repo(
-    crate,
-    "mono_crates",
-    rustix_probe = "mono_crates__rustix-1.1.4",
-    witx = "mono_crates__witx-0.9.1",
+use_repo(crate, "mono_crates_rs", rustix_probe = "mono_crates_rs__rustix-1.1.4")
+
+# `@mono_crates` keeps its crate_universe shape (`//:defs.bzl` with
+# `all_crate_deps(proc_macro = ...)`, `//:<crate>` aliases) so existing BUILD
+# files keep loading the same labels. See third_party/rules_rs_compat.
+crate_universe_compat_hub = use_repo_rule("//third_party/rules_rs_compat:repo.bzl", "crate_universe_compat_hub")
+
+crate_universe_compat_hub(
+    name = "mono_crates",
+    hub_build_file = "@mono_crates_rs//:BUILD.bazel",
 )
 
 swift_deps = use_extension(

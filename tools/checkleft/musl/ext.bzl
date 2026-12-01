@@ -20,13 +20,17 @@ both are registered in the same hub.  This extension sidesteps the ambiguity:
 """
 
 load(
-    "@rules_rust//rust:repositories.bzl",
-    "rust_toolchain_tools_repository",
-    "toolchain_repository_proxy",
-)
-load(
     "@rules_rust//rust/platform:triple_mappings.bzl",
     "triple_to_constraint_set",
+)
+
+# The rules_rust that rules_rs pins has no public `//rust:repositories.bzl`.
+# `rust_toolchain_tools_repository` is only reachable through a private path,
+# and `toolchain_repository_proxy` is gone, so a local stand-in for it is
+# declared below.
+load(
+    "@rules_rust//rust/private:repositories.bzl",  # buildifier: disable=bzl-visibility
+    "rust_toolchain_tools_repository",
 )
 
 # Must match the version in MODULE.bazel rust.toolchain().
@@ -80,6 +84,38 @@ _MUSL_TARGETS = [
 
 def _safe(s):
     return s.replace("-", "_")
+
+def _toolchain_repository_proxy_impl(repository_ctx):
+    repository_ctx.file("BUILD.bazel", """\
+toolchain(
+    name = "toolchain",
+    exec_compatible_with = {exec_compatible_with},
+    target_compatible_with = {target_compatible_with},
+    target_settings = {target_settings},
+    toolchain = "{toolchain}",
+    toolchain_type = "{toolchain_type}",
+    visibility = ["//visibility:public"],
+)
+""".format(
+        exec_compatible_with = repr(repository_ctx.attr.exec_compatible_with),
+        target_compatible_with = repr(repository_ctx.attr.target_compatible_with),
+        target_settings = repr(repository_ctx.attr.target_settings),
+        toolchain = repository_ctx.attr.toolchain,
+        toolchain_type = repository_ctx.attr.toolchain_type,
+    ))
+    return repository_ctx.repo_metadata(reproducible = True)
+
+toolchain_repository_proxy = repository_rule(
+    implementation = _toolchain_repository_proxy_impl,
+    doc = "Declares one `toolchain` for a toolchain defined in another repository.",
+    attrs = {
+        "exec_compatible_with": attr.string_list(),
+        "target_compatible_with": attr.string_list(),
+        "target_settings": attr.string_list(),
+        "toolchain": attr.string(mandatory = True),
+        "toolchain_type": attr.string(mandatory = True),
+    },
+)
 
 def _musl_rust_toolchain_impl(_module_ctx):
     for exec_triple in _EXEC_TRIPLES:

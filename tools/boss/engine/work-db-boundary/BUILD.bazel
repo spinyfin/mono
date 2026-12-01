@@ -11,9 +11,9 @@ rust_proc_macro(
         "//tools/boss/engine/work-db:__pkg__",
     ],
     deps = [
-        "@@rules_rust++crate+mono_crates__proc-macro2-1.0.106//:proc_macro2",
-        "@@rules_rust++crate+mono_crates__quote-1.0.45//:quote",
-        "@@rules_rust++crate+mono_crates__syn-2.0.117//:syn",
+        "@mono_crates//:proc-macro2-1.0.106",
+        "@mono_crates//:quote-1.0.45",
+        "@mono_crates//:syn-2.0.117",
     ],
 )
 
@@ -23,8 +23,8 @@ rust_test(
     srcs = ["src/read_transactions.rs"],
     edition = "2024",
     deps = [
-        "@@rules_rust++crate+mono_crates__proc-macro2-1.0.106//:proc_macro2",
-        "@@rules_rust++crate+mono_crates__quote-1.0.45//:quote",
-        "@@rules_rust++crate+mono_crates__syn-2.0.117//:syn",
+        "@mono_crates//:proc-macro2-1.0.106",
+        "@mono_crates//:quote-1.0.45",
+        "@mono_crates//:syn-2.0.117",
     ],
 )

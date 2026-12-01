@@ -36,7 +36,7 @@ Root `CHECKS.yaml` enforces `change/file-count` at 30 changed files per PR. Size
 
 - **New RPC verb or event variant:** ~12-15 files, about 8 of them one-line edits in exhaustive matches and allowlists (`client/src/replay.rs`, `engine/app/src/app/dispatch.rs`, `app/frontend_event_kind.rs`, `app/read_admission/lane.rs`, `worker-policy/src/policy.rs`, `worker-policy/src/sanitize.rs`, the tier-matrix tests).
 - **New column or migration:** 4 fixed files (the migration module, `work-db/src/schema_init.rs`, `schema_migration_registry.rs`, `lib.rs`) plus one per work-db module that writes the column (22 in one recent PR).
-- **New crate:** 5 fixed files (`BUILD.bazel`, `Cargo.toml`, the root `Cargo.toml` members, `Cargo.lock`, `MODULE.bazel.lock`) plus 2-3 per consumer and a visibility line per dependency.
+- **New crate:** 4 fixed files (`BUILD.bazel`, `Cargo.toml`, the root `Cargo.toml` members, `Cargo.lock`) plus 2-3 per consumer and a visibility line per dependency. `MODULE.bazel.lock` only changes when the crate adds or bumps a third-party dependency.
 - **A minimal persisted-and-exposed field:** ~15-20 files; ~25 when it needs a new crate.
 
 Natural split seams for Boss work, each its own row with a dependency edge: (a) storage plus migration; (b) protocol type plus engine verb/handler; (c) consumers (CLI, app). A new crate lands on its own first, with its build plumbing and a minimal surface, before anything depends on it. A row whose estimate exceeds roughly 25 files by these costs is split before it is filed. A review revision that would grow a PR past the limit is a signal the row was sized too large; it is not grounds to approve a bypass after the fact.

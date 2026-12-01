@@ -2,19 +2,34 @@
 
 load("@rules_rust//rust:defs.bzl", "rust_clippy_aspect")
 
+def _is_metadata(name):
+    # rules_rust 0.70.0 emitted `.rmeta`; the rules_rs fork's pipelining uses
+    # hollow `*_meta.rlib` files as the metadata artifact.
+    return name.endswith(".rmeta") or name.endswith("_meta.rlib")
+
+def _is_object_rlib(name):
+    return name.endswith(".rlib") and not name.endswith("_meta.rlib")
+
 def _impl(ctx):
     actions = [a for a in ctx.attr.target_under_test[0].actions if a.mnemonic == "Clippy"]
     errors = []
     if len(actions) != 1:
         errors.append("expected one Clippy action, got %s" % len(actions))
-    suffix = ".rmeta" if ctx.attr.metadata else ".rlib"
+    expect_metadata = ctx.attr.metadata
     for action in actions:
         inputs = [f.basename for f in action.inputs.to_list() if f.basename.startswith("libdependency-")]
-        if not inputs or any([not f.endswith(suffix) for f in inputs]):
-            errors.append("Clippy must consume dependency metadata, got %s" % inputs)
+        predicate = _is_metadata if expect_metadata else _is_object_rlib
+        if not inputs or any([not predicate(f) for f in inputs]):
+            errors.append("Clippy must consume dependency %s, got %s" % (
+                "metadata" if expect_metadata else "objects",
+                inputs,
+            ))
         externs = [arg for arg in action.argv if arg.startswith("--extern=dependency=")]
-        if len(externs) != 1 or not externs[0].endswith(suffix):
-            errors.append("Clippy extern must name metadata, got %s" % externs)
+        if len(externs) != 1 or not predicate(externs[0]):
+            errors.append("Clippy extern must name %s, got %s" % (
+                "metadata" if expect_metadata else "objects",
+                externs,
+            ))
         macros = [arg for arg in action.argv if arg.startswith("--extern=fixture_macro=")]
         if len(macros) != 1 or not any([macros[0].endswith(ext) for ext in [".dylib", ".so", ".dll"]]):
             errors.append("procedural macros must remain executable, got %s" % macros)
@@ -23,7 +38,7 @@ def _impl(ctx):
         errors.append("expected ordinary Rustc actions as a linking control")
     for action in ordinary:
         externs = [arg for arg in action.argv if arg.startswith("--extern=dependency=")]
-        if len(externs) != 1 or not externs[0].endswith(".rlib"):
+        if len(externs) != 1 or not _is_object_rlib(externs[0]):
             errors.append("ordinary binary/test compilation must still use objects")
     return [AnalysisTestResultInfo(success = not errors, message = "\n".join(errors))]
 
@@ -43,20 +58,3 @@ def _test_rule(metadata):
 
 clippy_metadata_test = _test_rule(True)
 clippy_objects_test = _test_rule(False)
-
-def _witx_manifest_test_impl(ctx):
-    actions = [a for a in ctx.attr.target_under_test.actions if a.mnemonic == "Rustc"]
-    errors = []
-    if not actions:
-        errors.append("expected witx compilation actions")
-    for action in actions:
-        manifest = action.env.get("CARGO_MANIFEST_DIR", "")
-        if not manifest.startswith("external/") or "$" in manifest:
-            errors.append("witx must embed an execroot-relative package path, got %s" % manifest)
-    return [AnalysisTestResultInfo(success = not errors, message = "\n".join(errors))]
-
-witx_manifest_test = rule(
-    implementation = _witx_manifest_test_impl,
-    analysis_test = True,
-    attrs = {"target_under_test": attr.label(mandatory = True)},
-)

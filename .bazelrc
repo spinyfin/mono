@@ -88,6 +88,11 @@ build --define=BOSS_SHAKE_APP_ID=
 build --define=BOSS_SHAKE_INSTALLATION_ID=
 build --define=BOSS_SHAKE_PRIVATE_KEY_PEM=
 
+# The rules_rust that rules_rs pins links macOS Rust targets against a
+# downloaded SDK by default. Keep the SDK Xcode selects, the one the Swift
+# and Apple rules and the Apple C++ toolchain here already use.
+build --@rules_rust//rust/settings:use_hermetic_macos_sdkroot=false
+
 # Apply `test:macos`, `test:linux`, and the corresponding build sections below
 # automatically from the host platform.
 common --enable_platform_specific_config

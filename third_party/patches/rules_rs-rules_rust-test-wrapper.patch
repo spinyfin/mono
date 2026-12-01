@@ -1,0 +1,434 @@
+diff -ruN a/rust/private/BUILD.bazel b/rust/private/BUILD.bazel
+--- a/rust/private/BUILD.bazel
++++ b/rust/private/BUILD.bazel
+@@ -12,6 +12,12 @@
+     "test_sharding_wrapper.sh",
+ ])
+ 
++# rust_test execution wrapper scripts (test filtering + sharding)
++exports_files([
++    "test_wrapper.sh",
++    "test_wrapper.bat",
++])
++
+ filegroup(
+     name = "empty_macos_sdkroot",
+     visibility = ["//visibility:public"],
+diff -ruN a/rust/private/rust.bzl b/rust/private/rust.bzl
+--- a/rust/private/rust.bzl
++++ b/rust/private/rust.bzl
+@@ -585,12 +585,26 @@
+     return providers
+ 
+ def _maybe_wrap_sharded_test(ctx, providers, toolchain):
+-    if not ctx.attr.experimental_enable_sharding or not ctx.attr.use_libtest_harness:
+-        return providers
+-
++    # Always run the test through the wrapper script. Bazel communicates two
++    # things to a test binary purely through the environment, and a libtest
++    # binary can read neither: TESTBRIDGE_TEST_ONLY (`bazel test
++    # --test_filter=...`) and the TEST_SHARD_* protocol (`shard_count`). Without
++    # a wrapper, `--test_filter` is accepted by Bazel and then silently ignored
++    # -- the full suite runs and reports PASSED. The wrapper translates both into
++    # libtest command-line arguments, and refuses to report success on any path
++    # where it cannot honour the request.
++    #
++    # When neither variable is set (the common case, and every `bazel run`), the
++    # wrapper `exec`s the test binary immediately, so it does not appear in the
++    # process tree.
+     crate_info = _find_test_crate_info(providers)
+     if crate_info == None:
+-        fail("Couldn't find crate_info or test_crate_info in rust_test providers")
++        fail(
++            "rust_test {}: rustc_compile_action returned neither CrateInfo nor ".format(ctx.label) +
++            "TestCrateInfo, so the test wrapper cannot be generated. Refusing to " +
++            "produce a test that would silently ignore `bazel test --test_filter` " +
++            "and `shard_count`.",
++        )
+     test_binary = crate_info.output
+     wrapper, wrapper_template = _declare_test_sharding_wrapper(ctx, toolchain)
+ 
+@@ -598,6 +612,8 @@
+         template = wrapper_template,
+         output = wrapper,
+         substitutions = {
++            "{{LIBTEST_HARNESS}}": "1" if ctx.attr.use_libtest_harness else "0",
++            "{{SHARDING_ENABLED}}": "1" if (ctx.attr.experimental_enable_sharding and ctx.attr.use_libtest_harness) else "0",
+             "{{TEST_BINARY}}": test_binary.short_path,
+         },
+         is_executable = True,
+@@ -640,12 +656,12 @@
+ def _declare_test_sharding_wrapper(ctx, toolchain):
+     if toolchain.target_os == "windows":
+         return (
+-            ctx.actions.declare_file(ctx.label.name + "_sharding_wrapper.bat"),
++            ctx.actions.declare_file(ctx.label.name + "_test_wrapper.bat"),
+             ctx.file._test_sharding_wrapper_windows,
+         )
+ 
+     return (
+-        ctx.actions.declare_file(ctx.label.name + "_sharding_wrapper.sh"),
++        ctx.actions.declare_file(ctx.label.name + "_test_wrapper.sh"),
+         ctx.file._test_sharding_wrapper_unix,
+     )
+ 
+@@ -1097,11 +1113,11 @@
+         """),
+     ),
+     "_test_sharding_wrapper_unix": attr.label(
+-        default = Label("//rust/private:test_sharding_wrapper.sh"),
++        default = Label("//rust/private:test_wrapper.sh"),
+         allow_single_file = True,
+     ),
+     "_test_sharding_wrapper_windows": attr.label(
+-        default = Label("//rust/private:test_sharding_wrapper.bat"),
++        default = Label("//rust/private:test_wrapper.bat"),
+         allow_single_file = True,
+     ),
+ } | _COVERAGE_ATTRS | _EXPERIMENTAL_USE_CC_COMMON_LINK_ATTRS
+diff -ruN a/rust/private/test_wrapper.bat b/rust/private/test_wrapper.bat
+--- /dev/null
++++ b/rust/private/test_wrapper.bat
+@@ -0,0 +1,169 @@
++@REM Copyright 2024 The Bazel Authors. All rights reserved.
++@REM
++@REM Licensed under the Apache License, Version 2.0 (the "License");
++@REM you may not use this file except in compliance with the License.
++@REM You may obtain a copy of the License at
++@REM
++@REM    http://www.apache.org/licenses/LICENSE-2.0
++@REM
++@REM Unless required by applicable law or agreed to in writing, software
++@REM distributed under the License is distributed on an "AS IS" BASIS,
++@REM WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++@REM See the License for the specific language governing permissions and
++@REM limitations under the License.
++
++@REM Wrapper script for rust_test. Translates TESTBRIDGE_TEST_ONLY (from
++@REM `bazel test --test_filter=...`) and the TEST_SHARD_* protocol into libtest
++@REM command-line arguments. See test_wrapper.sh for the full contract; this is
++@REM the Windows mirror of it.
++
++@ECHO OFF
++SETLOCAL EnableDelayedExpansion
++
++SET TEST_BINARY_RAW={{TEST_BINARY}}
++SET LIBTEST_HARNESS={{LIBTEST_HARNESS}}
++SET SHARDING_ENABLED={{SHARDING_ENABLED}}
++SET TEST_BINARY_PATH=!TEST_BINARY_RAW:/=\!
++SET TEST_FILTER=%TESTBRIDGE_TEST_ONLY%
++
++@REM Try to find the binary using RUNFILES_DIR if set
++IF DEFINED RUNFILES_DIR (
++    SET TEST_BINARY_IN_RUNFILES=!RUNFILES_DIR!\!TEST_BINARY_PATH!
++    IF EXIST "!TEST_BINARY_IN_RUNFILES!" (
++        SET TEST_BINARY_PATH=!TEST_BINARY_IN_RUNFILES!
++    )
++)
++
++@REM The short_path is like: test/unit/test_sharding/test-2586318641/sharded_test_enabled.exe
++@REM But on Windows, the binary is at grandparent/test-XXX/name.exe (sibling of runfiles dir)
++@REM Extract just the last two components (test-XXX/name.exe)
++FOR %%F IN ("!TEST_BINARY_PATH!") DO SET BINARY_NAME=%%~nxF
++FOR %%F IN ("!TEST_BINARY_PATH!\..") DO SET BINARY_DIR=%%~nxF
++
++@REM Try various path resolutions
++SET FOUND_BINARY=0
++
++@REM Try 1: Direct path (might work in some configurations)
++IF EXIST "!TEST_BINARY_PATH!" (
++    SET FOUND_BINARY=1
++)
++
++@REM Try 2: Grandparent + last two path components
++IF !FOUND_BINARY! EQU 0 (
++    FOR %%F IN ("!TEST_BINARY_PATH!") DO (
++        SET TEMP_PATH=%%~dpF
++        SET TEMP_PATH=!TEMP_PATH:~0,-1!
++        FOR %%D IN ("!TEMP_PATH!") DO SET PARENT_DIR=%%~nxD
++    )
++    SET TEST_BINARY_GP=..\..\!PARENT_DIR!\!BINARY_NAME!
++    IF EXIST "!TEST_BINARY_GP!" (
++        SET TEST_BINARY_PATH=!TEST_BINARY_GP!
++        SET FOUND_BINARY=1
++    )
++)
++
++@REM Try 3: RUNFILES_DIR based path
++IF !FOUND_BINARY! EQU 0 IF DEFINED RUNFILES_DIR (
++    SET TEST_BINARY_RF=!RUNFILES_DIR!\_main\!TEST_BINARY_PATH!
++    SET TEST_BINARY_RF=!TEST_BINARY_RF:/=\!
++    IF EXIST "!TEST_BINARY_RF!" (
++        SET TEST_BINARY_PATH=!TEST_BINARY_RF!
++        SET FOUND_BINARY=1
++    )
++)
++
++IF !FOUND_BINARY! EQU 0 (
++    ECHO ERROR: Could not find test binary at any expected location 1>&2
++    EXIT /B 1
++)
++
++@REM A binary with its own main^(^) cannot honour a libtest filter. Refuse rather
++@REM than running the whole suite and reporting it as a filtered run.
++IF NOT "!LIBTEST_HARNESS!"=="1" (
++    IF NOT "!TEST_FILTER!"=="" (
++        ECHO rust_test wrapper: --test_filter=!TEST_FILTER! ^(TESTBRIDGE_TEST_ONLY^) cannot be honoured: 1>&2
++        ECHO   !BINARY_NAME! is built with use_libtest_harness = False. 1>&2
++        EXIT /B 1
++    )
++    !TEST_BINARY_PATH! %*
++    EXIT /B !ERRORLEVEL!
++)
++
++SET SHARDING=0
++IF "!SHARDING_ENABLED!"=="1" IF NOT "%TEST_TOTAL_SHARDS%"=="" SET SHARDING=1
++
++@REM Nothing to translate: run the binary with the invocation verbatim.
++IF !SHARDING! EQU 0 IF "!TEST_FILTER!"=="" (
++    !TEST_BINARY_PATH! %*
++    EXIT /B !ERRORLEVEL!
++)
++
++@REM Touch status file to advertise sharding support to Bazel
++IF !SHARDING! EQU 1 IF NOT "%TEST_SHARD_STATUS_FILE%"=="" (
++    TYPE NUL > "%TEST_SHARD_STATUS_FILE%"
++)
++
++@REM Create a temporary file for test list
++SET TEMP_LIST=%TEMP%\rust_test_list_%RANDOM%.txt
++
++@REM Enumerate tests using libtest's --list flag, letting libtest apply the
++@REM filter so the wrapper never reimplements libtest matching semantics.
++IF "!TEST_FILTER!"=="" (
++    !TEST_BINARY_PATH! --list --format terse > "!TEMP_LIST!"
++) ELSE (
++    !TEST_BINARY_PATH! --list --format terse -- "!TEST_FILTER!" > "!TEMP_LIST!"
++)
++IF NOT !ERRORLEVEL! EQU 0 (
++    ECHO rust_test wrapper: test enumeration exited non-zero; cannot enumerate tests. 1>&2
++    DEL "!TEMP_LIST!" 2>NUL
++    EXIT /B 1
++)
++
++@REM Count tests and filter for this shard
++SET INDEX=0
++SET SHARD_TESTS=
++
++FOR /F "tokens=1 delims=:" %%T IN ('TYPE "!TEMP_LIST!" ^| FINDSTR /E ": test"') DO (
++    IF !SHARDING! EQU 1 (
++        SET /A MOD=!INDEX! %% %TEST_TOTAL_SHARDS%
++        IF !MOD! EQU %TEST_SHARD_INDEX% (
++            IF "!SHARD_TESTS!"=="" (
++                SET SHARD_TESTS=%%T
++            ) ELSE (
++                SET SHARD_TESTS=!SHARD_TESTS! %%T
++            )
++        )
++    )
++    SET /A INDEX=!INDEX! + 1
++)
++
++DEL "!TEMP_LIST!" 2>NUL
++
++@REM An empty enumeration is never a reason to report success.
++IF !INDEX! EQU 0 (
++    IF NOT "!TEST_FILTER!"=="" (
++        ECHO rust_test wrapper: --test_filter=!TEST_FILTER! matched no tests; refusing to report success. 1>&2
++    ) ELSE (
++        ECHO rust_test wrapper: enumerated zero tests; refusing to report success. 1>&2
++    )
++    EXIT /B 1
++)
++
++@REM Unsharded, filtered: hand the filter straight to libtest.
++IF !SHARDING! EQU 0 (
++    !TEST_BINARY_PATH! %* -- "!TEST_FILTER!"
++    EXIT /B !ERRORLEVEL!
++)
++
++@REM A shard is legitimately empty only when there are fewer tests than shards.
++IF "!SHARD_TESTS!"=="" (
++    IF !INDEX! GTR %TEST_SHARD_INDEX% (
++        ECHO rust_test wrapper: partitioned 0 of !INDEX! tests into shard %TEST_SHARD_INDEX%; refusing to report success. 1>&2
++        EXIT /B 1
++    )
++    EXIT /B 0
++)
++
++@REM Run the filtered tests with --exact to match exact test names
++!TEST_BINARY_PATH! !SHARD_TESTS! --exact %*
++EXIT /B !ERRORLEVEL!
+diff -ruN a/rust/private/test_wrapper.sh b/rust/private/test_wrapper.sh
+--- /dev/null
++++ b/rust/private/test_wrapper.sh
+@@ -0,0 +1,169 @@
++#!/usr/bin/env bash
++# Copyright 2024 The Bazel Authors. All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#    http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++# Wrapper script for rust_test. It translates the two Bazel test-protocol
++# environment variables that a libtest binary cannot read on its own into
++# libtest command-line arguments:
++#
++#   TESTBRIDGE_TEST_ONLY  (set by `bazel test --test_filter=...`)
++#       -> a libtest positional filter (substring match, same semantics as
++#          `cargo test <filter>`).
++#   TEST_SHARD_INDEX / TEST_TOTAL_SHARDS / TEST_SHARD_STATUS_FILE
++#       (set by Bazel when `shard_count` is used)
++#       -> enumerate with `--list`, partition, run the shard's slice with
++#          `--exact`.
++#
++# The two compose: the filter is applied during enumeration, so sharding
++# partitions the *filtered* set rather than the whole suite.
++#
++# This script never silently degrades to "run something other than what was
++# asked for". Every path either honours the request or exits non-zero with a
++# message saying why it could not.
++
++set -euo pipefail
++
++TEST_BINARY="{{TEST_BINARY}}"
++# "1" when the target is built with libtest (use_libtest_harness = True).
++LIBTEST_HARNESS="{{LIBTEST_HARNESS}}"
++# "1" when the target opted into sharding (experimental_enable_sharding = True).
++SHARDING_ENABLED="{{SHARDING_ENABLED}}"
++
++test_filter="${TESTBRIDGE_TEST_ONLY:-}"
++
++# A test binary with its own main() does not accept libtest's filter
++# arguments, so --test_filter cannot be honoured. Running the whole suite and
++# reporting PASSED would be exactly the silent no-op this wrapper exists to
++# prevent, so refuse instead.
++if [[ "${LIBTEST_HARNESS}" != "1" ]]; then
++    if [[ -n "${test_filter}" ]]; then
++        echo "rust_test wrapper: --test_filter=${test_filter} (TESTBRIDGE_TEST_ONLY) cannot be honoured:" >&2
++        echo "  ${TEST_BINARY} is built with use_libtest_harness = False, so it supplies its own" >&2
++        echo "  main() and does not accept libtest filter arguments. Refusing to run the full suite" >&2
++        echo "  and report it as a filtered run." >&2
++        exit 1
++    fi
++    exec "./${TEST_BINARY}" "$@"
++fi
++
++sharding=0
++if [[ "${SHARDING_ENABLED}" == "1" && -n "${TEST_TOTAL_SHARDS:-}" ]]; then
++    sharding=1
++fi
++
++# Nothing to translate: hand the binary the invocation verbatim. `exec` keeps
++# the wrapper out of the process tree, so `bazel run` and --run_under see the
++# test binary itself.
++if [[ "${sharding}" -eq 0 && -z "${test_filter}" ]]; then
++    exec "./${TEST_BINARY}" "$@"
++fi
++
++# Touch the status file to advertise sharding support to Bazel. Bazel fails the
++# test if sharding was requested and this file was never created, which is what
++# keeps a non-opted-in target from silently ignoring shard_count.
++if [[ "${sharding}" -eq 1 && -n "${TEST_SHARD_STATUS_FILE:-}" ]]; then
++    touch "${TEST_SHARD_STATUS_FILE}"
++fi
++
++# Enumerate the tests, letting libtest itself apply the filter so the wrapper
++# never reimplements libtest's matching semantics.
++# Output format is "test_name: test" -- strip the ": test" suffix.
++list_args=(--list --format terse)
++if [[ -n "${test_filter}" ]]; then
++    # `--` so a filter that begins with `-` is still treated as a filter.
++    list_args+=(-- "${test_filter}")
++fi
++
++if ! list_output=$("./${TEST_BINARY}" "${list_args[@]}" 2>&1); then
++    echo "rust_test wrapper: '${TEST_BINARY} ${list_args[*]}' exited non-zero; cannot enumerate tests." >&2
++    printf '%s\n' "${list_output}" >&2
++    exit 1
++fi
++
++test_list=$(printf '%s\n' "${list_output}" | grep ': test$' | sed 's/: test$//' || true)
++
++# An empty enumeration is never a reason to report success.
++#  - With a filter: the filter matched nothing, so the run the user asked for
++#    would execute zero tests and still exit 0. That is the silent pass this
++#    whole change exists to remove.
++#  - Without a filter: the binary crashed, hung, or --list is broken -- not
++#    that there are zero tests. (A genuinely test-less *shard* is a separate,
++#    legitimate case, handled after partitioning below.)
++if [[ -z "${test_list}" ]]; then
++    if [[ -n "${test_filter}" ]]; then
++        echo "rust_test wrapper: --test_filter=${test_filter} matched none of the tests in ${TEST_BINARY};" >&2
++        echo "  refusing to report success for a run that would execute nothing." >&2
++    else
++        echo "rust_test wrapper: '${TEST_BINARY} --list --format terse' enumerated zero tests;" >&2
++        echo "  refusing to report success for a broken/empty test binary under sharding." >&2
++    fi
++    exit 1
++fi
++
++# Unsharded, filtered: hand the filter straight to libtest so its own
++# "N filtered out" accounting appears in the test log.
++if [[ "${sharding}" -eq 0 ]]; then
++    exec "./${TEST_BINARY}" "$@" -- "${test_filter}"
++fi
++
++# Filter tests for this shard.
++# test_index % TEST_TOTAL_SHARDS == TEST_SHARD_INDEX
++#
++# The partition is a single awk pass, not a bash `for` loop over the list. A
++# loop runs its body once per enumerated test, and macOS ships bash 3.2, where
++# each `(( ))` + array-append iteration costs ~0.2 ms: at ~6,400 tests that was
++# ~1.2 s of CPU per shard, paid by every shard on every run, and on a loaded
++# host the loop's wall time stretched to tens of seconds before the shard
++# exec'd its first test. awk does the same split in a few milliseconds
++# regardless of suite size, and the assignment is unchanged: the k-th
++# enumerated test (0-based) goes to shard k % TEST_TOTAL_SHARDS.
++if ! shard_list=$(printf '%s\n' "${test_list}" | awk \
++        -v total="${TEST_TOTAL_SHARDS}" -v shard="${TEST_SHARD_INDEX}" \
++        '(NR - 1) % total == shard'); then
++    echo "rust_test wrapper: partitioning the enumerated tests into shard ${TEST_SHARD_INDEX} of ${TEST_TOTAL_SHARDS} failed; cannot run the shard." >&2
++    exit 1
++fi
++enumerated=$(printf '%s\n' "${test_list}" | awk 'END { print NR }')
++
++# Split the shard's names on newlines via IFS word-splitting, NOT a `<<<`
++# here-string or a `read` loop over one. bash implements a here-string by
++# writing a temp file under $TMPDIR, and a Bazel test action on macOS is not
++# always permitted to create one ("cannot create temp file for here document:
++# Operation not permitted"). When that happens the split yields nothing,
++# shard_tests stays empty, and the shard exits 0 -- every shard reports PASSED
++# without executing a single test. Same defect and same remedy as
++# //third_party/patches:rules_apple-4.5.1-no-test-env-heredoc.patch.
++# Globbing is disabled for the split so a test name is never expanded against
++# the working directory.
++saved_ifs="$IFS"
++IFS=$'\n'
++set -f
++shard_tests=(${shard_list})
++set +f
++IFS="$saved_ifs"
++
++# Partitioning is `index % TEST_TOTAL_SHARDS == TEST_SHARD_INDEX`, so a shard is
++# legitimately empty only when there are fewer tests than shards. Empty with
++# tests available means the partition step itself broke -- fail loudly instead
++# of reporting the green that used to mask exactly that.
++if [[ ${#shard_tests[@]} -eq 0 ]]; then
++    if (( enumerated > TEST_SHARD_INDEX )); then
++        echo "rust_test wrapper: partitioned 0 of ${enumerated} enumerated tests into shard ${TEST_SHARD_INDEX} of ${TEST_TOTAL_SHARDS}; refusing to report success" >&2
++        exit 1
++    fi
++    exit 0
++fi
++
++# Run the filtered tests with --exact to match exact test names
++exec "./${TEST_BINARY}" "${shard_tests[@]}" --exact "$@"

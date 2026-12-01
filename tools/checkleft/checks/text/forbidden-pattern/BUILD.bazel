@@ -18,7 +18,7 @@ rust_library(
     visibility = ["//tools/checkleft/preinstalled-bundle:__pkg__"],
     deps = [
         "//tools/checkleft/sdk:checkleft_check_sdk",
-        "@@rules_rust++crate+mono_crates__regex-1.12.4//:regex",
+        "@mono_crates//:regex-1.12.4",
     ] + all_crate_deps(normal = True),
 )
 
@@ -33,8 +33,8 @@ rust_test(
     ),
     deps = [
         "//tools/checkleft/sdk:checkleft_check_sdk",
-        "@@rules_rust++crate+mono_crates__regex-1.12.4//:regex",
-        "@@rules_rust++crate+mono_crates__tempfile-3.27.0//:tempfile",
+        "@mono_crates//:regex-1.12.4",
+        "@mono_crates//:tempfile-3.27.0",
     ] + all_crate_deps(
         normal = True,
         normal_dev = True,
