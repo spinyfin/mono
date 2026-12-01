@@ -1,0 +1,286 @@
+import Darwin
+import Foundation
+
+/// A minimal loopback HTTP/1.1 server for download tests: one request per
+/// connection, and the ability to cut a response off part-way through its body (the
+/// failure a dropped Wi-Fi link produces) after promising the full `Content-Length`.
+final class RangeTestServer: @unchecked Sendable {
+    struct Request: Equatable, Sendable {
+        let path: String
+        /// Lower-cased header names.
+        let headers: [String: String]
+        var range: String? { headers["range"] }
+        var ifRange: String? { headers["if-range"] }
+
+        /// First byte of a `Range: bytes=N-` request.
+        var rangeStart: Int? {
+            guard let range, range.hasPrefix("bytes=") else { return nil }
+            return Int(range.dropFirst("bytes=".count).prefix { $0.isNumber })
+        }
+    }
+
+    struct Response: Sendable {
+        var status = 200
+        var headers: [String: String] = [:]
+        var body = Data()
+        /// Send only this many body bytes, then close the connection.
+        var dropAfter: Int?
+    }
+
+    /// Called once per request with the request's 0-based index.
+    typealias Handler = @Sendable (Request, Int) -> Response
+
+    private let handler: Handler
+    private let listenFD: Int32
+    private let lock = NSLock()
+    private var seen: [Request] = []
+    private var stopped = false
+    let port: UInt16
+
+    var requests: [Request] {
+        lock.lock(); defer { lock.unlock() }
+        return seen
+    }
+
+    func url(path: String = "/boss-v1.0.28/Boss-1.0.28.zip") -> URL {
+        URL(string: "http://127.0.0.1:\(port)\(path)")!
+    }
+
+    init(handler: @escaping Handler) throws {
+        self.handler = handler
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw POSIXError(.EIO) }
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = 0
+        address.sin_addr = in_addr(s_addr: UInt32(INADDR_LOOPBACK).bigEndian)
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, listen(fd, 16) == 0 else {
+            close(fd)
+            throw POSIXError(.EADDRNOTAVAIL)
+        }
+        var assigned = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &assigned) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) }
+        }
+        self.listenFD = fd
+        self.port = UInt16(bigEndian: assigned.sin_port)
+        Thread.detachNewThread { [self] in acceptLoop() }
+    }
+
+    func stop() {
+        lock.lock()
+        let alreadyStopped = stopped
+        stopped = true
+        lock.unlock()
+        guard !alreadyStopped else { return }
+        shutdown(listenFD, SHUT_RDWR)
+        close(listenFD)
+    }
+
+    deinit { stop() }
+
+    // MARK: Serving
+
+    private func acceptLoop() {
+        while true {
+            let client = accept(listenFD, nil, nil)
+            if client < 0 { return }
+            var yes: Int32 = 1
+            setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+            DispatchQueue.global().async { [self] in serve(client) }
+        }
+    }
+
+    private func serve(_ client: Int32) {
+        defer { close(client) }
+        guard let request = readRequest(from: client) else { return }
+        lock.lock()
+        let index = seen.count
+        seen.append(request)
+        lock.unlock()
+
+        let response = handler(request, index)
+        var head = "HTTP/1.1 \(response.status) \(Self.reason(response.status))\r\n"
+        var headers = response.headers
+        if headers["Content-Length"] == nil { headers["Content-Length"] = String(response.body.count) }
+        headers["Connection"] = "close"
+        for (name, value) in headers { head += "\(name): \(value)\r\n" }
+        head += "\r\n"
+        guard send(head.data(using: .utf8)!, to: client) else { return }
+        let sendable = Data(response.dropAfter.map { response.body.prefix($0) } ?? response.body[...])
+        // Paced like a real link rather than one burst: URLSession hands the delegate
+        // what it has read so far, so a drop only loses the bytes still in flight.
+        var offset = 0
+        while offset < sendable.count {
+            let end = min(offset + 8 * 1024, sendable.count)
+            guard send(sendable.subdata(in: offset..<end), to: client) else { return }
+            offset = end
+            usleep(300)
+        }
+        // Hold the connection open briefly before cutting it, so URLSession has time to
+        // hand the delegate everything already on the wire (it can otherwise discard
+        // the unread tail of a body when the connection is reset under it).
+        if response.dropAfter != nil { usleep(250_000) }
+        shutdown(client, SHUT_RDWR)
+    }
+
+    private func readRequest(from client: Int32) -> Request? {
+        var buffer = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        while buffer.range(of: Data("\r\n\r\n".utf8)) == nil {
+            let count = recv(client, &chunk, chunk.count, 0)
+            if count <= 0 { return nil }
+            buffer.append(chunk, count: count)
+            if buffer.count > 64 * 1024 { return nil }
+        }
+        guard let text = String(data: buffer, encoding: .utf8) else { return nil }
+        let lines = text.components(separatedBy: "\r\n")
+        let requestLine = lines[0].split(separator: " ")
+        guard requestLine.count >= 2 else { return nil }
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let name = line[..<colon].lowercased()
+            headers[name] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+        }
+        return Request(path: String(requestLine[1]), headers: headers)
+    }
+
+    private func send(_ data: Data, to client: Int32) -> Bool {
+        var sent = 0
+        return data.withUnsafeBytes { raw -> Bool in
+            while sent < data.count {
+                let written = Darwin.send(client, raw.baseAddress! + sent, data.count - sent, 0)
+                if written <= 0 { return false }
+                sent += written
+            }
+            return true
+        }
+    }
+
+    private static func reason(_ status: Int) -> String {
+        switch status {
+        case 200: return "OK"
+        case 206: return "Partial Content"
+        case 404: return "Not Found"
+        case 416: return "Range Not Satisfiable"
+        case 503: return "Service Unavailable"
+        default: return "Status"
+        }
+    }
+}
+
+/// A fake release host: serves `payload` with a strong `ETag` and byte-range
+/// support, modelled on GitHub's release-asset CDN. Knobs let a test make the host
+/// drop connections, change the artifact, ignore `If-Range` (as the real CDN does),
+/// or corrupt the bytes it sends.
+final class FakeReleaseHost: @unchecked Sendable {
+    private let lock = NSLock()
+    private var currentPayload: Data
+    private var currentETag: String
+    private var currentHonorsIfRange: Bool
+    private var drops: [Int?]
+    private var currentCorruptsFromOffset: Int?
+    private var rangedCorruptsFromOffset: Int?
+    private var notSatisfiableRemaining = 0
+    private var statusOverride: (status: Int, remaining: Int)?
+    private(set) var server: RangeTestServer!
+
+    init(payload: Data, etag: String = "\"v1\"", honorsIfRange: Bool = true, drops: [Int?] = []) throws {
+        currentPayload = payload
+        currentETag = etag
+        currentHonorsIfRange = honorsIfRange
+        self.drops = drops
+        server = try RangeTestServer { [unowned self] request, index in respond(to: request, index: index) }
+    }
+
+    var url: URL { server.url() }
+    var requests: [RangeTestServer.Request] { server.requests }
+
+    /// Serve a different artifact from now on.
+    func publish(payload: Data, etag: String) {
+        lock.lock(); defer { lock.unlock() }
+        currentPayload = payload
+        currentETag = etag
+    }
+
+    /// Per-request body caps by request index (`nil` = serve it all); requests past
+    /// the end of the list are served in full.
+    func setDrops(_ drops: [Int?]) {
+        lock.lock(); defer { lock.unlock() }
+        self.drops = drops
+    }
+
+    /// Cap the body of every request from now on.
+    func setDropsForever(after bytes: Int) {
+        lock.lock(); defer { lock.unlock() }
+        drops = Array(repeating: bytes, count: 1000)
+    }
+
+    /// Overwrite the bytes at and after `offset` in every response with garbage.
+    func corrupt(fromOffset offset: Int?) {
+        lock.lock(); defer { lock.unlock() }
+        currentCorruptsFromOffset = offset
+    }
+
+    /// Answer the next `times` ranged requests with `416`.
+    /// Like `corrupt(fromOffset:)`, but only for ranged (resume) responses.
+    func corruptWhenRanged(fromOffset offset: Int?) {
+        lock.lock(); defer { lock.unlock() }
+        rangedCorruptsFromOffset = offset
+    }
+
+    func rejectNextRangeRequests(times: Int) {
+        lock.lock(); defer { lock.unlock() }
+        notSatisfiableRemaining = times
+    }
+
+    /// Answer the next `times` requests (all of them when `nil`) with a bare `status`.
+    func failRequests(withStatus status: Int, times: Int? = nil) {
+        lock.lock(); defer { lock.unlock() }
+        statusOverride = (status, times ?? Int.max)
+    }
+
+    private func respond(to request: RangeTestServer.Request, index: Int) -> RangeTestServer.Response {
+        lock.lock(); defer { lock.unlock() }
+        if let override = statusOverride, override.remaining > 0 {
+            statusOverride = (override.status, override.remaining - 1)
+            return .init(status: override.status, body: Data("nope".utf8))
+        }
+        var payload = currentPayload
+        let total = payload.count
+        let drop = index < drops.count ? drops[index] : nil
+        let validatorMatches = request.ifRange.map { $0 == currentETag } ?? true
+        let wantsRange = request.rangeStart != nil && (currentHonorsIfRange ? validatorMatches : true)
+
+        if request.rangeStart != nil, notSatisfiableRemaining > 0 {
+            notSatisfiableRemaining -= 1
+            return .init(status: 416, headers: ["Content-Range": "bytes */\(total)"])
+        }
+        var headers = ["ETag": currentETag, "Accept-Ranges": "bytes"]
+        var start = 0
+        var status = 200
+        if wantsRange, let requested = request.rangeStart {
+            guard requested < total else {
+                return .init(status: 416, headers: ["Content-Range": "bytes */\(total)"])
+            }
+            start = requested
+            status = 206
+            headers["Content-Range"] = "bytes \(start)-\(total - 1)/\(total)"
+        }
+        let corruptFromOffset = status == 206 ? (rangedCorruptsFromOffset ?? currentCorruptsFromOffset) : currentCorruptsFromOffset
+        if let corruptFrom = corruptFromOffset {
+            for position in max(corruptFrom, start)..<total { payload[position] = ~payload[position] }
+        }
+        return .init(status: status, headers: headers, body: payload.suffix(from: start), dropAfter: drop)
+    }
+}

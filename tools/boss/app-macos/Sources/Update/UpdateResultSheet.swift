@@ -159,10 +159,9 @@ struct UpdateResultSheet: View {
     @ViewBuilder
     private func downloadProgressBar(for update: AvailableUpdate) -> some View {
         if case .downloading(let v, let progress) = updateModel.downloadState, v == update.version {
-            switch progress {
-            case .determinate(let fraction):
+            if let fraction = progress.fraction {
                 ProgressView(value: fraction)
-            case .indeterminate:
+            } else {
                 ProgressView()
             }
         }
@@ -182,6 +181,8 @@ struct UpdateResultSheet: View {
                 return pct > 0 ? "Downloading Boss \(update.version)… \(pct)%" : "Downloading Boss \(update.version)…"
             case .indeterminate:
                 return "Downloading Boss \(update.version)…"
+            case .retrying:
+                return progress.retryNote
             }
         case .readyToInstall(let v) where v == update.version:
             return "Boss \(update.version) downloaded and verified. Install & Relaunch to apply it now."

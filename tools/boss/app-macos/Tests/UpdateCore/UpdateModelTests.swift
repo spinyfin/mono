@@ -383,7 +383,7 @@ final class UpdateModelTests: XCTestCase {
         let stager = UpdateStager { update, onProgress in
             onProgress(.determinate(0.4))
             await gate.waitForRelease()
-            return update.version
+            return .staged(update.version)
         }
         let model = makeModel(result: .availableMock, stager: stager)
 
@@ -505,7 +505,7 @@ final class UpdateModelTests: XCTestCase {
     func testStagingFailureSetsFailedState() async throws {
         defaults.set("automatic", forKey: "boss.update.mode")
         // A stager that always fails.
-        let model = makeModel(result: .availableMock, stager: UpdateStager { _, _ in nil })
+        let model = makeModel(result: .availableMock, stager: UpdateStager { _, _ in .failed(reason: "stub failure") })
 
         await model.checkNow()
         await model.awaitStagingForTesting()
@@ -514,6 +514,51 @@ final class UpdateModelTests: XCTestCase {
             return XCTFail("expected .failed, got \(model.downloadState)")
         }
         XCTAssertEqual(version, Self.mockVersion)
+    }
+
+    func testStagingFailureReasonReachesTheUI() async throws {
+        defaults.set("automatic", forKey: "boss.update.mode")
+        let reason = "download failed: the connection kept dropping. 63% is saved and will resume the next time you check for updates"
+        let model = makeModel(result: .availableMock, stager: UpdateStager { _, _ in .failed(reason: reason) })
+
+        await model.checkNow()
+        await model.awaitStagingForTesting()
+
+        XCTAssertEqual(
+            model.downloadState,
+            .failed(
+                version: Self.mockVersion,
+                reason: "the connection kept dropping. 63% is saved and will resume the next time you check for updates"),
+            "the UI prefixes \"Download failed:\" itself, so the reason must not repeat it")
+    }
+
+    func testRetryingProgressPlumbsIntoDownloadState() async throws {
+        defaults.set("automatic", forKey: "boss.update.mode")
+        let gate = ProgressGate()
+        let stager = UpdateStager { update, onProgress in
+            onProgress(.retrying(fraction: 0.63, attempt: 2, maxAttempts: 6))
+            await gate.waitForRelease()
+            return .staged(update.version)
+        }
+        let model = makeModel(result: .availableMock, stager: stager)
+
+        await model.checkNow()
+
+        var sawRetry = false
+        for _ in 0..<50 {
+            if case .downloading(_, .retrying(let fraction, let attempt, _)) = model.downloadState,
+               fraction == 0.63, attempt == 2
+            {
+                sawRetry = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(sawRetry, "expected the retrying sample to reach downloadState, got \(model.downloadState)")
+
+        await gate.release()
+        await model.awaitStagingForTesting()
+        XCTAssertEqual(model.downloadState, .readyToInstall(version: Self.mockVersion))
     }
 
     func testReStagingSameReadyVersionIsIdempotent() async throws {
@@ -617,10 +662,10 @@ final class UpdateModelTests: XCTestCase {
                     waited += 1
                 }
                 await recorder.markV1Observed(cancelled: Task.isCancelled)
-                return nil
+                return .failed(reason: "cancelled")
             }
             await recorder.markV2Staged()
-            return update.version
+            return .staged(update.version)
         }
 
         let model = UpdateModel(checker: checker, defaults: defaults, jitterRange: 0...0, stager: stager)
@@ -830,7 +875,7 @@ actor StagedRecorder {
             await self.record()
             // Echo the requested version so the model's `.readyToInstall` carries the
             // value the checker produced (rather than a hardcoded constant).
-            return returns == nil ? nil : update.version
+            return returns == nil ? .failed(reason: "stub failure") : .staged(update.version)
         }
     }
 }

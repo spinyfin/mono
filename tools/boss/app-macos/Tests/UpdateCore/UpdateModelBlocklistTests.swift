@@ -292,7 +292,7 @@ private actor StageCounter {
     nonisolated func stager() -> UpdateStager {
         UpdateStager { [self] update, _ in
             await self.increment()
-            return update.version
+            return .staged(update.version)
         }
     }
 }

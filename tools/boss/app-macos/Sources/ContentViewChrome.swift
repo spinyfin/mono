@@ -755,10 +755,9 @@ private struct UpdateBadgePopover: View {
     private var downloadProgressBar: some View {
         if case .downloading(let v, let progress) = updateModel.downloadState, v == update.version {
             Group {
-                switch progress {
-                case .determinate(let fraction):
+                if let fraction = progress.fraction {
                     ProgressView(value: fraction)
-                case .indeterminate:
+                } else {
                     ProgressView()
                 }
             }
@@ -779,6 +778,8 @@ private struct UpdateBadgePopover: View {
                 return pct > 0 ? "Downloading… \(pct)%" : "Downloading…"
             case .indeterminate:
                 return "Downloading…"
+            case .retrying:
+                return progress.retryNote
             }
         case .readyToInstall(let v) where v == update.version:
             return "Downloaded and verified. Install & Relaunch to apply."

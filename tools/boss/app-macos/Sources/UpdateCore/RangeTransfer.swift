@@ -1,0 +1,220 @@
+import Foundation
+
+/// How one HTTP attempt ended.
+struct RangeAttemptReport: Sendable {
+    /// What the attempt did to the part file.
+    enum Mode: Sendable {
+        /// Failed before a usable response; the file is untouched.
+        case none
+        /// Appended after the bytes already on disk (a `206`).
+        case append
+        /// Truncated and rewrote from the start (a `200`).
+        case fromStart
+    }
+
+    enum End: Sendable {
+        /// The response body ended normally. The file may still be short.
+        case streamEnded
+        /// The server contradicted the partial; discard it and ask again from zero.
+        case restartFromZero(String)
+        case failed(any Error)
+    }
+
+    var end: End
+    var mode: Mode
+    /// Bytes written to the part file by this attempt.
+    var bytesReceived: Int
+}
+
+/// One `URLSession` request for an asset (the whole file, or `Range: bytes=N-`),
+/// streamed straight into the part file so every received byte survives a drop.
+enum RangeTransfer {
+    static func attempt(
+        url: URL,
+        partFile: URL,
+        offset: Int,
+        expectedSize: Int,
+        etag: String?,
+        lastModified: String?,
+        stallTimeout: TimeInterval,
+        onValidators: @escaping @Sendable (_ etag: String?, _ lastModified: String?) -> Void,
+        onBytes: @escaping @Sendable (_ totalBytesOnDisk: Int) -> Void
+    ) async -> RangeAttemptReport {
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        // Byte ranges address the stored representation; a content-encoded transfer
+        // would make offsets meaningless.
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if offset > 0 {
+            request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
+            if let validator = RangeResponseRules.ifRangeValidator(etag: etag, lastModified: lastModified) {
+                request.setValue(validator, forHTTPHeaderField: "If-Range")
+            }
+        }
+
+        let delegate = RangeAttemptDelegate(
+            partFile: partFile, offset: offset, expectedSize: expectedSize,
+            etag: etag, lastModified: lastModified,
+            onValidators: onValidators, onBytes: onBytes)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = stallTimeout
+        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+        let task = session.dataTask(with: request)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                delegate.start(task: task, session: session, continuation: continuation)
+            }
+        } onCancel: {
+            task.cancel()
+        }
+    }
+}
+
+private final class RangeAttemptDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let partFile: URL
+    private let offset: Int
+    private let expectedSize: Int
+    private let storedETag: String?
+    private let storedLastModified: String?
+    private let onValidators: @Sendable (String?, String?) -> Void
+    private let onBytes: @Sendable (Int) -> Void
+
+    private let lock = NSLock()
+    private var handle: FileHandle?
+    private var mode = RangeAttemptReport.Mode.none
+    private var decidedEnd: RangeAttemptReport.End?
+    private var received = 0
+    private var base = 0
+    private var continuation: CheckedContinuation<RangeAttemptReport, Never>?
+    private var session: URLSession?
+
+    init(
+        partFile: URL, offset: Int, expectedSize: Int, etag: String?, lastModified: String?,
+        onValidators: @escaping @Sendable (String?, String?) -> Void,
+        onBytes: @escaping @Sendable (Int) -> Void
+    ) {
+        self.partFile = partFile
+        self.offset = offset
+        self.expectedSize = expectedSize
+        self.storedETag = etag
+        self.storedLastModified = lastModified
+        self.onValidators = onValidators
+        self.onBytes = onBytes
+    }
+
+    func start(
+        task: URLSessionDataTask, session: URLSession,
+        continuation: CheckedContinuation<RangeAttemptReport, Never>
+    ) {
+        lock.lock()
+        self.continuation = continuation
+        self.session = session
+        lock.unlock()
+        task.resume()
+    }
+
+    // MARK: URLSessionDataDelegate
+
+    func urlSession(
+        _ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let http = response as? HTTPURLResponse else {
+            decide(.failed(URLError(.badServerResponse)))
+            completionHandler(.cancel)
+            return
+        }
+        let info = RangeResponseInfo(
+            status: http.statusCode,
+            contentRange: http.value(forHTTPHeaderField: "Content-Range"),
+            etag: http.value(forHTTPHeaderField: "ETag"),
+            lastModified: http.value(forHTTPHeaderField: "Last-Modified"))
+        let decision = RangeResponseRules.decide(
+            info, offset: offset, expectedSize: expectedSize,
+            storedETag: storedETag, storedLastModified: storedLastModified)
+        do {
+            switch decision {
+            case .append:
+                try open(truncatingTo: offset)
+                setMode(.append, base: offset)
+            case .writeFromStart:
+                try open(truncatingTo: 0)
+                setMode(.fromStart, base: 0)
+                onValidators(info.etag, info.lastModified)
+            case .restartFromZero(let reason):
+                decide(.restartFromZero(reason))
+                completionHandler(.cancel)
+                return
+            case .retryable(let status), .fatal(let status):
+                decide(.failed(AssetDownloadError.httpStatus(status)))
+                completionHandler(.cancel)
+                return
+            }
+        } catch {
+            decide(.failed(AssetDownloadError.storage(error.localizedDescription)))
+            completionHandler(.cancel)
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        guard decidedEnd == nil, let handle else {
+            lock.unlock()
+            return
+        }
+        do {
+            try handle.write(contentsOf: data)
+            received += data.count
+            let total = base + received
+            lock.unlock()
+            onBytes(total)
+        } catch {
+            decidedEnd = .failed(AssetDownloadError.storage(error.localizedDescription))
+            lock.unlock()
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        lock.lock()
+        try? handle?.close()
+        handle = nil
+        let end = decidedEnd ?? (error.map { .failed($0) } ?? .streamEnded)
+        let report = RangeAttemptReport(end: end, mode: mode, bytesReceived: received)
+        let pending = continuation
+        continuation = nil
+        let toInvalidate = self.session
+        self.session = nil
+        lock.unlock()
+        toInvalidate?.finishTasksAndInvalidate()
+        pending?.resume(returning: report)
+    }
+
+    // MARK: Helpers
+
+    private func decide(_ end: RangeAttemptReport.End) {
+        lock.lock()
+        if decidedEnd == nil { decidedEnd = end }
+        lock.unlock()
+    }
+
+    private func setMode(_ mode: RangeAttemptReport.Mode, base: Int) {
+        lock.lock()
+        self.mode = mode
+        self.base = base
+        lock.unlock()
+    }
+
+    /// Open the part file for writing, positioned at `length` with anything after it
+    /// cut off (the file is the source of truth for how many bytes we hold).
+    private func open(truncatingTo length: Int) throws {
+        let handle = try FileHandle(forWritingTo: partFile)
+        try handle.truncate(atOffset: UInt64(length))
+        try handle.seek(toOffset: UInt64(length))
+        lock.lock()
+        self.handle = handle
+        lock.unlock()
+    }
+}
