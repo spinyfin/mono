@@ -22,6 +22,7 @@ use boss_protocol::{
 
 mod bounded_command;
 pub mod discovery;
+pub mod experiment_guards;
 pub mod git_store_guard;
 pub mod hook_settings;
 pub mod initial_prompt;
@@ -1972,6 +1973,10 @@ pub struct LaunchOptions {
     /// the rules preamble as the poll yield, so the agent is asked for a
     /// yield the setting actually allows.
     pub codex_background_terminal_timeout_ms: Option<u64>,
+    /// Lower the per-read output cap (see [`experiment_guards`]); the engine arms the ranged-read gate.
+    pub ranged_reads: bool,
+    /// The engine arms the CI-watch gate (see [`experiment_guards`]).
+    pub ci_watch_guard: bool,
 }
 
 /// Driver-neutral inputs for the [`Capability::Spawn`] capability. Every

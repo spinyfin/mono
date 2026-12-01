@@ -19,7 +19,7 @@ use boss_protocol::{ExecutionKind, ReviewBatchMemberRole, WorkItemBinding};
 use super::experiment_arms::resolve_launch_experiment_arms;
 use super::prompt::structured_output_env_vars;
 use super::spawn_confirmation::PromptSubmitPolicy;
-use super::work_item::{work_item_id, work_item_name, work_item_task_kind};
+use super::work_item::{work_item_created_via, work_item_id, work_item_name, work_item_task_kind};
 use super::worker_spawn::{ComposedWorkerSpawn, WorkerSpawnOpts};
 use sol_spawn::prepare_worker_spawn;
 
@@ -408,15 +408,48 @@ fn worker_launch_options(
             && standard_worker
             && arms.is_treated(crate::feature_flags::BLOCKING_WAITS_EXPERIMENT))
         .then_some(crate::driver::CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS),
+        ..crate::driver::LaunchOptions::default()
     }
+}
+
+/// Whether `execution_kind` / `created_via` run the CI-remediation brief: a
+/// `ci_remediation` execution, or a revision created from a CI-fix attempt
+/// (`created_via = "ci-fix:<id>"`). That brief tells the worker to wait on CI
+/// with `gh pr checks --watch`, so the CI-watch guard must stay out of its way.
+fn runs_ci_remediation_brief(execution_kind: &ExecutionKind, created_via: Option<&str>) -> bool {
+    *execution_kind == ExecutionKind::CiRemediation
+        || (*execution_kind == ExecutionKind::RevisionImplementation
+            && created_via.is_some_and(|via| via.starts_with("ci-fix:")))
+}
+
+/// The tool-guard experiments, layered onto `options`. Only a treated Claude
+/// Standard worker is armed: reviewers, triage and the other worker kinds are
+/// never treated, and a CI-remediation brief is exempt from the CI-watch guard
+/// (see [`runs_ci_remediation_brief`]). Other drivers have no PreToolUse
+/// settings file to arm and stay on today's launch.
+fn with_tool_guard_experiments(
+    mut options: crate::driver::LaunchOptions,
+    driver: &str,
+    arms: &crate::feature_flags::ExperimentArmSet,
+    is_standard_worker: bool,
+    ci_remediation_brief: bool,
+) -> crate::driver::LaunchOptions {
+    let armed = driver == "claude" && is_standard_worker;
+    options.ranged_reads = armed && arms.is_treated(crate::feature_flags::RANGED_READS_EXPERIMENT);
+    options.ci_watch_guard =
+        armed && !ci_remediation_brief && arms.is_treated(crate::feature_flags::CI_WATCH_GUARD_EXPERIMENT);
+    options
 }
 
 #[cfg(test)]
 mod launch_options_tests {
-    use super::worker_launch_options;
+    use super::{runs_ci_remediation_brief, with_tool_guard_experiments, worker_launch_options};
+    use crate::driver::LaunchOptions;
     use crate::feature_flags::{
-        BLOCKING_WAITS_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ExperimentArm, ExperimentArmSet,
+        BLOCKING_WAITS_EXPERIMENT, CI_WATCH_GUARD_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ExperimentArm,
+        ExperimentArmSet, RANGED_READS_EXPERIMENT,
     };
+    use boss_protocol::ExecutionKind;
 
     fn arms_for(key: &str, arm: ExperimentArm) -> ExperimentArmSet {
         let mut set = ExperimentArmSet::new();
@@ -500,6 +533,89 @@ mod launch_options_tests {
             Default::default()
         );
     }
+
+    #[test]
+    fn tool_guard_experiments_arm_only_a_treated_claude_standard_worker() {
+        let treated_both = || {
+            let mut set = ExperimentArmSet::new();
+            set.insert(RANGED_READS_EXPERIMENT, ExperimentArm::Treatment);
+            set.insert(CI_WATCH_GUARD_EXPERIMENT, ExperimentArm::Treatment);
+            set
+        };
+        let armed = with_tool_guard_experiments(LaunchOptions::default(), "claude", &treated_both(), true, false);
+        assert!(armed.ranged_reads && armed.ci_watch_guard);
+
+        // Not a Standard worker (reviewer, triage, ...): never treated.
+        let reviewer = with_tool_guard_experiments(LaunchOptions::default(), "claude", &treated_both(), false, false);
+        assert!(!reviewer.ranged_reads && !reviewer.ci_watch_guard);
+
+        // Other drivers have no settings-file PreToolUse to arm.
+        for driver in ["grok", "codex", "agy"] {
+            let other = with_tool_guard_experiments(LaunchOptions::default(), driver, &treated_both(), true, false);
+            assert!(!other.ranged_reads && !other.ci_watch_guard, "{driver}");
+        }
+
+        // Control, stopped and unrecorded arms stay on today's launch.
+        for arm in [ExperimentArm::Control, ExperimentArm::Stopped] {
+            let mut set = ExperimentArmSet::new();
+            set.insert(RANGED_READS_EXPERIMENT, arm);
+            set.insert(CI_WATCH_GUARD_EXPERIMENT, arm);
+            let options = with_tool_guard_experiments(LaunchOptions::default(), "claude", &set, true, false);
+            assert!(!options.ranged_reads && !options.ci_watch_guard, "{arm:?}");
+        }
+        let none = with_tool_guard_experiments(
+            LaunchOptions::default(),
+            "claude",
+            &ExperimentArmSet::new(),
+            true,
+            false,
+        );
+        assert!(!none.ranged_reads && !none.ci_watch_guard);
+    }
+
+    #[test]
+    fn each_tool_guard_experiment_is_armed_by_its_own_arm_only() {
+        let mut only_reads = ExperimentArmSet::new();
+        only_reads.insert(RANGED_READS_EXPERIMENT, ExperimentArm::Treatment);
+        let options = with_tool_guard_experiments(LaunchOptions::default(), "claude", &only_reads, true, false);
+        assert!(options.ranged_reads && !options.ci_watch_guard);
+
+        let mut only_ci = ExperimentArmSet::new();
+        only_ci.insert(CI_WATCH_GUARD_EXPERIMENT, ExperimentArm::Treatment);
+        let options = with_tool_guard_experiments(LaunchOptions::default(), "claude", &only_ci, true, false);
+        assert!(!options.ranged_reads && options.ci_watch_guard);
+    }
+
+    #[test]
+    fn ci_remediation_brief_is_exempt_from_the_ci_watch_guard_only() {
+        let mut both = ExperimentArmSet::new();
+        both.insert(RANGED_READS_EXPERIMENT, ExperimentArm::Treatment);
+        both.insert(CI_WATCH_GUARD_EXPERIMENT, ExperimentArm::Treatment);
+        let options = with_tool_guard_experiments(LaunchOptions::default(), "claude", &both, true, true);
+        assert!(!options.ci_watch_guard, "the CI brief instructs `gh pr checks --watch`");
+        assert!(options.ranged_reads, "the read gate has no quarrel with the CI brief");
+    }
+
+    #[test]
+    fn ci_remediation_brief_is_a_ci_remediation_execution_or_a_ci_fix_revision() {
+        assert!(runs_ci_remediation_brief(&ExecutionKind::CiRemediation, None));
+        assert!(runs_ci_remediation_brief(
+            &ExecutionKind::RevisionImplementation,
+            Some("ci-fix:crm_123")
+        ));
+        assert!(!runs_ci_remediation_brief(
+            &ExecutionKind::RevisionImplementation,
+            Some("merge-conflict:head")
+        ));
+        assert!(!runs_ci_remediation_brief(&ExecutionKind::RevisionImplementation, None));
+        // A non-revision never runs the fragment, whatever its provenance says.
+        assert!(!runs_ci_remediation_brief(
+            &ExecutionKind::TaskImplementation,
+            Some("ci-fix:crm_123")
+        ));
+        assert!(!runs_ci_remediation_brief(&ExecutionKind::ChoreImplementation, None));
+    }
+
 }
 
 /// `ExecutionRunner` that writes per-lease configuration, starts a detached
@@ -1328,10 +1444,16 @@ impl ExecutionRunner for PaneSpawnRunner {
             })?;
         pre_pane.permission_config = permission_config_began.elapsed();
 
-        let launch_options = worker_launch_options(
+        let launch_options = with_tool_guard_experiments(
+            worker_launch_options(
+                &spawn_config.driver,
+                matches!(worker_kind, crate::worker_setup::WorkerKind::Standard),
+                &experiment_arms,
+            ),
             &spawn_config.driver,
-            matches!(worker_kind, crate::worker_setup::WorkerKind::Standard),
             &experiment_arms,
+            matches!(worker_kind, crate::worker_setup::WorkerKind::Standard),
+            runs_ci_remediation_brief(&execution.kind, work_item_created_via(work_item)),
         );
         let mut spawn_plan = driver.spawn_invocation_with_options(
             crate::driver::SpawnRequest {

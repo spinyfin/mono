@@ -142,6 +142,22 @@ pub const TERSE_WORKER_OUTPUT_EXPERIMENT: &str = "terse_worker_output";
 /// Splits [`TERSE_WORKER_OUTPUT_EXPERIMENT`] between half of families and all.
 pub const TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG: &str = "terse_worker_output_ab_split";
 
+/// Key of the ranged-reads experiment: refuse a whole-file `Read` of a file
+/// over 350 lines for treated Claude Standard workers, and lower the read
+/// output cap. No lane; it may overlap any other experiment.
+pub const RANGED_READS_EXPERIMENT: &str = "ranged_reads";
+
+/// Splits [`RANGED_READS_EXPERIMENT`] between half of families and all.
+pub const RANGED_READS_AB_SPLIT_FLAG: &str = "ranged_reads_ab_split";
+
+/// Key of the CI-watch guard experiment: refuse `gh pr checks --watch` and
+/// `gh run watch` for treated Claude Standard workers, because the engine
+/// watches CI. No lane; it may overlap any other experiment.
+pub const CI_WATCH_GUARD_EXPERIMENT: &str = "ci_watch_guard";
+
+/// Splits [`CI_WATCH_GUARD_EXPERIMENT`] between half of families and all.
+pub const CI_WATCH_GUARD_AB_SPLIT_FLAG: &str = "ci_watch_guard_ab_split";
+
 /// A surface on which at most one experiment may be assigned at a time.
 ///
 /// Two experiments that rewrite the same instructions, or reshape the same
@@ -296,7 +312,21 @@ central_experiments! {
         splits: true,
         primary_stage: "filed_work",
     }),
-}
+    (140, ExperimentSpec {
+        key: RANGED_READS_EXPERIMENT,
+        lane: None,
+        requires: &[],
+        splits: true,
+        primary_stage: "filed_work",
+    }),
+    (150, ExperimentSpec {
+        key: CI_WATCH_GUARD_EXPERIMENT,
+        lane: None,
+        requires: &[],
+        splits: true,
+        primary_stage: "filed_work",
+    }),
+];
 
 /// Why a retired experiment is no longer in [`EXPERIMENTS`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,6 +373,7 @@ pub fn retired_experiment(key: &str) -> Option<&'static RetiredExperiment> {
 pub fn is_retired_experiment(key: &str) -> bool {
     retired_experiment(key).is_some()
 }
+
 
 /// What the flags say an experiment is doing right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
