@@ -345,6 +345,7 @@ async fn owner_archive_choices_archive_once_for_any_label_without_a_new_worker_o
             assert_eq!(task.status, boss_protocol::TaskStatus::Archived, "{choice}");
             assert_eq!(task.last_status_actor, "human");
             assert_eq!(task.archived_by.as_deref(), Some("manual_status_change"));
+            assert_eq!(task.archived_reason.as_deref(), Some(choice));
             assert!(task.operator_question.is_none());
             assert_eq!(state.work_db.list_executions(Some(&task_id)).unwrap().len(), 1);
             assert!(
@@ -692,6 +693,7 @@ async fn progression_archive_option_with_freeform_label_archives_unbound_chore_a
     assert_eq!(task.status, boss_protocol::TaskStatus::Archived);
     assert_eq!(task.last_status_actor, "human");
     assert_eq!(task.archived_by.as_deref(), Some("manual_status_change"));
+    assert_eq!(task.archived_reason.as_deref(), Some("Chore is obsolete, archive it"));
     assert!(task.operator_question.is_none());
 
     // Let the spawned force_release task complete (which runs subprocess-backed
@@ -822,6 +824,7 @@ async fn unparkable_worker_question_attention_archives_on_owner_action_and_not_f
             assert_eq!(task.status, boss_protocol::TaskStatus::Archived);
             assert_eq!(task.last_status_actor, "human");
             assert_eq!(task.archived_by.as_deref(), Some("manual_status_change"));
+            assert_eq!(task.archived_reason.as_deref(), Some("Chore is obsolete, archive it"));
             assert_eq!(all_tasks.len(), 1, "owner archive must not spawn a follow-up chore");
         } else {
             assert_eq!(task.status, boss_protocol::TaskStatus::InReview);

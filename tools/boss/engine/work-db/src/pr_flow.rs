@@ -2715,7 +2715,7 @@ impl WorkDb {
                 )?;
                 archive_reason = effect
                     .archive
-                    .then_some("progression could not unstick it; the owner chose to archive it");
+                    .then(|| "progression could not unstick it; the owner chose to archive it".to_owned());
             }
             (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
                 if mismatch_attempt.is_some() =>
@@ -2783,10 +2783,10 @@ impl WorkDb {
                 minted_execution = restart.minted;
                 dispatch_work_item_id = restart.dispatch_work_item_id;
             }
-            (OperatorAnswer::MultipleChoice { .. }, OperatorAnswerType::MultipleChoice { .. })
+            (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
                 if disposition == Some(boss_protocol::ChoiceDisposition::Archive) =>
             {
-                archive_reason = Some("the owner chose to archive this item in an operator question");
+                archive_reason = Some(value);
             }
             (OperatorAnswer::PerItemChoice { choices }, OperatorAnswerType::PerItemChoice { .. })
                 if crate::review_scope_gate::is_scope_gate_item(&task) =>
@@ -2804,7 +2804,7 @@ impl WorkDb {
                     &now,
                     answered_at,
                 )?;
-                archive_reason = Some("review scope-gate decision recorded");
+                archive_reason = Some("review scope-gate decision recorded".to_owned());
             }
             (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
                 if disposition == Some(boss_protocol::ChoiceDisposition::Park) =>

@@ -166,3 +166,52 @@ fn migration_keeps_structured_options_it_did_not_write() {
     let stored = &db.list_operator_questions(&chore).unwrap()[0];
     assert_eq!(stored.question.answer_type, question.answer_type);
 }
+
+#[test]
+fn owner_choice_executes_only_its_disposition_and_records_the_answer() {
+    for (label, disposition) in [
+        ("Chore is obsolete, archive it", ChoiceDisposition::Archive),
+        ("Wait until next week", ChoiceDisposition::Park),
+        ("Keep working", ChoiceDisposition::Resume),
+    ] {
+        let db = open();
+        let (_, chore, execution) = make_waiting_human_chore(&db, label);
+        let question = card(vec![
+            OperatorChoiceOption::archive("Chore is obsolete, archive it"),
+            OperatorChoiceOption::park("Wait until next week"),
+            OperatorChoiceOption::resume("Keep working"),
+        ]);
+        crate::pr_flow::insert_question(&db.connect().unwrap(), &execution, "proposal", &question).unwrap();
+        db.record_worker_awaiting_operator_answer(&execution, "blocked", &question)
+            .unwrap();
+        let question_id = db.list_operator_questions(&chore).unwrap()[0].question.id.clone();
+        let answer = OperatorAnswer::MultipleChoice { value: label.into() };
+
+        let outcome = db.answer_operator_question(&question_id, answer.clone()).unwrap();
+
+        let task = task_row(&db, &chore);
+        assert_eq!(
+            task.status == TaskStatus::Archived,
+            disposition == ChoiceDisposition::Archive
+        );
+        assert_eq!(db.is_parked(&chore).unwrap(), disposition == ChoiceDisposition::Park);
+        assert_eq!(task.last_status_actor, LAST_STATUS_ACTOR_HUMAN);
+        assert!(task.operator_question.is_none());
+        let history = db.list_operator_questions(&chore).unwrap();
+        assert_eq!(history[0].status, OperatorQuestionStatus::Answered);
+        assert_eq!(history[0].answer, Some(answer.clone()));
+        assert_eq!(history[0].answered_by.as_deref(), Some(LAST_STATUS_ACTOR_HUMAN));
+        if disposition == ChoiceDisposition::Archive {
+            assert_eq!(task.archived_reason.as_deref(), Some(label));
+            assert!(!outcome.minted_execution);
+            assert_eq!(db.list_executions(Some(&chore)).unwrap().len(), 1);
+        } else {
+            assert!(task.archived_reason.is_none());
+            assert!(task.description.contains(label));
+        }
+        // Delivery retries must neither reopen the card nor repeat its effect.
+        db.answer_operator_question(&question_id, answer).unwrap();
+        assert_eq!(task_row(&db, &chore).status, task.status);
+        assert_eq!(db.is_parked(&chore).unwrap(), disposition == ChoiceDisposition::Park);
+    }
+}
