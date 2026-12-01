@@ -21,8 +21,26 @@ use boss_protocol::{
     FrontendEvent, FrontendEventEnvelope, FrontendRequest, FrontendRequestEnvelope, ProposalKind, ProposalState,
     ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchStatus, ReviewDrivers, WorkerProposal,
 };
+use boss_tmux::{CommandOutput, CommandRunner, Tmux};
+use std::ffi::OsString;
 use std::path::Path;
 use std::time::{Duration, Instant};
+
+/// Fake tmux runner for the isolated engine: every command reports "no tmux
+/// server", so the engine can never reach a real tmux socket from this test.
+struct NoTmuxRunner;
+
+#[async_trait::async_trait]
+impl CommandRunner for NoTmuxRunner {
+    async fn run(&self, _program: &Path, _args: &[OsString], _cwd: Option<&Path>) -> std::io::Result<CommandOutput> {
+        Ok(CommandOutput {
+            success: false,
+            code: Some(1),
+            stdout: String::new(),
+            stderr: "no server running (test fake)".to_owned(),
+        })
+    }
+}
 
 fn finding(title: &str) -> Value {
     json!({
@@ -249,34 +267,6 @@ async fn submit_over_socket(
     }
 }
 
-fn load_supervisor_reports(
-    work_db: &boss_work_db::WorkDb,
-    cycle_root_id: &str,
-    batch_id: &str,
-) -> Vec<boss_engine_runtime::pr_review::SupervisorReportInput> {
-    let members = work_db.review_batch_members(batch_id).unwrap();
-    let proposals = work_db
-        .list_worker_proposals_for_work_item(
-            cycle_root_id,
-            Some(ProposalKind::ReviewReport),
-            Some(ProposalState::Applied),
-        )
-        .unwrap();
-    members
-        .iter()
-        .filter_map(|member| {
-            let role = boss_engine_runtime::pr_review::SupervisorSourceRole::from_member_role(member.role)?;
-            let proposal_id = member.report_proposal_id.as_deref()?;
-            let proposal = proposals.iter().find(|p| p.id == proposal_id)?;
-            let payload: boss_protocol::ReviewReportProposalPayload =
-                serde_json::from_str(&proposal.payload_json).unwrap();
-            let report: boss_engine_runtime::pr_review::ReviewerReport =
-                serde_json::from_value(payload.report).unwrap();
-            Some(boss_engine_runtime::pr_review::SupervisorReportInput { role, report })
-        })
-        .collect()
-}
-
 fn extract_agy_finding_id_from_supervisor_prompt(prompt: &str) -> String {
     let agy_section = prompt
         .split("### agy reviewer")
@@ -331,6 +321,12 @@ async fn isolated_engine_agy_review_flow_renders_supervisor_input_and_applies_ve
     let socket_for_serve = socket_path.clone();
     let events_for_serve = events_path.clone();
     let registry_for_serve = worker_registry.clone();
+    let fake_tmux = Tmux::with_runner_and_socket(
+        std::path::PathBuf::from("/nonexistent/tmux"),
+        Arc::new(NoTmuxRunner),
+        dir.path().join("tmux.sock"),
+    )
+    .unwrap();
     let server_task = tokio::spawn(async move {
         serve_with_overrides(
             cfg,
@@ -341,6 +337,7 @@ async fn isolated_engine_agy_review_flow_renders_supervisor_input_and_applies_ve
             None,
             ServeOverrides {
                 worker_registry: Some(registry_for_serve),
+                tmux: Some(fake_tmux),
                 ..Default::default()
             },
         )
@@ -405,7 +402,7 @@ async fn isolated_engine_agy_review_flow_renders_supervisor_input_and_applies_ve
     let agy_member = members
         .iter()
         .find(|member| member.role == ReviewBatchMemberRole::AgyReviewer)
-        .expect("the configured pair must mint an agy leaf");
+        .unwrap_or_else(|| panic!("the configured pair must mint an agy leaf: {members:?}"));
     assert_eq!(agy_member.requested_driver, "agy");
     assert_eq!(agy_member.resolved_model, "gemini-4-neon");
     assert_eq!(agy_member.provider_effort, "medium");
@@ -432,6 +429,22 @@ async fn isolated_engine_agy_review_flow_renders_supervisor_input_and_applies_ve
         boss_engine_completion::driver_transcript::resolve_execution_driver_slug(&work_db, &agy_execution).as_deref(),
         Some("agy"),
     );
+
+    // Hold every pool (reviews included) so the engine's own coordinator never
+    // claims or launches the review executions this test drives by hand.
+    if let FrontendEvent::Error { message, .. } = rpc_over_socket(
+        &socket_path,
+        "pause-dispatch",
+        FrontendRequest::SetDispatchPaused {
+            paused: true,
+            reason: Some("isolated agy review test drives executions itself".to_owned()),
+            scope: Some(boss_protocol::DispatchPauseScope::AllSpawns),
+        },
+    )
+    .await
+    {
+        panic!("pausing dispatch failed: {message}");
+    }
 
     // Fixture agy worker submits a non-empty review report over the real socket.
     let agy_report = submit_over_socket(
@@ -463,13 +476,6 @@ async fn isolated_engine_agy_review_flow_renders_supervisor_input_and_applies_ve
 
     // Render the real supervisor consolidation prompt from the persisted DB
     // reports and verify the agy finding appears with its engine-assigned id.
-    let reports = load_supervisor_reports(&work_db, &root.id, &batch.id);
-    let configured_roles = work_db
-        .review_batch_members(&batch.id)
-        .unwrap()
-        .iter()
-        .filter_map(|m| boss_engine_runtime::pr_review::SupervisorSourceRole::from_member_role(m.role))
-        .collect::<Vec<_>>();
     let brief = boss_engine_runtime::pr_review::ReviewBriefPacket::builder()
         .task_name("Isolated agy review target")
         .work_item_brief("Verify agy leaf output flows into supervisor consolidation.")
@@ -481,13 +487,9 @@ async fn isolated_engine_agy_review_flow_renders_supervisor_input_and_applies_ve
         .phase(ReviewBatchPhase::PreMerge)
         .body_path(dir.path().join("verdict.json").to_str().unwrap())
         .build();
-    let supervisor_prompt = boss_engine_runtime::pr_review::render_supervisor_initial_prompt(
-        &brief,
-        &destination,
-        &reports,
-        &configured_roles,
-        "example/repo",
-    );
+    let supervisor_prompt =
+        boss_execution_runner::render_batch_supervisor_prompt(&work_db, &root.id, &brief, &destination, "example/repo")
+            .unwrap();
     assert!(supervisor_prompt.contains("### agy reviewer"), "{supervisor_prompt}");
     assert!(supervisor_prompt.contains("agy-found defect"), "{supervisor_prompt}");
     let extracted_agy_id = extract_agy_finding_id_from_supervisor_prompt(&supervisor_prompt);
@@ -550,5 +552,20 @@ async fn isolated_engine_agy_review_flow_renders_supervisor_input_and_applies_ve
             .filter(|member| member.role.leaf_driver_slug().is_some())
             .all(|member| member.status == ReviewBatchMemberStatus::Reported)
     );
+    // The engine must not have launched or failed any of these executions on
+    // its own: each is either still Running (as this test left it) or
+    // Completed by an accepted report, never Claimed, Failed or Orphaned.
+    for member in &members {
+        if let Some(execution_id) = member.execution_id.as_deref() {
+            let status = work_db.get_execution(execution_id).unwrap().status;
+            assert!(
+                matches!(
+                    status,
+                    boss_protocol::ExecutionStatus::Running | boss_protocol::ExecutionStatus::Completed
+                ),
+                "engine moved {execution_id} to {status:?} on its own",
+            );
+        }
+    }
     server_task.abort();
 }
