@@ -85,11 +85,10 @@ enum DownloadOutcome: Equatable, Sendable {
 /// appears in ``UpdateDownloadState/downloading(version:progress:)``, which the
 /// app layer switches on directly.
 public enum DownloadProgress: Equatable, Sendable {
-    /// Fractional progress in `0...1`, known because the server reported a
-    /// `Content-Length` for the response.
+    /// Fractional progress in `0...1` against the asset size reported by the release API.
     case determinate(Double)
-    /// The server did not report a content length, so fractional progress can't
-    /// be computed; the UI should fall back to an indeterminate spinner.
+    /// The expected asset size is unknown (zero or negative), so the UI
+    /// should fall back to an indeterminate spinner.
     case indeterminate
     /// The connection failed and the download is waiting to retry, resuming from
     /// the bytes already received. `fraction` (`0...1`) is what is already saved;
@@ -396,7 +395,8 @@ actor UpdateDownloader {
     ) async -> DownloadOutcome {
         var trace = DownloadTrace()
         let outcome = await runPipeline(update, etag: etag, onProgress: onProgress, trace: &trace)
-        guard case .failed(let reason) = outcome, trace.resumedFileFailedVerification else { return outcome }
+        guard case .failed(let reason) = outcome, trace.resumedFileFailedVerification,
+              !Task.isCancelled else { return outcome }
 
         downloaderLog.warning(
             "update download: resumed file failed verification (\(reason, privacy: .public)) — restarting from zero")

@@ -232,13 +232,13 @@ final class FakeReleaseHost: @unchecked Sendable {
         currentCorruptsFromOffset = offset
     }
 
-    /// Answer the next `times` ranged requests with `416`.
     /// Like `corrupt(fromOffset:)`, but only for ranged (resume) responses.
     func corruptWhenRanged(fromOffset offset: Int?) {
         lock.lock(); defer { lock.unlock() }
         rangedCorruptsFromOffset = offset
     }
 
+    /// Answer the next `times` ranged requests with `416`.
     func rejectNextRangeRequests(times: Int) {
         lock.lock(); defer { lock.unlock() }
         notSatisfiableRemaining = times

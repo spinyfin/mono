@@ -356,6 +356,7 @@ struct ResumableTransfer: Sendable {
         _ request: AssetDownloadRequest,
         onProgress: @escaping @Sendable (DownloadProgress) -> Void
     ) async throws -> AssetDownloadResult {
+        try Task.checkCancellation()
         let initial = try store.prepare(for: request)
         var resumed = initial.offset > 0
         var consecutiveFailures = 0
