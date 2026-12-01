@@ -1,0 +1,35 @@
+import Foundation
+
+extension ChatViewModel {
+    /// Wire `CoordinatorChatModel` to the engine client and coordinator
+    /// lifecycle actions, mirroring `bindRemotePaneViewer()`.
+    func bindCoordinatorChat() {
+        coordinatorChat.subscribe = { [weak self] topics in
+            self?.engine.sendSubscribe(topics: topics)
+        }
+        coordinatorChat.unsubscribe = { [weak self] topics in
+            self?.engine.sendUnsubscribe(topics: topics)
+        }
+        coordinatorChat.fetch = { [weak self] afterSeq in
+            self?.engine.sendCoordinatorChatFetch(afterSeq: afterSeq)
+        }
+        coordinatorChat.revealWorkItem = { [weak self] id in
+            self?.engine.sendRevealWorkItem(id: id)
+        }
+        coordinatorChat.switchToTerminalCoordinator = { [weak self] in
+            self?.switchCoordinatorToTerminalBackend()
+        }
+    }
+
+    /// Turn off `coordinator_native_chat` and replace any attached chat
+    /// coordinator so the user immediately returns to the terminal backend.
+    /// When the chat backend failed before attaching (cold start or a failed
+    /// terminal -> chat reset), flipping the flag off triggers engine-side
+    /// attach recovery automatically without racing a stale spawn token.
+    func switchCoordinatorToTerminalBackend() {
+        setFeatureFlag(name: "coordinator_native_chat", enabled: false)
+        if attachedCoordinatorBackend == .chat, let token = attachedCoordinatorSpawnToken {
+            resetCoordinatorForBackendSwitch(token: token)
+        }
+    }
+}

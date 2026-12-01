@@ -1,0 +1,273 @@
+import AppKit
+import SwiftUI
+
+/// Quiet fixture capture for the native SwiftUI coordinator chat panel:
+/// - `--capture-reveal-state=coordinator-chat --capture-to <png>`: renders the
+///   conversation list populated from fixture items (session start, engine
+///   brief, coordinator markdown with work-item links and code blocks, generic
+///   collapsed tool/unknown rows, operator and peer messages, compaction and
+///   login/error notices, turn boundaries, and a split streaming tail).
+/// - `--capture-reveal-state=coordinator-chat-failed --capture-to <png>`:
+///   renders the inline failure state with its "Switch to terminal coordinator"
+///   action.
+@MainActor
+enum BossCoordinatorChatCapture {
+    static let conversationStateName = "coordinator-chat"
+    static let failedStateName = "coordinator-chat-failed"
+
+    private static var window: NSWindow?
+
+    static func start(path: String, failed: Bool) {
+        guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
+        let model = CoordinatorChatModel()
+        if failed {
+            model.loadFixture(
+                items: [],
+                state: CoordinatorChatConnectionState(
+                    authState: .unauthenticated,
+                    cancelRequested: false,
+                    lastSeq: 1,
+                    phase: .failed(
+                        reason: "Claude login required: run `claude login` in a terminal, or verify `claude-agent-acp` is installed."
+                    ),
+                    supportsAsyncTasks: false,
+                    supportsBackgroundSubagents: false,
+                    agentName: nil,
+                    agentVersion: nil,
+                    mode: nil,
+                    model: nil,
+                    sessionId: nil,
+                    usage: nil
+                ),
+                inProgress: nil,
+                failureReason: "Claude login required: run `claude login` in a terminal, or verify `claude-agent-acp` is installed."
+            )
+        } else {
+            model.loadFixture(
+                items: fixtureItems(),
+                state: CoordinatorChatConnectionState(
+                    authState: .authenticated,
+                    cancelRequested: false,
+                    lastSeq: 40,
+                    phase: .working,
+                    supportsAsyncTasks: true,
+                    supportsBackgroundSubagents: true,
+                    agentName: "claude-agent-acp",
+                    agentVersion: "0.110.0",
+                    mode: "auto",
+                    model: "claude-opus-4-6",
+                    sessionId: "fixture-session-1",
+                    usage: CoordinatorChatUsage(
+                        size: 200_000,
+                        used: 42_602,
+                        costAmount: 0.14,
+                        costCurrency: "USD",
+                        model: "claude-opus-4-6"
+                    )
+                ),
+                inProgress: CoordinatorChatInProgressMessage(
+                    itemId: "msg-38",
+                    startedSeq: 38,
+                    updatedSeq: 40,
+                    role: .coordinator,
+                    text: """
+                    Completed paragraph settled into its own block before the tail grows.
+
+                    Checking remaining tasks under P7 and streaming the final summary…
+                    """
+                )
+            )
+        }
+
+        let size = failed ? NSSize(width: 420, height: 420) : NSSize(width: 420, height: 920)
+        let captureWindow = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        captureWindow.title = "Boss [agent capture]"
+        captureWindow.contentView = NSHostingView(
+            rootView: CoordinatorChatPanel(model: model)
+                .frame(width: size.width, height: size.height)
+        )
+        window = captureWindow
+        captureWindow.contentView?.layoutSubtreeIfNeeded()
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + BossCaptureArgs.shared.captureAfter) {
+            do {
+                try BossWindowCapture.captureWindow(captureWindow, to: path)
+                NSApp.terminate(nil)
+            } catch {
+                fputs("coordinator chat capture failed: \(error)\n", stderr)
+                exit(1)
+            }
+        }
+    }
+
+    static func fixtureItems() -> [CoordinatorChatItem] {
+        [
+            CoordinatorChatItem(
+                id: "notice-1",
+                seq: 1,
+                updatedSeq: 1,
+                tsMs: 1_795_000_000_001,
+                kind: .notice(CoordinatorChatNoticeItem(
+                    noticeKind: .sessionStarted,
+                    text: "Coordinator session started",
+                    postTokens: nil,
+                    preTokens: nil,
+                    trigger: nil
+                ))
+            ),
+            CoordinatorChatItem(
+                id: "msg-2",
+                seq: 2,
+                updatedSeq: 2,
+                tsMs: 1_795_000_000_002,
+                kind: .message(CoordinatorChatMessageItem(
+                    role: .engine,
+                    text: "**Session-start brief:** Fresh handoff loaded for project P7. Review open work items and confirm readiness.",
+                    clientMessageId: nil,
+                    messageId: nil,
+                    sender: nil
+                ))
+            ),
+            CoordinatorChatItem(
+                id: "tool-5",
+                seq: 5,
+                updatedSeq: 7,
+                tsMs: 1_795_000_000_005,
+                kind: .toolCall(CoordinatorChatToolCallItem(
+                    toolCallId: "toolu_1",
+                    blockedByAutoMode: false,
+                    status: .completed,
+                    title: "boss work list --json",
+                    toolKind: .execute,
+                    input: #"{"command":"boss work list --json"}"#,
+                    nonExecutionKind: nil,
+                    output: "[]",
+                    parentToolCallId: nil,
+                    toolName: "Bash"
+                ))
+            ),
+            CoordinatorChatItem(
+                id: "msg-10",
+                seq: 10,
+                updatedSeq: 10,
+                tsMs: 1_795_000_000_010,
+                kind: .message(CoordinatorChatMessageItem(
+                    role: .coordinator,
+                    text: """
+                    Ready. Reviewed P7 and found T42 waiting for verification.
+
+                    Inline code like `boss task show T42` stays plain text while T42 and (P7) become clickable reveal links:
+
+                    ```swift
+                    let untouched = "T42"
+                    ```
+                    """,
+                    clientMessageId: nil,
+                    messageId: "m-10",
+                    sender: nil
+                ))
+            ),
+            CoordinatorChatItem(
+                id: "turn-12",
+                seq: 12,
+                updatedSeq: 12,
+                tsMs: 1_795_000_000_012,
+                kind: .turnBoundary(CoordinatorChatTurnBoundaryItem(
+                    agentInitiated: false,
+                    error: nil,
+                    origin: .engine,
+                    stopReason: "end_turn"
+                ))
+            ),
+            CoordinatorChatItem(
+                id: "msg-15",
+                seq: 15,
+                updatedSeq: 15,
+                tsMs: 1_795_000_000_015,
+                kind: .message(CoordinatorChatMessageItem(
+                    role: .operator,
+                    text: "Summarize what is blocked in P7 and check if T18 needs a rebase.",
+                    clientMessageId: "client-1",
+                    messageId: nil,
+                    sender: nil
+                ))
+            ),
+            CoordinatorChatItem(
+                id: "notice-20",
+                seq: 20,
+                updatedSeq: 21,
+                tsMs: 1_795_000_000_020,
+                kind: .notice(CoordinatorChatNoticeItem(
+                    noticeKind: .compaction,
+                    text: "Context compacted (manual: 42602 → 7073 tokens)",
+                    postTokens: 7073,
+                    preTokens: 42602,
+                    trigger: "manual"
+                ))
+            ),
+            CoordinatorChatItem(
+                id: "msg-24",
+                seq: 24,
+                updatedSeq: 24,
+                tsMs: 1_795_000_000_024,
+                kind: .message(CoordinatorChatMessageItem(
+                    role: .peer,
+                    text: "Cross-session update: rebase check completed on T18.",
+                    clientMessageId: nil,
+                    messageId: nil,
+                    sender: "worker-peer"
+                ))
+            ),
+            CoordinatorChatItem(
+                id: "msg-26",
+                seq: 26,
+                updatedSeq: 26,
+                tsMs: 1_795_000_000_026,
+                kind: .message(CoordinatorChatMessageItem(
+                    role: .coordinator,
+                    text: "Noted peer status for T18.",
+                    clientMessageId: nil,
+                    messageId: "m-26",
+                    sender: nil
+                ))
+            ),
+            CoordinatorChatItem(
+                id: "turn-28",
+                seq: 28,
+                updatedSeq: 29,
+                tsMs: 1_795_000_000_028,
+                kind: .turnBoundary(CoordinatorChatTurnBoundaryItem(
+                    agentInitiated: true,
+                    error: nil,
+                    origin: .peer,
+                    stopReason: "completed"
+                ))
+            ),
+            CoordinatorChatItem(
+                id: "future-32",
+                seq: 32,
+                updatedSeq: 32,
+                tsMs: 1_795_000_000_032,
+                kind: .unknown(rawType: "structured_card_v2")
+            ),
+            CoordinatorChatItem(
+                id: "notice-34",
+                seq: 34,
+                updatedSeq: 34,
+                tsMs: 1_795_000_000_034,
+                kind: .notice(CoordinatorChatNoticeItem(
+                    noticeKind: .error,
+                    text: "Transient adapter warning recovered.",
+                    postTokens: nil,
+                    preTokens: nil,
+                    trigger: nil
+                ))
+            ),
+        ]
+    }
+}

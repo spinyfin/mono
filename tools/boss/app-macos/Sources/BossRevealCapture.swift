@@ -147,6 +147,14 @@ enum BossRevealCapture {
             BossCoordinatorChatProbeCapture.start(path: path)
             return
         }
+        if state == BossCoordinatorChatCapture.conversationStateName {
+            BossCoordinatorChatCapture.start(path: path, failed: false)
+            return
+        }
+        if state == BossCoordinatorChatCapture.failedStateName {
+            BossCoordinatorChatCapture.start(path: path, failed: true)
+            return
+        }
         let model = ChatViewModel(paths: BossEnginePaths.production())
         let now = ISO8601DateFormatter().string(from: Date())
         let product = WorkProduct(

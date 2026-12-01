@@ -1,0 +1,1155 @@
+import Foundation
+
+// MARK: - Wire Vocabulary (mirrors `tools/boss/protocol/src/types/coordinator_chat.rs`)
+
+/// Authentication state reported by the coordinator's agent backend.
+enum CoordinatorChatAuthState: Equatable, Sendable {
+    case unknown
+    case authenticated
+    case authenticating
+    case unauthenticated
+    case other
+
+    init(wire: String?) {
+        switch wire {
+        case "unknown", nil: self = .unknown
+        case "authenticated": self = .authenticated
+        case "authenticating": self = .authenticating
+        case "unauthenticated": self = .unauthenticated
+        default: self = .other
+        }
+    }
+}
+
+/// High-level activity phase of the coordinator chat session.
+enum CoordinatorChatConnectionPhase: Equatable, Sendable {
+    case starting
+    case initializing
+    case idle
+    case working
+    case waitingForPermission
+    case failed(reason: String)
+    case unknown
+
+    var failedReason: String? {
+        if case let .failed(reason) = self { return reason }
+        return nil
+    }
+}
+
+/// Context window and cost snapshot reported by the agent.
+struct CoordinatorChatUsage: Equatable, Sendable {
+    let size: UInt64
+    let used: UInt64
+    let costAmount: Double?
+    let costCurrency: String?
+    let model: String?
+}
+
+/// Connection and session state reduced from the coordinator's wire journal.
+struct CoordinatorChatConnectionState: Equatable, Sendable {
+    let authState: CoordinatorChatAuthState
+    let cancelRequested: Bool
+    let lastSeq: UInt64
+    let phase: CoordinatorChatConnectionPhase
+    let supportsAsyncTasks: Bool
+    let supportsBackgroundSubagents: Bool
+    let agentName: String?
+    let agentVersion: String?
+    let mode: String?
+    let model: String?
+    let sessionId: String?
+    let usage: CoordinatorChatUsage?
+
+    static let initial = CoordinatorChatConnectionState(
+        authState: .unknown,
+        cancelRequested: false,
+        lastSeq: 0,
+        phase: .starting,
+        supportsAsyncTasks: false,
+        supportsBackgroundSubagents: false,
+        agentName: nil,
+        agentVersion: nil,
+        mode: nil,
+        model: nil,
+        sessionId: nil,
+        usage: nil
+    )
+}
+
+/// Who produced a conversational message item.
+enum CoordinatorChatMessageRole: Equatable, Sendable {
+    case `operator`
+    case coordinator
+    case engine
+    case peer
+    case unknown
+
+    init(wire: String?) {
+        switch wire {
+        case "operator": self = .operator
+        case "coordinator": self = .coordinator
+        case "engine": self = .engine
+        case "peer": self = .peer
+        default: self = .unknown
+        }
+    }
+}
+
+/// A completed conversational message block.
+struct CoordinatorChatMessageItem: Equatable, Sendable {
+    let role: CoordinatorChatMessageRole
+    let text: String
+    let clientMessageId: String?
+    let messageId: String?
+    let sender: String?
+}
+
+/// A collapsed reasoning / thought block produced by the agent.
+struct CoordinatorChatThoughtItem: Equatable, Sendable {
+    let text: String
+}
+
+/// Broad category of a tool invocation.
+enum CoordinatorChatToolKind: Equatable, Sendable {
+    case read
+    case edit
+    case delete
+    case move
+    case search
+    case execute
+    case think
+    case fetch
+    case switchMode
+    case other
+
+    init(wire: String?) {
+        switch wire {
+        case "read": self = .read
+        case "edit": self = .edit
+        case "delete": self = .delete
+        case "move": self = .move
+        case "search": self = .search
+        case "execute": self = .execute
+        case "think": self = .think
+        case "fetch": self = .fetch
+        case "switch_mode": self = .switchMode
+        default: self = .other
+        }
+    }
+
+    var displayLabel: String {
+        switch self {
+        case .read: "read"
+        case .edit: "edit"
+        case .delete: "delete"
+        case .move: "move"
+        case .search: "search"
+        case .execute: "execute"
+        case .think: "think"
+        case .fetch: "fetch"
+        case .switchMode: "switch mode"
+        case .other: "tool"
+        }
+    }
+}
+
+/// Execution status of a tool call item.
+enum CoordinatorChatToolStatus: Equatable, Sendable {
+    case pending
+    case inProgress
+    case completed
+    case failed
+    case unknown
+
+    init(wire: String?) {
+        switch wire {
+        case "pending", nil: self = .pending
+        case "in_progress": self = .inProgress
+        case "completed": self = .completed
+        case "failed": self = .failed
+        default: self = .unknown
+        }
+    }
+
+    var displayLabel: String {
+        switch self {
+        case .pending: "pending"
+        case .inProgress: "running"
+        case .completed: "completed"
+        case .failed: "failed"
+        case .unknown: "unknown"
+        }
+    }
+}
+
+/// A generic tool call row with bounded, redacted input and output.
+struct CoordinatorChatToolCallItem: Equatable, Sendable {
+    let toolCallId: String
+    let blockedByAutoMode: Bool
+    let status: CoordinatorChatToolStatus
+    let title: String
+    let toolKind: CoordinatorChatToolKind
+    let input: String?
+    let nonExecutionKind: String?
+    let output: String?
+    let parentToolCallId: String?
+    let toolName: String?
+}
+
+/// Semantic category of a permission option.
+enum CoordinatorChatPermissionOptionKind: Equatable, Sendable {
+    case allowOnce
+    case allowAlways
+    case rejectOnce
+    case rejectAlways
+    case other
+
+    init(wire: String?) {
+        switch wire {
+        case "allow_once": self = .allowOnce
+        case "allow_always": self = .allowAlways
+        case "reject_once": self = .rejectOnce
+        case "reject_always": self = .rejectAlways
+        default: self = .other
+        }
+    }
+}
+
+/// One selectable option presented on a permission request card.
+struct CoordinatorChatPermissionOption: Identifiable, Equatable, Sendable {
+    let optionId: String
+    let optionKind: CoordinatorChatPermissionOptionKind
+    let name: String
+
+    var id: String { optionId }
+}
+
+/// Lifecycle state of a permission request item.
+enum CoordinatorChatPermissionResolution: Equatable, Sendable {
+    case pending
+    case selected(optionId: String, optionName: String?)
+    case cancelled(withdrawn: Bool)
+    case unknown
+}
+
+/// A permission request issued by the agent, together with its resolution.
+struct CoordinatorChatPermissionRequestItem: Equatable, Sendable {
+    let requestId: String
+    let options: [CoordinatorChatPermissionOption]
+    let resolution: CoordinatorChatPermissionResolution
+    let title: String
+    let toolKind: CoordinatorChatToolKind
+    let input: String?
+    let toolCallId: String?
+}
+
+/// What triggered a coordinator turn.
+enum CoordinatorChatTurnOrigin: Equatable, Sendable {
+    case human
+    case engine
+    case peer
+    case taskNotification
+    case unknown
+
+    init(wire: String?) {
+        switch wire {
+        case "human": self = .human
+        case "engine": self = .engine
+        case "peer": self = .peer
+        case "task_notification": self = .taskNotification
+        default: self = .unknown
+        }
+    }
+}
+
+/// Marks the completion of a prompt turn or an agent-started autonomous turn.
+struct CoordinatorChatTurnBoundaryItem: Equatable, Sendable {
+    let agentInitiated: Bool
+    let error: String?
+    let origin: CoordinatorChatTurnOrigin?
+    let stopReason: String?
+}
+
+/// Category of a notice item in the conversation timeline.
+enum CoordinatorChatNoticeKind: Equatable, Sendable {
+    case sessionStarted
+    case compaction
+    case error
+    case loginRequired
+    case info
+    case unknown
+
+    init(wire: String?) {
+        switch wire {
+        case "session_started": self = .sessionStarted
+        case "compaction": self = .compaction
+        case "error": self = .error
+        case "login_required": self = .loginRequired
+        case "info": self = .info
+        default: self = .unknown
+        }
+    }
+}
+
+/// One-line or divider notice in the conversation timeline.
+struct CoordinatorChatNoticeItem: Equatable, Sendable {
+    let noticeKind: CoordinatorChatNoticeKind
+    let text: String
+    let postTokens: UInt64?
+    let preTokens: UInt64?
+    let trigger: String?
+}
+
+/// Discriminated payload for a `CoordinatorChatItem`.
+/// Unrecognized types decode to `.unknown(rawType:)` so newer item kinds
+/// render as a generic collapsed row without failing decode.
+enum CoordinatorChatItemKind: Equatable, Sendable {
+    case message(CoordinatorChatMessageItem)
+    case thought(CoordinatorChatThoughtItem)
+    case toolCall(CoordinatorChatToolCallItem)
+    case permissionRequest(CoordinatorChatPermissionRequestItem)
+    case turnBoundary(CoordinatorChatTurnBoundaryItem)
+    case notice(CoordinatorChatNoticeItem)
+    case usage(CoordinatorChatUsage)
+    case unknown(rawType: String)
+}
+
+/// One ordered item in the coordinator conversation projection.
+struct CoordinatorChatItem: Identifiable, Equatable, Sendable {
+    let id: String
+    let seq: UInt64
+    let updatedSeq: UInt64
+    let tsMs: UInt64
+    let kind: CoordinatorChatItemKind
+}
+
+/// Snapshot of a message currently being streamed by the coordinator.
+struct CoordinatorChatInProgressMessage: Equatable, Sendable {
+    let itemId: String
+    let startedSeq: UInt64
+    let updatedSeq: UInt64
+    let role: CoordinatorChatMessageRole
+    let text: String
+}
+
+/// Incremental redacted text delta for an in-progress streamed message.
+/// `offset` is a UTF-8 byte offset within the accumulated safe text.
+struct CoordinatorChatMessageDelta: Equatable, Sendable {
+    let itemId: String
+    let seq: UInt64
+    let offset: Int
+    let text: String
+}
+
+/// An operator message Stop returned from the queue to the composer.
+struct CoordinatorChatReturnedDraft: Equatable, Sendable {
+    let clientMessageId: String?
+    let text: String
+}
+
+/// Snapshot returned by `CoordinatorChatOperation::Fetch`.
+struct CoordinatorChatFetchOutcome: Equatable, Sendable {
+    let generation: String
+    let items: [CoordinatorChatItem]
+    let lastSeq: UInt64
+    let state: CoordinatorChatConnectionState
+    let inProgress: CoordinatorChatInProgressMessage?
+}
+
+/// Outcome of `FrontendRequest::CoordinatorChat`.
+enum CoordinatorChatOutcome: Equatable, Sendable {
+    case backendNotRunning(reason: String)
+    case sent(clientMessageId: String)
+    case cancelled(returnedToComposer: [CoordinatorChatReturnedDraft])
+    case permissionAnswered(requestId: String)
+    case fetch(CoordinatorChatFetchOutcome)
+}
+
+/// Body of a `TopicEventPayload::CoordinatorChat` push.
+enum CoordinatorChatTopicUpdate: Equatable, Sendable {
+    case item(CoordinatorChatItem)
+    case delta(CoordinatorChatMessageDelta)
+    case state(CoordinatorChatConnectionState)
+}
+
+/// Full `TopicEventPayload::CoordinatorChat` event envelope.
+struct CoordinatorChatTopicEvent: Equatable, Sendable {
+    let generation: String
+    let update: CoordinatorChatTopicUpdate
+}
+
+// MARK: - Streaming Block Splitting (Spike S14)
+
+/// One completed top-level markdown block split out of an in-progress reply
+/// so SwiftUI does not re-parse earlier blocks as new deltas arrive.
+struct CoordinatorChatStreamingBlock: Identifiable, Equatable, Sendable {
+    let index: Int
+    let markdown: String
+
+    var id: Int { index }
+}
+
+/// Snapshot of the in-progress streaming reply rendered by the UI.
+struct CoordinatorChatStreamingDisplay: Equatable, Sendable {
+    let itemId: String
+    let role: CoordinatorChatMessageRole
+    let settledBlocks: [CoordinatorChatStreamingBlock]
+    let activeTail: String
+    let updatedSeq: UInt64
+}
+
+/// Splits a streaming markdown buffer into completed top-level blocks and a
+/// trailing incomplete block, keeping fenced code blocks intact across blank
+/// lines.
+enum CoordinatorChatMarkdownSplitter {
+    static func split(_ text: String) -> (settledBlocks: [CoordinatorChatStreamingBlock], activeTail: String) {
+        guard !text.isEmpty else { return ([], "") }
+
+        var blocks: [CoordinatorChatStreamingBlock] = []
+        var currentLines: [Substring] = []
+        var openFenceChar: Character?
+        var openFenceLength = 0
+
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        for (lineIdx, rawLine) in lines.enumerated() {
+            let line = rawLine.hasSuffix("\r") ? rawLine.dropLast() : rawLine
+            let isLastSegment = lineIdx == lines.count - 1
+
+            if let fenceChar = openFenceChar {
+                currentLines.append(line)
+                if isClosingFence(line, char: fenceChar, minLength: openFenceLength) {
+                    openFenceChar = nil
+                    openFenceLength = 0
+                }
+                continue
+            }
+
+            if let fence = openingFence(line) {
+                currentLines.append(line)
+                openFenceChar = fence.char
+                openFenceLength = fence.length
+                continue
+            }
+
+            let isBlank = line.allSatisfy { $0 == " " || $0 == "\t" }
+            if isBlank {
+                // Only settle on a blank line when the blank line itself is
+                // complete (a trailing newline after it, or a non-last segment),
+                // and there is accumulated content before it.
+                if !currentLines.isEmpty, !isLastSegment {
+                    let markdown = currentLines.joined(separator: "\n")
+                    blocks.append(CoordinatorChatStreamingBlock(index: blocks.count, markdown: markdown))
+                    currentLines.removeAll(keepingCapacity: true)
+                }
+                continue
+            }
+
+            currentLines.append(line)
+        }
+
+        let tail = currentLines.joined(separator: "\n")
+        return (blocks, tail)
+    }
+
+    private static func stripBlockPrefix(_ line: Substring) -> Substring {
+        var idx = line.startIndex
+        while idx < line.endIndex {
+            let ch = line[idx]
+            if ch == " " || ch == "\t" || ch == ">" {
+                idx = line.index(after: idx)
+            } else {
+                break
+            }
+        }
+        return line[idx...]
+    }
+
+    private static func openingFence(_ line: Substring) -> (char: Character, length: Int)? {
+        let content = stripBlockPrefix(line)
+        guard let ch = content.first, ch == "`" || ch == "~" else { return nil }
+        var idx = content.startIndex
+        var count = 0
+        while idx < content.endIndex, content[idx] == ch {
+            count += 1
+            idx = content.index(after: idx)
+        }
+        guard count >= 3 else { return nil }
+        if ch == "`", content[idx...].contains("`") {
+            return nil
+        }
+        return (ch, count)
+    }
+
+    private static func isClosingFence(_ line: Substring, char: Character, minLength: Int) -> Bool {
+        let content = stripBlockPrefix(line)
+        var idx = content.startIndex
+        var count = 0
+        while idx < content.endIndex, content[idx] == char {
+            count += 1
+            idx = content.index(after: idx)
+        }
+        guard count >= minLength else { return false }
+        return content[idx...].allSatisfy { $0 == " " || $0 == "\t" }
+    }
+}
+
+// MARK: - Model
+
+/// Owns the read-side conversation projection for the native SwiftUI
+/// coordinator chat panel: subscribes to `coordinator.chat`, fetches the
+/// backlog, applies streaming deltas by UTF-8 byte offset, re-fetches on
+/// gaps or `resync_required`, and bounds streaming tail reparses to the
+/// spike-validated 125 ms publish cadence.
+///
+/// Bound to `ChatViewModel` via closures (the same pattern as
+/// `RemotePaneViewerModel`) so `ChatViewModel` does not absorb chat state.
+@MainActor
+final class CoordinatorChatModel: ObservableObject {
+    static let topic = "coordinator.chat"
+    /// Default engine answer when no chat service and no recorded startup error
+    /// exist (`NOT_RUNNING` in `engine/app/src/app/coordinator_chat.rs`).
+    static let defaultNotRunningReason = "the chat backend is not running"
+    /// Middle of the 100–150 ms range from the coordinator ACP spike (S14).
+    static let defaultPublishInterval: Duration = .milliseconds(125)
+
+    @Published private(set) var generation: String?
+    @Published private(set) var items: [CoordinatorChatItem] = []
+    @Published private(set) var connectionState: CoordinatorChatConnectionState = .initial
+    @Published private(set) var streamingDisplay: CoordinatorChatStreamingDisplay?
+    @Published private(set) var failureReason: String?
+    @Published private(set) var isBackendActive = false
+    @Published private(set) var isSwitchingToTerminal = false
+    @Published private(set) var isConnected = true
+    @Published private(set) var isLoadingBacklog = false
+    @Published private(set) var lastSeq: UInt64 = 0
+    @Published private(set) var revealErrorMessage: String?
+
+    /// Incremented on every visual change to `items` or `streamingDisplay` so
+    /// the scroll view can follow the tail cleanly without comparing full arrays.
+    @Published private(set) var scrollVersion: UInt64 = 0
+
+    /// Coordinator message item ids belonging to an agent-initiated turn whose
+    /// `TurnBoundary` has reported `origin == .peer`. Computed as items arrive
+    /// so a peer turn's label appears once its origin lands at turn end (S10/S14).
+    @Published private(set) var peerTurnMessageIDs: Set<String> = []
+
+    /// Wired to `EngineClient` / `ChatViewModel`.
+    var subscribe: ([String]) -> Void = { _ in }
+    var unsubscribe: ([String]) -> Void = { _ in }
+    var fetch: (UInt64) -> String? = { _ in nil }
+    var revealWorkItem: (String) -> String? = { _ in nil }
+    var switchToTerminalCoordinator: () -> Void = {}
+
+    /// True when `workBossPanel` should mount `CoordinatorChatPanel` instead of
+    /// the terminal pane — either because the chat backend is live or because
+    /// it failed to start and needs to present the reason and fallback action.
+    var shouldShowInWorkPanel: Bool {
+        isBackendActive || failureReason != nil
+    }
+
+    private let clock: RefetchClock
+    private let publishInterval: Duration
+    private var isAppRegistered = false
+    private var isSubscribed = false
+
+    /// Authoritative, gap-free watermark from the latest completed `Fetch`
+    /// snapshot for the current generation. Resync and gap recovery always
+    /// fetch after this watermark (or `0` before the first fetch completes) so
+    /// a `State` push or skipped item can never advance past unfetched history.
+    private var lastFetchedSeq: UInt64 = 0
+    private var hasCompletedInitialFetch = false
+
+    private var pendingFetchRequestId: String?
+    private var pendingFetchAfterSeq: UInt64 = 0
+    private var needsFollowUpFetch = false
+    private var supersededFetchRequestIds: Set<String> = []
+    private var pendingRevealRequestIds: Set<String> = []
+
+    /// Authoritative unthrottled streaming buffer used for exact UTF-8 byte
+    /// offset checks even while `streamingDisplay` waits for the next publish tick.
+    private var rawStreaming: CoordinatorChatInProgressMessage?
+    private var lastStreamingPublishAt: ContinuousClock.Instant?
+    private var streamingFlushTask: Task<Void, Never>?
+
+    /// Exposed for deterministic `RefetchClock` tests.
+    var hasPendingStreamingFlushForTesting: Bool {
+        streamingFlushTask != nil
+    }
+
+    init(
+        clock: RefetchClock = .continuous,
+        publishInterval: Duration = CoordinatorChatModel.defaultPublishInterval
+    ) {
+        self.clock = clock
+        self.publishInterval = publishInterval
+    }
+
+    deinit {
+        streamingFlushTask?.cancel()
+    }
+
+    // MARK: - Lifecycle
+
+    /// Called once `app_session_registered` completes. The engine restricts
+    /// `coordinator.chat` subscription and RPCs to the registered app session,
+    /// so subscribing and probing happen here rather than on raw socket connect.
+    func appSessionRegistered() {
+        isConnected = true
+        isAppRegistered = true
+        ensureSubscribed()
+        // Fetch once after registration so a startup failure recorded before
+        // Subscribe arrived (or an already-running chat generation) is observed
+        // immediately without waiting for the next push.
+        requestFetch(afterSeq: hasCompletedInitialFetch ? lastFetchedSeq : 0)
+    }
+
+    /// Called when the engine sends `AttachCoordinatorPane`.
+    func coordinatorAttached(backend: CoordinatorBackend) {
+        isSwitchingToTerminal = false
+        switch backend {
+        case .chat:
+            let wasActive = isBackendActive
+            isBackendActive = true
+            failureReason = nil
+            ensureSubscribed()
+            if !wasActive || !hasCompletedInitialFetch || generation == nil || items.isEmpty {
+                requestFetch(afterSeq: 0)
+            } else {
+                requestFetch(afterSeq: lastFetchedSeq)
+            }
+        case .terminal:
+            isBackendActive = false
+            failureReason = nil
+            revealErrorMessage = nil
+            isLoadingBacklog = false
+            hasCompletedInitialFetch = false
+            lastFetchedSeq = 0
+            supersedePendingFetch()
+            needsFollowUpFetch = false
+            clearStreaming()
+        }
+    }
+
+    /// Called when the socket drops. Keeps rendered conversation items visible
+    /// across transient reconnects.
+    func connectionLost() {
+        isConnected = false
+        isAppRegistered = false
+        isSubscribed = false
+        isSwitchingToTerminal = false
+        isLoadingBacklog = false
+        supersedePendingFetch()
+        needsFollowUpFetch = false
+        pendingRevealRequestIds.removeAll()
+        streamingFlushTask?.cancel()
+        streamingFlushTask = nil
+    }
+
+    /// Called when the engine reports outbound-queue eviction (`resync_required`).
+    func handleResyncRequired() {
+        guard isAppRegistered, isBackendActive || failureReason != nil else { return }
+        ensureSubscribed()
+        requestFetch(afterSeq: hasCompletedInitialFetch ? lastFetchedSeq : 0)
+    }
+
+    // MARK: - Actions
+
+    /// Triggered by the failure state's "Switch to terminal coordinator" button.
+    func requestSwitchToTerminalCoordinator() {
+        guard !isSwitchingToTerminal else { return }
+        isSwitchingToTerminal = true
+        switchToTerminalCoordinator()
+    }
+
+    /// Clears the in-flight switch spinner if the engine rejects the fallback
+    /// recreation so the user can retry.
+    func noteSwitchToTerminalFailed(_ message: String) {
+        isSwitchingToTerminal = false
+        if !message.isEmpty {
+            failureReason = message
+        }
+    }
+
+    /// Triggered when clicking a work-item link (`T<n>` / `P<n>`) in completed
+    /// coordinator text.
+    func requestRevealWorkItem(_ id: String) {
+        revealErrorMessage = nil
+        if let reqId = revealWorkItem(id) {
+            pendingRevealRequestIds.insert(reqId)
+        }
+    }
+
+    func dismissRevealError() {
+        revealErrorMessage = nil
+    }
+
+    func noteRevealSucceeded(id _: String, requestId: String?) {
+        if let requestId {
+            pendingRevealRequestIds.remove(requestId)
+        }
+        revealErrorMessage = nil
+    }
+
+    /// Claims errors belonging to this model's own reveal or chat fetch requests.
+    @discardableResult
+    func handleRequestError(_ message: String, requestId: String?) -> Bool {
+        if let requestId, pendingRevealRequestIds.remove(requestId) != nil {
+            revealErrorMessage = Self.cleanRevealError(message)
+            return true
+        }
+        if let requestId, supersededFetchRequestIds.remove(requestId) != nil {
+            return true
+        }
+        if let requestId, pendingFetchRequestId == requestId {
+            pendingFetchRequestId = nil
+            needsFollowUpFetch = false
+            isLoadingBacklog = false
+            if isBackendActive {
+                failureReason = message
+            }
+            return true
+        }
+        return false
+    }
+
+    // MARK: - Applying Engine Events
+
+    func apply(_ event: CoordinatorChatTopicEvent) {
+        if !event.generation.isEmpty,
+           let currentGeneration = generation,
+           event.generation != currentGeneration {
+            resetForNewGeneration(event.generation)
+            if case let .state(state) = event.update {
+                applyState(state, generation: event.generation)
+                if state.phase.failedReason == nil {
+                    requestFetch(afterSeq: 0)
+                }
+                return
+            }
+            requestFetch(afterSeq: 0)
+        }
+
+        switch event.update {
+        case let .item(item):
+            if generation == nil, !event.generation.isEmpty {
+                generation = event.generation
+            }
+            if isBackendActive || !event.generation.isEmpty {
+                isBackendActive = true
+            }
+            applyItem(item)
+        case let .delta(delta):
+            if generation == nil, !event.generation.isEmpty {
+                generation = event.generation
+            }
+            isBackendActive = true
+            applyDelta(delta)
+        case let .state(state):
+            applyState(state, generation: event.generation)
+        }
+    }
+
+    func apply(_ outcome: CoordinatorChatOutcome, requestId: String?) {
+        if let requestId, supersededFetchRequestIds.remove(requestId) != nil {
+            return
+        }
+        if let requestId,
+           let pendingId = pendingFetchRequestId,
+           requestId != pendingId {
+            // A newer fetch superseded this response.
+            return
+        }
+        let requestedAfterSeq = pendingFetchAfterSeq
+        if requestId == nil || requestId == pendingFetchRequestId {
+            pendingFetchRequestId = nil
+        }
+
+        switch outcome {
+        case let .fetch(snapshot):
+            isLoadingBacklog = false
+            applyFetchSnapshot(snapshot, requestedAfterSeq: requestedAfterSeq)
+        case let .backendNotRunning(reason):
+            isLoadingBacklog = false
+            needsFollowUpFetch = false
+            // A plain default "not running" reply when on the terminal backend
+            // is expected; surface a failure only when the chat backend is active
+            // or the engine recorded a specific startup/runtime error reason.
+            if isBackendActive || reason != Self.defaultNotRunningReason {
+                failureReason = reason
+            }
+        case .sent, .cancelled, .permissionAnswered:
+            break
+        }
+    }
+
+    // MARK: - Fixture Support
+
+    /// Populates the model directly from fixture state for quiet screenshot
+    /// captures and unit tests without requiring a live engine connection.
+    func loadFixture(
+        generation: String = "fixture-gen-1",
+        items: [CoordinatorChatItem],
+        state: CoordinatorChatConnectionState = CoordinatorChatConnectionState(
+            authState: .authenticated,
+            cancelRequested: false,
+            lastSeq: 100,
+            phase: .idle,
+            supportsAsyncTasks: true,
+            supportsBackgroundSubagents: true,
+            agentName: "claude-agent-acp",
+            agentVersion: "0.110.0",
+            mode: "auto",
+            model: "claude-opus-4-6",
+            sessionId: "fixture-session",
+            usage: nil
+        ),
+        inProgress: CoordinatorChatInProgressMessage? = nil,
+        failureReason: String? = nil
+    ) {
+        self.generation = generation
+        self.items = Self.sortedDeduplicated(items)
+        self.peerTurnMessageIDs = Self.computePeerTurnMessageIDs(self.items)
+        self.connectionState = state
+        self.lastSeq = max(state.lastSeq, items.map(\.updatedSeq).max() ?? 0)
+        self.lastFetchedSeq = self.lastSeq
+        self.hasCompletedInitialFetch = true
+        self.isBackendActive = true
+        self.failureReason = failureReason ?? state.phase.failedReason
+        self.isLoadingBacklog = false
+        self.rawStreaming = inProgress
+        flushStreamingDisplayNow()
+        bumpScrollVersion()
+    }
+
+    // MARK: - Internal Helpers
+
+    private func supersedePendingFetch() {
+        if let pending = pendingFetchRequestId {
+            supersededFetchRequestIds.insert(pending)
+            pendingFetchRequestId = nil
+        }
+    }
+
+    private func ensureSubscribed() {
+        guard isConnected, isAppRegistered, !isSubscribed else { return }
+        isSubscribed = true
+        subscribe([Self.topic])
+    }
+
+    private func requestFetch(afterSeq: UInt64) {
+        guard isConnected, isAppRegistered else { return }
+        if pendingFetchRequestId != nil {
+            needsFollowUpFetch = true
+            return
+        }
+        pendingFetchAfterSeq = afterSeq
+        if afterSeq == 0 && items.isEmpty {
+            isLoadingBacklog = true
+        }
+        if let reqId = fetch(afterSeq) {
+            pendingFetchRequestId = reqId
+        }
+    }
+
+    private func resetForNewGeneration(_ newGeneration: String) {
+        generation = newGeneration
+        items = []
+        peerTurnMessageIDs = []
+        lastSeq = 0
+        lastFetchedSeq = 0
+        hasCompletedInitialFetch = false
+        supersedePendingFetch()
+        needsFollowUpFetch = false
+        failureReason = nil
+        clearStreaming()
+        bumpScrollVersion()
+    }
+
+    private func applyState(_ state: CoordinatorChatConnectionState, generation eventGeneration: String) {
+        if generation == nil, !eventGeneration.isEmpty {
+            generation = eventGeneration
+        }
+        connectionState = state
+        if let reason = state.phase.failedReason {
+            failureReason = reason
+            clearStreaming()
+        } else {
+            failureReason = nil
+            if !eventGeneration.isEmpty, !isBackendActive {
+                isBackendActive = true
+                requestFetch(afterSeq: 0)
+            }
+        }
+    }
+
+    private func applyItem(_ item: CoordinatorChatItem) {
+        if let existingIndex = items.firstIndex(where: { $0.id == item.id }) {
+            let existing = items[existingIndex]
+            guard item.updatedSeq >= existing.updatedSeq else { return }
+            items[existingIndex] = item
+        } else {
+            items.append(item)
+            items.sort(by: Self.itemOrder)
+        }
+        peerTurnMessageIDs = Self.computePeerTurnMessageIDs(items)
+        lastSeq = max(lastSeq, item.updatedSeq)
+
+        if let raw = rawStreaming {
+            if raw.itemId == item.id {
+                clearStreaming()
+            } else if case .turnBoundary = item.kind, item.seq >= raw.startedSeq {
+                clearStreaming()
+            }
+        }
+        bumpScrollVersion()
+    }
+
+    private func applyDelta(_ delta: CoordinatorChatMessageDelta) {
+        guard delta.offset >= 0 else {
+            triggerGapResync()
+            return
+        }
+        // Ignore late or reordered deltas for a message that has already been
+        // finalized in `items` (for example after a Fetch caught up).
+        if items.contains(where: { $0.id == delta.itemId }) {
+            lastSeq = max(lastSeq, delta.seq)
+            return
+        }
+        if let current = rawStreaming {
+            guard delta.itemId == current.itemId else {
+                // Switching streaming item without seeing the finalizing Item
+                // means we missed a push; re-fetch to recover the completed block.
+                triggerGapResync()
+                return
+            }
+            let currentByteCount = current.text.utf8.count
+            if delta.offset == currentByteCount {
+                lastSeq = max(lastSeq, delta.seq)
+                guard !delta.text.isEmpty else { return }
+                rawStreaming = CoordinatorChatInProgressMessage(
+                    itemId: current.itemId,
+                    startedSeq: current.startedSeq,
+                    updatedSeq: max(current.updatedSeq, delta.seq),
+                    role: current.role,
+                    text: current.text + delta.text
+                )
+                scheduleStreamingDisplayPublish()
+            } else if delta.offset + delta.text.utf8.count <= currentByteCount {
+                // Duplicate or already-fetched prefix; ignore idempotently.
+                lastSeq = max(lastSeq, delta.seq)
+            } else if delta.offset < currentByteCount {
+                // Partial overlap: append the strictly newer UTF-8 suffix if
+                // it aligns on a UTF-8 scalar boundary, otherwise resync.
+                let overlapBytes = currentByteCount - delta.offset
+                let utf8 = delta.text.utf8
+                guard let splitIndex = utf8.index(utf8.startIndex, offsetBy: overlapBytes, limitedBy: utf8.endIndex),
+                      let scalarIndex = splitIndex.samePosition(in: delta.text.unicodeScalars)
+                else {
+                    triggerGapResync()
+                    return
+                }
+                let suffix = String(delta.text.unicodeScalars[scalarIndex...])
+                rawStreaming = CoordinatorChatInProgressMessage(
+                    itemId: current.itemId,
+                    startedSeq: current.startedSeq,
+                    updatedSeq: max(current.updatedSeq, delta.seq),
+                    role: current.role,
+                    text: current.text + suffix
+                )
+                lastSeq = max(lastSeq, delta.seq)
+                scheduleStreamingDisplayPublish()
+            } else {
+                // delta.offset > currentByteCount: missing bytes!
+                triggerGapResync()
+            }
+        } else {
+            guard delta.offset == 0 else {
+                // Missed the beginning of this streaming message.
+                triggerGapResync()
+                return
+            }
+            rawStreaming = CoordinatorChatInProgressMessage(
+                itemId: delta.itemId,
+                startedSeq: delta.seq,
+                updatedSeq: delta.seq,
+                role: .coordinator,
+                text: delta.text
+            )
+            lastSeq = max(lastSeq, delta.seq)
+            scheduleStreamingDisplayPublish()
+        }
+    }
+
+    private func applyFetchSnapshot(_ snapshot: CoordinatorChatFetchOutcome, requestedAfterSeq: UInt64) {
+        let generationChanged = generation != nil && generation != snapshot.generation
+        if generationChanged && requestedAfterSeq > 0 {
+            // We requested an incremental fetch against an old generation; reset
+            // and fetch the full backlog for the new generation.
+            resetForNewGeneration(snapshot.generation)
+            requestFetch(afterSeq: 0)
+            return
+        }
+
+        generation = snapshot.generation
+        isBackendActive = true
+        connectionState = snapshot.state
+        if let reason = snapshot.state.phase.failedReason {
+            failureReason = reason
+        } else {
+            failureReason = nil
+        }
+
+        if requestedAfterSeq == 0 || generationChanged {
+            items = Self.sortedDeduplicated(snapshot.items)
+        } else if !snapshot.items.isEmpty {
+            var byId: [String: CoordinatorChatItem] = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+            for incoming in snapshot.items {
+                if let existing = byId[incoming.id], existing.updatedSeq > incoming.updatedSeq {
+                    continue
+                }
+                byId[incoming.id] = incoming
+            }
+            items = byId.values.sorted(by: Self.itemOrder)
+        }
+        peerTurnMessageIDs = Self.computePeerTurnMessageIDs(items)
+
+        var snapshotWatermark = snapshot.lastSeq
+        for item in snapshot.items {
+            snapshotWatermark = max(snapshotWatermark, item.updatedSeq)
+        }
+        lastFetchedSeq = generationChanged ? snapshotWatermark : max(lastFetchedSeq, snapshotWatermark)
+        lastSeq = max(generationChanged ? 0 : lastSeq, lastFetchedSeq)
+        hasCompletedInitialFetch = true
+
+        if let inProgress = snapshot.inProgress {
+            rawStreaming = inProgress
+            streamingFlushTask?.cancel()
+            streamingFlushTask = nil
+            flushStreamingDisplayNow()
+        } else {
+            clearStreaming()
+        }
+        bumpScrollVersion()
+
+        if needsFollowUpFetch {
+            needsFollowUpFetch = false
+            requestFetch(afterSeq: lastFetchedSeq)
+        }
+    }
+
+    private func triggerGapResync() {
+        requestFetch(afterSeq: hasCompletedInitialFetch ? lastFetchedSeq : 0)
+    }
+
+    private func scheduleStreamingDisplayPublish() {
+        let now = clock.now()
+        if let last = lastStreamingPublishAt {
+            let elapsed = last.duration(to: now)
+            if elapsed < publishInterval {
+                guard streamingFlushTask == nil else { return }
+                let delay = publishInterval - elapsed
+                let clock = self.clock
+                streamingFlushTask = Task { [weak self] in
+                    try? await clock.sleep(delay)
+                    guard !Task.isCancelled else { return }
+                    self?.streamingFlushTask = nil
+                    self?.flushStreamingDisplayNow()
+                }
+                return
+            }
+        }
+        flushStreamingDisplayNow()
+    }
+
+    private func flushStreamingDisplayNow() {
+        guard let raw = rawStreaming else {
+            if streamingDisplay != nil {
+                streamingDisplay = nil
+                bumpScrollVersion()
+            }
+            return
+        }
+        let split = CoordinatorChatMarkdownSplitter.split(raw.text)
+        let next = CoordinatorChatStreamingDisplay(
+            itemId: raw.itemId,
+            role: raw.role,
+            settledBlocks: split.settledBlocks,
+            activeTail: split.activeTail,
+            updatedSeq: raw.updatedSeq
+        )
+        lastStreamingPublishAt = clock.now()
+        if streamingDisplay != next {
+            streamingDisplay = next
+            bumpScrollVersion()
+        }
+    }
+
+    private func clearStreaming() {
+        streamingFlushTask?.cancel()
+        streamingFlushTask = nil
+        rawStreaming = nil
+        lastStreamingPublishAt = nil
+        if streamingDisplay != nil {
+            streamingDisplay = nil
+        }
+    }
+
+    private func bumpScrollVersion() {
+        scrollVersion &+= 1
+    }
+
+    private static func itemOrder(_ lhs: CoordinatorChatItem, _ rhs: CoordinatorChatItem) -> Bool {
+        if lhs.seq != rhs.seq { return lhs.seq < rhs.seq }
+        return lhs.id < rhs.id
+    }
+
+    private static func sortedDeduplicated(_ items: [CoordinatorChatItem]) -> [CoordinatorChatItem] {
+        var byId: [String: CoordinatorChatItem] = [:]
+        for item in items {
+            if let existing = byId[item.id], existing.updatedSeq > item.updatedSeq {
+                continue
+            }
+            byId[item.id] = item
+        }
+        return byId.values.sorted(by: itemOrder)
+    }
+
+    /// Identifies coordinator messages that belong to a turn whose closing
+    /// `TurnBoundary` has received `origin == .peer`.
+    private static func computePeerTurnMessageIDs(_ items: [CoordinatorChatItem]) -> Set<String> {
+        var result: Set<String> = []
+        for index in items.indices {
+            guard case let .turnBoundary(boundary) = items[index].kind,
+                  boundary.origin == .peer
+            else { continue }
+            var cursor = index - 1
+            while cursor >= 0 {
+                switch items[cursor].kind {
+                case .turnBoundary:
+                    cursor = -1
+                case let .message(msg):
+                    if msg.role == .operator || msg.role == .engine {
+                        cursor = -1
+                    } else {
+                        if msg.role == .coordinator {
+                            result.insert(items[cursor].id)
+                        }
+                        cursor -= 1
+                    }
+                default:
+                    cursor -= 1
+                }
+            }
+        }
+        return result
+    }
+
+    private static func cleanRevealError(_ message: String) -> String {
+        let prefix = "reveal_work_item:"
+        if message.hasPrefix(prefix) {
+            return String(message.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+        }
+        return message
+    }
+}

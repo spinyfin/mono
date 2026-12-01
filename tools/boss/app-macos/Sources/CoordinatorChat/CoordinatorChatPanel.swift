@@ -1,0 +1,259 @@
+import SwiftUI
+
+/// Read-side native SwiftUI coordinator chat panel mounted inside
+/// `ContentView.workBossPanel` when the chat backend is live or has failed to
+/// start.
+///
+/// Renders completed conversation items lazily with tail-follow and "Jump to
+/// latest", keeps the streaming tail split from already-settled blocks, routes
+/// work-item links (`T<n>` / `P<n>`) through `RevealWorkItem`, and shows an
+/// inline failure card with "Switch to terminal coordinator" whenever the chat
+/// backend cannot start or stops.
+struct CoordinatorChatPanel: View {
+    @ObservedObject var model: CoordinatorChatModel
+
+    @State private var isFollowing = true
+    @State private var jumpToBottom = false
+
+    private static let bottomAnchorID = "coordinator-chat-bottom"
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let revealError = model.revealErrorMessage {
+                revealErrorBanner(revealError)
+                Divider()
+            }
+
+            if model.items.isEmpty && model.streamingDisplay == nil {
+                if let failureReason = model.failureReason {
+                    ScrollView {
+                        failureStateCard(reason: failureReason)
+                            .padding(14)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    emptyOrStartingState
+                }
+            } else {
+                conversationList
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .textBackgroundColor))
+        .environment(\.openURL, OpenURLAction { url in
+            if let workItemID = CoordinatorChatLinks.workItemID(from: url) {
+                model.requestRevealWorkItem(workItemID)
+                return .handled
+            }
+            return .systemAction
+        })
+    }
+
+    // MARK: - Conversation List
+
+    private var conversationList: some View {
+        ScrollViewReader { proxy in
+            ZStack(alignment: .bottomTrailing) {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(model.items) { item in
+                            CoordinatorChatItemRow(
+                                item: item,
+                                isPeerAttributedTurn: model.peerTurnMessageIDs.contains(item.id)
+                            )
+                            .equatable()
+                            .id(item.id)
+                        }
+
+                        if let streaming = model.streamingDisplay {
+                            CoordinatorChatStreamingRow(display: streaming)
+                                .equatable()
+                                .id("streaming-\(streaming.itemId)")
+                        }
+
+                        if let failureReason = model.failureReason {
+                            failureStateCard(reason: failureReason)
+                                .id("coordinator-chat-failure")
+                        }
+
+                        Color.clear
+                            .frame(height: 1)
+                            .id(Self.bottomAnchorID)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .textSelection(.enabled)
+                .onScrollGeometryChange(for: Bool.self) { geo in
+                    geo.contentOffset.y + geo.containerSize.height >= geo.contentSize.height - 20
+                } action: { _, atBottom in
+                    isFollowing = atBottom
+                }
+                .onChange(of: model.scrollVersion, initial: true) { _, _ in
+                    guard isFollowing else { return }
+                    proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+                }
+                .onChange(of: jumpToBottom) { _, shouldJump in
+                    guard shouldJump else { return }
+                    proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+                    isFollowing = true
+                    jumpToBottom = false
+                }
+
+                if !isFollowing {
+                    Button {
+                        jumpToBottom = true
+                    } label: {
+                        Label("Jump to latest", systemImage: "arrow.down.to.line")
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
+                    .padding(12)
+                    .help("Scroll to the latest coordinator activity and resume tail-follow")
+                    .accessibilityIdentifier("coordinator-chat-jump-to-latest")
+                }
+            }
+        }
+    }
+
+    // MARK: - Failure State
+
+    private func failureStateCard(reason: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .font(.callout)
+                Text(model.items.isEmpty ? "Coordinator chat could not start" : "Coordinator chat stopped")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(.primary)
+            }
+
+            Text(reason)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+
+            if model.connectionState.authState == .unauthenticated {
+                Text("Run `claude login` in a terminal to sign in, or switch back to the terminal coordinator.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    model.requestSwitchToTerminalCoordinator()
+                } label: {
+                    if model.isSwitchingToTerminal {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("Switching to terminal coordinator…")
+                        }
+                    } else {
+                        Label("Switch to terminal coordinator", systemImage: "terminal")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(model.isSwitchingToTerminal || !model.isConnected)
+                .accessibilityIdentifier("coordinator-chat-switch-to-terminal")
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.orange.opacity(0.10))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(Color.orange.opacity(0.35), lineWidth: 1)
+        )
+        .accessibilityIdentifier("coordinator-chat-failure-card")
+    }
+
+    // MARK: - Empty / Starting State
+
+    private var emptyOrStartingState: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                if model.isConnected {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "bolt.slash")
+                        .foregroundStyle(.secondary)
+                }
+                Text(emptyHeadline)
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.primary)
+            }
+            Text(emptySubtitle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer()
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private var emptyHeadline: String {
+        if !model.isConnected {
+            return "Disconnected from engine"
+        }
+        if model.isLoadingBacklog {
+            return "Loading coordinator conversation…"
+        }
+        switch model.connectionState.phase {
+        case .starting, .initializing:
+            return "Starting coordinator…"
+        case .working:
+            return "Coordinator is working…"
+        case .waitingForPermission:
+            return "Waiting for permission"
+        case .idle, .failed, .unknown:
+            return "Waiting for coordinator brief…"
+        }
+    }
+
+    private var emptySubtitle: String {
+        if !model.isConnected {
+            return "Conversation updates will resume automatically when the engine reconnects."
+        }
+        return "The session-start brief and the coordinator's reply will appear here."
+    }
+
+    // MARK: - Inline Reveal Error Banner
+
+    private func revealErrorBanner(_ message: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .padding(.top, 1)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button {
+                model.dismissRevealError()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.orange.opacity(0.10))
+    }
+}

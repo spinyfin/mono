@@ -1,0 +1,463 @@
+import Foundation
+
+/// Markdown-aware work-item link detection and rewriting for completed
+/// coordinator replies.
+///
+/// Rewrites standalone `T<n>` and `P<n>` tokens into internal
+/// `boss-work-item://reveal/<id>` markdown links so clicking one sends
+/// `RevealWorkItem` to the engine with the id as written, while leaving
+/// fenced code blocks, inline code spans, existing markdown links/images,
+/// autolinks, and bare URLs untouched.
+enum CoordinatorChatLinks {
+    static let scheme = "boss-work-item"
+    private static let revealHost = "reveal"
+
+    /// Build the internal reveal URL for a valid work-item short id.
+    static func url(forWorkItemID id: String) -> URL? {
+        guard isValidShortID(id) else { return nil }
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = revealHost
+        components.path = "/\(id)"
+        return components.url
+    }
+
+    /// Extract the work-item id from a `boss-work-item://reveal/<id>` URL.
+    static func workItemID(from url: URL) -> String? {
+        guard url.scheme?.lowercased() == scheme,
+              url.host?.lowercased() == revealHost
+        else { return nil }
+        let raw = url.path.hasPrefix("/") ? String(url.path.dropFirst()) : url.path
+        guard isValidShortID(raw) else { return nil }
+        return raw
+    }
+
+    /// Return every linkifiable `T<n>` / `P<n>` token found in `markdown`, in order.
+    static func detectIDs(in markdown: String) -> [String] {
+        var found: [String] = []
+        _ = transform(markdown, collecting: &found, rewrite: false)
+        return found
+    }
+
+    /// Rewrite linkifiable `T<n>` / `P<n>` tokens in `markdown` into markdown links.
+    static func linkify(_ markdown: String) -> String {
+        var unused: [String] = []
+        return transform(markdown, collecting: &unused, rewrite: true)
+    }
+
+    static func isValidShortID(_ token: String) -> Bool {
+        let bytes = Array(token.utf8)
+        guard bytes.count >= 2 else { return false }
+        let prefix = bytes[0]
+        guard prefix == UInt8(ascii: "T") || prefix == UInt8(ascii: "P") else { return false }
+        // Positive integer without leading zero (matches `parse_work_item_selector`).
+        guard bytes[1] >= UInt8(ascii: "1") && bytes[1] <= UInt8(ascii: "9") else { return false }
+        for b in bytes.dropFirst(2) {
+            guard b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9") else { return false }
+        }
+        return true
+    }
+
+    // MARK: - Scanner
+
+    private static func transform(
+        _ markdown: String,
+        collecting ids: inout [String],
+        rewrite: Bool
+    ) -> String {
+        guard !markdown.isEmpty else { return markdown }
+
+        var output = ""
+        if rewrite {
+            output.reserveCapacity(markdown.utf8.count)
+        }
+
+        var idx = markdown.startIndex
+        let end = markdown.endIndex
+        var atLineStart = true
+        var openFenceChar: Character?
+        var openFenceLength = 0
+
+        func emit(_ slice: Substring) {
+            if rewrite {
+                output.append(contentsOf: slice)
+            }
+        }
+
+        func emitChar(_ ch: Character) {
+            if rewrite {
+                output.append(ch)
+            }
+        }
+
+        while idx < end {
+            if atLineStart {
+                let lineEnd = markdown[idx...].firstIndex(of: "\n") ?? end
+                let nextLineStart = lineEnd < end ? markdown.index(after: lineEnd) : end
+                let lineContent = markdown[idx..<lineEnd]
+                let trimmedCR = lineContent.hasSuffix("\r") ? lineContent.dropLast() : lineContent
+
+                if let fenceChar = openFenceChar {
+                    emit(markdown[idx..<nextLineStart])
+                    if isClosingFence(trimmedCR, char: fenceChar, minLength: openFenceLength) {
+                        openFenceChar = nil
+                        openFenceLength = 0
+                    }
+                    idx = nextLineStart
+                    atLineStart = true
+                    continue
+                }
+
+                if let fence = openingFence(trimmedCR) {
+                    emit(markdown[idx..<nextLineStart])
+                    openFenceChar = fence.char
+                    openFenceLength = fence.length
+                    idx = nextLineStart
+                    atLineStart = true
+                    continue
+                }
+
+                if isLinkReferenceDefinition(trimmedCR) {
+                    emit(markdown[idx..<nextLineStart])
+                    idx = nextLineStart
+                    atLineStart = true
+                    continue
+                }
+            }
+
+            let ch = markdown[idx]
+            if ch == "\n" {
+                emitChar(ch)
+                idx = markdown.index(after: idx)
+                atLineStart = true
+                continue
+            }
+            atLineStart = false
+
+            // Backslash escape: preserve `\` and the escaped character literally.
+            if ch == "\\" {
+                let next = markdown.index(after: idx)
+                if next < end {
+                    let afterEscaped = markdown.index(after: next)
+                    emit(markdown[idx..<afterEscaped])
+                    if markdown[next] == "\n" { atLineStart = true }
+                    idx = afterEscaped
+                    continue
+                }
+            }
+
+            // Inline code span (arbitrary matching backtick count).
+            if ch == "`" {
+                let runEnd = advanceWhile(in: markdown, from: idx) { $0 == "`" }
+                let tickCount = markdown.distance(from: idx, to: runEnd)
+                if let spanEnd = findClosingCodeSpan(in: markdown, after: runEnd, tickCount: tickCount) {
+                    let span = markdown[idx..<spanEnd]
+                    emit(span)
+                    if span.last == "\n" { atLineStart = true }
+                    idx = spanEnd
+                    continue
+                } else {
+                    emit(markdown[idx..<runEnd])
+                    idx = runEnd
+                    continue
+                }
+            }
+
+            // Existing markdown link `[...](...)`, `[...][...]`, or image `![...](...)`.
+            if ch == "[" || (ch == "!" && nextChar(in: markdown, after: idx) == "[") {
+                if let linkEnd = matchMarkdownLinkOrImage(in: markdown, from: idx) {
+                    let span = markdown[idx..<linkEnd]
+                    emit(span)
+                    if span.last == "\n" { atLineStart = true }
+                    idx = linkEnd
+                    continue
+                }
+            }
+
+            // Autolink `<https://...>` / `<mailto:...>` or inline HTML tag `<...>`.
+            if ch == "<", let angleEnd = matchAutolinkOrHTMLTag(in: markdown, from: idx) {
+                emit(markdown[idx..<angleEnd])
+                idx = angleEnd
+                continue
+            }
+
+            // Bare URL `http://...`, `https://...`, or `boss-work-item://...`.
+            if (ch == "h" || ch == "H" || ch == "b" || ch == "B"),
+               let urlEnd = matchBareURL(in: markdown, from: idx) {
+                emit(markdown[idx..<urlEnd])
+                idx = urlEnd
+                continue
+            }
+
+            // Candidate work-item short id (`T<n>` or `P<n>`).
+            if (ch == "T" || ch == "P"),
+               let tokenEnd = matchWorkItemToken(in: markdown, at: idx) {
+                let token = String(markdown[idx..<tokenEnd])
+                ids.append(token)
+                if rewrite {
+                    output.append("[\(token)](\(scheme)://\(revealHost)/\(token))")
+                }
+                idx = tokenEnd
+                continue
+            }
+
+            emitChar(ch)
+            idx = markdown.index(after: idx)
+        }
+
+        return rewrite ? output : markdown
+    }
+
+    private static func nextChar(in s: String, after idx: String.Index) -> Character? {
+        let next = s.index(after: idx)
+        return next < s.endIndex ? s[next] : nil
+    }
+
+    private static func advanceWhile(
+        in s: String,
+        from start: String.Index,
+        predicate: (Character) -> Bool
+    ) -> String.Index {
+        var i = start
+        while i < s.endIndex, predicate(s[i]) {
+            i = s.index(after: i)
+        }
+        return i
+    }
+
+    private static func findClosingCodeSpan(
+        in s: String,
+        after start: String.Index,
+        tickCount: Int
+    ) -> String.Index? {
+        var i = start
+        while i < s.endIndex {
+            // Do not cross a blank line (paragraph boundary) looking for a closing backtick.
+            if s[i] == "\n" {
+                let next = s.index(after: i)
+                if next < s.endIndex, s[next] == "\n" {
+                    return nil
+                }
+            }
+            if s[i] == "`" {
+                let runEnd = advanceWhile(in: s, from: i) { $0 == "`" }
+                if s.distance(from: i, to: runEnd) == tickCount {
+                    return runEnd
+                }
+                i = runEnd
+                continue
+            }
+            i = s.index(after: i)
+        }
+        return nil
+    }
+
+    private static func matchMarkdownLinkOrImage(in s: String, from start: String.Index) -> String.Index? {
+        var i = start
+        if s[i] == "!" {
+            i = s.index(after: i)
+        }
+        guard i < s.endIndex, s[i] == "[" else { return nil }
+        i = s.index(after: i)
+
+        var bracketDepth = 1
+        while i < s.endIndex, bracketDepth > 0 {
+            let ch = s[i]
+            if ch == "\\" {
+                let next = s.index(after: i)
+                i = next < s.endIndex ? s.index(after: next) : s.endIndex
+                continue
+            }
+            if ch == "`" {
+                let runEnd = advanceWhile(in: s, from: i) { $0 == "`" }
+                let count = s.distance(from: i, to: runEnd)
+                if let close = findClosingCodeSpan(in: s, after: runEnd, tickCount: count) {
+                    i = close
+                    continue
+                }
+                i = runEnd
+                continue
+            }
+            if ch == "\n" {
+                let next = s.index(after: i)
+                if next < s.endIndex, s[next] == "\n" { return nil }
+            }
+            if ch == "[" {
+                bracketDepth += 1
+            } else if ch == "]" {
+                bracketDepth -= 1
+            }
+            i = s.index(after: i)
+        }
+        guard bracketDepth == 0, i < s.endIndex else { return nil }
+
+        // Inline link destination `(...)`.
+        if s[i] == "(" {
+            i = s.index(after: i)
+            var parenDepth = 1
+            while i < s.endIndex, parenDepth > 0 {
+                let ch = s[i]
+                if ch == "\\" {
+                    let next = s.index(after: i)
+                    i = next < s.endIndex ? s.index(after: next) : s.endIndex
+                    continue
+                }
+                if ch == "\n" {
+                    let next = s.index(after: i)
+                    if next < s.endIndex, s[next] == "\n" { return nil }
+                }
+                if ch == "(" {
+                    parenDepth += 1
+                } else if ch == ")" {
+                    parenDepth -= 1
+                }
+                i = s.index(after: i)
+            }
+            return parenDepth == 0 ? i : nil
+        }
+
+        // Reference link `[label][ref]`.
+        if s[i] == "[" {
+            i = s.index(after: i)
+            while i < s.endIndex {
+                let ch = s[i]
+                if ch == "\n" { return nil }
+                if ch == "]" { return s.index(after: i) }
+                i = s.index(after: i)
+            }
+        }
+        return nil
+    }
+
+    private static func matchAutolinkOrHTMLTag(in s: String, from start: String.Index) -> String.Index? {
+        guard start < s.endIndex, s[start] == "<" else { return nil }
+        let afterOpen = s.index(after: start)
+        guard afterOpen < s.endIndex else { return nil }
+        let first = s[afterOpen]
+        guard first.isASCII && (first.isLetter || first == "/") else { return nil }
+
+        var i = afterOpen
+        while i < s.endIndex {
+            let ch = s[i]
+            if ch == "\n" || ch == "<" { return nil }
+            if ch == ">" { return s.index(after: i) }
+            i = s.index(after: i)
+        }
+        return nil
+    }
+
+    private static func matchBareURL(in s: String, from start: String.Index) -> String.Index? {
+        let rest = s[start...]
+        let lowerPrefix = rest.prefix(scheme.count + 3).lowercased()
+        guard lowerPrefix.hasPrefix("https://")
+            || lowerPrefix.hasPrefix("http://")
+            || lowerPrefix.hasPrefix("\(scheme)://")
+        else { return nil }
+        if start > s.startIndex {
+            let prev = s[s.index(before: start)]
+            if isBoundaryBlockingChar(prev) { return nil }
+        }
+        var i = start
+        while i < s.endIndex {
+            let ch = s[i]
+            if ch.isWhitespace || ch == ")" || ch == "]" || ch == ">" || ch == "\"" || ch == "'" {
+                break
+            }
+            i = s.index(after: i)
+        }
+        return i
+    }
+
+    private static func matchWorkItemToken(in s: String, at start: String.Index) -> String.Index? {
+        if start > s.startIndex {
+            let prev = s[s.index(before: start)]
+            if isBoundaryBlockingChar(prev) { return nil }
+        }
+        let firstDigitIdx = s.index(after: start)
+        guard firstDigitIdx < s.endIndex else { return nil }
+        guard let firstASCII = s[firstDigitIdx].asciiValue,
+              firstASCII >= UInt8(ascii: "1") && firstASCII <= UInt8(ascii: "9")
+        else { return nil }
+
+        var i = s.index(after: firstDigitIdx)
+        while i < s.endIndex,
+              let ascii = s[i].asciiValue,
+              ascii >= UInt8(ascii: "0") && ascii <= UInt8(ascii: "9") {
+            i = s.index(after: i)
+        }
+        if i < s.endIndex {
+            let next = s[i]
+            if isBoundaryBlockingChar(next) { return nil }
+        }
+        return i
+    }
+
+    private static func isBoundaryBlockingChar(_ ch: Character) -> Bool {
+        guard let ascii = ch.asciiValue else { return false }
+        return (ascii >= UInt8(ascii: "a") && ascii <= UInt8(ascii: "z"))
+            || (ascii >= UInt8(ascii: "A") && ascii <= UInt8(ascii: "Z"))
+            || (ascii >= UInt8(ascii: "0") && ascii <= UInt8(ascii: "9"))
+            || ascii == UInt8(ascii: "_")
+            || ascii == UInt8(ascii: "/")
+    }
+
+    private static func stripBlockPrefix(_ line: Substring) -> Substring {
+        var idx = line.startIndex
+        while idx < line.endIndex {
+            let ch = line[idx]
+            if ch == " " || ch == "\t" || ch == ">" {
+                idx = line.index(after: idx)
+            } else {
+                break
+            }
+        }
+        return line[idx...]
+    }
+
+    private static func openingFence(_ line: Substring) -> (char: Character, length: Int)? {
+        let content = stripBlockPrefix(line)
+        guard let ch = content.first, ch == "`" || ch == "~" else { return nil }
+        var idx = content.startIndex
+        var count = 0
+        while idx < content.endIndex, content[idx] == ch {
+            count += 1
+            idx = content.index(after: idx)
+        }
+        guard count >= 3 else { return nil }
+        if ch == "`", content[idx...].contains("`") { return nil }
+        return (ch, count)
+    }
+
+    private static func isClosingFence(_ line: Substring, char: Character, minLength: Int) -> Bool {
+        let content = stripBlockPrefix(line)
+        var idx = content.startIndex
+        var count = 0
+        while idx < content.endIndex, content[idx] == char {
+            count += 1
+            idx = content.index(after: idx)
+        }
+        guard count >= minLength else { return false }
+        return content[idx...].allSatisfy { $0 == " " || $0 == "\t" }
+    }
+
+    private static func isLinkReferenceDefinition(_ line: Substring) -> Bool {
+        var idx = line.startIndex
+        var leadingSpaces = 0
+        while idx < line.endIndex, line[idx] == " ", leadingSpaces < 3 {
+            leadingSpaces += 1
+            idx = line.index(after: idx)
+        }
+        guard idx < line.endIndex, line[idx] == "[" else { return false }
+        idx = line.index(after: idx)
+        guard idx < line.endIndex else { return false }
+        while idx < line.endIndex {
+            if line[idx] == "]" {
+                let after = line.index(after: idx)
+                return after < line.endIndex && line[after] == ":"
+            }
+            if line[idx] == "[" { return false }
+            idx = line.index(after: idx)
+        }
+        return false
+    }
+}

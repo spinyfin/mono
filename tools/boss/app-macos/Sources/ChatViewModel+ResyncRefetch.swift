@@ -171,6 +171,7 @@ extension ChatViewModel {
         engine.sendGitHubAuthStatus()
         engine.sendGetEnginePoolConfig()
         commentBridge.reloadOpenLayers()
+        coordinatorChat.handleResyncRequired()
         sendResyncOnlyReads()
         if !productJoined {
             scheduleInvalidationRefetch(productID: currentSelectedProductID, includesAllOpenConsumers: true)

@@ -139,7 +139,12 @@ final class WorkFetchOwnershipTests: XCTestCase {
         model.applyEventForTest(.productsList(products: model.products))
         XCTAssertEqual(trees.count, 1)
         XCTAssertEqual(trees.first?["delta"] as? Bool, true)
-        for verb in ["subscribe", "register_app_session", "register_capabilities", "list_products",
+        let subscriptions = sent.filter { $0["type"] as? String == "subscribe" }
+        XCTAssertEqual(subscriptions.count, 2, "subscribe")
+        let subscribedTopics = Set(subscriptions.flatMap { ($0["topics"] as? [String]) ?? [] })
+        XCTAssertTrue(subscribedTopics.contains("work.products"))
+        XCTAssertTrue(subscribedTopics.contains("coordinator.chat"))
+        for verb in ["register_app_session", "register_capabilities", "list_products",
                      "list_worker_live_states", "get_engine_health",
                      "get_settings", "get_offsite_backup", "git_hub_auth_status"] {
             XCTAssertEqual(verbs.filter { $0 == verb }.count, 1, verb)

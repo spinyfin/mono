@@ -1907,6 +1907,7 @@ pub(super) async fn handle_reveal_work_item(ctx: Dispatch, req: FrontendRequest)
     let Dispatch {
         server_state,
         sink,
+        session_id,
         request_id,
         peer_pid,
         ..
@@ -1915,11 +1916,14 @@ pub(super) async fn handle_reveal_work_item(ctx: Dispatch, req: FrontendRequest)
         unreachable!()
     };
     {
-        // `bossctl reveal` is a coordinator verb for navigating
-        // the macOS app to a specific work item's card. Same
-        // authority tier as `focus_worker_pane` — it's a UI
-        // steering RPC invoked from the Boss pane or app shell.
-        if !server_state.authorize_rpc(RpcTier::AppOrBoss, peer_pid) {
+        // `bossctl reveal` is a coordinator verb, and the macOS app also
+        // sends `RevealWorkItem` when clicking work-item links in the
+        // coordinator chat panel so the panel inherits the engine's short-id
+        // resolution rules. Admit the registered app session explicitly as
+        // well as any caller matching `RpcTier::AppOrBoss`.
+        let authorized = coordinator_chat::is_app_session(&server_state, &session_id).await
+            || server_state.authorize_rpc(RpcTier::AppOrBoss, peer_pid);
+        if !authorized {
             tracing::warn!(
                 peer_pid = ?peer_pid,
                 id = %id,
@@ -1934,26 +1938,35 @@ pub(super) async fn handle_reveal_work_item(ctx: Dispatch, req: FrontendRequest)
             );
             return;
         }
-        match server_state.reveal_work_item(&id).await {
-            Ok(canonical_id) => {
-                tracing::info!(
-                    id = %id,
-                    canonical_id = %canonical_id,
-                    "reveal_work_item: card highlighted",
-                );
-                send_response(&sink, &request_id, FrontendEvent::WorkItemRevealed { id: canonical_id });
+        // `reveal_work_item` sends an `EngineToAppRequest::RevealWorkItem`
+        // round-trip to the registered app session. When the app session
+        // itself initiated this request, awaiting inline inside
+        // `handle_frontend_connection`'s read loop would block reading the
+        // app's own `EngineResponse` until the 8s timeout expires. Detach
+        // the round-trip onto a background task so the read loop stays free
+        // and the reply still lands on the original `request_id`.
+        boss_task_scope::spawn(async move {
+            match server_state.reveal_work_item(&id).await {
+                Ok(canonical_id) => {
+                    tracing::info!(
+                        id = %id,
+                        canonical_id = %canonical_id,
+                        "reveal_work_item: card highlighted",
+                    );
+                    send_response(&sink, &request_id, FrontendEvent::WorkItemRevealed { id: canonical_id });
+                }
+                Err(err) => {
+                    tracing::warn!(?err, id = %id, "reveal_work_item failed");
+                    send_response(
+                        &sink,
+                        &request_id,
+                        FrontendEvent::WorkError {
+                            message: format!("reveal_work_item: {err}"),
+                        },
+                    );
+                }
             }
-            Err(err) => {
-                tracing::warn!(?err, id = %id, "reveal_work_item failed");
-                send_response(
-                    &sink,
-                    &request_id,
-                    FrontendEvent::WorkError {
-                        message: format!("reveal_work_item: {err}"),
-                    },
-                );
-            }
-        }
+        });
     }
 }
 

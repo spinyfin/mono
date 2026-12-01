@@ -834,4 +834,286 @@ extension EngineClient {
         }
         return seg
     }
+
+    // MARK: - Coordinator Chat
+
+    private func parseCoordinatorUInt64(_ value: Any?) -> UInt64? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID()
+        else { return nil }
+        if number.doubleValue < 0 { return nil }
+        return number.uint64Value
+    }
+
+    private func parseCoordinatorInt(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID()
+        else { return nil }
+        return number.intValue
+    }
+
+    private func parseCoordinatorDouble(_ value: Any?) -> Double? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID()
+        else { return nil }
+        return number.doubleValue
+    }
+
+    func parseCoordinatorChatTopicEvent(_ payload: [String: Any]) -> CoordinatorChatTopicEvent? {
+        guard payload["type"] as? String == "coordinator_chat",
+              let generation = payload["generation"] as? String,
+              let updatePayload = payload["update"] as? [String: Any],
+              let update = parseCoordinatorChatTopicUpdate(updatePayload)
+        else { return nil }
+        return CoordinatorChatTopicEvent(generation: generation, update: update)
+    }
+
+    func parseCoordinatorChatTopicUpdate(_ payload: [String: Any]) -> CoordinatorChatTopicUpdate? {
+        guard let type = payload["type"] as? String else { return nil }
+        switch type {
+        case "item":
+            guard let itemPayload = payload["item"] as? [String: Any],
+                  let item = parseCoordinatorChatItem(itemPayload)
+            else { return nil }
+            return .item(item)
+        case "delta":
+            guard let deltaPayload = payload["delta"] as? [String: Any],
+                  let delta = parseCoordinatorChatDelta(deltaPayload)
+            else { return nil }
+            return .delta(delta)
+        case "state":
+            guard let statePayload = payload["state"] as? [String: Any],
+                  let state = parseCoordinatorChatConnectionState(statePayload)
+            else { return nil }
+            return .state(state)
+        default:
+            return nil
+        }
+    }
+
+    func parseCoordinatorChatOutcome(_ payload: [String: Any]) -> CoordinatorChatOutcome? {
+        guard let type = payload["type"] as? String else { return nil }
+        switch type {
+        case "backend_not_running":
+            guard let reason = payload["reason"] as? String else { return nil }
+            return .backendNotRunning(reason: reason)
+        case "sent":
+            guard let clientMessageId = payload["client_message_id"] as? String else { return nil }
+            return .sent(clientMessageId: clientMessageId)
+        case "cancelled":
+            let rawDrafts = payload["returned_to_composer"] as? [[String: Any]] ?? []
+            let drafts = rawDrafts.compactMap { entry -> CoordinatorChatReturnedDraft? in
+                guard let text = entry["text"] as? String else { return nil }
+                return CoordinatorChatReturnedDraft(
+                    clientMessageId: entry["client_message_id"] as? String,
+                    text: text
+                )
+            }
+            return .cancelled(returnedToComposer: drafts)
+        case "permission_answered":
+            guard let requestId = payload["request_id"] as? String else { return nil }
+            return .permissionAnswered(requestId: requestId)
+        case "fetch":
+            guard let generation = payload["generation"] as? String,
+                  let lastSeq = parseCoordinatorUInt64(payload["last_seq"]),
+                  let statePayload = payload["state"] as? [String: Any],
+                  let state = parseCoordinatorChatConnectionState(statePayload)
+            else { return nil }
+            let rawItems = payload["items"] as? [[String: Any]] ?? []
+            let items = rawItems.compactMap(parseCoordinatorChatItem)
+            let inProgress = (payload["in_progress"] as? [String: Any]).flatMap(parseCoordinatorChatInProgressMessage)
+            return .fetch(CoordinatorChatFetchOutcome(
+                generation: generation,
+                items: items,
+                lastSeq: lastSeq,
+                state: state,
+                inProgress: inProgress
+            ))
+        default:
+            return nil
+        }
+    }
+
+    func parseCoordinatorChatConnectionState(_ payload: [String: Any]) -> CoordinatorChatConnectionState? {
+        let phase: CoordinatorChatConnectionPhase
+        if let phasePayload = payload["phase"] as? [String: Any],
+           let phaseName = phasePayload["phase"] as? String {
+            switch phaseName {
+            case "starting": phase = .starting
+            case "initializing": phase = .initializing
+            case "idle": phase = .idle
+            case "working": phase = .working
+            case "waiting_for_permission": phase = .waitingForPermission
+            case "failed":
+                phase = .failed(reason: phasePayload["reason"] as? String ?? "Coordinator chat failed")
+            default:
+                phase = .unknown
+            }
+        } else {
+            phase = .starting
+        }
+        let usage = (payload["usage"] as? [String: Any]).flatMap(parseCoordinatorChatUsage)
+        return CoordinatorChatConnectionState(
+            authState: CoordinatorChatAuthState(wire: payload["auth_state"] as? String),
+            cancelRequested: payload["cancel_requested"] as? Bool ?? false,
+            lastSeq: parseCoordinatorUInt64(payload["last_seq"]) ?? 0,
+            phase: phase,
+            supportsAsyncTasks: payload["supports_async_tasks"] as? Bool ?? false,
+            supportsBackgroundSubagents: payload["supports_background_subagents"] as? Bool ?? false,
+            agentName: payload["agent_name"] as? String,
+            agentVersion: payload["agent_version"] as? String,
+            mode: payload["mode"] as? String,
+            model: payload["model"] as? String,
+            sessionId: payload["session_id"] as? String,
+            usage: usage
+        )
+    }
+
+    func parseCoordinatorChatUsage(_ payload: [String: Any]) -> CoordinatorChatUsage? {
+        guard let size = parseCoordinatorUInt64(payload["size"]),
+              let used = parseCoordinatorUInt64(payload["used"])
+        else { return nil }
+        return CoordinatorChatUsage(
+            size: size,
+            used: used,
+            costAmount: parseCoordinatorDouble(payload["cost_amount"]),
+            costCurrency: payload["cost_currency"] as? String,
+            model: payload["model"] as? String
+        )
+    }
+
+    func parseCoordinatorChatInProgressMessage(_ payload: [String: Any]) -> CoordinatorChatInProgressMessage? {
+        guard let itemId = payload["item_id"] as? String,
+              let startedSeq = parseCoordinatorUInt64(payload["started_seq"]),
+              let updatedSeq = parseCoordinatorUInt64(payload["updated_seq"]),
+              let text = payload["text"] as? String
+        else { return nil }
+        return CoordinatorChatInProgressMessage(
+            itemId: itemId,
+            startedSeq: startedSeq,
+            updatedSeq: updatedSeq,
+            role: CoordinatorChatMessageRole(wire: payload["role"] as? String),
+            text: text
+        )
+    }
+
+    func parseCoordinatorChatDelta(_ payload: [String: Any]) -> CoordinatorChatMessageDelta? {
+        guard let itemId = payload["item_id"] as? String,
+              let seq = parseCoordinatorUInt64(payload["seq"]),
+              let offset = parseCoordinatorInt(payload["offset"]),
+              offset >= 0,
+              let text = payload["text"] as? String
+        else { return nil }
+        return CoordinatorChatMessageDelta(itemId: itemId, seq: seq, offset: offset, text: text)
+    }
+
+    func parseCoordinatorChatItem(_ payload: [String: Any]) -> CoordinatorChatItem? {
+        guard let id = payload["id"] as? String,
+              let seq = parseCoordinatorUInt64(payload["seq"]),
+              let updatedSeq = parseCoordinatorUInt64(payload["updated_seq"]),
+              let tsMs = parseCoordinatorUInt64(payload["ts_ms"]),
+              let kindPayload = payload["kind"] as? [String: Any],
+              let kind = parseCoordinatorChatItemKind(kindPayload)
+        else { return nil }
+        return CoordinatorChatItem(id: id, seq: seq, updatedSeq: updatedSeq, tsMs: tsMs, kind: kind)
+    }
+
+    func parseCoordinatorChatItemKind(_ payload: [String: Any]) -> CoordinatorChatItemKind? {
+        guard let type = payload["type"] as? String else { return nil }
+        switch type {
+        case "message":
+            guard let text = payload["text"] as? String else { return nil }
+            return .message(CoordinatorChatMessageItem(
+                role: CoordinatorChatMessageRole(wire: payload["role"] as? String),
+                text: text,
+                clientMessageId: payload["client_message_id"] as? String,
+                messageId: payload["message_id"] as? String,
+                sender: payload["sender"] as? String
+            ))
+        case "thought":
+            guard let text = payload["text"] as? String else { return nil }
+            return .thought(CoordinatorChatThoughtItem(text: text))
+        case "tool_call":
+            guard let toolCallId = payload["tool_call_id"] as? String,
+                  let title = payload["title"] as? String
+            else { return nil }
+            return .toolCall(CoordinatorChatToolCallItem(
+                toolCallId: toolCallId,
+                blockedByAutoMode: payload["blocked_by_auto_mode"] as? Bool ?? false,
+                status: CoordinatorChatToolStatus(wire: payload["status"] as? String),
+                title: title,
+                toolKind: CoordinatorChatToolKind(wire: payload["tool_kind"] as? String),
+                input: payload["input"] as? String,
+                nonExecutionKind: payload["non_execution_kind"] as? String,
+                output: payload["output"] as? String,
+                parentToolCallId: payload["parent_tool_call_id"] as? String,
+                toolName: payload["tool_name"] as? String
+            ))
+        case "permission_request":
+            guard let requestId = payload["request_id"] as? String,
+                  let title = payload["title"] as? String
+            else { return nil }
+            let rawOptions = payload["options"] as? [[String: Any]] ?? []
+            let options = rawOptions.compactMap { entry -> CoordinatorChatPermissionOption? in
+                guard let optionId = entry["option_id"] as? String,
+                      let name = entry["name"] as? String
+                else { return nil }
+                return CoordinatorChatPermissionOption(
+                    optionId: optionId,
+                    optionKind: CoordinatorChatPermissionOptionKind(wire: entry["option_kind"] as? String),
+                    name: name
+                )
+            }
+            let resolution: CoordinatorChatPermissionResolution
+            if let resPayload = payload["resolution"] as? [String: Any],
+               let status = resPayload["status"] as? String {
+                switch status {
+                case "pending":
+                    resolution = .pending
+                case "selected":
+                    resolution = .selected(
+                        optionId: resPayload["option_id"] as? String ?? "",
+                        optionName: resPayload["option_name"] as? String
+                    )
+                case "cancelled":
+                    resolution = .cancelled(withdrawn: resPayload["withdrawn"] as? Bool ?? false)
+                default:
+                    resolution = .unknown
+                }
+            } else {
+                resolution = .pending
+            }
+            return .permissionRequest(CoordinatorChatPermissionRequestItem(
+                requestId: requestId,
+                options: options,
+                resolution: resolution,
+                title: title,
+                toolKind: CoordinatorChatToolKind(wire: payload["tool_kind"] as? String),
+                input: payload["input"] as? String,
+                toolCallId: payload["tool_call_id"] as? String
+            ))
+        case "turn_boundary":
+            let origin = (payload["origin"] as? String).map { CoordinatorChatTurnOrigin(wire: $0) }
+            return .turnBoundary(CoordinatorChatTurnBoundaryItem(
+                agentInitiated: payload["agent_initiated"] as? Bool ?? false,
+                error: payload["error"] as? String,
+                origin: origin,
+                stopReason: payload["stop_reason"] as? String
+            ))
+        case "notice":
+            guard let text = payload["text"] as? String else { return nil }
+            return .notice(CoordinatorChatNoticeItem(
+                noticeKind: CoordinatorChatNoticeKind(wire: payload["notice_kind"] as? String),
+                text: text,
+                postTokens: parseCoordinatorUInt64(payload["post_tokens"]),
+                preTokens: parseCoordinatorUInt64(payload["pre_tokens"]),
+                trigger: payload["trigger"] as? String
+            ))
+        case "usage":
+            guard let usage = parseCoordinatorChatUsage(payload) else { return nil }
+            return .usage(usage)
+        default:
+            return .unknown(rawType: type)
+        }
+    }
 }

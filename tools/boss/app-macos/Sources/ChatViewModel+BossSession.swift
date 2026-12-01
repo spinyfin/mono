@@ -24,8 +24,10 @@ extension ChatViewModel {
         }
         attachedCoordinatorModel = request.model
         attachedCoordinatorSpawnToken = request.spawnToken
+        attachedCoordinatorBackend = request.backend
         coordinatorUpdateAvailable = request.newerInstalledClaudeVersion
         refreshCoordinatorModelRecreateConfirmation()
+        coordinatorChat.coordinatorAttached(backend: request.backend)
     }
 
     func confirmCoordinatorModelRecreate() {
@@ -53,15 +55,30 @@ extension ChatViewModel {
         beginCoordinatorReset(token: token, reason: .operatorReset)
     }
 
-    private func beginCoordinatorReset(token: String, reason: CoordinatorRecreateReason) {
+    /// Replace a failed or undesired chat-backed coordinator with the terminal
+    /// backend without waiting on a handoff request to the broken session.
+    func resetCoordinatorForBackendSwitch(token: String) {
+        logCoordinatorReset("confirmed", source: "chat_backend_fallback")
+        beginCoordinatorReset(token: token, reason: .operatorReset, forceWithoutHandoff: true)
+    }
+
+    private func beginCoordinatorReset(
+        token: String,
+        reason: CoordinatorRecreateReason,
+        forceWithoutHandoff: Bool = false
+    ) {
         guard !coordinatorResetWaiting else { return }
         guard !engine.hasUnsentAction(kind: "recreate_coordinator"), canSubmitUserActions() else { return }
         pendingCoordinatorReset = (token, reason)
-        coordinatorResetForced = false
+        coordinatorResetForced = forceWithoutHandoff
         coordinatorResetDeliveryFailed = false
         coordinatorResetDeliveryFailureReason = nil
         coordinatorResetWaiting = true
-        engine.sendRecreateCoordinator(expectedSpawnToken: token, reason: reason)
+        engine.sendRecreateCoordinator(
+            expectedSpawnToken: token,
+            reason: reason,
+            forceWithoutHandoff: forceWithoutHandoff
+        )
     }
 
     func forceCoordinatorReset() {
@@ -99,6 +116,15 @@ extension ChatViewModel {
             return true
         }
         clearCoordinatorReset()
+        if coordinatorChat.isSwitchingToTerminal {
+            if message.contains("coordinator changed before confirmation") {
+                // Disabling `coordinator_native_chat` already triggered
+                // engine-side terminal recovery when the DB token moved on.
+                return true
+            }
+            coordinatorChat.noteSwitchToTerminalFailed(message)
+            return true
+        }
         return false
     }
 

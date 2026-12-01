@@ -1414,4 +1414,28 @@ extension EngineClient {
             "attempt_id": attempt.id,
         ], queueIfDisconnected: true)
     }
+
+    // MARK: - Coordinator Chat
+
+    /// Fetch coordinator-chat items created or updated after journal sequence
+    /// `afterSeq`, together with connection state and any in-progress message.
+    @discardableResult
+    func sendCoordinatorChatFetch(afterSeq: UInt64) -> String? {
+        sendLine([
+            "type": "coordinator_chat",
+            "op": "fetch",
+            "after_seq": NSNumber(value: afterSeq),
+        ], queueIfDisconnected: false, reportIfDisconnected: false)
+    }
+
+    /// Ask the engine to resolve `id` (a short-form work-item id such as `T42`
+    /// or `P7`, or a canonical id) using the engine's selected-product rules
+    /// and reveal that work item in the app.
+    @discardableResult
+    func sendRevealWorkItem(id: String) -> String? {
+        sendLine([
+            "type": "reveal_work_item",
+            "id": id,
+        ])
+    }
 }

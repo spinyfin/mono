@@ -860,6 +860,9 @@ final class EngineClient: @unchecked Sendable {
             } else if eventType == "worker_pane_capture",
                       let capture = RemotePaneCapture(wire: eventPayload) {
                 emit(.workerPaneCapture(capture))
+            } else if eventType == "coordinator_chat",
+                      let chatEvent = parseCoordinatorChatTopicEvent(eventPayload) {
+                emit(.coordinatorChatTopicEvent(chatEvent))
             }
         case "products_list":
             let products = (payload["products"] as? [[String: Any]] ?? []).compactMap(parseProduct)
@@ -1878,6 +1881,17 @@ final class EngineClient: @unchecked Sendable {
                 break
             }
             emit(.commentsReviseDocResult(outcome: outcome))
+        case "coordinator_chat_result":
+            guard let outcomePayload = payload["outcome"] as? [String: Any],
+                  let outcome = parseCoordinatorChatOutcome(outcomePayload)
+            else {
+                emit(.error(message: "received invalid coordinator_chat_result payload", requestId: envelopeRequestId))
+                break
+            }
+            emit(.coordinatorChatResult(outcome: outcome, requestId: envelopeRequestId))
+        case "work_item_revealed":
+            let id = payload["id"] as? String ?? ""
+            emit(.workItemRevealed(id: id, requestId: envelopeRequestId))
         default:
             return false
         }

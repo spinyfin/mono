@@ -42,6 +42,13 @@ enum EngineEvent {
     /// A read-only text snapshot (or the reason there is none) of a remote
     /// worker's pane, pushed on `pane_capture.<run_id>` while subscribed.
     case workerPaneCapture(RemotePaneCapture)
+    /// A coordinator-chat push published on `coordinator.chat`: completed item,
+    /// streaming delta, or connection-state change (including a failed start).
+    case coordinatorChatTopicEvent(CoordinatorChatTopicEvent)
+    /// Reply to `FrontendRequest::CoordinatorChat` (`coordinator_chat_result`).
+    case coordinatorChatResult(outcome: CoordinatorChatOutcome, requestId: String?)
+    /// Reply to `FrontendRequest::RevealWorkItem` (`work_item_revealed`).
+    case workItemRevealed(id: String, requestId: String?)
     case workInvalidated(topic: String, productId: String?, itemIds: [String], invalidationClass: InvalidationClass = .structural)
     /// Reply to `get_work_runtime_patch`: the named cards, and the rest of
     /// each one's revision chain, re-read without a board assembly. `absent`
