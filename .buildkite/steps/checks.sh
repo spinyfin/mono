@@ -19,12 +19,22 @@ set -euo pipefail
 # much slower because its embedded wasmtime/Cranelift JIT runs unoptimized
 # (~17x slower per docs/investigations/checkleft-lib-test-wasm-compile-timeout.md),
 # which costs more than the re-analysis a shared fastbuild config would save.
-# checkleft's own bazel invocations read CI_BAZEL_FLAGS, so the analysis cache
-# stays shared.
 # Do not set CI_BAZEL_VERIFY_ONLY: ci-strip is not used here.
 CI_BAZEL_STEP_FLAGS="--compilation_mode=opt"
 CI_REMOTE_EXECUTION_ALLOWED=1
 source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"
+
+# Tool-install above used --compilation_mode=opt via CI_BAZEL_FLAGS. Drop it
+# before checkleft runs: lint/rust's clippy aspect already passes
+# capture_clippy_output / clippy_error_format, which discard the analysis
+# cache, so sharing opt with the checkleft binary does not preserve it.
+# Leaving opt on the aspect re-keys every rustc action away from CI's
+# fastbuild cache and opt-compiles widely-depended crates (protocol, engine
+# app, cli) — that exceeded lint/rust's 10-minute budget on consecutive
+# checks jobs with no clippy findings.
+CI_BAZEL_FLAGS="${CI_BAZEL_FLAGS//--compilation_mode=opt/}"
+export CI_BAZEL_FLAGS
+echo "--- [checks] clippy/aspect bazel flags: ${CI_BAZEL_FLAGS}"
 
 echo "--- [checks] running checks"
 # checkleft already defaults --show-progress off outside an interactive

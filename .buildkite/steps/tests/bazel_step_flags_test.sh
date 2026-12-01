@@ -124,6 +124,16 @@ for script in checks.sh integrity-checkleft.sh; do
     "checkleft step ${script} must not select ci-strip"
 done
 
+# checks.sh installs checkleft in opt, then must strip that flag so clippy
+# aspect builds share CI's fastbuild rustc cache. integrity-checkleft.sh is
+# --all and keeps opt; do not copy the strip there without measuring it.
+if ! grep -Fq 'CI_BAZEL_FLAGS="${CI_BAZEL_FLAGS//--compilation_mode=opt/}"' "${steps}/checks.sh"; then
+  fail "checks.sh must strip --compilation_mode=opt from CI_BAZEL_FLAGS before checkleft run"
+fi
+if grep -q 'CI_BAZEL_FLAGS="${CI_BAZEL_FLAGS//--compilation_mode=opt/}"' "${steps}/integrity-checkleft.sh"; then
+  fail "integrity-checkleft.sh must not strip --compilation_mode=opt (opt remains for --all)"
+fi
+
 for script in boss-release.sh checkleft-release.sh release-release.sh \
   changelog-release.sh spoke-release.sh repobin-release.sh; do
   assert_before_source "$script" '^CI_BAZEL_STEP_FLAGS="--compilation_mode=opt"' \
