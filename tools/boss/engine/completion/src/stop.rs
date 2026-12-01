@@ -1820,52 +1820,41 @@ must not be asked to open one",
     ///
     /// [`AgentDriver::extract_error_from_transcript`]: crate::driver::AgentDriver::extract_error_from_transcript
     pub(super) async fn recover_fatal_driver_detail(&self, execution_id: &str) -> RecoveredFatalDriverDetail {
-        // Waits out the transcript flush race before the file is read below.
-        let _ = self.read_final_triage_message(execution_id).await;
-        let driver = crate::driver_transcript::driver_for_spawned_execution(&self.work_db, execution_id)
-            .or_else(|| crate::driver_transcript::driver_for_execution(&self.work_db, execution_id));
+        let view = self.read_transcript_for_fatal_recovery(execution_id).await;
+        let driver = view.driver;
 
         let mut error_parts: Vec<String> = Vec::new();
-        let mut last_prose: Option<String> = None;
-        if let Ok(Some(path)) = self.work_db.transcript_path_for_execution(execution_id)
-            && let Ok(content) = tokio::fs::read_to_string(&path).await
+        if let Some(driver) = driver.as_deref()
+            && let Some(text) = driver.extract_error_from_transcript(&view.rows)
         {
-            if let Some(driver) = driver.as_deref() {
-                let rows: Vec<serde_json::Value> =
-                    crate::driver_transcript::normalized_transcript_values(Some(driver), &content).collect();
-                if let Some(text) = driver.extract_error_from_transcript(&rows) {
-                    error_parts.push(text);
-                }
-            }
-            let events = crate::driver_transcript::parse_transcript_with_driver(driver.as_deref(), &content);
-            let prose: Vec<String> = events
-                .iter()
-                .filter_map(|event| match &event.kind {
-                    crate::transcript_markdown::TranscriptEventKind::AssistantText(text) => Some(text.clone()),
-                    _ => None,
-                })
-                .collect();
-            if let Some(fatal) = prose
-                .iter()
-                .rev()
-                .find_map(|text| text.trim().strip_prefix(CODEX_FATAL_ERROR_PREFIX).map(str::trim))
-                .filter(|text| !text.is_empty())
-            {
-                error_parts.push(fatal.to_owned());
-            }
-            last_prose = prose
-                .iter()
-                .rev()
-                .map(|text| text.trim())
-                .find(|text| !text.is_empty())
-                .map(ToOwned::to_owned);
+            error_parts.push(text);
         }
+        if let Some(fatal) = view
+            .assistant_turns
+            .iter()
+            .rev()
+            .find_map(|text| {
+                text.trim()
+                    .strip_prefix(crate::driver::codex::FATAL_ERROR_PREFIX)
+                    .map(str::trim)
+            })
+            .filter(|text| !text.is_empty())
+        {
+            error_parts.push(fatal.to_owned());
+        }
+        let last_prose = view
+            .assistant_turns
+            .iter()
+            .rev()
+            .map(|text| text.trim())
+            .find(|text| !text.is_empty())
+            .map(crate::driver::redact_diagnostic);
         if let Some(text) = driver.as_ref().and_then(|d| d.last_error_lines(execution_id)) {
             error_parts.push(text);
         }
         let mut deduped: Vec<String> = Vec::new();
         for part in error_parts {
-            let part = part.trim().to_owned();
+            let part = crate::driver::redact_diagnostic(part.trim());
             if !part.is_empty() && !deduped.contains(&part) {
                 deduped.push(part);
             }
@@ -1897,9 +1886,6 @@ must not be asked to open one",
             .build()
     }
 }
-
-/// Prefix the Codex progress normaliser puts on a rollout's fatal error turn.
-const CODEX_FATAL_ERROR_PREFIX: &str = "Codex reported a fatal error:";
 
 /// Detail recorded when a fatal boundary carried no recoverable text.
 const NO_FATAL_DIAGNOSTIC: &str = "the driver reported a fatal error but no diagnostic text was recovered from \

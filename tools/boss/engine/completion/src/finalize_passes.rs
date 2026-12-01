@@ -12,6 +12,13 @@ enum AssistantTurnRead {
     NoAssistantText { event_count: usize },
 }
 
+/// Transcript data a fatal-boundary recovery needs, read once.
+pub(super) struct FatalTranscriptView {
+    pub driver: Option<std::sync::Arc<dyn crate::driver::AgentDriver>>,
+    pub rows: Vec<serde_json::Value>,
+    pub assistant_turns: Vec<String>,
+}
+
 /// Result of [`WorkerCompletionHandler::check_pure_rebase_skip`].
 /// `post_head` carries the PR's current head OID whenever the gate got as
 /// far as fetching it, regardless of whether the gate ultimately skipped —
@@ -1975,7 +1982,7 @@ impl WorkerCompletionHandler {
         execution_id: &str,
         driver: Option<&dyn crate::driver::AgentDriver>,
     ) -> TriageTranscript {
-        match self.read_assistant_text_turns_inner(execution_id, driver).await {
+        match self.read_assistant_text_turns_inner(execution_id, driver).await.0 {
             AssistantTurnRead::Turns(turns) => TriageTranscript::FinalMessage(turns.join("\n")),
             AssistantTurnRead::NoPath => TriageTranscript::NoPath,
             AssistantTurnRead::Unreadable => TriageTranscript::Unreadable,
@@ -1983,11 +1990,14 @@ impl WorkerCompletionHandler {
         }
     }
 
+    /// Reads the assistant turns with the flush-race retry loop. Also returns
+    /// the transcript content of the last read (empty when none was read) so a
+    /// caller that needs more than the prose does not read the file again.
     async fn read_assistant_text_turns_inner(
         &self,
         execution_id: &str,
         driver: Option<&dyn crate::driver::AgentDriver>,
-    ) -> AssistantTurnRead {
+    ) -> (AssistantTurnRead, String) {
         let path = match self.work_db.transcript_path_for_execution(execution_id) {
             Ok(Some(path)) => path,
             Ok(None) => {
@@ -1995,11 +2005,11 @@ impl WorkerCompletionHandler {
                     execution_id,
                     "triage finalisation: no transcript path recorded; treating as no decision",
                 );
-                return AssistantTurnRead::NoPath;
+                return (AssistantTurnRead::NoPath, String::new());
             }
             Err(err) => {
                 tracing::warn!(execution_id, ?err, "triage finalisation: transcript lookup failed",);
-                return AssistantTurnRead::Unreadable;
+                return (AssistantTurnRead::Unreadable, String::new());
             }
         };
 
@@ -2009,6 +2019,7 @@ impl WorkerCompletionHandler {
         // a DB round trip.
         let mut last_event_count = 0usize;
         let mut last_content_len = 0usize;
+        let mut last_content = String::new();
         for attempt in 1..=TRIAGE_TRANSCRIPT_READ_ATTEMPTS {
             let content = match tokio::fs::read_to_string(&path).await {
                 Ok(content) => content,
@@ -2018,7 +2029,7 @@ impl WorkerCompletionHandler {
                         ?err,
                         "triage finalisation: failed to read transcript file",
                     );
-                    return AssistantTurnRead::Unreadable;
+                    return (AssistantTurnRead::Unreadable, String::new());
                 }
             };
             let events = crate::driver_transcript::parse_transcript_with_driver(driver, &content);
@@ -2057,10 +2068,11 @@ impl WorkerCompletionHandler {
                     assistant_turns = all_text.len(),
                     "triage finalisation: read all assistant turns for marker scan",
                 );
-                return AssistantTurnRead::Turns(all_text);
+                return (AssistantTurnRead::Turns(all_text), content);
             }
             last_event_count = events.len();
             last_content_len = content.len();
+            last_content = content;
             if attempt < TRIAGE_TRANSCRIPT_READ_ATTEMPTS {
                 tokio::time::sleep(std::time::Duration::from_millis(
                     TRIAGE_TRANSCRIPT_READ_RETRY_BASE_MS * u64::from(attempt),
@@ -2081,8 +2093,37 @@ impl WorkerCompletionHandler {
             attempts = TRIAGE_TRANSCRIPT_READ_ATTEMPTS,
             "triage finalisation: transcript had no assistant text event after flush-race retries",
         );
-        AssistantTurnRead::NoAssistantText {
-            event_count: last_event_count,
+        (
+            AssistantTurnRead::NoAssistantText {
+                event_count: last_event_count,
+            },
+            last_content,
+        )
+    }
+
+    /// Transcript view for fatal-boundary recovery: the run's driver (the
+    /// spawn-time driver when recorded, else the execution's), the normalised
+    /// transcript rows, and the assistant prose turns, from one pass of the
+    /// flush-race retry loop shared with the triage reader.
+    pub(super) async fn read_transcript_for_fatal_recovery(&self, execution_id: &str) -> FatalTranscriptView {
+        let driver = crate::driver_transcript::driver_for_spawned_execution(&self.work_db, execution_id)
+            .or_else(|| crate::driver_transcript::driver_for_execution(&self.work_db, execution_id));
+        let (read, content) = self
+            .read_assistant_text_turns_inner(execution_id, driver.as_deref())
+            .await;
+        let assistant_turns = match read {
+            AssistantTurnRead::Turns(turns) => turns,
+            _ => Vec::new(),
+        };
+        let rows = if content.is_empty() {
+            Vec::new()
+        } else {
+            crate::driver_transcript::normalized_transcript_values(driver.as_deref(), &content).collect()
+        };
+        FatalTranscriptView {
+            driver,
+            rows,
+            assistant_turns,
         }
     }
 

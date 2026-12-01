@@ -5,10 +5,16 @@
 //! These are error strings, not arbitrary pane history or successful output.
 
 use crate::WorkerErrorClass;
-use crate::provider_limit::{ProviderLimitKind, ProviderLimitSignal, contains_any, has_status_token, signal_from_text};
+use crate::provider_limit::{
+    ProviderLimitKind, ProviderLimitSignal, contains_any, has_status_token, latest_error_record, signal_from_text,
+};
 use boss_engine_utils::epoch_time::now_epoch_secs;
 
 pub(super) fn extract_agy_provider_limit(text: &str, now_epoch_s: i64) -> Option<ProviderLimitSignal> {
+    // Kind, message and reset all come from the current (latest) error
+    // record; an earlier throttle or quota line must not decide the kind of a
+    // later, different failure.
+    let text = latest_error_record(text);
     let lower = text.to_ascii_lowercase();
     let has_quota_wording = contains_any(
         &lower,
@@ -128,6 +134,23 @@ pub(super) fn classify_agy_error(text: &str) -> WorkerErrorClass {
 #[cfg(test)]
 mod tests {
     use crate::{AgentDriver, WorkerErrorClass, agy::AgyDriver};
+
+    #[test]
+    fn final_exhaustion_after_an_earlier_throttle_is_quota() {
+        let log = "errorreport.go:1 agent executor error: Quota exceeded for metric per minute. RetryDelay: 8s\n\
+                   errorreport.go:2 agent executor error: QUOTA_EXHAUSTED: You have exhausted your quota on this model.";
+        let signal = AgyDriver::default().extract_provider_limit(log, 0).unwrap();
+        assert_eq!(signal.kind, crate::ProviderLimitKind::QuotaExhausted);
+        assert!(signal.provider_message.contains("QUOTA_EXHAUSTED"), "{signal:?}");
+        assert_eq!(signal.retry_after_secs, None);
+    }
+
+    #[test]
+    fn final_non_quota_fatal_after_an_earlier_quota_line_is_not_a_limit() {
+        let log = "errorreport.go:1 agent executor error: quota reached. Resets in 3h\n\
+                   errorreport.go:2 agent executor error: invalid_argument: bad request";
+        assert!(AgyDriver::default().extract_provider_limit(log, 0).is_none());
+    }
 
     #[test]
     fn quota_is_distinct_and_wins_over_retryable_wrappers() {

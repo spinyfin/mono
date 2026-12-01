@@ -454,6 +454,45 @@ async fn fatal_agy_stop_recovers_error_message_row_without_a_log() {
 }
 
 #[tokio::test]
+async fn fatal_non_quota_diagnostics_are_redacted_everywhere_they_are_stored() {
+    let workspace = tempdir().unwrap();
+    let homes = tempdir().unwrap();
+    let _env = AgyHomesEnv::set(homes.path());
+    let (_dir, db, _product_id, _chore_id, exec_id) = fixture(workspace.path());
+    db.record_execution_launch_config(&exec_id, "agy", "gemini-3.8-flash", None)
+        .unwrap();
+    write_run_transcript(
+        &db,
+        workspace.path(),
+        &exec_id,
+        &[
+            agy_prose_row(1, "Starting."),
+            json!({"step_index": 2, "source": "MODEL", "type": "ERROR_MESSAGE", "status": "ERROR",
+                "error": "invalid_grant for bob@example.com api_key=sk-live-abcdef123456"}),
+        ],
+    );
+    write_agy_log(
+        homes.path(),
+        &exec_id,
+        "E1130 20:29:08.193734 errorreport.go:282] agent executor error: invalid_argument: refresh_token=abcdef12345\n",
+    );
+
+    let (detail, error_text) = fatal_detail(&db, &exec_id).await;
+    assert!(
+        error_text.starts_with("driver reported terminal error: "),
+        "{error_text}"
+    );
+    let attentions = db.list_attention_items(&exec_id).unwrap();
+    let bodies: Vec<&str> = attentions.iter().map(|item| item.body_markdown.as_str()).collect();
+    for leaked in ["bob@example.com", "abcdef123456", "abcdef12345"] {
+        assert!(!detail.contains(leaked), "{detail}");
+        assert!(!error_text.contains(leaked), "{error_text}");
+        assert!(bodies.iter().all(|body| !body.contains(leaked)), "{bodies:?}");
+    }
+    assert!(detail.contains("invalid_grant"), "{detail}");
+}
+
+#[tokio::test]
 async fn fatal_stop_prose_about_quota_does_not_make_a_non_quota_failure_quota() {
     let workspace = tempdir().unwrap();
     let homes = tempdir().unwrap();

@@ -902,7 +902,7 @@ impl CodexTranscriptSession {
                 // lifecycle filler, so transcript readers recover the provider's
                 // diagnostic instead of finding no assistant text at all.
                 if let Some(message) = rollout_task_complete_error_message(payload) {
-                    return Some(assistant_text(&format!("Codex reported a fatal error: {message}")));
+                    return Some(assistant_text(&format!("{} {message}", super::FATAL_ERROR_PREFIX)));
                 }
                 // A partial rollout can terminate before the canonical
                 // response_item flushes. Keep last_agent_message only in that

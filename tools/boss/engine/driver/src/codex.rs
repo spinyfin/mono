@@ -38,6 +38,11 @@ use crate::guard_python;
 pub mod guard_trace;
 mod pane_monitor;
 mod progress;
+
+/// Prefix of the assistant turn the Codex progress normaliser emits for a
+/// rollout's fatal error. Shared with fatal-boundary recovery so the two
+/// cannot drift apart.
+pub const FATAL_ERROR_PREFIX: &str = "Codex reported a fatal error:";
 mod review_guide_guard;
 pub use review_guide_guard::{review_guide_allow_rules, review_guide_deny_rules};
 mod reviewer_publish_guard;

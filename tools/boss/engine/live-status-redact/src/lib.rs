@@ -321,7 +321,7 @@ fn secret_patterns() -> &'static [Regex] {
             // Compound credential names (`refresh_token=...`,
             // `id_token: ...`, `session_cookie=...`) that the label list
             // above misses because `_` is a word character.
-            r"(?i)\b[a-z0-9_\-]*(password|passwd|secret|token|api[_\-]?key|cookie)[a-z0-9_\-]*\s*[:=]\s*[^\s,;]{4,}",
+            r"(?i)\b[a-z0-9_\-]*(password|passwd|secret|token|api[_\-]?key|cookie)\s*[:=]\s*[^\s,;]{4,}",
             // Whole authorization header values (any scheme).
             r"(?i)\bauthorization\s*[:=]\s*[^\r\n]+",
             // E-mail addresses and similar account identifiers.
@@ -423,6 +423,15 @@ mod tests {
         let out = redact_text("reading /Users/alice/.ssh/id_rsa");
         assert!(out.contains(REDACTED));
         assert!(!out.contains("id_rsa"));
+    }
+
+    #[test]
+    fn token_counters_survive_but_compound_credentials_are_redacted() {
+        for kept in ["max_tokens: 8192", "input_tokens=12345", "cache_read_tokens: 20000"] {
+            assert_eq!(redact_text(kept), kept);
+        }
+        assert!(!redact_text("refresh_token=abcdef123").contains("abcdef123"));
+        assert!(!redact_text("session_cookie=abcdef123").contains("abcdef123"));
     }
 
     #[test]

@@ -2563,8 +2563,9 @@ pub trait AgentDriver: Send + Sync {
     }
 
     /// The tail of this driver's own private error log for the run
-    /// `run_id` (the execution id), for fatal runs whose transcript carries
-    /// no error row. Bounded to a few KiB of the newest lines, with
+    /// `run_id` (the execution id). Consulted for every fatal run alongside
+    /// any transcript error rows, so its output may overlap with them;
+    /// callers dedupe. Bounded to a few KiB of the newest lines, with
     /// credentials and account identifiers redacted in place. `None` when the
     /// driver keeps no such log or it holds nothing relevant.
     fn last_error_lines(&self, _run_id: &str) -> Option<String> {
@@ -2814,7 +2815,7 @@ pub use claude::ClaudeDriver;
 pub use codex::CodexDriver;
 pub use grok::GrokDriver;
 pub use investigation_routing::InvestigationRouting;
-pub use provider_limit::{ProviderLimitKind, ProviderLimitSignal, format_quota_terminal_detail};
+pub use provider_limit::{ProviderLimitKind, ProviderLimitSignal, format_quota_terminal_detail, redact_diagnostic};
 pub use registry::{DriverRegistry, UnknownDriverSlug};
 
 pub mod test_support;

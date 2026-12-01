@@ -77,8 +77,9 @@ impl ProviderLimitSignal {
 
 /// Build a signal from `text`, parsing reset / retry-after with `now_epoch_s`.
 pub fn signal_from_text(kind: ProviderLimitKind, text: &str, now_epoch_s: i64) -> ProviderLimitSignal {
-    let reset_source = latest_relevant_line(text).unwrap_or(text);
-    let (reset_epoch_s, retry_after_secs) = parse_reset_fields(reset_source, now_epoch_s);
+    // Reset and retry-after come from the current error record only (its
+    // line plus continuation lines), never from earlier records.
+    let (reset_epoch_s, retry_after_secs) = parse_reset_fields(latest_error_record(text), now_epoch_s);
     ProviderLimitSignal {
         kind,
         provider_message: clip_to_bytes(&preferred_provider_message(text), PROVIDER_MESSAGE_MAX_BYTES),
@@ -186,19 +187,46 @@ fn preferred_provider_message(text: &str) -> String {
 }
 
 fn latest_relevant_line(text: &str) -> Option<&str> {
-    text.lines().map(str::trim).rev().find(|line| {
-        if line.is_empty() {
-            return false;
+    text.lines()
+        .map(str::trim)
+        .rev()
+        .find(|line| is_error_record_start(line))
+}
+
+fn is_error_record_start(line: &str) -> bool {
+    if line.is_empty() {
+        return false;
+    }
+    let lower = line.to_ascii_lowercase();
+    lower.contains("errorreport.go")
+        || lower.contains("agent executor error")
+        || lower.contains("resource_exhausted")
+        || lower.contains("quota")
+        || lower.contains("usage limit")
+        || lower.contains("rate_limit")
+        || lower.contains("rate limit")
+}
+
+/// The current (latest) error record in `text`: the latest line that names a
+/// provider failure plus the continuation lines after it (such as
+/// `Retry-After: 3600` or `resets Aug 25 at 7pm`). Earlier records are never
+/// included, so kind, message and reset are all derived from one record.
+/// Falls back to the whole trimmed text when no line names a failure.
+pub fn latest_error_record(text: &str) -> &str {
+    let mut offset = 0usize;
+    let mut start = None;
+    for raw in text.split_inclusive('\n') {
+        if is_error_record_start(raw.trim()) {
+            start = Some(offset);
         }
-        let lower = line.to_ascii_lowercase();
-        lower.contains("errorreport.go")
-            || lower.contains("agent executor error")
-            || lower.contains("resource_exhausted")
-            || lower.contains("quota")
-            || lower.contains("usage limit")
-            || lower.contains("rate_limit")
-            || lower.contains("rate limit")
-    })
+        offset += raw.len();
+    }
+    text[start.unwrap_or(0)..].trim()
+}
+
+/// Redact credentials and account identifiers from driver diagnostic text.
+pub fn redact_diagnostic(text: &str) -> String {
+    redact_text(text)
 }
 
 #[cfg(test)]
@@ -261,6 +289,43 @@ mod tests {
         )
         .provider_message;
         assert_eq!(msg, "quota reached on task-runner disk-queue");
+    }
+
+    #[test]
+    fn retry_after_on_continuation_line_is_parsed() {
+        let signal = signal_from_text(
+            ProviderLimitKind::RateLimit,
+            "rate_limit: too many requests\nRetry-After: 3600",
+            0,
+        );
+        assert_eq!(signal.retry_after_secs, Some(3600));
+        assert_eq!(signal.worker_error_class(0), WorkerErrorClass::QuotaExhausted);
+    }
+
+    #[test]
+    fn relative_and_absolute_reset_on_continuation_line_are_parsed() {
+        let relative = signal_from_text(
+            ProviderLimitKind::QuotaExhausted,
+            "Usage limit reached\nResets in 3h",
+            0,
+        );
+        assert_eq!(relative.reset_epoch_s, Some(3 * 3600));
+        let absolute = signal_from_text(
+            ProviderLimitKind::QuotaExhausted,
+            "Usage limit reached\nresets Aug 25 at 7pm (America/Chicago)",
+            0,
+        );
+        assert!(absolute.reset_epoch_s.is_some(), "{absolute:?}");
+    }
+
+    #[test]
+    fn earlier_records_do_not_lend_reset_fields() {
+        let signal = signal_from_text(
+            ProviderLimitKind::QuotaExhausted,
+            "quota reached. Resets in 3h\nerrorreport.go:9 quota exhausted",
+            0,
+        );
+        assert_eq!(signal.reset_epoch_s, None);
     }
 
     #[test]
