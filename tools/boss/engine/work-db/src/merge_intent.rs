@@ -1000,7 +1000,9 @@ impl WorkDb {
     /// `current_head`, if the engine's own fixes account for every step:
     /// `[approved, .., current]`. Each hop is a fix that succeeded and
     /// recorded the head it started from and the head it produced, taken
-    /// from `ci_remediations` and `conflict_resolutions`. `None` when a step
+    /// from `ci_remediations` and `conflict_resolutions`. A merge-queue
+    /// attempt superseded by its own fix's push counts too: that is how the
+    /// reaper ends it, and it records the head the fix pushed. `None` when a step
     /// is missing or ambiguous (a fix that failed or pushed nothing, a push
     /// the engine did not make, two fixes from the same head to different
     /// heads), so a head that moved for any other reason is never put down
@@ -1039,7 +1041,9 @@ impl WorkDb {
         };
         collect(
             "SELECT head_sha_at_trigger, head_sha_after FROM ci_remediations
-             WHERE work_item_id = ?1 AND status = 'succeeded'
+             WHERE work_item_id = ?1
+               AND (status = 'succeeded'
+                    OR (status = 'abandoned' AND failure_reason = 'merge_queue_trigger_superseded'))
                AND CAST(created_at AS INTEGER) >= CAST(?2 AS INTEGER)",
             true,
         )?;

@@ -106,25 +106,9 @@ impl MergeNotAnswered {
 }
 
 /// Whether `gh`'s output says the request never got an answer from GitHub.
+/// The classification is shared with the poller's reachability check.
 fn is_transient_gh_failure(output: &str) -> bool {
-    const MARKERS: &[&str] = &[
-        "timeout",
-        "timed out",
-        "connection",
-        "could not resolve host",
-        "network is unreachable",
-        "tls handshake",
-        "unexpected eof",
-        "http 5",
-        "internal server error",
-        "bad gateway",
-        "service unavailable",
-        "gateway time-out",
-        "rate limit",
-        "abuse detection",
-    ];
-    let output = output.to_ascii_lowercase();
-    MARKERS.iter().any(|marker| output.contains(marker))
+    boss_github::availability::is_unanswered_failure(output)
 }
 
 /// Perform "Merge When Ready" for `pr_url`.

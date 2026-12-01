@@ -1562,7 +1562,7 @@ async fn retire_with_already_terminal_attempt_still_clears_signal_and_broadcasts
     // A concurrent abandon wins the race: the succeeded mark becomes a no-op.
     db.mark_conflict_resolution_abandoned(&attempt.id, "raced").unwrap();
 
-    retire_attempt_at_rung(&db, pub_.as_ref(), &candidate, &attempt, 1, &[]).await;
+    retire_attempt_at_rung(&db, pub_.as_ref(), &candidate, &attempt, 1, &[], None).await;
 
     let row = db.get_conflict_resolution(&attempt.id).unwrap().unwrap();
     assert_eq!(row.status, "abandoned");
@@ -1627,7 +1627,7 @@ async fn mechanical_retire_clears_a_label_left_by_an_earlier_stop() {
         .expect("fresh attempt for the new conflict");
     let mut sub = db.event_bus().subscribe(TopicFilter::kind(EventKind::WorkItemChanged));
 
-    retire_attempt_at_rung(&db, pub_.as_ref(), &candidate, &attempt, 1, &[]).await;
+    retire_attempt_at_rung(&db, pub_.as_ref(), &candidate, &attempt, 1, &[], None).await;
 
     assert_eq!(
         chore_merge_queue_detail(&db, &chore_id),

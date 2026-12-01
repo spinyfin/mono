@@ -4,12 +4,54 @@ use super::*;
 /// `(per_pr_override, product_default, attempts_used, status, blocked_reason)`.
 type CiBudgetRow = (Option<i64>, i64, i64, Option<String>, Option<String>);
 
+/// The head a fix's revision pushed, read from the revision's own completed
+/// executions (`work_executions.pr_head_after`, recorded when the push was
+/// detected), when the attempt's `head_sha_after` is still unset. This is the
+/// head the fix produced, not whatever the PR looks like when the attempt is
+/// retired, so a later outside push is never absorbed into the fix. `None`
+/// when the attempt has no revision, the revision pushed nothing, or the head
+/// is already recorded.
+pub(crate) fn revision_pushed_head_for_attempt(
+    conn: &Connection,
+    table: &str,
+    attempt_id: &str,
+) -> Result<Option<String>> {
+    debug_assert!(matches!(table, "ci_remediations" | "conflict_resolutions"));
+    let row: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            &format!("SELECT revision_task_id, head_sha_after FROM {table} WHERE id = ?1"),
+            [attempt_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((Some(revision), after)) = row else {
+        return Ok(None);
+    };
+    if after.as_deref().is_some_and(|head| !head.is_empty()) {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT pr_head_after FROM work_executions
+              WHERE work_item_id = ?1 AND status = 'completed' AND NULLIF(pr_head_after, '') IS NOT NULL
+              ORDER BY CAST(finished_at AS INTEGER) DESC, id DESC LIMIT 1",
+            [&revision],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 pub(crate) fn mark_ci_remediation_succeeded_in_tx(
     conn: &Connection,
     attempt_id: &str,
     head_sha_after: Option<&str>,
 ) -> Result<Option<CiRemediation>> {
     let now = now_string();
+    let pushed = match head_sha_after {
+        Some(_) => None,
+        None => revision_pushed_head_for_attempt(conn, "ci_remediations", attempt_id)?,
+    };
+    let head_sha_after = head_sha_after.or(pushed.as_deref());
     let rows = conn.execute(
         "UPDATE ci_remediations
             SET status         = 'succeeded',
@@ -2076,6 +2118,15 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = now_string();
+        // A superseded merge-queue attempt whose revision pushed a fix keeps
+        // that pushed head, so a merge request can follow the fix through.
+        let pushed = match head_sha_after {
+            None if reason == "merge_queue_trigger_superseded" => {
+                revision_pushed_head_for_attempt(&tx, "ci_remediations", attempt_id)?
+            }
+            _ => None,
+        };
+        let head_sha_after = head_sha_after.or(pushed.as_deref());
         let rows = tx.execute(
             "UPDATE ci_remediations
                 SET status         = 'abandoned',

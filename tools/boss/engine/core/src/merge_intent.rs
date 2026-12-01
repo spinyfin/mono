@@ -42,17 +42,39 @@ pub(crate) const MAX_AUTOMATIC_MERGES: i64 = 3;
 /// outage that outlasts this many settles is reported as what it is.
 pub(crate) const MAX_UNANSWERED_REMERGES: u32 = 5;
 
-/// Consecutive re-requests that got no answer from GitHub, per request.
-/// Kept in memory: a restart gives a request a fresh allowance, which only
-/// delays the sentence a long outage ends with.
-static UNANSWERED_REMERGES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> =
-    std::sync::LazyLock::new(Default::default);
+/// One request's run of unanswered re-requests, with what it takes to tell
+/// whether the request still stands.
+struct UnansweredRemerges {
+    work_item_id: String,
+    pr_url: String,
+    tries: u32,
+}
 
-fn note_unanswered_remerge(intent_id: &str) -> u32 {
+/// Consecutive re-requests that got no answer from GitHub, per request id.
+/// Kept in memory: a restart gives a request a fresh allowance, which only
+/// delays the sentence a long outage ends with. Entries for requests that
+/// ended some other way (a new head, withdrawn, merged) are dropped the next
+/// time any request records a try, so the map only ever holds live requests.
+static UNANSWERED_REMERGES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, UnansweredRemerges>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn note_unanswered_remerge(db: &WorkDb, intent: &MergeIntent) -> u32 {
     let mut counts = UNANSWERED_REMERGES.lock().unwrap_or_else(|e| e.into_inner());
-    let count = counts.entry(intent_id.to_owned()).or_insert(0);
-    *count += 1;
-    *count
+    counts.retain(|id, run| {
+        id == &intent.id
+            || matches!(
+                db.active_merge_intent(&run.work_item_id, &run.pr_url),
+                Ok(Some(active)) if active.id == *id
+            )
+    });
+    let run = counts.entry(intent.id.clone()).or_insert_with(|| UnansweredRemerges {
+        work_item_id: intent.work_item_id.clone(),
+        pr_url: intent.pr_url.clone(),
+        tries: 0,
+    });
+    run.tries += 1;
+    run.tries
 }
 
 fn forget_unanswered_remerges(intent_id: &str) {
@@ -400,7 +422,10 @@ async fn settle(
     };
     match decide(&intent, current_head.as_deref(), facts) {
         Outcome::Wait => Ok(None),
-        Outcome::Return(end) => Ok(db.end_merge_intent(&intent.id, &end)?.then_some(Settled::Ended(end))),
+        Outcome::Return(end) => {
+            forget_unanswered_remerges(&intent.id);
+            Ok(db.end_merge_intent(&intent.id, &end)?.then_some(Settled::Ended(end)))
+        }
         Outcome::Remerge { head, basis } => remerge(db, candidate, executor, &intent, head, basis).await,
     }
 }
@@ -441,7 +466,7 @@ async fn remerge(
             // No answer is not a refusal: the request stands and the next
             // settle asks again, until the outage has outlasted the bound.
             let message = format!("{err:#}");
-            let tries = note_unanswered_remerge(&intent.id);
+            let tries = note_unanswered_remerge(db, intent);
             tracing::warn!(
                 work_item_id = %candidate.work_item_id,
                 pr_url = %candidate.pr_url,
@@ -1011,6 +1036,32 @@ mod tests {
                 .unwrap();
         }
 
+        /// The revision's worker pushed `head` and stopped: the push is
+        /// detected and recorded on the revision's execution, the way a
+        /// worker's pull request completion records it.
+        fn deliver_pushing(&self, revision: &Task, head: &str) {
+            let execution = self
+                .db
+                .create_execution(
+                    CreateExecutionInput::builder()
+                        .work_item_id(&revision.id)
+                        .kind(ExecutionKind::ChoreImplementation)
+                        .status(ExecutionStatus::Ready)
+                        .build(),
+                )
+                .unwrap();
+            self.db
+                .connect()
+                .unwrap()
+                .execute(
+                    "UPDATE work_executions SET status = 'completed', finished_at = strftime('%s', 'now'),
+                         pr_head_after = ?2 WHERE id = ?1",
+                    rusqlite::params![execution.id, head],
+                )
+                .unwrap();
+            self.deliver(revision);
+        }
+
         /// The review gate declined to review `head` for `gate_outcome`.
         fn skip_review(&self, head: &str, gate_outcome: &'static str) {
             let producer = self
@@ -1277,13 +1328,27 @@ mod tests {
         f.db.mark_chore_blocked_ci_failure(id, PR, Some(&attempt.id)).unwrap();
         f.settle().await;
         assert!(f.standing().is_some(), "blocked on the CI failure being fixed");
+        let revision = f.revision(&format!("{CREATED_VIA_CI_FIX_PREFIX}{}", attempt.id));
+        f.db.set_ci_remediation_revision_task_id(&attempt.id, &revision.id)
+            .unwrap();
         f.db.clear_chore_blocked_ci_failure(id, PR).unwrap();
         f.settle().await;
         assert!(f.standing().is_some(), "the fix attempt is still running");
         // The fix lands on a new head, which retires the queue-side attempt
-        // the way the poller's reaper does, but required CI has not finished
-        // on the new head yet.
-        f.db.mark_ci_remediation_succeeded(&attempt.id, Some(FIXED)).unwrap();
+        // the way the poller's reaper does (abandoned as superseded, never
+        // succeeded), but required CI has not finished on the new head yet.
+        f.deliver_pushing(&revision, FIXED);
+        f.db.mark_ci_remediation_abandoned(&attempt.id, "merge_queue_trigger_superseded")
+            .unwrap();
+        assert_eq!(
+            f.db.get_ci_remediation(&attempt.id)
+                .unwrap()
+                .unwrap()
+                .head_sha_after
+                .as_deref(),
+            Some(FIXED),
+            "the reaper's retirement keeps the head the fix pushed"
+        );
         f.probe(FIXED, "in_progress");
         f.settle().await;
         assert!(f.standing().is_some(), "CI is still running on the fixed head");
@@ -1677,11 +1742,21 @@ mod tests {
         );
 
         // The worker resolves the conflict; CI fails on the result.
-        f.db.mark_conflict_resolution_succeeded(&conflict.id, Some(RESOLVED))
-            .unwrap();
-        f.db.clear_chore_blocked_merge_conflict(id, PR).unwrap();
-        f.deliver(&conflict_revision);
+        // It retires the way the poller retires it on a clean probe, which
+        // records no head of its own: the head comes from what the worker's
+        // revision pushed.
+        f.deliver_pushing(&conflict_revision, RESOLVED);
         f.observe(RESOLVED, "fail");
+        f.db.clear_resolved_pr_signal(id, PR, false).unwrap();
+        assert_eq!(
+            f.db.get_conflict_resolution(&conflict.id)
+                .unwrap()
+                .unwrap()
+                .head_sha_after
+                .as_deref(),
+            Some(RESOLVED),
+            "retiring the conflict records the head its fix pushed"
+        );
         f.settle().await;
         let ci_fix =
             f.db.insert_ci_remediation(
@@ -1702,15 +1777,26 @@ mod tests {
             .unwrap();
         f.db.mark_chore_blocked_ci_failure(id, PR, Some(&ci_fix.id)).unwrap();
         let ci_revision = f.revision(&format!("{CREATED_VIA_CI_FIX_PREFIX}{}", ci_fix.id));
+        f.db.set_ci_remediation_revision_task_id(&ci_fix.id, &ci_revision.id)
+            .unwrap();
         f.db.clear_chore_blocked_ci_failure(id, PR).unwrap();
         f.settle().await;
         assert!(f.github.merges().is_empty(), "nothing is merged while a fix is running");
         assert_eq!(f.standing().unwrap().id, requested.id);
 
         // The CI fix lands: green, mergeable, and reviewed clean.
-        f.db.mark_ci_remediation_succeeded(&ci_fix.id, Some(FIXED)).unwrap();
-        f.deliver(&ci_revision);
+        f.deliver_pushing(&ci_revision, FIXED);
         f.probe(FIXED, "success");
+        f.db.clear_resolved_pr_signal(id, PR, true).unwrap();
+        assert_eq!(
+            f.db.get_ci_remediation(&ci_fix.id)
+                .unwrap()
+                .unwrap()
+                .head_sha_after
+                .as_deref(),
+            Some(FIXED),
+            "retiring the CI fix records the head its fix pushed"
+        );
         f.settle().await;
 
         assert_eq!(
