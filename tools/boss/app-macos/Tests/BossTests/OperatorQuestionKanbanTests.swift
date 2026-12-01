@@ -39,6 +39,80 @@ final class OperatorQuestionKanbanTests: XCTestCase {
         XCTAssertTrue(task.isAwaitingOperatorAnswer)
     }
 
+    func testParsePerItemQuestionKeepsItemFileDetailAndSubject() throws {
+        let client = EngineClient(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        var payload = basePayload()
+        payload["status"] = "blocked"
+        payload["blocked_reason"] = "awaiting_operator_answer"
+        payload["operator_question"] = [
+            "id": "oq_scope",
+            "text": "2 review findings go beyond what PR #42 set out to do. What should happen to each?",
+            "answer_type": [
+                "kind": "per_item_choice",
+                "items": [
+                    ["id": "F1", "label": "Retry loop never backs off", "file": "src/net.rs", "detail": "Suggest exponential backoff."],
+                    ["id": "F2", "label": "Plain item"],
+                ],
+                "choices": ["In scope: add to a revision", "Out of scope: drop", "Separate work: propose a follow-up"],
+                "subject": [
+                    "pr_number": 42,
+                    "pr_url": "https://github.com/o/r/pull/42",
+                    "work_item_id": "task_1",
+                    "work_item_name": "Rework the importer",
+                ],
+            ] as [String: Any],
+            "explanation": "Held until you decide.",
+            "asked_at": "1790000000",
+            "execution_id": "exec_1",
+        ] as [String: Any]
+
+        let question = try XCTUnwrap(client.parseTask(payload)?.operatorQuestion)
+
+        XCTAssertEqual(question.choiceItems.map(\.id), ["F1", "F2"], "ids stay in data as the answer keys")
+        XCTAssertEqual(question.choiceItems[0].label, "Retry loop never backs off")
+        XCTAssertEqual(question.choiceItems[0].file, "src/net.rs")
+        XCTAssertEqual(question.choiceItems[0].detail, "Suggest exponential backoff.")
+        XCTAssertNil(question.choiceItems[1].file)
+        XCTAssertNil(question.choiceItems[1].detail)
+        let subject = try XCTUnwrap(question.subject)
+        XCTAssertEqual(subject.prNumber, 42)
+        XCTAssertEqual(subject.prURL, "https://github.com/o/r/pull/42")
+        XCTAssertEqual(subject.workItemID, "task_1")
+        XCTAssertEqual(subject.workItemName, "Rework the importer")
+        XCTAssertEqual(subject.prLabel, "PR #42")
+    }
+
+    func testParsePerItemQuestionStoredWithoutSubjectOrDetailsStillParses() throws {
+        let client = EngineClient(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        var payload = basePayload()
+        payload["status"] = "blocked"
+        payload["blocked_reason"] = "awaiting_operator_answer"
+        payload["operator_question"] = [
+            "id": "oq_old",
+            "text": "Decide each",
+            "answer_type": [
+                "kind": "per_item_choice",
+                "items": [["id": "F1", "label": "Old label"]],
+                "choices": ["In", "Out"],
+            ] as [String: Any],
+            "explanation": "",
+            "asked_at": "1790000000",
+            "execution_id": "exec_1",
+        ] as [String: Any]
+
+        let question = try XCTUnwrap(client.parseTask(payload)?.operatorQuestion)
+
+        XCTAssertNil(question.subject)
+        XCTAssertEqual(question.choiceItems.count, 1)
+    }
+
+    func testFileLinkPointsAtTheFileInThePRDiff() throws {
+        let subject = OperatorQuestionSubject(prNumber: 42, prURL: "https://github.com/o/r/pull/42")
+        let url = try XCTUnwrap(subject.fileURL("src/net.rs"))
+        XCTAssertEqual(url.absoluteString.hasPrefix("https://github.com/o/r/pull/42/files#diff-"), true)
+        XCTAssertNil(OperatorQuestionSubject(prNumber: 42).fileURL("src/net.rs"))
+    }
+
     func testParseTaskWithoutOperatorQuestionDecodesNil() throws {
         let client = EngineClient(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
         let task = try XCTUnwrap(client.parseTask(basePayload()))

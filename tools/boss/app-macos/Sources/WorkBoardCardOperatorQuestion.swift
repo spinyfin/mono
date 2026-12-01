@@ -4,7 +4,8 @@ import SwiftUI
 // The inline question on a Doing ▸ Queued card: what a blocked
 // worker asked the user, a "Why?" disclosure with the full detail, and
 // two buttons — Yes / No, or the names the engine gave the two actions — or
-// one button per option for a multiple-choice question.
+// one button per option for a multiple-choice question. A per-item question
+// shows each item's choices as visible buttons with the chosen one marked.
 //
 // Equatable over its own [[OperatorQuestionPresentation]] so a live-status
 // flip elsewhere on the card does not re-lay-out the block. The answer
@@ -32,13 +33,20 @@ struct WorkBoardCardOperatorQuestion: View, @MainActor Equatable {
     /// locally: the engine's `work_item_updated` reply moves the card.
     var onAnswer: ((OperatorAnswer) -> Void)? = nil
     var onDismiss: (() -> Void)? = nil
+    /// Opens the work item a per-item decision is about, by id.
+    var onOpenWorkItem: ((String) -> Void)? = nil
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.slice == rhs.slice
     }
 
     var body: some View {
-        OperatorQuestionBody(question: slice.presentation, onAnswer: onAnswer, onDismiss: onDismiss)
+        OperatorQuestionBody(
+            question: slice.presentation,
+            onAnswer: onAnswer,
+            onDismiss: onDismiss,
+            onOpenWorkItem: onOpenWorkItem
+        )
     }
 }
 
@@ -49,12 +57,16 @@ struct OperatorQuestionBody: View {
     let question: OperatorQuestionPresentation
     var onAnswer: ((OperatorAnswer) -> Void)? = nil
     var onDismiss: (() -> Void)? = nil
+    var onOpenWorkItem: ((String) -> Void)? = nil
 
     @State private var showingDetail = false
     @State private var itemSelections: [String: String] = [:]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if let subject = question.subject {
+                OperatorQuestionSubjectHeader(subject: subject, onOpenWorkItem: onOpenWorkItem)
+            }
             if let explanation = OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels) {
                 OperatorQuestionDecisionContent(question: question.text, explanation: explanation)
             } else {
@@ -88,44 +100,44 @@ struct OperatorQuestionBody: View {
     @ViewBuilder
     private var answerControls: some View {
         if !question.choiceItems.isEmpty {
-            VStack(alignment: .leading, spacing: 6) {
+            // Every item shows all of its choices as buttons, with the chosen
+            // one marked — never a drop-down, so the options are visible
+            // without opening anything. A single item answers on the click;
+            // several are collected and sent together with Submit.
+            let single = question.choiceItems.count == 1
+            VStack(alignment: .leading, spacing: 8) {
                 ForEach(question.choiceItems, id: \.id) { item in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(item.label)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Picker(
-                            "",
-                            selection: Binding(
-                                get: { itemSelections[item.id] ?? "" },
-                                set: { itemSelections[item.id] = $0 }
-                            )
-                        ) {
-                            Text("Choose…").tag("")
-                            ForEach(question.choices, id: \.self) { choice in
-                                Text(choice).tag(choice)
+                    VStack(alignment: .leading, spacing: 4) {
+                        OperatorQuestionItemRow(item: item, subject: question.subject)
+                        OperatorQuestionItemChoiceButtons(
+                            itemID: item.id,
+                            choices: question.choices,
+                            selection: itemSelections[item.id]
+                        ) { choice in
+                            itemSelections[item.id] = choice
+                            if single {
+                                onAnswer?(.perItemChoice([item.id: choice]))
                             }
                         }
-                        .labelsHidden()
-                        .pickerStyle(.menu)
-                        .accessibilityIdentifier("operator-question-item-\(item.id)")
                     }
                 }
                 HStack(spacing: 8) {
                     whyButton
                     dismissButton
                     Spacer(minLength: 0)
-                    Button("Submit") {
-                        onAnswer?(.perItemChoice(itemSelections))
-                    }
-                    .disabled(
-                        question.choiceItems.contains { item in
-                            guard let selected = itemSelections[item.id] else { return true }
-                            return !question.choices.contains(selected)
+                    if !single {
+                        Button("Submit") {
+                            onAnswer?(.perItemChoice(itemSelections))
                         }
-                    )
-                    .accessibilityIdentifier("operator-question-submit")
+                        .disabled(
+                            !OperatorQuestionItemChoiceButtons.isComplete(
+                                items: question.choiceItems,
+                                choices: question.choices,
+                                selections: itemSelections
+                            )
+                        )
+                        .accessibilityIdentifier("operator-question-submit")
+                    }
                 }
             }
             .controlSize(.small)

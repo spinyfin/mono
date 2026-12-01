@@ -428,6 +428,7 @@ impl WorkDb {
                 &batch.cycle_root_id,
                 &proposal.id,
                 batch.pr_number,
+                &batch.pr_url,
                 &scoped_findings,
             )?)
         };
@@ -1334,7 +1335,14 @@ mod scope_tombstone_tests {
         }))
         .unwrap();
         let decision = db
-            .raise_review_scope_gate_decision(&root, &root.id, "proposal-example", 42, &[finding])
+            .raise_review_scope_gate_decision(
+                &root,
+                &root.id,
+                "proposal-example",
+                42,
+                "https://github.com/o/r/pull/42",
+                &[finding],
+            )
             .unwrap();
         assert_eq!(
             db.review_scope_stats(&Default::default())

@@ -71,7 +71,7 @@ pub(crate) fn operator_question_lines(record: &OperatorQuestionRecord) -> Vec<St
             lines.extend(choices.iter().map(|choice| format!("    {choice}")));
         }
     }
-    if let OperatorAnswerType::PerItemChoice { items, choices } = &q.answer_type {
+    if let OperatorAnswerType::PerItemChoice { items, choices, .. } = &q.answer_type {
         lines.push("  Items:".into());
         lines.extend(items.iter().map(|item| format!("    {}: {}", item.id, item.label)));
         lines.push("  Options per item:".into());

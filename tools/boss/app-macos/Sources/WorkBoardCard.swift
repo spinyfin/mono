@@ -199,6 +199,11 @@ struct WorkBoardCardItem: View {
                         model.answerOperatorQuestion(for: task, answer: answer)
                     },
                     onDismissOperatorQuestion: { model.dismissOperatorQuestion(for: task) },
+                    onOpenOperatorQuestionWorkItem: { id in
+                        if case .unreachable(let reason) = model.revealWorkCard(id, productID: task.productID) {
+                            model.workErrorMessage = "Couldn't open the work item: \(reason)"
+                        }
+                    },
                     onOperatorQuestionCleared: { model.recordOperatorQuestionCardCleared(taskID: task.id) }
                 )
                 // `WorkBoardCardView` is `Equatable` over its snapshot and
@@ -501,6 +506,8 @@ struct WorkBoardCardView: View, @MainActor Equatable {
     /// question. Only called when `snapshot.operatorQuestion` is non-nil.
     var onAnswerOperatorQuestion: ((OperatorAnswer) -> Void)? = nil
     var onDismissOperatorQuestion: (() -> Void)? = nil
+    /// Opens the work item a per-item decision card is about.
+    var onOpenOperatorQuestionWorkItem: ((String) -> Void)? = nil
     /// Invoked when the question block leaves the card: the hop that shows
     /// the board repainted after an answer.
     var onOperatorQuestionCleared: (() -> Void)? = nil
@@ -540,7 +547,12 @@ struct WorkBoardCardView: View, @MainActor Equatable {
                     .equatable()
             }
             if let operatorQuestion = WorkBoardCardOperatorQuestionSlice(snapshot: snap) {
-                WorkBoardCardOperatorQuestion(slice: operatorQuestion, onAnswer: onAnswerOperatorQuestion, onDismiss: onDismissOperatorQuestion)
+                WorkBoardCardOperatorQuestion(
+                    slice: operatorQuestion,
+                    onAnswer: onAnswerOperatorQuestion,
+                    onDismiss: onDismissOperatorQuestion,
+                    onOpenWorkItem: onOpenOperatorQuestionWorkItem
+                )
                     .equatable()
                     .onDisappear { onOperatorQuestionCleared?() }
             }

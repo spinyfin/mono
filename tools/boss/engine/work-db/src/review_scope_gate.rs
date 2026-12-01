@@ -12,7 +12,7 @@ use super::*;
 use boss_pr_review::{ConsolidatedFinding, DroppedScopeFinding, ReviewOrigin, parse_revision_findings};
 use boss_protocol::{
     CreateRevisionInput, ExecutionStatus, OperatorAnswerType, OperatorChoiceItem, OperatorQuestion,
-    OperatorQuestionView, ReasoningMode,
+    OperatorQuestionSubject, OperatorQuestionView, ReasoningMode,
 };
 use serde::Serialize;
 
@@ -34,7 +34,9 @@ const ANSWER_DROPPED: &str = "dropped";
 const ANSWER_FOLLOW_UP: &str = "follow_up";
 
 const FINDINGS_JSON_MARKER: &str = "FINDINGS_JSON:\n";
-const QUESTION_TEXT: &str = "Review findings would expand this PR's scope. Choose how to handle each finding:";
+/// Longest work-item name carried into a decision card title, so a long name
+/// cannot crowd out the "Scope decision for PR #n" lead.
+const TITLE_NAME_MAX_CHARS: usize = 72;
 
 const MIGRATE_REVIEW_SCOPE_DECISIONS_SQL: &str = "
 CREATE TABLE IF NOT EXISTS pr_review_scope_decisions (
@@ -473,27 +475,49 @@ fn canonical_finding_ids(findings: &[ConsolidatedFinding]) -> Vec<String> {
         .collect()
 }
 
-fn finding_line_with_id(id: &str, finding: &ConsolidatedFinding) -> String {
-    let reason = finding.scope_reason.as_deref().unwrap_or("A");
-    if finding.file.trim().is_empty() {
-        format!("{id} [{reason}] {}", finding.title)
+/// Card title: names the PR and its work item, never the finding (which the
+/// item underneath already says).
+fn decision_title(pr_number: i64, work_item_name: &str) -> String {
+    let name = work_item_name.trim();
+    let shown: String = if name.chars().count() > TITLE_NAME_MAX_CHARS {
+        let mut cut: String = name.chars().take(TITLE_NAME_MAX_CHARS).collect();
+        cut.truncate(cut.trim_end().len());
+        format!("{cut}…")
     } else {
-        format!("{id} [{reason}] ({}) {}", finding.file.trim(), finding.title)
+        name.to_owned()
+    };
+    if shown.is_empty() {
+        format!("Scope decision for PR #{pr_number}")
+    } else {
+        format!("Scope decision for PR #{pr_number}: {shown}")
     }
 }
 
-fn question_explanation(findings: &[ConsolidatedFinding], ids: &[String]) -> String {
-    let mut lines = vec![
-        "These review findings would expand the PR's scope. They were left out of the revision. \
-         Choose an action for each finding below. An unanswered decision does not block the rest \
-         of the revision or the PR."
-            .to_owned(),
-        String::new(),
-    ];
-    for (id, finding) in ids.iter().zip(findings) {
-        lines.push(finding_line_with_id(id, finding));
+fn question_text(pr_number: i64, finding_count: usize) -> String {
+    if finding_count == 1 {
+        format!("A review finding goes beyond what PR #{pr_number} set out to do. What should happen to it?")
+    } else {
+        format!(
+            "{finding_count} review findings go beyond what PR #{pr_number} set out to do. What should happen to each?"
+        )
     }
-    lines.join("\n")
+}
+
+fn question_explanation(pr_number: i64, finding_count: usize) -> String {
+    let found = if finding_count == 1 {
+        "a finding that goes beyond what the PR set out to do, so it was left out of the automatic revision"
+    } else {
+        "findings that go beyond what the PR set out to do, so they were left out of the automatic revision"
+    };
+    format!(
+        "A review of PR #{pr_number} found {found}. For each one, add it to a revision of this PR, drop it, or \
+         propose it as separate work. Leaving this unanswered does not block the rest of the revision or the PR."
+    )
+}
+
+fn non_empty(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn decision_chore_description(findings: &[ConsolidatedFinding]) -> Result<String> {
@@ -516,13 +540,19 @@ fn parse_cycle_root_from_created_via(created_via: &str) -> Option<&str> {
     rest.rsplit_once(':').map(|(cycle_root_id, _)| cycle_root_id)
 }
 
-fn scope_answer_type(findings: &[ConsolidatedFinding], ids: &[String]) -> OperatorAnswerType {
+fn scope_answer_type(
+    findings: &[ConsolidatedFinding],
+    ids: &[String],
+    subject: OperatorQuestionSubject,
+) -> OperatorAnswerType {
     let items = ids
         .iter()
         .zip(findings)
         .map(|(id, finding)| OperatorChoiceItem {
             id: id.clone(),
-            label: finding_line_with_id(id, finding),
+            label: finding.title.trim().to_owned(),
+            file: non_empty(&finding.file),
+            detail: non_empty(&finding.detail),
         })
         .collect();
     OperatorAnswerType::PerItemChoice {
@@ -532,6 +562,7 @@ fn scope_answer_type(findings: &[ConsolidatedFinding], ids: &[String]) -> Operat
             CHOICE_OUT_OF_SCOPE.to_owned(),
             CHOICE_FOLLOW_UP.to_owned(),
         ],
+        subject: Some(subject),
     }
 }
 
@@ -920,6 +951,7 @@ impl WorkDb {
         cycle_root_id: &str,
         proposal_id: &str,
         pr_number: i64,
+        pr_url: &str,
         findings: &[ConsolidatedFinding],
     ) -> Result<Task> {
         anyhow::ensure!(
@@ -933,11 +965,11 @@ impl WorkDb {
             return Ok(existing);
         }
         let ids = canonical_finding_ids(findings);
-        let name = if findings.len() == 1 {
-            format!("Review scope: {}", findings[0].title)
-        } else {
-            format!("Review scope: {} findings", findings.len())
-        };
+        // The work item that owns the PR is the cycle root; fall back to the
+        // task the review ran against if the root row cannot be read.
+        let owner = query_task(&tx, cycle_root_id)?.unwrap_or_else(|| origin.clone());
+        let name = decision_title(pr_number, &owner.name);
+        let question_text = question_text(pr_number, findings.len());
         let chore = insert_chore_with_project_in_tx(
             &tx,
             CreateChoreInput::builder()
@@ -998,12 +1030,21 @@ impl WorkDb {
                 .build(),
         )?;
         let question = OperatorQuestion {
-            text: QUESTION_TEXT.to_owned(),
-            answer_type: scope_answer_type(findings, &ids),
-            explanation: question_explanation(findings, &ids),
+            text: question_text.clone(),
+            answer_type: scope_answer_type(
+                findings,
+                &ids,
+                OperatorQuestionSubject {
+                    pr_number: Some(pr_number),
+                    pr_url: non_empty(pr_url),
+                    work_item_id: Some(owner.id.clone()),
+                    work_item_name: non_empty(&owner.name),
+                },
+            ),
+            explanation: question_explanation(pr_number, findings.len()),
         };
         insert_scope_question(&tx, &chore.id, &execution.id, proposal_id, &question)?;
-        park_decision_chore(&tx, &chore.id, QUESTION_TEXT)?;
+        park_decision_chore(&tx, &chore.id, &question_text)?;
         let parked = query_task(&tx, &chore.id)?.context("missing scope-gate chore after park")?;
         tx.commit()?;
         Ok(parked)
@@ -1016,9 +1057,10 @@ impl WorkDb {
         cycle_root_id: &str,
         proposal_id: &str,
         pr_number: i64,
+        pr_url: &str,
         findings: &[ConsolidatedFinding],
     ) -> Result<Task> {
-        self.raise_review_scope_gate_decision(origin, cycle_root_id, proposal_id, pr_number, findings)
+        self.raise_review_scope_gate_decision(origin, cycle_root_id, proposal_id, pr_number, pr_url, findings)
     }
 
     pub(crate) fn answer_review_scope_gate_in_tx(
@@ -1407,5 +1449,74 @@ mod tests {
         assert_eq!(parse_cycle_root_from_created_via(&value), Some("task_abc"));
         assert!(value.starts_with(CREATED_VIA_PREFIX));
         assert!(!value.starts_with(CREATED_VIA_ACCEPTED_PREFIX));
+    }
+
+    #[test]
+    fn decision_title_names_the_pr_and_truncates_a_long_work_item_name() {
+        assert_eq!(
+            decision_title(7, "  Add repechage brackets "),
+            "Scope decision for PR #7: Add repechage brackets"
+        );
+        assert_eq!(decision_title(7, "   "), "Scope decision for PR #7");
+        let long = "x".repeat(TITLE_NAME_MAX_CHARS + 20);
+        let title = decision_title(7, &long);
+        assert_eq!(
+            title,
+            format!("Scope decision for PR #7: {}…", "x".repeat(TITLE_NAME_MAX_CHARS))
+        );
+    }
+
+    #[test]
+    fn question_text_and_explanation_name_the_pr_and_agree_on_count() {
+        assert_eq!(
+            question_text(9, 1),
+            "A review finding goes beyond what PR #9 set out to do. What should happen to it?"
+        );
+        assert_eq!(
+            question_text(9, 3),
+            "3 review findings go beyond what PR #9 set out to do. What should happen to each?"
+        );
+        assert!(question_explanation(9, 1).contains("a finding that goes beyond"));
+        assert!(question_explanation(9, 3).contains("findings that go beyond"));
+    }
+
+    #[test]
+    fn three_findings_become_plain_items_that_keep_ids_as_answer_keys() {
+        let findings = vec![
+            finding("C4", "src/a.rs", "Backfill stored rows", true, Some("B")),
+            finding("C5", "", "Document the new flag", true, Some("A+C")),
+            finding("C6", "src/c.rs", "Rename the table", true, None),
+        ];
+        let ids = canonical_finding_ids(&findings);
+        let subject = OperatorQuestionSubject {
+            pr_number: Some(9),
+            ..Default::default()
+        };
+        let OperatorAnswerType::PerItemChoice {
+            items,
+            choices,
+            subject: carried,
+        } = scope_answer_type(&findings, &ids, subject.clone())
+        else {
+            panic!("scope decisions are per-item choices");
+        };
+        assert_eq!(choices, vec![CHOICE_IN_SCOPE, CHOICE_OUT_OF_SCOPE, CHOICE_FOLLOW_UP]);
+        assert_eq!(
+            items.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            vec!["C4", "C5", "C6"]
+        );
+        assert_eq!(
+            items.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(),
+            vec!["Backfill stored rows", "Document the new flag", "Rename the table"]
+        );
+        assert_eq!(carried, Some(subject));
+        assert_eq!(items[0].file.as_deref(), Some("src/a.rs"));
+        assert_eq!(items[1].file, None, "a finding with no file carries none");
+        assert!(items.iter().all(|item| item.detail.as_deref() == Some("detail")));
+        for item in &items {
+            for token in ["[A", "[B", "[C", "C4 ", "C5 ", "C6 "] {
+                assert!(!item.label.contains(token), "label {:?} leaks {token:?}", item.label);
+            }
+        }
     }
 }
