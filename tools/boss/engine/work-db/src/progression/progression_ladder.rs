@@ -1042,11 +1042,7 @@ pub(crate) fn file_question_with_details(
     let work = last_work_failure(conn, item_id)?;
     let question = OperatorQuestion {
         text: QUESTION_TEXT.to_owned(),
-        answer_type: OperatorAnswerType::multiple_choice(vec![
-            boss_protocol::OperatorChoiceOption::park(PARK_IT),
-            boss_protocol::OperatorChoiceOption::archive(ARCHIVE_IT),
-            boss_protocol::OperatorChoiceOption::resume(KEEP_TRYING),
-        ]),
+        answer_type: OperatorAnswerType::multiple_choice(boss_protocol::ladder_choices()),
         explanation: explanation(reason, &task, &runs, work.as_ref(), details),
     };
     question

@@ -8,7 +8,8 @@ pub use operator_questions::insert_question;
 pub(crate) use operator_questions::{
     OPERATOR_QUESTION_RECORD_SELECT, OPERATOR_QUESTION_STUCK_CLASSIFICATION_MIGRATION_ID, QuestionInsertOutcome,
     authorization_block, choice_block, declined_block, file_count_bypass_authorization_block,
-    insert_question_with_liveness, map_question, migrate_operator_question_stuck_classification,
+    insert_question_with_liveness, insert_question_with_liveness_and_payload, map_question,
+    migrate_operator_question_stuck_classification,
     migrate_operator_questions, open_operator_questions_priority_filter_sql, question_dismissal, question_parkable,
     question_restart, withdraw_questions,
 };
