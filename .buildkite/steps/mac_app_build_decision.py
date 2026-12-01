@@ -120,6 +120,11 @@ def always_run_build(branch, tag, default_branch):
     return None
 
 
+def is_rc_name(name):
+    """Whether a file name is a Bazel rc file: `.bazelrc`, `.bazelrc.user`, `.ci.bazelrc`."""
+    return name.startswith('.bazelrc') or name.endswith('.bazelrc')
+
+
 def always_run_path(path):
     """Why a change to `path` always runs the step, or None.
 
@@ -134,7 +139,7 @@ def always_run_path(path):
         return 'platform definitions'
     if name in ('MODULE.bazel', 'MODULE.bazel.lock') or name.endswith('.MODULE.bazel'):
         return 'Bazel module configuration'
-    if name == '.bazelrc' or name.endswith('.bazelrc'):
+    if is_rc_name(name):
         return 'Bazel rc file'
     if path in ('.bazelversion', '.bazelignore', 'WORKSPACE', 'WORKSPACE.bazel', 'REPO.bazel'):
         return 'Bazel workspace configuration'
@@ -368,16 +373,37 @@ def _add_extension_files(workspace, inputs):
             inputs.paths.setdefault(posixpath.join(member, 'Cargo.toml'), 'Cargo.toml')
 
 
+_RC_IMPORT = re.compile(r'^\s*(?:try-)?import\s+%workspace%/(\S+)')
+
+
+def rc_files(workspace):
+    """Every rc file of the build: those at the root and what they import.
+
+    Returns {path: the file that names it}; the root ones name themselves.
+    `import %workspace%/path` and `try-import` pull in more configuration that
+    is just as much a part of every build as the root file.
+    """
+    found = {}
+    pending = [name for name in workspace.root_files() if is_rc_name(name)]
+    found.update((name, name) for name in pending)
+    while pending:
+        name = pending.pop()
+        for line in (workspace.read_text(name) or '').splitlines():
+            match = _RC_IMPORT.match(line.split('#', 1)[0])
+            if match and match.group(1) not in found:
+                found[match.group(1)] = name
+                pending.append(match.group(1))
+    return found
+
+
 def rc_targets(workspace):
-    """Labels of this repository that an rc file at the root passes to a flag.
+    """Labels of this repository that an rc file passes to a flag.
 
     `--run_under=//tools/test-sandbox:hermetic_test_wrapper` makes that target
     an input of every test without any BUILD file saying so.
     """
     targets = {}
-    for name in workspace.root_files():
-        if not (name == '.bazelrc' or name.endswith('.bazelrc')):
-            continue
+    for name in sorted(rc_files(workspace)):
         for line in (workspace.read_text(name) or '').splitlines():
             for match in _RC_LABEL.finditer(line.split('#', 1)[0]):
                 targets.setdefault(match.group(0), name)
@@ -580,6 +606,8 @@ def decide(workspace, branch, tag, default_branch):
         for change in changes:
             log('%s\t%s' % (change.status, change.path))
         module = module_inputs(workspace)
+        for path, declared_in in rc_files(workspace).items():
+            module.paths.setdefault(path, declared_in)
     except CannotDecide as error:
         return Decision.undecided(error)
 

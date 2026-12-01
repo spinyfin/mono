@@ -892,7 +892,7 @@ class GrafanaTest(unittest.TestCase):
 
     def test_no_address_is_written_into_the_repository(self):
         files = [ROOT / "grafana/dashboards/mac-fseventsd.json", ROOT / "grafana/alerting/mac-fseventsd.yaml",
-                 ROOT / "grafana/preview-fseventsd-alerts.py", *sorted((ROOT / "fseventsd").iterdir())]
+                 ROOT / "grafana/preview-fseventsd-alerts.py", *sorted(path for path in (ROOT / "fseventsd").iterdir() if path.is_file())]
         self.assertGreaterEqual(len(files), 7)
         for path in files:
             found = set(re.findall(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", path.read_text()))
@@ -914,7 +914,7 @@ class GrafanaTest(unittest.TestCase):
                 "sudo launchctl bootstrap system /Library/LaunchDaemons/com.brianduff.fseventsd-clients.plist",
                 "fseventsd_clients.py --print"):
             self.assertIn(needed, self.readme)
-        for name in sorted(path.name for path in (ROOT / "fseventsd").iterdir()):
+        for name in sorted(path.name for path in (ROOT / "fseventsd").iterdir() if path.is_file()):
             self.assertIn(f"`fseventsd/{name}`", self.readme, name)
 
 
