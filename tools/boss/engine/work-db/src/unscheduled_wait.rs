@@ -66,7 +66,7 @@ pub(crate) struct ClassifyCost {
     /// Items in review, or whose latest run is waiting for review.
     pub review: BranchCost,
     /// Open positioning-refusal lookup over the whole candidate set, plus the
-    /// latest-execution-kind read used by [`branch_of`], plus the items that
+    /// selected-execution-kind read used by [`branch_of`], plus the items that
     /// wait was named from. Two statements when the set is non-empty, counted
     /// here so production traces match the statements run.
     pub holds: BranchCost,
@@ -143,8 +143,12 @@ pub(super) fn classify(
     })?;
     let (mut queued, mut idle_active, mut review) = (Vec::new(), Vec::new(), Vec::new());
     let mut held_cards = 0;
-    let kinds = latest_execution_kinds_among(conn, &ids)?;
-    holds.statements += u64::from(!ids.is_empty());
+    let execution_ids: Vec<&str> = candidates
+        .iter()
+        .filter_map(|candidate| candidate.execution_id)
+        .collect();
+    let kinds = execution_kinds_among(conn, &execution_ids)?;
+    holds.statements += u64::from(!execution_ids.is_empty());
     for candidate in candidates {
         // Deleted and terminal rows are not waiting to dispatch. Skip the hold
         // before `branch_of`: a leftover open attention on a done card would
@@ -179,7 +183,7 @@ pub(super) fn classify(
         match branch_of(
             candidate.task,
             candidate.latest,
-            kinds.get(&candidate.task.id).map(String::as_str),
+            candidate.execution_id.and_then(|id| kinds.get(id)).map(String::as_str),
         ) {
             Some(Branch::Queued) => queued.push(candidate),
             Some(Branch::IdleActive) => idle_active.push(candidate.task),
@@ -1073,48 +1077,23 @@ pub(crate) fn live_family_reviews_sql() -> String {
          WHERE t.deleted_at IS NULL
            AND e.kind = 'pr_review'
            AND e.status IN ('ready', 'queued', 'claimed', 'running')
-           AND (
-             EXISTS (
-                 SELECT 1 FROM pr_review_batch_members m
-                 JOIN pr_review_batches b ON b.id = m.batch_id
-                 WHERE m.execution_id = e.id
-                   AND b.phase = 'pre_merge'
-                   AND b.status NOT IN ('completed', 'failed')
-                   AND b.target_sha IS NOT NULL AND TRIM(b.target_sha) != ''
-                   AND b.target_sha = owner.pr_head_sha
-             )
-             OR (
-                 NOT EXISTS (
-                     SELECT 1 FROM pr_review_batch_members m WHERE m.execution_id = e.id
-                 )
-                 AND (
-                     owner.pr_head_sha IS NULL OR TRIM(owner.pr_head_sha) = ''
-                     OR COALESCE(NULLIF(TRIM(e.pr_head_before), ''), owner.pr_head_sha) = owner.pr_head_sha
-                 )
-             )
-           )",
+           AND {current_head}",
         family = review_family_cte("SELECT value FROM json_each(?1)", ReviewKey::Owner),
+        current_head = current_head_review_predicate("e", "owner"),
     )
 }
 
-/// Latest execution kind for each work item, matching
-/// [`super::dispatch_helpers::query_latest_execution_for_work_item`].
-fn latest_execution_kinds_among(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, String>> {
-    if ids.is_empty() {
+/// Kind of each selected execution, keyed by execution id so [`branch_of`]
+/// pairs the kind with the same row [`Candidate::latest`] describes.
+fn execution_kinds_among(conn: &Connection, execution_ids: &[&str]) -> Result<HashMap<String, String>> {
+    if execution_ids.is_empty() {
         return Ok(HashMap::new());
     }
     let mut stmt = conn.prepare(
-        "SELECT e.work_item_id, e.kind
-         FROM json_each(?1) j
-         CROSS JOIN work_executions e ON e.work_item_id = j.value
-         WHERE e.rowid = (
-             SELECT e2.rowid FROM work_executions e2
-             WHERE e2.work_item_id = j.value
-             ORDER BY e2.created_at DESC, e2.id DESC
-             LIMIT 1
-         )",
+        "SELECT id, kind FROM work_executions
+         WHERE id IN (SELECT value FROM json_each(?1))",
     )?;
-    let rows = stmt.query_map([id_array(ids)], |row| {
+    let rows = stmt.query_map([id_array(execution_ids)], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
     let mut kinds = HashMap::new();
@@ -1123,6 +1102,53 @@ fn latest_execution_kinds_among(conn: &Connection, ids: &[&str]) -> Result<HashM
         kinds.insert(id, kind);
     }
     Ok(kinds)
+}
+
+/// SQL predicate: execution `e` is a review of `owner`'s current head.
+/// A live pre-merge batch at that SHA matches; an unbatched row matches
+/// only when the owner head is unknown or `pr_head_before` actually equals
+/// it. A missing `pr_head_before` is not coalesced to the owner head.
+pub(crate) fn current_head_review_predicate(execution_alias: &str, owner_alias: &str) -> String {
+    format!(
+        "(EXISTS (
+             SELECT 1 FROM pr_review_batch_members m
+             JOIN pr_review_batches b ON b.id = m.batch_id
+             WHERE m.execution_id = {e}.id
+               AND b.phase = 'pre_merge'
+               AND b.status NOT IN ('completed', 'failed')
+               AND b.target_sha IS NOT NULL AND TRIM(b.target_sha) != ''
+               AND b.target_sha = {owner}.pr_head_sha
+         )
+         OR (
+             NOT EXISTS (
+                 SELECT 1 FROM pr_review_batch_members m WHERE m.execution_id = {e}.id
+             )
+             AND (
+                 {owner}.pr_head_sha IS NULL OR TRIM({owner}.pr_head_sha) = ''
+                 OR (
+                     {e}.pr_head_before IS NOT NULL AND TRIM({e}.pr_head_before) != ''
+                     AND TRIM({e}.pr_head_before) = {owner}.pr_head_sha
+                 )
+             )
+         ))",
+        e = execution_alias,
+        owner = owner_alias,
+    )
+}
+
+/// Whether `execution` is a review of its PR owner's current head, using the
+/// same rule as [`live_family_reviews_sql`].
+pub(super) fn review_targets_current_head(conn: &Connection, execution: &WorkExecution) -> Result<bool> {
+    let roots = chain_roots(conn, &[execution.work_item_id.as_str()])?;
+    let owner_id = roots
+        .get(&execution.work_item_id)
+        .map(String::as_str)
+        .unwrap_or(execution.work_item_id.as_str());
+    let sql = format!(
+        "SELECT {} FROM work_executions e CROSS JOIN tasks owner ON owner.id = ?2 WHERE e.id = ?1",
+        current_head_review_predicate("e", "owner")
+    );
+    Ok(conn.query_row(&sql, params![execution.id, owner_id], |row| row.get(0))?)
 }
 
 /// Members of `ids` whose chain root has a live pre-merge batch at the

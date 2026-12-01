@@ -12,16 +12,16 @@ use boss_metrics::population_timing::{PopulationTrace, segment};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-/// The status of each id's latest execution, as
-/// `query_latest_execution_for_work_item` chooses it.
-fn latest_execution_statuses(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, ExecutionStatus>> {
-    let mut statuses = HashMap::new();
+/// Each id's latest execution, as `query_latest_execution_for_work_item`
+/// chooses it (skips progression; does not prefer a live sibling).
+fn latest_executions(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, WorkExecution>> {
+    let mut executions = HashMap::new();
     for id in ids {
         if let Some(execution) = query_latest_execution_for_work_item(conn, id)? {
-            statuses.insert((*id).to_owned(), execution.status);
+            executions.insert((*id).to_owned(), execution);
         }
     }
-    Ok(statuses)
+    Ok(executions)
 }
 
 /// Every task row of the database, on the board or not.
@@ -44,13 +44,16 @@ fn all_tasks(conn: &Connection) -> Vec<Task> {
 fn classify_all(conn: &Connection) -> BTreeMap<String, String> {
     let tasks = all_tasks(conn);
     let ids: Vec<&str> = tasks.iter().map(|task| task.id.as_str()).collect();
-    let latest = latest_execution_statuses(conn, &ids).unwrap();
+    let latest = latest_executions(conn, &ids).unwrap();
     let candidates: Vec<Candidate<'_>> = tasks
         .iter()
-        .map(|task| Candidate {
-            task,
-            latest: latest.get(&task.id),
-            execution_id: None,
+        .map(|task| {
+            let execution = latest.get(&task.id);
+            Candidate {
+                task,
+                latest: execution.map(|execution| &execution.status),
+                execution_id: execution.map(|execution| execution.id.as_str()),
+            }
         })
         .collect();
     let (classified, _) = unscheduled_wait::classify(conn, &candidates, None).unwrap();
@@ -62,13 +65,11 @@ fn classify_all(conn: &Connection) -> BTreeMap<String, String> {
                     let reason = wait.reason.clone().expect("a classified item carries a reason");
                     let phrase = boss_engine_storage_values::dispatch_wait::dispatch_wait_phrase(&reason);
                     let label = wait.label.as_deref().expect("a classified item carries a phrase");
-                    if !wait.complete_caption {
-                        assert_eq!(
-                            label, phrase,
-                            "{} carries the phrase of its reason, got {label}",
-                            task.id
-                        );
-                    }
+                    assert_eq!(
+                        label, phrase,
+                        "{} carries the phrase of its reason, got {label}",
+                        task.id
+                    );
                     reason
                 }
                 None => "(none)".to_owned(),
@@ -281,13 +282,16 @@ fn every_item_keeps_the_reason_the_per_item_rules_gave_it() {
 /// Statements one classification of `tasks` runs, by branch.
 fn classify_cost(conn: &Connection, tasks: &[&Task]) -> unscheduled_wait::ClassifyCost {
     let ids: Vec<&str> = tasks.iter().map(|task| task.id.as_str()).collect();
-    let latest = latest_execution_statuses(conn, &ids).unwrap();
+    let latest = latest_executions(conn, &ids).unwrap();
     let candidates: Vec<Candidate<'_>> = tasks
         .iter()
-        .map(|task| Candidate {
-            task,
-            latest: latest.get(&task.id),
-            execution_id: None,
+        .map(|task| {
+            let execution = latest.get(&task.id);
+            Candidate {
+                task,
+                latest: execution.map(|execution| &execution.status),
+                execution_id: execution.map(|execution| execution.id.as_str()),
+            }
         })
         .collect();
     let counter = StatementCounter::install(conn);
@@ -393,13 +397,16 @@ fn pause_exemptions_are_read_for_the_whole_set() {
     assert_eq!(whole_cost.idle_active.statements, 9 + 2 + 2);
     let reasons = |tasks: &[&Task]| -> BTreeMap<String, String> {
         let ids: Vec<&str> = tasks.iter().map(|task| task.id.as_str()).collect();
-        let latest = latest_execution_statuses(&conn, &ids).unwrap();
+        let latest = latest_executions(&conn, &ids).unwrap();
         let candidates: Vec<Candidate<'_>> = tasks
             .iter()
-            .map(|task| Candidate {
-                task,
-                latest: latest.get(&task.id),
-                execution_id: None,
+            .map(|task| {
+                let execution = latest.get(&task.id);
+                Candidate {
+                    task,
+                    latest: execution.map(|execution| &execution.status),
+                    execution_id: execution.map(|execution| execution.id.as_str()),
+                }
             })
             .collect();
         let (classified, _) = unscheduled_wait::classify(&conn, &candidates, None).unwrap();

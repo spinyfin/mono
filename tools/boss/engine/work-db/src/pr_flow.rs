@@ -1937,11 +1937,13 @@ impl WorkDb {
             "UPDATE tasks SET pr_state_polled_at = ?2, pr_status_observed_at = ?2 WHERE id = ?1 AND deleted_at IS NULL",
             params![work_item_id, now],
         )?;
-        // Only write state columns (and count as changed) when CI, review,
-        // merge-queue state, or merge-queue detail (position/enqueued-at,
-        // which ticks every sweep while queued) differs from what's already
-        // stored. COALESCE treats NULL as distinct from any non-empty string,
-        // so the first probe after migration always fires the event.
+        // Only write state columns (and count as changed) when CI state/detail
+        // (outstanding check names shrink as checks finish while CI stays
+        // in_progress), review state, merge-queue state, or merge-queue detail
+        // (position/enqueued-at, which ticks every sweep while queued) differs
+        // from what's already stored. COALESCE treats NULL as distinct from any
+        // non-empty string, so the first probe after migration always fires the
+        // event.
         //
         // `preserve` (`?8`) short-circuits both the merge-queue SET clauses
         // (via CASE, so the stored value passes through unchanged) and the
@@ -1984,6 +1986,7 @@ impl WorkDb {
                AND deleted_at IS NULL
                AND (COALESCE(ci_required_state, '') != ?2
                     OR COALESCE(review_required_state, '') != ?3
+                    OR COALESCE(ci_required_detail, '') != COALESCE(?4, '')
                     OR (NOT ?8 AND (COALESCE(merge_queue_state, '') != COALESCE(?6, '')
                                     OR COALESCE(merge_queue_detail, '') != COALESCE(?7, '')))
                     OR COALESCE(pr_mergeable_state, '') != ?9

@@ -123,9 +123,7 @@ fn assert_named(state: &str, runtime: &TaskRuntime, code: &str) -> String {
         } else {
             dispatch_wait_phrase(code)
         };
-        if runtime.queued_display.is_none() {
-            assert_eq!(label, phrase, "{state}: expected `{phrase}`, got {label}");
-        }
+        assert_eq!(label, phrase, "{state}: expected `{phrase}`, got {label}");
     }
     code.to_owned()
 }

@@ -498,6 +498,69 @@ fn poll_state_merge_queue_detail_persists_and_drives_change() {
     );
 }
 
+/// Outstanding-check names in `ci_required_detail` are a change of their
+/// own while CI stays `in_progress`: NULL → named, then a shrinking set.
+#[test]
+fn poll_state_in_progress_detail_change_is_written() {
+    let (db, _p, chore_id) = setup_product_and_chore();
+    let named = r#"[{"name":"bazel-build-test"},{"name":"checks"}]"#;
+    let shrunk = r#"[{"name":"bazel-build-test"}]"#;
+    let fail = r#"[{"name":"bazel-build-test","conclusion":"FAILURE"}]"#;
+    let read_detail = |db: &WorkDb| -> Option<String> {
+        db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT ci_required_detail FROM tasks WHERE id = ?1",
+                params![chore_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let write = |db: &WorkDb, state: &str, detail: Option<&str>| {
+        db.update_task_pr_poll_state(
+            &chore_id,
+            PrPollStateInput {
+                ci_required_state: state,
+                review_required_state: "pending",
+                ci_required_detail: detail,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .changed
+    };
+
+    assert!(
+        write(&db, "in_progress", None),
+        "first in_progress probe (NULL detail) is a change"
+    );
+    assert_eq!(read_detail(&db), None);
+
+    assert!(
+        write(&db, "in_progress", Some(named)),
+        "NULL → named outstanding checks is a change"
+    );
+    assert_eq!(read_detail(&db).as_deref(), Some(named));
+
+    assert!(
+        write(&db, "in_progress", Some(shrunk)),
+        "a shrinking outstanding-check set is a change"
+    );
+    assert_eq!(read_detail(&db).as_deref(), Some(shrunk));
+
+    assert!(
+        !write(&db, "in_progress", Some(shrunk)),
+        "identical outstanding names are not a change"
+    );
+
+    assert!(write(&db, "fail", Some(fail)), "in_progress → fail is a change");
+    assert_eq!(
+        read_detail(&db).as_deref(),
+        Some(fail),
+        "failing-check conclusions stay in the stored detail"
+    );
+}
+
 /// A soft-deleted or entirely-absent row is a no-op: `changed = false`,
 /// `prior_ci_state = None`, and (for the deleted row) the poll timestamp is not
 /// stamped.

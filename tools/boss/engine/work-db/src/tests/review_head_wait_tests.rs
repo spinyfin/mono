@@ -96,14 +96,24 @@ fn complete_implementation(db: &WorkDb, work_item_id: &str) {
 }
 
 fn pending_review(db: &WorkDb, work_item_id: &str, status: ExecutionStatus) -> WorkExecution {
-    db.create_execution(
-        CreateExecutionInput::builder()
-            .work_item_id(work_item_id)
-            .kind(ExecutionKind::PrReview)
-            .status(status)
-            .build(),
-    )
-    .unwrap()
+    let execution = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(work_item_id)
+                .kind(ExecutionKind::PrReview)
+                .status(status)
+                .build(),
+        )
+        .unwrap();
+    // Unbatched reviews apply to the current head only when they record it.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET pr_head_before = 'head' WHERE id = ?1",
+            [&execution.id],
+        )
+        .unwrap();
+    execution
 }
 
 fn insert_clean_verdict(db: &WorkDb, item_id: &str, execution_id: &str, sha: &str) {
@@ -592,8 +602,231 @@ fn ready_review_on_a_revision_reads_owner_ci_while_focus_held() {
         runtime.dispatch_wait_reason.as_deref(),
         Some(DISPATCH_WAIT_REASON_FOCUS_MODE)
     );
+    let expected = review_head_wait_label(
+        Some(&["bazel-build-test".to_owned()]),
+        ReviewHeadReview::FocusHeld {
+            names: vec!["Other Project".to_owned()],
+        },
+    );
+    assert_eq!(runtime.dispatch_wait_label.as_deref(), Some(expected.as_str()));
+    let display = runtime
+        .queued_display
+        .as_ref()
+        .map(|display| display.text.as_str())
+        .expect("a ready review still has a queued display");
+    assert!(
+        display == expected || display.starts_with(&expected),
+        "queued display {display:?} should carry {expected}"
+    );
+}
+
+fn poll_ci(db: &WorkDb, id: &str, state: &str, detail: Option<&str>) -> bool {
+    db.update_task_pr_poll_state(
+        id,
+        crate::PrPollStateInput {
+            ci_required_state: state,
+            review_required_state: "approved",
+            ci_required_detail: detail,
+            pr_head_sha: Some("head"),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .changed
+}
+
+fn stored_ci_detail(db: &WorkDb, id: &str) -> Option<String> {
+    db.connect()
+        .unwrap()
+        .query_row("SELECT ci_required_detail FROM tasks WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })
+        .unwrap()
+}
+
+fn set_pr_head_before(db: &WorkDb, execution_id: &str, sha: Option<&str>) {
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET pr_head_before = ?2 WHERE id = ?1",
+            params![execution_id, sha],
+        )
+        .unwrap();
+}
+
+fn assert_caption(runtime: &TaskRuntime, code: &str, label: &str) {
+    assert_eq!(runtime.dispatch_wait_reason.as_deref(), Some(code), "{label}");
+    assert_eq!(runtime.dispatch_wait_label.as_deref(), Some(label));
+    if let Some(display) = &runtime.queued_display {
+        assert!(
+            display.text == label
+                || display.text.starts_with(label)
+                || display.text.starts_with(&format!("Queued — {label}")),
+            "queued display {:?} should carry {label}",
+            display.text
+        );
+    }
+}
+
+#[test]
+fn in_progress_poll_updates_stored_names_and_review_caption() {
+    let db = db();
+    let product = create_test_product(&db);
+    let item = in_review_item(&db, &product.id, "poll writes outstanding names");
+    complete_implementation(&db, &item.id);
+    let finished = pending_review(&db, &item.id, ExecutionStatus::Completed);
+    insert_clean_verdict(&db, &item.id, &finished.id, "head");
+
+    let both = r#"[{"name":"bazel-build-test"},{"name":"checks"}]"#;
+    let one = r#"[{"name":"bazel-build-test"}]"#;
+    let fail = r#"[{"name":"bazel-build-test","conclusion":"FAILURE"}]"#;
+
+    assert!(poll_ci(&db, &item.id, "in_progress", None));
+    assert_eq!(stored_ci_detail(&db, &item.id), None);
+    assert_caption(
+        &wait(&db, &product.id, &item.id),
+        DISPATCH_WAIT_REASON_REVIEW_COMPLETE,
+        "Waiting on CI",
+    );
+
+    assert!(
+        poll_ci(&db, &item.id, "in_progress", Some(both)),
+        "NULL → named outstanding checks must write"
+    );
+    assert_eq!(stored_ci_detail(&db, &item.id).as_deref(), Some(both));
+    assert_caption(
+        &wait(&db, &product.id, &item.id),
+        DISPATCH_WAIT_REASON_REVIEW_COMPLETE,
+        "Waiting on CI (bazel-build-test, checks)",
+    );
+
+    assert!(
+        poll_ci(&db, &item.id, "in_progress", Some(one)),
+        "a shrinking outstanding-check set must write"
+    );
+    assert_eq!(stored_ci_detail(&db, &item.id).as_deref(), Some(one));
+    assert_caption(
+        &wait(&db, &product.id, &item.id),
+        DISPATCH_WAIT_REASON_REVIEW_COMPLETE,
+        "Waiting on CI (bazel-build-test)",
+    );
+
+    assert!(poll_ci(&db, &item.id, "fail", Some(fail)));
     assert_eq!(
-        runtime.dispatch_wait_label.as_deref(),
-        Some("Waiting on CI (bazel-build-test) — AI review held while focus is on Other Project")
+        stored_ci_detail(&db, &item.id).as_deref(),
+        Some(fail),
+        "failing-only consumers still see conclusion-bearing detail"
+    );
+    assert_caption(
+        &wait(&db, &product.id, &item.id),
+        DISPATCH_WAIT_REASON_REVIEW_COMPLETE,
+        dispatch_wait_phrase(DISPATCH_WAIT_REASON_REVIEW_COMPLETE).as_str(),
+    );
+}
+
+#[test]
+fn null_head_legacy_focus_held_does_not_outrank_current_head_review() {
+    let db = db();
+    let product = create_test_product(&db);
+    focus_on_named_project(&db, &product.id, "Other Project");
+    let item = in_review_item(&db, &product.id, "null-head legacy beside current");
+    complete_implementation(&db, &item.id);
+    set_ci(&db, &item.id, "success", None);
+    let stale = pending_review(&db, &item.id, ExecutionStatus::Ready);
+    db.set_dispatch_wait_reason(&stale.id, DISPATCH_WAIT_REASON_FOCUS_MODE)
+        .unwrap();
+    set_pr_head_before(&db, &stale.id, None);
+    let current = pending_review(&db, &item.id, ExecutionStatus::Running);
+    attach_live_batch(&db, &item.id, &current.id, "head", "current");
+
+    let runtime = wait(&db, &product.id, &item.id);
+    assert_eq!(runtime.execution_status, Some(ExecutionStatus::Running));
+    assert_caption(
+        &runtime,
+        DISPATCH_WAIT_REASON_REVIEW_BATCH,
+        dispatch_wait_phrase(DISPATCH_WAIT_REASON_REVIEW_BATCH).as_str(),
+    );
+}
+
+#[test]
+fn old_head_ready_owner_review_uses_revision_current_head_caption() {
+    let db = db();
+    let product = create_test_product(&db);
+    focus_on_named_project(&db, &product.id, "Other Project");
+    let owner = in_review_item(&db, &product.id, "owner old-head ready");
+    complete_implementation(&db, &owner.id);
+    set_ci(&db, &owner.id, "success", None);
+    let stale = pending_review(&db, &owner.id, ExecutionStatus::Ready);
+    db.set_dispatch_wait_reason(&stale.id, DISPATCH_WAIT_REASON_FOCUS_MODE)
+        .unwrap();
+    set_pr_head_before(&db, &stale.id, Some("old-head"));
+    let revision = in_review_revision(&db, &product.id, &owner.id, "current-head review");
+    let current = pending_review(&db, &revision.id, ExecutionStatus::Running);
+    attach_live_batch(&db, &owner.id, &current.id, "head", "current");
+
+    let runtime = wait(&db, &product.id, &owner.id);
+    assert_eq!(runtime.execution_status, Some(ExecutionStatus::Ready));
+    assert_caption(
+        &runtime,
+        DISPATCH_WAIT_REASON_REVIEW_BATCH,
+        dispatch_wait_phrase(DISPATCH_WAIT_REASON_REVIEW_BATCH).as_str(),
+    );
+}
+
+#[test]
+fn running_ci_remediation_is_not_a_review_wait_under_newer_cancelled_review() {
+    let db = db();
+    let product = create_test_product(&db);
+    let item = in_review_item(&db, &product.id, "ci fix under cancelled review");
+    complete_implementation(&db, &item.id);
+    set_ci(&db, &item.id, "success", None);
+    let live = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&item.id)
+                .kind(ExecutionKind::CiRemediation)
+                .status(ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+    db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(&item.id)
+            .kind(ExecutionKind::PrReview)
+            .status(ExecutionStatus::Cancelled)
+            .build(),
+    )
+    .unwrap();
+
+    let runtime = wait(&db, &product.id, &item.id);
+    assert_eq!(runtime.execution_id.as_deref(), Some(live.id.as_str()));
+    assert_eq!(runtime.execution_status, Some(ExecutionStatus::Running));
+    assert_eq!(runtime.dispatch_wait_reason, None);
+}
+
+#[test]
+fn running_review_keeps_review_caption_under_newer_progression() {
+    let db = db();
+    let product = create_test_product(&db);
+    let item = in_review_item(&db, &product.id, "review under progression");
+    complete_implementation(&db, &item.id);
+    set_ci(&db, &item.id, "success", None);
+    let review = pending_review(&db, &item.id, ExecutionStatus::Running);
+    db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(&item.id)
+            .kind(ExecutionKind::Progression)
+            .status(ExecutionStatus::Running)
+            .build(),
+    )
+    .unwrap();
+
+    let runtime = wait(&db, &product.id, &item.id);
+    assert_eq!(runtime.execution_id.as_deref(), Some(review.id.as_str()));
+    assert_eq!(runtime.execution_status, Some(ExecutionStatus::Running));
+    assert_caption(
+        &runtime,
+        DISPATCH_WAIT_REASON_REVIEW_BATCH,
+        dispatch_wait_phrase(DISPATCH_WAIT_REASON_REVIEW_BATCH).as_str(),
     );
 }

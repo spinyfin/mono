@@ -241,6 +241,9 @@ fn for_ready(conn: &Connection, execution: &WorkExecution, now: i64) -> Result<D
 /// names that hold (and outstanding CI) for the card.
 fn recorded_ready(conn: &Connection, execution: &WorkExecution, reason: &str) -> Result<DispatchWait> {
     if execution.kind == ExecutionKind::PrReview && reason == DISPATCH_WAIT_REASON_FOCUS_MODE {
+        if !unscheduled_wait::review_targets_current_head(conn, execution)? {
+            return review_wait(conn, &execution.work_item_id);
+        }
         let focus = super::dispatch_focus::load_dispatch_focus_on(conn)?;
         if !focus.is_active() {
             return Ok(recorded(reason));
