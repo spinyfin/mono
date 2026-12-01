@@ -1167,6 +1167,24 @@ fn merge_intent_lines(intent: &boss_protocol::MergeIntent) -> Vec<String> {
     lines
 }
 
+/// PR and owning-work-item lines `work show` prints from the task row.
+/// Scope-gate decision chores store those as non-binding references on the
+/// row so the card does not depend on title text.
+fn task_reference_detail_lines(task: &Task) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(pr_url) = &task.pr_url {
+        lines.push(format!("PR URL: {pr_url}"));
+        lines.push(format!(
+            "Ready for review: {}",
+            if task.ready_for_review { "yes" } else { "no" }
+        ));
+    }
+    if let Some(label) = boss_protocol::short_id_label(task.origin_task_short_id) {
+        lines.push(format!("Origin task: {label}"));
+    }
+    lines
+}
+
 pub(crate) fn print_task_details(title: &str, task: &Task, parent_product: Option<&Product>, with_primary_id: bool) {
     println!("{title}");
     if let Some(n) = task.short_id {
@@ -1253,9 +1271,8 @@ pub(crate) fn print_task_details(title: &str, task: &Task, parent_product: Optio
     if let Some(ordinal) = task.ordinal {
         println!("Ordinal: {}", ordinal);
     }
-    if let Some(pr_url) = &task.pr_url {
-        println!("PR URL: {}", pr_url);
-        println!("Ready for review: {}", if task.ready_for_review { "yes" } else { "no" });
+    for line in task_reference_detail_lines(task) {
+        println!("{line}");
     }
     if let Some(intent) = &task.merge_intent {
         for line in merge_intent_lines(intent) {
@@ -1599,6 +1616,31 @@ mod parked_list_tests {
 
     fn ids(tasks: &[Task]) -> Vec<&str> {
         tasks.iter().map(|t| t.id.as_str()).collect()
+    }
+
+    #[test]
+    fn task_show_prints_pr_url_and_origin_task_from_the_row() {
+        let mut task = Task::builder()
+            .id("task_decision")
+            .product_id("prod_1")
+            .kind(TaskKind::Chore)
+            .name("Scope decision for PR #42: Add bracket seeding")
+            .description("")
+            .status(TaskStatus::Blocked)
+            .created_at("")
+            .updated_at("")
+            .created_via("pr_review:scope:task_owner:wp_1")
+            .build();
+        task.pr_url = Some("https://github.com/example/repo/pull/42".to_owned());
+        task.origin_task_short_id = Some(7);
+        assert_eq!(
+            task_reference_detail_lines(&task),
+            [
+                "PR URL: https://github.com/example/repo/pull/42",
+                "Ready for review: no",
+                "Origin task: T7",
+            ]
+        );
     }
 
     #[test]

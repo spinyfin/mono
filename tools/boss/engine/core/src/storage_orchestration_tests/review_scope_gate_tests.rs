@@ -269,9 +269,39 @@ fn mixed_verdict_files_ordinary_revision_and_one_scope_decision() {
     assert_eq!(row_owner, root_id);
     assert_eq!(row_pr_url.as_deref(), Some(super::PR_URL));
     assert_eq!(row_pr_title.as_deref(), Some("Add bracket seeding"));
+    let owner = read_task(&db, &root_id);
     assert_eq!(
-        decision.pr_url, None,
-        "the decision chore is not bound to the PR lifecycle"
+        decision.pr_url.as_deref(),
+        Some(super::PR_URL),
+        "the decision task row records the PR so the board and work show can link to it"
+    );
+    assert_eq!(
+        decision.origin_task_short_id, owner.short_id,
+        "the decision task row records the owning work item"
+    );
+    assert_eq!(decision.origin_pr_number, Some(42));
+    assert_eq!(decision.parent_task_id, None);
+    assert!(
+        db.list_pr_binding_repair_candidates()
+            .unwrap()
+            .iter()
+            .all(|candidate| candidate.task_id != decision_id),
+        "a display-only PR reference must not enter binding repair"
+    );
+    assert_eq!(
+        db.other_work_item_bound_to_pr(super::PR_URL, &root_id).unwrap(),
+        None,
+        "the decision chore must not count as a second holder of the owner's PR"
+    );
+    let by_pr = db.find_work_items_by_pr(42).unwrap();
+    assert_eq!(by_pr.len(), 1, "by-pr still has a single owner");
+    assert_eq!(by_pr[0].owner.id, root_id);
+    assert!(
+        !db.list_chores_pending_merge_check()
+            .unwrap()
+            .iter()
+            .any(|row| row.work_item_id == decision_id),
+        "the merge poller must skip the display-only PR reference"
     );
     assert!(
         !decision.name.contains("repechage"),

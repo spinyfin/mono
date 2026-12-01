@@ -34,8 +34,8 @@ const ANSWER_DROPPED: &str = "dropped";
 const ANSWER_FOLLOW_UP: &str = "follow_up";
 
 const FINDINGS_JSON_MARKER: &str = "FINDINGS_JSON:\n";
-/// Longest work-item name carried into a decision card title, so a long name
-/// cannot crowd out the "Scope decision for PR #n" lead.
+/// Longest PR title (or fallback work-item name) carried into a decision card
+/// title, so a long title cannot crowd out the "Scope decision for PR #n" lead.
 const TITLE_NAME_MAX_CHARS: usize = 72;
 
 const MIGRATE_REVIEW_SCOPE_DECISIONS_SQL: &str = "
@@ -170,6 +170,15 @@ pub(crate) fn created_via_for_decision(cycle_root_id: &str, proposal_id: &str) -
 
 pub(crate) fn is_scope_gate_item(task: &Task) -> bool {
     task.created_via.starts_with(CREATED_VIA_PREFIX)
+}
+
+/// SQL predicate: this row's `pr_url` is a PR-lifecycle binding.
+///
+/// Scope-gate decision chores store the reviewed PR on the task row so the
+/// board and `work show` can link to it. They do not own that PR; merge
+/// polling, binding repair, and uniqueness checks must skip them.
+pub(crate) fn binds_pr_lifecycle_sql(qualified_created_via: &str) -> String {
+    format!("{qualified_created_via} NOT LIKE '{CREATED_VIA_PREFIX}%'")
 }
 
 pub(crate) fn normalize_title(title: &str) -> String {
@@ -688,18 +697,24 @@ fn insert_scope_question(
     Ok(())
 }
 
-fn park_decision_chore(conn: &Connection, item_id: &str, question: &str) -> Result<()> {
+fn park_decision_chore(conn: &Connection, item_id: &str, question: &str, pr_url: Option<&str>) -> Result<()> {
     crate::task_status_audit::execute(
         conn,
         "review_scope_gate",
         boss_protocol::LAST_STATUS_ACTOR_ENGINE,
         "UPDATE tasks
          SET status = 'blocked', blocked_reason = 'awaiting_operator_answer', blocked_detail = ?2,
-             blocked_attempt_id = NULL, autostart = 0,
+             blocked_attempt_id = NULL, autostart = 0, pr_url = ?5,
              dispatch_failed_reason = NULL, dispatch_failed_error = NULL, dispatch_failed_at = NULL,
              last_status_actor = ?4, updated_at = ?3
          WHERE id = ?1 AND deleted_at IS NULL AND status NOT IN ('done', 'archived')",
-        params![item_id, question, now_string(), boss_protocol::LAST_STATUS_ACTOR_ENGINE],
+        params![
+            item_id,
+            question,
+            now_string(),
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            pr_url
+        ],
     )?;
     crate::dispatch_admission::resolve_deliberate_park_attention(conn, item_id)?;
     Ok(())
@@ -1024,7 +1039,7 @@ impl WorkDb {
                 .created_via(created_via)
                 .autostart(false)
                 .force_duplicate(true)
-                .maybe_origin_task_short_id(origin.short_id)
+                .maybe_origin_task_short_id(owner.short_id)
                 .origin_pr_number(pr_number)
                 .maybe_repo_remote_url(origin.repo_remote_url.clone())
                 .build(),
@@ -1091,7 +1106,7 @@ impl WorkDb {
             explanation: question_explanation(findings.len()),
         };
         insert_scope_question(&tx, &chore.id, &execution.id, proposal_id, &question)?;
-        park_decision_chore(&tx, &chore.id, &question_text)?;
+        park_decision_chore(&tx, &chore.id, &question_text, non_empty(pr_url).as_deref())?;
         let parked = query_task(&tx, &chore.id)?.context("missing scope-gate chore after park")?;
         tx.commit()?;
         Ok(parked)
@@ -1496,6 +1511,10 @@ mod tests {
         assert_eq!(parse_cycle_root_from_created_via(&value), Some("task_abc"));
         assert!(value.starts_with(CREATED_VIA_PREFIX));
         assert!(!value.starts_with(CREATED_VIA_ACCEPTED_PREFIX));
+        assert_eq!(
+            binds_pr_lifecycle_sql("t.created_via"),
+            "t.created_via NOT LIKE 'pr_review:scope:%'"
+        );
     }
 
     #[test]
