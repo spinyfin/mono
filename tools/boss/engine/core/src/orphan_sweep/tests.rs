@@ -1361,8 +1361,8 @@ async fn churn_guard_trip_bounces_to_backlog_and_clears_on_retry() {
     assert!(
         task.dispatch_failed_error
             .as_deref()
-            .is_some_and(|e| e.contains("bossctl work start")),
-        "dispatch_failed_error should point at the manual bypass verb: {:?}",
+            .is_some_and(|e| e.contains("start the work item again from its card")),
+        "dispatch_failed_error should point at the manual bypass: {:?}",
         task.dispatch_failed_error
     );
 

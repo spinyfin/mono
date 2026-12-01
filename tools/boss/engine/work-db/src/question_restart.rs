@@ -86,8 +86,11 @@ pub(crate) fn restart_after_answer_from(
     // unless the chosen disposition is an owner-executable "do this, then start".
     let asked_by_progression =
         query_execution(tx, &question.execution_id)?.is_some_and(|asking| asking.kind == ExecutionKind::Progression);
-    if asked_by_progression && !force_ordinary_start {
-        let has_pr = crate::dispatch_admission::primary_pr_awaits_review(tx, &task.id)?;
+    let has_pr = crate::dispatch_admission::primary_pr_awaits_review(tx, &task.id)?;
+    // An item that owns a delivered PR goes back to review whatever the chosen
+    // action was: an explicit start would be refused for it and queue no
+    // continuation.
+    if asked_by_progression && (!force_ordinary_start || has_pr) {
         let restore = |property: &str| -> Result<Option<String>> {
             Ok(tx
                 .query_row(

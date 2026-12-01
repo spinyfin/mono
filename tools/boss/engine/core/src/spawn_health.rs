@@ -1170,7 +1170,7 @@ pub async fn trip_spawn_capability_circuit(
             "{what_happened}\n\n\
              Dispatch is already held by an **operator all-spawns pause** (reviews included), so the \
              breaker did not replace it and will not probe or auto-resume: that pause is \
-             manual-resume-only. Run `bossctl dispatch resume` once the spawn path is confirmed healthy."
+             manual-resume-only. Resume dispatch from the app's dispatch toggle once the spawn path is confirmed healthy."
         )
     } else if breaker_enabled {
         format!(
@@ -1184,7 +1184,7 @@ pub async fn trip_spawn_capability_circuit(
              execution as a recovery probe (backing off between attempts) and auto-resumes dispatch \
              the moment one reports a real shell pid — see `spawn_capability_recovered` in \
              `dispatch-events/current.jsonl`. No manual action is required, but you can force it with \
-             `bossctl dispatch resume` / the app's dispatch toggle if recovery is taking longer than \
+             the app's dispatch toggle if recovery is taking longer than \
              expected."
         )
     } else {

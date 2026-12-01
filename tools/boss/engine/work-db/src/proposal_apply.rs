@@ -1281,6 +1281,9 @@ fn apply_run_done(
         if let Err(reason) = super::operator_disposition::validate_question_for_creation(asking.as_ref(), question) {
             return Ok(ApplyDecision::Rejected(reason));
         }
+        if let Err(reason) = super::operator_disposition::validate_question_targets(tx, asking.as_ref(), question)? {
+            return Ok(ApplyDecision::Rejected(reason));
+        }
         match super::prerequisite_link::resolve_stored_question(tx, asking.as_ref(), question)? {
             super::prerequisite_link::ResolvedQuestion::Ready(question) => Some(question),
             super::prerequisite_link::ResolvedQuestion::Rejected(reason) => {

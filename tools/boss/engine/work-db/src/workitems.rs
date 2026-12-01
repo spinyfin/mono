@@ -452,7 +452,6 @@ impl WorkDb {
         counted_scope: &str,
     ) {
         let (title, body) = Self::churn_guard_parked_text(
-            work_item_id,
             source,
             recent_terminal,
             failing_execution_ids,
@@ -477,8 +476,7 @@ impl WorkDb {
     /// and [`Self::bounce_churn_guard_parked_to_backlog`], so both callers
     /// describe the same trip in the same words regardless of which
     /// representation they file it as.
-    fn churn_guard_parked_text(
-        work_item_id: &str,
+    pub(crate) fn churn_guard_parked_text(
         source: &str,
         recent_terminal: i64,
         failing_execution_ids: &[String],
@@ -523,8 +521,8 @@ impl WorkDb {
              {counted_clause}, which usually means something structural is broken (a bad host, a \
              repo/config issue) rather than a one-off blip.\n\n\
              Failing executions: {ids}\n\n\
-             {clears_clause} To bypass the guard and retry immediately, run \
-             `bossctl work start {work_item_id}`."
+             {clears_clause} To bypass the guard and retry immediately, start the work item again from its card (or \
+             drag it to Doing)."
         );
         (title, body)
     }
@@ -562,14 +560,8 @@ impl WorkDb {
         counted_scope: &str,
         trip: ChurnTrip,
     ) {
-        let (_, body) = Self::churn_guard_parked_text(
-            work_item_id,
-            source,
-            recent_terminal,
-            failing_execution_ids,
-            counted_scope,
-            trip,
-        );
+        let (_, body) =
+            Self::churn_guard_parked_text(source, recent_terminal, failing_execution_ids, counted_scope, trip);
         match self.bounce_dispatch_failed_to_backlog(work_item_id, CHURN_GUARD_DISPATCH_FAILED_REASON, &body) {
             Ok(true) => {}
             Ok(false) => {
@@ -630,7 +622,7 @@ impl WorkDb {
         source: &str,
         churn_context: Option<(ChurnTrip, i64, &[String])>,
     ) -> bool {
-        let body = Self::deliberate_park_text(work_item_id, source, churn_context);
+        let body = Self::deliberate_park_text(source, churn_context);
         match self.bounce_dispatch_failed_to_backlog(work_item_id, DELIBERATE_PARK_DISPATCH_FAILED_REASON, &body) {
             Ok(true) => true,
             Ok(false) => {
@@ -657,19 +649,15 @@ impl WorkDb {
     /// for, not a dispatch health condition that resolves itself, so the
     /// wording must not read as a failure: the worker did its job and is
     /// waiting on a decision.
-    fn deliberate_park_text(
-        work_item_id: &str,
-        source: &str,
-        churn_context: Option<(ChurnTrip, i64, &[String])>,
-    ) -> String {
+    pub(crate) fn deliberate_park_text(source: &str, churn_context: Option<(ChurnTrip, i64, &[String])>) -> String {
         let park_clause = "its worker's most recent execution ended in a deliberate park — either it declared \
-             itself blocked (`boss propose done --outcome blocked`) or the auto-nudge breaker gave up waiting \
+             itself blocked or the auto-nudge breaker gave up waiting \
              for a response — and the attention item raised at the time is still open";
         match churn_context {
             None => format!(
                 "The `{source}` sweep is holding this work item in Backlog because {park_clause}. This is not a \
                  failure: the worker did its job and is waiting on a decision. Review the open attention item, \
-                 then run `bossctl work start {work_item_id}` (or drag the card to Doing) to resume it."
+                 then start the work item from its card (or drag it to Doing) to resume it."
             ),
             Some((trip, counted, failing_ids)) => {
                 let ids = if failing_ids.is_empty() {
@@ -692,7 +680,7 @@ impl WorkDb {
                     "The `{source}` sweep is holding this work item in Backlog because {park_clause}; and \
                      {churn_clause}. Failing executions: {ids}. This is not a failure by itself — the worker \
                      escalated correctly — but both conditions need a decision. Review the open attention item, \
-                     then run `bossctl work start {work_item_id}` (or drag the card to Doing) to resume it."
+                     then start the work item from its card (or drag it to Doing) to resume it."
                 )
             }
         }
@@ -723,9 +711,8 @@ impl WorkDb {
         let body = format!(
             "Execution `{execution_id}` has been in dispatch stage `{stalled_stage}` for {elapsed_secs}s \
              without progressing — past the persistent-stall threshold ({threshold_secs}s).\n\n\
-             This clears automatically once the execution claims a worker slot. See `bossctl dispatch \
-             diagnose {execution_id}` for the full timeline, or `bossctl dispatch ghost-active \
-             --include-stalled` for every currently-stuck execution."
+             This clears automatically once the execution claims a worker slot. The dispatch timeline for \
+             this execution shows where it is waiting."
         );
         self.upsert_external_tracker_attention(work_item_id, DISPATCH_STAGE_STALLED_ATTENTION_KIND, &title, &body)
     }
@@ -2311,7 +2298,9 @@ impl WorkDb {
     /// Check whether `work_item_id` is still gated by unsatisfied
     /// prerequisites. If not — all prereqs are done and the block was
     /// engine-owned — restore its rest status and return `true`.
-    /// Returns `false` without modifying the DB when the item is not
+    /// Finished waits inside a stored cycle and same-chain owner↔revision
+    /// cycles are dropped first, and a leftover waiting execution the item will
+    /// not auto-start is cancelled. Returns `false` when the item was not
     /// blocked, is human-blocked, or still has gating prereqs.
     ///
     /// Used by the periodic dependency-unblock sweeper as a per-item
@@ -2329,20 +2318,6 @@ impl WorkDb {
         let still_blocked = deps::lookup_work_item_status(&tx, work_item_id)?.as_deref() == Some("blocked");
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(was_blocked && !still_blocked)
-    }
-
-    /// Drop finished waits and same-chain owner↔revision cycles on this item,
-    /// cancel a leftover waiting execution it will not auto-start, and unblock
-    /// when gating is empty. Used by tests and as the shared repair the
-    /// dependency sweep applies to waiting rows.
-    pub fn repair_stale_dependency_graph(&self, work_item_id: &str) -> Result<bool> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let now = now_string();
-        let mut pending = PendingEvents::new();
-        let changed = crate::dep_helpers::repair_stale_dependency_graph(&mut pending, &tx, work_item_id, &now)?;
-        commit_and_publish(tx, pending, self.event_bus())?;
-        Ok(changed)
     }
 
     /// Recovery sweep: find `todo, autostart=true` tasks whose latest execution

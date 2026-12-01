@@ -308,16 +308,25 @@ fn a_done_prerequisite_does_not_gate_dispatch() {
 }
 
 #[test]
-fn engine_generated_question_text_does_not_instruct_cli_commands() {
-    for text in [
-        crate::QUESTION_TEXT,
-        "Review findings would expand this PR's scope. Choose how to handle each finding:",
-        "Rewrite PR #12 onto the new base, or force a merge?",
-        "Remove the wait on the finished prerequisite and start the worker",
-    ] {
+fn engine_generated_owner_text_does_not_instruct_cli_commands() {
+    let ids = vec!["exec_1_a".to_owned()];
+    let mut texts = vec![
+        crate::progression_ladder::QUESTION_TEXT.to_owned(),
+        crate::progression_ladder::PARK_IT.to_owned(),
+        crate::progression_ladder::ARCHIVE_IT.to_owned(),
+        boss_protocol::CONFLICT_MISMATCH_CHOICE_REWRITE.to_owned(),
+        boss_protocol::CONFLICT_MISMATCH_CHOICE_FORCE_MERGE.to_owned(),
+    ];
+    for trip in [crate::ChurnTrip::Window, crate::ChurnTrip::Consecutive] {
+        let (title, body) = WorkDb::churn_guard_parked_text("sweep", 3, &ids, "terminal executions", trip);
+        texts.extend([title, body]);
+        texts.push(WorkDb::deliberate_park_text("sweep", Some((trip, 3, &ids))));
+    }
+    texts.push(WorkDb::deliberate_park_text("sweep", None));
+    for text in texts {
         assert!(
-            boss_protocol::contains_boss_cli_instruction(text).is_none(),
-            "generated question text must not instruct a CLI command: {text}"
+            boss_protocol::contains_boss_cli_instruction(&text).is_none(),
+            "engine-authored owner text must not instruct a CLI command: {text}"
         );
     }
     let question = card(vec![
@@ -511,4 +520,183 @@ fn engine_cancels_a_stale_waiting_execution_when_the_card_will_not_autostart() {
             .any(|execution| execution.status == ExecutionStatus::Ready),
         "a manual-start card must not mint a ready worker"
     );
+}
+
+struct Asked {
+    product: String,
+    chore: String,
+    execution: String,
+}
+
+/// Open a card on a waiting chore, built from the chore's own id so options can
+/// name targets, and return the asked state plus the card id.
+fn ask(db: &WorkDb, label: &str, options: impl FnOnce(&Asked) -> Vec<OperatorChoiceOption>) -> (Asked, String) {
+    let (product, chore, execution) = make_waiting_human_chore(db, label);
+    let asked = Asked {
+        product,
+        chore,
+        execution,
+    };
+    let question = card(options(&asked));
+    crate::pr_flow::insert_question(&db.connect().unwrap(), &asked.execution, "proposal", &question).unwrap();
+    db.record_worker_awaiting_operator_answer(&asked.execution, "blocked", &question)
+        .unwrap();
+    let id = db.list_operator_questions(&asked.chore).unwrap()[0].question.id.clone();
+    (asked, id)
+}
+
+fn choose(db: &WorkDb, question_id: &str, value: &str) -> Result<()> {
+    db.answer_operator_question(question_id, OperatorAnswer::MultipleChoice { value: value.into() })
+        .map(|_| ())
+}
+
+fn make_chain_revision(db: &WorkDb, product: &str, parent: &str, name: &str) -> String {
+    let revision = create_test_chore(db, product.to_owned(), name);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET kind = 'revision', parent_task_id = ?2 WHERE id = ?1",
+            params![revision.id, parent],
+        )
+        .unwrap();
+    revision.id
+}
+
+#[test]
+fn answering_restart_clears_dispatch_failure_stamps_and_starts_the_worker() {
+    let db = open();
+    let (asked, question_id) = ask(&db, "restart", |_| {
+        vec![
+            OperatorChoiceOption::new("Start it again", ChoiceDisposition::Restart),
+            OperatorChoiceOption::archive("Archive this follow-up"),
+        ]
+    });
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET dispatch_failed_reason = 'churn_guard', dispatch_failed_error = 'boom',
+             dispatch_failed_at = '1' WHERE id = ?1",
+            [&asked.chore],
+        )
+        .unwrap();
+    choose(&db, &question_id, "Start it again").unwrap();
+    let item = task_row(&db, &asked.chore);
+    assert_eq!(item.status, TaskStatus::Todo);
+    assert!(item.dispatch_failed_reason.is_none());
+    assert!(
+        db.list_executions(Some(&asked.chore))
+            .unwrap()
+            .iter()
+            .any(|execution| execution.status == ExecutionStatus::Ready),
+        "restart must mint a ready worker"
+    );
+}
+
+#[test]
+fn answering_remove_dependency_with_no_matching_edge_fails_and_keeps_the_card_open() {
+    let db = open();
+    let (product, _, _) = make_waiting_human_chore(&db, "rm-missing-seed");
+    let prereq = create_test_chore(&db, product, "Not a prerequisite");
+    let (asked, question_id) = ask(&db, "rm-missing", |_| {
+        vec![
+            OperatorChoiceOption::remove_dependency("Remove the wait", &prereq.id),
+            OperatorChoiceOption::archive("Archive this follow-up"),
+        ]
+    });
+    assert!(choose(&db, &question_id, "Remove the wait").is_err());
+    let stored = &db.list_operator_questions(&asked.chore).unwrap()[0];
+    assert_eq!(stored.status, OperatorQuestionStatus::Open);
+}
+
+#[test]
+fn answering_archive_revision_archives_only_an_idle_revision_of_the_same_chain() {
+    let db = open();
+    let (asked, question_id) = ask(&db, "arch-rev", |asked| {
+        let own = make_chain_revision(&db, &asked.product, &asked.chore, "Same chain");
+        let other_root = create_test_chore(&db, asked.product.clone(), "Other chain");
+        let other = make_chain_revision(&db, &asked.product, &other_root.id, "Other chain revision");
+        vec![
+            OperatorChoiceOption::archive_revision("Archive the old revision", &own),
+            OperatorChoiceOption::archive_revision("Archive the unrelated revision", &other),
+            OperatorChoiceOption::resume("Keep going"),
+        ]
+    });
+    assert!(choose(&db, &question_id, "Archive the unrelated revision").is_err());
+    let own: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT id FROM tasks WHERE kind = 'revision' AND parent_task_id = ?1",
+            [&asked.chore],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let queued = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(own.clone())
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    assert!(
+        choose(&db, &question_id, "Archive the old revision").is_err(),
+        "a revision with a queued execution must not be archived"
+    );
+    assert_ne!(task_row(&db, &own).status, TaskStatus::Archived);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'cancelled' WHERE id = ?1",
+            [&queued.id],
+        )
+        .unwrap();
+    choose(&db, &question_id, "Archive the old revision").unwrap();
+    assert_eq!(task_row(&db, &own).status, TaskStatus::Archived);
+}
+
+#[test]
+fn answering_retry_ci_on_a_pr_owner_asked_by_progression_returns_it_to_review() {
+    let db = open();
+    let (asked, question_id) = ask(&db, "retry-ci", |_| {
+        vec![
+            OperatorChoiceOption::new("Retry CI", ChoiceDisposition::RetryCi),
+            OperatorChoiceOption::archive("Archive this follow-up"),
+        ]
+    });
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE tasks SET pr_url = 'https://github.com/o/r/pull/9', ci_attempts_used = 3 WHERE id = ?1",
+        [&asked.chore],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE work_executions SET kind = 'progression' WHERE id = ?1",
+        [&asked.execution],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO task_blocked_signals(work_item_id, reason, created_at) VALUES (?1, 'ci_failure_exhausted', '1')",
+        [&asked.chore],
+    )
+    .unwrap();
+    drop(conn);
+    choose(&db, &question_id, "Retry CI").unwrap();
+    assert_eq!(
+        task_row(&db, &asked.chore).status,
+        TaskStatus::InReview,
+        "a PR owner returns to review"
+    );
+    let open_signals: i64 = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM task_blocked_signals WHERE work_item_id = ?1 AND reason = 'ci_failure_exhausted'
+             AND cleared_at IS NULL",
+            [&asked.chore],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(open_signals, 0, "CI exhaustion must be cleared");
 }

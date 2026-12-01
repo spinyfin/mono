@@ -981,7 +981,10 @@ fn cancel_ineligible_waiting_occupancy(
     conn: &Connection,
     work_item_id: &str,
 ) -> Result<bool> {
-    if !deps::gating_prereqs_for(conn, work_item_id)?.is_empty() {
+    // Parking owns the waiting execution of a parked item and un-park
+    // reconciliation promotes it; cancelling it here would leave nothing to
+    // promote.
+    if !deps::gating_prereqs_for(conn, work_item_id)?.is_empty() || parking::is_parked(conn, work_item_id)? {
         return Ok(false);
     }
     let Some(exec) = query_latest_execution_for_work_item(conn, work_item_id)? else {

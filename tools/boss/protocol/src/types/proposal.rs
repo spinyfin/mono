@@ -1311,14 +1311,11 @@ pub fn contains_engine_jargon(text: &str) -> Option<&'static str> {
     if lower.contains("waiting_dependency") {
         return Some("waiting_dependency");
     }
-    if lower.contains("human-driven") || lower.contains("human_driven") {
-        return Some("human-driven");
+    if lower.contains("human_driven") {
+        return Some("human_driven");
     }
     if lower.contains("occupancy execution") {
         return Some("occupancy execution");
-    }
-    if whole_word(&lower, "gated") {
-        return Some("gated");
     }
     None
 }
@@ -1349,21 +1346,6 @@ fn contains_execution_id(text: &str) -> bool {
             }
         }
         i += 1;
-    }
-    false
-}
-
-fn whole_word(haystack: &str, word: &str) -> bool {
-    let mut start = 0;
-    while let Some(rel) = haystack[start..].find(word) {
-        let abs = start + rel;
-        let before_ok = abs == 0 || !haystack.as_bytes()[abs - 1].is_ascii_alphanumeric();
-        let after = abs + word.len();
-        let after_ok = after >= haystack.len() || !haystack.as_bytes()[after].is_ascii_alphanumeric();
-        if before_ok && after_ok {
-            return true;
-        }
-        start = abs + 1;
     }
     false
 }
@@ -1650,9 +1632,10 @@ pub enum ChoiceDisposition {
     /// (dispatch the worker when ungated, or restore `in_review` when the item
     /// already owns a bound PR). Non-owner answerers fall back to [`Self::Resume`].
     RemoveDependency,
-    /// Clear holds (`awaiting_operator_answer`, `deliberate_park`,
-    /// `churn_guard`, dispatch-failure stamps) and explicitly start/dispatch
-    /// the item as the repo owner directly, even when a progression run asked.
+    /// Clear the item's blocked state and dispatch-failure stamps and start
+    /// or dispatch the item as the repo owner directly, even when a
+    /// progression run asked (an item that owns a delivered PR returns to
+    /// review instead).
     /// Non-owner answerers fall back to [`Self::Resume`].
     Restart,
     /// Archive the chain revision named in [`OperatorChoiceOption::target`]
@@ -2768,12 +2751,12 @@ mod tests {
             Some("occupancy execution")
         );
         assert_eq!(
-            super::contains_engine_jargon("Redispatch is refused because the PR is still gated"),
-            Some("gated")
+            super::contains_engine_jargon("the item is human_driven so a worker will not start"),
+            Some("human_driven")
         );
         assert_eq!(
-            super::contains_engine_jargon("the card is human-driven so a worker will not start"),
-            Some("human-driven")
+            super::contains_engine_jargon("Roll out the feature-gated change, or park it?"),
+            None
         );
         assert_eq!(
             super::contains_engine_jargon("waiting_dependency is why start is refused"),
