@@ -403,7 +403,6 @@ impl WorkerCompletionHandler {
     ) -> Option<tokio::task::JoinHandle<()>> {
         let capture = crate::review_guide_capture::reconcile_review_guide_source_for_execution_with_collector(
             self.work_db.clone(),
-            self.feature_flags.clone(),
             execution_id,
             pr_url,
             trigger,
@@ -440,7 +439,6 @@ impl WorkerCompletionHandler {
     ) {
         crate::review_guide_capture::reconcile_review_guide_source_with_collector(
             self.work_db.clone(),
-            self.feature_flags.clone(),
             crate::review_guide_capture::SourceCaptureRequest::builder()
                 .root_task_id(root_task_id)
                 .pr_url(pr_url)
@@ -470,11 +468,6 @@ impl WorkerCompletionHandler {
     ) -> Self {
         self.source_packet_collector = collector;
         self
-    }
-
-    pub(crate) fn review_guide_source_capture_enabled(&self) -> bool {
-        self.feature_flags
-            .is_enabled(crate::review_guide_capture::REVIEW_GUIDE_SOURCE_CAPTURE_FLAG)
     }
 
     /// Whether each eligible PR is dispatched as a two-leaf review batch.
@@ -593,10 +586,6 @@ impl WorkerCompletionHandler {
 
 #[async_trait]
 impl CompletionRequests for WorkerCompletionHandler {
-    fn review_guide_source_capture_enabled(&self) -> bool {
-        WorkerCompletionHandler::review_guide_source_capture_enabled(self)
-    }
-
     fn pending_background_nudge_execution_ids(&self) -> Vec<String> {
         WorkerCompletionHandler::pending_background_nudge_execution_ids(self)
     }

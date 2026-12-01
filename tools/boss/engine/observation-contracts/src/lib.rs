@@ -820,7 +820,6 @@ pub struct DeltaRereviewDecision {
 /// holds `&dyn CompletionRequests` so it does not import the handler.
 #[async_trait]
 pub trait CompletionRequests: Send + Sync {
-    fn review_guide_source_capture_enabled(&self) -> bool;
     fn pending_background_nudge_execution_ids(&self) -> Vec<String>;
     async fn recheck_background_nudge(&self, execution_id: &str) -> Option<StopOutcome>;
     fn review_batch_fanout_enabled(&self) -> bool;
@@ -946,10 +945,6 @@ pub fn file_admission_deferred_attention(work_db: &WorkDb, work_item_id: &str, p
 
 #[async_trait]
 impl<T: CompletionRequests + ?Sized> CompletionRequests for std::sync::Arc<T> {
-    fn review_guide_source_capture_enabled(&self) -> bool {
-        T::review_guide_source_capture_enabled(self.as_ref())
-    }
-
     fn pending_background_nudge_execution_ids(&self) -> Vec<String> {
         T::pending_background_nudge_execution_ids(self.as_ref())
     }

@@ -32,8 +32,6 @@ async fn divergent_probe(existing: bool) {
         count.fetch_add(1, Ordering::SeqCst);
         metadata(url, branch)
     });
-    let flags = Arc::new(FeatureFlagsStore::new(_dir.path().join("flags.toml")));
-    flags.set(REVIEW_GUIDE_SOURCE_CAPTURE_FLAG, true).unwrap();
     let request = || {
         SourceCaptureRequest::builder()
             .root_task_id(root.clone())
@@ -48,7 +46,7 @@ async fn divergent_probe(existing: bool) {
     crate::work::test_support::set_before_packet_read_hook(Box::new(|| {
         panic!("poller pre-spawn path must not read the packet blob");
     }));
-    let handle = reconcile_review_guide_source_with_collector(db.clone(), flags.clone(), request(), collector.clone())
+    let handle = reconcile_review_guide_source_with_collector(db.clone(), request(), collector.clone())
         .expect("new probe must resolve REST identity");
     crate::work::test_support::set_before_packet_read_hook(Box::new(|| {}));
     handle.await.unwrap();
@@ -70,7 +68,7 @@ async fn divergent_probe(existing: bool) {
     crate::work::test_support::set_before_packet_read_hook(Box::new(|| {
         panic!("poller pre-spawn path must not read the packet blob");
     }));
-    let repeat = reconcile_review_guide_source_with_collector(db, flags, request(), collector)
+    let repeat = reconcile_review_guide_source_with_collector(db, request(), collector)
         .expect("repeat probe still spawns to validate the stored blob");
     crate::work::test_support::set_before_packet_read_hook(Box::new(|| {}));
     repeat.await.unwrap();
@@ -155,9 +153,6 @@ async fn coalesced_newer_sequence_is_handed_off_so_an_older_comparison_cannot_wi
             })
         })
     });
-    let flag_directory = tempfile::tempdir().unwrap();
-    let flags = Arc::new(FeatureFlagsStore::new(flag_directory.path().join("feature-flags.toml")));
-    flags.set(REVIEW_GUIDE_SOURCE_CAPTURE_FLAG, true).unwrap();
     let key_a = (format!("{root}:{url}"), "base".to_owned(), "head-a".to_owned());
     let persist_passes = Arc::new(AtomicUsize::new(0));
     struct ClearPersistHook;
@@ -191,9 +186,8 @@ async fn coalesced_newer_sequence_is_handed_off_so_an_older_comparison_cannot_wi
         })
         .observation_sequence(1)
         .build();
-    let handle_a =
-        reconcile_review_guide_source_with_collector(db.clone(), flags.clone(), request_a, collector.clone())
-            .expect("comparison A must start");
+    let handle_a = reconcile_review_guide_source_with_collector(db.clone(), request_a, collector.clone())
+        .expect("comparison A must start");
     tokio::time::timeout(std::time::Duration::from_secs(10), a_started_rx.recv())
         .await
         .expect("comparison A started collecting")
@@ -209,7 +203,7 @@ async fn coalesced_newer_sequence_is_handed_off_so_an_older_comparison_cannot_wi
         })
         .observation_sequence(4)
         .build();
-    let handle_b = reconcile_review_guide_source_with_collector(db.clone(), flags.clone(), request_b, collector)
+    let handle_b = reconcile_review_guide_source_with_collector(db.clone(), request_b, collector)
         .expect("comparison B must start");
     tokio::time::timeout(std::time::Duration::from_secs(10), b_started_rx.recv())
         .await
@@ -262,14 +256,11 @@ async fn poller_recollects_when_a_complete_blob_is_missing() {
     std::fs::remove_file(dir.path().join(stored.packet_path.expect("artifact path"))).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let collector = crate::test_support::counting_source_collector(calls.clone(), packet.clone());
-    let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
-    flags.set(REVIEW_GUIDE_SOURCE_CAPTURE_FLAG, true).unwrap();
     crate::work::test_support::set_before_packet_read_hook(Box::new(|| {
         panic!("poller pre-spawn path must not read the packet blob");
     }));
     let handle = reconcile_review_guide_source_with_collector(
         db.clone(),
-        flags,
         SourceCaptureRequest::builder()
             .root_task_id(root.clone())
             .pr_url(url)
@@ -303,8 +294,6 @@ async fn coalesced_arrival_after_equal_sequence_read_is_still_persisted() {
     let url = "https://github.com/acme/widget/pull/92";
     let packet = source_capture_packet(url, "base", "head");
     let collector = crate::test_support::counting_source_collector(Arc::new(AtomicUsize::new(0)), packet.clone());
-    let flags = Arc::new(FeatureFlagsStore::new(_dir.path().join("flags.toml")));
-    flags.set(REVIEW_GUIDE_SOURCE_CAPTURE_FLAG, true).unwrap();
     struct ClearReleaseHook;
     impl Drop for ClearReleaseHook {
         fn drop(&mut self) {
@@ -318,7 +307,6 @@ async fn coalesced_arrival_after_equal_sequence_read_is_still_persisted() {
     }));
     let handle = reconcile_review_guide_source_with_collector(
         db.clone(),
-        flags,
         SourceCaptureRequest::builder()
             .root_task_id(root.clone())
             .pr_url(url)
@@ -348,7 +336,6 @@ async fn coalesced_arrival_after_equal_sequence_read_is_still_persisted() {
         "a coalesced arrival between the equal-sequence read and claim removal must still raise the watermark"
     );
 }
-use crate::feature_flags::FeatureFlagsStore;
 use crate::test_support::{create_active_chore, create_product, open_db, source_capture_packet};
 use crate::work::{FakePrStateChecker, PrOpenState, PublishReviewGuideOutcome, WorkDb};
 use boss_github::pr_files::PrComparisonMetadata;
@@ -365,42 +352,6 @@ fn unpolled_future_releases_its_claim_and_coalesces_sequences() {
     };
     drop(future);
     assert!(InFlightGuard::acquire(key, 5).is_some());
-}
-
-#[test]
-fn automatic_capture_defaults_off_and_respects_the_rollout_flag() {
-    let directory = tempfile::tempdir().unwrap();
-    let flags = FeatureFlagsStore::new(directory.path().join("feature-flags.toml"));
-    flags.load().unwrap();
-    assert!(!source_capture_enabled(&flags));
-    flags.set(REVIEW_GUIDE_SOURCE_CAPTURE_FLAG, true).unwrap();
-    assert!(source_capture_enabled(&flags));
-}
-
-#[test]
-fn disabled_reconciler_does_not_allocate_or_spawn_collection() {
-    let (_directory, work_db) = open_db();
-    let work_db = Arc::new(work_db);
-    let flag_directory = tempfile::tempdir().unwrap();
-    let flags = Arc::new(FeatureFlagsStore::new(flag_directory.path().join("feature-flags.toml")));
-    reconcile_review_guide_source_with_collector(
-        work_db.clone(),
-        flags,
-        SourceCaptureRequest::builder()
-            .root_task_id("unreachable-root")
-            .pr_url("https://github.com/acme/widget/pull/25")
-            .trigger(PrSourceCaptureTrigger::Creation)
-            .observed(PinnedComparison {
-                base_sha: "base".to_owned(),
-                head_sha: "head".to_owned(),
-            })
-            .build(),
-        github_source_packet_collector(),
-    );
-    assert_eq!(
-        work_db.allocate_pr_review_guide_source_observation_sequence().unwrap(),
-        1
-    );
 }
 
 #[tokio::test]
@@ -438,9 +389,6 @@ async fn execution_reconciler_persists_a_revision_capture_on_its_canonical_root(
                 .build(),
         )
         .unwrap();
-    let flag_directory = tempfile::tempdir().unwrap();
-    let flags = Arc::new(FeatureFlagsStore::new(flag_directory.path().join("feature-flags.toml")));
-    flags.set(REVIEW_GUIDE_SOURCE_CAPTURE_FLAG, true).unwrap();
     let packet = SourcePacket {
         schema_version: 3,
         canonical_pr_url: pr_url.to_owned(),
@@ -475,7 +423,6 @@ async fn execution_reconciler_persists_a_revision_capture_on_its_canonical_root(
     let collector = SourcePacketCollector::fixture(collect, fixture_packet);
     let handle = reconcile_review_guide_source_for_execution_with_collector(
         work_db.clone(),
-        flags,
         &execution.id,
         pr_url,
         PrSourceCaptureTrigger::Completion,
@@ -515,18 +462,14 @@ fn enqueue_is_series_scoped_and_cancels_an_obsolete_attempt() {
     let PrSourceCapturePersistOutcome::Stored(capture) = stored else {
         panic!("capture must persist")
     };
-    let flags_dir = tempfile::tempdir().unwrap();
-    let flags = FeatureFlagsStore::new(flags_dir.path().join("flags.toml"));
-    flags.load().unwrap();
-    flags.set(REVIEW_GUIDE_GENERATION_FLAG, true).unwrap();
 
-    enqueue_review_guide_generation(&db, &flags, &capture);
+    enqueue_review_guide_generation(&db, &capture);
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert_eq!(live.len(), 1);
     let first_id = live[0].id.clone();
     let first_exec = live[0].execution_id.clone().expect("enqueue must bind an execution");
 
-    enqueue_review_guide_generation(&db, &flags, &capture);
+    enqueue_review_guide_generation(&db, &capture);
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert_eq!(
         live.len(),
@@ -542,7 +485,7 @@ fn enqueue_is_series_scoped_and_cancels_an_obsolete_attempt() {
     let PrSourceCapturePersistOutcome::Stored(capture2) = stored2 else {
         panic!("second capture must persist")
     };
-    enqueue_review_guide_generation(&db, &flags, &capture2);
+    enqueue_review_guide_generation(&db, &capture2);
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert_eq!(live.len(), 1);
     assert_ne!(live[0].id, first_id);
@@ -582,47 +525,7 @@ fn enqueue_without_repository_does_not_create_an_attempt() {
     else {
         panic!("capture must persist")
     };
-    let flags_dir = tempfile::tempdir().unwrap();
-    let flags = FeatureFlagsStore::new(flags_dir.path().join("flags.toml"));
-    flags.load().unwrap();
-    flags.set(REVIEW_GUIDE_GENERATION_FLAG, true).unwrap();
-    enqueue_review_guide_generation(&db, &flags, &capture);
-    let count: i64 = db
-        .connect()
-        .unwrap()
-        .query_row(
-            "SELECT COUNT(*) FROM pr_review_guide_attempts WHERE series_id = ?1",
-            [&capture.series_id],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(count, 0);
-}
-
-#[test]
-fn enqueue_is_a_no_op_when_generation_flag_is_off() {
-    let (_dir, db) = open_db();
-    let product = create_product(&db);
-    let root = create_active_chore(&db, &product, "flag off");
-    db.connect()
-        .unwrap()
-        .execute(
-            "UPDATE tasks SET repo_remote_url = ?1 WHERE id = ?2",
-            ["https://github.com/acme/widget.git", root.as_str()],
-        )
-        .unwrap();
-    let packet = crate::test_support::source_capture_packet("https://github.com/acme/widget/pull/9", "base", "head");
-    let PrSourceCapturePersistOutcome::Stored(capture) = db
-        .persist_pr_review_guide_source_capture(&root, 1, PrSourceCaptureTrigger::Creation, &packet)
-        .unwrap()
-    else {
-        panic!("capture must persist")
-    };
-    let flags_dir = tempfile::tempdir().unwrap();
-    let flags = FeatureFlagsStore::new(flags_dir.path().join("flags.toml"));
-    flags.load().unwrap();
-    flags.set(REVIEW_GUIDE_GENERATION_FLAG, false).unwrap();
-    enqueue_review_guide_generation(&db, &flags, &capture);
+    enqueue_review_guide_generation(&db, &capture);
     let count: i64 = db
         .connect()
         .unwrap()
@@ -659,12 +562,8 @@ fn enqueue_resolves_product_repository_and_task_override() {
         else {
             panic!("capture must persist")
         };
-        let flags_dir = tempfile::tempdir().unwrap();
-        let flags = FeatureFlagsStore::new(flags_dir.path().join("flags.toml"));
-        flags.load().unwrap();
-        flags.set(REVIEW_GUIDE_GENERATION_FLAG, true).unwrap();
 
-        enqueue_review_guide_generation(&db, &flags, &capture);
+        enqueue_review_guide_generation(&db, &capture);
 
         let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
         assert_eq!(live.len(), 1, "must enqueue with task repository {task_repo:?}");
@@ -678,12 +577,12 @@ fn enqueue_resolves_product_repository_and_task_override() {
     }
 }
 
-/// Run automatic capture with both flags on for a root of `kind`, optionally
+/// Run automatic capture with capture and generation for a root of `kind`, optionally
 /// requested through a revision of that root (as the merge poller does).
 /// Returns whether a capture row exists and how many live generation
 /// attempts were enqueued for its series.
 async fn auto_run(kind: &str, via_revision: bool) -> (bool, usize) {
-    let (dir, db) = open_db();
+    let (_dir, db) = open_db();
     let db = Arc::new(db);
     let product = create_product(&db);
     let root = create_active_chore(&db, &product, "kind gate");
@@ -715,15 +614,12 @@ async fn auto_run(kind: &str, via_revision: bool) -> (bool, usize) {
         Box::pin(async move { Ok(packet) })
     });
     let collector = SourcePacketCollector::fixture(collect, packet);
-    let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
-    flags.set(REVIEW_GUIDE_SOURCE_CAPTURE_FLAG, true).unwrap();
-    flags.set(REVIEW_GUIDE_GENERATION_FLAG, true).unwrap();
     let request = SourceCaptureRequest::builder()
         .root_task_id(requested.clone())
         .pr_url(url)
         .trigger(PrSourceCaptureTrigger::Creation)
         .build();
-    let handle = reconcile_review_guide_source_with_collector(db.clone(), flags, request, collector);
+    let handle = reconcile_review_guide_source_with_collector(db.clone(), request, collector);
     if let Some(handle) = handle {
         handle.await.unwrap();
     }
@@ -809,7 +705,7 @@ async fn manual_capture_still_works_for_design_task() {
 #[tokio::test]
 async fn revision_completion_coalesces_from_published_head_and_failure_keeps_previous_version() {
     for pre_captured in [false, true] {
-        let (dir, db) = open_db();
+        let (_dir, db) = open_db();
         let db = Arc::new(db);
         let product = create_product(&db);
         let root = create_active_chore(&db, &product, "incremental guide");
@@ -846,9 +742,6 @@ async fn revision_completion_coalesces_from_published_head_and_failure_keeps_pre
         else {
             panic!("publish");
         };
-        let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
-        flags.set(REVIEW_GUIDE_SOURCE_CAPTURE_FLAG, true).unwrap();
-        flags.set(REVIEW_GUIDE_GENERATION_FLAG, true).unwrap();
         let mut previous_execution: Option<String> = None;
         let mut revision_execution = None;
         for head in ["revision-one", "revision-two"] {
@@ -893,7 +786,6 @@ async fn revision_completion_coalesces_from_published_head_and_failure_keeps_pre
             for _ in 0..2 {
                 reconcile_review_guide_source_for_execution_with_collector(
                     db.clone(),
-                    flags.clone(),
                     &execution.id,
                     url,
                     PrSourceCaptureTrigger::Completion,
@@ -987,7 +879,6 @@ async fn revision_completion_coalesces_from_published_head_and_failure_keeps_pre
         );
         reconcile_review_guide_source_for_execution_with_collector(
             db.clone(),
-            flags.clone(),
             revision_execution.as_deref().unwrap(),
             url,
             PrSourceCaptureTrigger::Completion,
@@ -1015,7 +906,7 @@ async fn revision_completion_coalesces_from_published_head_and_failure_keeps_pre
 
 #[tokio::test]
 async fn revision_metadata_failure_keeps_revision_status_and_published_guide() {
-    let (dir, db) = open_db();
+    let (_dir, db) = open_db();
     let db = Arc::new(db);
     let product = create_product(&db);
     let root = create_active_chore(&db, &product, "revision metadata failure");
@@ -1054,9 +945,6 @@ async fn revision_metadata_failure_keeps_revision_status_and_published_guide() {
             &FakePrStateChecker::always(PrOpenState::Open),
         )
         .unwrap();
-    let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
-    flags.set(REVIEW_GUIDE_SOURCE_CAPTURE_FLAG, true).unwrap();
-    flags.set(REVIEW_GUIDE_GENERATION_FLAG, true).unwrap();
     let mut collector = SourcePacketCollector::fixture(
         Arc::new(|_, _, _, _| panic!("metadata failure must stop source collection")),
         packet,
@@ -1064,7 +952,6 @@ async fn revision_metadata_failure_keeps_revision_status_and_published_guide() {
     collector.metadata = Arc::new(|_, _| Box::pin(async { anyhow::bail!("metadata unavailable") }));
     reconcile_review_guide_source_with_collector(
         db.clone(),
-        flags,
         SourceCaptureRequest::builder()
             .root_task_id(&root)
             .pr_url(url)
@@ -1181,13 +1068,6 @@ fn attach_repo(db: &WorkDb, root: &str) {
         .unwrap();
 }
 
-fn enable_guide_flags(dir: &tempfile::TempDir) -> Arc<FeatureFlagsStore> {
-    let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
-    flags.set(REVIEW_GUIDE_SOURCE_CAPTURE_FLAG, true).unwrap();
-    flags.set(REVIEW_GUIDE_GENERATION_FLAG, true).unwrap();
-    flags
-}
-
 fn metadata_for(packet: &SourcePacket, head_sha: &str) -> PrComparisonMetadata {
     PrComparisonMetadata {
         number: packet.pr_number,
@@ -1213,16 +1093,9 @@ fn attempt_count(db: &WorkDb, series_id: &str) -> i64 {
         .unwrap()
 }
 
-async fn run_completion(
-    db: Arc<WorkDb>,
-    flags: Arc<FeatureFlagsStore>,
-    root: &str,
-    url: &str,
-    collector: SourcePacketCollector,
-) {
+async fn run_completion(db: Arc<WorkDb>, root: &str, url: &str, collector: SourcePacketCollector) {
     reconcile_review_guide_source_with_collector(
         db,
-        flags,
         SourceCaptureRequest::builder()
             .root_task_id(root)
             .pr_url(url)
@@ -1237,7 +1110,7 @@ async fn run_completion(
 
 #[tokio::test]
 async fn completion_capture_at_a_confirmed_new_head_starts_exactly_one_attempt() {
-    let (dir, db) = open_db();
+    let (_dir, db) = open_db();
     let db = Arc::new(db);
     let product = create_product(&db);
     let root = create_active_chore(&db, &product, "live head completion");
@@ -1252,8 +1125,7 @@ async fn completion_capture_at_a_confirmed_new_head_starts_exactly_one_attempt()
         Box::pin(async move { Ok(packet) })
     });
     let collector = SourcePacketCollector::fixture(collect, packet);
-    let flags = enable_guide_flags(&dir);
-    run_completion(db.clone(), flags, &root, url, collector).await;
+    run_completion(db.clone(), &root, url, collector).await;
     let capture = db
         .get_latest_pr_review_guide_source_capture(&root)
         .unwrap()
@@ -1268,7 +1140,7 @@ async fn completion_capture_at_a_confirmed_new_head_starts_exactly_one_attempt()
 
 #[tokio::test]
 async fn force_push_before_completion_defers_stale_rest_and_poller_starts_one_attempt_at_the_new_head() {
-    let (dir, db) = open_db();
+    let (_dir, db) = open_db();
     let db = Arc::new(db);
     let product = create_product(&db);
     let root = create_active_chore(&db, &product, "stale rest completion");
@@ -1297,8 +1169,7 @@ async fn force_push_before_completion_defers_stale_rest_and_poller_starts_one_at
         Box::pin(async move { Ok(metadata) })
     });
     collector.live_head = Arc::new(|_| Box::pin(async { Ok("new-head".to_owned()) }));
-    let flags = enable_guide_flags(&dir);
-    run_completion(db.clone(), flags.clone(), &root, url, collector.clone()).await;
+    run_completion(db.clone(), &root, url, collector.clone()).await;
     assert!(
         db.get_latest_pr_review_guide_source_capture(&root).unwrap().is_none(),
         "unconfirmed completion must not persist a packet"
@@ -1308,7 +1179,6 @@ async fn force_push_before_completion_defers_stale_rest_and_poller_starts_one_at
 
     reconcile_review_guide_source_with_collector(
         db.clone(),
-        flags,
         SourceCaptureRequest::builder()
             .root_task_id(&root)
             .pr_url(url)
@@ -1338,7 +1208,7 @@ async fn force_push_before_completion_defers_stale_rest_and_poller_starts_one_at
 
 #[tokio::test]
 async fn unconfirmed_live_head_defers_completion_capture_without_recording_failure() {
-    let (dir, db) = open_db();
+    let (_dir, db) = open_db();
     let db = Arc::new(db);
     let product = create_product(&db);
     let root = create_active_chore(&db, &product, "unconfirmed live head");
@@ -1348,15 +1218,14 @@ async fn unconfirmed_live_head_defers_completion_capture_without_recording_failu
     let collect: PacketCollectFn = Arc::new(|_, _, _, _| panic!("unconfirmed completion must not collect a packet"));
     let mut collector = SourcePacketCollector::fixture(collect, packet);
     collector.live_head = Arc::new(|_| Box::pin(async { anyhow::bail!("graphql unavailable") }));
-    let flags = enable_guide_flags(&dir);
-    run_completion(db.clone(), flags, &root, url, collector).await;
+    run_completion(db.clone(), &root, url, collector).await;
     assert!(db.get_latest_pr_review_guide_source_capture(&root).unwrap().is_none());
     assert!(db.pr_review_guide_capture_error_for_root(&root).unwrap().is_none());
 }
 
 #[tokio::test]
 async fn unchanged_head_never_starts_a_second_attempt() {
-    let (dir, db) = open_db();
+    let (_dir, db) = open_db();
     let db = Arc::new(db);
     let product = create_product(&db);
     let root = create_active_chore(&db, &product, "unchanged head");
@@ -1369,9 +1238,8 @@ async fn unchanged_head_never_starts_a_second_attempt() {
         Box::pin(async move { Ok(packet) })
     });
     let collector = SourcePacketCollector::fixture(collect, packet);
-    let flags = enable_guide_flags(&dir);
-    run_completion(db.clone(), flags.clone(), &root, url, collector.clone()).await;
-    run_completion(db.clone(), flags, &root, url, collector).await;
+    run_completion(db.clone(), &root, url, collector.clone()).await;
+    run_completion(db.clone(), &root, url, collector).await;
     let capture = db.get_latest_pr_review_guide_source_capture(&root).unwrap().unwrap();
     assert_eq!(capture.packet.head_sha, "head");
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
@@ -1381,13 +1249,12 @@ async fn unchanged_head_never_starts_a_second_attempt() {
 
 #[tokio::test]
 async fn head_change_while_generating_supersedes_the_old_attempt_and_stops_its_worker() {
-    let (dir, db) = open_db();
+    let (_dir, db) = open_db();
     let bus = db.event_bus().clone();
     let db = Arc::new(db);
     let product = create_product(&db);
     let root = create_active_chore(&db, &product, "supersede in flight");
     attach_repo(&db, &root);
-    let flags = enable_guide_flags(&dir);
     let url = "https://github.com/acme/widget/pull/105";
     let packet = source_capture_packet(url, "base", "old-head");
     let stored = db
@@ -1396,7 +1263,7 @@ async fn head_change_while_generating_supersedes_the_old_attempt_and_stops_its_w
     let crate::work::PrSourceCapturePersistOutcome::Stored(capture) = stored else {
         panic!("capture must persist")
     };
-    enqueue_review_guide_generation(&db, &flags, &capture);
+    enqueue_review_guide_generation(&db, &capture);
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert_eq!(live.len(), 1);
     let first_id = live[0].id.clone();
@@ -1436,7 +1303,7 @@ async fn head_change_while_generating_supersedes_the_old_attempt_and_stops_its_w
     let crate::work::PrSourceCapturePersistOutcome::Stored(capture2) = stored2 else {
         panic!("second capture must persist")
     };
-    enqueue_review_guide_generation(&db, &flags, &capture2);
+    enqueue_review_guide_generation(&db, &capture2);
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert_eq!(live.len(), 1);
     assert_ne!(live[0].id, first_id);
@@ -1466,7 +1333,7 @@ async fn head_change_while_generating_supersedes_the_old_attempt_and_stops_its_w
 }
 
 async fn completion_metadata_failure(has_revision_head: bool) {
-    let (dir, db) = open_db();
+    let (_dir, db) = open_db();
     let db = Arc::new(db);
     let product = create_product(&db);
     let root = create_active_chore(&db, &product, "completion metadata failure");
@@ -1492,7 +1359,6 @@ async fn completion_metadata_failure(has_revision_head: bool) {
     });
     reconcile_review_guide_source_with_collector(
         db.clone(),
-        enable_guide_flags(&dir),
         SourceCaptureRequest::builder()
             .root_task_id(&root)
             .pr_url(url)

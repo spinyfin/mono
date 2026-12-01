@@ -2191,8 +2191,6 @@ mod t17;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(test)]
-use crate::review_guide_capture::REVIEW_GUIDE_SOURCE_CAPTURE_FLAG;
-#[cfg(test)]
 use crate::work::PrSourceCaptureTrigger;
 
 pub const SOURCE_CAPTURE_PR_URL: &str = "https://github.com/spinyfin/mono/pull/25";
@@ -2201,16 +2199,9 @@ pub const SOURCE_CAPTURE_PR_URL: &str = "https://github.com/spinyfin/mono/pull/2
 async fn finalize_pr_transition_captures_on_the_canonical_root() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
-    let flags_dir = tempdir().unwrap();
-    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
-        flags_dir.path().join("feature-flags.toml"),
-    ));
-    flags.load().unwrap();
-    flags.set(REVIEW_GUIDE_SOURCE_CAPTURE_FLAG, true).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
-        .with_feature_flags(flags)
         .with_source_packet_collector(counting_source_collector(
             calls.clone(),
             source_capture_packet(SOURCE_CAPTURE_PR_URL, "base", "head"),
@@ -2257,7 +2248,6 @@ async fn finalize_pr_transition_captures_on_the_canonical_root() {
 /// from the published guide and broadcasts a review-guide change.
 #[tokio::test]
 async fn revision_completion_through_the_handler_admits_one_update_and_publishes_a_change() {
-    use crate::review_guide_capture::REVIEW_GUIDE_GENERATION_FLAG;
     use crate::work::{PrSourceCapturePersistOutcome, PublishReviewGuideOutcome};
 
     let workspace = tempdir().unwrap();
@@ -2291,13 +2281,6 @@ async fn revision_completion_through_the_handler_admits_one_update_and_publishes
         PublishReviewGuideOutcome::Published(_)
     ));
 
-    let flags_dir = tempdir().unwrap();
-    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
-        flags_dir.path().join("feature-flags.toml"),
-    ));
-    flags.load().unwrap();
-    flags.set(REVIEW_GUIDE_SOURCE_CAPTURE_FLAG, true).unwrap();
-    flags.set(REVIEW_GUIDE_GENERATION_FLAG, true).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
     // The teardown-time head read is the revision's delivered head.
@@ -2306,7 +2289,6 @@ async fn revision_completion_through_the_handler_admits_one_update_and_publishes
     let handler = harness
         .handler
         .with_branch_verifier(verifier)
-        .with_feature_flags(flags)
         .with_source_packet_collector(counting_source_collector(
             calls,
             source_capture_packet(pr_url, "base", "revision-head"),
@@ -2343,22 +2325,6 @@ async fn revision_completion_through_the_handler_admits_one_update_and_publishes
         .query_row("SELECT COUNT(*) FROM pr_review_guide_updates", [], |row| row.get(0))
         .unwrap();
     assert_eq!(updates, 1, "exactly one incremental update attempt");
-}
-
-#[tokio::test]
-async fn disabled_finalize_does_not_allocate_a_source_observation() {
-    let workspace = tempdir().unwrap();
-    let (_dir, db, _product_id, _chore_id, execution_id) = fixture(workspace.path());
-    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None)).handler;
-    let _ = handler
-        .finalize_pr_transition(
-            &execution_id,
-            SOURCE_CAPTURE_PR_URL.to_owned(),
-            WorkerPrCompletionTarget::Done,
-            "test",
-        )
-        .await;
-    assert_eq!(db.allocate_pr_review_guide_source_observation_sequence().unwrap(), 1);
 }
 
 pub fn latest_ledger(db: &WorkDb, work_item_id: &str, property: &str) -> (String, String) {

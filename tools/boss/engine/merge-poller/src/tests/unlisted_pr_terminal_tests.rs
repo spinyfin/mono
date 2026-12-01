@@ -39,9 +39,6 @@ impl FanoutHandler {
 
 #[async_trait]
 impl CompletionRequests for FanoutHandler {
-    fn review_guide_source_capture_enabled(&self) -> bool {
-        false
-    }
     fn pending_background_nudge_execution_ids(&self) -> Vec<String> {
         Vec::new()
     }
