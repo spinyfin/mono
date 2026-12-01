@@ -1090,32 +1090,56 @@ fn deferred_conflict_on_a_reviewed_clean_head_is_kanban_ready_and_navigator_back
     }
 
     let mut model = None;
-    step(&db, &product, &mut model);
+    for human_review in [false, true] {
+        if human_review {
+            for id in [&review, &merge] {
+                db.create_attention_item(
+                    CreateAttentionItemInput::builder()
+                        .kind("pr_review_cycle_bound")
+                        .title("cycle limit")
+                        .body_markdown("capped")
+                        .work_item_id(id)
+                        .build(),
+                )
+                .unwrap();
+            }
+        }
+        step(&db, &product, &mut model);
 
-    for id in [&review, &merge] {
-        assert_eq!(
-            card(&model, id).review_section,
-            Some(ReviewSection::Ready),
-            "{id} stays kanban Ready so merge-intent settle can keep the request"
-        );
-        assert!(card(&model, id).conflict_resolution_deferred, "{id}");
-        assert_eq!(
-            card(&model, id).pr_mergeable_state.as_deref(),
-            Some("conflicting"),
-            "{id}"
-        );
-        assert_eq!(row(&model, id).section, NavigatorSection::Backlog, "{id}");
-        assert_eq!(
-            waiting(&model, id),
-            NavigatorWait::DeferredConflict { blocker: None },
-            "{id}"
-        );
-        assert!(
-            actions(&model, id)
-                .iter()
-                .all(|(kind, _)| !matches!(kind, NavigatorHumanAction::Review | NavigatorHumanAction::Merge)),
-            "{id} must not offer Review or Merge while GitHub reports CONFLICTING"
-        );
+        for id in [&review, &merge] {
+            assert_eq!(
+                db.get_task_runtime(id).unwrap().dispatch_wait_reason.as_deref(),
+                Some(if human_review {
+                    "human_review"
+                } else {
+                    "conflict_deferred"
+                }),
+                "{id} exercises the expected scheduler wait"
+            );
+            assert_eq!(
+                card(&model, id).review_section,
+                Some(ReviewSection::Ready),
+                "{id} stays kanban Ready so merge-intent settle can keep the request"
+            );
+            assert!(card(&model, id).conflict_resolution_deferred, "{id}");
+            assert_eq!(
+                card(&model, id).pr_mergeable_state.as_deref(),
+                Some("conflicting"),
+                "{id}"
+            );
+            assert_eq!(row(&model, id).section, NavigatorSection::Backlog, "{id}");
+            assert_eq!(
+                waiting(&model, id),
+                NavigatorWait::DeferredConflict { blocker: None },
+                "{id}"
+            );
+            assert!(
+                actions(&model, id)
+                    .iter()
+                    .all(|(kind, _)| !matches!(kind, NavigatorHumanAction::Review | NavigatorHumanAction::Merge)),
+                "{id} must not offer Review or Merge while GitHub reports CONFLICTING"
+            );
+        }
     }
 }
 

@@ -809,18 +809,17 @@ fn pull_request(
     // Equal binding strings are how the classifier recognises evidence for the
     // current PR, so both sides use the canonical form the evidence was keyed by.
     let binding = evidence.map_or_else(|| pr_url.to_owned(), |(url, _)| url.clone());
-    let conflict = match runtime.and_then(|runtime| {
-        (runtime.dispatch_wait_reason.as_deref() == Some(DISPATCH_WAIT_REASON_CONFLICT_DEFERRED)).then_some(runtime)
-    }) {
-        Some(runtime) => nav::Conflict::Deferred {
+    let conflict = if root.conflict_resolution_deferred {
+        nav::Conflict::Deferred {
             blocker: runtime
-                .dispatch_wait_blocker
-                .as_ref()
+                .and_then(|runtime| runtime.dispatch_wait_blocker.as_ref())
                 .map(|blocker| blocker.work_item_id.clone())
                 .unwrap_or_default(),
-        },
-        None if root.pr_mergeable_state.as_deref() == Some("conflicting") => nav::Conflict::Detected,
-        None => nav::Conflict::None,
+        }
+    } else if root.pr_mergeable_state.as_deref() == Some("conflicting") {
+        nav::Conflict::Detected
+    } else {
+        nav::Conflict::None
     };
     Some(nav::PullRequest {
         evidence: evidence.map(|(url, observed_at)| nav::MergeEvidence {
