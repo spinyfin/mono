@@ -512,29 +512,31 @@ fn bazel_resolution_inputs_sha256(repo_root: &Path) -> String {
 
 /// Resolve a Bazel label to its built executable. A label in an external
 /// repository is built at most once per process for a given state of the
-/// workspace's Bazel inputs.
+/// workspace's Bazel inputs, and the result is staged in the same content-keyed
+/// cache `repobin exec` uses so a later process can serve it without asking
+/// the workspace Bazel server.
 ///
 /// Several checks declare the same tool (`format/bazel` and `lint/bazel` both
-/// run buildifier) and run concurrently. Each resolution is a `bazel build` and
-/// a `bazel cquery`, and every Bazel command queues for the workspace's single
-/// server, so the first caller for a label does that work and callers that
-/// arrive while it runs wait for it and reuse the path.
+/// run buildifier) and run concurrently. Each cold resolution is a `bazel build`
+/// and a `bazel cquery`, and every Bazel command queues for the workspace's
+/// single server, so the first caller for a label does that work and callers
+/// that arrive while it runs wait for it and reuse the path. A warm hit for
+/// rustfmt or buildifier does not take the server at all.
 ///
-/// The slot is keyed on the label and on the contents of the workspace files
-/// that decide which external repository version a label resolves to (see
-/// [`BAZEL_RESOLUTION_INPUTS`]), so a pass that rewrites one of them is
-/// followed by a fresh resolution. A label in the main repository is never
-/// remembered: its BUILD files, sources and loaded `.bzl` files are inputs that
-/// no fixed file list covers, and a `checkleft fix` pass may rewrite them. A
-/// failed resolution is not remembered: the next caller tries again and
-/// reports its own error.
+/// The on-disk entry is keyed on the label and on every input that decides
+/// what that label resolves to (the key in `tools/repobin/src/dispatch_cache.rs`).
+/// A pass that rewrites one of them is followed by a fresh resolution. A label
+/// in the main repository is never remembered: its BUILD files, sources and
+/// loaded `.bzl` files are inputs that no fixed file list covers, and a
+/// `checkleft fix` pass may rewrite them. A failed resolution is not
+/// remembered: the next caller tries again and reports its own error.
 pub(crate) fn resolve_bazel_target_executable(
     repo_root: &Path,
     target: &str,
     check_id: &str,
     deadline: CheckDeadline,
 ) -> Result<PathBuf> {
-    resolve_bazel_target_executable_with(repo_root, target, || {
+    resolve_bazel_target_executable_with(repo_root, target, None, || {
         build_and_locate_bazel_target(repo_root, Path::new("bazel"), target, check_id, deadline)
     })
 }
@@ -606,20 +608,29 @@ fn is_external_repository_label(target: &str) -> bool {
 }
 
 /// [`resolve_bazel_target_executable`] with the build step supplied, so the
-/// sharing can be tested without a Bazel workspace.
+/// sharing can be tested without a Bazel workspace. `cache_root` overrides
+/// the shared on-disk tool cache (`None` uses the process default).
 fn resolve_bazel_target_executable_with(
     repo_root: &Path,
     target: &str,
+    cache_root: Option<&Path>,
     build: impl FnOnce() -> Result<PathBuf>,
 ) -> Result<PathBuf> {
-    let _in_flight = ResolutionInFlight::enter();
     if !is_external_repository_label(target) {
+        let _in_flight = ResolutionInFlight::enter();
         return build();
     }
+
+    if let Some(executable) = tool_cache_lookup(cache_root, repo_root, target) {
+        let _span = crate::timings::span(|| format!("serve `{target}` from the content-keyed tool cache"));
+        return Ok(executable);
+    }
+
+    let _in_flight = ResolutionInFlight::enter();
     let key = ResolvedToolKey {
         repo_root: repo_root.to_owned(),
         target: target.to_owned(),
-        inputs_sha256: bazel_resolution_inputs_sha256(repo_root),
+        inputs_sha256: tool_cache_key(repo_root, target),
     };
     let slot = Arc::clone(
         resolved_tools()
@@ -637,8 +648,72 @@ fn resolve_bazel_target_executable_with(
     waiting.cancel();
 
     let executable = build()?;
+    let executable = tool_cache_record(cache_root, repo_root, target, &executable).unwrap_or(executable);
     *resolved = Some(executable.clone());
     Ok(executable)
+}
+
+/// On-disk lookup of an already-built external-repository tool. A hit does not
+/// take the workspace Bazel server. Compiled into the in-repo binary; crates.io
+/// builds keep asking Bazel.
+fn tool_cache_lookup(cache_root: Option<&Path>, repo_root: &Path, target: &str) -> Option<PathBuf> {
+    #[cfg(checkleft_with_repobin_cache)]
+    {
+        let root = cache_root
+            .map(Path::to_path_buf)
+            .or_else(repobin::tool_cache::cache_root)?;
+        repobin::tool_cache::lookup(
+            &root,
+            repo_root,
+            target,
+            &super::ci_bazel_flags(),
+            &super::ci_bazel_startup_flags(),
+        )
+    }
+    #[cfg(not(checkleft_with_repobin_cache))]
+    {
+        let _ = (cache_root, repo_root, target);
+        None
+    }
+}
+
+fn tool_cache_record(cache_root: Option<&Path>, repo_root: &Path, target: &str, executable: &Path) -> Option<PathBuf> {
+    #[cfg(checkleft_with_repobin_cache)]
+    {
+        let root = cache_root
+            .map(Path::to_path_buf)
+            .or_else(repobin::tool_cache::cache_root)?;
+        repobin::tool_cache::record(
+            &root,
+            repo_root,
+            target,
+            &super::ci_bazel_flags(),
+            &super::ci_bazel_startup_flags(),
+            executable,
+        )
+    }
+    #[cfg(not(checkleft_with_repobin_cache))]
+    {
+        let _ = (cache_root, repo_root, target, executable);
+        None
+    }
+}
+
+fn tool_cache_key(repo_root: &Path, target: &str) -> String {
+    #[cfg(checkleft_with_repobin_cache)]
+    {
+        if let Some(key) = repobin::tool_cache::env_key(
+            repo_root,
+            target,
+            &super::ci_bazel_flags(),
+            &super::ci_bazel_startup_flags(),
+        ) {
+            return key;
+        }
+    }
+    #[cfg(not(checkleft_with_repobin_cache))]
+    let _ = target;
+    bazel_resolution_inputs_sha256(repo_root)
 }
 
 /// Builds `target` and resolves its executable path via `bazel cquery --output=starlark`.
@@ -719,8 +794,11 @@ mod tests {
             &launcher,
             format!(
                 "#!/bin/sh\nfor arg in \"$@\"; do case \"$arg\" in build|cquery) echo \"$arg\" >> '{log}'; \
+                 mkdir -p '{dir}/bazel-out/bin'; printf '%s\\n' '#!/bin/sh' > '{dir}/bazel-out/bin/tool'; \
+                 chmod 755 '{dir}/bazel-out/bin/tool'; \
                  [ \"$arg\" = cquery ] && echo 'bazel-out/bin/tool'; exit 0;; esac; done\n",
-                log = log.display()
+                log = log.display(),
+                dir = dir.display()
             ),
         )
         .unwrap();
@@ -732,12 +810,13 @@ mod tests {
     #[test]
     fn checks_that_share_a_bazel_tool_build_it_once() {
         let repo = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
         std::fs::write(repo.path().join(".bazelversion"), "9.3.3\n").unwrap();
         std::fs::write(repo.path().join("MODULE.bazel"), "module(name = \"m\")\n").unwrap();
         let log = repo.path().join("bazel.log");
         let launcher = fake_bazel(repo.path(), &log);
         let resolve = |target: &str| {
-            resolve_bazel_target_executable_with(repo.path(), target, || {
+            resolve_bazel_target_executable_with(repo.path(), target, Some(cache.path()), || {
                 build_and_locate_bazel_target(
                     repo.path(),
                     &launcher,
@@ -755,11 +834,8 @@ mod tests {
                 .collect();
             handles.into_iter().map(|handle| handle.join().unwrap()).collect()
         });
-        assert!(
-            resolved
-                .iter()
-                .all(|path| path == &repo.path().join("bazel-out/bin/tool"))
-        );
+        assert!(resolved.iter().all(|path| path == &resolved[0]));
+        assert!(resolved[0].starts_with(cache.path()) || resolved[0] == repo.path().join("bazel-out/bin/tool"));
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "build\ncquery\n");
 
         // A different label is its own resolution.
@@ -785,7 +861,7 @@ mod tests {
         for target in ["//tools:fmt", ":fmt", "@//tools:fmt", "@@//tools:fmt"] {
             let before = builds.load(std::sync::atomic::Ordering::SeqCst);
             for _ in 0..2 {
-                resolve_bazel_target_executable_with(repo.path(), target, || {
+                resolve_bazel_target_executable_with(repo.path(), target, None, || {
                     let n = builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     Ok(PathBuf::from(format!("/out/fmt-{n}")))
                 })
@@ -802,7 +878,7 @@ mod tests {
         let repo = tempfile::tempdir().unwrap();
         let attempts = std::sync::atomic::AtomicUsize::new(0);
         let attempt = || {
-            resolve_bazel_target_executable_with(repo.path(), "@tools//:flaky", || {
+            resolve_bazel_target_executable_with(repo.path(), "@tools//:flaky", None, || {
                 if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                     bail!("`bazel build @tools//:flaky` failed (exit 1): boom")
                 }
@@ -824,7 +900,7 @@ mod tests {
         std::thread::scope(|scope| {
             // `move`: the channel ends used on the resolving thread are owned by it.
             scope.spawn(move || {
-                resolve_bazel_target_executable_with(repo_root, "@tools//:slow", || {
+                resolve_bazel_target_executable_with(repo_root, "@tools//:slow", None, || {
                     started_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
                     Ok(PathBuf::from("/out/slow"))
@@ -839,6 +915,97 @@ mod tests {
             // Once it finishes, the wait returns.
             assert!(wait_for_bazel_tool_resolutions(std::time::Duration::from_secs(60)));
         });
+    }
+
+    fn clear_resolved_tools_for(repo_root: &Path) {
+        resolved_tools()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|key, _| key.repo_root != repo_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cached_external_tool_is_served_without_asking_bazel() {
+        let repo = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join(".bazelversion"), "9.3.3\n").unwrap();
+        std::fs::write(repo.path().join("MODULE.bazel"), "module(name = \"m\")\n").unwrap();
+        std::fs::write(repo.path().join("MODULE.bazel.lock"), "{}\n").unwrap();
+        let log = repo.path().join("bazel.log");
+        let launcher = fake_bazel(repo.path(), &log);
+        let resolve = || {
+            resolve_bazel_target_executable_with(repo.path(), "@tools//:fmt", Some(cache.path()), || {
+                build_and_locate_bazel_target(
+                    repo.path(),
+                    &launcher,
+                    "@tools//:fmt",
+                    "format/bazel",
+                    CheckDeadline::new(60_000),
+                )
+            })
+        };
+
+        let first = resolve().unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "build\ncquery\n");
+        assert!(first.starts_with(cache.path()), "first resolve stages into the cache");
+
+        clear_resolved_tools_for(repo.path());
+        let second = resolve().unwrap();
+        assert_eq!(second, first);
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "build\ncquery\n",
+            "a warm content-keyed hit must not ask Bazel"
+        );
+
+        std::fs::write(repo.path().join("MODULE.bazel.lock"), "{}\n# changed\n").unwrap();
+        clear_resolved_tools_for(repo.path());
+        resolve().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap().lines().count(),
+            4,
+            "a lockfile change must miss the cache and rebuild"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cached_tool_hit_does_not_block_a_waiting_aspect_build() {
+        let repo = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("MODULE.bazel"), "module(name = \"m\")\n").unwrap();
+        std::fs::write(repo.path().join("MODULE.bazel.lock"), "{}\n").unwrap();
+        let log = repo.path().join("bazel.log");
+        let launcher = fake_bazel(repo.path(), &log);
+        resolve_bazel_target_executable_with(repo.path(), "@tools//:fmt", Some(cache.path()), || {
+            build_and_locate_bazel_target(
+                repo.path(),
+                &launcher,
+                "@tools//:fmt",
+                "format/bazel",
+                CheckDeadline::new(60_000),
+            )
+        })
+        .unwrap();
+        clear_resolved_tools_for(repo.path());
+
+        let in_flight_before = *resolutions_in_flight()
+            .count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        resolve_bazel_target_executable_with(repo.path(), "@tools//:fmt", Some(cache.path()), || {
+            panic!("cache hit must not call Bazel")
+        })
+        .unwrap();
+        let in_flight_after = *resolutions_in_flight()
+            .count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(
+            in_flight_before, in_flight_after,
+            "a cache hit must not count as a Bazel tool resolution in flight"
+        );
     }
 
     #[test]
