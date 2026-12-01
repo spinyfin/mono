@@ -217,6 +217,35 @@ impl EndpointProbe {
 /// keeps every decision made from a probe testable without a network.
 pub trait Prober: Send + Sync {
     fn probe(&self, endpoint: &Endpoint) -> impl Future<Output = EndpointProbe> + Send;
+
+    /// Probe a remote-execution service the way a build configured for it
+    /// asks (its instance name and request headers). A prober with no use for
+    /// them probes as [`Prober::probe`] does.
+    fn probe_with(&self, endpoint: &Endpoint, _options: &ProbeOptions) -> impl Future<Output = EndpointProbe> + Send {
+        self.probe(endpoint)
+    }
+}
+
+/// What a build's configuration adds to its requests to a remote-execution
+/// service, so the capabilities probe asks what the build asks.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ProbeOptions {
+    /// `--remote_instance_name`.
+    pub instance_name: String,
+    /// Request headers, sent as gRPC metadata. Credentials: never printed.
+    pub headers: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for ProbeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProbeOptions")
+            .field("instance_name", &self.instance_name)
+            .field(
+                "headers",
+                &self.headers.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 /// The production prober: real name resolution, TCP connects and requests,
@@ -232,6 +261,10 @@ pub struct SystemProber {
 
 impl Prober for SystemProber {
     async fn probe(&self, endpoint: &Endpoint) -> EndpointProbe {
+        self.probe_with(endpoint, &ProbeOptions::default()).await
+    }
+
+    async fn probe_with(&self, endpoint: &Endpoint, options: &ProbeOptions) -> EndpointProbe {
         let limits = self.limits;
         let mut probe = EndpointProbe {
             endpoint: endpoint.key(),
@@ -299,7 +332,12 @@ impl Prober for SystemProber {
             Scheme::Grpc | Scheme::Grpcs => Some(
                 bounded(
                     limits.operation,
-                    capabilities_query(endpoint, limits.operation, self.tls_trust_anchor_pem.as_deref()),
+                    capabilities_query(
+                        endpoint,
+                        limits.operation,
+                        self.tls_trust_anchor_pem.as_deref(),
+                        options,
+                    ),
                 )
                 .await,
             ),
@@ -380,7 +418,16 @@ async fn capabilities_query(
     endpoint: &Endpoint,
     limit: Duration,
     trust_anchor_pem: Option<&str>,
+    options: &ProbeOptions,
 ) -> Result<Answer, String> {
+    let request = match capabilities_request(options) {
+        Ok(request) => request,
+        Err(_) => {
+            return Ok(Answer::Inconclusive(
+                "the build's request headers cannot be represented as gRPC metadata".to_owned(),
+            ));
+        }
+    };
     let channel = match endpoint.scheme {
         Scheme::Grpcs => {
             // The shared HTTP client is where the process-wide TLS crypto
@@ -410,7 +457,7 @@ async fn capabilities_query(
         .map_err(|error| format!("gRPC channel not ready: {error}"))?;
     let answer = client
         .unary::<GetCapabilitiesRequest, ServerCapabilities, _>(
-            tonic::Request::new(GetCapabilitiesRequest::default()),
+            request,
             PathAndQuery::from_static("/build.bazel.remote.execution.v2.Capabilities/GetCapabilities"),
             tonic::codec::ProstCodec::default(),
         )
@@ -421,6 +468,21 @@ async fn capabilities_query(
         )),
         Err(status) => answer_from_status(status.code(), status.message()),
     }
+}
+
+/// The capabilities request a build configured with `options` would make.
+fn capabilities_request(options: &ProbeOptions) -> Result<tonic::Request<GetCapabilitiesRequest>, String> {
+    let mut request = tonic::Request::new(GetCapabilitiesRequest {
+        instance_name: options.instance_name.clone(),
+    });
+    for (name, value) in &options.headers {
+        let key = tonic::metadata::MetadataKey::from_bytes(name.to_ascii_lowercase().as_bytes())
+            .map_err(|_| format!("the build's request header `{name}` is not a valid gRPC metadata name"))?;
+        let value = tonic::metadata::MetadataValue::try_from(value.as_str())
+            .map_err(|_| format!("the value of the build's request header `{name}` is not valid gRPC metadata"))?;
+        request.metadata_mut().append(key, value);
+    }
+    Ok(request)
 }
 
 /// What a gRPC status to the capabilities query shows about the service.
@@ -434,8 +496,8 @@ fn answer_from_status(code: tonic::Code, message: &str) -> Result<Answer, String
             "remote-execution capabilities query failed: {code:?}: {message}"
         )),
         tonic::Code::Unauthenticated | tonic::Code::PermissionDenied => Ok(Answer::Inconclusive(format!(
-            "remote-execution capabilities query was rejected with gRPC status {code:?} (the probe sends no \
-             credentials, so this does not show a build's own requests succeed)"
+            "remote-execution capabilities query was rejected with gRPC status {code:?}; this does not \
+             establish that the build's authentication and permissions work"
         ))),
         code => Ok(Answer::Inconclusive(format!(
             "remote-execution capabilities query answered with gRPC status {code:?}, which does not show it \
@@ -561,6 +623,95 @@ mod tests {
         assert!(operation.detail.contains("Unimplemented"), "{operation:?}");
         assert!(probe.reachable());
         assert!(!probe.confirms_recovery_from(FailureClass::RemoteExecution));
+    }
+
+    #[test]
+    fn the_capabilities_request_carries_the_builds_instance_name_and_headers() {
+        let request = capabilities_request(&ProbeOptions {
+            instance_name: "projects/acme/instances/ci".to_owned(),
+            headers: vec![
+                ("X-Api-Key".to_owned(), "s3cret".to_owned()),
+                ("x-extra".to_owned(), "a".to_owned()),
+                ("x-extra".to_owned(), "b".to_owned()),
+            ],
+        })
+        .unwrap();
+        assert_eq!(request.get_ref().instance_name, "projects/acme/instances/ci");
+        assert_eq!(request.metadata().get("x-api-key").unwrap(), "s3cret");
+        assert_eq!(request.metadata().get_all("x-extra").iter().count(), 2);
+
+        let plain = capabilities_request(&ProbeOptions::default()).unwrap();
+        assert_eq!(plain.get_ref().instance_name, "");
+        assert!(plain.metadata().is_empty());
+
+        let invalid = ProbeOptions {
+            headers: vec![("bad name".to_owned(), "x".to_owned())],
+            ..ProbeOptions::default()
+        };
+        assert!(capabilities_request(&invalid).is_err());
+    }
+
+    #[test]
+    fn probe_options_never_print_header_values() {
+        let options = ProbeOptions {
+            instance_name: "ci".to_owned(),
+            headers: vec![("authorization".to_owned(), "Bearer s3cret".to_owned())],
+        };
+        let printed = format!("{options:?}");
+        assert!(
+            printed.contains("authorization") && !printed.contains("s3cret"),
+            "{printed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_request_metadata_is_inconclusive_without_sending_a_request() {
+        for headers in [
+            vec![("bad name".into(), "private-token".into())],
+            vec![("authorization".into(), "private-token\n".into())],
+        ] {
+            let options = ProbeOptions {
+                headers,
+                ..ProbeOptions::default()
+            };
+            let answer = capabilities_query(&local(Scheme::Grpc, 1), Duration::from_secs(1), None, &options).await;
+            assert!(matches!(answer, Ok(Answer::Inconclusive(_))));
+        }
+        let (_listener, port) = listener().await;
+        let probe = prober()
+            .probe_with(
+                &local(Scheme::Grpc, port),
+                &ProbeOptions {
+                    headers: vec![("bad name".into(), "private-token".into())],
+                    ..ProbeOptions::default()
+                },
+            )
+            .await;
+        assert!(probe.operation.as_ref().unwrap().inconclusive);
+        assert!(probe.reachable());
+        assert!(!probe.confirms_recovery_from(FailureClass::RemoteExecution));
+        assert!(!probe.summary().contains("private-token"));
+    }
+
+    #[test]
+    fn command_line_headers_reach_the_capabilities_request() {
+        let invocation = crate::BazelInvocation::from_failure_text(
+            "Ran `bazel test --remote_header=x-key=secret --remote_exec_header='authorization=Bearer private token' //...` and failed",
+        );
+        let remote =
+            crate::bazel_remote_endpoints(&[], None, &|_| crate::RcFile::Missing, &invocation, "linux").unwrap();
+        let options = ProbeOptions {
+            instance_name: remote.instance_name,
+            headers: remote
+                .executor_headers
+                .iter()
+                .map(|(name, value)| (name.into(), value.into()))
+                .collect(),
+        };
+        let request = capabilities_request(&options).unwrap();
+        assert_eq!(request.metadata().get("x-key").unwrap(), "secret");
+        assert_eq!(request.metadata().get("authorization").unwrap(), "Bearer private token");
+        assert!(!format!("{invocation:?} {options:?}").contains("private token"));
     }
 
     #[tokio::test]

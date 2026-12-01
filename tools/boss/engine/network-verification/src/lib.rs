@@ -33,10 +33,10 @@ mod detect;
 mod probe;
 
 pub use detect::{
-    BazelInvocation, BazelRemoteEndpoints, Endpoint, FailureClass, NetworkFailure, RcFile, Scheme,
+    BazelInvocation, BazelRemoteEndpoints, Endpoint, FailureClass, NetworkFailure, RcFile, RemoteHeaders, Scheme,
     bazel_remote_endpoints, detect, host_platform_config,
 };
-pub use probe::{EndpointProbe, ProbeLimits, Prober, Stage, SystemProber};
+pub use probe::{EndpointProbe, ProbeLimits, ProbeOptions, Prober, Stage, SystemProber};
 
 /// What live conditions say about a network or infrastructure failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

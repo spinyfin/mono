@@ -14,6 +14,7 @@ rust_library(
         "//tools/boss/engine/core:__pkg__",
     ],
     deps = [
+        "//lib/rust/bazel_support",
         "//tools/boss/engine/storage-values",
         "//tools/boss/http_retry",
     ] + all_crate_deps(normal = True),
@@ -29,6 +30,7 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//lib/rust/bazel_support",
         "//tools/boss/engine/storage-values",
         "//tools/boss/http_retry",
     ] + all_crate_deps(

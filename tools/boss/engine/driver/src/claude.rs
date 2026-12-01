@@ -894,6 +894,9 @@ pub struct ClaudeDriver;
 
 #[async_trait]
 impl AgentDriver for ClaudeDriver {
+    fn model_api_base_url(&self, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        Some(env("ANTHROPIC_BASE_URL").unwrap_or_else(|| "https://api.anthropic.com".into()))
+    }
     fn descriptor(&self) -> &DriverDescriptor {
         &CLAUDE_DESCRIPTOR
     }

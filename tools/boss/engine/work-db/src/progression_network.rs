@@ -150,7 +150,8 @@ impl NetworkVerdict {
 }
 
 /// The recorded text of a candidate's latest failure, and where it ran.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct NetworkFailureEvidence {
     /// The latest finished work execution of the item: the run that failed.
     /// Empty when the failure is a dispatch that never produced an execution.
@@ -161,6 +162,9 @@ pub struct NetworkFailureEvidence {
     /// The workspace that run built in, when it recorded one: where the Bazel
     /// configuration the failed build used can be read.
     pub workspace_path: Option<String>,
+    /// `work_executions.driver` of that execution: which agent runtime ran it,
+    /// and so which model API a failure that names no host was talking to.
+    pub driver: Option<String>,
     /// Everything recorded about why it failed: the execution's error, the
     /// item's block and dispatch-failure detail, and what the worker declared.
     pub text: String,
@@ -437,7 +441,8 @@ impl WorkDb {
                               ORDER BY r.created_at DESC, r.id DESC LIMIT 1), 'local'),
                     CAST(COALESCE(x.finished_at, x.created_at, '0') AS INTEGER),
                     CAST(COALESCE(NULLIF(t.dispatch_failed_at, ''), '0') AS INTEGER),
-                    NULLIF(x.workspace_path, '')
+                    NULLIF(x.workspace_path, ''),
+                    NULLIF(x.driver, '')
              FROM progression_candidates c
              JOIN tasks t ON t.id = c.work_item_id
              LEFT JOIN work_executions x ON x.id = (
@@ -460,6 +465,7 @@ impl WorkDb {
                     row.get::<_, i64>(7)?,
                     row.get::<_, i64>(8)?,
                     row.get::<_, Option<String>>(9)?,
+                    row.get::<_, Option<String>>(10)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -475,6 +481,7 @@ impl WorkDb {
             finished_at,
             dispatch_failed_at,
             workspace_path,
+            driver,
         ) in rows
         {
             let gated = GATED_STUCK_KINDS.contains(&stuck_kind.as_str());
@@ -493,29 +500,35 @@ impl WorkDb {
                 _ if dispatch_is_latest => {
                     let mut parts = vec![blocked_detail, dispatch_error];
                     parts.retain(|part| !part.trim().is_empty());
-                    Some(NetworkFailureEvidence {
-                        execution_id: String::new(),
-                        // Where the latest execution ran when there is one;
-                        // the engine's own machine only when nothing ran.
-                        host_id: if execution_id.is_some() {
-                            host_id
-                        } else {
-                            "local".to_owned()
-                        },
-                        workspace_path: None,
-                        text: parts.join("\n"),
-                    })
+                    Some(
+                        NetworkFailureEvidence::builder()
+                            .execution_id("")
+                            // Where the latest execution ran when there is
+                            // one; the engine's own machine only when nothing
+                            // ran.
+                            .host_id(if execution_id.is_some() {
+                                host_id
+                            } else {
+                                "local".to_owned()
+                            })
+                            .maybe_driver(execution_id.is_some().then_some(driver).flatten())
+                            .text(parts.join("\n"))
+                            .build(),
+                    )
                 }
                 Some(execution_id) => {
                     let mut parts = vec![error.unwrap_or_default(), blocked_detail, dispatch_error];
                     parts.extend(declared_blocker_text(&conn, &execution_id)?);
                     parts.retain(|part| !part.trim().is_empty());
-                    Some(NetworkFailureEvidence {
-                        execution_id,
-                        host_id,
-                        workspace_path,
-                        text: parts.join("\n"),
-                    })
+                    Some(
+                        NetworkFailureEvidence::builder()
+                            .execution_id(execution_id)
+                            .host_id(host_id)
+                            .maybe_workspace_path(workspace_path)
+                            .maybe_driver(driver)
+                            .text(parts.join("\n"))
+                            .build(),
+                    )
                 }
                 None => None,
             };

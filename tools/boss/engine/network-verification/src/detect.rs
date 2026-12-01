@@ -225,6 +225,9 @@ impl FailureClass {
 /// A network or infrastructure failure recognised in failure text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkFailure {
+    /// Several service authorities occur on the failing line; none may be
+    /// substituted with a configured default to claim recovery.
+    pub ambiguous_endpoint: bool,
     pub class: FailureClass,
     /// The endpoint the text named, when it named one.
     pub endpoint: Option<Endpoint>,
@@ -268,6 +271,7 @@ const HOST_INTRODUCERS: &[&str] = &[
     "error connecting to ",
     "failed to connect to ",
     "connecting to ",
+    "talking to ",
 ];
 
 fn first_marker(haystack: &str, markers: &[&str]) -> Option<usize> {
@@ -295,39 +299,195 @@ pub fn detect(text: &str) -> Option<NetworkFailure> {
         .or(tls.map(|at| (FailureClass::TlsHandshake, at)))
         .or(timeout.map(|at| (FailureClass::ConnectionTimeout, at)))
         .or(reset.map(|at| (FailureClass::ConnectionReset, at)))
-        .or(unreachable.then_some((FailureClass::ConnectionReset, 0)));
+        .or(unreachable.then(|| (FailureClass::ConnectionReset, unreachable_line(text))));
 
     let remote_execution = first_marker(&lower, REMOTE_EXECUTION_DIRECT).or_else(|| {
         first_marker(&lower, REMOTE_EXECUTION_CONTEXT)
             .filter(|_| transport_failure || grpc_unavailable.is_some())
             .map(|context| transport.map_or(context, |(_, at)| at))
     });
-    let github = lower.find("github.com").filter(|_| transport_failure);
+    // GitHub is the failing service only when a line that is itself a
+    // transport failure names it and no other host: a pull-request link in a
+    // worker's summary beside an unrelated timeout is not a GitHub failure.
+    let github = github_failure_line(text);
     let model_api = first_marker(&lower, UNREACHABLE_IS_MODEL_API).filter(|_| unreachable);
 
     let (class, at) = remote_execution
         .map(|at| (FailureClass::RemoteExecution, at))
-        .or_else(|| github.map(|at| (FailureClass::GitHub, transport.map_or(at, |(_, at)| at))))
         .or_else(|| model_api.map(|at| (FailureClass::ModelApi, at)))
+        .or_else(|| github.map(|at| (FailureClass::GitHub, at)))
         .or(transport)
         .or_else(|| grpc_unavailable.map(|at| (FailureClass::ServiceUnavailable, at)))?;
 
-    let endpoint = find_endpoint(text)
+    let endpoint = failing_endpoint(text, class, at)
         .map(|endpoint| with_known_service_port(class, endpoint))
         .or_else(|| default_endpoint(class));
     Some(NetworkFailure {
+        ambiguous_endpoint: {
+            let (start, end) = line_bounds(text, at);
+            let endpoints = service_endpoints(&text[start..end], Urls::Any);
+            endpoints.first().is_some_and(|first| {
+                endpoints
+                    .iter()
+                    .any(|endpoint| endpoint.host != first.host || endpoint.port != first.port)
+            })
+        },
         class,
         endpoint,
         excerpt: excerpt_at(text, at),
     })
 }
 
+/// The endpoint the failing line names. The text is the whole recorded
+/// evidence (the error, the item's block detail and everything the worker
+/// declared), so a URL elsewhere in it, such as a pull-request link, is not
+/// the service that failed: only the failing line and the lines either side
+/// of it are read, and the service classes take only the kinds of address
+/// their service is reached at.
+fn failing_endpoint(text: &str, class: FailureClass, at: usize) -> Option<Endpoint> {
+    let (start, end) = line_bounds(text, at);
+    let urls = match class {
+        // A remote-execution service is reached over gRPC; an http(s) URL in
+        // its failure is a link, not the executor.
+        FailureClass::RemoteExecution | FailureClass::ServiceUnavailable => Urls::Grpc,
+        _ => Urls::Any,
+    };
+    let line = &text[start..end];
+    // A model API must be named as the API server, rather than merely
+    // linked in the surrounding failure prose.
+    if class == FailureClass::ModelApi {
+        return introduced_host_endpoint(line).or_else(|| {
+            let lower = line.to_ascii_lowercase();
+            ["api server at ", "api server: ", "api endpoint: "]
+                .iter()
+                .find_map(|marker| {
+                    lower
+                        .find(marker)
+                        .and_then(|at| service_endpoint(&line[at + marker.len()..], Urls::Any))
+                })
+        });
+    }
+    let on_line = service_endpoint(line, urls);
+    if class == FailureClass::GitHub {
+        return on_line.filter(|endpoint| is_github_host(&endpoint.host));
+    }
+    on_line.or_else(|| {
+        let before = text[..start].trim_end_matches('\n');
+        let before = &before[before.rfind('\n').map_or(0, |i| i + 1)..];
+        let after = text[end..].trim_start_matches('\n');
+        let after = &after[..after.find('\n').unwrap_or(after.len())];
+        service_endpoint(&format!("{before}\n{after}"), Urls::Grpc)
+    })
+}
+
+/// The byte offset of the first line the environment-unreachable vocabulary
+/// matches, or the start of the text when only the whole of it does.
+fn unreachable_line(text: &str) -> usize {
+    let mut start = 0;
+    for line in text.split('\n') {
+        if is_environment_unreachable(line) {
+            return start;
+        }
+        start += line.len() + 1;
+    }
+    0
+}
+
+/// The byte offset of the first line that is a transport failure naming
+/// GitHub and no other host.
+fn github_failure_line(text: &str) -> Option<usize> {
+    let mut start = 0;
+    for line in text.split('\n') {
+        let at = start;
+        start += line.len() + 1;
+        if !line.to_ascii_lowercase().contains("github.com") || !is_transport_failure(line) {
+            continue;
+        }
+        if service_endpoint(line, Urls::Any).is_some_and(|endpoint| is_github_host(&endpoint.host)) {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// Select only an unambiguous service authority. GitHub resource links are
+/// context, except for git remotes and the API authority.
+fn service_endpoint(text: &str, urls: Urls) -> Option<Endpoint> {
+    let endpoints = service_endpoints(text, urls);
+    let first = endpoints.first()?;
+    endpoints
+        .iter()
+        .all(|endpoint| endpoint.host == first.host && endpoint.port == first.port)
+        .then(|| first.clone())
+}
+
+fn service_endpoints(text: &str, urls: Urls) -> Vec<Endpoint> {
+    let mut endpoints = Vec::new();
+    for (at, _) in text.match_indices("://") {
+        let start = text[..at]
+            .rfind(|c: char| !c.is_ascii_alphanumeric())
+            .map_or(0, |i| i + 1);
+        let Some(scheme) = Scheme::from_url_scheme(&text[start..at]).filter(|s| urls.allows(*s)) else {
+            continue;
+        };
+        let Some(endpoint) = authority_endpoint(scheme, &text[at + 3..]) else {
+            continue;
+        };
+        let url = text[start..].split_whitespace().next().unwrap_or_default();
+        if is_github_host(&endpoint.host) && endpoint.host != "api.github.com" {
+            let lower = text.to_ascii_lowercase();
+            let git_operation = [
+                "unable to access",
+                "git fetch",
+                "git clone",
+                "git ls-remote",
+                "git push",
+                "git pull",
+            ]
+            .iter()
+            .any(|marker| lower.contains(marker));
+            if url.contains("/pull/") || url.contains("/issues/") || !git_operation {
+                continue;
+            }
+        }
+        endpoints.push(endpoint);
+    }
+    if let Some(address) = find_endpoint(text, Urls::None, false) {
+        // Bazel can print the failed numeric socket and its executor URL
+        // together; that socket is not a second URL authority.
+        let executor_socket = text.contains("remote_executor")
+            && address.host.parse::<std::net::IpAddr>().is_ok()
+            && endpoints.iter().any(|endpoint| {
+                matches!(endpoint.scheme, Scheme::Grpc | Scheme::Grpcs) && endpoint.port == address.port
+            });
+        if !executor_socket
+            && !endpoints
+                .iter()
+                .any(|endpoint| endpoint.host == address.host && (address.port == 0 || endpoint.port == address.port))
+        {
+            endpoints.push(address);
+        }
+    }
+    endpoints
+}
+
+fn is_github_host(host: &str) -> bool {
+    host == "github.com" || host.ends_with(".github.com")
+}
+
+/// The byte range of the line containing `at`, without its newline.
+fn line_bounds(text: &str, at: usize) -> (usize, usize) {
+    let at = at.min(text.len());
+    let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+    (start, end)
+}
+
 /// The endpoint a class implies when the text named none: GitHub's, which is
 /// fixed. Anything else needs the configuration of the failing work, which
-/// the caller resolves. A model-API failure that names no host has none: which
-/// API a worker talks to depends on its provider and any base-URL override,
-/// which this module cannot see, so the failure ends unverified rather than
-/// being checked against a service it may not have used.
+/// the caller resolves. A model-API failure that names no host has none here:
+/// which API a worker talks to depends on the driver that ran it and any
+/// base-URL override, which the caller knows and this module cannot see.
 fn default_endpoint(class: FailureClass) -> Option<Endpoint> {
     match class {
         FailureClass::GitHub => Endpoint::new(Scheme::Https, "github.com", 443),
@@ -350,30 +510,65 @@ fn with_known_service_port(class: FailureClass, endpoint: Endpoint) -> Endpoint 
 
 /// The line around byte offset `at`, trimmed for display.
 fn excerpt_at(text: &str, at: usize) -> String {
-    let at = at.min(text.len());
-    let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
-    let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+    let (start, end) = line_bounds(text, at);
     let line = text.get(start..end).unwrap_or(text).trim();
+    if ["--remote_header", "--remote_exec_header", "--remote_cache_header"]
+        .iter()
+        .any(|flag| line.contains(flag))
+    {
+        let service = if line.to_ascii_lowercase().contains("cache") {
+            "cache "
+        } else {
+            ""
+        };
+        return format!("Bazel remote {service}service failure (command line with request headers redacted)");
+    }
     match line.char_indices().nth(EXCERPT_CHARS) {
         Some((cut, _)) => format!("{}…", &line[..cut]),
         None => line.to_owned(),
     }
 }
 
-fn find_endpoint(text: &str) -> Option<Endpoint> {
-    url_endpoint(text)
-        .or_else(|| resolved_address_endpoint(text))
-        .or_else(|| introduced_host_endpoint(text))
-        .or_else(|| socket_endpoint(text))
+/// Which `scheme://` URLs may name the endpoint.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Urls {
+    Any,
+    /// `grpc://` and `grpcs://` only.
+    Grpc,
+    None,
 }
 
-/// `scheme://host[:port]` anywhere in the text.
-fn url_endpoint(text: &str) -> Option<Endpoint> {
+impl Urls {
+    fn allows(self, scheme: Scheme) -> bool {
+        match self {
+            Urls::Any => true,
+            Urls::Grpc => matches!(scheme, Scheme::Grpc | Scheme::Grpcs),
+            Urls::None => false,
+        }
+    }
+}
+
+fn find_endpoint(text: &str, urls: Urls, urls_first: bool) -> Option<Endpoint> {
+    let by_url = || url_endpoint(text, urls);
+    let by_address = || {
+        resolved_address_endpoint(text)
+            .or_else(|| introduced_host_endpoint(text))
+            .or_else(|| socket_endpoint(text))
+    };
+    if urls_first {
+        by_url().or_else(by_address)
+    } else {
+        by_address().or_else(by_url)
+    }
+}
+
+/// `scheme://host[:port]` in the text, of a scheme `urls` allows.
+fn url_endpoint(text: &str, urls: Urls) -> Option<Endpoint> {
     text.match_indices("://").find_map(|(at, _)| {
         let scheme_start = text[..at]
             .rfind(|c: char| !c.is_ascii_alphanumeric())
             .map_or(0, |i| i + 1);
-        let scheme = Scheme::from_url_scheme(&text[scheme_start..at])?;
+        let scheme = Scheme::from_url_scheme(&text[scheme_start..at]).filter(|scheme| urls.allows(*scheme))?;
         authority_endpoint(scheme, &text[at + 3..])
     })
 }
@@ -486,15 +681,61 @@ fn is_dns_name(host: &str) -> bool {
             .is_some_and(|(_, tld)| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
 }
 
+/// Header name and value pairs a build sends to a remote service. The values
+/// are credentials, so they are never printed.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct RemoteHeaders(Vec<(String, String)>);
+
+impl RemoteHeaders {
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.iter().map(|(name, value)| (name.as_str(), value.as_str()))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn from_pairs(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
+        Self(pairs.into_iter().collect())
+    }
+
+    fn concat(first: &Self, second: &Self) -> Self {
+        Self(first.0.iter().chain(&second.0).cloned().collect())
+    }
+}
+
+impl fmt::Debug for RemoteHeaders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.0.iter().map(|(name, _)| name)).finish()
+    }
+}
+
 /// The remote services the Bazel configuration of a build names.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct BazelRemoteEndpoints {
     pub executor: Option<Endpoint>,
     pub cache: Option<Endpoint>,
     /// The build set TLS options (`--tls_certificate`, `--tls_client_certificate`,
     /// `--tls_client_key`) that a probe does not reproduce, so a TLS failure
     /// against a `grpcs` service says nothing about whether the service is up.
+    #[builder(default)]
     pub custom_tls: bool,
+    /// The build authenticated with something a probe does not reproduce
+    /// (`--google_credentials`, `--google_default_credentials`,
+    /// `--credential_helper`), so a rejected request says nothing about the
+    /// service. Credentials sent as plain headers are reproduced, not this.
+    #[builder(default)]
+    pub custom_auth: bool,
+    /// `--remote_instance_name`: the instance a request names, empty by default.
+    #[builder(default)]
+    pub instance_name: String,
+    /// `--remote_header` and `--remote_exec_header`, sent to the executor.
+    #[builder(default)]
+    pub executor_headers: RemoteHeaders,
+    /// `--remote_header` and `--remote_cache_header`, sent to the cache.
+    #[builder(default)]
+    pub cache_headers: RemoteHeaders,
 }
 
 /// The config `--enable_platform_specific_config` selects on this machine.
@@ -511,7 +752,7 @@ pub fn host_platform_config() -> &'static str {
 /// How a failed Bazel command was invoked, as far as its recorded text shows:
 /// the command and the flags on its command line that decide which remote
 /// services it used.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct BazelInvocation {
     /// `build`, `test`, ... when the text shows a command line.
     pub command: Option<String>,
@@ -526,6 +767,15 @@ pub struct BazelInvocation {
     pub unmodelled: bool,
 }
 
+impl fmt::Debug for BazelInvocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BazelInvocation")
+            .field("command", &self.command)
+            .field("unmodelled", &self.unmodelled)
+            .finish_non_exhaustive()
+    }
+}
+
 const BAZEL_COMMANDS: &[&str] = &[
     "build",
     "test",
@@ -538,7 +788,21 @@ const BAZEL_COMMANDS: &[&str] = &[
     "sync",
     "mobile-install",
 ];
-const REMOTE_FLAGS: &[&str] = &["config", "remote_executor", "remote_cache"];
+const REMOTE_FLAGS: &[&str] = &[
+    "config",
+    "remote_executor",
+    "remote_cache",
+    "remote_instance_name",
+    "google_credentials",
+    "credential_helper",
+];
+/// Flags that take no value on a command line.
+const BOOLEAN_REMOTE_FLAGS: &[&str] = &[
+    "enable_platform_specific_config",
+    "noenable_platform_specific_config",
+    "google_default_credentials",
+    "nogoogle_default_credentials",
+];
 /// Startup options that change which rc files Bazel reads.
 const RC_STARTUP_OPTIONS: &[&str] = &[
     "bazelrc",
@@ -560,12 +824,30 @@ impl BazelInvocation {
     pub fn from_failure_text(text: &str) -> Self {
         let mut found = Self::default();
         for line in text.lines() {
-            let mut words = line.split_whitespace();
+            // A command quoted in prose or markdown (`` `bazel test //...` ``,
+            // `'bazel build //...'`, `$ bazel test //...`) is the same command.
+            let Some(at) = line.find("bazel") else { continue };
+            let wrapper = line[..at].chars().next_back().filter(|c| matches!(c, '`' | '\'' | '"'));
+            let command_line = &line[at..];
+            let complete_wrapper = wrapper.is_none_or(|wrapper| command_line.contains(wrapper));
+            let command_line = match wrapper {
+                Some(wrapper) => command_line
+                    .rfind(wrapper)
+                    .map_or(command_line, |end| &command_line[..end]),
+                None => command_line,
+            };
+            let Ok(parsed) = bazel_support::shell_split(command_line) else {
+                if command_line.starts_with("bazel") {
+                    found.unmodelled = true;
+                }
+                continue;
+            };
+            let mut words = parsed.iter().map(String::as_str).peekable();
             if !words.any(|word| matches!(word.rsplit('/').next(), Some("bazel" | "bazelisk"))) {
                 continue;
             }
             // Startup options sit between `bazel` and the command.
-            let mut unmodelled = false;
+            let mut unmodelled = !complete_wrapper || command_line.trim_end().ends_with('\\');
             let mut after_flag = false;
             let mut command = None;
             for word in words.by_ref() {
@@ -601,14 +883,24 @@ impl BazelInvocation {
                     Some((name, value)) => (name, Some(value.to_owned())),
                     None => (flag, None),
                 };
-                if matches!(
-                    name,
-                    "enable_platform_specific_config" | "noenable_platform_specific_config"
-                ) {
-                    invocation.flags.push(word.to_owned());
-                } else if REMOTE_FLAGS.contains(&name) {
+                if BOOLEAN_REMOTE_FLAGS.contains(&name) {
+                    invocation.flags.push(format!("--{flag}"));
+                } else if REMOTE_FLAGS.contains(&name) || is_header_flag(name) {
                     match value.or_else(|| words.next().map(str::to_owned)) {
-                        Some(value) => invocation.flags.push(format!("--{name}={value}")),
+                        Some(value)
+                            if !value.starts_with("--") && !value.contains(['…', '\n']) && !value.ends_with("...") =>
+                        {
+                            if is_header_flag(name)
+                                && (value.contains(['$', '`'])
+                                    || words.peek().is_some_and(|word| {
+                                        !["--", "//", "@", ":"].iter().any(|prefix| word.starts_with(prefix))
+                                    }))
+                            {
+                                invocation.unmodelled = true;
+                            }
+                            invocation.flags.push(format!("--{name}={value}"));
+                        }
+                        Some(_) => invocation.unmodelled = true,
                         None => invocation.unmodelled = true,
                     }
                 }
@@ -617,6 +909,10 @@ impl BazelInvocation {
         }
         found
     }
+}
+
+fn is_header_flag(name: &str) -> bool {
+    matches!(name, "remote_header" | "remote_exec_header" | "remote_cache_header")
 }
 
 /// One line of a Bazel rc file: `command[:config] args...`.
@@ -705,11 +1001,39 @@ fn command_chain(command: &str) -> Vec<&str> {
 
 const TLS_OPTIONS: &[&str] = &["tls_certificate", "tls_client_certificate", "tls_client_key"];
 
+/// What the build's client side is set up with that a probe does not reproduce.
+#[derive(Default)]
+struct RcClient {
+    custom_tls: bool,
+    google_credentials: bool,
+    credential_helper: bool,
+    google_default_credentials: bool,
+}
+
+#[derive(Default)]
+struct RcHeaders {
+    shared: RemoteHeaders,
+    executor: RemoteHeaders,
+    cache: RemoteHeaders,
+}
+
+impl RcHeaders {
+    fn of_flag(&mut self, name: &str) -> &mut RemoteHeaders {
+        match name {
+            "remote_exec_header" => &mut self.executor,
+            "remote_cache_header" => &mut self.cache,
+            _ => &mut self.shared,
+        }
+    }
+}
+
 #[derive(Default)]
 struct RcState {
     executor: Option<Endpoint>,
     cache: Option<Endpoint>,
-    custom_tls: bool,
+    client: RcClient,
+    instance_name: String,
+    headers: RcHeaders,
 }
 
 struct RcEvaluation<'a> {
@@ -769,9 +1093,37 @@ impl RcEvaluation<'_> {
                         self.expand(platform, false, depth)?;
                     }
                 }
+                "remote_instance_name" => {
+                    self.state.instance_name = inline.or_else(|| args.next().cloned())?.trim().to_owned();
+                }
+                name if is_header_flag(name) => {
+                    let value = inline.or_else(|| args.next().cloned())?;
+                    let headers = self.state.headers.of_flag(name);
+                    match value.split_once('=') {
+                        Some((header, value)) if !header.trim().is_empty() => {
+                            headers.0.push((header.trim().to_owned(), value.to_owned()));
+                        }
+                        // An empty value clears what came before it.
+                        None if value.trim().is_empty() => headers.0.clear(),
+                        _ => return None,
+                    }
+                }
+                "google_credentials" => {
+                    let value = inline.or_else(|| args.next().cloned())?;
+                    self.state.client.google_credentials = !value.trim().is_empty();
+                }
+                "credential_helper" => {
+                    let value = inline.or_else(|| args.next().cloned())?;
+                    self.state.client.credential_helper = !value.trim().is_empty();
+                }
+                "google_default_credentials" => {
+                    self.state.client.google_default_credentials =
+                        inline.is_none_or(|value| value != "false" && value != "0");
+                }
+                "nogoogle_default_credentials" => self.state.client.google_default_credentials = false,
                 name if TLS_OPTIONS.contains(&name) => {
                     let value = inline.or_else(|| args.next().cloned())?;
-                    self.state.custom_tls = !value.trim().is_empty();
+                    self.state.client.custom_tls = !value.trim().is_empty();
                 }
                 _ => {}
             }
@@ -839,15 +1191,23 @@ pub fn bazel_remote_endpoints(
         evaluation.apply(&args, 0)?;
     }
     evaluation.apply(&invocation.flags, 0)?;
+    let state = evaluation.state;
     Some(BazelRemoteEndpoints {
-        executor: evaluation.state.executor,
-        cache: evaluation.state.cache,
-        custom_tls: evaluation.state.custom_tls,
+        executor: state.executor,
+        cache: state.cache,
+        custom_tls: state.client.custom_tls,
+        custom_auth: state.client.google_credentials
+            || state.client.credential_helper
+            || state.client.google_default_credentials,
+        instance_name: state.instance_name,
+        executor_headers: RemoteHeaders::concat(&state.headers.shared, &state.headers.executor),
+        cache_headers: RemoteHeaders::concat(&state.headers.shared, &state.headers.cache),
     })
 }
 
 #[cfg(test)]
 mod tests {
+    include!("detect_review_tests.rs");
     use super::*;
 
     fn found(text: &str) -> NetworkFailure {
@@ -1468,5 +1828,142 @@ mod tests {
                 "{rc}"
             );
         }
+    }
+    #[test]
+    fn a_link_elsewhere_in_the_evidence_is_not_the_failing_service() {
+        let pr = "Revision for https://github.com/acme/repo/pull/12";
+        // The remote executor failed; the pull request is only context.
+        for text in [
+            format!(
+                "{pr}: bazel test //... exited 34: Failed to query remote execution capabilities: connection timed out after 30000 ms"
+            ),
+            format!(
+                "{pr}\nbazel test //... exited 34\nERROR: Failed to query remote execution capabilities: connection timed out after 30000 ms\nsee https://app.buildbuddy.io/invocation/abc"
+            ),
+        ] {
+            let failure = found(&text);
+            assert_eq!(failure.class, FailureClass::RemoteExecution, "{text}");
+            assert_eq!(failure.endpoint, None, "{text}");
+        }
+        // A real executor address on the failing line is still found.
+        assert_eq!(
+            endpoint(&format!(
+                "{pr}\nERROR: Failed to query remote execution capabilities: connection timed out: rbe.example.com/203.0.113.7:8980"
+            )),
+            "tcp://rbe.example.com:8980"
+        );
+        // A database timeout beside a pull-request link is not GitHub's.
+        let database = found(&format!("{pr}: dial tcp 10.0.0.5:5432: i/o timeout"));
+        assert_eq!(database.class, FailureClass::ConnectionTimeout);
+        assert_eq!(database.endpoint.unwrap().key(), "tcp://10.0.0.5:5432");
+        let separate = found(&format!("{pr}\n\nconnect ECONNREFUSED 10.0.0.5:5432"));
+        assert_eq!(separate.class, FailureClass::ConnectionReset);
+        assert_eq!(separate.endpoint.unwrap().key(), "tcp://10.0.0.5:5432");
+        // GitHub's own failure on a line naming it is still GitHub's.
+        let github = found(&format!(
+            "{pr}\nfatal: unable to access 'https://github.com/acme/repo.git/': Could not resolve host: github.com"
+        ));
+        assert_eq!(github.class, FailureClass::GitHub);
+        assert_eq!(github.endpoint.unwrap().key(), "https://github.com:443");
+    }
+
+    #[test]
+    fn a_quoted_bazel_command_line_is_recognised() {
+        for text in [
+            "Running `bazel test //...` exits 34: Failed to query remote execution capabilities: connection timed out after 30000 ms",
+            "'bazel test --config=ci //...' failed",
+            "$ bazel test //... --config=ci",
+            "(bazel test //...)",
+            "$ `bazel test //...`",
+        ] {
+            let invocation = BazelInvocation::from_failure_text(text);
+            assert_eq!(invocation.command.as_deref(), Some("test"), "{text}");
+            assert!(!invocation.unmodelled, "{text}");
+        }
+        let invocation = BazelInvocation::from_failure_text(
+            "'bazel build --config=ci --remote_executor=grpc://a.example.net:1' failed",
+        );
+        assert_eq!(
+            invocation.flags,
+            ["--config=ci", "--remote_executor=grpc://a.example.net:1"]
+        );
+        let invocation = BazelInvocation::from_failure_text("`bazel test --config=ci //...`");
+        assert_eq!(invocation.flags, ["--config=ci"]);
+    }
+
+    #[test]
+    fn instance_name_and_headers_are_read_from_the_builds_configuration() {
+        let rc = "build --remote_executor=grpc://hub.example.net:8980 --remote_instance_name=projects/p/instances/ci\n\
+                  build --remote_header=x-api-key=k1\n\
+                  build --remote_exec_header x-exec=e1\n\
+                  build --remote_cache_header=x-cache=c1\n";
+        let read = |path: &str| match path {
+            WORKSPACE_RC => tokenize(rc),
+            _ => RcFile::Missing,
+        };
+        let found = bazel_remote_endpoints(
+            &[WORKSPACE_RC.to_owned()],
+            Some("/ws"),
+            &read,
+            &command("build"),
+            "linux",
+        )
+        .unwrap();
+        assert_eq!(found.instance_name, "projects/p/instances/ci");
+        assert_eq!(
+            found.executor_headers.iter().collect::<Vec<_>>(),
+            [("x-api-key", "k1"), ("x-exec", "e1")]
+        );
+        assert_eq!(
+            found.cache_headers.iter().collect::<Vec<_>>(),
+            [("x-api-key", "k1"), ("x-cache", "c1")]
+        );
+        assert!(!found.custom_auth);
+        // Header values are credentials and are never printed.
+        assert!(!format!("{found:?}").contains("k1"), "{found:?}");
+    }
+
+    #[test]
+    fn authentication_a_probe_cannot_reproduce_is_reported() {
+        for rc in [
+            "build --google_default_credentials\n",
+            "build --google_credentials=/keys/ci.json\n",
+            "build --credential_helper=*.example.net=/bin/helper\n",
+        ] {
+            let read = |path: &str| match path {
+                WORKSPACE_RC => tokenize(rc),
+                _ => RcFile::Missing,
+            };
+            let found = bazel_remote_endpoints(
+                &[WORKSPACE_RC.to_owned()],
+                Some("/ws"),
+                &read,
+                &command("build"),
+                "linux",
+            )
+            .unwrap();
+            assert!(found.custom_auth, "{rc}");
+        }
+        let off = "build --google_default_credentials\nbuild --nogoogle_default_credentials\n";
+        let read = |path: &str| match path {
+            WORKSPACE_RC => tokenize(off),
+            _ => RcFile::Missing,
+        };
+        let found = bazel_remote_endpoints(
+            &[WORKSPACE_RC.to_owned()],
+            Some("/ws"),
+            &read,
+            &command("build"),
+            "linux",
+        )
+        .unwrap();
+        assert!(!found.custom_auth);
+        // Headers typed on a command line cannot be read back whole.
+        let invocation =
+            BazelInvocation::from_failure_text("bazel build --remote_header=Authorization=Bearer abc //...");
+        assert!(invocation.unmodelled);
+        let invocation = BazelInvocation::from_failure_text("bazel build --google_default_credentials //...");
+        assert_eq!(invocation.flags, ["--google_default_credentials"]);
+        assert!(!invocation.unmodelled);
     }
 }

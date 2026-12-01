@@ -149,6 +149,11 @@ fn refuse_agy_plan(env: Vec<crate::EnvDirective>, reason: &str) -> SpawnPlan {
 
 #[async_trait]
 impl AgentDriver for AgyDriver {
+    fn model_api_base_url(&self, _env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        // The scoped CLI's model continuation service; see the shared-home
+        // investigation's captured TLS failure, rather than Google's public API.
+        Some("https://daily-cloudcode-pa.googleapis.com".into())
+    }
     fn descriptor(&self) -> &DriverDescriptor {
         &AGY_DESCRIPTOR
     }

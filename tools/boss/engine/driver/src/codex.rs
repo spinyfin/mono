@@ -1848,6 +1848,9 @@ impl CodexDriver {
 
 #[async_trait]
 impl AgentDriver for CodexDriver {
+    fn model_api_base_url(&self, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        Some(env("OPENAI_BASE_URL").unwrap_or_else(|| "https://chatgpt.com/backend-api/codex".into()))
+    }
     fn descriptor(&self) -> &DriverDescriptor {
         &CODEX_DESCRIPTOR
     }
