@@ -504,6 +504,21 @@ async fn fetch_github_bytes(
     }
 }
 
+/// The binary and its subcommand words, without the revisions and options
+/// that follow, as a name for the timing report.
+fn command_label(binary: &str, args: &[&str]) -> String {
+    let mut label = binary.to_owned();
+    for word in args
+        .iter()
+        .take_while(|arg| !arg.is_empty() && arg.chars().all(|c| c.is_ascii_lowercase()))
+        .take(3)
+    {
+        label.push(' ');
+        label.push_str(word);
+    }
+    label
+}
+
 fn run_command(root: &Path, binary: &str, args: &[&str]) -> Result<String> {
     info!(
         root = %root.display(),
@@ -511,6 +526,7 @@ fn run_command(root: &Path, binary: &str, args: &[&str]) -> Result<String> {
         args = args.join(" "),
         "running command"
     );
+    let _span = crate::timings::span(|| command_label(binary, args));
     let output = Command::new(binary)
         .args(args)
         .current_dir(root)
@@ -537,6 +553,7 @@ fn run_command_lossy(root: &Path, binary: &str, args: &[&str]) -> Result<String>
         args = args.join(" "),
         "running command"
     );
+    let _span = crate::timings::span(|| command_label(binary, args));
     let output = Command::new(binary)
         .args(args)
         .current_dir(root)

@@ -580,6 +580,163 @@ fn expand_build_flag(flag: &str, effective_severity: Option<Severity>) -> Option
     }
 }
 
+/// The `bazel query` expression that resolves matched files to the targets the
+/// aspect should build.
+///
+/// `same_pkg_direct_rdeps` resolves each source file to the rule(s) listing it
+/// in srcs. With `test_rdeps_kinds`, the same-package targets of those kinds
+/// that directly depend on the owners are added: test targets are compiled with
+/// test-only flags (e.g. `--cfg test`), so the aspect on them covers code the
+/// lib/binary compilation never sees. The kinds are joined with `|` as a bazel
+/// `kind()` regex.
+fn aspect_target_query(files: &[String], test_rdeps_kinds: &[String]) -> String {
+    let set = files
+        .iter()
+        .map(|file| format!("'{}'", file.replace('\'', "")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let owners = format!("same_pkg_direct_rdeps(set({set}))");
+    if test_rdeps_kinds.is_empty() {
+        return owners;
+    }
+    let kinds = test_rdeps_kinds.join("|");
+    format!("let owners = {owners} in $owners + kind(\"{kinds}\", same_pkg_direct_rdeps($owners))")
+}
+
+/// Extract, from a build event protocol JSON stream (one event per line), the
+/// workspace-relative paths of every file in `output_groups` for every target
+/// and aspect the build completed.
+///
+/// A completion event lists its output groups as references to named file
+/// sets; a named file set lists files and may reference further sets. The
+/// result is the transitive closure, sorted and de-duplicated. Paths are
+/// `<path prefix>/<name>` (for example `bazel-out/<config>/bin/<pkg>/<file>`),
+/// the same form `cquery --output=files` prints.
+///
+/// Files a group lists inline (rather than as named sets) are included too.
+///
+/// Fails when the stream holds no build events, or no target completion events,
+/// so a caller can tell an unreadable stream from a build that produced no files
+/// in those groups.
+pub(super) fn output_group_files_from_build_events(events: &str, output_groups: &[String]) -> Result<Vec<String>> {
+    use std::collections::{BTreeSet, HashMap};
+
+    struct FileSet {
+        files: Vec<String>,
+        children: Vec<String>,
+    }
+
+    fn set_ids(value: &serde_json::Value) -> Vec<String> {
+        value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|set| set.get("id")?.as_str().map(str::to_owned))
+            .collect()
+    }
+
+    fn file_path(file: &serde_json::Value) -> Option<String> {
+        let name = file.get("name")?.as_str()?;
+        let mut path: Vec<&str> = file
+            .get("pathPrefix")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        path.push(name);
+        Some(path.join("/"))
+    }
+
+    let mut sets: HashMap<String, FileSet> = HashMap::new();
+    let mut roots: Vec<String> = Vec::new();
+    let mut inline_files: Vec<String> = Vec::new();
+    let mut saw_event = false;
+    let mut saw_completion = false;
+    for (index, line) in events.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let event: serde_json::Value = serde_json::from_str(line)
+            .with_context(|| format!("build event stream line {} is not valid JSON", index + 1))?;
+        let Some(id) = event.get("id") else {
+            continue;
+        };
+        saw_event = true;
+
+        if let Some(set_id) = id.pointer("/namedSet/id").and_then(serde_json::Value::as_str) {
+            let named = event.get("namedSetOfFiles");
+            let files = named
+                .and_then(|named| named.get("files"))
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(file_path)
+                .collect();
+            let children = named
+                .and_then(|named| named.get("fileSets"))
+                .map(set_ids)
+                .unwrap_or_default();
+            sets.insert(set_id.to_owned(), FileSet { files, children });
+            continue;
+        }
+
+        if id.get("targetCompleted").is_some() {
+            saw_completion = true;
+            for group in event
+                .pointer("/completed/outputGroup")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let wanted = group
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|name| output_groups.iter().any(|wanted| wanted == name));
+                if wanted {
+                    roots.extend(group.get("fileSets").map(set_ids).unwrap_or_default());
+                    // `--experimental_build_event_output_group_mode` can ask for
+                    // a group's files inline instead of as named sets.
+                    inline_files.extend(
+                        group
+                            .get("inlineFiles")
+                            .and_then(serde_json::Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(file_path),
+                    );
+                }
+            }
+        }
+    }
+    if !saw_event {
+        bail!("the build event stream contains no events");
+    }
+    if !saw_completion {
+        // Without completion events the stream says nothing about which files
+        // the groups produced; an empty answer would read as "no findings".
+        bail!("the build event stream contains no target completion events");
+    }
+
+    let mut files: BTreeSet<String> = inline_files.into_iter().collect();
+    let mut visited = BTreeSet::new();
+    let mut pending = roots;
+    while let Some(set_id) = pending.pop() {
+        if !visited.insert(set_id.clone()) {
+            continue;
+        }
+        // A referenced set that never appeared means the stream is incomplete;
+        // returning a partial list would silently drop artifacts.
+        let set = sets
+            .get(&set_id)
+            .with_context(|| format!("build event stream references file set `{set_id}` but never defines it"))?;
+        files.extend(set.files.iter().cloned());
+        pending.extend(set.children.iter().cloned());
+    }
+    Ok(files.into_iter().collect())
+}
+
 /// Run a bazel_aspect invocation: map the matched files to their owning targets,
 /// build those targets with the declared aspect, then read the output-group
 /// artifacts and project each through the transform.
@@ -595,25 +752,83 @@ fn run_bazel_aspect_invocation(
     files: &[String],
     effective_severity: Option<Severity>,
 ) -> Result<Vec<Finding>> {
-    let bazel = PathBuf::from("bazel");
+    run_bazel_aspect_invocation_with(
+        Path::new("bazel"),
+        context,
+        invocation,
+        aspect,
+        files,
+        effective_severity,
+    )
+}
+
+/// [`run_bazel_aspect_invocation`] with the Bazel launcher supplied, so the
+/// command sequence can be tested against a stand-in launcher.
+#[cfg(test)]
+pub(super) fn run_bazel_aspect_with_launcher(
+    bazel: &Path,
+    repo_root: &Path,
+    invocation: &Invocation,
+    aspect: &BazelAspectInvocation,
+    files: &[String],
+    effective_severity: Option<Severity>,
+) -> Result<Vec<Finding>> {
+    let context = CheckExecutionContext {
+        repo_root,
+        check_id: "lint/rust",
+        deadline: CheckDeadline::new(60_000),
+        environment: None,
+        binaries: None,
+    };
+    run_bazel_aspect_invocation_with(bazel, context, invocation, aspect, files, effective_severity)
+}
+
+fn run_bazel_aspect_invocation_with(
+    bazel: &Path,
+    context: CheckExecutionContext<'_>,
+    invocation: &Invocation,
+    aspect: &BazelAspectInvocation,
+    files: &[String],
+    effective_severity: Option<Severity>,
+) -> Result<Vec<Finding>> {
     // CI's startup flags (--bazelrc, --max_idle_secs, ...) MUST prefix every
     // invocation below -- omitting them (or drifting from the wrapper `bazel()`
     // that CI scripts use) makes bazel spin up a second server for this same
     // workspace. See `ci_bazel_startup_flags` for why.
     let startup_flags = super::ci_bazel_startup_flags();
 
-    // 1. Map changed files to the targets that own them. `same_pkg_direct_rdeps`
-    //    resolves each source file to the rule(s) listing it in srcs. Files that
-    //    bazel does not know (not in any package) would fail the query; tolerate
-    //    partial results via --keep_going (exit 3 = partial success).
-    let set = files
-        .iter()
-        .map(|file| format!("'{}'", file.replace('\'', "")))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let query = format!("same_pkg_direct_rdeps(set({set}))");
-    let query_args = aspect_query_args(&startup_flags, query);
-    let query_output = spawn(context, &bazel, &query_args, &invocation.id)?;
+    // 1. Map changed files to the targets that own them, and — when the manifest
+    //    names `test_rdeps_kinds` — to the same-package test targets that depend
+    //    on those. Both come from one `bazel query`, because every Bazel command
+    //    is a round trip through the workspace's single-command server and each
+    //    one queues for it. Files that bazel does not
+    //    know (not in any package) would fail the query; tolerate partial
+    //    results via --keep_going (exit 3 = partial success).
+    let query_output = spawn(
+        context,
+        bazel,
+        &aspect_query_args(&startup_flags, aspect_target_query(files, &aspect.test_rdeps_kinds)),
+        &invocation.id,
+    )?;
+    let query_output = if !matches!(query_output.exit_code, Some(0) | Some(3)) && !aspect.test_rdeps_kinds.is_empty() {
+        // The test-target half is an extension of coverage, not a precondition:
+        // if the combined expression is rejected, lint the owning targets alone
+        // rather than nothing, and say so.
+        warn!(
+            invocation_id = %invocation.id,
+            exit = %describe_exit(query_output.exit_code),
+            stderr = %String::from_utf8_lossy(&query_output.stderr).trim(),
+            "bazel_aspect target query with test_rdeps_kinds failed; retrying without the test targets"
+        );
+        spawn(
+            context,
+            bazel,
+            &aspect_query_args(&startup_flags, aspect_target_query(files, &[])),
+            &invocation.id,
+        )?
+    } else {
+        query_output
+    };
     if !matches!(query_output.exit_code, Some(0) | Some(3)) {
         bail!(
             "bazel_aspect invocation `{}`: target query failed (exit {}): {}",
@@ -646,32 +861,6 @@ fn run_bazel_aspect_invocation(
         .map(str::to_owned)
         .collect();
 
-    // 1b. Optionally extend with same-package test targets (of configured kinds)
-    //     that directly depend on the found lib/binary targets. Test targets are
-    //     compiled with test-only flags (e.g. --cfg test), so the aspect on them
-    //     covers code invisible to the lib/binary compilation. Non-fatal: if no
-    //     matching targets exist (or the query fails), proceed with just the
-    //     non-test targets. The kinds are joined with `|` as a bazel kind() regex.
-    if !aspect.test_rdeps_kinds.is_empty() && !targets.is_empty() {
-        let targets_set = targets
-            .iter()
-            .map(|t| format!("'{}'", t.replace('\'', "")))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let kinds = aspect.test_rdeps_kinds.join("|");
-        let test_query = format!("kind(\"{kinds}\", same_pkg_direct_rdeps(set({targets_set})))");
-        let test_query_args = aspect_query_args(&startup_flags, test_query);
-        let test_query_output = spawn(context, &bazel, &test_query_args, &invocation.id)?;
-        if matches!(test_query_output.exit_code, Some(0) | Some(3)) {
-            for line in String::from_utf8_lossy(&test_query_output.stdout).lines() {
-                let line = line.trim();
-                if line.starts_with("//") || line.starts_with('@') {
-                    targets.push(line.to_owned());
-                }
-            }
-        }
-    }
-
     targets.sort();
     targets.dedup();
     if targets.is_empty() {
@@ -700,8 +889,28 @@ fn run_bazel_aspect_invocation(
         .iter()
         .filter_map(|f| expand_build_flag(f, effective_severity))
         .collect();
-    let build_args = aspect_build_args(&startup_flags, &aspect_flags, &expanded_build_flags, &targets);
-    let build_output = spawn(context, &bazel, &build_args, &invocation.id)?;
+    // This build can hold the workspace's Bazel server for minutes, and the
+    // checks that only need a formatter resolve it through the same server with
+    // commands that take seconds. Let those finish first rather than queue them
+    // behind the build.
+    {
+        let _span = crate::timings::span(|| "wait for other checks to resolve their Bazel tools".to_owned());
+        resolve::wait_for_bazel_tool_resolutions(std::time::Duration::from_millis(context.deadline.remaining_ms()));
+    }
+
+    // The build also writes its build event protocol to a scratch file. That
+    // stream names the files each requested output group produced, which is
+    // exactly what step 3 needs, so the artifacts are known when the build
+    // returns instead of after one more server round trip.
+    let build_events = tempfile::Builder::new()
+        .prefix("checkleft-aspect-bep-")
+        .suffix(".json")
+        .tempfile()
+        .context("failed to create a scratch file for the aspect build's event stream")?;
+    let mut build_only_flags = expanded_build_flags.clone();
+    build_only_flags.push(format!("--build_event_json_file={}", build_events.path().display()));
+    let build_args = aspect_build_args(&startup_flags, &aspect_flags, &build_only_flags, &targets);
+    let build_output = spawn(context, bazel, &build_args, &invocation.id)?;
     match invocation.exit.classify(build_output.exit_code) {
         ExitOutcome::Ok => return Ok(Vec::new()),
         ExitOutcome::Findings => {}
@@ -713,31 +922,49 @@ fn run_bazel_aspect_invocation(
         ),
     }
 
-    // 3. Discover the artifact files the output groups produced. cquery with the
-    //    same aspect/flags prints one workspace-relative path per line. Unlike
-    //    `build`, cquery takes a single query EXPRESSION — multiple positional
-    //    targets are a parse error — so the targets are wrapped in `set(...)`.
-    let cquery_args = aspect_cquery_args(&startup_flags, &aspect_flags, &expanded_build_flags, &targets);
-    let cquery_output = spawn(context, &bazel, &cquery_args, &invocation.id)?;
-    if cquery_output.exit_code != Some(0) {
-        bail!(
-            "bazel_aspect invocation `{}`: artifact discovery (cquery --output=files) failed (exit {}): {}",
-            invocation.id,
-            describe_exit(cquery_output.exit_code),
-            String::from_utf8_lossy(&cquery_output.stderr).trim()
-        );
-    }
+    // 3. Discover the artifact files the output groups produced: read them from
+    //    the build's own event stream. If that stream cannot be read (a Bazel
+    //    whose event encoding this parser does not recognise), ask the server
+    //    with `cquery --output=files` instead — the same answer, one more round
+    //    trip. Unlike `build`, cquery takes a single query EXPRESSION — multiple
+    //    positional targets are a parse error — so the targets are wrapped in
+    //    `set(...)`.
+    let from_events = std::fs::read_to_string(build_events.path())
+        .context("failed to read the aspect build's event stream")
+        .and_then(|events| output_group_files_from_build_events(&events, &aspect.output_groups));
+    let artifacts = match from_events {
+        Ok(artifacts) => artifacts,
+        Err(err) => {
+            warn!(
+                invocation_id = %invocation.id,
+                error = %format!("{err:#}"),
+                "could not read output-group files from the build event stream; falling back to cquery"
+            );
+            let cquery_args = aspect_cquery_args(&startup_flags, &aspect_flags, &expanded_build_flags, &targets);
+            let cquery_output = spawn(context, bazel, &cquery_args, &invocation.id)?;
+            if cquery_output.exit_code != Some(0) {
+                bail!(
+                    "bazel_aspect invocation `{}`: artifact discovery (cquery --output=files) failed (exit {}): {}",
+                    invocation.id,
+                    describe_exit(cquery_output.exit_code),
+                    String::from_utf8_lossy(&cquery_output.stderr).trim()
+                );
+            }
+            String::from_utf8_lossy(&cquery_output.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect()
+        }
+    };
 
     // 4. Read each artifact and project it through the transform. Empty artifacts
     //    are clean results (e.g. a crate with no clippy diagnostics). bazel_aspect
     //    invocations delegate to bazel and declare no binaries, so there are no
     //    needs_invocations to thread through here.
     let mut findings = Vec::new();
-    for artifact in String::from_utf8_lossy(&cquery_output.stdout).lines() {
-        let artifact = artifact.trim();
-        if artifact.is_empty() {
-            continue;
-        }
+    for artifact in &artifacts {
         let path = context.repo_root.join(artifact);
         let contents = std::fs::read(&path).with_context(|| {
             format!(

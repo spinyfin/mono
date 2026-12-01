@@ -138,12 +138,31 @@ pub(crate) fn output_with_timeout(
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                crate::timings::record_subprocess(
+                    check_id,
+                    command,
+                    started.elapsed(),
+                    &stderr_reader.snapshot(),
+                    crate::timings::SubprocessOutcome::Failed,
+                );
                 return Err(err).context("failed to poll subprocess status");
             }
             Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() >= timeout => {
                 let elapsed_ms = started.elapsed().as_millis();
-                if let Err(err) = child.kill() {
+                let kill_result = child.kill();
+                crate::timings::record_subprocess(
+                    check_id,
+                    command,
+                    started.elapsed(),
+                    &stderr_reader.snapshot(),
+                    if kill_result.is_ok() {
+                        crate::timings::SubprocessOutcome::TimedOut
+                    } else {
+                        crate::timings::SubprocessOutcome::Failed
+                    },
+                );
+                if let Err(err) = kill_result {
                     return Err(err).with_context(|| {
                         format!(
                             "check `{check_id}` subprocess `{subprocess}` exceeded its {timeout_ms} ms wall-clock limit after {elapsed_ms} ms and could not be terminated"
@@ -169,22 +188,43 @@ pub(crate) fn output_with_timeout(
     // child's real status and the bytes captured so far are returned instead.
     let child_elapsed_ms = started.elapsed().as_millis();
     let drain_deadline = Instant::now() + DRAIN_GRACE;
-    let stdout = stdout_reader.finish(
-        drain_deadline,
-        "stdout",
+    let record_failure = |stderr: &[u8]| {
+        crate::timings::record_subprocess(
+            check_id,
+            command,
+            started.elapsed(),
+            stderr,
+            crate::timings::SubprocessOutcome::Failed,
+        );
+    };
+    let stderr_so_far = stderr_reader.snapshot();
+    let stdout = stdout_reader
+        .finish(
+            drain_deadline,
+            "stdout",
+            check_id,
+            subprocess,
+            &status,
+            child_elapsed_ms,
+        )
+        .inspect_err(|_| record_failure(&stderr_so_far))?;
+    let stderr = stderr_reader
+        .finish(
+            drain_deadline,
+            "stderr",
+            check_id,
+            subprocess,
+            &status,
+            child_elapsed_ms,
+        )
+        .inspect_err(|_| record_failure(&stderr_so_far))?;
+    crate::timings::record_subprocess(
         check_id,
-        subprocess,
-        &status,
-        child_elapsed_ms,
-    )?;
-    let stderr = stderr_reader.finish(
-        drain_deadline,
-        "stderr",
-        check_id,
-        subprocess,
-        &status,
-        child_elapsed_ms,
-    )?;
+        command,
+        started.elapsed(),
+        &stderr,
+        crate::timings::SubprocessOutcome::Finished,
+    );
     Ok(Output { status, stdout, stderr })
 }
 
@@ -216,6 +256,11 @@ impl PipeReader {
             let _ = tx.send(result);
         });
         Self { buffer, done }
+    }
+
+    /// The bytes read so far, without waiting for EOF.
+    fn snapshot(&self) -> Vec<u8> {
+        self.buffer.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn finish(

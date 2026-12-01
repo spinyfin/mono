@@ -65,9 +65,11 @@ rust_library(
     # the package's real version. Needed here too because config.rs lives in the
     # library, not main.rs.
     rustc_env_files = [":cargo_toml_env_vars"],
+    rustc_flags = ["--cfg=checkleft_with_repobin_cache"],
     visibility = ["//:__subpackages__"],
     deps = all_crate_deps(normal = True) + [
         "//tools/checkleft/preinstalled-bundle:checkleft_wasm_bundle_lib",
+        "//tools/repobin:repobin_lib",
         "@@rules_rust++crate+mono_crates__syn-2.0.117//:syn",
     ],
 )
@@ -108,9 +110,11 @@ rust_library(
         "CHECKLEFT_WASMTIME_VERSION": "42.0.2",
     },
     rustc_env_files = [":cargo_toml_env_vars"],
+    rustc_flags = ["--cfg=checkleft_with_repobin_cache"],
     visibility = ["//tools/checkleft:__pkg__"],
     deps = all_crate_deps(normal = True) + [
         "//tools/checkleft/preinstalled-bundle:checkleft_wasm_bundle_lib",
+        "//tools/repobin:repobin_lib",
         "@@rules_rust++crate+mono_crates__syn-2.0.117//:syn",
     ],
 )
@@ -315,10 +319,14 @@ rust_test(
         proc_macro = True,
         proc_macro_dev = True,
     ),
+    rustc_flags = ["--cfg=checkleft_with_repobin_cache"],
     deps = all_crate_deps(
         normal = True,
         normal_dev = True,
-    ) + ["@rules_rust//rust/runfiles"],
+    ) + [
+        "//tools/repobin:repobin_lib",
+        "@rules_rust//rust/runfiles",
+    ],
 )
 
 rust_test(
@@ -334,10 +342,14 @@ rust_test(
         proc_macro = True,
         proc_macro_dev = True,
     ),
+    rustc_flags = ["--cfg=checkleft_with_repobin_cache"],
     deps = all_crate_deps(
         normal = True,
         normal_dev = True,
-    ) + ["@rules_rust//rust/runfiles"],
+    ) + [
+        "//tools/repobin:repobin_lib",
+        "@rules_rust//rust/runfiles",
+    ],
 )
 
 # Everything else: runner::, config::, change_detection::, checks::, fix::,
@@ -362,10 +374,14 @@ rust_test(
         proc_macro = True,
         proc_macro_dev = True,
     ),
+    rustc_flags = ["--cfg=checkleft_with_repobin_cache"],
     deps = all_crate_deps(
         normal = True,
         normal_dev = True,
-    ) + ["@rules_rust//rust/runfiles"],
+    ) + [
+        "//tools/repobin:repobin_lib",
+        "@rules_rust//rust/runfiles",
+    ],
 )
 
 # Umbrella target: `bazel test //tools/checkleft:checkleft_lib_test` runs all
