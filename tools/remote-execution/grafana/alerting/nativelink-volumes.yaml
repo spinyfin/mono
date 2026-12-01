@@ -105,7 +105,7 @@ groups:
             datasourceUid: PBFA97CFB590B2093
             model:
               expr: >-
-                max by (instance) ((up{job="nativelink-volume"} unless on(instance) nativelink_volume_last_check_timestamp_seconds) or ((1 - up{job="nativelink-volume"}) > 0) or (time() - nativelink_volume_last_check_timestamp_seconds > bool 60) or (up{job="nativelink-volume"} * 0))
+                max by (instance) (((1 - up{job="nativelink-volume"}) > 0) or ((up{job="nativelink-volume"} == 1) unless on(instance) nativelink_volume_last_check_timestamp_seconds) or (time() - nativelink_volume_last_check_timestamp_seconds > bool 60) or (up{job="nativelink-volume"} * 0))
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200

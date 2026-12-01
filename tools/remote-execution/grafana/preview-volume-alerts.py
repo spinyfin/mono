@@ -39,7 +39,7 @@ if __name__ == "__main__":
     monitor = rules["nl-mac-volume-monitor-missing"]
     for name, up, timestamp, expected in (
         ("healthy", "vector(1)", "vector(time())", 0),
-        ("scrape failed", "vector(0)", "vector(time())", 1),
+        ("scrape failed", "vector(0)", "volume_preview_missing_metric", 1),
         ("probe loop frozen", "vector(1)", "vector(time()-70)", 1),
         ("freshness metric missing", "vector(1)", "volume_preview_missing_metric", 1),
     ):
