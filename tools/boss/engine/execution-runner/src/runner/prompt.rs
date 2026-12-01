@@ -18,6 +18,8 @@ use super::work_item::{project_details, work_item_details, work_item_name, work_
 mod block_boundary;
 #[path = "prompt/ci_monitoring.rs"]
 mod ci_monitoring;
+#[path = "prompt/conflict_ground_truth.rs"]
+mod conflict_ground_truth;
 #[path = "prompt/design.rs"]
 mod design;
 #[path = "prompt/repo_gate.rs"]
@@ -28,6 +30,7 @@ mod revision_rebase;
 mod tool_use;
 use block_boundary::block_boundary_fragment;
 use ci_monitoring::ci_monitoring_directive;
+use conflict_ground_truth::{compose_conflict_ground_truth_fragment, conflict_origin};
 use design::{compose_design_directive, compose_design_postmortem_directive};
 pub(super) use revision_rebase::revision_conflict_notice;
 use tool_use::{with_batched_search_directive, worker_wait_protocol_directive};
@@ -2218,11 +2221,7 @@ fn compose_conflict_resolution_fragment(attempt: &ConflictResolution, bazel_work
         ));
     }
     out.push_str(&format!("**Attempt id**: `{}`\n\n", attempt.id));
-    out.push_str(
-        "This PR was in code review when `main` moved under it. The PR's diff against\n\
-         the current `main` does not apply cleanly. Your task in step 3 above is to\n\
-         resolve the conflicts — **you are not adding new work to this PR.**\n\n",
-    );
+    out.push_str(&conflict_origin(attempt));
     out.push_str(&compose_conflict_ground_truth_fragment(attempt));
     let lockfile_tools = match bazel_workspace {
         Some(true) => {
@@ -2394,78 +2393,6 @@ fn compose_conflict_resolution_fragment(attempt: &ConflictResolution, bazel_work
          ```\n\n",
     );
     out
-}
-
-/// The two commands a conflict-resolution worker must run, in order,
-/// before it is allowed to form any opinion about whether the conflict
-/// still exists — plus the `jj` divergence hazard that makes local
-/// reasoning unsound in a shared cube object store.
-///
-/// Exists because a worker gave up 26 seconds into its run, asserting
-/// "this conflict was already resolved and pushed in a prior attempt",
-/// having run neither of these commands (incident 2026-07-23,
-/// spinyfin/mono#2070). GitHub reported `mergeable: CONFLICTING` /
-/// `mergeStateStatus: DIRTY` the whole time. Divergent `jj` change ids
-/// made two diagnostic revsets resolve to two *different* commits — one
-/// conflict-free but stacked on stale `main`, one on current `main` but
-/// conflicted — and the worker ANDed the two answers into a conclusion no
-/// single commit supported. `jj` flagged the hazard with a `??` suffix
-/// from its first line of output; nothing in the prompt this function
-/// composes told the worker what that meant.
-///
-/// The engine enforces this independently at the Stop boundary
-/// ([`crate::conflict_stop_gate`]) — this fragment is the cooperative
-/// half, not the guarantee.
-fn compose_conflict_ground_truth_fragment(attempt: &ConflictResolution) -> String {
-    let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
-    format!(
-        "### Ground truth: run these FIRST, in this order (HARD GATE)\n\n\
-         After inspecting the preserved work, before forming any opinion about whether this \
-         conflict still exists:\n\n\
-         **1. Ask GitHub — it is the only authority on whether this PR conflicts:**\n\n\
-         ```\n\
-         gh pr view {pr_url} --json mergeable,mergeStateStatus,headRefOid\n\
-         ```\n\n\
-         `mergeable: CONFLICTING` means the conflict is real and unresolved, no matter what \
-         your local `jj` state suggests. `mergeable: UNKNOWN` means GitHub is still \
-         recomputing — it is **not** a clean bill of health; re-run the query after the \
-         rebase below. Only `mergeable: MERGEABLE` supports a claim that the conflict is \
-         already resolved.\n\n\
-         **2. Rebase — this is step 3 of these instructions and it is not optional:**\n\n\
-         ```\n\
-         {cube} workspace local-rebase --pr {pr_number}\n\
-         ```\n\n\
-         Inspect every rebased commit for conflicts and quote the rebase result in your final response. Do not push until the build gate passes.\n\n\
-         **3. You may NOT conclude \"already resolved\" from local `jj` state alone.** \
-         `conflicts=false` on some revset, \"the branch is a descendant of `main@origin`\", \
-         and `jj git fetch` reporting \"Nothing changed\" are **not** evidence the conflict \
-         is gone — a branch can satisfy all three while GitHub still reports `CONFLICTING`. \
-         If you believe there is nothing to do, you must show the `gh pr view` output saying \
-         `MERGEABLE` and a conflict-free rebased branch. Without \
-         both, keep working.\n\n\
-         **4. Divergent change ids make local revsets lie.** Cube workspaces share one `jj` \
-         object store, so the same change id can name several commits. If any `jj` output \
-         marks a change id as divergent (a `??` suffix such as `qtltpmoy??` before jj 0.37; \
-         a `/0` or `/1` suffix such as `qtltpmoy/1` and the label `(divergent)` from 0.37), \
-         or `jj bookmark list` reports the \
-         branch \"ahead by N commits, behind by M commits\" against `@git`, that change is \
-         **DIVERGENT**: change-id revsets resolve to an arbitrary copy, so every \
-         `conflicts=` and `descendants()` answer you get is unsound, and two revsets in the \
-         same session can silently answer about two different commits. Re-run every check \
-         using **full commit ids**, never change ids; `jj edit <change-id>` will also \
-         hard-fail with \"resolved to more than one revision\" (\"is divergent\" on newer jj). \
-         Do not `jj abandon` a commit \
-         you did not create in this run — every `mono-agent-*` workspace shares one `jj` \
-         object store, so a duplicate you did not make may be another worker's live \
-         in-progress commit.\n\n\
-         **5. A non-zero exit from any `jj` or `gh` command in this section invalidates \
-         whatever conclusion you were gathering.** Do not fall back to reasoning from stale \
-         output, a partial result, or local state alone — re-run the command (after fixing \
-         the underlying cause, if the failure is not transient) and only draw a conclusion \
-         from a command that actually exited 0.\n\n",
-        pr_url = attempt.pr_url,
-        pr_number = attempt.pr_number,
-    )
 }
 
 /// Signal-specific fragment appended to `compose_revision_directive` when the

@@ -232,6 +232,9 @@ struct StubEvictionEvidenceAnswers {
     /// live-read path (the `VsBaseConflict` and `SiblingInQueue` bot-comment
     /// classes never consult it for their own routing decision).
     live_mergeability_reply: Option<ConflictClearance>,
+    /// Returned from `pr_snapshot`. `None` by default — GitHub unreadable.
+    /// Behind a lock so a test can let GitHub recover between passes.
+    pr_snapshot: Mutex<Option<PrLifecycleProbe>>,
 }
 
 #[derive(Default)]
@@ -245,6 +248,8 @@ struct StubEvictionEvidenceCalls {
     /// consulted GitHub live (not a cache) and that the mint-time recheck
     /// fired a second, independent call.
     live_mergeability_calls: Mutex<Vec<String>>,
+    /// Calls to `pr_snapshot`.
+    pr_snapshot_calls: Mutex<usize>,
 }
 
 impl StubEvictionEvidence {
@@ -305,6 +310,11 @@ impl TrunkEvictionEvidence for StubEvictionEvidence {
             .live_mergeability_reply
             .clone()
             .unwrap_or(ConflictClearance::Cleared)
+    }
+
+    async fn pr_snapshot(&self, _pr_url: &str) -> Option<PrLifecycleProbe> {
+        *self.calls.pr_snapshot_calls.lock().unwrap() += 1;
+        self.answers.pr_snapshot.lock().unwrap().clone()
     }
 }
 
@@ -450,6 +460,8 @@ fn attention_kinds(db: &WorkDb, task_id: &str) -> Vec<String> {
         .map(|item| item.kind)
         .collect()
 }
+
+mod conflict_handoff;
 
 // ── Cadence / scheduling ──────────────────────────────────────────────────
 
@@ -1220,13 +1232,12 @@ async fn a_vs_base_conflict_comment_routes_to_the_conflict_lane_regardless_of_ca
 
 /// Trunk's other decisive phrasing: the comment names a colliding sibling
 /// PR in the same batch, not a conflict against the target branch. This
-/// PR's own head is fine, so it routes to the CI ledger (which mints the
-/// "Investigate merge-queue rejection" revision) on the comment's own
-/// authority — the classifier must not consult mergeability for this either.
-/// The mint-time recheck (a separate, later defense) does still fire once,
-/// immediately before dispatch.
+/// A sibling-in-queue comment ("conflicted with #N") is still a merge
+/// conflict — against a change queued just ahead — so it routes to the
+/// conflict lane without consulting mergeability and without consuming CI
+/// budget.
 #[tokio::test]
-async fn a_sibling_in_queue_comment_mints_a_queue_rejection_revision() {
+async fn a_sibling_in_queue_comment_routes_to_the_conflict_lane_without_ci_budget() {
     let (_tmp, db) = crate::test_support::open_db();
     let (_, task_id) = seed_intent(&db, "evicted-sibling-in-queue", 1572);
     let evidence = Arc::new(StubEvictionEvidence::with_bot_comment(
@@ -1238,16 +1249,23 @@ async fn a_sibling_in_queue_comment_mints_a_queue_rejection_revision() {
     let outcome = run_eviction(&db, 1572, entry, Arc::clone(&evidence)).await;
 
     assert_eq!(
-        outcome.evictions_detected, 1,
-        "sibling-in-queue rejection mints a revision"
+        outcome.merge_side_evictions, 1,
+        "sibling-in-queue conflict routes to the conflict lane"
     );
-    assert_eq!(outcome.merge_side_evictions, 0);
-    assert_eq!(ci_ledger_state(&db, &task_id), (1, 1));
-    assert_eq!(revision_count(&db, &task_id), 1);
+    assert_eq!(outcome.evictions_detected, 0, "must not be treated as a CI failure");
+    assert_eq!(ci_ledger_state(&db, &task_id), (0, 0), "must spend no CI budget");
     assert_eq!(
         evidence.live_mergeability_call_count(),
-        1,
-        "classification never consulted mergeability, but the mint-time recheck does, once",
+        0,
+        "Trunk's prose is authoritative; classification does not consult mergeability",
+    );
+    let intent = db
+        .get_active_trunk_merge_intent(&task_id)
+        .unwrap()
+        .expect("intent stays active for resubmit");
+    assert_eq!(
+        intent.last_trunk_state.as_deref(),
+        Some(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT),
     );
 }
 
@@ -1610,7 +1628,9 @@ fn the_trunk_bot_sibling_in_queue_phrase_is_recognised() {
             "❌ This pull request could not start testing because it conflicted with #1572. To resolve, \
              wait for #1572 to merge, or rebase or stack on top of #1572 and resubmit."
         ),
-        Some(BotCommentClass::SiblingInQueue),
+        Some(BotCommentClass::SiblingInQueue {
+            colliding_pr: Some(1572),
+        }),
     );
 }
 

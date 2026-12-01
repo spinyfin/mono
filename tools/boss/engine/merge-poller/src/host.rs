@@ -60,9 +60,50 @@ pub struct ConflictCleared<'a> {
     pub raw_merge_state_status: &'a str,
 }
 
+/// What the conflict lane did with a PR the merge queue evicted for a merge
+/// conflict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueConflictHandoff {
+    /// A merge-conflict revision was created for the eviction.
+    RevisionSpawned,
+    /// A conflict remediation is already live on the PR (a revision still
+    /// being worked, or a mechanical rebase in flight): nothing was added.
+    AlreadyInFlight,
+    /// A durable policy refusal prevented starting remediation (maintenance
+    /// turned off, churn guard tripped, or the PR is no longer open).
+    /// `reason` says why in plain words, fit to show the repo owner.
+    NotStarted { reason: String },
+    /// A transient error prevented starting remediation (DB read/write error,
+    /// or a transient probe/spawn failure). The caller must not mark the
+    /// eviction handled; it should retry on the next sweep.
+    RetryableFailure { reason: String },
+}
+
 /// Conflict detection and retirement, owned by the engine's conflict watch.
 #[async_trait]
 pub trait ConflictHandling: Send + Sync {
+    /// The merge queue evicted this PR for a merge conflict. The evidence is
+    /// the queue's own, so the host must not consult `probe`'s mergeability:
+    /// GitHub reads the head as `MERGEABLE` whenever the conflict is with the
+    /// queue's merge base rather than the target branch as GitHub last saw
+    /// it. `colliding_pr` names the queued sibling PR when Trunk's eviction
+    /// comment identified one. Ensures exactly one live conflict remediation
+    /// exists for the PR and reports what it did. The default starts nothing —
+    /// a host with no conflict lane.
+    async fn on_queue_conflict_eviction(
+        &self,
+        _work_db: &WorkDb,
+        _publisher: &dyn ExecutionPublisher,
+        _pr_checker: &dyn PrStateChecker,
+        _candidate: &PendingMergeCheck,
+        _probe: &PrLifecycleProbe,
+        _colliding_pr: Option<u64>,
+    ) -> QueueConflictHandoff {
+        QueueConflictHandoff::NotStarted {
+            reason: "this engine has no conflict remediation wired to the merge queue".to_owned(),
+        }
+    }
+
     /// A PR the sweep just probed is `CONFLICTING`. Records the attempt, publishes,
     /// and hands remediation to the host's remediator. Returns whether a conflict
     /// was flagged this call.

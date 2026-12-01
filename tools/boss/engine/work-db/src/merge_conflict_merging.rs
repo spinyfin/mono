@@ -19,7 +19,9 @@ pub fn human_reason(reason: &str) -> String {
         return reason.to_owned();
     }
     match code {
-        "revision_create_failed" => "couldn't start a revision to fix the conflict",
+        crate::REVISION_CREATE_FAILED_REASON | crate::REVISION_CREATE_TRANSIENT_REASON => {
+            "couldn't start a revision to fix the conflict"
+        }
         "manual_abandon" => "conflict resolution was stopped manually",
         SUPERSEDED_STALE_HEAD => "the branch changed during conflict resolution",
         "lockfile_regeneration_failed" => "couldn't regenerate the lockfile",

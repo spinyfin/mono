@@ -296,6 +296,35 @@ impl WorkerCompletionHandler {
         if let Some(ref attempt) = conflict_attempt
             && open_status.mergeability == OpenPrMergeability::Clean
         {
+            // For a merge-queue-evicted conflict, GitHub already reported the
+            // PR MERGEABLE at trigger time, so a bare Stop with an unmoved
+            // head does not prove the conflict was reconciled — retiring here
+            // would immediately requeue the exact head the queue rejected.
+            let queue_eviction_head_unmoved = attempt.event_source
+                == crate::work::CONFLICT_EVENT_SOURCE_TRUNK_QUEUE_EVICTION
+                && attempt
+                    .head_sha_before
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|h| !h.is_empty())
+                    .is_some_and(|before| {
+                        probe
+                            .head_ref_oid
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|h| !h.is_empty())
+                            .is_none_or(|after| after == before)
+                    });
+            if queue_eviction_head_unmoved {
+                tracing::info!(
+                    execution_id,
+                    attempt_id = %attempt.id,
+                    bound_pr_url,
+                    "stop event: queue-evicted conflict head has not moved from trigger SHA; \
+                     not retiring on MERGEABLE alone",
+                );
+                return Self::blocking_signal_not_retired(None);
+            }
             tracing::info!(
                 execution_id,
                 attempt_id = %attempt.id,
@@ -367,6 +396,28 @@ impl WorkerCompletionHandler {
                         "signal-cleared: failed to clear blocked: merge_conflict"
                     );
                 }
+            }
+            // The attempt is terminal from here, so the merge poller's next
+            // clean probe finds nothing left to retire and never reaches its
+            // own queue hand-back. A PR whose queue slot the conflict lane
+            // was holding has to be released for resubmission now, or it
+            // stays out of the merge queue with the conflict already gone.
+            match self.work_db.mark_active_trunk_intent_awaiting_resubmit(
+                &parent_chore_id,
+                &[crate::work::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT],
+            ) {
+                Ok(true) => tracing::info!(
+                    execution_id,
+                    work_item_id = %parent_chore_id,
+                    bound_pr_url,
+                    "signal-cleared: released the PR's merge-queue slot for resubmission",
+                ),
+                Ok(false) => {}
+                Err(err) => tracing::warn!(
+                    work_item_id = %parent_chore_id,
+                    ?err,
+                    "signal-cleared: failed to release the PR's merge-queue slot for resubmission"
+                ),
             }
             let outcome = self
                 .finalize_pr_transition(

@@ -14,7 +14,8 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use boss_engine_merge_poller::{
-    ConflictCleared, ConflictHandling, ConflictResponse, LoopPasses, PopulationRequest, PopulationRequests, SweepPasses,
+    ConflictCleared, ConflictHandling, ConflictResponse, LoopPasses, PopulationRequest, PopulationRequests,
+    QueueConflictHandoff, SweepPasses,
 };
 use boss_execution_contracts::{CubeClient, ExecutionPublisher};
 use boss_feature_flags::{ConflictDeferralArm, FeatureFlagsStore};
@@ -123,6 +124,18 @@ impl ConflictHandling for CoreSweepHost {
         });
         conflict_watch::on_conflict_detected_with(work_db, publisher, mode, pr_checker, candidate, probe, deferral)
             .await
+    }
+
+    async fn on_queue_conflict_eviction(
+        &self,
+        work_db: &WorkDb,
+        publisher: &dyn ExecutionPublisher,
+        pr_checker: &dyn PrStateChecker,
+        candidate: &PendingMergeCheck,
+        probe: &PrLifecycleProbe,
+        colliding_pr: Option<u64>,
+    ) -> QueueConflictHandoff {
+        conflict_watch::on_queue_conflict_eviction(work_db, publisher, pr_checker, candidate, probe, colliding_pr).await
     }
 
     async fn on_conflict_resolved(

@@ -357,3 +357,232 @@ async fn merged_branch_pr_with_stale_task_binding_releases_execution() {
     );
     assert!(!cube.release_calls.lock().await.is_empty());
 }
+
+/// A conflict revision that stops without pushing while GitHub calls the PR
+/// mergeable retires its attempt here, before the merge poller looks. The
+/// poller then has no attempt left to retire and never reaches its own queue
+/// hand-back, so the slot the conflict lane was holding must be released on
+/// this path — otherwise the PR stays out of the merge queue for good. This
+/// is the ordinary ending for a conflict the queue reported: GitHub reads
+/// that head as mergeable throughout.
+#[tokio::test]
+async fn a_conflict_revision_retired_on_stop_releases_the_queue_slot_for_resubmission() {
+    use crate::work::{
+        TRUNK_INTENT_AWAITING_RESUBMIT, TRUNK_INTENT_SUPERSEDED_BY_CONFLICT, TrunkMergeIntentInsertInput,
+    };
+
+    let workspace = tempdir().unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/2082";
+    let (_dir, db, _, parent, _, execution_id, attempt) = conflict_revision_fixture(workspace.path(), pr, "head");
+    db.insert_trunk_merge_intent(
+        TrunkMergeIntentInsertInput::builder()
+            .work_item_id(parent.as_str())
+            .pr_url(pr)
+            .pr_number(2082)
+            .repo("spinyfin/mono")
+            .target_branch("main")
+            .initial_trunk_state(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
+            .build(),
+    )
+    .unwrap()
+    .expect("the parent has no other queue intent");
+    let verifier = StubBranchVerifier::ok("boss/exec_parent");
+    verifier.set_head_oid(Ok("head".into())).await;
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_branch_verifier(verifier)
+        .with_merge_probe(Arc::new(FixedMergeabilityProbe {
+            mergeability: OpenPrMergeability::Clean,
+        }));
+
+    let outcome = handler.on_stop(&execution_id).await;
+
+    assert!(
+        matches!(outcome, StopOutcome::SignalAlreadyCleared { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        db.get_conflict_resolution(&attempt).unwrap().unwrap().status,
+        "succeeded"
+    );
+    assert_eq!(
+        db.get_active_trunk_merge_intent(&parent)
+            .unwrap()
+            .expect("the intent stays active so the poller resubmits it")
+            .last_trunk_state
+            .as_deref(),
+        Some(TRUNK_INTENT_AWAITING_RESUBMIT),
+    );
+}
+
+struct ShaMergeabilityProbe {
+    mergeability: OpenPrMergeability,
+    head_ref_oid: String,
+    base_ref_oid: String,
+}
+
+#[async_trait]
+impl MergeProbe for ShaMergeabilityProbe {
+    async fn probe(&self, url: &str) -> anyhow::Result<PrLifecycleProbe> {
+        let status = match self.mergeability {
+            OpenPrMergeability::Clean => boss_observation_contracts::OpenPrStatus::clean(),
+            OpenPrMergeability::Conflict => boss_observation_contracts::OpenPrStatus::conflict_only(),
+            OpenPrMergeability::Unknown => boss_observation_contracts::OpenPrStatus {
+                mergeability: OpenPrMergeability::Unknown,
+                ..boss_observation_contracts::OpenPrStatus::clean()
+            },
+        };
+        Ok(PrLifecycleProbe::builder()
+            .url(url.to_owned())
+            .state(PrLifecycleState::Open(status))
+            .head_ref_oid(self.head_ref_oid.clone())
+            .base_ref_oid(self.base_ref_oid.clone())
+            .labels(Vec::new())
+            .review(boss_observation_contracts::PrReviewState::Unknown)
+            .build())
+    }
+}
+
+fn mark_attempt_queue_eviction(db: &WorkDb, attempt_id: &str) {
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE conflict_resolutions SET event_source = ?2 WHERE id = ?1",
+        rusqlite::params![attempt_id, crate::work::CONFLICT_EVENT_SOURCE_TRUNK_QUEUE_EVICTION],
+    )
+    .unwrap();
+}
+
+/// For a `trunk_queue_eviction` attempt, GitHub already reported MERGEABLE
+/// before the worker started. Stopping without moving the PR head must NOT
+/// retire the attempt or release the queue slot to `awaiting_resubmit`.
+#[tokio::test]
+async fn queue_eviction_conflict_bare_stop_without_head_move_does_not_retire_or_requeue() {
+    use crate::work::{TRUNK_INTENT_SUPERSEDED_BY_CONFLICT, TrunkMergeIntentInsertInput};
+
+    let workspace = tempdir().unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/2091";
+    let (_dir, db, _, parent, _, execution_id, attempt) =
+        conflict_revision_fixture(workspace.path(), pr, "head-before");
+    mark_attempt_queue_eviction(&db, &attempt);
+    db.insert_trunk_merge_intent(
+        TrunkMergeIntentInsertInput::builder()
+            .work_item_id(parent.as_str())
+            .pr_url(pr)
+            .pr_number(2091)
+            .repo("spinyfin/mono")
+            .target_branch("main")
+            .initial_trunk_state(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
+            .build(),
+    )
+    .unwrap()
+    .expect("parent has no other queue intent");
+    let verifier = StubBranchVerifier::ok("boss/exec_parent");
+    verifier.set_head_oid(Ok("head-before".into())).await;
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_branch_verifier(verifier)
+        .with_merge_probe(Arc::new(ShaMergeabilityProbe {
+            mergeability: OpenPrMergeability::Clean,
+            head_ref_oid: "head-before".into(),
+            base_ref_oid: "base_sha_1".into(),
+        }));
+
+    let outcome = handler.on_stop(&execution_id).await;
+
+    assert!(
+        !matches!(outcome, StopOutcome::SignalAlreadyCleared { .. }),
+        "an unmoved head on a queue-evicted conflict must not retire on MERGEABLE alone: {outcome:?}",
+    );
+    assert_eq!(db.get_conflict_resolution(&attempt).unwrap().unwrap().status, "pending",);
+    assert_eq!(
+        db.get_active_trunk_merge_intent(&parent)
+            .unwrap()
+            .unwrap()
+            .last_trunk_state
+            .as_deref(),
+        Some(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT),
+    );
+}
+
+/// For a `trunk_queue_eviction` attempt, `conflict_delivery_decision` requires
+/// the PR head to have moved from `head_sha_before` on delivery: an unchanged
+/// head fails the gate even when GitHub reports MERGEABLE, and a moved head
+/// passes.
+#[tokio::test]
+async fn queue_eviction_conflict_delivery_gate_requires_head_movement() {
+    let workspace = tempdir().unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/2092";
+    let (_dir, db, _, _, _, execution_id, attempt) = conflict_revision_fixture(workspace.path(), pr, "head-before");
+    mark_attempt_queue_eviction(&db, &attempt);
+    let execution = db.get_execution(&execution_id).unwrap();
+
+    let handler_moved = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_merge_probe(Arc::new(ShaMergeabilityProbe {
+            mergeability: OpenPrMergeability::Clean,
+            head_ref_oid: "head-rebased".into(),
+            base_ref_oid: "base_sha_2".into(),
+        }));
+    assert!(matches!(
+        handler_moved.conflict_delivery_decision(&execution, Some(pr)).await,
+        ConflictDeliveryDecision::Proceed {
+            verified_head: Some(ref head),
+        } if head == "head-rebased"
+    ));
+
+    let handler_unmoved = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_merge_probe(Arc::new(ShaMergeabilityProbe {
+            mergeability: OpenPrMergeability::Clean,
+            head_ref_oid: "head-before".into(),
+            base_ref_oid: "base_sha_1".into(),
+        }));
+    let outcome = handler_unmoved.conflict_delivery_decision(&execution, Some(pr)).await;
+    assert!(
+        matches!(
+            outcome,
+            ConflictDeliveryDecision::Failed(StopOutcome::RunDoneDeclaredWithoutDelivery { ref detail })
+                if detail.contains("head-before")
+        ),
+        "unmoved head on queue-evicted delivery must fail: {outcome:?}",
+    );
+}
+
+/// On an explicit `no-changes-needed` for a `trunk_queue_eviction` attempt,
+/// an unchanged head is rejected if the base branch has advanced (the branch
+/// cannot already contain the latest base), and allowed if the base has not
+/// moved (colliding sibling is still queued).
+#[tokio::test]
+async fn queue_eviction_conflict_no_op_rejects_advanced_base_and_allows_unchanged_base() {
+    for (base_now, expect_pass) in [("base_sha_2", false), ("base_sha_1", true)] {
+        let workspace = tempdir().unwrap();
+        let pr = "https://github.com/spinyfin/mono/pull/2093";
+        let (_dir, db, _, _, _, execution_id, attempt) = conflict_revision_fixture(workspace.path(), pr, "head-before");
+        mark_attempt_queue_eviction(&db, &attempt);
+        declare_no_changes_needed(&db, &execution_id);
+        let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+            .handler
+            .with_merge_probe(Arc::new(ShaMergeabilityProbe {
+                mergeability: OpenPrMergeability::Clean,
+                head_ref_oid: "head-before".into(),
+                base_ref_oid: base_now.into(),
+            }));
+        let execution = db.get_execution(&execution_id).unwrap();
+        let outcome = handler
+            .finalize_no_op_completion(&execution, Some(ContributionEvidence::ProvenAbsent), None)
+            .await;
+        if expect_pass {
+            assert_eq!(
+                db.get_execution(&execution_id).unwrap().status,
+                ExecutionStatus::Completed,
+                "unchanged base should allow no-op: {outcome:?}",
+            );
+        } else {
+            assert!(
+                matches!(outcome, StopOutcome::RunDoneDeclaredWithoutDelivery { ref detail } if detail.contains("base branch has since advanced")),
+                "advanced base must reject no-op: {outcome:?}",
+            );
+            assert_eq!(db.get_execution(&execution_id).unwrap().status, ExecutionStatus::Failed);
+        }
+    }
+}
