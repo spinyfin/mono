@@ -178,6 +178,7 @@ groups:
                 max by (instance) (
                   label_replace(up{job="fseventsd"} == bool 0, "check", "scrape", "", "")
                   or label_replace(fseventsd_up == bool 0, "check", "process", "", "")
+                  or label_replace(fseventsd_monitor_footprint_up == bool 0, "check", "footprint", "", "")
                   or label_replace((time() - fseventsd_monitor_last_sample_timestamp_seconds) > bool 300, "check", "sample", "", "")
                 )
               instant: true

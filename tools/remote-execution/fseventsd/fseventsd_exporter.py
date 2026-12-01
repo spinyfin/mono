@@ -402,6 +402,10 @@ class PrefixCounter:
         self.total += len(paths)
         self._window_total += len(paths)
 
+    def _is_lasting_parent(self, children, parent):
+        """False for a high-fan-out parent, and for one the table could not track."""
+        return parent in children and len(children[parent]) <= self.FANOUT
+
     def evaluate(self):
         """Close the window; return the prefixes newly exported."""
         candidates, total = self._candidates, self._window_total
@@ -421,7 +425,7 @@ class PrefixCounter:
         threshold = max(self.min_events, self.share * total)
         heavy = {p: n for p, n in candidates.items()
                  if n >= threshold and not self.UUID.search(p)
-                 and len(children.get(p.rpartition(b"/")[0], ())) <= self.FANOUT}
+                 and self._is_lasting_parent(children, p.rpartition(b"/")[0])}
         # What a prefix's lasting children carry. A child seen for the first
         # time does not count: it may be gone by the next window.
         covered = {}
@@ -659,6 +663,10 @@ class Monitor:
         out = Exposition()
         out.add("fseventsd_up", "gauge", "1 if an fseventsd process was found at the last sample.",
                 int(process is not None))
+        out.add("fseventsd_monitor_footprint_up", "gauge",
+                "1 if the last sample read fseventsd's memory footprint; 0 if top failed or "
+                "printed nothing parseable, though fseventsd is running.",
+                int(bool(process) and "phys_footprint_bytes" in process))
         for key, kind, help_text in PROCESS_METRICS:
             if process and key in process:
                 out.add(f"fseventsd_{key}", kind, help_text, process[key])

@@ -35,15 +35,17 @@ OVERFLOW_CASES = (
     ("one message, as increase() extrapolates it at a window's edge", 0.97, 1),
 )
 OVERFLOW_SERIES = 'increase(fseventsd_log_events_total{event="event_table_too_large"}[1h])'
-# (name, up, fseventsd_up, last sample timestamp, 1 if Alerting)
+# (name, up, fseventsd_up, footprint collected, last sample timestamp, 1 if Alerting)
 MONITOR_CASES = (
-    ("healthy", "vector(1)", "vector(1)", "vector(time())", 0),
-    ("scrape failed", "vector(0)", "vector(1)", "vector(time())", 1),
-    ("exporter up but no fseventsd process", "vector(1)", "vector(0)", "vector(time())", 1),
-    ("sample 301 s old", "vector(1)", "vector(1)", "vector(time() - 301)", 1),
-    ("sample 240 s old", "vector(1)", "vector(1)", "vector(time() - 240)", 0),
+    ("healthy", "vector(1)", "vector(1)", "vector(1)", "vector(time())", 0),
+    ("scrape failed", "vector(0)", "vector(1)", "vector(1)", "vector(time())", 1),
+    ("exporter up but no fseventsd process", "vector(1)", "vector(0)", "vector(0)", "vector(time())", 1),
+    ("exporter scrapeable and sampling, but top gave no footprint",
+     "vector(1)", "vector(1)", "vector(0)", "vector(time())", 1),
+    ("sample 301 s old", "vector(1)", "vector(1)", "vector(1)", "vector(time() - 301)", 1),
+    ("sample 240 s old", "vector(1)", "vector(1)", "vector(1)", "vector(time() - 240)", 0),
     ("scrape failed, so the exporter's series are absent",
-     "vector(0)", "fseventsd_preview_absent", "fseventsd_preview_absent", 1),
+     "vector(0)", "fseventsd_preview_absent", "fseventsd_preview_absent", "fseventsd_preview_absent", 1),
 )
 
 
@@ -66,10 +68,11 @@ def cases(rules):
         yield overflow, name, synthetic(overflow["data"][0]["model"]["expr"], {
             OVERFLOW_SERIES: f"vector({increase})"}), expected
     monitor = rules["mac-fseventsd-monitor-missing"]
-    for name, up, process, sampled, expected in MONITOR_CASES:
+    for name, up, process, footprint, sampled, expected in MONITOR_CASES:
         yield monitor, name, synthetic(monitor["data"][0]["model"]["expr"], {
             'up{job="fseventsd"}': up,
             "fseventsd_up": process,
+            "fseventsd_monitor_footprint_up": footprint,
             "fseventsd_monitor_last_sample_timestamp_seconds": sampled}), expected
 
 

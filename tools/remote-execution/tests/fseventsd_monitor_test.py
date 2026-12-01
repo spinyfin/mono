@@ -206,6 +206,13 @@ class ParsingTest(unittest.TestCase):
         self.assertIsNone(exporter.sample_process(lambda argv: ""))
         self.assertEqual(exporter.sample_process(
             lambda argv: "103\n" if argv[0].endswith("pgrep") else ""), {"pid": 103})
+        # pgrep and ps work but top fails or prints garbage: the process is
+        # known, the footprint is not.
+        for top in ("", "not top output\n"):
+            figures = exporter.sample_process(lambda argv: {
+                "pgrep": "103\n", "ps": PS_OUTPUT, "top": top}[os.path.basename(argv[0])])
+            self.assertEqual(figures["pid"], 103)
+            self.assertNotIn("phys_footprint_bytes", figures)
 
 
 def feed(counter, events):
@@ -399,6 +406,17 @@ class PrefixCounterTest(unittest.TestCase):
             self.window(counter, {b"/Users/ci/" + b"x" * 300 + b"/src": 500})
         self.assertTrue(all(len(label) <= counter.MAX_LABEL_BYTES for label in counter.counts))
 
+    def test_a_full_parent_table_does_not_make_a_fanout_directory_lasting(self):
+        counter = self.counter()
+        counter.MAX_PARENTS = 5
+        for index in range(counter.MAX_PARENTS):
+            counter._children[b"/Users/filler/dir-%d" % index] = set()
+        for window in range(4):
+            self.window(counter, {b"/Users/ci/churn/job-%d-%d/exec" % (window, slot): 300
+                                  for slot in range(counter.FANOUT + 10)})
+        self.assertEqual(len(counter._children), counter.MAX_PARENTS)
+        self.assertEqual([label for label in counter.counts if b"/churn/" in label], [])
+
     def test_working_tables_are_bounded(self):
         counter = self.counter()
         counter.MAX_CANDIDATES, counter.MAX_CACHE, counter.MAX_PARENTS = 50, 50, 10
@@ -436,6 +454,7 @@ class MonitorTest(unittest.TestCase):
         watched.on_batch([b"/private/tmp/x/f"] * 3, [self.CREATED_FILE] * 3, 7)
         got = samples(watched.metrics())
         self.assertEqual(got["fseventsd_up"], 1)
+        self.assertEqual(got["fseventsd_monitor_footprint_up"], 1)
         self.assertEqual(got["fseventsd_pid"], 103)
         self.assertEqual(got["fseventsd_phys_footprint_bytes"], 27 << 20)
         self.assertEqual(got["fseventsd_compressed_bytes"], 22 << 20)
@@ -451,11 +470,21 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(got['fseventsd_monitor_stream_drops_total{reason="user_dropped"}'], 0)
         self.assertEqual(got["fseventsd_monitor_prefixes"], 3)
 
+    def test_a_running_fseventsd_without_a_footprint_is_reported(self):
+        figures = dict(exporter.parse_ps(PS_OUTPUT), pid=103)
+        watched = monitor(sample=lambda: figures)
+        watched.tick()
+        got = samples(watched.metrics())
+        self.assertEqual(got["fseventsd_up"], 1)
+        self.assertEqual(got["fseventsd_monitor_footprint_up"], 0)
+        self.assertNotIn("fseventsd_phys_footprint_bytes", got)
+
     def test_a_missing_fseventsd_reports_down_without_stale_figures(self):
         watched = monitor(sample=lambda: None)
         watched.tick()
         got = samples(watched.metrics())
         self.assertEqual(got["fseventsd_up"], 0)
+        self.assertEqual(got["fseventsd_monitor_footprint_up"], 0)
         self.assertNotIn("fseventsd_phys_footprint_bytes", got)
         self.assertNotIn("fseventsd_start_time_seconds", got)
 
@@ -857,6 +886,7 @@ class GrafanaTest(unittest.TestCase):
         self.assertEqual(outcomes["one overflow message"], 1)
         self.assertEqual(outcomes["healthy"], 0)
         self.assertEqual(outcomes["scrape failed"], 1)
+        self.assertEqual(outcomes["exporter scrapeable and sampling, but top gave no footprint"], 1)
         self.assertEqual(preview.synthetic("fseventsd_up == bool 0", {"fseventsd_up": "vector(0)"}),
                          "vector(0) == bool 0")
 
