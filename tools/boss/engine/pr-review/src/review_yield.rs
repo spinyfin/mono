@@ -126,6 +126,24 @@ pub struct YieldBatch {
     #[builder(default)]
     pub members: Vec<YieldMember>,
     pub verdict: Option<YieldVerdict>,
+    /// A one-member pre-merge batch: its sole Claude reviewer submits the
+    /// verdict directly, with no supervisor.
+    #[builder(default)]
+    pub single_reviewer: bool,
+}
+
+impl YieldBatch {
+    /// Whether `role`'s accepted submission in this batch is the batch's
+    /// verdict (as opposed to a leaf report): the supervisor before merge, the
+    /// sole reviewer after, and the lone Claude reviewer of a single-reviewer
+    /// batch.
+    pub fn submits_verdict(&self, role: ReviewBatchMemberRole) -> bool {
+        match role {
+            ReviewBatchMemberRole::Supervisor | ReviewBatchMemberRole::PostMergeReviewer => true,
+            ReviewBatchMemberRole::ClaudeReviewer => self.single_reviewer,
+            ReviewBatchMemberRole::CodexReviewer | ReviewBatchMemberRole::GrokReviewer => false,
+        }
+    }
 }
 
 /// Build the report for `batches`, which the caller has already limited to
@@ -256,19 +274,13 @@ fn role_index(role: ReviewBatchMemberRole) -> usize {
 }
 
 /// The member whose output is the batch's decision: the supervisor before
-/// merge, the sole reviewer after. The latest attempt that reported.
+/// merge (or the lone reviewer of a single-reviewer batch), the sole reviewer
+/// after. The latest attempt that reported.
 fn deciding_member(batch: &YieldBatch) -> Option<&YieldMember> {
     batch
         .members
         .iter()
-        .rfind(|member| member.status == ReviewBatchMemberStatus::Reported && is_deciding(member.role))
-}
-
-fn is_deciding(role: ReviewBatchMemberRole) -> bool {
-    matches!(
-        role,
-        ReviewBatchMemberRole::Supervisor | ReviewBatchMemberRole::PostMergeReviewer
-    )
+        .rfind(|member| member.status == ReviewBatchMemberStatus::Reported && batch.submits_verdict(member.role))
 }
 
 /// The serde name of a category, the label reports group by. Pinned to the
