@@ -1,0 +1,35 @@
+# The mac-app-build step, uploaded by .buildkite/steps/mac-app-build-decide.sh
+# into a build that needs it (see "Deciding whether mac-app-build runs" in
+# README.md).
+#
+# It is the mac-app-build step of pipeline.yml without the `if` and under a
+# key of its own, and //.buildkite/steps/tests:mac_app_build_decision_test
+# fails if the two differ in anything else. The key has to differ: in a build
+# that uploads this file the step in pipeline.yml is excluded by its `if`, but
+# an excluded step still holds its key, and Buildkite rejects an upload that
+# reuses one ("The key ... has already been used by another step in this
+# build"). The commit-status context is the same, so the required check is.
+# Builds of the default branch, merge-queue branches, release branches and tags
+# use the step in pipeline.yml and never upload this file.
+
+steps:
+  - label: ":apple: mac-app-build"
+    key: "mac-app-build-branch"
+    command: ".buildkite/steps/mac-app-build.sh"
+    # Retry infrastructure interruptions once; build/test exits 1 and 2 stay failed.
+    retry:
+      automatic:
+        - exit_status: -1 # agent lost
+          limit: 1
+        - exit_status: 143 # job killed / SIGTERM
+          limit: 1
+        - signal_reason: agent_stop
+          limit: 1
+    timeout_in_minutes: 60
+    artifact_paths:
+      - "bazel-execlogs/**/*"
+    agents:
+      queue: "${BUILDKITE_MACOS_QUEUE:-macos-arm64}"
+    notify:
+      - github_commit_status:
+          context: "buildkite/mono/mac-app-build"

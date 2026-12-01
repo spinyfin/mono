@@ -8,7 +8,9 @@ The full design is at [`tools/boss/docs/designs/boss-ci-buildkite-pipeline-mirro
 
 ```
 .buildkite/
-  pipeline.yml                        # Main CI pipeline: bazel-build-test, mac-app-build, checks, boss-release
+  pipeline.yml                        # Main CI pipeline: bazel-build-test, mac-app-build, mac-app-build-decide, checks, boss-release
+  pipeline-mac-app-build.yml          # the mac-app-build step, uploaded by mac-app-build-decide into a build that needs it
+  pipeline-mac-app-build-skipped.yml  # the step uploaded instead when no macOS app/installer target is affected
   pipeline-integrity.yml              # mono-integrity: periodic full-repo build/test health check
   pipeline-checkleft-release.yml      # checkleft prebuilt-binary release: prepare step, fans out to builds
   pipeline-checkleft-release-builds.yml # checkleft-release build fragment, uploaded dynamically by prepare
@@ -18,6 +20,8 @@ The full design is at [`tools/boss/docs/designs/boss-ci-buildkite-pipeline-mirro
   steps/
     bazel-build-test.sh    # bazel build //... then bazel test //... (one agent, reuses build outputs)
     mac-app-build.sh       # macOS app build
+    mac-app-build-decide.sh    # decides, on any agent, whether a branch build runs mac-app-build, and uploads the step
+    mac_app_build_decision.py  # the rule mac-app-build-decide.sh acts on: changed files against Bazel's dependency graph
     checks.sh              # CHECKS.yaml runner (checkleft, no-generated-artifacts, etc.)
     boss-release.sh        # boss release (main only, macos-arm64)
     checkleft-release.sh   # checkleft prebuilt-binary release (prepare/linux/musl/darwin phases)
@@ -25,6 +29,7 @@ The full design is at [`tools/boss/docs/designs/boss-ci-buildkite-pipeline-mirro
     ci-env.sh              # shared env/toolchain setup sourced by other steps
     bazel-server-lock.sh   # stops a bazel server an earlier job left holding the command lock (sourced by ci-env.sh)
     bazel-step-flags.sh    # extra --config / -c flags tool-install shares with the step's main bazel command (sourced by ci-env.sh)
+    bazel-startup-flags.sh # the bazel startup options every CI bazel call uses (sourced by ci-env.sh and mac-app-build-decide.sh)
     fetch-boss-tags.sh     # fetches and prunes boss-v* tags from origin, with bounded retries (sourced by ci-env.sh)
     verify-boss-tag-cache.sh # opt-in sequential cache comparison on two macOS bazel-any agents
     remote-execution.sh    # decides whether a step's bazel actions execute on remote workers (sourced by ci-env.sh)
@@ -44,6 +49,14 @@ The full design is at [`tools/boss/docs/designs/boss-ci-buildkite-pipeline-mirro
 └──► checks                                          ┘
 ```
 
+That is the shape of a build of `main`, of a merge-queue branch, of a release branch and of a tag. In every other build `mac-app-build` is not there from the start; `mac-app-build-decide` runs in its place and uploads it, or a step that reports it as skipped (see "Deciding whether mac-app-build runs" below):
+
+```
+┬──► bazel-build-test
+├──► mac-app-build-decide ──► mac-app-build, or mac-app-build (skipped: ...)
+└──► checks
+```
+
 - `bazel-build-test`, `mac-app-build`, and `checks` all run in parallel with no barrier between them.
 - `bazel-build-test` runs `bazel build` then `bazel test` back to back on the same agent, so the test phase reuses the build phase's local bazel outputs instead of re-analyzing/rebuilding on a different `bazel-any` host.
 - `boss-release` (main branch only) explicitly `depends_on` all three so a release only happens once bazel, checks, and the mac app build have all gone green.
@@ -56,7 +69,7 @@ CI operators can set `BOSS_VERIFY_TAG_CACHE=1` when creating a build of a specif
 
 ### `ci-env.sh`
 
-Sourced by other steps to set up the shared bazel wrapper and CI config rather than run standalone. Sets `CI_BAZEL_STARTUP_FLAGS` (which carries `--max_idle_secs=1800` for every pipeline and OS, CI only, so idle Bazel servers release memory after 30 minutes; local builds get 2 hours from `startup --max_idle_secs=7200` in the root `.bazelrc`, which the command-line flag overrides; the single source of truth for bazel startup options in CI — every code path that shells out to bazel must read from here or the workspace ends up running two daemons at once) and `CI_BAZEL_FLAGS` (the per-command flags: `--config=ci-<os>` plus a `--experimental_disk_cache_gc_max_size` sized to the host — 80% of the filesystem holding the disk cache, computed by `disk-cache-gc-cap.sh` and overriding `.ci.bazelrc`'s fleet-wide `3T`; the step fails if that filesystem cannot be determined, including when a Darwin agent's `/Volumes/<name>` cache volume is not mounted — it never tries to create the mount point; plus the step's analysis flags from `bazel-step-flags.sh` so tool-install uses the same `--config` / `-c` as the main build), detects and recovers from stale-Xcode-cache failures on macOS, stops a bazel server still held by an earlier job's command (`bazel-server-lock.sh`; without it every bazel call waits on the lock until the step timeout), and installs `repobin` tools into `bin/`. `REPOBIN_BAZEL_FLAGS` is set to `CI_BAZEL_FLAGS` so repobin's own bazel calls carry the same config, cap, and analysis flags. Verify-only steps set `CI_BAZEL_VERIFY_ONLY=1` before sourcing so both tool-install and `bazel_verify_only` select `--config=ci-strip` and fastbuild. Checkleft and release steps set `CI_BAZEL_STEP_FLAGS=--compilation_mode=opt`. The Boss.app compile still passes `--config=release` and credential `--define`s on that command only (stamp + secrets) and is the one documented exception that discards the analysis cache.
+Sourced by other steps to set up the shared bazel wrapper and CI config rather than run standalone. Sets `CI_BAZEL_STARTUP_FLAGS` (which carries `--max_idle_secs=1800` for every pipeline and OS, CI only, so idle Bazel servers release memory after 30 minutes; local builds get 2 hours from `startup --max_idle_secs=7200` in the root `.bazelrc`, which the command-line flag overrides; the value is computed by `bazel-startup-flags.sh`, the single source of truth for bazel startup options in CI — every code path that shells out to bazel must read from here or the workspace ends up running two daemons at once) and `CI_BAZEL_FLAGS` (the per-command flags: `--config=ci-<os>` plus a `--experimental_disk_cache_gc_max_size` sized to the host — 80% of the filesystem holding the disk cache, computed by `disk-cache-gc-cap.sh` and overriding `.ci.bazelrc`'s fleet-wide `3T`; the step fails if that filesystem cannot be determined, including when a Darwin agent's `/Volumes/<name>` cache volume is not mounted — it never tries to create the mount point; plus the step's analysis flags from `bazel-step-flags.sh` so tool-install uses the same `--config` / `-c` as the main build), detects and recovers from stale-Xcode-cache failures on macOS, stops a bazel server still held by an earlier job's command (`bazel-server-lock.sh`; without it every bazel call waits on the lock until the step timeout), and installs `repobin` tools into `bin/`. `REPOBIN_BAZEL_FLAGS` is set to `CI_BAZEL_FLAGS` so repobin's own bazel calls carry the same config, cap, and analysis flags. Verify-only steps set `CI_BAZEL_VERIFY_ONLY=1` before sourcing so both tool-install and `bazel_verify_only` select `--config=ci-strip` and fastbuild. Checkleft and release steps set `CI_BAZEL_STEP_FLAGS=--compilation_mode=opt`. The Boss.app compile still passes `--config=release` and credential `--define`s on that command only (stamp + secrets) and is the one documented exception that discards the analysis cache.
 
 It also decides whether the step's bazel actions execute on remote workers, and appends the remote flags to `CI_BAZEL_FLAGS` when they do; see "Remote execution on macOS agents" and "Remote execution on Linux agents" below.
 
@@ -72,13 +85,39 @@ Runs `bazel build //...` then `bazel test //...` in one step, on one agent. The 
 
 A test that fails and then passes is retried once (`--flaky_test_attempts=2`), and Bazel counts it as passed: the summary reads "N tests pass" and the step is green. `report-flaky-tests.py` is what keeps such a run from looking clean. It reads the test phase's build events and, for every target Bazel marked `FLAKY`, uploads each attempt's `test.log` and `test.xml` under `flaky-logs/`, uploads `flaky-tests.json`, adds a warning annotation to the build page, and prints an open `+++ [bazel-test] N flaky test target(s)` group in the step's log. Both name the failing test case. For a Rust target that name comes from the failed attempt's log, because the `test.xml` Bazel writes for a test binary names only the wrapper script.
 
+### Deciding whether mac-app-build runs
+
+`mac-app-build` holds an agent on the `macos-arm64` queue for as long as its bazel actions take on the macOS workers, and a build whose changes are not inputs of the macOS app or the installer learns nothing from it. So in a build that cannot land or release code by itself, `mac-app-build-decide.sh` first decides, on any `bazel-any` agent and without building anything, whether the step is needed.
+
+**Which builds always run it.** `pipeline.yml` gives the `mac-app-build` step an `if` that keeps it, unchanged, in every build of `main`, of a `gh-readonly-queue/...` merge-queue branch, of a `release...` branch and of a tag. Those builds have no `mac-app-build-decide` step: its `if` is the opposite one. A change therefore always passes the full step in the merge queue before it reaches `main`, whatever was decided for its branch builds.
+
+**The rule.** `mac_app_build_decision.py` compares the files the build changes, relative to its merge base with `main` (fetched first; an agent's own copy of `main` can be days old), with what `mac-app-build.sh` builds, `//tools/boss/app-macos/...` and `//tools/boss/installer/...`. The step is skipped only if no changed file is any of:
+
+- Bazel or CI configuration: `MODULE.bazel`, `MODULE.bazel.lock`, an included `*.MODULE.bazel`, any `.bazelrc` file, `.bazelversion`, `.bazelignore`, anything under `.buildkite/` or `platforms/`;
+- a file under `tools/boss/app-macos/` or `tools/boss/installer/`, whether or not a target uses it (the step runs a script from there directly);
+- a file `MODULE.bazel` names, or that a `.bzl` file it names reads: a patch for a dependency, `Cargo.lock`, `Package.resolved`, a repository rule. Module extensions read these before there is a target graph;
+- a source file, `BUILD` file or `.bzl` file of those targets or of anything they depend on, taken from Bazel's own graph. The graph also starts from the toolchains `MODULE.bazel` registers and from targets an rc file passes to a flag (`--run_under`), which no `BUILD` file mentions;
+- a deleted file, or a new `BUILD` file, in a package those targets depend on. Neither is in today's graph, and either can change what a glob there matches.
+
+That is `bazel query 'rdeps(<step targets>, set(<changed files>))'` being empty, computed the other way round so that it does not depend on the agent being a Mac. `deps()` of the app reaches the Swift package repositories, and resolving those runs the Swift toolchain, which a Linux agent does not have. One `bazel query //...` lists every rule of this repository with its direct inputs, which loads only this repository's packages and fetches only rule sets, and the script walks from the step's targets itself; the result is the same set of files (checked against `deps()` on a Mac when this was written). `//.buildkite/steps/tests:mac_app_build_decision_test` holds the rule to changed-file sets, and checks that the two target patterns are the ones `mac-app-build.sh` builds.
+
+**An engine change runs the step.** `//tools/boss/app-macos:Boss` bundles the engine and six other Rust binaries into the app, and `EngineReconnectIntegrationTests` runs the Swift client against an engine binary built from the same sources, so the Rust sources are inputs of the macOS targets and the rule treats them as such. Most pull requests change the engine, which is why the step still runs for most of them. Skipping it for engine-only changes would be a different rule, one that gives up running that test and the macOS build of those binaries before the merge queue; it is not what this step does.
+
+**What a skipped build looks like.** The build gets one step that reports `buildkite/mono/mac-app-build` either way. When the step is needed it is `pipeline-mac-app-build.yml`, the same step as in `pipeline.yml`. Otherwise it is `pipeline-mac-app-build-skipped.yml`: a step labelled `mac-app-build (skipped: no macOS app/installer targets affected)` that runs `echo` on a `bazel-any` agent and reports the same commit status, so the required check resolves to success within seconds. The `mac-app-build-decide` step's log lists the changed files and, when it runs the step, the files that are inputs.
+
+Both uploaded steps have the key `mac-app-build-branch`, not `mac-app-build`. A step that its `if` excludes from a build still holds its key there, and Buildkite rejects an upload that uses the key again (`The key "mac-app-build" has already been used by another step in this build`). The key `mac-app-build` therefore always belongs to the step in `pipeline.yml`, which is the one merge-queue builds run and `boss-release` depends on; only the commit-status context is shared.
+
+**It fails open.** The step is skipped only on an explicit decision to skip. If git or `bazel query` fails or does not answer within its limit, if the graph does not contain the step's targets, if the decision script crashes, if this agent's bazel server is held by an earlier job and cannot be released, or if the job is cancelled or times out before it has chosen, `mac-app-build-decide.sh` uploads the real step, and adds a warning annotation that says why. The job itself fails only when it could not upload a step at all; it is then retried, and a retry that finds the step already uploaded does nothing.
+
+The query runs on the checkout's own bazel server, the one the next step on that agent will use, so the script takes its startup options from `bazel-startup-flags.sh`, as `ci-env.sh` does, and releases a stale server lock the same way. It does not source `ci-env.sh`: it builds nothing, so it needs no cache configuration, no remote execution and no repobin tools.
+
 ### `checks.sh`
 
 Runs the `CHECKS.yaml` checks via `checkleft` (or the equivalent runner). Scoped to changed paths on PR builds. Does not invoke `jj`; base-ref detection uses git. checkleft provisions its own SHA-verified, pinned Node runtime.
 
 ## Agents and queue
 
-Most steps run on the `bazel-any` queue (`${BUILDKITE_ANY_QUEUE:-bazel-any}` in `pipeline.yml`), a heterogeneous fleet mixing personal Macs and Linux cloud agents — see "Pushing from CI" below for why that matters. `mac-app-build` and `boss-release` pin to `macos-arm64` (`${BUILDKITE_MACOS_QUEUE:-macos-arm64}`) since they need a real Mac toolchain. Each step's `ci-env.sh` / inline setup handles hermetic Rust and Bazel provisioning; see [`gce-agent-runbook.md`](gce-agent-runbook.md) for the real Linux host requirements.
+Most steps run on the `bazel-any` queue (`${BUILDKITE_ANY_QUEUE:-bazel-any}` in `pipeline.yml`), a heterogeneous fleet mixing personal Macs and Linux cloud agents — see "Pushing from CI" below for why that matters. `mac-app-build` and `boss-release` pin to `macos-arm64` (`${BUILDKITE_MACOS_QUEUE:-macos-arm64}`) since they need a real Mac toolchain; `mac-app-build-decide`, and the step it uploads when `mac-app-build` is skipped, run on `bazel-any`. Each step's `ci-env.sh` / inline setup handles hermetic Rust and Bazel provisioning; see [`gce-agent-runbook.md`](gce-agent-runbook.md) for the real Linux host requirements.
 
 For the Linux `bazel-any` hosts specifically — host inventory, the unprivileged-user-namespace requirement `linux-sandbox` depends on, the Bazel-server-restart procedure, and safe maintenance steps — see [`linux-agents-runbook.md`](linux-agents-runbook.md).
 

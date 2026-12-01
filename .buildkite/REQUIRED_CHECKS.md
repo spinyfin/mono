@@ -26,6 +26,16 @@ Each gating step in `pipeline.yml` carries one explicit `notify: github_commit_s
 
 The resulting context names are `buildkite/mono/<step-key>` — e.g. `buildkite/mono/checks`.
 
+## `mac-app-build` when the step is not needed
+
+`buildkite/mono/mac-app-build` stays required, and every build still reports it. In a build of `main`, of a merge-queue branch, of a release branch or of a tag, the step that reports it is the one in `pipeline.yml`, as before. In any other build the `mac-app-build-decide` step uploads the step that reports it: the same `mac-app-build` step when a changed file is an input of the macOS app or the installer (`pipeline-mac-app-build.yml`), and otherwise a step with the same context that only prints that it was skipped (`pipeline-mac-app-build-skipped.yml`), which resolves the check to success. Both uploaded steps have the key `mac-app-build-branch`: this is the one context that does not match its step's key, because the key `mac-app-build` is held in every build by the step in `pipeline.yml`, even where its `if` excludes it, and Buildkite rejects an upload that reuses a key. `.buildkite/README.md`, "Deciding whether mac-app-build runs", has the rule and what happens when the decision cannot be made (the real step runs).
+
+Branch protection accepts this check from the Buildkite GitHub App only, so nothing else can post it, and Buildkite writes the status description itself (`Passed in 4 seconds`). A skipped check is therefore told apart by what it links to: a job labelled `mac-app-build (skipped: no macOS app/installer targets affected)`.
+
+`mac-app-build-decide` is not a required check and reports no commit status. If it fails outright (it could not upload either step, three times), the build is red in Buildkite and `buildkite/mono/mac-app-build` is never reported for that commit; retry the `mac-app-build-decide` job, or push again.
+
+Exactly one step in a build may report this context. Two steps reporting one context overwrite each other, and the last to finish wins. `//.buildkite/steps/tests:mac_app_build_decision_test` checks that the two `if` conditions in `pipeline.yml` never both hold, that the uploaded step is the one in `pipeline.yml`, and that no other step reports the context.
+
 ## Test retries and flaky reports
 
 `bazel-build-test` passes `--flaky_test_attempts=2` on its test command:
@@ -74,7 +84,7 @@ required so breaking schema changes continue to block merge.
 
 If you rename a step key in `pipeline.yml`:
 
-1. Update the `notify: github_commit_status: { context: ... }` value in that step to match.
+1. Update the `notify: github_commit_status: { context: ... }` value in that step to match. For `mac-app-build`, the context is also in `pipeline-mac-app-build.yml` and `pipeline-mac-app-build-skipped.yml`, whose own key (`mac-app-build-branch`) is also in `steps/mac-app-build-decide.sh`.
 2. Update the table above.
 3. Update the `required_status_checks` in GitHub branch protection (Settings → Branches → main).
 4. Verify the new check name appears in a real build before the old protection rule is deleted — otherwise the gate silently drops out.

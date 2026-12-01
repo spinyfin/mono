@@ -107,20 +107,13 @@ echo "--- [ci-env] bazel step flags: ${CI_BAZEL_STEP_FLAGS}"
 # then run or upload the file, which needs the default of downloading
 # top-level outputs. Step scripts reach it through bazel_verify_only, below.
 
-# Bazel daemon idle TTL for every CI pipeline and OS: 30 minutes, so idle
-# servers on shared CI hosts (e.g. 16 GB Macs) release their memory. Local
-# builds default to 2 hours via `startup --max_idle_secs=7200` in the root
-# .bazelrc. CI passes this flag on the command line so it overrides that local
-# default; startup options can't be selected via --config. This is the single
-# source of truth for CI's value.
-BAZEL_MAX_IDLE_SECS=1800
-
-BAZEL_STARTUP_FLAGS="--max_idle_secs=${BAZEL_MAX_IDLE_SECS}"
-
-STARTUP_RC=".ci.${OS_TYPE}.startup.bazelrc"
-if [[ -f "$STARTUP_RC" ]]; then
-  BAZEL_STARTUP_FLAGS="$BAZEL_STARTUP_FLAGS --bazelrc=$STARTUP_RC"
-fi
+# The bazel startup options (the server idle time and the per-OS startup rc
+# file) come from bazel-startup-flags.sh, tested by //.buildkite/steps/tests,
+# which mac-app-build-decide.sh shares so that it talks to the same server.
+# shellcheck source=bazel-startup-flags.sh
+source "$(dirname "${BASH_SOURCE[0]}")/bazel-startup-flags.sh"
+STARTUP_RC="$(ci_bazel_startup_rc "$OS_TYPE")"
+BAZEL_STARTUP_FLAGS="$(ci_bazel_startup_flags "$OS_TYPE")"
 
 # CI_BAZEL_STARTUP_FLAGS is the single source of truth for bazel startup
 # options in CI. Bazel spins up a brand-new server (and lets the old one

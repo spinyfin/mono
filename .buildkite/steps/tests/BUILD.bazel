@@ -84,6 +84,58 @@ sh_test(
     ],
 )
 
+# Script-level test for the bazel startup options ci-env.sh and
+# mac-app-build-decide.sh share: the idle time, the per-OS startup rc file
+# when the checkout has one, and that neither script builds its own list.
+sh_test(
+    name = "bazel_startup_flags_test",
+    size = "small",
+    srcs = ["bazel_startup_flags_test.sh"],
+    data = [
+        "//.buildkite/steps:bazel-startup-flags.sh",
+        "//.buildkite/steps:ci-env.sh",
+        "//.buildkite/steps:mac-app-build-decide.sh",
+    ],
+)
+
+# Unit test for the rule that decides whether a branch build runs
+# mac-app-build, on changed-file sets against a recorded dependency graph: a
+# change to the app, to the engine it bundles, or to Bazel or CI configuration
+# runs; a change to docs or to an unrelated tool skips; and a decision that
+# cannot be made (failed query, failed git) runs. It also checks that
+# pipeline.yml, the two fragments the decision uploads, mac-app-build.sh and
+# the rule still describe the same step.
+sh_test(
+    name = "mac_app_build_decision_test",
+    size = "small",
+    srcs = ["mac_app_build_decision_test.sh"],
+    data = [
+        "mac_app_build_decision_test.py",
+        "//.buildkite:pipeline_ymls",
+        "//.buildkite/steps:mac-app-build.sh",
+        "//.buildkite/steps:mac-app-build-decide.sh",
+        "//.buildkite/steps:mac_app_build_decision.py",
+    ],
+)
+
+# End-to-end test for the mac-app-build-decide step: the real script and the
+# real decision against a git checkout, with bazel and buildkite-agent
+# stubbed. Each outcome uploads the right fragment, and every path that is
+# not an explicit skip (failed query, crashed decision, stuck bazel server,
+# job stopped half way) uploads the real step.
+sh_test(
+    name = "mac_app_build_decide_test",
+    size = "small",
+    srcs = ["mac_app_build_decide_test.sh"],
+    data = [
+        "//.buildkite:pipeline_ymls",
+        "//.buildkite/steps:bazel-server-lock.sh",
+        "//.buildkite/steps:bazel-startup-flags.sh",
+        "//.buildkite/steps:mac-app-build-decide.sh",
+        "//.buildkite/steps:mac_app_build_decision.py",
+    ],
+)
+
 # Script-level test for the recovery ci-env.sh runs before its first bazel
 # call: a bazel server still held by an earlier job's command is located from
 # the output base's own records and stopped (SIGTERM, then SIGKILL), a free

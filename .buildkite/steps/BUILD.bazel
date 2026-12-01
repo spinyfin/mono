@@ -6,6 +6,7 @@ exports_files(
     [
         "bazel-build-test.sh",
         "bazel-server-lock.sh",
+        "bazel-startup-flags.sh",
         "bazel-step-flags.sh",
         "boss-head-release-tag.sh",
         "boss-release.sh",
@@ -18,7 +19,9 @@ exports_files(
         "fetch-boss-tags.sh",
         "integrity-bazel.sh",
         "integrity-checkleft.sh",
+        "mac-app-build-decide.sh",
         "mac-app-build.sh",
+        "mac_app_build_decision.py",
         "release-release.sh",
         "remote-execution.sh",
         "repobin-release.sh",

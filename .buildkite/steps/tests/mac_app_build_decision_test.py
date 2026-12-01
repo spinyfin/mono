@@ -1,0 +1,598 @@
+"""Unit tests for the decision mac-app-build-decide.sh acts on.
+
+The rule is exercised on changed-file sets against a small repository on disk
+and a recorded dependency graph; git and bazel are replaced by a function. The
+last class checks that pipeline.yml, the two uploaded fragments,
+mac-app-build.sh and the rule in the script still describe the same thing.
+"""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+WORKSPACE = Path(os.environ['TEST_SRCDIR']) / os.environ['TEST_WORKSPACE']
+BUILDKITE = WORKSPACE / '.buildkite'
+
+spec = importlib.util.spec_from_file_location(
+    'decision', BUILDKITE / 'steps' / 'mac_app_build_decision.py')
+decision = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(decision)
+
+MODULE_BAZEL = '''
+# "//commented/out:label.patch" is not an input.
+single_version_override(
+    module_name = "rules_rust",
+    patches = ["//third_party/patches:rules_rust.patch"],
+)
+bazel_dep(name = "rules_cc", version = "1.0")  # "@rules_cc//cc:defs.bzl" is external
+tmux = use_repo_rule("//tools/test-sandbox:repositories.bzl", "host_tmux_repository")
+tmux(name = "host_tmux", visible_to = ["@@//tools/cube:__pkg__"])
+crate.from_cargo(cargo_lockfile = "//:Cargo.lock", manifests = ["//:Cargo.toml"])
+register_toolchains("@rust_toolchains//:all")
+register_toolchains(
+    "//third_party/prost:prost_toolchain",
+)
+include("//tools:extra.MODULE.bazel")
+'''
+
+FILES = {
+    'MODULE.bazel': MODULE_BAZEL,
+    'tools/extra.MODULE.bazel': 'register_toolchains("//tools/wasm:all")\n',
+    '.bazelrc': '\n'.join([
+        '# test --run_under=//tools/commented:out',
+        'build:ci-strip --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols',
+        'common --registry=https://bcr.bazel.build/',
+        'test --run_under=//tools/test-sandbox:hermetic_test_wrapper  # see //not/a:target',
+        'import %workspace%/.ci.bazelrc',
+    ]),
+    '.ci.bazelrc': 'build:ci --color=yes\n',
+    'BUILD.bazel': '',
+    'CHECKS.yaml': '',
+    'Cargo.lock': '',
+    'Cargo.toml': '[workspace]\nmembers = [\n  "lib/rust/util",  # a member the lockfile below does not know\n  "tools/boss/engine/core",\n]\n',
+    'MODULE.bazel.lock': json.dumps({'moduleExtensions': {'crate': {'general': {'recordedInputs': [
+        'FILE:@@//Cargo.toml 00', 'FILE:@@//Cargo.lock 00', 'FILE:@@//tools/boss/engine/core/Cargo.toml 00',
+        'FILE:@@//tools/wasm/Cargo.toml 00', 'FILE:@@other+//Cargo.toml 00', 'REPO_MAPPING:@@//,foo bar']}}}}),
+    'docs/guide.md': '',
+    'third_party/patches/BUILD.bazel': '',
+    'third_party/patches/rules_rust.patch': '',
+    'third_party/prost/BUILD.bazel': '',
+    'tools/BUILD.bazel': '',
+    'tools/wasm/BUILD.bazel': '',
+    'tools/wasm/toolchain.bzl': '',
+    'tools/test-sandbox/BUILD.bazel': '',
+    'tools/test-sandbox/hermetic_test_wrapper.sh': '',
+    'tools/test-sandbox/repositories.bzl': 'load(":helpers.bzl", "x")\nTMUX = Label(":bundle_tmux.py")\n',
+    'tools/test-sandbox/helpers.bzl': 'PIN = Label("//tools/cube:testdata/pin.json")\n',
+    'tools/test-sandbox/bundle_tmux.py': '',
+    'tools/cube/testdata/pin.json': '',
+    'tools/boss/app-macos/BUILD.bazel': '',
+    'tools/boss/app-macos/Sources/App.swift': '',
+    'tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh': '',
+    'tools/boss/installer/BUILD.bazel': '',
+    'tools/boss/installer/pkg.bzl': '',
+    'tools/boss/installer/postinstall.sh': '',
+    'tools/boss/build-info/BUILD.bazel': '',
+    'tools/boss/build-info/version.in': '',
+    'tools/boss/engine/core/BUILD.bazel': '',
+    'tools/boss/engine/core/engine_binary.bzl': '',
+    'tools/boss/engine/core/NOTES.md': '',
+    'tools/boss/engine/core/src/main.rs': '',
+    'tools/boss/engine/core/testdata/fixtures/a.json': '',
+    'tools/boss/protocol/BUILD.bazel': '',
+    'tools/boss/protocol/src/lib.rs': '',
+    'tools/boss/docs/BUILD.bazel': '',
+    'tools/boss/docs/designs/embedded.md': '',
+    'tools/boss/docs/designs/other.md': '',
+    'tools/checkleft/BUILD.bazel': '',
+    'tools/checkleft/src/main.rs': '',
+}
+
+# What `bazel query //... --output=streamed_jsonproto` prints: every rule with
+# its direct inputs. The app bundles the engine binary, as the real one does.
+RULES = {
+    '//tools/boss/app-macos:Boss': dict(inputs=[
+        '//tools/boss/app-macos:Sources/App.swift',
+        '//tools/boss/engine/core:engine',
+        '@swiftpkg_sparkle//:Sparkle',
+    ]),
+    '//tools/boss/app-macos:BossTests': dict(inputs=['//tools/boss/app-macos:Boss']),
+    '//tools/boss/installer:boss_pkg_payload': dict(inputs=[
+        '//tools/boss/app-macos:Boss',
+        '//tools/boss/installer:postinstall.sh',
+        '//tools/boss/installer:version.txt',
+    ]),
+    '//tools/boss/installer:version': dict(
+        inputs=['//tools/boss/build-info:version.in'],
+        outputs=['//tools/boss/installer:version.txt']),
+    '//tools/boss/engine/core:engine': dict(inputs=[
+        '//tools/boss/engine/core:src/main.rs',
+        '//tools/boss/engine/core:testdata',
+        '//tools/boss/protocol:protocol',
+        '//:CHECKS.yaml',
+        '@@rules_rust++crate+mono_crates__serde-1.0.228//:serde',
+    ]),
+    '//tools/boss/protocol:protocol': dict(inputs=[
+        '//tools/boss/protocol:src/lib.rs',
+        '//tools/boss/docs:designs/embedded.md',
+    ]),
+    '//tools/checkleft:checkleft': dict(inputs=['//tools/checkleft:src/main.rs']),
+    '//tools/test-sandbox:hermetic_test_wrapper': dict(
+        inputs=['//tools/test-sandbox:hermetic_test_wrapper.sh']),
+    '//third_party/prost:prost_toolchain': dict(inputs=['@protobuf//:protoc']),
+    '//tools/wasm:wasm_toolchain': dict(inputs=[]),
+}
+
+# The .bzl files each package's BUILD file loads, for `buildfiles(...)`.
+LOADS = {
+    'tools/boss/installer': ['//tools/boss/installer:pkg.bzl'],
+    'tools/boss/engine/core': ['//tools/boss/engine/core:engine_binary.bzl',
+                               '@rules_rust//rust:defs.bzl'],
+    'tools/wasm': ['//tools/wasm:toolchain.bzl'],
+}
+
+BASE = 'b' * 40
+
+
+def graph_lines(rules=None):
+    lines = []
+    for name, rule in (RULES if rules is None else rules).items():
+        body = dict(name=name, ruleClass='rule', ruleInput=rule['inputs'])
+        if rule.get('outputs'):
+            body['ruleOutput'] = rule['outputs']
+        lines.append(json.dumps(dict(type='RULE', rule=body)))
+    return '\n'.join(lines) + '\n'
+
+
+class FakeTools:
+    """Stands in for subprocess.run: answers the git and bazel commands the script runs."""
+
+    def __init__(self, changes, graph=None, bazel_status=0, git_status=None, raises=None):
+        self.diff = ''.join('%s\0%s\0' % change for change in changes).encode()
+        self.graph = graph_lines() if graph is None else graph
+        self.bazel_status = bazel_status
+        self.git_status = git_status or {}
+        self.raises = raises
+        self.commands = []
+
+    def __call__(self, argv, cwd=None, stdout=None, stderr=None, timeout=None):
+        self.commands.append(argv)
+        if argv[0] == 'git':
+            status = self.git_status.get(argv[1], 0)
+            out = {'merge-base': (BASE + '\n').encode(), 'diff': self.diff}.get(argv[1], b'')
+            return subprocess.CompletedProcess(argv, status, out, b'git said no')
+        assert 'query' in argv, argv
+        if self.raises:
+            raise self.raises
+        if self.bazel_status:
+            return subprocess.CompletedProcess(argv, self.bazel_status, b'', b'ERROR: no such package')
+        query_file = next(arg.split('=', 1)[1] for arg in argv if arg.startswith('--query_file='))
+        expression = Path(query_file).read_text()
+        if '--output=streamed_jsonproto' in argv:
+            assert expression == '//...', expression
+            return subprocess.CompletedProcess(argv, 0, self.graph.encode(), b'')
+        assert '--output=label' in argv and expression.startswith('buildfiles(set('), argv
+        labels = set()
+        for package in {label[2:].split(':')[0] for label in re.findall(r'"(//[^"]+)"', expression)}:
+            labels.add('//%s:BUILD.bazel' % package)
+            labels.update(LOADS.get(package, []))
+        return subprocess.CompletedProcess(argv, 0, ('\n'.join(sorted(labels)) + '\n').encode(), b'')
+
+
+class DecisionTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        for path, text in FILES.items():
+            self.write(path, text)
+
+    def write(self, path, text=''):
+        (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+        (self.root / path).write_text(text)
+
+    def decide(self, changes, branch='boss/exec_1', tag='', **tools):
+        self.tools = FakeTools(changes, **tools)
+        self.log = []
+        workspace = decision.Workspace(str(self.root), bazel=['bazel', '--max_idle_secs=1800'],
+                                       run=self.tools, log=self.log.append)
+        return decision.decide(workspace, branch=branch, tag=tag, default_branch='main')
+
+    def assert_runs(self, changes, because, **kwargs):
+        result = self.decide(changes, **kwargs)
+        self.assertEqual(result.verdict, 'run', result.reasons)
+        self.assertTrue(any(because in reason for reason in result.reasons), result.reasons)
+        return result
+
+    def assert_skips(self, changes, **kwargs):
+        result = self.decide(changes, **kwargs)
+        self.assertEqual(result.verdict, 'skip', result.reasons)
+        self.assertEqual(result.summary, 'skipped: no macOS app/installer targets affected')
+        return result
+
+    def assert_undecided(self, changes, because, **kwargs):
+        result = self.decide(changes, **kwargs)
+        self.assertEqual(result.verdict, 'undecided', result.reasons)
+        self.assertIn(because, result.reasons[0])
+        return result
+
+    # The cases the rule exists for.
+
+    def test_app_only_change_runs(self):
+        self.assert_runs([('M', 'tools/boss/app-macos/Sources/App.swift')],
+                         'is under tools/boss/app-macos, which the step builds')
+
+    def test_installer_change_runs(self):
+        self.assert_runs([('M', 'tools/boss/installer/postinstall.sh')], 'tools/boss/installer')
+
+    def test_file_the_step_script_uses_without_a_target_runs(self):
+        self.assert_runs([('M', 'tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh')],
+                         'which the step builds')
+
+    def test_engine_only_change_runs_because_the_app_bundles_the_engine(self):
+        result = self.assert_runs([('M', 'tools/boss/engine/core/src/main.rs')],
+                                  "tools/boss/engine/core/src/main.rs is an input of the step's targets")
+        self.assertEqual(result.summary,
+                         'runs in full: 1 of 1 changed files can affect the macOS app or installer')
+
+    def test_transitive_dependency_change_runs(self):
+        self.assert_runs([('M', 'tools/boss/protocol/src/lib.rs')], 'is an input')
+
+    def test_docs_only_change_skips(self):
+        result = self.assert_skips([('M', 'docs/guide.md'), ('A', 'docs/new.md'),
+                                    ('M', 'tools/boss/docs/designs/other.md')])
+        self.assertIn('none of the 3 changed files is an input', result.reasons[0])
+
+    def test_doc_compiled_into_the_engine_runs(self):
+        self.assert_runs([('M', 'docs/guide.md'), ('M', 'tools/boss/docs/designs/embedded.md')],
+                         'tools/boss/docs/designs/embedded.md is an input')
+
+    def test_change_to_a_tool_the_step_does_not_build_skips(self):
+        self.assert_skips([('M', 'tools/checkleft/src/main.rs'), ('M', 'tools/checkleft/BUILD.bazel')])
+
+    def test_file_beside_an_input_that_no_target_uses_skips(self):
+        self.assert_skips([('M', 'tools/boss/engine/core/NOTES.md')])
+
+    # The fixed always-run list.
+
+    def test_bazel_and_ci_configuration_changes_run(self):
+        for path, why in [
+            ('MODULE.bazel.lock', 'Bazel module configuration'),
+            ('MODULE.bazel', 'Bazel module configuration'),
+            ('tools/extra.MODULE.bazel', 'Bazel module configuration'),
+            ('.bazelrc', 'Bazel rc file'),
+            ('.ci.bazelrc', 'Bazel rc file'),
+            ('.ci.darwin.startup.bazelrc', 'Bazel rc file'),
+            ('.bazelversion', 'Bazel workspace configuration'),
+            ('.bazelignore', 'Bazel workspace configuration'),
+            ('.buildkite/pipeline.yml', 'CI configuration'),
+            ('.buildkite/steps/mac-app-build.sh', 'CI configuration'),
+            ('platforms/BUILD.bazel', 'platform definitions'),
+        ]:
+            with self.subTest(path=path):
+                self.assert_runs([('M', 'docs/guide.md'), ('M', path)], '%s changed: %s' % (why, path))
+
+    def test_similar_names_are_not_configuration(self):
+        self.assert_skips([('M', 'docs/MODULE.bazel.md'), ('M', 'docs/bazelrc-notes.md'),
+                           ('M', 'tools/buildkite/readme.md'), ('M', 'docs/platforms/x.md')])
+
+    # Inputs Bazel's graph does not record.
+
+    def test_file_named_by_module_bazel_runs(self):
+        for path in ['third_party/patches/rules_rust.patch', 'Cargo.lock', 'Cargo.toml']:
+            with self.subTest(path=path):
+                self.assert_runs([('M', path)], '%s is named by MODULE.bazel' % path)
+
+    def test_workspace_member_manifest_runs(self):
+        # An engine member, a non-engine member the lockfile records, and a member only the
+        # root Cargo.toml lists: crate_universe unifies features across all of them.
+        for path in ['tools/boss/engine/core/Cargo.toml', 'tools/wasm/Cargo.toml', 'lib/rust/util/Cargo.toml']:
+            with self.subTest(path=path):
+                self.assert_runs([('M', path)], '%s is named by' % path)
+
+    def test_manifest_of_another_repository_is_not_an_input(self):
+        self.assertNotIn('Cargo.toml@other', decision.module_inputs(decision.Workspace(str(self.root))).paths)
+        self.assert_skips([('M', 'docs/guide.md')])
+
+    def test_unusable_lockfile_cannot_be_decided(self):
+        self.write('MODULE.bazel.lock', '{not json')
+        self.assert_undecided([('M', 'docs/guide.md')], 'cannot parse MODULE.bazel.lock')
+        (self.root / 'MODULE.bazel.lock').unlink()
+        self.assert_undecided([('M', 'docs/guide.md')], 'cannot read MODULE.bazel.lock')
+
+    def test_file_read_by_a_repository_rule_runs(self):
+        self.assert_runs([('M', 'tools/test-sandbox/repositories.bzl')], 'is named by MODULE.bazel')
+        self.assert_runs([('M', 'tools/test-sandbox/bundle_tmux.py')],
+                         'is named by tools/test-sandbox/repositories.bzl')
+        self.assert_runs([('M', 'tools/cube/testdata/pin.json')],
+                         'is named by tools/test-sandbox/helpers.bzl')
+
+    def test_labels_in_comments_and_visibility_lists_are_not_inputs(self):
+        workspace = decision.Workspace(str(self.root))
+        inputs = decision.module_inputs(workspace)
+        self.assertNotIn('commented/out/label.patch', inputs.paths)
+        self.assertNotIn('tools/cube/__pkg__', inputs.paths)
+        self.assertEqual(inputs.toolchains, ['//third_party/prost:prost_toolchain', '//tools/wasm:all'])
+
+    def test_registered_toolchain_definition_runs(self):
+        self.assert_runs([('M', 'third_party/prost/BUILD.bazel')], 'is an input')
+        # Registered from an included module file, as a `:all` pattern.
+        self.assert_runs([('M', 'tools/wasm/toolchain.bzl')], 'is an input')
+
+    def test_target_an_rc_file_passes_to_a_flag_runs(self):
+        workspace = decision.Workspace(str(self.root))
+        self.assertEqual(decision.rc_targets(workspace),
+                         {'//tools/test-sandbox:hermetic_test_wrapper': '.bazelrc'})
+        self.assert_runs([('M', 'tools/test-sandbox/hermetic_test_wrapper.sh')], 'is an input')
+
+    def test_rc_target_that_does_not_exist_cannot_be_decided(self):
+        self.write('.bazelrc', 'test --run_under=//tools/gone:wrapper\n')
+        self.assert_undecided([('M', 'docs/guide.md')],
+                              '.bazelrc names //tools/gone:wrapper, which is neither a target nor a file')
+
+    # What the graph walk has to get right.
+
+    def test_build_and_bzl_files_of_dependencies_run(self):
+        for path in ['tools/boss/engine/core/BUILD.bazel', 'tools/boss/engine/core/engine_binary.bzl',
+                     'tools/boss/protocol/BUILD.bazel',
+                     # A package that contributes only a source file.
+                     'tools/boss/docs/BUILD.bazel', 'BUILD.bazel']:
+            with self.subTest(path=path):
+                self.assert_runs([('M', path)], '%s is an input' % path)
+
+    def test_generated_file_is_followed_to_its_rule(self):
+        self.assert_runs([('M', 'tools/boss/build-info/version.in')], 'is an input')
+
+    def test_file_inside_a_directory_input_runs(self):
+        self.assert_runs([('M', 'tools/boss/engine/core/testdata/fixtures/a.json')], 'is an input')
+
+    def test_deleted_file_in_a_package_the_targets_depend_on_runs(self):
+        # A deleted file is in no graph; a glob may have picked it up.
+        self.assert_runs([('D', 'tools/boss/engine/core/src/old.rs')],
+                         'removed from package //tools/boss/engine/core')
+        self.assert_runs([('D', 'tools/boss/protocol/nested/BUILD.bazel')],
+                         'removed from package //tools/boss/protocol')
+
+    def test_deleted_file_elsewhere_skips(self):
+        self.assert_skips([('D', 'tools/checkleft/src/old.rs')])
+
+    def test_new_build_file_inside_a_package_the_targets_depend_on_runs(self):
+        self.write('tools/boss/protocol/generated/BUILD.bazel')
+        self.assert_runs([('A', 'tools/boss/protocol/generated/BUILD.bazel')],
+                         'splits package //tools/boss/protocol')
+
+    def test_new_package_elsewhere_skips(self):
+        self.write('tools/checkleft/newcheck/BUILD.bazel')
+        self.assert_skips([('A', 'tools/checkleft/newcheck/BUILD.bazel'),
+                           ('A', 'tools/checkleft/newcheck/lib.rs')])
+
+    def test_rename_is_a_deletion_and_an_addition(self):
+        changes = decision.parse_name_status(
+            b'R100\0tools/boss/protocol/src/a.rs\0docs/a.rs\0M\0docs/b c.md\0')
+        self.assertEqual([(c.status, c.path) for c in changes],
+                         [('D', 'tools/boss/protocol/src/a.rs'), ('A', 'docs/a.rs'), ('M', 'docs/b c.md')])
+        with self.assertRaises(decision.CannotDecide):
+            decision.parse_name_status(b'M\0')
+
+    # Builds that never skip.
+
+    def test_default_branch_merge_queue_release_and_tag_builds_run_without_looking(self):
+        for branch, tag, why in [
+            ('main', '', 'a build of the default branch'),
+            ('gh-readonly-queue/main/pr-4005-98cf2a4cff36', '', 'a merge-queue build'),
+            ('release/2026-12', '', 'a release branch build'),
+            ('boss/exec_1', 'boss-v1.0.1163', 'a tag build'),
+            ('', '', 'a build with no branch name'),
+        ]:
+            with self.subTest(branch=branch, tag=tag):
+                result = self.decide([('M', 'docs/guide.md')], branch=branch, tag=tag)
+                self.assertEqual((result.verdict, result.summary), ('run', 'runs in full: this is ' + why))
+                self.assertEqual(self.tools.commands, [])
+
+    # Failing open.
+
+    def test_query_failure_runs(self):
+        self.assert_undecided([('M', 'docs/guide.md')], 'bazel query failed with exit status 7',
+                              bazel_status=7)
+
+    def test_query_timeout_runs(self):
+        self.assert_undecided([('M', 'docs/guide.md')], 'bazel query did not finish within',
+                              raises=subprocess.TimeoutExpired('bazel', 240))
+
+    def test_missing_bazel_runs(self):
+        self.assert_undecided([('M', 'docs/guide.md')], 'bazel query could not be started',
+                              raises=FileNotFoundError('bazel'))
+
+    def test_unusable_query_output_runs(self):
+        self.assert_undecided([('M', 'docs/guide.md')], 'not JSON', graph='Loading: 0 packages\n')
+        self.assert_undecided([('M', 'docs/guide.md')], 'listed no rules', graph='\n')
+
+    def test_graph_without_the_steps_targets_runs(self):
+        rules = {name: rule for name, rule in RULES.items() if 'installer' not in name}
+        self.assert_undecided([('M', 'docs/guide.md')], 'no rules under tools/boss/installer',
+                              graph=graph_lines(rules))
+
+    def test_git_failure_runs(self):
+        for command in ['fetch', 'merge-base', 'diff']:
+            with self.subTest(command=command):
+                self.assert_undecided([('M', 'docs/guide.md')], 'git %s failed' % command,
+                                      git_status={command: 128})
+
+    def test_no_changed_files_runs(self):
+        self.assert_undecided([], 'HEAD changes no file relative to its merge base')
+
+    def test_unreadable_module_file_runs(self):
+        (self.root / 'MODULE.bazel').unlink()
+        self.assert_undecided([('M', 'docs/guide.md')], 'cannot read MODULE.bazel')
+
+    def test_fixed_reason_stands_when_the_graph_cannot_be_read(self):
+        result = self.assert_runs([('M', 'MODULE.bazel.lock')], 'Bazel module configuration changed',
+                                  bazel_status=1)
+        self.assertEqual(len(result.reasons), 1)
+        self.assertTrue(any('could not read the dependency graph' in line for line in self.log))
+
+    # How git and bazel are asked.
+
+    def test_commands(self):
+        self.assert_skips([('M', 'docs/guide.md')])
+        git = [argv[1:] for argv in self.tools.commands if argv[0] == 'git']
+        self.assertEqual(git, [
+            ['fetch', '--no-tags', '--quiet', 'origin', 'main'],
+            ['merge-base', 'FETCH_HEAD', 'HEAD'],
+            ['diff', '--name-status', '-z', '--no-renames', BASE, 'HEAD'],
+        ])
+        queries = [argv for argv in self.tools.commands if argv[0] == 'bazel']
+        self.assertEqual(len(queries), 2)
+        for argv in queries:
+            # CI's startup options come before the command, so the query uses
+            # the server the other steps use.
+            self.assertEqual(argv[:3], ['bazel', '--max_idle_secs=1800', 'query'])
+
+    def test_main_writes_the_verdict_and_never_skips_on_an_error(self):
+        output = self.root / 'decision.txt'
+        env = dict(BUILDKITE_BRANCH='gh-readonly-queue/main/pr-1-abc', BUILDKITE_TAG='',
+                   BUILDKITE_PIPELINE_DEFAULT_BRANCH='main', CI_BAZEL_STARTUP_FLAGS='')
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(decision.main(['--output', str(output), '--repo-root', str(self.root)]), 0)
+        self.assertEqual(output.read_text().splitlines()[:2],
+                         ['run', 'runs in full: this is a merge-queue build'])
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(decision, 'decide', side_effect=KeyError('bug')):
+            self.assertEqual(decision.main(['--output', str(output), '--repo-root', str(self.root)]), 0)
+        self.assertEqual(output.read_text().splitlines(),
+                         ['undecided', 'runs in full: could not decide', "KeyError: 'bug'"])
+        # A failed command is reported on one line: what failed and its last words.
+        failure = decision.Decision.undecided(
+            'bazel query failed with exit status 7:\nLoading\nERROR: no such package')
+        with mock.patch.dict(os.environ, env), mock.patch.object(decision, 'decide', return_value=failure):
+            decision.main(['--output', str(output), '--repo-root', str(self.root)])
+        self.assertEqual(output.read_text().splitlines()[2],
+                         'bazel query failed with exit status 7: ERROR: no such package')
+
+
+def steps(path):
+    """The steps of a pipeline file, as text, without comments and blank lines."""
+    found, current = [], None
+    for line in (BUILDKITE / path).read_text().splitlines():
+        if line.startswith('  - '):
+            current = []
+            found.append(current)
+        if current is not None and line.strip() and not line.lstrip().startswith('#'):
+            current.append(line)
+    return found
+
+
+def step(path, key):
+    matching = [lines for lines in steps(path) if '    key: "%s"' % key in lines]
+    if len(matching) != 1:
+        raise AssertionError('%s has %d steps with the key %s' % (path, len(matching), key))
+    return matching[0]
+
+
+def condition(lines):
+    return next(line.split('if: ', 1)[1] for line in lines if line.startswith('    if: '))
+
+
+def evaluate(expression, branch, tag):
+    """Evaluate the few Buildkite conditional forms pipeline.yml uses for these steps."""
+    joiner = '||' if '||' in expression else '&&'
+    assert not ('||' in expression and '&&' in expression), expression
+    results = []
+    for clause in expression.split(joiner):
+        subject, operator, operand = clause.split()
+        assert operator in ('==', '!=', '=~', '!~'), clause
+        value = {'build.branch': branch, 'build.tag': tag}[subject]
+        if operand == 'null':
+            result = value is None
+        elif operand.startswith('/'):
+            result = re.search(operand.strip('/'), value) is not None
+        else:
+            result = value == operand.strip('"')
+        results.append(result if operator in ('==', '=~') else not result)
+    return any(results) if joiner == '||' else all(results)
+
+
+class PipelineTest(unittest.TestCase):
+    """The pipeline files and the script agree, and exactly one step reports the check."""
+
+    BUILDS = [
+        ('main', None, True),
+        ('gh-readonly-queue/main/pr-4005-98cf2a4cff36a3f902f', None, True),
+        ('release/2026-12', None, True),
+        ('boss/exec_18ed06927ac59d38_1244', 'boss-v1.0.1163', True),
+        ('boss/exec_18ed06927ac59d38_1244', None, False),
+        ('dev-remote-by-default', None, False),
+        ('maintenance', None, False),
+    ]
+
+    def test_each_build_gets_the_static_step_or_the_decision_never_both(self):
+        static = condition(step('pipeline.yml', 'mac-app-build'))
+        decide = condition(step('pipeline.yml', 'mac-app-build-decide'))
+        for branch, tag, always in self.BUILDS:
+            with self.subTest(branch=branch, tag=tag):
+                self.assertEqual(evaluate(static, branch, tag), always)
+                self.assertEqual(evaluate(decide, branch, tag), not always)
+                # The script holds the same rule, for a build that reaches it anyway.
+                self.assertEqual(decision.always_run_build(branch, tag or '', 'main') is not None, always)
+
+    def test_uploaded_step_is_the_static_step_under_another_key(self):
+        static = [line.replace('key: "mac-app-build"', 'key: "mac-app-build-branch"')
+                  for line in step('pipeline.yml', 'mac-app-build') if not line.startswith('    if: ')]
+        self.assertEqual(static, step('pipeline-mac-app-build.yml', 'mac-app-build-branch'))
+        self.assertEqual(len(steps('pipeline-mac-app-build.yml')), 1)
+
+    def test_uploaded_steps_do_not_reuse_a_key_of_pipeline_yml(self):
+        # A step excluded by its `if` still holds its key, and Buildkite
+        # rejects an upload that uses it again.
+        taken = {line.split('"')[1] for lines in steps('pipeline.yml') for line in lines
+                 if line.startswith('    key: ')}
+        self.assertIn('mac-app-build', taken)
+        for path in ['pipeline-mac-app-build.yml', 'pipeline-mac-app-build-skipped.yml']:
+            for lines in steps(path):
+                key = next(line.split('"')[1] for line in lines if line.startswith('    key: '))
+                self.assertNotIn(key, taken, path)
+
+    def test_skipped_step_reports_the_required_check_without_a_mac(self):
+        self.assertEqual(len(steps('pipeline-mac-app-build-skipped.yml')), 1)
+        skipped = '\n'.join(step('pipeline-mac-app-build-skipped.yml', 'mac-app-build-branch'))
+        self.assertIn('          context: "buildkite/mono/mac-app-build"', skipped)
+        self.assertIn('label: ":apple: mac-app-build (%s)"' % decision.SKIP_SUMMARY, skipped)
+        self.assertIn('queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"', skipped)
+        self.assertNotIn('macos-arm64', skipped)
+        self.assertNotIn('.sh', skipped)  # it runs no step script, so no bazel
+
+    def test_only_mac_app_build_steps_report_the_required_check(self):
+        for path in ['pipeline.yml', 'pipeline-mac-app-build.yml', 'pipeline-mac-app-build-skipped.yml']:
+            for lines in steps(path):
+                reports = any('context: "buildkite/mono/mac-app-build"' in line for line in lines)
+                expected = ('    key: "mac-app-build"' in lines
+                            or '    key: "mac-app-build-branch"' in lines)
+                self.assertEqual(reports, expected, lines[0])
+
+    def test_decision_runs_on_any_agent(self):
+        decide = '\n'.join(step('pipeline.yml', 'mac-app-build-decide'))
+        self.assertIn('queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"', decide)
+        self.assertIn('command: ".buildkite/steps/mac-app-build-decide.sh"', decide)
+
+    def test_script_names_the_fragments_and_the_step_key(self):
+        script = (BUILDKITE / 'steps' / 'mac-app-build-decide.sh').read_text()
+        self.assertIn('RUN_PIPELINE=".buildkite/pipeline-mac-app-build.yml"', script)
+        self.assertIn('SKIPPED_PIPELINE=".buildkite/pipeline-mac-app-build-skipped.yml"', script)
+        self.assertIn('STEP_KEY="mac-app-build-branch"', script)
+
+    def test_rule_covers_the_targets_the_step_builds(self):
+        script = (BUILDKITE / 'steps' / 'mac-app-build.sh').read_text()
+        built = set()
+        for line in script.splitlines():
+            if line.startswith('bazel_verify_only '):
+                built.update(word for word in line.split() if word.startswith('//'))
+        self.assertEqual(built, set(decision.ROOT_PATTERNS))
+
+
+if __name__ == '__main__':
+    unittest.main()
