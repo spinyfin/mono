@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import XCTest
 @testable import Boss
@@ -72,15 +73,83 @@ final class WorkItemCostCompactTests: XCTestCase {
             else { store.removeObject(forKey: key) }
         }
         store.removeObject(forKey: key)
-        let first = AppStorage(wrappedValue: false, key, store: store)
-        XCTAssertFalse(first.wrappedValue)
+        XCTAssertFalse(
+            WorkItemCostDetailsPreference.defaultExpanded,
+            "cost details start collapsed until the user opens them"
+        )
+        let first = AppStorage(
+            wrappedValue: WorkItemCostDetailsPreference.defaultExpanded, key, store: store)
+        XCTAssertEqual(first.wrappedValue, WorkItemCostDetailsPreference.defaultExpanded)
         first.wrappedValue = true
         XCTAssertTrue(store.bool(forKey: key))
-        let second = AppStorage(wrappedValue: false, key, store: store)
+        let second = AppStorage(
+            wrappedValue: WorkItemCostDetailsPreference.defaultExpanded, key, store: store)
         XCTAssertTrue(second.wrappedValue)
         second.wrappedValue = false
         XCTAssertFalse(store.bool(forKey: key))
-        let reopened = AppStorage(wrappedValue: false, key, store: store)
+        let reopened = AppStorage(
+            wrappedValue: WorkItemCostDetailsPreference.defaultExpanded, key, store: store)
         XCTAssertFalse(reopened.wrappedValue)
+    }
+
+    func testRefreshSitsBesideErrorWhenFirstLoadFailsWithoutAReport() {
+        XCTAssertTrue(WorkItemCostRefresh.showsBesideError(error: "timed out"))
+        XCTAssertFalse(
+            WorkItemCostRefresh.showsInExpandedContent(hasReport: false, error: "timed out"),
+            "expanded content is report-gated, so it cannot host retry after a failed first load"
+        )
+        XCTAssertFalse(WorkItemCostRefresh.showsBesideError(error: nil))
+        XCTAssertTrue(WorkItemCostRefresh.showsInExpandedContent(hasReport: true, error: nil))
+        XCTAssertTrue(
+            WorkItemCostRefresh.showsBesideError(error: "refresh failed"),
+            "a later refresh failure still keeps retry on the error row"
+        )
+        XCTAssertFalse(
+            WorkItemCostRefresh.showsInExpandedContent(hasReport: true, error: "refresh failed"))
+    }
+
+    @MainActor
+    func testConnectedFailedInitialRequestShowsRefreshWithoutAReport() throws {
+        let model = ChatViewModel(socketPath: "/tmp/boss-cost-retry-\(UUID().uuidString).sock")
+        model.engine.simulateConnectedForTesting = true
+        model.isConnected = true
+        var requests: [[String: Any]] = []
+        model.engine.outboundRecorder = { requests.append($0) }
+
+        let workItemId = "task_failed_cost"
+        let host = NSHostingView(
+            rootView: WorkItemCostSection(model: model, workItemId: workItemId)
+                .frame(width: 320)
+                .padding(12)
+        )
+        host.frame = NSRect(x: 0, y: 0, width: 320, height: 280)
+        for _ in 0..<8 {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+
+        XCTAssertNil(model.workItemCosts[workItemId]?.report)
+        let requestId = try XCTUnwrap(model.workItemCosts[workItemId]?.pendingRequestId)
+        XCTAssertTrue(
+            requests.contains { ($0["type"] as? String) == "get_work_item_cost_report" })
+
+        XCTAssertTrue(model.receiveTokenUsageError(message: "timed out", requestId: requestId))
+        XCTAssertEqual(model.workItemCosts[workItemId]?.error, "timed out")
+        XCTAssertFalse(model.workItemCosts[workItemId]?.loading ?? true)
+        XCTAssertNil(model.workItemCosts[workItemId]?.report)
+        // The expanded report body is not on screen, so Refresh has to sit
+        // beside the error. The section uses these predicates to place it.
+        XCTAssertTrue(
+            WorkItemCostRefresh.showsBesideError(error: model.workItemCosts[workItemId]?.error))
+        XCTAssertFalse(
+            WorkItemCostRefresh.showsInExpandedContent(
+                hasReport: model.workItemCosts[workItemId]?.report != nil,
+                error: model.workItemCosts[workItemId]?.error
+            )
+        )
+
+        host.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(host.fittingSize.height, 0)
+        XCTAssertEqual(requests.count, 1, "failure must not auto-retry; the user taps Refresh")
     }
 }

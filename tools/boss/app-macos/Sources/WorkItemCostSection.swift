@@ -2,6 +2,22 @@ import SwiftUI
 
 enum WorkItemCostDetailsPreference {
     static let key = "workItemCostDetailsExpanded"
+    /// Collapsed until the user opens it; persisted app-wide via `key`.
+    static let defaultExpanded = false
+}
+
+enum WorkItemCostRefresh {
+    /// Refresh lives in expanded report content when a report exists. After a
+    /// failed first load there is no report, so the control has to sit beside
+    /// the error. A later refresh failure keeps that control on the error row
+    /// so retry stays available while the header is collapsed.
+    static func showsBesideError(error: String?) -> Bool {
+        error != nil
+    }
+
+    static func showsInExpandedContent(hasReport: Bool, error: String?) -> Bool {
+        hasReport && error == nil
+    }
 }
 
 /// A work item's lifetime cost, from the engine's `get_work_item_cost_report`
@@ -13,7 +29,7 @@ struct WorkItemCostSection: View {
     let workItemId: String
 
     @AppStorage(TokenUsageEstimatePreference.key, store: BossDefaults.store) private var estimateUsd = false
-    @AppStorage(WorkItemCostDetailsPreference.key, store: BossDefaults.store) private var detailsExpanded = false
+    @AppStorage(WorkItemCostDetailsPreference.key, store: BossDefaults.store) private var detailsExpanded = WorkItemCostDetailsPreference.defaultExpanded
     @Environment(\.openWindow) private var openWindow
 
     private var state: WorkItemCostSessionState {
@@ -24,10 +40,16 @@ struct WorkItemCostSection: View {
         VStack(alignment: .leading, spacing: 8) {
             header
             if let message = state.error {
-                Label(message, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .accessibilityIdentifier("work-item-cost-error")
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Label(message, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .accessibilityIdentifier("work-item-cost-error")
+                    Spacer(minLength: 8)
+                    if WorkItemCostRefresh.showsBesideError(error: state.error) {
+                        refreshCostButton
+                    }
+                }
             }
             if let report = state.report {
                 // While a re-request is in flight the estimate is hidden rather than shown as
@@ -123,6 +145,14 @@ struct WorkItemCostSection: View {
         openWindow(id: "token-usage")
     }
 
+    private var refreshCostButton: some View {
+        Button("Refresh cost", systemImage: "arrow.clockwise", action: request)
+            .buttonStyle(.borderless)
+            .disabled(!model.isConnected)
+            .help(model.isConnected ? "Refresh cost" : "Waiting for engine connection")
+            .accessibilityIdentifier("work-item-cost-refresh")
+    }
+
     private var controls: some View {
         HStack(spacing: 8) {
             Toggle("Est. USD", isOn: $estimateUsd)
@@ -146,10 +176,9 @@ struct WorkItemCostSection: View {
     private func content(_ summary: TokenUsageFormatter.WorkItemCostSummary) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Button("Refresh cost", systemImage: "arrow.clockwise", action: request)
-                    .buttonStyle(.borderless)
-                    .disabled(!model.isConnected)
-                    .help(model.isConnected ? "Refresh cost" : "Waiting for engine connection")
+                if WorkItemCostRefresh.showsInExpandedContent(hasReport: state.report != nil, error: state.error) {
+                    refreshCostButton
+                }
                 Spacer()
             }
             HStack(alignment: .firstTextBaseline) {
