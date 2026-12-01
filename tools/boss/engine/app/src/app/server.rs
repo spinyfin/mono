@@ -2598,7 +2598,6 @@ async fn serve_scoped(
         &server_state.settings,
     );
 
-    // Provider quota history: persist every probe outcome and sample token-free drivers on a cycle.
     let _driver_quota_sample_handle = super::engine_meta::start_driver_quota_history(&server_state);
 
     // Periodic stalled-spawn + stale-activity honesty timers. Two complementary
