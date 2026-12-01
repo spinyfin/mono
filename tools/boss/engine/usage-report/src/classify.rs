@@ -423,64 +423,94 @@ pub(crate) fn known_total(rec: &UsageRunRecord, coverage: RunCoverage) -> Option
 /// the single ordering of causes shared by the usage Breakdown and
 /// `boss cost top`; `None` means the run is priceable if its model has a rate.
 pub fn unpriceable_cause(driver: Option<&str>, tokens: RunTokens, run_model: Option<&str>) -> Option<&'static str> {
+    priceable_tokens(driver, tokens, run_model, None, None).err()
+}
+
+/// Tokens and model a rate lookup can use, or the first cause that blocks
+/// pricing. Success means every token class and the model are present — the
+/// same facts [`unpriceable_cause`] already checked — so callers do not
+/// re-decide those causes after the gate.
+pub fn priceable_tokens<'a>(
+    driver: Option<&str>,
+    tokens: RunTokens,
+    run_model: Option<&'a str>,
+    cache_creation_5m: Option<i64>,
+    cache_creation_1h: Option<i64>,
+) -> Result<(PricedTokens, &'a str), &'static str> {
     // Order matters: the first rule that applies is the reported cause.
     if tokens.coverage() == RunCoverage::Unmeasured {
-        return Some(cause::UNMEASURED);
+        return Err(cause::UNMEASURED);
     }
     // By driver, not by model name: an Antigravity run can name a model the
     // API table prices, but it is subscription-billed.
     if matches!(driver, Some(DRIVER_SLUG_GROK | DRIVER_SLUG_AGY)) {
-        return Some(cause::SUBSCRIPTION_UNPRICED);
+        return Err(cause::SUBSCRIPTION_UNPRICED);
     }
     match input_convention(driver) {
-        InputConvention::Unknown => return Some(cause::DRIVER_UNKNOWN),
-        InputConvention::Gross => return Some(cause::CAPTURE_UNNORMALISED),
+        InputConvention::Unknown => return Err(cause::DRIVER_UNKNOWN),
+        InputConvention::Gross => return Err(cause::CAPTURE_UNNORMALISED),
         InputConvention::Net => {}
     }
     if tokens.classes().iter().any(|(_, value)| value.is_none()) {
-        return Some(cause::TOKENS_INCOMPLETE);
+        return Err(cause::TOKENS_INCOMPLETE);
     }
-    if run_model.is_none() {
-        return Some(cause::UNKNOWN_MODEL);
-    }
-    None
-}
-
-fn price_run(rec: &UsageRunRecord, driver: Option<&str>, pricer: Option<&dyn UsdEstimator>) -> UsdOutcome {
-    let Some(pricer) = pricer else {
-        return UsdOutcome::NotRequested;
+    let Some(model) = run_model else {
+        return Err(cause::UNKNOWN_MODEL);
     };
-    if let Some(why) = unpriceable_cause(driver, run_tokens(rec), rec.run_model.as_deref()) {
-        return UsdOutcome::Unpriceable(why);
-    }
-    let (Some(input), Some(output), Some(cache_creation), Some(cache_read)) = (
-        rec.input_tokens,
-        rec.output_tokens,
-        rec.cache_creation_tokens,
-        rec.cache_read_tokens,
-    ) else {
-        return UsdOutcome::Unpriceable(cause::TOKENS_INCOMPLETE);
+    let (Some(input), Some(output), Some(cache_creation), Some(cache_read)) =
+        (tokens.input, tokens.output, tokens.cache_creation, tokens.cache_read)
+    else {
+        unreachable!("token classes were checked complete above");
     };
-    let Some(model) = rec.run_model.as_deref() else {
-        return UsdOutcome::Unpriceable(cause::UNKNOWN_MODEL);
-    };
-    match pricer.estimate_usd_detailed(
-        model,
+    Ok((
         PricedTokens {
             input,
             output,
             cache_creation,
-            cache_creation_5m: rec.cache_creation_5m_tokens,
-            cache_creation_1h: rec.cache_creation_1h_tokens,
+            cache_creation_5m,
+            cache_creation_1h,
             cache_read,
         },
-    ) {
+        model,
+    ))
+}
+
+/// Price one run from the shared cause ordering, then a rate lookup. The
+/// usage Breakdown and `boss cost` both call this so a row's USD figure and
+/// its caveats cannot disagree about whether the run is priceable.
+pub fn price_run_tokens(
+    driver: Option<&str>,
+    tokens: RunTokens,
+    run_model: Option<&str>,
+    cache_creation_5m: Option<i64>,
+    cache_creation_1h: Option<i64>,
+    pricer: Option<&dyn UsdEstimator>,
+) -> UsdOutcome {
+    let Some(pricer) = pricer else {
+        return UsdOutcome::NotRequested;
+    };
+    let (priced, model) = match priceable_tokens(driver, tokens, run_model, cache_creation_5m, cache_creation_1h) {
+        Err(why) => return UsdOutcome::Unpriceable(why),
+        Ok(value) => value,
+    };
+    match pricer.estimate_usd_detailed(model, priced) {
         Some(est) => UsdOutcome::Estimate {
             usd: est.usd,
             unsplit_cache_write: est.unsplit_cache_write,
         },
         None => UsdOutcome::Unpriceable(cause::UNKNOWN_MODEL),
     }
+}
+
+fn price_run(rec: &UsageRunRecord, driver: Option<&str>, pricer: Option<&dyn UsdEstimator>) -> UsdOutcome {
+    price_run_tokens(
+        driver,
+        run_tokens(rec),
+        rec.run_model.as_deref(),
+        rec.cache_creation_5m_tokens,
+        rec.cache_creation_1h_tokens,
+        pricer,
+    )
 }
 
 /// Fields the per-run caveat predicates read. Shared by the usage Breakdown
@@ -803,6 +833,39 @@ mod tests {
             .execution_status("completed")
             .execution_created_at_epoch_s(created_at)
             .build()
+    }
+
+    #[test]
+    fn priceable_tokens_unpacks_only_when_unpriceable_cause_is_none() {
+        let tokens = RunTokens {
+            input: Some(1),
+            output: Some(2),
+            cache_creation: Some(3),
+            cache_read: Some(4),
+        };
+        assert_eq!(
+            unpriceable_cause(Some(DRIVER_SLUG_CLAUDE), tokens, Some("claude-sonnet-5")),
+            None
+        );
+        let (priced, model) = priceable_tokens(
+            Some(DRIVER_SLUG_CLAUDE),
+            tokens,
+            Some("claude-sonnet-5"),
+            Some(1),
+            Some(2),
+        )
+        .unwrap();
+        assert_eq!(model, "claude-sonnet-5");
+        assert_eq!(priced.input, 1);
+        assert_eq!(priced.output, 2);
+        assert_eq!(priced.cache_creation, 3);
+        assert_eq!(priced.cache_read, 4);
+        assert_eq!(priced.cache_creation_5m, Some(1));
+        assert_eq!(priced.cache_creation_1h, Some(2));
+        assert_eq!(
+            priceable_tokens(None, tokens, Some("claude-sonnet-5"), None, None),
+            Err(cause::DRIVER_UNKNOWN)
+        );
     }
 
     #[test]

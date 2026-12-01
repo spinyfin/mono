@@ -25,8 +25,8 @@ pub mod rows;
 pub mod series;
 
 pub use classify::{
-    CaveatInput, PricedTokens, UsdEstimateResult, UsdEstimator, cause, caveat, input_convention, run_caveats,
-    run_coverage, spend_class, unpriceable_cause, visit_run_caveats,
+    CaveatInput, PricedTokens, UsdEstimateResult, UsdEstimator, cause, caveat, input_convention, price_run_tokens,
+    priceable_tokens, run_caveats, run_coverage, spend_class, unpriceable_cause, visit_run_caveats,
 };
 pub use end_reason::{EndReason, EndReasonInput, classify_end_reason, code as end_reason_code};
 pub use fold::{CallFold, RunCalls, RunFold, RunSample, RunTokens, ToolCallFold, UsdOutcome, median};

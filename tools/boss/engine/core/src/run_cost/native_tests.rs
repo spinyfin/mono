@@ -235,7 +235,10 @@ async fn completed_native_runs_are_durable_and_reported_by_driver() {
         assert!(bucket.measurement.tokens_partial);
         assert_eq!(bucket.measurement.estimated_usd, None);
     }
-    assert_eq!(report.pricing_gaps.len(), 2);
+    assert!(
+        report.pricing_gaps.is_empty(),
+        "subscription-billed grok/agy runs are excluded by driver, not a pricing gap"
+    );
     assert_eq!(report.overall.total_tokens, 55957);
     assert_eq!(
         serde_json::to_value(&report).unwrap()["overall"]["cache_creation_tokens"],

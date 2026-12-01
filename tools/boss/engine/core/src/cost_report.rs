@@ -15,12 +15,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use boss_protocol::{
-    CostBucket, CostTopRow, CostUnmeasuredCoordinatorRow, DRIVER_SLUG_AGY, DRIVER_SLUG_GROK, ExecutionCostRow,
-    TaskCostReport, TopCostReport, UsageCaveat, WindowCostReport,
+    CostBucket, CostTopRow, CostUnmeasuredCoordinatorRow, ExecutionCostRow, TaskCostReport, TopCostReport, UsageCaveat,
+    WindowCostReport,
 };
 
 use boss_usage_report::{
-    CaveatInput, RunFold, RunSample, RunTokens, UsdOutcome, cause, input_convention, run_caveats, unpriceable_cause,
+    CaveatInput, PricedTokens, RunFold, RunSample, RunTokens, UsdEstimateResult, UsdEstimator, UsdOutcome, cause,
+    input_convention, price_run_tokens, run_caveats,
 };
 
 use crate::cost_pricing;
@@ -339,20 +340,12 @@ const NO_MODEL_GAP_LABEL: &str = "(no model recorded)";
 /// measured run: an unmeasured one has nothing to price and is not a gap.
 fn fold_record(fold: &mut RunFold, record: &CostRunRecord, want_usd: bool, gaps: &mut BTreeSet<String>) {
     let tokens = run_tokens(record);
-    let usd = if !want_usd || !tokens.is_measured() {
+    let usd = if !tokens.is_measured() {
         UsdOutcome::NotRequested
     } else {
-        match estimate_record_usd(record) {
-            Some(est) => UsdOutcome::Estimate {
-                usd: est.usd,
-                unsplit_cache_write: est.used_unsplit_cache_write_rate,
-            },
-            None => {
-                gaps.insert(record.model.as_deref().unwrap_or(NO_MODEL_GAP_LABEL).to_owned());
-                UsdOutcome::Unpriceable(cause::UNKNOWN_MODEL)
-            }
-        }
+        record_usd(record, want_usd)
     };
+    note_pricing_gap(record, usd, gaps);
     fold.add(&RunSample {
         tokens,
         agent_active_ms: record.agent_active_ms,
@@ -362,37 +355,58 @@ fn fold_record(fold: &mut RunFold, record: &CostRunRecord, want_usd: bool, gaps:
     });
 }
 
-fn estimate_record_usd(record: &CostRunRecord) -> Option<cost_pricing::UsdEstimate> {
-    let price = price_for_record(record)?;
-    cost_pricing::estimate_usd_detailed(
-        price,
-        record.input_tokens?,
-        record.output_tokens?,
-        record.cache_creation_tokens?,
+/// Engine rate table behind [`UsdEstimator`], so Top runs and the Breakdown
+/// share [`price_run_tokens`] instead of each applying a different gate.
+struct CostPricer;
+
+impl UsdEstimator for CostPricer {
+    fn estimate_usd(&self, model: &str, tokens: PricedTokens) -> Option<f64> {
+        self.estimate_usd_detailed(model, tokens).map(|est| est.usd)
+    }
+
+    fn estimate_usd_detailed(&self, model: &str, tokens: PricedTokens) -> Option<UsdEstimateResult> {
+        let price = cost_pricing::price_for_model(model)?;
+        cost_pricing::estimate_usd_detailed(
+            price,
+            tokens.input,
+            tokens.output,
+            tokens.cache_creation,
+            tokens.cache_creation_5m,
+            tokens.cache_creation_1h,
+            tokens.cache_read,
+        )
+        .map(|est| UsdEstimateResult {
+            usd: est.usd,
+            unsplit_cache_write: est.used_unsplit_cache_write_rate,
+        })
+    }
+}
+
+fn record_usd(record: &CostRunRecord, want_usd: bool) -> UsdOutcome {
+    price_run_tokens(
+        record_driver_slug(record),
+        run_tokens(record),
+        record.model.as_deref(),
         record.cache_creation_5m_tokens,
         record.cache_creation_1h_tokens,
-        record.cache_read_tokens?,
+        want_usd.then_some(&CostPricer),
     )
 }
 
-// Subscription-backed Grok/Antigravity model names are not verified API rates.
-// Incomplete categories also cannot support a complete dollar estimate.
-fn price_for_record(record: &CostRunRecord) -> Option<cost_pricing::ModelPriceUsdPerMillion> {
-    if matches!(record.driver.as_deref(), Some(DRIVER_SLUG_GROK | DRIVER_SLUG_AGY)) {
-        return None;
+fn note_pricing_gap(record: &CostRunRecord, usd: UsdOutcome, gaps: &mut BTreeSet<String>) {
+    if matches!(usd, UsdOutcome::Unpriceable(c) if c != cause::SUBSCRIPTION_UNPRICED && c != cause::UNMEASURED) {
+        gaps.insert(record.model.as_deref().unwrap_or(NO_MODEL_GAP_LABEL).to_owned());
     }
-    if [
-        record.input_tokens,
-        record.output_tokens,
-        record.cache_creation_tokens,
-        record.cache_read_tokens,
-    ]
-    .iter()
-    .any(Option::is_none)
-    {
-        return None;
+}
+
+fn usd_row_fields(usd: UsdOutcome) -> (Option<f64>, bool) {
+    match usd {
+        UsdOutcome::Estimate {
+            usd,
+            unsplit_cache_write,
+        } => (Some(usd), unsplit_cache_write),
+        _ => (None, false),
     }
-    record.model.as_deref().and_then(cost_pricing::price_for_model)
 }
 
 fn run_tokens(record: &CostRunRecord) -> RunTokens {
@@ -408,32 +422,7 @@ fn record_driver_slug(record: &CostRunRecord) -> Option<&str> {
     record.driver.as_deref().filter(|slug| !slug.is_empty())
 }
 
-fn record_caveat_usd(
-    record: &CostRunRecord,
-    want_usd: bool,
-    estimate: Option<cost_pricing::UsdEstimate>,
-) -> UsdOutcome {
-    if !want_usd {
-        return UsdOutcome::NotRequested;
-    }
-    // Same cause ordering as the Breakdown's price_run.
-    if let Some(why) = unpriceable_cause(record_driver_slug(record), run_tokens(record), record.model.as_deref()) {
-        return UsdOutcome::Unpriceable(why);
-    }
-    match estimate {
-        Some(est) => UsdOutcome::Estimate {
-            usd: est.usd,
-            unsplit_cache_write: est.used_unsplit_cache_write_rate,
-        },
-        None => UsdOutcome::Unpriceable(cause::UNKNOWN_MODEL),
-    }
-}
-
-fn record_caveats(
-    record: &CostRunRecord,
-    want_usd: bool,
-    estimate: Option<cost_pricing::UsdEstimate>,
-) -> Vec<UsageCaveat> {
+fn record_caveats(record: &CostRunRecord, usd: UsdOutcome) -> Vec<UsageCaveat> {
     run_caveats(
         CaveatInput::builder()
             .maybe_driver(record_driver_slug(record))
@@ -442,7 +431,7 @@ fn record_caveats(
             .maybe_execution_model(record.execution_model.as_deref())
             .tokens(run_tokens(record))
             .maybe_usage_unavailable(record.usage_unavailable.as_deref())
-            .usd(record_caveat_usd(record, want_usd, estimate))
+            .usd(usd)
             .created_at_epoch_s(record.created_at_epoch_s)
             .capture_start_epoch_s(TOKEN_CAPTURE_START_EPOCH_S)
             .build(),
@@ -668,9 +657,7 @@ pub fn build_top_cost_report(
     for record in records {
         if run_tokens(record).is_measured() {
             measured_count += 1;
-            if want_usd && estimate_record_usd(record).is_none() {
-                gaps.insert(record.model.as_deref().unwrap_or(NO_MODEL_GAP_LABEL).to_owned());
-            }
+            note_pricing_gap(record, record_usd(record, want_usd), &mut gaps);
             continue;
         }
         excluded_unmeasured_count += 1;
@@ -700,9 +687,8 @@ pub fn build_top_cost_report(
         let record = &records[index];
         let total_tokens = run_tokens(record).known_total();
 
-        let estimate = want_usd.then(|| estimate_record_usd(record)).flatten();
-        let estimated_usd = estimate.map(|est| est.usd);
-        let unsplit_cache_write = estimate.is_some_and(|est| est.used_unsplit_cache_write_rate);
+        let usd = record_usd(record, want_usd);
+        let (estimated_usd, unsplit_cache_write) = usd_row_fields(usd);
 
         rows.push(
             CostTopRow::builder()
@@ -730,7 +716,7 @@ pub fn build_top_cost_report(
                 )
                 .maybe_effort_level(record.effort_level.clone())
                 .maybe_driver(record.driver.clone())
-                .caveats(record_caveats(record, want_usd, estimate))
+                .caveats(record_caveats(record, usd))
                 .input_convention(input_convention(record_driver_slug(record)))
                 .maybe_estimated_usd(estimated_usd)
                 .unsplit_cache_write(unsplit_cache_write)
@@ -766,7 +752,7 @@ pub fn build_top_cost_report(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use boss_protocol::{DRIVER_SLUG_CLAUDE, InputConvention};
+    use boss_protocol::{DRIVER_SLUG_AGY, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_GROK, InputConvention};
 
     fn record(run_id: &str, execution_id: &str) -> CostRunRecord {
         CostRunRecord::builder()
@@ -992,11 +978,16 @@ mod tests {
         assert!(report.truncated);
     }
 
+    fn with_claude_driver(mut r: CostRunRecord) -> CostRunRecord {
+        r.driver = Some(DRIVER_SLUG_CLAUDE.to_owned());
+        r
+    }
+
     #[test]
     fn usd_estimate_is_partial_when_a_model_is_unpriced() {
-        let mut priced = measured(record("run_1", "exec_1"), 1_000_000, 0, 0, 0);
+        let mut priced = with_claude_driver(measured(record("run_1", "exec_1"), 1_000_000, 0, 0, 0));
         priced.model = Some("claude-sonnet-5".to_owned());
-        let mut unpriced = measured(record("run_2", "exec_1"), 1_000_000, 0, 0, 0);
+        let mut unpriced = with_claude_driver(measured(record("run_2", "exec_1"), 1_000_000, 0, 0, 0));
         unpriced.model = Some("gpt-5-codex".to_owned());
         let report = build_task_cost_report("task_1", None, "t", &[priced, unpriced], true, 0);
         assert!(report.overall.estimated_usd_partial);
@@ -1009,7 +1000,7 @@ mod tests {
 
     #[test]
     fn usd_estimate_prices_5m_and_1h_cache_writes_separately_when_split_is_present() {
-        let mut split = measured(record("run_1", "exec_1"), 0, 0, 1_000_000, 0);
+        let mut split = with_claude_driver(measured(record("run_1", "exec_1"), 0, 0, 1_000_000, 0));
         split.model = Some("claude-fable-5-2".to_owned());
         split.cache_creation_5m_tokens = Some(400_000);
         split.cache_creation_1h_tokens = Some(600_000);
@@ -1021,18 +1012,18 @@ mod tests {
 
     #[test]
     fn usd_reports_propagate_unsplit_cache_write_indicator_for_task_window_and_top() {
-        let mut split = measured(record("run_split", "exec_split"), 0, 0, 1_000_000, 0);
+        let mut split = with_claude_driver(measured(record("run_split", "exec_split"), 0, 0, 1_000_000, 0));
         split.model = Some("claude-fable-5-2".to_owned());
         split.cache_creation_5m_tokens = Some(400_000);
         split.cache_creation_1h_tokens = Some(600_000);
 
-        let mut unsplit = measured(record("run_unsplit", "exec_unsplit"), 0, 0, 1_000_000, 0);
+        let mut unsplit = with_claude_driver(measured(record("run_unsplit", "exec_unsplit"), 0, 0, 1_000_000, 0));
         unsplit.model = Some("claude-fable-5-2".to_owned());
 
-        let mut zero_write = measured(record("run_zero", "exec_zero"), 1_000_000, 0, 0, 0);
+        let mut zero_write = with_claude_driver(measured(record("run_zero", "exec_zero"), 1_000_000, 0, 0, 0));
         zero_write.model = Some("claude-fable-5-2".to_owned());
 
-        let mut haiku_1h = measured(record("run_haiku", "exec_haiku"), 0, 0, 1_000_000, 0);
+        let mut haiku_1h = with_claude_driver(measured(record("run_haiku", "exec_haiku"), 0, 0, 1_000_000, 0));
         haiku_1h.model = Some("claude-haiku-4-5-20251001".to_owned());
         haiku_1h.cache_creation_5m_tokens = Some(400_000);
         haiku_1h.cache_creation_1h_tokens = Some(600_000);
@@ -1106,7 +1097,11 @@ mod tests {
             r.model = Some(model.to_owned());
             let report = build_task_cost_report("task_1", None, "t", &[r], true, 0);
             assert!(report.overall.estimated_usd.is_none());
-            assert!(report.overall.estimated_usd_partial);
+            assert!(
+                !report.overall.estimated_usd_partial,
+                "subscription-billed drivers are excluded by driver, not a pricing gap"
+            );
+            assert!(report.pricing_gaps.is_empty());
         }
     }
 
@@ -1280,6 +1275,30 @@ mod tests {
         let by_id = |id: &str| top.rows.iter().find(|r| r.run_id == id).unwrap();
         assert!(!caveat_codes(by_id("run_partial")).contains(&"unpriced_model"));
         assert!(caveat_codes(by_id("run_unknown_model")).contains(&"unpriced_model"));
+    }
+
+    #[test]
+    fn top_row_usd_and_caveats_share_one_unpriceable_cause() {
+        let mut unresolved = measured(record("run_unresolved", "exec_unresolved"), 1_000_000, 0, 0, 0);
+        unresolved.driver = None;
+        unresolved.model = Some("claude-sonnet-5".to_owned());
+        let mut priced = with_claude_driver(measured(record("run_priced", "exec_priced"), 1_000_000, 0, 0, 0));
+        priced.model = Some("claude-sonnet-5".to_owned());
+
+        let top = build_top_cost_report(0, i64::MAX, 10, &[unresolved, priced], true, 0);
+        let by_id = |id: &str| top.rows.iter().find(|r| r.run_id == id).unwrap();
+
+        let unresolved_row = by_id("run_unresolved");
+        assert_eq!(unresolved_row.estimated_usd, None);
+        assert!(!unresolved_row.unsplit_cache_write);
+        assert!(!caveat_codes(unresolved_row).contains(&"estimate_only"));
+        assert!(!caveat_codes(unresolved_row).contains(&"unsplit_cache_write"));
+        assert!(caveat_codes(unresolved_row).contains(&"driver_not_recorded"));
+
+        let priced_row = by_id("run_priced");
+        assert!(priced_row.estimated_usd.is_some());
+        assert!(caveat_codes(priced_row).contains(&"estimate_only"));
+        assert_eq!(top.pricing_gaps, vec!["claude-sonnet-5".to_owned()]);
     }
 
     #[test]
