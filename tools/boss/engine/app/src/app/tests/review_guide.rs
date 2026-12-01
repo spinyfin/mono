@@ -1124,12 +1124,10 @@ async fn a_guide_for_an_older_comparison_is_not_current_when_the_pr_has_moved() 
 #[tokio::test]
 async fn opens_are_counted_per_arm_while_the_experiment_runs() {
     let f = Fixture::new(false);
-    for flag in [
-        "review_guide_generation",
-        boss_feature_flags::REVIEW_GUIDE_WHEN_READY_EXPERIMENT,
-    ] {
-        f.state.feature_flags.set(flag, true).unwrap();
-    }
+    f.state
+        .feature_flags
+        .set(boss_feature_flags::REVIEW_GUIDE_WHEN_READY_EXPERIMENT, true)
+        .unwrap();
     f.state
         .feature_flags
         .set(boss_feature_flags::REVIEW_GUIDE_WHEN_READY_AB_SPLIT_FLAG, false)

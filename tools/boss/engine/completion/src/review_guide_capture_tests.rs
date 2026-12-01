@@ -50,8 +50,9 @@ async fn divergent_probe(existing: bool) {
     crate::work::test_support::set_before_packet_read_hook(Box::new(|| {
         panic!("poller pre-spawn path must not read the packet blob");
     }));
-    let handle = reconcile_review_guide_source_with_collector(db.clone(), default_flags(), request(), collector.clone())
-        .expect("new probe must resolve REST identity");
+    let handle =
+        reconcile_review_guide_source_with_collector(db.clone(), default_flags(), request(), collector.clone())
+            .expect("new probe must resolve REST identity");
     crate::work::test_support::set_before_packet_read_hook(Box::new(|| {}));
     handle.await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), usize::from(!existing));
@@ -190,8 +191,9 @@ async fn coalesced_newer_sequence_is_handed_off_so_an_older_comparison_cannot_wi
         })
         .observation_sequence(1)
         .build();
-    let handle_a = reconcile_review_guide_source_with_collector(db.clone(), default_flags(), request_a, collector.clone())
-        .expect("comparison A must start");
+    let handle_a =
+        reconcile_review_guide_source_with_collector(db.clone(), default_flags(), request_a, collector.clone())
+            .expect("comparison A must start");
     tokio::time::timeout(std::time::Duration::from_secs(10), a_started_rx.recv())
         .await
         .expect("comparison A started collecting")

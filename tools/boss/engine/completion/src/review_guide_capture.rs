@@ -633,6 +633,7 @@ pub fn reconcile_review_guide_source_with_collector(
                         apply_capture_result(
                             CapturePersistContext {
                                 work_db: &work_db,
+                                feature_flags: &feature_flags,
                                 root_task_id: &root_task_id,
                                 pr_url: &pr_url,
                             },
