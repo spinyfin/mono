@@ -12,8 +12,8 @@ CI-remediation workers are never armed with this hook: their brief instructs
 
 The PreToolUse payload arrives as JSON on stdin; a decision JSON is written to
 stdout. Unlike the Boss safety guards this one fails OPEN: an unparseable
-payload or an unexpected tool is approved. It is an efficiency nudge, not a
-boundary.
+payload, unsupported shell syntax, or an unexpected tool is approved. It is an
+efficiency nudge, not a boundary.
 """
 import json
 import os
@@ -21,15 +21,12 @@ import re
 import shlex
 import sys
 
-ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-DELIMS = {"&&", "||", ";", "|", "&", "(", ")", "{", "}", "!"}
-
-# Words that run the next command; the watch command follows them.
-WRAPPERS = {"env", "command", "builtin", "exec", "nohup", "time", "sudo", "nice", "stdbuf"}
-SHELLS = {"sh", "bash", "zsh"}
+# COMMAND_TOKENIZER_FRAGMENT
 
 # `gh` global flags that take a value as a separate token.
 GH_VALUE_FLAGS = {"-R", "--repo", "--hostname"}
+
+SHELLS = {"sh", "bash", "zsh"}
 
 MAX_DEPTH = 3
 
@@ -50,51 +47,9 @@ def emit(decision, reason=None):
     sys.exit(0)
 
 
-def command_groups(command):
-    try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|(){}")
-        lexer.whitespace_split = True
-        tokens = list(lexer)
-    except Exception:
-        tokens = command.split()
-    groups = []
-    cur = []
-    for tok in tokens:
-        if tok in DELIMS or (tok and set(tok) <= set(";&|(){}")):
-            if cur:
-                groups.append(cur)
-            cur = []
-        else:
-            cur.append(tok)
-    if cur:
-        groups.append(cur)
-    return groups
-
-
-def skip_wrappers(words):
-    """Drop leading env assignments and wrapper commands (`env`, `timeout 60`)."""
-    i = 0
-    while i < len(words):
-        word = words[i]
-        base = os.path.basename(word)
-        if ENV_ASSIGN_RE.match(word):
-            i += 1
-        elif base in WRAPPERS:
-            i += 1
-        elif base == "timeout":
-            i += 1
-            while i < len(words) and words[i].startswith("-"):
-                i += 1
-            if i < len(words):
-                i += 1  # the duration
-        else:
-            break
-    return words[i:]
-
-
 def watch_command(group, depth=0):
     """The offending command text when `group` waits on CI, else None."""
-    rest = skip_wrappers(group)
+    rest = strip_prefixes(group)
     if not rest:
         return None
     prog = os.path.basename(rest[0])
@@ -102,11 +57,7 @@ def watch_command(group, depth=0):
         for j in range(1, len(rest) - 1):
             flag = rest[j]
             if flag.startswith("-") and not flag.startswith("--") and "c" in flag[1:]:
-                for inner in command_groups(rest[j + 1]):
-                    found = watch_command(inner, depth + 1)
-                    if found:
-                        return found
-                break
+                return inspect_shell_body(rest[j + 1], depth)
         return None
     if prog != "gh":
         return None
@@ -134,6 +85,19 @@ def watch_command(group, depth=0):
     return None
 
 
+def inspect_shell_body(body, depth):
+    records = command_records(body)
+    if any(group.error for group in records):
+        return None
+    for inner in records:
+        if not inner:
+            continue
+        found = watch_command(inner, depth + 1)
+        if found:
+            return found
+    return None
+
+
 def main():
     try:
         payload = json.load(sys.stdin)
@@ -149,7 +113,12 @@ def main():
     command = tool_input.get("command")
     if not isinstance(command, str) or not command.strip():
         emit("approve")
-    for group in command_groups(command):
+    records = command_records(command)
+    if any(group.error for group in records):
+        emit("approve")
+    for group in records:
+        if not group:
+            continue
         found = watch_command(group)
         if found:
             emit("block", REASON.format(cmd=found))

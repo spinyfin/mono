@@ -37,7 +37,11 @@ def emit(decision, reason=None):
 
 def count_lines(path):
     """Number of lines in the text file at `path`, or None when it is binary
-    or cannot be read."""
+    or cannot be read.
+
+    Stops once the count is already over MAX_UNRANGED_LINES: only 'more than
+    the cap' matters, so a multi-GB log is not scanned in full.
+    """
     lines = 0
     last = b"\n"
     try:
@@ -52,6 +56,8 @@ def count_lines(path):
                 first = False
                 lines += chunk.count(b"\n")
                 last = chunk[-1:]
+                if lines > MAX_UNRANGED_LINES:
+                    return lines
     except OSError:
         return None
     if last != b"\n":
@@ -80,12 +86,17 @@ def main():
         emit("approve")
     if has_value(tool_input.get("offset")) and has_value(tool_input.get("limit")):
         emit("approve")
+    if has_value(tool_input.get("pages")):
+        emit("approve")
 
     if not os.path.isabs(path):
         cwd = payload.get("cwd")
         base = cwd if isinstance(cwd, str) and cwd else os.getcwd()
         path = os.path.join(base, path)
     if not os.path.isfile(path):
+        emit("approve")
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".pdf", ".ipynb"):
         emit("approve")
     lines = count_lines(path)
     if lines is None or lines <= MAX_UNRANGED_LINES:

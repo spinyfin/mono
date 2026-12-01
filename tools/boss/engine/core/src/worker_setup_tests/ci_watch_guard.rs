@@ -4,10 +4,10 @@
 use super::super::*;
 use super::helpers::*;
 use crate::driver::LaunchOptions;
-use boss_engine_driver::experiment_guards::{CI_WATCH_GUARD_SCRIPT, CI_WATCH_GUARD_SCRIPT_NAME};
+use boss_engine_driver::experiment_guards::{CI_WATCH_GUARD_SCRIPT_NAME, ci_watch_guard_script};
 
 fn run_ci_guard_raw(stdin: &str) -> (String, String) {
-    run_guard_script(CI_WATCH_GUARD_SCRIPT_NAME, CI_WATCH_GUARD_SCRIPT, stdin)
+    run_guard_script(CI_WATCH_GUARD_SCRIPT_NAME, ci_watch_guard_script(), stdin)
 }
 
 fn run_ci_guard(command: &str) -> (String, String) {
@@ -40,10 +40,16 @@ fn a_watch_hidden_in_a_compound_or_wrapped_command_is_still_refused() {
         "jj git fetch; gh run watch",
         "gh pr checks --watch | tee out.txt",
         "env GH_TOKEN=x gh pr checks --watch",
+        "env -u GH_TOKEN gh pr checks --watch",
         "timeout 600 gh pr checks --watch",
+        "timeout -s KILL 600 gh run watch",
+        "timeout -s SIGTERM 10 gh pr checks --watch",
         "bash -c 'gh pr checks --watch'",
         "sh -lc \"gh run watch 9\"",
         "FOO=1 gh run watch",
+        "echo ready\ngh pr checks --watch",
+        "jj git push\ngh run watch",
+        "bash -c 'echo ready\ngh pr checks --watch'",
     ] {
         let (decision, _) = run_ci_guard(command);
         assert_eq!(decision, "block", "{command}");
@@ -63,6 +69,8 @@ fn one_shot_ci_reads_and_other_commands_are_approved() {
         "echo gh pr checks --watch",
         "rg -n 'gh run watch' docs/",
         "git commit -m 'gh pr checks --watch'",
+        "git commit -m 'title\ngh pr checks --watch'",
+        "echo 'gh run watch'",
         "bazel test //...",
         "gh pr diff --watch-me",
     ] {
@@ -112,7 +120,8 @@ fn a_treated_standard_worker_gets_the_ci_watch_gate_on_the_bash_tool() {
         serde_json::from_str(&render_settings_json_with_options(&input, &ClaudeDriver, &treated())).unwrap();
     let (matcher, command) = ci_watch_command(&parsed).expect("treated worker carries the CI-watch gate");
     assert_eq!(matcher, "Bash");
-    assert!(command.starts_with("python3 "), "{command}");
+    assert!(command.contains("[ -f "), "{command}");
+    assert!(command.contains("] || exit 0; python3 "), "{command}");
     assert!(
         command.contains(&shell_quote(&ci_watch_guard_script_path().display().to_string())),
         "{command}"
@@ -180,5 +189,44 @@ fn writing_the_workspace_materialises_the_ci_watch_gate_only_when_treated() {
     assert!(!script.exists(), "an untreated launch writes no CI-watch gate");
 
     write_workspace_files_with_options(&input, &ClaudeDriver, &treated()).unwrap();
-    assert_eq!(std::fs::read_to_string(&script).unwrap(), CI_WATCH_GUARD_SCRIPT);
+    assert_eq!(std::fs::read_to_string(&script).unwrap(), ci_watch_guard_script());
+}
+
+#[test]
+fn a_missing_ci_watch_script_fails_open_instead_of_exit_2() {
+    let _shared = lock_shared_settings_dir();
+    let _home = ClaudeConfigGuard::new();
+    let dir = TempDir::new().unwrap();
+    let input = WorkerSetupInput {
+        workspace_path: dir.path().to_path_buf(),
+        ..sample_input()
+    };
+    write_workspace_files_with_options(&input, &ClaudeDriver, &treated()).unwrap();
+    let parsed: serde_json::Value =
+        serde_json::from_str(&render_settings_json_with_options(&input, &ClaudeDriver, &treated())).unwrap();
+    let command = ci_watch_command(&parsed)
+        .expect("treated worker carries the CI-watch gate")
+        .1;
+    let script = ci_watch_guard_script_path();
+    assert!(script.exists(), "the rendered command names a materialised script");
+    std::fs::remove_file(&script).unwrap();
+
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&command)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_ne!(
+        out.status.code(),
+        Some(2),
+        "a reaped cost-guard script must not be Claude Code's blocking exit; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success(),
+        "missing cost-guard script must fail open: {:?}\nstderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
