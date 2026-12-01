@@ -595,6 +595,8 @@ struct ServerStateOverrides {
     /// Coordinator-reset handoff wait. `None` uses the production timeout.
     coordinator_handoff_timeout: Option<std::time::Duration>,
     coordinator_handoff_delivery: Option<Arc<dyn boss_engine_runtime::coordinator_tmux::inbox::HandoffDelivery>>,
+    /// Chat backend delivery timeout override for tests. `None` uses `DELIVERY_TIMEOUT`.
+    coordinator_chat_delivery_timeout: Option<std::time::Duration>,
     /// Tmux handle used for worker tmux operations (boot-time adoption,
     /// teardown, live inspection). `None` resolves the system `tmux` binary.
     tmux: Option<boss_tmux::Tmux>,
@@ -812,6 +814,8 @@ struct ServerState {
     coordinator_handoff_timeout: std::time::Duration,
     #[builder(default = Arc::new(boss_engine_runtime::coordinator_tmux::inbox::ClaudeInbox))]
     coordinator_handoff_delivery: Arc<dyn boss_engine_runtime::coordinator_tmux::inbox::HandoffDelivery>,
+    #[builder(default = boss_engine_runtime::coordinator_tmux::inbox::DELIVERY_TIMEOUT)]
+    coordinator_chat_delivery_timeout: std::time::Duration,
     /// Set while a detached coordinator reset is running, so a repeated
     /// request is refused instead of stacking a second handoff wait.
     #[builder(default)]
@@ -1435,6 +1439,7 @@ impl ServerState {
             pr_state_checker: pr_state_checker_override,
             coordinator_handoff_timeout: coordinator_handoff_timeout_override,
             coordinator_handoff_delivery: coordinator_handoff_delivery_override,
+            coordinator_chat_delivery_timeout: coordinator_chat_delivery_timeout_override,
             tmux: tmux_override,
             coordinator_tmux: coordinator_tmux_override,
             coordinator_working_directory: coordinator_working_directory_override,
@@ -1992,6 +1997,7 @@ impl ServerState {
                 ))
                 .maybe_coordinator_handoff_timeout(coordinator_handoff_timeout_override)
                 .maybe_coordinator_handoff_delivery(coordinator_handoff_delivery_override)
+                .maybe_coordinator_chat_delivery_timeout(coordinator_chat_delivery_timeout_override)
                 .maybe_resolved_tmux_override(tmux_override)
                 .maybe_coordinator_tmux_override(coordinator_tmux_override)
                 .maybe_coordinator_working_directory_override(coordinator_working_directory_override)

@@ -1,0 +1,389 @@
+//! Engine-prompt handoff delivery for the native coordinator chat backend.
+//!
+//! Implements [`super::inbox::HandoffDelivery`] over
+//! [`boss_engine_coordinator_chat::ChatService`] so reset requests, handoff
+//! write authorization deliveries/redeliveries, and prompt-changed nudges all
+//! travel through the single-flight engine turn queue with wire-confirmed
+//! delivery and ACP prompt-response turn boundaries.
+//!
+//! Mapping onto the queue:
+//! - [`HandoffDelivery::deliver`] / [`HandoffDelivery::deliver_locked`]:
+//!   appends the prompt to the intent log, releases the lifecycle lock, and
+//!   waits up to [`super::inbox::DELIVERY_TIMEOUT`] for the host's wire echo
+//!   confirming `session/prompt` was sent. On deadline expiry the entry is
+//!   withdrawn from the queue (`WithdrawReason::Timeout`) so it can never be
+//!   delivered late, and the error names the factual queue wait state (for
+//!   example, that the coordinator is mid-turn).
+//! - [`HandoffDelivery::deliver_accepted`]: reports acceptance once the prompt
+//!   is durable in `intent.jsonl`, releases the lifecycle lock, and returns a
+//!   [`PendingConfirmation`] that resolves when `session/prompt` is sent on
+//!   the wire (withdrawing the queued entry if dropped before confirmation).
+//! - Turn end: the ACP JSON-RPC response to that `session/prompt`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use boss_engine_coordinator_chat::{
+    ChatService, ConnectionStatus, EnginePromptTurnEnd, EnginePromptWaitReason, PromptOrigin, QueuedPrompt,
+    StalePromptFilter, WithdrawReason,
+};
+use serde_json::json;
+
+use super::inbox::{DELIVERY_TIMEOUT, HandoffDelivery, PendingConfirmation, PendingTurnEnd};
+use super::{CoordinatorTmuxRecord, Tmux, reset_handoff};
+
+/// Audit event name mirroring `coordinator_inbox_delivery_stage` for the chat
+/// backend transport.
+pub const CHAT_DELIVERY_STAGE_EVENT: &str = "coordinator_chat_delivery_stage";
+
+/// Prefix carried by engine reset requests (see `reset_handoff.rs`).
+pub const RESET_REQUEST_MARKER_PREFIX: &str = "[Boss reset request id=";
+
+/// Prefix carried by handoff authorization deliveries (see `coordinator_handoff.rs`).
+pub const AUTHORIZATION_MARKER_PREFIX: &str = "[Boss handoff authorization id=";
+
+/// Predicate checking whether a `[Boss handoff authorization id=<id>]` prompt
+/// is still pending in this engine for `(authorization_id, spawn_token)`.
+pub type AuthorizationPendingFn = dyn Fn(&str, &str) -> bool + Send + Sync;
+pub type AuthorizationPendingChecker = Arc<AuthorizationPendingFn>;
+
+/// [`HandoffDelivery`] implementation backed by a live [`ChatService`].
+pub struct ChatDelivery {
+    service: Option<ChatService>,
+    timeout: Duration,
+}
+
+impl ChatDelivery {
+    /// Construct a chat delivery transport using the production
+    /// [`DELIVERY_TIMEOUT`].
+    pub fn new(service: ChatService) -> Self {
+        Self::with_timeout(service, DELIVERY_TIMEOUT)
+    }
+
+    /// Construct a chat delivery transport with an explicit delivery deadline
+    /// (for tests).
+    pub fn with_timeout(service: ChatService, timeout: Duration) -> Self {
+        Self {
+            service: Some(service),
+            timeout,
+        }
+    }
+
+    /// Construct from an optional live [`ChatService`]. When `None`, delivery
+    /// fails cleanly before `service_resolved` with an actionable error.
+    pub fn from_optional(service: Option<ChatService>, timeout: Duration) -> Self {
+        Self { service, timeout }
+    }
+
+    fn resolve_service(&self, record: &CoordinatorTmuxRecord, stages: &Stages) -> Result<ChatService> {
+        let Some(service) = self.service.as_ref() else {
+            bail!("coordinator chat service is not running");
+        };
+        if record.chat_generation_id.as_deref() != Some(service.generation_id()) {
+            bail!(
+                "coordinator chat service generation ({}) does not match live record ({:?})",
+                service.generation_id(),
+                record.chat_generation_id
+            );
+        }
+        if let ConnectionStatus::Stopped { reason } = service.status().borrow().clone() {
+            bail!("coordinator chat service is stopped: {reason}");
+        }
+        stages.reached("service_resolved");
+        Ok(service.clone())
+    }
+
+    async fn queue_and_await_sent(
+        &self,
+        record: &CoordinatorTmuxRecord,
+        prompt: &str,
+        guard: Option<tokio::sync::MutexGuard<'_, ()>>,
+    ) -> Result<EnginePromptTurnEnd> {
+        let stages = Arc::new(Stages::new(self.timeout));
+        let service = self.resolve_service(record, &stages)?;
+        let mut delivery = service
+            .queue_engine_prompt_tracked(prompt.to_owned())
+            .await
+            .context("queueing engine prompt on chat backend")?;
+        let intent_id = delivery.intent_id();
+        stages.reached("intent_queued");
+        if let Some(guard) = guard {
+            drop(guard);
+            stages.reached("lifecycle_lock_released");
+        }
+        match tokio::time::timeout(self.timeout, delivery.wait_sent()).await {
+            Ok(Ok(())) => {
+                stages.reached("prompt_sent");
+                Ok(delivery.into_turn_end())
+            }
+            Ok(Err(error)) => {
+                stages.reached("prompt_failed");
+                Err(anyhow!("{error}"))
+            }
+            Err(_) => {
+                let wait_reason = service.queue_wait_reason(intent_id).await.ok();
+                let withdrawn = service.withdraw_engine_prompt(intent_id, WithdrawReason::Timeout).await;
+                if matches!(withdrawn, Ok(false)) && matches!(delivery.try_sent(), Some(Ok(()))) {
+                    // Wire echo beat the withdrawal race: the prompt was actually sent.
+                    stages.reached("prompt_sent");
+                    return Ok(delivery.into_turn_end());
+                }
+                let was_withdrawn = matches!(withdrawn, Ok(true));
+                if was_withdrawn {
+                    stages.reached("prompt_withdrawn");
+                }
+                Err(stages.expiry_error(wait_reason.as_ref(), was_withdrawn))
+            }
+        }
+    }
+
+    /// Like [`HandoffDelivery::deliver_locked`], returning a `'static`
+    /// [`PendingTurnEnd`] future so wrappers that construct [`ChatDelivery`]
+    /// per call can forward the turn-end waiter without borrowing `self`.
+    pub async fn deliver_locked_turn_end(
+        &self,
+        record: &CoordinatorTmuxRecord,
+        prompt: &str,
+        guard: tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<PendingTurnEnd> {
+        let turn_end = self.queue_and_await_sent(record, prompt, Some(guard)).await?;
+        Ok(Box::pin(async move {
+            turn_end.wait().await;
+        }))
+    }
+}
+
+#[async_trait::async_trait]
+impl HandoffDelivery for ChatDelivery {
+    async fn deliver(&self, _tmux: &Tmux, record: &CoordinatorTmuxRecord, prompt: &str) -> Result<()> {
+        self.queue_and_await_sent(record, prompt, None).await.map(|_| ())
+    }
+
+    async fn deliver_locked<'a>(
+        &'a self,
+        _tmux: &'a Tmux,
+        record: &'a CoordinatorTmuxRecord,
+        prompt: &str,
+        guard: tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>> {
+        self.deliver_locked_turn_end(record, prompt, guard).await
+    }
+
+    async fn deliver_accepted<'a>(
+        &'a self,
+        _tmux: &'a Tmux,
+        record: &'a CoordinatorTmuxRecord,
+        prompt: &str,
+        guard: tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<PendingConfirmation> {
+        let stages = Arc::new(Stages::new(self.timeout));
+        let service = self.resolve_service(record, &stages)?;
+        let mut delivery = service
+            .queue_engine_prompt_tracked(prompt.to_owned())
+            .await
+            .context("queueing engine prompt on chat backend")?;
+        let intent_id = delivery.intent_id();
+        stages.reached("intent_queued");
+        drop(guard);
+        stages.reached("lifecycle_lock_released");
+        let mut withdraw_on_drop = WithdrawOnDrop::new(service, intent_id, stages.clone());
+        Ok(Box::pin(async move {
+            match delivery.wait_sent().await {
+                Ok(()) => {
+                    withdraw_on_drop.disarm();
+                    stages.reached("prompt_sent");
+                    let turn_end = delivery.into_turn_end();
+                    Ok(Box::pin(async move {
+                        turn_end.wait().await;
+                    }) as PendingTurnEnd)
+                }
+                Err(error) => {
+                    withdraw_on_drop.disarm();
+                    stages.reached("prompt_failed");
+                    Err(anyhow!("{error}"))
+                }
+            }
+        }))
+    }
+}
+
+/// Withdraws an unconfirmed queued prompt if the caller drops the
+/// [`PendingConfirmation`] future (for example when
+/// `AUTHORIZATION_CONFIRMATION_TIMEOUT` elapses).
+struct WithdrawOnDrop {
+    service: ChatService,
+    intent_id: u64,
+    stages: Arc<Stages>,
+    armed: bool,
+}
+
+impl WithdrawOnDrop {
+    fn new(service: ChatService, intent_id: u64, stages: Arc<Stages>) -> Self {
+        Self {
+            service,
+            intent_id,
+            stages,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for WithdrawOnDrop {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let service = self.service.clone();
+        let intent_id = self.intent_id;
+        let stages = self.stages.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if matches!(
+                    service.withdraw_engine_prompt(intent_id, WithdrawReason::Timeout).await,
+                    Ok(true)
+                ) {
+                    stages.reached("prompt_withdrawn");
+                }
+            });
+        }
+    }
+}
+
+/// Records each chat delivery stage to the engine audit log so stalls and
+/// mid-turn waits are as observable as inbox delivery stages.
+struct Stages {
+    started: std::time::Instant,
+    timeout: Duration,
+}
+
+impl Stages {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            timeout,
+        }
+    }
+
+    fn reached(&self, stage: &'static str) {
+        crate::audit::record_event(
+            CHAT_DELIVERY_STAGE_EVENT,
+            &json!({
+                "stage": stage,
+                "elapsed_ms": self.started.elapsed().as_millis(),
+                "ts_epoch_ms": boss_engine_utils::epoch_time::now_epoch_ms(),
+            }),
+        );
+        tracing::info!(
+            stage,
+            elapsed_ms = self.started.elapsed().as_millis(),
+            "coordinator chat delivery"
+        );
+    }
+
+    fn expiry_error(&self, wait_reason: Option<&EnginePromptWaitReason>, withdrawn: bool) -> anyhow::Error {
+        let secs = self.timeout.as_secs();
+        let withdrawn_note = if withdrawn {
+            " (the request was withdrawn from the queue)"
+        } else {
+            ""
+        };
+        let detail = match wait_reason {
+            Some(EnginePromptWaitReason::CoordinatorMidTurn) => {
+                format!("after the request was queued: the coordinator is mid-turn{withdrawn_note}")
+            }
+            Some(EnginePromptWaitReason::AwaitingHostEcho) => {
+                "after the request was written to the agent host: the agent host did not confirm it before the deadline"
+                    .to_owned()
+            }
+            Some(EnginePromptWaitReason::HostNotLive { status }) => {
+                format!(
+                    "after the request was queued: the agent host connection is not live ({status}){withdrawn_note}"
+                )
+            }
+            Some(EnginePromptWaitReason::SessionNotReady) => {
+                format!("after the request was queued: the ACP session is not ready{withdrawn_note}")
+            }
+            Some(EnginePromptWaitReason::SessionFailed { reason }) => {
+                format!("after the request was queued: the chat session failed ({reason})")
+            }
+            Some(EnginePromptWaitReason::QueuedBehindEnginePrompt) => {
+                format!("after the request was queued behind an earlier engine prompt{withdrawn_note}")
+            }
+            Some(EnginePromptWaitReason::NotWaiting) | None => {
+                format!("after the request was queued{withdrawn_note}")
+            }
+        };
+        anyhow!("coordinator prompt delivery deadline ({secs}s) expired {detail}")
+    }
+}
+
+/// Extract `<id>` from a `[Boss reset request id=<id>]` engine prompt.
+pub fn extract_reset_request_id(prompt: &str) -> Option<&str> {
+    prompt
+        .strip_prefix(RESET_REQUEST_MARKER_PREFIX)
+        .and_then(|rest| rest.split(']').next())
+        .filter(|id| !id.is_empty())
+}
+
+/// Extract `<id>` from a `[Boss handoff authorization id=<id>]` engine prompt.
+pub fn extract_authorization_id(prompt: &str) -> Option<&str> {
+    prompt
+        .strip_prefix(AUTHORIZATION_MARKER_PREFIX)
+        .and_then(|rest| rest.split(']').next())
+        .filter(|id| !id.is_empty())
+}
+
+/// True when `prompt` is a queued engine prompt carrying a reset or
+/// authorization id that this engine no longer holds for `spawn_token` (for
+/// example after an engine restart). Non-id engine prompts (session-start
+/// brief, prompt-changed nudge) and operator prompts are never stale.
+pub fn is_stale_engine_prompt(
+    prompt: &QueuedPrompt,
+    spawn_token: &str,
+    is_authorization_pending: Option<&AuthorizationPendingFn>,
+) -> bool {
+    if prompt.origin != PromptOrigin::Engine {
+        return false;
+    }
+    if let Some(reset_id) = extract_reset_request_id(prompt.text()) {
+        return !reset_handoff::is_request_pending_for(reset_id, spawn_token);
+    }
+    if let Some(auth_id) = extract_authorization_id(prompt.text()) {
+        return !is_authorization_pending.is_some_and(|check| check(auth_id, spawn_token));
+    }
+    false
+}
+
+/// Build the [`StalePromptFilter`] installed on a generation's [`ChatService`]
+/// so stale reset/authorization prompts in `intent.jsonl` are withdrawn with
+/// [`WithdrawReason::StaleOnRestart`] when catch-up finishes after a restart.
+pub fn stale_prompt_filter(
+    spawn_token: String,
+    is_authorization_pending: Option<AuthorizationPendingChecker>,
+) -> StalePromptFilter {
+    StalePromptFilter::new(move |prompt| {
+        is_stale_engine_prompt(prompt, &spawn_token, is_authorization_pending.as_deref())
+    })
+}
+
+/// Deliver an adopted session's prompt-changed nudge through [`ChatDelivery`]
+/// so it gains wire-confirmed delivery proof rather than fire-and-forget queueing.
+pub(super) async fn deliver_prompt_change_nudge(
+    service: Option<&ChatService>,
+    tmux: &Tmux,
+    record: &CoordinatorTmuxRecord,
+    message: &str,
+    timeout: Option<Duration>,
+) -> Result<()> {
+    let delivery = ChatDelivery::from_optional(service.cloned(), timeout.unwrap_or(DELIVERY_TIMEOUT));
+    delivery.deliver(tmux, record, message).await
+}
+
+#[cfg(test)]
+#[path = "chat_delivery_tests.rs"]
+mod tests;

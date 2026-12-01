@@ -47,12 +47,15 @@ pub trait HandoffDelivery: Send + Sync {
     }
 
     /// Deliver a prompt whose acceptance matters now but whose confirmation
-    /// may legitimately outlast [`DELIVERY_TIMEOUT`]: the coordinator reads
-    /// its inbox at an input boundary, so a request it made itself mid-turn
-    /// (`boss handoff show`) is only confirmed when that turn ends. Resolves
-    /// once the inbox has accepted the frame, releasing `guard`, and returns
-    /// the confirmation for the caller to await separately. Implementations
-    /// without a separate acceptance step confirm in full before returning.
+    /// may legitimately outlast [`DELIVERY_TIMEOUT`]: on the terminal backend
+    /// the coordinator reads its inbox at an input boundary, and on the chat
+    /// backend the turn queue waits for any active turn to finish, so a request
+    /// the coordinator made itself mid-turn (`boss handoff show --redeliver`)
+    /// is only confirmed when that turn ends. Resolves once the transport has
+    /// accepted the prompt (inbox frame written or intent-log entry durable),
+    /// releasing `guard`, and returns the confirmation for the caller to await
+    /// separately. Implementations without a separate acceptance step confirm
+    /// in full before returning.
     async fn deliver_accepted<'a>(
         &'a self,
         tmux: &'a Tmux,
@@ -68,12 +71,13 @@ pub trait HandoffDelivery: Send + Sync {
     }
 }
 
-/// Confirmation of a delivery whose frame the coordinator's inbox has already
-/// accepted; see [`HandoffDelivery::deliver_accepted`].
+/// Confirmation of a delivery already accepted by the transport (inbox frame
+/// written or chat intent logged); see [`HandoffDelivery::deliver_accepted`].
 pub type PendingConfirmation =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<PendingTurnEnd>> + Send + 'static>>;
 
-/// End of the turn started by a confirmed inbox delivery.
+/// End of the turn started by a confirmed delivery (transcript `end_turn` for
+/// the inbox transport, ACP `session/prompt` response for the chat transport).
 pub type PendingTurnEnd = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>;
 
 /// Bound on registration lookup, connect and delivery confirmation. Delivery

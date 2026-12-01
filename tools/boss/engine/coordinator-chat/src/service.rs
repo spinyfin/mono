@@ -32,7 +32,9 @@ mod lines;
 mod push;
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -42,7 +44,8 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use self::actor::{Actor, ActorInit, Command};
 pub use self::host_link::{ConnectError, HostConnection, HostEndpoint, HostFrame, LinkError, WriteHook};
 pub use self::push::{ChatPush, DELTA_PUBLISH_INTERVAL};
-use crate::intent::{IntentRecordKind, read_intent_file_if_exists};
+use crate::intent::{IntentRecordKind, WithdrawReason, read_intent_file_if_exists};
+use crate::queue::QueuedPrompt;
 use crate::redact::CredentialRedactor;
 use crate::reducer::DEFAULT_TOOL_TEXT_LIMIT;
 use crate::retention::Generation;
@@ -93,6 +96,130 @@ pub struct ServiceTuning {
     pub takeover_timeout: Duration,
     /// Optional test hook invoked before each socket write; `None` in production.
     pub write_hook: Option<WriteHook>,
+    /// Optional predicate evaluated after catch-up (before dispatching queued
+    /// prompts) to withdraw stale queued engine prompts whose in-memory
+    /// correlation ids this engine no longer holds (e.g. after an engine
+    /// restart). Matching prompts are withdrawn with
+    /// [`WithdrawReason::StaleOnRestart`].
+    pub stale_prompt_filter: Option<StalePromptFilter>,
+}
+
+/// Predicate identifying queued engine prompts that should be withdrawn with
+/// [`WithdrawReason::StaleOnRestart`] when catch-up finishes.
+#[derive(Clone)]
+pub struct StalePromptFilter(Arc<dyn Fn(&QueuedPrompt) -> bool + Send + Sync>);
+
+impl StalePromptFilter {
+    pub fn new(predicate: impl Fn(&QueuedPrompt) -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(predicate))
+    }
+
+    pub fn is_stale(&self, prompt: &QueuedPrompt) -> bool {
+        (self.0)(prompt)
+    }
+}
+
+impl fmt::Debug for StalePromptFilter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("StalePromptFilter(..)")
+    }
+}
+
+/// Tracks one engine prompt from durable intent-log acceptance through wire
+/// dispatch (`session/prompt` observed in the host journal) to turn completion
+/// (the JSON-RPC response to that `session/prompt`).
+pub struct EnginePromptDelivery {
+    intent_id: u64,
+    sent: oneshot::Receiver<Result<(), ChatError>>,
+    finished: oneshot::Receiver<()>,
+}
+
+/// Resolves once the ACP adapter returns the JSON-RPC response to a sent
+/// engine prompt.
+pub struct EnginePromptTurnEnd {
+    finished: oneshot::Receiver<()>,
+}
+
+impl EnginePromptDelivery {
+    pub(super) fn new(
+        intent_id: u64,
+        sent: oneshot::Receiver<Result<(), ChatError>>,
+        finished: oneshot::Receiver<()>,
+    ) -> Self {
+        Self {
+            intent_id,
+            sent,
+            finished,
+        }
+    }
+
+    pub fn intent_id(&self) -> u64 {
+        self.intent_id
+    }
+
+    /// Wait until `session/prompt` for this intent is echoed in the host wire
+    /// journal, or fail if the chat service stops or the session enters
+    /// `Failed` beforehand.
+    pub async fn wait_sent(&mut self) -> Result<(), ChatError> {
+        match (&mut self.sent).await {
+            Ok(result) => result,
+            Err(_) => Err(ChatError::NotRunning(
+                "the chat service stopped before the engine prompt was sent".to_owned(),
+            )),
+        }
+    }
+
+    /// Non-blocking check for whether wire dispatch already completed (for
+    /// example, racing a delivery deadline expiry).
+    pub fn try_sent(&mut self) -> Option<Result<(), ChatError>> {
+        match self.sent.try_recv() {
+            Ok(result) => Some(result),
+            Err(oneshot::error::TryRecvError::Empty) => None,
+            Err(oneshot::error::TryRecvError::Closed) => Some(Err(ChatError::NotRunning(
+                "the chat service stopped before the engine prompt was sent".to_owned(),
+            ))),
+        }
+    }
+
+    /// Consume this handle once sent and return the turn-completion waiter.
+    pub fn into_turn_end(self) -> EnginePromptTurnEnd {
+        EnginePromptTurnEnd {
+            finished: self.finished,
+        }
+    }
+}
+
+impl EnginePromptTurnEnd {
+    /// Wait until the adapter answers the `session/prompt` request that started
+    /// this turn. If the service stops before a response is observed, stay
+    /// pending so the caller's grace timeout bounds the wait.
+    pub async fn wait(self) {
+        if self.finished.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Factual reason a queued engine prompt has not yet been confirmed sent on
+/// the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnginePromptWaitReason {
+    /// The coordinator is currently running a turn (an in-flight prompt or
+    /// open agent-started turn) ahead of this entry.
+    CoordinatorMidTurn,
+    /// Another engine prompt is queued ahead of this entry with no active turn.
+    QueuedBehindEnginePrompt,
+    /// The `session/prompt` line was written to the agent host socket, awaiting
+    /// the host's wire-journal echo.
+    AwaitingHostEcho,
+    /// The service is connecting, catching up, or reconnecting to `boss-agent-host`.
+    HostNotLive { status: String },
+    /// The ACP session is not yet established (`session_id` is `None`).
+    SessionNotReady,
+    /// The ACP session entered `Failed`.
+    SessionFailed { reason: String },
+    /// The prompt is no longer waiting (already sent, finished, or withdrawn).
+    NotWaiting,
 }
 
 impl Default for ServiceTuning {
@@ -278,6 +405,32 @@ impl ChatService {
     /// never interrupt a turn. Returns the prompt's intent id.
     pub async fn queue_engine_prompt(&self, text: String) -> Result<u64, ChatError> {
         self.ask(|reply| Command::QueueEngine { text, reply }).await?
+    }
+
+    /// Like [`Self::queue_engine_prompt`], returning a delivery handle that
+    /// resolves once `session/prompt` is echoed in the wire journal and once
+    /// the adapter returns the response for that turn. Fails immediately if
+    /// the session is already in `Failed`.
+    pub async fn queue_engine_prompt_tracked(&self, text: String) -> Result<EnginePromptDelivery, ChatError> {
+        self.ask(|reply| Command::QueueEngineTracked { text, reply }).await?
+    }
+
+    /// Withdraws a still-queued (or dispatched-awaiting-wire) engine prompt
+    /// from the queue so it cannot be sent late. Returns `Ok(true)` when a
+    /// `Withdrawn` intent record was appended and `Ok(false)` when the prompt
+    /// was already in flight on the wire, already finished, or unknown.
+    pub async fn withdraw_engine_prompt(&self, intent_id: u64, reason: WithdrawReason) -> Result<bool, ChatError> {
+        self.ask(|reply| Command::WithdrawEngine {
+            intent_id,
+            reason,
+            reply,
+        })
+        .await?
+    }
+
+    /// Inspects why a queued engine prompt has not yet been confirmed sent.
+    pub async fn queue_wait_reason(&self, intent_id: u64) -> Result<EnginePromptWaitReason, ChatError> {
+        self.ask(|reply| Command::QueueWaitReason { intent_id, reply }).await
     }
 
     /// Stop: see [`CancelOutcome`].

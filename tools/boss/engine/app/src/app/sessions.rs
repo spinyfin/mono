@@ -256,11 +256,6 @@ fn brief_adopted_coordinator_with_authorization(
     server_state: &Arc<ServerState>,
     record: &boss_work_db::CoordinatorTmuxRecord,
 ) {
-    if record.backend == boss_protocol::CoordinatorBackend::Chat {
-        // Fresh chat sessions carry the authorization in their private brief
-        // queued via `ChatService`; terminal inbox redelivery does not apply.
-        return;
-    }
     match server_state
         .work_db
         .coordinator_handoff_authorization_delivered_to(&record.spawn_token)
@@ -811,6 +806,7 @@ impl CoordinatorReset {
             // while we await a write.
             let active_tmux =
                 boss_engine_runtime::coordinator_tmux::resolve_active_handle(&tmux, legacy_tmux.as_ref()).await;
+            let delivery = super::coordinator_handoff::ServerHandoffDelivery::new(server_state.clone());
             let fresh_handoff = match boss_engine_runtime::coordinator_tmux::reset_handoff::request_and_wait(
                 boss_engine_runtime::coordinator_tmux::reset_handoff::HandoffRequest::builder()
                     .work_db(server_state.work_db.as_ref())
@@ -820,7 +816,7 @@ impl CoordinatorReset {
                     .expected_token(&expected_spawn_token)
                     .force(force_without_handoff)
                     .timeout(server_state.coordinator_handoff_timeout)
-                    .delivery(server_state.coordinator_handoff_delivery.as_ref())
+                    .delivery(&delivery)
                     .build(),
             )
             .await

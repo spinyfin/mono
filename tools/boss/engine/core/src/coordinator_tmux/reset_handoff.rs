@@ -199,6 +199,10 @@ pub async fn request_and_wait(request: HandoffRequest<'_>) -> Result<bool> {
                 "{DELIVERY_FAILED_PREFIX}: the handoff credential for this session could not be minted ({error:#}). The coordinator session is still running."
             )
         })?;
+    let (delivery_step, delivery_label) = match record.backend {
+        CoordinatorBackend::Terminal => ("inbox_delivery", "inbox delivery"),
+        CoordinatorBackend::Chat => ("chat_delivery", "chat delivery"),
+    };
     let pending = PendingRequest::register(expected_token)?;
     let turn_ended = delivery
         .deliver_locked(
@@ -214,12 +218,12 @@ pub async fn request_and_wait(request: HandoffRequest<'_>) -> Result<bool> {
                 &json!({
                     "ts_epoch_ms": boss_engine_utils::epoch_time::now_epoch_ms(),
                     "spawn_token": expected_token, "elapsed_ms": started.elapsed().as_millis(),
-                    "step": "inbox_delivery", "error": format!("{error:#}"),
+                    "step": delivery_step, "error": format!("{error:#}"),
                 }),
             );
             // Delivery failure preserves the session and leaves a forced reset available.
             anyhow!(
-                "{DELIVERY_FAILED_PREFIX}: inbox delivery failed: {error:#}. The coordinator session is still running."
+                "{DELIVERY_FAILED_PREFIX}: {delivery_label} failed: {error:#}. The coordinator session is still running."
             )
         })?;
     // The request carried the credential, so the live session now holds it.
