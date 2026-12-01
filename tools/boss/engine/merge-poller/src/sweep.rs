@@ -616,10 +616,10 @@ pub(crate) async fn sweep_pending_pr(handler: &dyn CompletionRequests, execution
         // FlakyRetriggered is only reachable via the on-Stop path (it gates
         // on `execution.kind == "ci_remediation"`), never from a recheck.
         | StopOutcome::FlakyRetriggered { .. }
-        // Maint task 6: an automation_triage outcome only comes from the
+        // An automation_triage outcome only comes from the
         // on-Stop detector, never from a PR-detection recheck.
         | StopOutcome::AutomationTriage { .. }
-        // P3b: an answer_agent outcome only comes from the on-Stop
+        // An answer_agent outcome only comes from the on-Stop
         // finalizer, never from a PR-detection recheck.
         | StopOutcome::AnswerAgent { .. }
         // A progression outcome only comes from the on-Stop finalizer.
@@ -747,10 +747,10 @@ pub(crate) async fn sweep_late_pr(
         // FlakyRetriggered is only reachable via the on-Stop path (it gates
         // on `execution.kind == "ci_remediation"`), never from a recheck.
         | StopOutcome::FlakyRetriggered { .. }
-        // Maint task 6: an automation_triage outcome only comes from the
+        // An automation_triage outcome only comes from the
         // on-Stop detector, never from a PR-detection recheck.
         | StopOutcome::AutomationTriage { .. }
-        // P3b: an answer_agent outcome only comes from the on-Stop
+        // An answer_agent outcome only comes from the on-Stop
         // finalizer, never from a late-PR recheck.
         | StopOutcome::AnswerAgent { .. }
         // A progression outcome only comes from the on-Stop finalizer.

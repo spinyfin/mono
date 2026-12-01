@@ -181,8 +181,10 @@ pub const ATTENTION_LIFECYCLES: &[AttentionLifecycle] = &[
         PR_MERGED_UNSUPPORTED_BASE,
         ClearedBy::WorkItemPrBound,
         "The PR already merged into a branch other than the repository default, so it cannot be retargeted. Failing \
-         the execution does not undo that merge. Binding a PR on the work item is the evidence a human has taken \
-         over (reopened onto the default branch, or bound a replacement), so reconciliation clears it then.",
+         the execution does not undo that merge. Binding a PR other than the one the work item held when the row \
+         was raised is the evidence a human has taken over (reopened onto the default branch, or bound a \
+         replacement), so reconciliation clears it then. A binding that already existed at raise time is not \
+         corrective and never clears the row.",
     ),
     entry(
         WORKSPACE_POSITIONING_REFUSED,

@@ -259,6 +259,16 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
+            id: "20261201_0300_attention_bound_pr_at_raise".into(),
+            legacy_version: None,
+            apply: |conn| {
+                if !table_has_column(conn, "work_attention_items", "bound_pr_url_at_raise")? {
+                    conn.execute_batch("ALTER TABLE work_attention_items ADD COLUMN bound_pr_url_at_raise TEXT")?;
+                }
+                Ok(())
+            },
+        },
+        Migration {
             id: "20261118_0918_board_runtime_epoch_run_finished".into(),
             legacy_version: None,
             apply: queued_display::migrate,
@@ -636,6 +646,28 @@ pub(super) fn all() -> Vec<Migration> {
             apply: |conn| {
                 conn.execute_batch("DROP TRIGGER IF EXISTS task_status_audit_update_blocked_reason")?;
                 task_status_audit::install_property_triggers(conn, "blocked_reason")
+            },
+        },
+        Migration {
+            id: "20261201_0200_resolve_unclearable_pr_base_attention".into(),
+            legacy_version: None,
+            apply: |conn| {
+                // Rows an earlier sweep filed that no producer ever resolves:
+                // work-item-scoped `pr_base_refused` rows named `Cannot bind ...`
+                // and `pr_binding_repair` rows on tasks whose binding the sweep
+                // already cleared.
+                conn.execute(
+                    "UPDATE work_attention_items
+                     SET status = 'resolved', resolved_at = ?1
+                     WHERE status = 'open'
+                       AND ((kind = 'pr_base_refused'
+                             AND execution_id IS NULL
+                             AND body_markdown LIKE 'Cannot bind %')
+                         OR (kind = 'pr_binding_repair'
+                             AND work_item_id IN (SELECT id FROM tasks WHERE COALESCE(pr_url, '') = '')))",
+                    [now_string()],
+                )?;
+                Ok(())
             },
         },
         Migration {

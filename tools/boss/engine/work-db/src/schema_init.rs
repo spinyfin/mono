@@ -1302,6 +1302,13 @@ mod floor_tests {
             Box::new(|c| super::super::finding_dispositions::migrate(c).unwrap()),
         ));
         steps.push((
+            "20261201_0300_attention_bound_pr_at_raise",
+            Box::new(|c| {
+                c.execute_batch("ALTER TABLE work_attention_items ADD COLUMN bound_pr_url_at_raise TEXT")
+                    .unwrap();
+            }),
+        ));
+        steps.push((
             "20261130_1630_review_scope_decisions",
             Box::new(|c| super::super::review_scope_gate::migrate_review_scope_decisions(c).unwrap()),
         ));

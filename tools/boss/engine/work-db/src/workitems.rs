@@ -320,21 +320,109 @@ impl WorkDb {
             .any(|item| item.kind == PR_MERGED_UNSUPPORTED_BASE && item.body_markdown.starts_with(&prefix))
     }
 
-    /// File `pr_merged_unsupported_base` unless an open or resolved row for
-    /// this exact PR URL already exists (including a human-resolved row,
-    /// which must not be re-created).
+    /// File `pr_merged_unsupported_base` for this exact PR URL unless an open
+    /// or resolved row for it already exists (including a human-resolved row,
+    /// which must not be re-created). Rows are stored per PR URL, not per
+    /// kind: a second merged PR on the same work item gets its own row that
+    /// names it, instead of re-raising the first PR's row. The check and the
+    /// insert share one transaction so concurrent passes cannot double-file.
     pub fn file_merged_unsupported_base_attention(&self, work_item_id: &str, pr_url: &str, reason: &str) -> Result<()> {
         use boss_engine_storage_values::attention_kinds::PR_MERGED_UNSUPPORTED_BASE;
-        if self.already_recorded_merged_unsupported_base(work_item_id, pr_url) {
+        warn_if_lifecycle_undeclared(PR_MERGED_UNSUPPORTED_BASE);
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let _ = product_id_for_work_item(&tx, work_item_id)?;
+        let prefix = format!("{pr_url}:");
+        let mut stmt =
+            tx.prepare("SELECT body_markdown FROM work_attention_items WHERE work_item_id = ?1 AND kind = ?2")?;
+        let recorded = stmt
+            .query_map(params![work_item_id, PR_MERGED_UNSUPPORTED_BASE], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .iter()
+            .any(|body| body.starts_with(&prefix));
+        drop(stmt);
+        if recorded {
             return Ok(());
         }
-        self.upsert_work_item_attention(
-            work_item_id,
-            PR_MERGED_UNSUPPORTED_BASE,
-            "PR merged into an unsupported base",
-            &Self::merged_unsupported_base_detail(pr_url, reason),
+        // Remember the PR the work item already holds, if any. Reconciliation
+        // treats a *different* binding as the evidence a human took over, but
+        // the pre-existing binding is not corrective evidence and must not
+        // silently clear a card raised against another PR.
+        let bound_at_raise: Option<String> = tx
+            .query_row("SELECT pr_url FROM tasks WHERE id = ?1", params![work_item_id], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .flatten()
+            .filter(|url: &String| !url.is_empty());
+        let now = now_string();
+        tx.execute(
+            "INSERT INTO work_attention_items (
+                id, execution_id, work_item_id, kind, status, title, body_markdown, created_at,
+                resolved_at, last_raised_at, bound_pr_url_at_raise
+             ) VALUES (?1, NULL, ?2, ?3, 'open', ?4, ?5, ?6, NULL, ?6, ?7)",
+            params![
+                next_id("attn"),
+                work_item_id,
+                PR_MERGED_UNSUPPORTED_BASE,
+                "PR merged into an unsupported base",
+                Self::merged_unsupported_base_detail(pr_url, reason),
+                now,
+                bound_at_raise
+            ],
         )?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Resolve the legacy work-item-scoped `pr_base_refused` rows that the
+    /// abandoned-branch and repair sweeps once filed themselves (no execution,
+    /// body `Cannot bind {url}: {reason}`). Rows from other producers of the
+    /// same kind, such as late PR recovery's `{url}: {reason}` row or an
+    /// execution-scoped row, are left for their own owners.
+    pub fn resolve_legacy_pr_base_refused_attention(&self, work_item_id: &str) -> Result<usize> {
+        let conn = self.connect()?;
+        Ok(conn.execute(
+            "UPDATE work_attention_items
+             SET status = 'resolved', resolved_at = ?1
+             WHERE work_item_id = ?2
+               AND kind = ?3
+               AND status = 'open'
+               AND execution_id IS NULL
+               AND body_markdown LIKE 'Cannot bind %'",
+            params![
+                now_string(),
+                work_item_id,
+                boss_engine_storage_values::attention_kinds::PR_BASE_REFUSED
+            ],
+        )?)
+    }
+
+    /// Resolve late PR recovery's own open `pr_base_refused` row for this
+    /// exact PR (no execution, body `{pr_url}: {reason}`). The abandoned-branch
+    /// sweep calls this when it files `abandoned_branch_no_pr` for the same PR,
+    /// so one refused-open-PR condition never leaves two open cards. Matches
+    /// the URL by exact prefix, so `/pull/8` does not match `/pull/80`.
+    pub fn resolve_late_recovery_pr_base_refused_attention(&self, work_item_id: &str, pr_url: &str) -> Result<usize> {
+        let conn = self.connect()?;
+        let prefix = format!("{pr_url}:");
+        Ok(conn.execute(
+            "UPDATE work_attention_items
+             SET status = 'resolved', resolved_at = ?1
+             WHERE work_item_id = ?2
+               AND kind = ?3
+               AND status = 'open'
+               AND execution_id IS NULL
+               AND substr(body_markdown, 1, length(?4)) = ?4",
+            params![
+                now_string(),
+                work_item_id,
+                boss_engine_storage_values::attention_kinds::PR_BASE_REFUSED,
+                prefix
+            ],
+        )?)
     }
 
     /// File (idempotently) the operator-visible attention item raised when
