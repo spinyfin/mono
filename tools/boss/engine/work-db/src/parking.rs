@@ -426,16 +426,23 @@ impl ParkHolder {
 /// can never disagree.
 pub fn parked_task_sql(alias: &str) -> String {
     let a = alias;
+    // Keep every inner alias distinct from the caller's. A caller named
+    // `root` must not turn the parent seek into `root.id = root.parent_task_id`,
+    // which scans tasks and loses the revision's inherited parking state.
+    let project = format!("{a}_parking_project");
+    let parent = format!("{a}_parking_parent");
+    let parent_project = format!("{a}_parking_parent_project");
     format!(
         "({a}.status NOT IN ('done', 'archived') AND (
             {a}.parked_at IS NOT NULL
-            OR EXISTS (SELECT 1 FROM projects pp WHERE pp.id = {a}.project_id
-                       AND pp.parked_at IS NOT NULL AND pp.status NOT IN ('done', 'archived'))
+            OR EXISTS (SELECT 1 FROM projects {project} WHERE {project}.id = {a}.project_id
+                       AND {project}.parked_at IS NOT NULL AND {project}.status NOT IN ('done', 'archived'))
             OR ({a}.kind = 'revision' AND EXISTS (
-                SELECT 1 FROM tasks root WHERE root.id = {a}.parent_task_id AND (
-                    root.parked_at IS NOT NULL
-                    OR EXISTS (SELECT 1 FROM projects rp WHERE rp.id = root.project_id
-                               AND rp.parked_at IS NOT NULL AND rp.status NOT IN ('done', 'archived')))))))"
+                SELECT 1 FROM tasks {parent} WHERE {parent}.id = {a}.parent_task_id AND (
+                    {parent}.parked_at IS NOT NULL
+                    OR EXISTS (SELECT 1 FROM projects {parent_project} WHERE {parent_project}.id = {parent}.project_id
+                               AND {parent_project}.parked_at IS NOT NULL
+                               AND {parent_project}.status NOT IN ('done', 'archived')))))))"
     )
 }
 
