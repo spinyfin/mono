@@ -92,6 +92,14 @@ RECOVERY = (
     "Do not work around this gate."
 )
 
+LINK_WALK_REASON = (
+    "Blocked: a link-following recursive read (rg -L, grep -R, find -L, ...) "
+    "would walk this conversation's scratch, and scratch holds a link to the "
+    "engine data directory or to a directory above it, or is too large to "
+    "check (%s). Remove that link or narrow the read, then retry. Do not work "
+    "around this gate."
+)
+
 GLOB_LIMIT_REASON = (
     "Blocked: this wildcard matches too many paths for the guard to verify that "
     "none of them is inside the engine data directory. Narrow the pattern to "
@@ -592,20 +600,11 @@ def main():
             tokens.extend(group)
             tokens.append(";")
             candidates.extend(group)
-        first_base = conversation_scratch_base(
-            os.environ.get("BOSS_AGY_SCRATCH_ROOT"), payload.get("session_id"))
-
-        def placement_token_may_be_scratch(token):
-            try:
-                return conversation_scratch_contains(canonical(token, cwd), first_base)
-            except SystemExit:
-                raise
-            except Exception:
-                return True
-
         # Creating a link inside the conversation allowance is how a later
         # (or same-command) read walks out of scratch. `ln` / `cp -s` / `cp -l`
         # never get the scratch skip, including when wrapped in `bash -c`.
+        # Placements (mv, extractions, git writes) are judged below by the
+        # verdict shared with the adapter.
         for group in bash_groups:
             # Peeled to a fixpoint, and every token naming a placement or link
             # program is also judged as a command start, so no launcher or
@@ -613,13 +612,6 @@ def main():
             for rest in placement_views(group):
                 program = os.path.basename(rest[0]) if rest else ""
                 if program == "ln" or (program == "cp" and cp_creates_links(rest)):
-                    creates_link = True
-                    break
-                info = parse_placement(rest)
-                if info and (info["uses_cwd"] or any(
-                        placement_token_may_be_scratch(token) for token in info["dest_tokens"])):
-                    # A placement elsewhere leaves the scratch skip alone;
-                    # one that can land in scratch never gets it.
                     creates_link = True
                     break
             if creates_link:
@@ -644,6 +636,19 @@ def main():
         place_base = conversation_scratch_base(
             os.environ.get("BOSS_AGY_SCRATCH_ROOT"), payload.get("session_id"))
         place_cwd = cwd
+
+        def lexical_in(token):
+            path = expanded_path(token, place_cwd)
+            return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+
+        def dest_in_scratch(token):
+            try:
+                return conversation_scratch_contains(canonical(token, place_cwd), place_base)
+            except SystemExit:
+                raise
+            except Exception:
+                return True
+
         for group in bash_groups:
             views = placement_views(group)
             rest = views[0]
@@ -651,36 +656,49 @@ def main():
                 info = parse_placement(view)
                 if not info:
                     continue
-                dest_tokens = list(info["dest_tokens"])
-                if info["uses_cwd"]:
-                    dest_tokens.append(".")
-                dests_in_scratch = []
-                for token in dest_tokens:
-                    try:
-                        dests_in_scratch.append(
-                            conversation_scratch_contains(canonical(token, place_cwd), place_base)
-                        )
-                    except SystemExit:
-                        raise
-                    except Exception:
-                        continue
-                if any(dests_in_scratch):
-                    if info["kind"] in ("extract", "rsync"):
-                        emit("block", RECOVERY)
-                    else:
-                        for source in info["sources"]:
-                            try:
-                                path = expanded_path(source, place_cwd)
-                                if os.path.islink(path) or os.path.isdir(path) or not os.path.lexists(path):
-                                    emit("block", RECOVERY)
-                            except SystemExit:
-                                raise
-                            except Exception:
-                                continue
+                try:
+                    plants = placement_plants_link(info, dest_in_scratch, lexical_in)
+                except SystemExit:
+                    raise
+                except Exception:
+                    plants = True
+                if plants:
+                    emit("block", RECOVERY)
             rest_prog = rest[0] if rest else ""
             if rest_prog in ("cd", "pushd") and len(rest) == 2 and rest[1] not in ("-",):
                 try:
                     place_cwd = canonical(rest[1], place_cwd)
+                except Exception:
+                    pass
+        # A link-following recursive reader that reaches scratch walks every
+        # link scratch already holds, so scratch must hold none that leads to
+        # the data directory (or to a directory above it).
+        walk_place_cwd = cwd
+        for group in bash_groups:
+            def reader_in_scratch(token):
+                if "$" in token:
+                    return False
+                try:
+                    return conversation_scratch_contains(canonical(token, walk_place_cwd), place_base)
+                except SystemExit:
+                    raise
+                except Exception:
+                    return True
+
+            try:
+                cwd_inside = conversation_scratch_contains(canonical(walk_place_cwd, walk_place_cwd), place_base)
+            except Exception:
+                cwd_inside = True
+            if link_following_reads_scratch(group, reader_in_scratch, cwd_inside):
+                escape = scratch_walk_escape(
+                    place_base,
+                    lambda real: is_inside(real, data_dir) or is_inside(data_dir, real))
+                if escape:
+                    emit("block", LINK_WALK_REASON % escape[1])
+            walk_rest = peel_launchers(group)
+            if len(walk_rest) == 2 and walk_rest[0] in ("cd", "pushd"):
+                try:
+                    walk_place_cwd = canonical(walk_rest[1], walk_place_cwd)
                 except Exception:
                     pass
         # Worker shells do not inherit BOSS_DATA_DIR. Any expansion of

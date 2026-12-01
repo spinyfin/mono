@@ -543,13 +543,9 @@ PYTHON_RELOCATE_RE = re.compile(
     r"|eval|getattr|setattr|vars|globals|locals|__dict__|__builtins__"
     r"|__import__|__getattribute__|__loader__|builtins)(?![A-Za-z0-9_])"
     r"|(?<![A-Za-z0-9_])import\s+\*"
-    # `replace` is a rename only as os.replace, an imported name, or
-    # Path(...).replace; str.replace on scratch text is routine.
-    # `p = Path(...); p.replace(...)` is accepted residue: it can only move a
-    # path the body already names. Aliased imports (`from os import replace`,
-    # `import os as o`, `from pathlib import Path as P`) are not.
+    # `os.replace` is matched by name; a bare `.replace` is judged by
+    # python_attribute_replace_moves below (str.replace takes two arguments).
     r"|(?<![A-Za-z0-9_])(?:os|posix|nt)\s*\.\s*replace(?![A-Za-z0-9_])"
-    r"|(?<![A-Za-z0-9_])Path\s*\([^)]*\)\s*\.\s*replace(?![A-Za-z0-9_])"
     # A from-import list may be parenthesised across lines.
     r"|(?<![A-Za-z0-9_])from\s+(?:os|posix|nt|pathlib|shutil)\s+import\s*"
     r"(?:\([^)]*?\b(?:replace|rename|renames|move)\b|[^\n;(]*\b(?:replace|rename|renames|move)\b)"
@@ -671,9 +667,72 @@ def python_body_creates_link(body):
     return bool(PYTHON_LINK_RE.search(body))
 
 
+PYTHON_ATTRIBUTE_REPLACE_RE = re.compile(r"\.\s*replace(?![A-Za-z0-9_])")
+
+
+def python_call_argument_count(body, start):
+    """Top-level argument count of the call whose `(` is at start; None if unbalanced."""
+    depth, count, index, quote = 0, 0, start, None
+    seen_value = False
+    while index < len(body):
+        char = body[index]
+        if quote:
+            if char == "\\":
+                index += 2
+                continue
+            if body.startswith(quote, index):
+                index += len(quote)
+                quote = None
+                continue
+            index += 1
+            continue
+        if char in "'\"":
+            quote = body[index:index + 3] if body[index:index + 3] in ("\'\'\'", '\"\"\"') else char
+            seen_value = True
+            index += len(quote)
+            continue
+        if char in "([{":
+            depth += 1
+            if depth > 1:
+                seen_value = True
+        elif char in ")]}":
+            depth -= 1
+            if depth == 0:
+                return count + (1 if seen_value else 0)
+        elif char == "," and depth == 1:
+            count += 1
+            seen_value = False
+        elif not char.isspace() and depth >= 1:
+            seen_value = True
+        index += 1
+    return None
+
+
+def python_attribute_replace_moves(body):
+    """`x.replace(target)` (Path.replace) or a bare `x.replace` reference.
+
+    str.replace always takes at least two arguments, so a one-argument call is
+    a rename on any receiver (`p = Path(...); p.replace(...)` included) and a
+    reference that is not called here may be called later under another name.
+    """
+    for match in PYTHON_ATTRIBUTE_REPLACE_RE.finditer(body):
+        tail = body[match.end():]
+        stripped = tail.lstrip()
+        if not stripped.startswith("("):
+            return True
+        count = python_call_argument_count(body, match.end() + (len(tail) - len(stripped)))
+        if count is None or count < 2:
+            return True
+    return False
+
+
 def python_body_relocates_or_spawns(body):
     match = PYTHON_RELOCATE_RE.search(body)
-    return match.group(0) if match else None
+    if match:
+        return match.group(0)
+    if python_attribute_replace_moves(body):
+        return "replace"
+    return None
 
 
 def allowed_scratch_spellings(policy):
@@ -832,9 +891,6 @@ def python_literal_leaves_scratch(content, policy, cwd):
     return False
 
 
-SCRATCH_WALK_LIMIT = 20000
-
-
 def scratch_link_is_dangerous(real, policy):
     # A link that stays in scratch or reaches the workspace is no bypass; only
     # one that resolves into (or above) protected state, or to a directory
@@ -866,36 +922,12 @@ def scratch_link_is_dangerous(real, policy):
 def scratch_tree_has_escape(policy):
     # A string-by-string realpath cannot see a path the body builds at run time
     # (adjacent literals, os.path.join, `+`, pathlib, a chdir then a relative
-    # name). What a body can reach inside scratch is bounded by what scratch
-    # holds, so walk it: any entry that is a link resolving outside the
-    # allowance, or a tree too large to walk, means the allowance cannot be
-    # granted to a body that names scratch.
-    base = conversation_scratch_dir(policy)
-    if base is None:
-        return None
-    roots = (
-        os.path.join(base, "scratch"),
-        os.path.join(base, ".system_generated", "steps"),
-        os.path.join(base, ".system_generated", "tasks"),
-    )
-    seen = 0
-    for top in roots:
-        if not os.path.lexists(top):
-            continue
-        try:
-            if not within_conversation_scratch(os.path.realpath(top), policy):
-                return ("link", top)
-            for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
-                for name in dirnames + filenames:
-                    seen += 1
-                    if seen > SCRATCH_WALK_LIMIT:
-                        return ("limit", top)
-                    entry = os.path.join(dirpath, name)
-                    if os.path.islink(entry) and scratch_link_is_dangerous(os.path.realpath(entry), policy):
-                        return ("link", entry)
-        except Exception:
-            return ("link", top)
-    return None
+    # name), nor what a link-following reader (`rg -L`, `grep -R`) will walk.
+    # What either can reach inside scratch is bounded by what scratch holds, so
+    # walk it: any entry that is a link resolving outside the allowance, or a
+    # tree too large to walk, means the allowance cannot be granted.
+    return scratch_walk_escape(
+        conversation_scratch_dir(policy), lambda real: scratch_link_is_dangerous(real, policy))
 
 
 def python_body_touches_protected(body, policy, cwd=None, trust_scratch=True):
@@ -1293,6 +1325,21 @@ def resolve_path(path, policy, cwd=None, pre_expanded=False):
     return os.path.realpath(expanded)
 
 
+def lexical_path(path, policy, cwd=None):
+    """The path as written: parents resolved, the final component left alone.
+
+    resolve_path follows a link in the last component, so os.path.islink on its
+    result is always False; link-source checks need this spelling instead.
+    """
+    expanded = expand_exported(path)
+    if expanded == "~" or expanded.startswith("~/"):
+        expanded = policy["process_home"] + expanded[1:]
+    if not os.path.isabs(expanded):
+        expanded = os.path.join(cwd or policy["workspace_path"], expanded)
+    expanded = os.path.normpath(expanded)
+    return os.path.join(os.path.realpath(os.path.dirname(expanded)), os.path.basename(expanded))
+
+
 def protected_spellings(root):
     spellings = [os.path.normpath(root), os.path.realpath(root), root]
     unique = []
@@ -1649,30 +1696,37 @@ def other_groups_are_scratch_safe(groups, index, include_own_nested=True):
 
 
 def relocation_places_link(rest, policy, current):
-    """A move, link-preserving copy or extraction into the conversation
-    scratch can plant a link the later readers only check at their own time."""
+    """A move, link-preserving copy, extraction or git write into the
+    conversation scratch can plant a link the later readers only check at
+    their own time. The verdict is shared with the data-dir guard."""
     info = parse_placement(rest)
     if not info:
         return False
     cwd = current or policy["workspace_path"]
+    return placement_plants_link(
+        info,
+        lambda token: within_conversation_scratch(resolve_path(token, policy, cwd), policy),
+        lambda token: lexical_path(token, policy, cwd))
 
-    def in_scratch(token):
-        return within_conversation_scratch(resolve_path(token, policy, cwd), policy)
 
-    dest_tokens = list(info["dest_tokens"])
-    if info["uses_cwd"]:
-        dest_tokens.append(".")
-    if not any(in_scratch(token) for token in dest_tokens):
-        return False
-    if info["kind"] in ("extract", "rsync"):
-        return True
-    for source in info["sources"]:
-        resolved = resolve_path(source, policy, cwd)
-        if os.path.islink(resolved) or os.path.isdir(resolved):
-            return True
-        if info["kind"] == "mv" and not os.path.lexists(resolved):
-            return True
-    return False
+def reader_walks_scratch_escape(group, policy, current):
+    """A link-following recursive reader that reaches scratch follows whatever
+    links scratch already holds; deny when one leaves the allowance."""
+    cwd = current or policy["workspace_path"]
+
+    def in_allowance(token):
+        if "$" in token:
+            return False
+        try:
+            return within_conversation_scratch(resolve_path(token, policy, cwd), policy)
+        except Exception:
+            return False
+
+    try:
+        cwd_inside = within_conversation_scratch(os.path.realpath(cwd), policy)
+    except Exception:
+        cwd_inside = True
+    return link_following_reads_scratch(group, in_allowance, cwd_inside)
 
 
 def link_creation_touches_protected(group, policy, current):
@@ -1745,6 +1799,17 @@ def command_touches_protected(command, policy, cwd, enclosing_trust=True):
         program = os.path.basename(rest[0]) if rest else ''
         if link_creation_touches_protected(group, policy, current):
             return True
+        if reader_walks_scratch_escape(group, policy, current):
+            escape = scratch_tree_has_escape(policy)
+            if escape:
+                kind, detail = escape
+                if kind == "limit":
+                    fail_closed("A link-following reader is denied because %s holds more than %d entries, "
+                                "too many to check for links; remove files from it, then retry."
+                                % (detail, SCRATCH_WALK_LIMIT))
+                fail_closed("A link-following reader (rg -L, grep -R, find -L, ...) is denied while this "
+                            "conversation's scratch holds a link to a directory or protected state "
+                            "outside scratch (%s); remove that link, then retry." % detail)
         # Python `-c` / heredoc / piped-stdin bodies are Python source, not
         # shell. Protected-root spellings in those bodies are scanned by
         # python_body_touches_protected.
