@@ -328,6 +328,11 @@ async fn health_banner_states_the_pause_scope() {
     let (title, body) = banner(&server_state);
     assert!(title.contains("new work held, PR reviews exempt"), "{title}");
     assert!(body.contains("Scope: new work only"), "{body}");
+    assert!(
+        body.contains("dispatch toggle") && body.contains("dragging it to Doing"),
+        "{body}"
+    );
+    assert!(!body.contains("bossctl"), "{body}");
 
     coordinator.pause_dispatch_scoped(
         0,
@@ -338,12 +343,19 @@ async fn health_banner_states_the_pause_scope() {
     let (title, body) = banner(&server_state);
     assert!(title.contains("all spawns held, PR reviews included"), "{title}");
     assert!(body.contains("Scope: all spawns (operator)"), "{body}");
-    assert!(body.contains("except explicit `bossctl agents launch` overrides"));
+    assert!(
+        body.contains("except an item you start by hand from its card"),
+        "{body}"
+    );
+    assert!(body.contains("dispatch toggle"), "{body}");
+    assert!(!body.contains("bossctl"), "{body}");
 
     coordinator.pause_dispatch(0, DispatchPauseOrigin::Breaker, reason());
     let (title, body) = banner(&server_state);
     assert!(title.contains("all spawns held, PR reviews included"), "{title}");
     assert!(body.contains("Scope: all spawns (circuit breaker)"), "{body}");
+    assert!(body.contains("dispatch toggle"), "{body}");
+    assert!(!body.contains("bossctl"), "{body}");
 }
 
 #[tokio::test]

@@ -233,22 +233,23 @@ pub(super) fn build_engine_health_report(server_state: &Arc<ServerState>) -> bos
                 "Scope: new work only. The engine is not dispatching new executions from the main \
                  or automation pools. PR-review and review-guide executions are exempt and keep \
                  dispatching — a review is the lifecycle of a change already in flight, not new \
-                 work. Currently-running workers continue to completion. Run `bossctl dispatch \
-                 resume` to restore normal dispatch."
+                 work. Currently-running workers continue to completion. Turn the dispatch toggle \
+                 back on in the app to restore normal dispatch, or start a single item from \
+                 its card or by dragging it to Doing."
             }
             Some((DispatchPauseOrigin::Operator, DispatchPauseScope::AllSpawns)) => {
                 "Scope: all spawns (operator). The engine is not dispatching any execution from \
-                 any source except explicit `bossctl agents launch` overrides, including PR reviews and review guides — the operator held every \
+                 any source except an item you start by hand from its card or by dragging it to Doing, including PR reviews and review guides — the operator held every \
                  spawn because the spawn path itself is suspect, and no recovery probe is \
-                 admitted. Currently-running workers continue to completion. Run `bossctl \
-                 dispatch resume` to restore normal dispatch."
+                 admitted. Currently-running workers continue to completion. Turn the \
+                 dispatch toggle back on in the app to restore normal dispatch."
             }
             Some((DispatchPauseOrigin::Breaker, DispatchPauseScope::AllSpawns)) => {
                 "Scope: all spawns (circuit breaker). The engine is not dispatching new \
                  executions from any source, including PR reviews — the spawn-capability circuit \
                  breaker tripped, so review dispatch is held too until the engine's tmux spawn path is \
-                 confirmed healthy. Currently-running workers continue to completion. Run \
-                 `bossctl dispatch resume` to restore normal dispatch."
+                 confirmed healthy. Currently-running workers continue to completion. Turn the \
+                 dispatch toggle back on in the app to restore normal dispatch."
             }
         };
         let reason = server_state
@@ -302,8 +303,8 @@ pub(super) fn build_engine_health_report(server_state: &Arc<ServerState>) -> bos
                  The automation scheduler is not starting new triage passes, and the \
                  automation pool is not claiming new work, including tasks a triage worker \
                  produces. Currently-running automation workers continue to completion. \
-                 This is independent of dispatch pause. Run `bossctl automation resume` to \
-                 restore normal automation activity."
+                 This is independent of dispatch pause. Turn the automation toggle \
+                 back on in the app to restore normal automation activity."
             ),
         });
     }
