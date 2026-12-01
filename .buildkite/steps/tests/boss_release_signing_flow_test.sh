@@ -110,6 +110,9 @@ mkdir -p "$stub_bin"
 printf '%s\n' \
   '#!/bin/bash' \
   'echo "bazel $1" >> "${TRACE_FILE}"' \
+  'for name in ${STUB_SETTING_NAMES}; do' \
+  '  if env | grep -q "^${name}="; then echo "leak bazel ${name}" >> "${TRACE_FILE}"; fi' \
+  'done' \
   'case "$1" in' \
   '  build) exit 0 ;;' \
   '  cquery) printf "%s\n" "bazel-out/Boss.app" "${STUB_BAZEL_ZIP}" ;;' \
@@ -185,6 +188,9 @@ printf '%s\n' \
 printf '%s\n' \
   '#!/bin/bash' \
   'echo "release $*" >> "${TRACE_FILE}"' \
+  'for name in ${STUB_SETTING_NAMES}; do' \
+  '  if env | grep -q "^${name}="; then echo "leak release ${name}" >> "${TRACE_FILE}"; fi' \
+  'done' \
   'case "$1" in' \
   '  prepare)' \
   '    if [[ "${STUB_PREPARE_EMPTY:-}" != 1 ]]; then' \
@@ -450,6 +456,8 @@ for subcommand in preflight release-zip; do
   refute_trace "sign-env ${subcommand} APP_STORE_CONNECT_KEY_ID="
   refute_trace "sign-env ${subcommand} APP_STORE_CONNECT_ISSUER_ID="
 done
+# Signing secrets must not reach bazel or bin/release.
+refute_trace "leak "
 
 if ((failures > 0)); then
   echo "${failures} failure(s)" >&2

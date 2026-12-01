@@ -26,6 +26,8 @@
 #   sign-boss-app.sh notarize <Boss.app> <out.zip>
 #       Notarize a signed app, staple the ticket, assess it with Gatekeeper
 #       and write the distributable zip.
+#   sign-boss-app.sh notarize-file <signed.pkg|dmg>
+#       Notarize and staple an already signed installer package or disk image.
 #   sign-boss-app.sh release-zip <in.zip> <out.zip>
 #       Extract a zip holding Boss.app, then sign + notarize into <out.zip>.
 #
@@ -45,7 +47,7 @@
 #                                        (default 60).
 #   BOSS_NOTARY_TIMEOUT              `notarytool --timeout` (default 30m).
 #
-# Notary credentials (preflight --notary, notarize, release-zip), either:
+# Notary credentials (preflight --notary, notarize, notarize-file, release-zip), either:
 #   AC_KEYCHAIN_PROFILE            a `notarytool store-credentials` profile
 # or all of:
 #   APP_STORE_CONNECT_KEY_ID       App Store Connect API key id
@@ -111,6 +113,7 @@ usage() {
     "       sign-boss-app.sh plan <Boss.app>" \
     "       sign-boss-app.sh sign <Boss.app>" \
     "       sign-boss-app.sh notarize <Boss.app> <out.zip>" \
+    "       sign-boss-app.sh notarize-file <signed.pkg|dmg>" \
     "       sign-boss-app.sh release-zip <in.zip> <out.zip>" >&2
   exit 2
 }

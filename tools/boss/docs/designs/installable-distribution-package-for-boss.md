@@ -126,6 +126,8 @@ These go in two `Boss.entitlements` plist files (one for the .app, one for the e
 
 Notary credentials (Apple ID / app-specific password / team ID, or an App Store Connect API key as a `.p8` file plus key id + issuer id) are stored in the macOS Keychain on the build machine and accessed by `release.sh` at build time. The full Keychain-item shape and the Boss-side configuration UI for setting these credentials are out of scope for this design — see follow-up chore `task_18af2b6ce51452e0_1c`. That chore also covers any other sensitive runtime configuration the release pipeline currently expects from the environment (e.g. `ANTHROPIC_API_KEY` referenced in Q5's setup checklist), so the design does not need to commit here to specific env-var names.
 
+**As built:** `release.sh` notarizes the `.pkg` through `sign-boss-app.sh notarize-file`, which accepts only `AC_KEYCHAIN_PROFILE` (a `notarytool store-credentials` profile) or the `APP_STORE_CONNECT_KEY_ID` / `APP_STORE_CONNECT_ISSUER_ID` / `APP_STORE_CONNECT_PRIVATE_KEY` trio. The `AC_USERNAME` / `AC_PASSWORD` / `AC_TEAM_ID` environment variables are no longer read; Apple-ID credentials can still be used by storing them in a notarytool keychain profile.
+
 `xcrun stapler staple` is the final step: it embeds the notarization ticket into the .pkg so the recipient can verify offline. Without stapling, a recipient on an airplane sees a Gatekeeper hang while it tries to reach Apple.
 
 ### Order matters
