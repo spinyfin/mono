@@ -758,11 +758,8 @@ pub enum FrontendRequest {
     /// subscription window. Served from the engine's cache; a probe cycle
     /// runs only when the cache is older than the service's TTL, or when
     /// `refresh` is set and the anti-hammer floor has elapsed. A 15-minute
-    /// background sampler also probes token-free drivers, with its first
-    /// cycle delayed by 15 minutes after startup. Replies with
-    /// [`FrontendEvent::DriverQuotaUsageResult`]. When `since_epoch_s` is
-    /// set, the snapshot includes retained history and engine-computed
-    /// token totals for each interval.
+    /// background sampler probes token-free drivers. Replies with
+    /// [`FrontendEvent::DriverQuotaUsageResult`]; `since_epoch_s` adds history.
     ///
     /// `refresh` marks an explicit refresh from the Preferences pane; it
     /// bypasses the TTL but not the floor, and a refusal comes back as
@@ -773,12 +770,10 @@ pub enum FrontendRequest {
     GetDriverQuotaUsage {
         #[serde(default)]
         refresh: bool,
-        /// Inclusive start of the retained-history window, epoch seconds.
-        /// When set, the reply's snapshot carries [`crate::DriverQuotaHistory`].
+        /// Inclusive history window start (epoch s); adds [`crate::DriverQuotaHistory`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         since_epoch_s: Option<i64>,
-        /// Inclusive end of the retained-history window, epoch seconds.
-        /// Defaults to now when `since_epoch_s` is set and this is omitted.
+        /// Inclusive history window end (epoch s); defaults to now.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         until_epoch_s: Option<i64>,
     },
