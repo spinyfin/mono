@@ -561,12 +561,6 @@ fn aspect_cquery_args(
     args
 }
 
-/// Tags matching the default CI `bazel test` exclusion. Clippy test-rdep
-/// expansion must not pick up `manual` / `requires-credentials` tests: they
-/// often `crate =` the same library as the default test (a second full
-/// compile of a large crate) and are already omitted from default CI tests.
-const TEST_RDEPS_EXCEPT_TAGS: &str = "manual|requires-credentials";
-
 fn bazel_query_set(labels: &[String]) -> String {
     labels
         .iter()
@@ -575,14 +569,16 @@ fn bazel_query_set(labels: &[String]) -> String {
         .join(" ")
 }
 
-/// Same-package test rdeps of `targets`, minus opt-in / credential-only tests.
+/// Same-package test rdeps of `targets`. Includes opt-in tests (`manual`,
+/// `requires-credentials`) that have their own sources or rustc flags; a
+/// duplicate `crate =` compile of a library already in the lint set belongs
+/// in a `twin_test` of the default test, not in a checkleft tag exclusion.
 fn aspect_test_rdeps_query(kinds: &[String], targets: &[String]) -> String {
     let kinds = kinds.join("|");
-    let tests = format!(
+    format!(
         "kind(\"{kinds}\", same_pkg_direct_rdeps(set({})))",
         bazel_query_set(targets)
-    );
-    format!("{tests} except attr(tags, \"{TEST_RDEPS_EXCEPT_TAGS}\", {tests})")
+    )
 }
 
 /// Expand `{{severity_deny_flag}}` in a single `build_flags` entry.

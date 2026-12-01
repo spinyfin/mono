@@ -1,7 +1,7 @@
 load("@mono_crates//:defs.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
-load("//tools/test-sandbox:defs.bzl", "network_enabled_rust_test", "twin_test")
+load("//tools/test-sandbox:defs.bzl", "network_enabled_rust_test", "network_enabled_twin_test", "twin_test")
 load(":engine_binary.bzl", "ENGINE_BINARY_NAME")
 load(":runtime.bzl", "TEST_ALIASES", "TEST_DEPS", "runtime_libraries")
 
@@ -213,60 +213,34 @@ twin_test(
     ],
 )
 
-network_enabled_rust_test(
+# Same compiled binary as :engine_lib_test (zero extra rustc / Clippy
+# action). A second `rust_test(crate = ":runtime")` recompiled the whole
+# engine crate for a live probe that only needs different env, data, and
+# a test-name filter — that duplicate compile blew the lint/rust budget
+# whenever engine sources changed.
+network_enabled_twin_test(
     name = "codex_guard_live_test",
     size = "small",
     timeout = "moderate",
-    # crate inheritance keeps the production dependency; compile this test
-    # against the fixture variant under its usual Rust name instead.
-    aliases = TEST_ALIASES,
     args = [
         "codex_guard_conformance_against_live_dispatched_models",
         "--nocapture",
     ],
-    crate = ":runtime",
+    binary = ":engine_lib_test",
     data = [
-        "@codex_probe_runtime//codex:login-shell",
-        "@codex_probe_runtime//codex:ca.pem",
         "//tools/boss/engine/driver:codex_test_code_mode_host",
-        # The checksum-pinned Codex release (codex_test_archives.bzl) that the
-        # live guard probe runs; this target sets BOSS_CODEX_GUARD_LIVE_PROBE=1,
-        # so a missing binary is a hard failure rather than a skip.
-        "//tools/boss/engine/driver:codex_test_binary",
-        "//tools/repobin",
-        "@jj_test_tools//:jj",
+        "@codex_probe_runtime//codex:ca.pem",
+        "@codex_probe_runtime//codex:login-shell",
     ],
-    edition = "2024",
     env = {
         "SSL_CERT_FILE": "$(rootpath @codex_probe_runtime//codex:ca.pem)",
         "BOSS_CODEX_GUARD_LIVE_PROBE": "1",
         "BOSS_TEST_CODEX_CODE_MODE_HOST": "$(rootpath //tools/boss/engine/driver:codex_test_code_mode_host)",
-        "BOSS_EVENT_BIN": "/opt/boss/bin/boss-event",
-        "BOSS_JJ_BIN": "$(rootpath @jj_test_tools//:jj)",
-        "BOSS_TEST_CODEX": "$(rootpath //tools/boss/engine/driver:codex_test_binary)",
-        "BOSS_TEST_REPOBIN": "$(rootpath //tools/repobin)",
-        "HOME": "/tmp",
     },
-    proc_macro_deps = all_crate_deps(
-        package_name = "tools/boss/engine/core/runtime",
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
     tags = [
         "manual",
         "requires-credentials",
     ],
-    deps = TEST_DEPS + [
-        "//tools/boss/engine/pane-summary",
-        "//tools/boss/engine/prose-vocabulary",
-        "//tools/boss/engine/recovery-fixtures",
-        "//tools/boss/engine/task-scope",
-        "//tools/boss/engine/test-git",
-    ] + all_crate_deps(
-        package_name = "tools/boss/engine/core/runtime",
-        normal = True,
-        normal_dev = True,
-    ),
 )
 
 # @codex_probe_runtime//codex:login-shell must stay a declared symlink to the
