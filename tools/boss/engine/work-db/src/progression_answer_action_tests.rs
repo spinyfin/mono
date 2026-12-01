@@ -160,6 +160,15 @@ fn the_owners_yes_closes_the_dead_revision_and_releases_what_waited_on_it() {
         Some(crate::answer_actions::ARCHIVE_MECHANISM_OWNER_ANSWER)
     );
     assert_eq!(fx.actor(&stuck.ci_fix), "human");
+    let ended = attempt_row(&fx, &stuck.attempt);
+    assert_eq!(ended.status, "abandoned");
+    assert_eq!(ended.failure_reason.as_deref(), Some("revision_archived_by_owner"));
+    assert!(
+        fx.db
+            .active_ci_remediation_for_work_item(&stuck.item)
+            .unwrap()
+            .is_none()
+    );
     // The conflict work is released.
     assert!(fx.db.gating_prereqs_for(&stuck.conflict_work).unwrap().is_empty());
     assert_ne!(fx.task(&stuck.conflict_work).status, TaskStatus::Blocked);
@@ -177,6 +186,11 @@ fn the_owners_yes_closes_the_dead_revision_and_releases_what_waited_on_it() {
         item.description
     );
     assert!(item.description.contains("closed revision"), "{}", item.description);
+    assert!(
+        item.description.contains("the CI attempt that created it was retired"),
+        "{}",
+        item.description
+    );
     // The board is told about every row that moved.
     for moved in [&stuck.ci_fix, &stuck.conflict_work] {
         assert!(outcome.touched_work_item_ids.contains(moved), "{moved}");

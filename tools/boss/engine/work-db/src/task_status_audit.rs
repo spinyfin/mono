@@ -118,6 +118,11 @@ pub(crate) mod abandon_cause {
         "finish_execution_run",
         "run finished and the caller marked the execution abandoned",
     );
+    pub(crate) const MOOT_CI_FIX_RETIRED: AbandonCause<'static> = AbandonCause::engine(
+        "moot_ci_fix_retired",
+        "retire_moot_pending_ci_fixes",
+        "CI-fix revision became moot before a worker started; its not-yet-live executions withdrawn before it was archived",
+    );
     pub(crate) const OWNER_ANSWER_ARCHIVED_REVISION: AbandonCause<'static> = AbandonCause::engine(
         "owner_answer_archived_revision",
         "apply_bound_in_tx",
@@ -157,6 +162,13 @@ impl WriteAttribution<'_> {
     pub(crate) fn basis(&self, path: &str) -> String {
         compose_basis(path, self.provenance)
     }
+}
+
+fn skips_premise_recheck(basis: &str) -> bool {
+    matches!(
+        basis,
+        "progression_question" | "progression_ladder_question" | "progression_question_premise_withdrawn"
+    ) || basis.starts_with("progression_ladder_restore")
 }
 
 /// A savepoint also makes callers that otherwise use autocommit atomic.
@@ -200,6 +212,9 @@ pub fn execute<P: rusqlite::Params>(
         conn.execute("DELETE FROM task_status_audit_context", [])?;
         if parking_ctx {
             conn.execute("DELETE FROM parking_audit_context", [])?;
+        }
+        if count > 0 && !skips_premise_recheck(basis) {
+            crate::answer_actions::recheck_open_progression_questions_on_conn(conn)?;
         }
         Ok(count)
     })();

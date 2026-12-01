@@ -621,9 +621,8 @@ pub(crate) fn apply_bound_in_tx(
             anyhow::ensure!(archived == 1, "revision {} changed underneath the answer", revision.id);
             // Whatever was queued behind the revision is released.
             cascade_dependents_after_prereq_status_change(pending, conn, &revision.id, "archived", &now)?;
-            let retired = retire_attempts_of_closed_revision_in_tx(
-                conn, pending, &revision.id, "revision_archived_by_owner",
-            )?;
+            let retired =
+                retire_attempts_of_closed_revision_in_tx(conn, pending, &revision.id, "revision_archived_by_owner")?;
             stage_task_board_change(pending, conn, &revision.id)?;
             let mut made = format!("closed revision {}", name_of(&revision));
             if !waiting.is_empty() {
@@ -893,6 +892,16 @@ fn extract_canonical_task_tokens(haystack: &str) -> Vec<String> {
 fn question_search_text(question: &OperatorQuestion) -> String {
     let mut buf = format!("{}\n{}", question.text, question.explanation);
     match &question.answer_type {
+        OperatorAnswerType::PerItemChoice { items, choices } => {
+            for item in items {
+                buf.push('\n');
+                buf.push_str(&item.label);
+            }
+            for choice in choices {
+                buf.push('\n');
+                buf.push_str(choice);
+            }
+        }
         OperatorAnswerType::MultipleChoice { choices, options } => {
             for choice in choices {
                 buf.push('\n');

@@ -226,16 +226,15 @@ pub(super) async fn handle_operator_question(ctx: Dispatch, req: FrontendRequest
                 });
             }
             let product_id = item.product_id().to_string();
-            if !outcome.retired_ci_attempts.is_empty()
-                && let Some(pr_url) = match &item {
-                    WorkItem::Task(task) | WorkItem::Chore(task) => task.pr_url.clone(),
-                    _ => None,
+            let mut cleared = std::collections::HashSet::new();
+            for attempt in &outcome.retired_ci_attempts {
+                if !cleared.insert((&attempt.product_id, &attempt.work_item_id, &attempt.pr_url)) {
+                    continue;
                 }
-            {
                 let candidate = boss_work_db::PendingMergeCheck {
-                    work_item_id: work_item_id(&item),
-                    product_id: product_id.clone(),
-                    pr_url,
+                    work_item_id: attempt.work_item_id.clone(),
+                    product_id: attempt.product_id.clone(),
+                    pr_url: attempt.pr_url.clone(),
                 };
                 boss_engine_merge_poller::remediation_push::publish_ci_failure_cleared(
                     work_db.as_ref(),

@@ -29,17 +29,15 @@
 //!
 //! - the PR conflicts with its base, so it cannot re-enter the queue until the
 //!   conflict is resolved, which moves the head;
-//! - the fix was stopped and a runnable revision of the same PR chain is
-//!   queued behind it. That writer moves the head, and a head advance
-//!   supersedes a merge-queue failure by the rule that already exists, so
-//!   the stopped fix holds back exactly the work that makes it moot. A
-//!   parked dependent, or a dependent on another PR, is not that writer;
 //! - its revision is already closed.
 //!
 //! A merge-queue failure is not a required check on the PR head. Head CI is
 //! green by construction for those, so a ready or autostart queue-side fix
-//! stays pending until one of the three reasons above. Closing it on green
-//! head CI alone would drop a real prerequisite.
+//! stays pending until one of the reasons above. Closing it on green
+//! head CI alone would drop a real prerequisite. A queued dependent is not
+//! evidence of a head advance: if it fails or finishes without pushing, the
+//! queue failure remains relevant. The existing observed-head reaper retires
+//! the attempt only after the PR head actually changes.
 
 use super::*;
 use crate::task_status_audit::abandon_cause;
@@ -56,12 +54,6 @@ pub enum MootCiFixReason {
     /// resolving the conflict moves the head and re-runs CI against the new
     /// base, so a conflict pre-empts the fix.
     ConflictPreemptsQueueFix,
-    /// The failure was on a merge-queue build of this head. The fix was
-    /// stopped (no run queued or live, automatic start off) and another writer
-    /// on the same PR is queued behind it. That writer moves the head, which
-    /// supersedes a merge-queue failure, so the stopped fix would only hold it
-    /// back.
-    StoppedAheadOfQueuedWriter,
     /// The revision that would have delivered the fix was closed without
     /// delivering, so nothing is left to finish the attempt.
     RevisionClosed,
@@ -73,7 +65,6 @@ impl MootCiFixReason {
         match self {
             Self::HeadGreen => "moot_head_ci_green",
             Self::ConflictPreemptsQueueFix => "moot_conflict_preempts_queue_fix",
-            Self::StoppedAheadOfQueuedWriter => "moot_stopped_ahead_of_queued_writer",
             Self::RevisionClosed => "moot_revision_closed",
         }
     }
@@ -84,10 +75,6 @@ impl MootCiFixReason {
             Self::ConflictPreemptsQueueFix => {
                 "the PR conflicts with its base, so the merge-queue failure this CI-fix was for cannot recur at \
                  this head, and no worker had started it"
-            }
-            Self::StoppedAheadOfQueuedWriter => {
-                "this CI-fix was stopped with nothing queued to run it, and another revision of the PR is queued \
-                 behind it; that revision moves the PR head, which supersedes the merge-queue failure"
             }
             Self::RevisionClosed => "already closed",
         }
@@ -217,49 +204,7 @@ fn mootness(
     if pr_conflicting {
         return Ok(Some((MootCiFixReason::ConflictPreemptsQueueFix, true)));
     }
-    let stopped_ahead_of_a_writer =
-        !revision.autostart && !has_run_queued(conn, &revision.id)? && has_writer_queued_behind(conn, &revision.id)?;
-    Ok(stopped_ahead_of_a_writer.then_some((MootCiFixReason::StoppedAheadOfQueuedWriter, true)))
-}
-
-/// Whether a run of `work_item_id` is waiting to start. With none, and
-/// automatic start off, nothing starts the item until a person does.
-fn has_run_queued(conn: &Connection, work_item_id: &str) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM work_executions
-                       WHERE work_item_id = ?1 AND kind <> 'progression'
-                         AND status IN ('queued','ready','waiting_dependency'))",
-        [work_item_id],
-        |row| row.get(0),
-    )?)
-}
-
-/// Whether a runnable revision of the same PR chain waits on `revision_id`.
-/// A parked dependent, or a dependent on another PR, is not the next writer.
-fn has_writer_queued_behind(conn: &Connection, revision_id: &str) -> Result<bool> {
-    let root = crate::chain_helpers::chain_root(conn, revision_id)?;
-    let parked = crate::parking::parked_task_sql("t");
-    let live = live_chain_writer_sql("t");
-    let walk = crate::chain_helpers::cycle_root_walk_cte(
-        "t.id IN (SELECT dependent_id FROM work_item_dependencies
-                  WHERE prerequisite_id = ?1 AND relation = ?2)",
-    );
-    Ok(conn.query_row(
-        &format!(
-            "{walk}
-             SELECT EXISTS(
-                 SELECT 1 FROM roots
-                 JOIN tasks t ON t.id = roots.task_id
-                 WHERE roots.cycle_root_id = ?3
-                   AND t.kind = 'revision'
-                   AND t.deleted_at IS NULL
-                   AND NOT {parked}
-                   AND {live}
-             )"
-        ),
-        params![revision_id, RELATION_BLOCKS, root],
-        |row| row.get(0),
-    )?)
+    Ok(None)
 }
 
 fn retire_moot_pending_ci_fixes_in_tx(
@@ -582,10 +527,9 @@ mod tests {
     }
 
     /// Green head CI says nothing about a merge-queue failure, so on a PR that
-    /// still merges cleanly a queue fix is left to run unless it is both
-    /// stopped and in another writer's way.
+    /// still merges cleanly a queue fix remains relevant at the same head.
     #[test]
-    fn a_queue_fix_on_a_mergeable_pr_is_retired_only_when_stopped_ahead_of_another_writer() {
+    fn a_queue_fix_on_a_mergeable_pr_waits_for_an_observed_head_change() {
         let db = db();
         let product = create_test_product(&db).id;
 
@@ -619,16 +563,62 @@ mod tests {
         // Stopped, and the next writer is queued behind it.
         let behind = revision(&db, &item, "Resolve conflicts", "todo", "cli");
         queue_behind(&db, &behind, &alone);
-        let retired = db.retire_moot_pending_ci_fixes(&item, false).unwrap();
-        assert_eq!(retired.len(), 1);
-        assert_eq!(retired[0].reason, MootCiFixReason::StoppedAheadOfQueuedWriter);
-        assert_eq!(task(&db, &alone).status, TaskStatus::Archived);
-        assert_eq!(
-            attempt(&db, &alone_attempt).failure_reason.as_deref(),
-            Some("moot_stopped_ahead_of_queued_writer")
-        );
-        assert!(db.gating_prereqs_for(&behind).unwrap().is_empty());
-        assert_ne!(task(&db, &behind).status, TaskStatus::Blocked);
+        assert!(db.retire_moot_pending_ci_fixes(&item, false).unwrap().is_empty());
+        assert_eq!(task(&db, &alone).status, TaskStatus::Todo);
+        assert_eq!(attempt(&db, &alone_attempt).status, "pending");
+        assert_eq!(db.gating_prereqs_for(&behind).unwrap(), vec![alone]);
+    }
+
+    #[test]
+    fn stopped_and_question_held_dependents_do_not_retire_a_queue_fix() {
+        for awaiting_answer in [false, true] {
+            let db = db();
+            let product = create_test_product(&db).id;
+            let item = pr_owner(&db, &product);
+            let (attempt_id, stopped) = ci_fix(&db, &product, &item, "mq:head-1", "merge_queue_rebounce", "todo");
+            execution(&db, &stopped, ExecutionStatus::Cancelled);
+            let behind = revision(&db, &item, "Address review", "todo", "cli");
+            queue_behind(&db, &behind, &stopped);
+            db.connect()
+                .unwrap()
+                .execute("UPDATE tasks SET autostart = 0 WHERE id = ?1", [&behind])
+                .unwrap();
+            if awaiting_answer {
+                db.connect()
+                    .unwrap()
+                    .execute(
+                        "UPDATE tasks SET status = 'active', blocked_reason = NULL WHERE id = ?1",
+                        [&behind],
+                    )
+                    .unwrap();
+                let run = execution(&db, &behind, ExecutionStatus::Running);
+                crate::pr_flow::insert_question(
+                    &db.connect().unwrap(),
+                    &run,
+                    "queue-dependent-question",
+                    &boss_protocol::OperatorQuestion {
+                        text: "Which behavior should remain?".into(),
+                        answer_type: boss_protocol::OperatorAnswerType::YesNo,
+                        explanation: "Context:\nThe behavior needs a decision.".into(),
+                    },
+                )
+                .unwrap();
+                db.connect().unwrap().execute(
+                    "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer' WHERE id = ?1",
+                    [&behind],
+                ).unwrap();
+                assert!(
+                    db.list_operator_questions(&behind)
+                        .unwrap()
+                        .iter()
+                        .any(|q| q.status == boss_protocol::OperatorQuestionStatus::Open)
+                );
+            }
+            assert!(db.retire_moot_pending_ci_fixes(&item, false).unwrap().is_empty());
+            assert_eq!(attempt(&db, &attempt_id).status, "pending");
+            assert_eq!(task(&db, &stopped).status, TaskStatus::Todo);
+            assert_eq!(db.gating_prereqs_for(&behind).unwrap(), vec![stopped]);
+        }
     }
 
     #[test]

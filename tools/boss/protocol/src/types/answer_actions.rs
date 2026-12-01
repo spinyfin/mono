@@ -369,25 +369,43 @@ pub fn item_disposition_labels() -> Vec<String> {
         .collect()
 }
 
-/// Every option set the engine itself puts on a question. Producers read
-/// their labels from here; the wording guard iterates the same list.
+/// Choices displayed by the progression ladder, including their dispositions.
+pub fn ladder_choices() -> Vec<super::OperatorChoiceOption> {
+    vec![
+        super::OperatorChoiceOption::park(LADDER_PARK_IT),
+        super::OperatorChoiceOption::archive(LADDER_ARCHIVE_IT),
+        super::OperatorChoiceOption::resume(LADDER_KEEP_TRYING),
+    ]
+}
+
+/// Choices displayed when a conflict requires a port onto the new base.
+pub fn conflict_mismatch_choices() -> Vec<super::OperatorChoiceOption> {
+    vec![
+        super::OperatorChoiceOption::new(
+            super::conflict_mismatch::CONFLICT_MISMATCH_CHOICE_REWRITE,
+            super::ChoiceDisposition::RewriteOntoBase,
+        ),
+        super::OperatorChoiceOption::new(
+            super::conflict_mismatch::CONFLICT_MISMATCH_CHOICE_FORCE_MERGE,
+            super::ChoiceDisposition::ForceMerge,
+        ),
+    ]
+}
+
+/// The wording guard checks the same choices used to construct engine cards.
 pub fn engine_option_sets() -> Vec<(&'static str, Vec<String>)> {
     let labels = super::answer_labels::AnswerOptionLabels::split_or_bypass();
     vec![
         (
             "out of attempts",
-            vec![
-                LADDER_PARK_IT.to_owned(),
-                LADDER_ARCHIVE_IT.to_owned(),
-                LADDER_KEEP_TRYING.to_owned(),
-            ],
+            ladder_choices().into_iter().map(|option| option.label).collect(),
         ),
         (
             "architectural mismatch",
-            vec![
-                super::conflict_mismatch::CONFLICT_MISMATCH_CHOICE_REWRITE.to_owned(),
-                super::conflict_mismatch::CONFLICT_MISMATCH_CHOICE_FORCE_MERGE.to_owned(),
-            ],
+            conflict_mismatch_choices()
+                .into_iter()
+                .map(|option| option.label)
+                .collect(),
         ),
         ("split or bypass", vec![labels.yes, labels.no]),
         ("item dispositions", item_disposition_labels()),

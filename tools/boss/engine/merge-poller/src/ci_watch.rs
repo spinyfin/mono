@@ -2428,8 +2428,8 @@ pub(crate) fn retire_moot_ci_fix_revisions(
 /// "ci failing" badge up. See `boss_work_db`'s `moot_ci_fix` module for which
 /// attempts qualify. A revision a worker is on is always left alone, and a
 /// merge-queue failure is never judged by green head CI alone: that one is
-/// moot when the PR conflicts with its base (`pr_conflicting`), or when the
-/// fix was stopped and another writer on the PR is queued behind it.
+/// moot when the PR conflicts with its base (`pr_conflicting`) or the revision
+/// was closed. Queued writers alone do not prove the failing head has changed.
 ///
 /// Runs on every open probe with green head CI, whatever the mergeability,
 /// because the case it exists for is a PR that is green *and* conflicting:
