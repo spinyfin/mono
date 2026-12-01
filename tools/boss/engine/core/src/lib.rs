@@ -171,6 +171,7 @@ pub mod board_notification_bridge;
 pub mod hung_worker;
 pub mod pr_review_recovery;
 pub mod pre_start_streak;
+pub mod progression_network_gate;
 pub mod progression_sweep;
 pub mod progression_timeout_sweep;
 pub mod project_postmortem_sweep;

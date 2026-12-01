@@ -1154,6 +1154,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-engine-network-verification"
+version = "0.1.0"
+dependencies = [
+ "bon",
+ "boss-engine-storage-values",
+ "boss-http-retry",
+ "prost",
+ "rcgen",
+ "reqwest",
+ "serde",
+ "tokio",
+ "tonic",
+]
+
+[[package]]
 name = "boss-engine-offsite-backup"
 version = "0.1.0"
 dependencies = [
@@ -1248,6 +1263,7 @@ dependencies = [
  "boss-engine-live-status-redact",
  "boss-engine-live-worker-state",
  "boss-engine-merge-poller",
+ "boss-engine-network-verification",
  "boss-engine-offsite-backup",
  "boss-engine-planner-validation",
  "boss-engine-recovery",
@@ -6657,6 +6673,7 @@ dependencies = [
  "percent-encoding",
  "pin-project",
  "prost",
+ "rustls-native-certs",
  "rustls-pemfile",
  "socket2 0.5.10",
  "tokio",

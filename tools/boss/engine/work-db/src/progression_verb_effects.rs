@@ -360,35 +360,7 @@ pub(super) fn redispatch(
     let verb = ProposalKind::Redispatch;
     let item = &ctx.item;
     ctx.scope(conn, &item.id)?;
-    ctx.refuse_live_work(conn, verb)?;
-
-    // Holds that are the owner's: an open question, a dismissed question, and a recorded refusal.
-    let question_open: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE work_item_id = ?1 AND status = 'open')",
-        [&item.id],
-        |row| row.get(0),
-    )?;
-    if item.blocked_reason.as_deref() == Some("question_dismissed") {
-        return Err(ProgressionVerbRefusal::QuestionDismissed { item: item.id.clone() }.into());
-    }
-    if question_open || item.blocked_reason.as_deref() == Some("awaiting_operator_answer") {
-        return Err(ProgressionVerbRefusal::AwaitingOperatorAnswer { item: item.id.clone() }.into());
-    }
-    if item.blocked_reason.as_deref() == Some("worker_failed") {
-        match crate::stuck_report::latest_basis(conn, &item.id, "blocked_reason")?.as_deref() {
-            Some("operator_no") => {
-                return Err(ProgressionVerbRefusal::OperatorRefusal {
-                    verb: verb.to_string(),
-                    item: item.id.clone(),
-                }
-                .into());
-            }
-            Some("unknown_legacy") => {
-                return Err(ProgressionVerbRefusal::ProvenanceUnresolved { item: item.id.clone() }.into());
-            }
-            _ => {}
-        }
-    }
+    refuse_restart_holds(conn, item, verb)?;
 
     ctx.refuse_repeat(conn, verb, "")?;
     if let Some(prior_execution) = redispatch_bound(conn, &item.id, &ctx.stuck_kind)? {
@@ -419,6 +391,70 @@ pub(super) fn redispatch(
         )?;
     }
 
+    let execution = restart_item(conn, pending, item, &ctx.created_via, pr_checker, verb)?;
+    Ok(Applied {
+        subject: String::new(),
+        result_ref: Some(execution.id),
+        signal_retirement: None,
+    })
+}
+
+/// Refuse to restart an item that work is already live on, or that the owner
+/// is holding: an open question, a dismissed question, and a recorded refusal
+/// are the owner's, whoever asks for the restart.
+pub(crate) fn refuse_restart_holds(conn: &Connection, item: &Task, verb: ProposalKind) -> VerbResult<()> {
+    if let Some((execution, status)) = live_or_pending_execution(conn, &item.id)? {
+        return Err(ProgressionVerbRefusal::LiveExecution {
+            verb: verb.to_string(),
+            item: item.id.clone(),
+            execution,
+            status,
+        }
+        .into());
+    }
+    let question_open: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE work_item_id = ?1 AND status = 'open')",
+        [&item.id],
+        |row| row.get(0),
+    )?;
+    if item.blocked_reason.as_deref() == Some("question_dismissed") {
+        return Err(ProgressionVerbRefusal::QuestionDismissed { item: item.id.clone() }.into());
+    }
+    if question_open || item.blocked_reason.as_deref() == Some("awaiting_operator_answer") {
+        return Err(ProgressionVerbRefusal::AwaitingOperatorAnswer { item: item.id.clone() }.into());
+    }
+    if item.blocked_reason.as_deref() == Some("worker_failed") {
+        match crate::stuck_report::latest_basis(conn, &item.id, "blocked_reason")?.as_deref() {
+            Some("operator_no") => {
+                return Err(ProgressionVerbRefusal::OperatorRefusal {
+                    verb: verb.to_string(),
+                    item: item.id.clone(),
+                }
+                .into());
+            }
+            Some("unknown_legacy") => {
+                return Err(ProgressionVerbRefusal::ProvenanceUnresolved { item: item.id.clone() }.into());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Restart `item` in the shape its state calls for: a review restart for an
+/// `in_review` item, a revision for a blocked PR owner, an explicit start
+/// otherwise. The new work is stamped `created_via`. Shared by the
+/// `redispatch` verb and the engine's retry of a failure it verified as
+/// transient (`progression_network`), so both restart an item the same way.
+/// The caller has already run [`refuse_restart_holds`].
+pub(crate) fn restart_item(
+    conn: &Connection,
+    pending: &mut PendingEvents,
+    item: &Task,
+    created_via: &str,
+    pr_checker: &dyn PrStateChecker,
+    verb: ProposalKind,
+) -> VerbResult<WorkExecution> {
     let execution = if item.status == TaskStatus::InReview {
         // A dead AI review on an open PR: restart it through the path the review
         // sweep and `bossctl review start` use, and release the churn-guard
@@ -429,7 +465,7 @@ pub(super) fn redispatch(
     {
         // Revision dispatch positions the worker on the bound PR and requires
         // updates to it. Keep the root's binding rather than minting a new PR.
-        ctx.refuse_over_budget(conn)?;
+        refuse_over_create_budget(conn, &item.id)?;
         if !deps::gating_prereqs_for(conn, &item.id)?.is_empty()
             || work_item_is_human_driven(conn, &item.id)?
             || parking::unpark_first_refusal(conn, &item.id)?.is_some()
@@ -455,7 +491,7 @@ pub(super) fn redispatch(
                             .context("redispatch item disappeared")?
                             .description,
                     ))
-                    .created_via(ctx.created_via.clone())
+                    .created_via(created_via.to_owned())
                     .reasoning(ReasoningMode::Standard)
                     .force_duplicate(true)
                     .build(),
@@ -494,14 +530,10 @@ pub(super) fn redispatch(
     // stamp; a reused row keeps its own provenance.
     conn.execute(
         "UPDATE work_executions SET created_via = ?2 WHERE id = ?1 AND created_via IS NULL",
-        params![execution.id, ctx.created_via],
+        params![execution.id, created_via],
     )?;
     stage_task_board_change(pending, conn, &item.id)?;
-    Ok(Applied {
-        subject: String::new(),
-        result_ref: Some(execution.id),
-        signal_retirement: None,
-    })
+    Ok(execution)
 }
 
 // ── clear-signal ─────────────────────────────────────────────────────────────

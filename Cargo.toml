@@ -84,6 +84,7 @@ members = [
   "tools/boss/engine/live-status-redact",
   "tools/boss/engine/metrics",
   "tools/boss/engine/metrics-registry",
+  "tools/boss/engine/network-verification",
   "tools/boss/engine/planner-validation",
   "tools/boss/engine/pr-review",
   "tools/boss/engine/pr-review-sources",
@@ -226,6 +227,7 @@ tonic = { version = "0.12.3", default-features = false, features = [
   "prost",
   "transport",
   "tls",
+  "tls-roots",
 ] }
 toml = "1.0.7"
 tracing = "0.1.41"

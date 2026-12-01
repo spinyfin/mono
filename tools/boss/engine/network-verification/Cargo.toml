@@ -1,0 +1,19 @@
+[package]
+name = "boss-engine-network-verification"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+boss-engine-storage-values = { path = "../storage-values" }
+boss-http-retry = { path = "../../http_retry" }
+bon = { workspace = true }
+prost = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["net", "time"] }
+tonic = { workspace = true }
+
+[dev-dependencies]
+rcgen = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "rt"] }

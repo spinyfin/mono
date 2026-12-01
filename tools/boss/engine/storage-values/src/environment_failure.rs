@@ -34,6 +34,57 @@ const MARKERS: &[&str] = &[
     "unable to connect to api",
 ];
 
+/// Substrings that mean a host name did not resolve, matched against a
+/// lowercased error body.
+pub const DNS_FAILURE_MARKERS: &[&str] = &[
+    "could not resolve host",
+    "couldn't resolve host",
+    "name or service not known",
+    "no such host",
+    "nodename nor servname",
+    "dns error",
+    "dns lookup",
+    "dns resolution",
+];
+
+/// Substrings that mean a connection attempt timed out.
+pub const TIMEOUT_FAILURE_MARKERS: &[&str] = &[
+    "connection timed out",
+    "connect timed out",
+    "connect timeout",
+    "connecttimeoutexception",
+    "timed out while connecting",
+    "etimedout",
+    "operation timed out",
+    "i/o timeout",
+    "handshake timeout",
+];
+
+/// Substrings that mean a connection was reset, dropped or failed its TLS
+/// handshake.
+pub const RESET_FAILURE_MARKERS: &[&str] = &[
+    "connection reset",
+    "econnreset",
+    "tls handshake",
+    "ssl handshake",
+    "handshake failure",
+    "ssl_error_syscall",
+    "socket hang up",
+    "connection closed before",
+];
+
+/// True when `text` shows a transport-level failure: the host is unreachable
+/// ([`is_environment_unreachable`]), a name did not resolve, a connection
+/// timed out or it was reset. The one vocabulary every consumer shares;
+/// service-specific phrasing stays with the consumer.
+pub fn is_transport_failure(text: &str) -> bool {
+    let haystack = text.to_ascii_lowercase();
+    is_environment_unreachable(text)
+        || [DNS_FAILURE_MARKERS, TIMEOUT_FAILURE_MARKERS, RESET_FAILURE_MARKERS]
+            .iter()
+            .any(|markers| markers.iter().any(|marker| haystack.contains(marker)))
+}
+
 /// True when `text` is a host-unreachable / DNS failure rather than a
 /// failure of the work item.
 pub fn is_environment_unreachable(text: &str) -> bool {
@@ -85,6 +136,30 @@ mod tests {
             assert!(
                 is_environment_unreachable(text),
                 "expected environment-unreachable for: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn transport_failures_are_the_unreachable_dns_timeout_and_reset_vocabulary() {
+        for text in [
+            "getaddrinfo ENOTFOUND api.example.org",
+            "curl: (6) Could not resolve host: example.org",
+            "dial tcp 203.0.113.9:443: i/o timeout",
+            "read tcp 10.0.0.2:55012->203.0.113.9:443: connection reset by peer",
+            "remote error: tls handshake failure",
+        ] {
+            assert!(is_transport_failure(text), "expected a transport failure for: {text}");
+        }
+        for text in [
+            "Error code: 503 - service unavailable",
+            "rate_limit_error: rate limit exceeded",
+            "//tools/widget:widget_test TIMEOUT in 300.1s",
+            "the pane died",
+        ] {
+            assert!(
+                !is_transport_failure(text),
+                "did not expect a transport failure for: {text}"
             );
         }
     }

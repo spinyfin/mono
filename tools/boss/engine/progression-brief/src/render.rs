@@ -2,7 +2,7 @@
 
 use crate::catalogue::{render_question_criteria, render_verb_catalogue};
 use boss_protocol::{OperatorAnswer, OperatorQuestionStatus};
-use boss_work_db::ProductPrCiSnapshot;
+use boss_work_db::{NetworkVerdict, ProductPrCiSnapshot};
 
 use crate::packet::{Neighbour, ProgressionBriefPacket};
 
@@ -21,6 +21,7 @@ pub fn render_progression_brief(packet: &ProgressionBriefPacket) -> String {
     render_dependencies(&mut out, packet);
     render_executions(&mut out, packet);
     render_declared_blocker(&mut out, packet);
+    render_network(&mut out, packet);
     render_pr(&mut out, packet);
     render_attentions(&mut out, packet);
     render_questions(&mut out, packet);
@@ -161,6 +162,57 @@ fn render_declared_blocker(out: &mut String, packet: &ProgressionBriefPacket) {
         }
         None => out.push_str("(none)\n\n"),
     }
+}
+
+/// The engine's network verification of the item's current failure. Rendered
+/// only while there is one: the engine handles these items itself, so one
+/// reaches an agent only when the engine could not probe for it or may not
+/// restart it.
+fn render_network(out: &mut String, packet: &ProgressionBriefPacket) {
+    let Some(record) = &packet.network else {
+        return;
+    };
+    out.push_str("## Network verification (2.10)\n\n");
+    out.push_str(
+        "This item's work failed with a network or infrastructure error. The engine verifies such a failure \
+         against live conditions before anything is done about it; the error text alone cannot tell a flaky \
+         uplink from a real outage, so do not classify it from the text.\n\n",
+    );
+    line(out, "verdict", record.verdict.as_str());
+    line(out, "failure_class", &record.failure_class);
+    line(out, "failure", &record.failure_excerpt);
+    line(out, "host", &record.host_id);
+    line(
+        out,
+        "endpoint",
+        if record.endpoint.is_empty() {
+            "(the failure named none)"
+        } else {
+            &record.endpoint
+        },
+    );
+    line(out, "automatic retries spent", &record.retries_used.to_string());
+    line(out, "checked at", &record.updated_at.to_string());
+    out.push_str("\nEvidence:\n\n```\n");
+    out.push_str(record.evidence.trim_end());
+    out.push_str("\n```\n\n");
+    out.push_str(match record.verdict {
+        NetworkVerdict::Transient => {
+            "The engine verified that the failure has passed but could not restart the item itself (the \
+             evidence or the item's state above says why). `redispatch` is permitted if no hold applies. \
+             `precursor` and `revise` are refused: a failure that has passed needs no repair work.\n\n"
+        }
+        NetworkVerdict::Unverified => {
+            "The engine could not verify this failure, so nothing confirms an outage and nothing shows the \
+             failure has passed. `precursor` and `revise` are refused (no repair work is filed without a failed \
+             verification probe) and `redispatch` is refused (a restart without a successful probe is a blind \
+             retry). Ask the owner one specific question quoting the failure and this record (criterion 2).\n\n"
+        }
+        NetworkVerdict::HostNetworkDegraded | NetworkVerdict::EndpointOutage | NetworkVerdict::Escalated => {
+            "The engine is holding this item behind that verdict and has surfaced it once for everything \
+             affected. `precursor`, `revise` and `redispatch` are refused. Do not file repair work for it.\n\n"
+        }
+    });
 }
 
 fn render_pr(out: &mut String, packet: &ProgressionBriefPacket) {

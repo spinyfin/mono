@@ -45,6 +45,7 @@ use boss_protocol::{
 
 #[path = "progression_verb_effects.rs"]
 mod effects;
+pub(crate) use effects::{refuse_restart_holds, restart_item};
 #[cfg(test)]
 #[path = "progression_verbs_tests.rs"]
 mod tests;
@@ -184,6 +185,17 @@ pub enum ProgressionVerbRefusal {
     },
     #[error("{target} is not a revision of this item's PR chain")]
     NotAChainRevision { target: String },
+    #[error(
+        "{item}'s work failed with a network or infrastructure error ({failure}), and {state}. `{verb}` is refused: \
+         {instead}"
+    )]
+    NetworkFailure {
+        verb: String,
+        item: String,
+        failure: String,
+        state: &'static str,
+        instead: &'static str,
+    },
     /// A precondition specific to one verb, worded for the agent.
     #[error("`{verb}` refused: {message}")]
     Precondition { verb: String, message: String },
@@ -352,32 +364,82 @@ impl VerbContext {
     }
 
     /// Refuse a creating verb once the item's rolling create budget is spent.
-    /// The budget is the larger of what the candidate view counts (work stamped
-    /// `progression:%` under the item) and what the verbs recorded, so a revision
-    /// created for a revision item (parented on its chain root) still counts.
     pub(crate) fn refuse_over_budget(&self, conn: &Connection) -> VerbResult<()> {
-        let (max_sql, window_sql) = crate::progression_candidates::create_budget_limit_sqls();
-        let used_sql = crate::progression_candidates::create_budget_used_sql("t", &window_sql);
-        let sql = format!(
-            "SELECT ({used_sql}), ({max_sql}),
-                    (SELECT COUNT(*) FROM progression_actions a
-                     WHERE a.work_item_id = t.id AND a.verb IN ('revise', 'precursor')
-                       AND CAST(a.created_at AS INTEGER) > CAST(strftime('%s','now') AS INTEGER) - ({window_sql}))
-             FROM tasks t WHERE t.id = ?1"
-        );
-        let (viewed, max, recorded): (i64, i64, i64) =
-            conn.query_row(&sql, [&self.item.id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-        let used = viewed.max(recorded);
-        if used >= max {
-            return Err(ProgressionVerbRefusal::CreateBudgetExhausted {
-                item: self.item.id.clone(),
-                used,
-                max,
-            }
-            .into());
-        }
-        Ok(())
+        refuse_over_create_budget(conn, &self.item.id)
     }
+}
+
+/// Refuse to create more work for `item` once its rolling create budget is
+/// spent. The budget is the larger of what the candidate view counts (work
+/// stamped `progression:%` under the item) and what the verbs recorded, so a
+/// revision created for a revision item (parented on its chain root) still counts.
+pub(crate) fn refuse_over_create_budget(conn: &Connection, item: &str) -> VerbResult<()> {
+    let (max_sql, window_sql) = crate::progression_candidates::create_budget_limit_sqls();
+    let used_sql = crate::progression_candidates::create_budget_used_sql("t", &window_sql);
+    let sql = format!(
+        "SELECT ({used_sql}), ({max_sql}),
+                (SELECT COUNT(*) FROM progression_actions a
+                 WHERE a.work_item_id = t.id AND a.verb IN ('revise', 'precursor')
+                   AND CAST(a.created_at AS INTEGER) > CAST(strftime('%s','now') AS INTEGER) - ({window_sql}))
+         FROM tasks t WHERE t.id = ?1"
+    );
+    let (viewed, max, recorded): (i64, i64, i64) =
+        conn.query_row(&sql, [item], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    let used = viewed.max(recorded);
+    if used >= max {
+        return Err(ProgressionVerbRefusal::CreateBudgetExhausted {
+            item: item.to_owned(),
+            used,
+            max,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// Refuse the verbs that would act on a network or infrastructure failure by
+/// guesswork (design 2.10). While the item's current stuck evidence is such a
+/// failure, repair work (`precursor`, `revise`) is never filed for the item:
+/// an outage is surfaced once per endpoint by the engine, not once per stuck
+/// item, and a failure that has passed needs no repair. A restart is refused
+/// unless the engine verified the failure as passed; restarting on a guess is
+/// the unconditional retry the verification exists to prevent.
+fn refuse_unverified_network_action(conn: &Connection, ctx: &VerbContext, kind: ProposalKind) -> VerbResult<()> {
+    use crate::progression_network::NetworkVerdict;
+    if !matches!(
+        kind,
+        ProposalKind::Precursor | ProposalKind::Revise | ProposalKind::Redispatch
+    ) {
+        return Ok(());
+    }
+    let Some(record) = crate::progression_network::active_record(conn, &ctx.item.id)? else {
+        return Ok(());
+    };
+    let state = match record.verdict {
+        NetworkVerdict::Transient if kind == ProposalKind::Redispatch => return Ok(()),
+        NetworkVerdict::Transient => "the engine verified that the failure has passed",
+        NetworkVerdict::HostNetworkDegraded => "the engine found the network of the host it ran on degraded",
+        NetworkVerdict::EndpointOutage => "the engine found that endpoint unreachable and has raised the outage once",
+        NetworkVerdict::Unverified => {
+            "the engine could not verify it against live conditions, so nothing confirms an outage or that it has passed"
+        }
+        NetworkVerdict::Escalated => "the owner has been asked about it",
+    };
+    let instead = if kind == ProposalKind::Redispatch {
+        "a restart without a successful probe is a blind retry. Ask the owner one specific question, quoting the \
+         error and the engine's network record"
+    } else {
+        "repair work is never filed per stuck item for a network or infrastructure failure. `redispatch` if the \
+         engine verified the failure as passed, otherwise ask the owner one specific question"
+    };
+    Err(ProgressionVerbRefusal::NetworkFailure {
+        verb: kind.to_string(),
+        item: ctx.item.id.clone(),
+        failure: record.failure_excerpt,
+        state,
+        instead,
+    }
+    .into())
 }
 
 /// The fingerprint and stuck kind recorded when the run's brief was composed.
@@ -438,6 +500,7 @@ fn apply_verb(
     payload_json: &str,
     pr_checker: &dyn PrStateChecker,
 ) -> VerbResult<Applied> {
+    refuse_unverified_network_action(conn, ctx, kind)?;
     match kind {
         ProposalKind::Revise => effects::revise(
             conn,
