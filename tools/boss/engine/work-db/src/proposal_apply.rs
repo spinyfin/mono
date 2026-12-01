@@ -1202,6 +1202,10 @@ fn apply_run_done(
     {
         return Ok(ApplyDecision::Rejected(reason));
     }
+    // Every answer to a question has to do something: see `answer_actions`.
+    if let Some(reason) = super::answer_actions::refuse_question_shape(tx, &execution, &payload, payload_json)? {
+        return Ok(ApplyDecision::Rejected(reason));
+    }
 
     // A revision that rejected findings the owner must rule on cannot finish
     // or block on an unrelated/mismatched question until the confirm/overturn

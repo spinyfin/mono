@@ -865,6 +865,7 @@ impl WorkDb {
 
 // ---- module tree (see PR description for the split rationale) ----
 
+mod answer_actions;
 mod answer_agent_runs;
 mod attachments;
 mod attention_filing;

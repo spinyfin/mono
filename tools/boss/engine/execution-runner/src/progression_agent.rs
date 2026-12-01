@@ -104,6 +104,9 @@ pub fn render_progression_claude_md(scratch_dir: &str, boss: &str) -> String {
        them, regardless of label wording, and rejects any disposition outside\n\
        `resume|archive|park`. Never use `yes-no` to ask whether to archive or park an item\n\
        (`yes-no` always resumes; use `multiple-choice` with `archive` or `park` dispositions).\n\
+       Never ask the owner to change the board themselves. When an answer means a\n\
+       board change, add `--on-answer '<answer>=<change>'` and the engine makes it\n\
+       when the owner picks that answer; your brief lists the changes it can make.\n\
      \n\
      ## Your working directory\n\
      \n\
@@ -162,6 +165,9 @@ mod tests {
         assert!(md.contains("Ending the run (REQUIRED)"));
         assert!(md.contains("`no disposition`"));
         assert!(md.contains("--criterion 1|2|3|4"));
+        // An answer is carried out by the engine, never left to the owner.
+        assert!(md.contains("Never ask the owner to change the board themselves"));
+        assert!(md.contains("--on-answer '<answer>=<change>'"));
         assert!(md.contains("A bare `blocked` is refused"));
         // `done` is enabled for this tier, so the rules must not tell the agent
         // its declaration may be refused.

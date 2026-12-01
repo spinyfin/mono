@@ -1,0 +1,97 @@
+# Owner answers: the owner decides, the engine acts
+
+A question on the board is a decision. It is never a to-do for the person answering it. When an answer means the board should change, the engine makes that change in the same step that records the answer, or it refuses the answer and says why.
+
+This page covers the mechanisms that hold that rule for questions asked by a progression run.
+
+## Binding a change to an answer
+
+A progression run that needs the owner ends with `boss propose done --outcome blocked --question …`. It can bind a board change to any answer:
+
+```sh
+boss propose done --outcome blocked --summary "A cancelled build-fix blocks the conflict work" \
+  --question "Skip that build-fix so the conflicts can be resolved?" --answer-type yes-no --criterion 2 \
+  --explanation 'Context:' '…' 'Yes:' '…' 'No:' '…' 'Recommendation:' '…' \
+  --on-answer 'yes=archive-revision <id>' --on-answer 'no=start <id>'
+```
+
+`<answer>` is `yes` or `no`, or the option label of a multiple-choice question, verbatim. The changes are:
+
+| Change                                      | What the engine does when the answer is picked                                                                                                             |
+| ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `archive-revision <id>`                     | Closes a revision of the item's own PR chain, withdraws its not-yet-started runs, and releases whatever waited on it.                                      |
+| `start <id>`                                | Starts the row, as an explicit start by the owner.                                                                                                         |
+| `undepend <dependent-id> <prerequisite-id>` | Removes that dependency and unblocks the dependent if nothing else holds it.                                                                               |
+| `set-priority <id> <priority>`              | Sets `low`, `medium`, `high` or `critical`, through the ordinary task update, as the owner. `critical` is allowed because the answerer is the human owner. |
+| `stop-worker <id>`                          | Cancels the execution a worker is on, in the answer's transaction. After the answer commits, the engine releases the worker's pane and workspace lease.    |
+| `merge <id>`                                | Records the owner's request to merge the item's pull request (the item must be `in_review` with a PR), superseding any request already standing.           |
+| Option disposition `park` / `archive`       | Parks or archives the item the question is about. No `--on-answer` binding needed.                                                                         |
+
+The change is made with the owner's authority. The agent's own `archive-revision` needs proof that a revision is dead (its parent PR green, or the revision already delivered). The owner's answer is the decision that it is not wanted, so no proof is asked for.
+
+### Checked when the question is asked
+
+The declaration is refused, and the run can ask again properly, when:
+
+- a bound change names a row outside the run's neighbourhood (the item, its revisions, its direct prerequisites and dependents);
+- a bound change cannot be made, or would change nothing (the revision is already closed, the dependency does not exist);
+- the question cites criterion 1 or 2, which means it asks for an action, and none of its answers is one the engine carries out. No answer to such a question could change anything, and the next run would be refused exactly as the first was;
+- the wording hands the change to the owner (see below);
+- the run is not a progression run. Only a progression run has a neighbourhood to bound a change by.
+
+### Applied when the owner answers
+
+The change is made in the transaction that records the answer, and only when the owner answers. A coordinator or progression answerer records no bound change: the answer is refused with a typed failure, nothing is written, and the question stays open. Three things can happen:
+
+- **It is made.** The item's description gains a line saying what the engine did, so the next progression run neither repeats it nor asks for it again. The engine log has `operator answer: made the board change bound to the chosen answer`.
+- **Nothing was left to change** (the revision was closed in the meantime). The answer is recorded and the description says so.
+- **It cannot be made** (a worker got onto the revision after the question was asked; the engine's start path refuses). The answer is refused with the reason, nothing is recorded, and the question stays open for the other answer or a dismissal. The card shows the reason.
+
+An answer that binds no change behaves as before: it is recorded on the item's description and the next progression run acts on it with its own verbs.
+
+### Dropping a dependency the owner decided to drop
+
+Once the owner has decided that an item stops waiting on something, the engine makes whatever that needs true. It does not come back to ask for the dependency to be cleared, and it does not ask the same decision twice.
+
+When the prerequisite is another revision of the same pull request and the item is a revision too, removing the dependency is a reordering of two writers of one branch:
+
+- **The prerequisite has runs waiting to start** (`queued`, `ready`, `waiting_dependency`). They are withdrawn with the recorded cause `owner_answer_dropped_dependency`, the prerequisite is made to wait on the item instead (`blocked: dependency`), and it is started again when the item has published. A delivered revision that was restarted keeps its status, so its run is parked as `waiting_dependency` rather than withdrawn.
+- **A worker is on the prerequisite.** The worker is left to finish. The dependency is removed and the item gets its run straight away; dispatch runs one writer per pull request at a time, so that run starts when the worker stops. Nothing is asked in the meantime.
+- **Neither.** Only the dependency is removed.
+
+The item is then unblocked and given a run, which for conflict work is the rebase.
+
+The same is done for an answer that bound no change. The run that follows such an answer acts on it with its own verbs, and in that run `undepend` on a revision of the same pull request is carried out as above instead of being refused because the revision has work of its own. In that run a question that offers to drop that same dependency is refused, with the verb to use: the decision has been made.
+
+## What a question may not say
+
+A progression question is refused when its question text, an option label, or the part of the explanation that says what an answer does is worded so that the owner would make the change. For a yes/no question that is everything but `Context:` and `Details:`. For a multiple-choice question `Context:` is kept, because that is where each option's outcome is described:
+
+- "by hand", "manually", "yourself";
+- "you" or "please" governing a board verb: "you archive", "please delete", "you will need to start";
+- a sentence that opens with a board verb and says where to do it: "Delete the cancelled row on the board";
+- a command to run: `bossctl …`, `boss task …`.
+
+An option label in the first person ("I will delete the cancelled row now") is refused for every kind of run, at payload validation: a label names what happens when it is picked.
+
+A board verb on its own is fine. "Archive the cancelled build-fix" is what the engine does when `archive-revision` is bound to that answer.
+
+The same two functions (`owner_handoff_wording`, `owner_voiced_label` in `boss_protocol`) are run over every option set `engine_option_sets()` returns. Producers read their labels from that list, so a new engine-defined option is checked by the same test.
+
+### What a bound change does not do
+
+- **`merge` records the request; it does not perform the merge.** A standing merge request is the durable owner approval described in [merge-intent](merge-intent.md). Today no code path turns a standing request into a merge attempt (see "Not yet automatic" there), so the answer takes effect as a recorded approval, not as a merged pull request.
+- **Answering a different open question is not a bound change.** A question belongs to one item and one run; answering another item's question needs that question's own identity and authority, and the answer transaction records one question. A run that needs the owner's decision on another question asks its own question and lets the owner answer the other one where it was asked.
+- **Stop is refused for no live worker.** `stop-worker` on an item with no worker is refused when the question is asked (it would change nothing), and an answer whose worker has finished in the meantime records that nothing was left to stop.
+
+### What happens when the board moved since the question was asked
+
+The change is resolved again inside the answer's transaction. If a target was deleted, closed, re-prioritised, already merged-requested, or a worker has started on a revision to be closed, the answer is refused with the reason, nothing is changed, and the question stays open. Only the human owner can make a bound change; any other answerer is refused.
+
+## Where the code is
+
+- Bound changes, wording refusal, and the answer hook: `tools/boss/engine/work-db/src/answer_actions.rs`, called from `apply_run_done` and from `answer_operator_question_from`.
+- Wire types, the `--on-answer` spelling and the wording functions: `tools/boss/protocol/src/types/answer_actions.rs`.
+- What the agent is told: `tools/boss/engine/progression-brief/src/catalogue.rs`.
+- The merge request a `merge` change records: `record_merge_intent_in_tx` in `tools/boss/engine/work-db/src/merge_intent.rs`.
+- The worker teardown a `stop-worker` change needs after commit: the answer handler in `tools/boss/engine/app/src/app/work_items.rs`.

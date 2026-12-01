@@ -1,0 +1,1128 @@
+//! A progression question whose answers the engine carries out.
+//!
+//! The fixture is the board as it stood when a pull request sat stuck for
+//! days: a merge-queue build had failed, the CI-fix revision created for it
+//! was left unstarted after its worker was cancelled, the PR then conflicted
+//! with main, and the conflict work a progression run created was queued
+//! behind the dead revision. The owner answered Yes twice to "skip the
+//! build-fix" and nothing moved, because an answer changed nothing by itself
+//! and the next run's `archive-revision` was refused for the same reason as
+//! the first. The third question asked the owner to delete the row by hand.
+
+use super::*;
+use boss_protocol::{OperatorAnswer, OperatorQuestionError, OperatorQuestionStatus};
+
+struct Stuck {
+    item: String,
+    ci_fix: String,
+    conflict_work: String,
+    attempt: String,
+}
+
+fn stuck(fx: &Fx) -> Stuck {
+    // Every check on the head passes, but the pending merge-queue attempt
+    // keeps the stored CI state at `fail`.
+    let item = fx.pr_item("Show a banner", "fail");
+    let ci_fix = fx.revision_of(&item, "Fix failing CI: build", "todo");
+    fx.sql(&format!(
+        "UPDATE tasks SET autostart = 0, created_via = 'ci-fix:cir_1' WHERE id = '{ci_fix}'"
+    ));
+    fx.db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&ci_fix)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Cancelled)
+                .build(),
+        )
+        .unwrap();
+    let attempt = fx
+        .db
+        .insert_ci_remediation(CiRemediationInsertInput {
+            product_id: fx.product.clone(),
+            work_item_id: item.clone(),
+            pr_url: fx.task(&item).pr_url.unwrap(),
+            pr_number: 100,
+            head_branch: "feature".into(),
+            head_sha_at_trigger: "mq:head-1".into(),
+            attempt_kind: "fix".into(),
+            consumes_budget: 1,
+            failed_checks: "[]".into(),
+            failure_kind: "merge_queue_rebounce".into(),
+            before_commit_sha: None,
+        })
+        .unwrap()
+        .unwrap()
+        .id;
+    let conflict_work = fx.revision_of(&item, "Unstick: Show a banner", "blocked");
+    fx.sql(&format!(
+        "UPDATE ci_remediations SET revision_task_id = '{ci_fix}' WHERE id = '{attempt}';
+         UPDATE tasks SET blocked_reason = 'dependency', autostart = 1 WHERE id = '{conflict_work}';
+         INSERT INTO work_item_dependencies (dependent_id, prerequisite_id, created_at)
+         VALUES ('{conflict_work}', '{ci_fix}', 'now')"
+    ));
+    fx.db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&conflict_work)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::WaitingDependency)
+                .build(),
+        )
+        .unwrap();
+    Stuck {
+        item,
+        ci_fix,
+        conflict_work,
+        attempt,
+    }
+}
+
+const EXPLANATION: &str = "Context:\nThe pull request conflicts with main and a cancelled build-fix blocks the conflict \
+     work.\nYes:\nThe build-fix is skipped and the conflict work starts.\nNo:\nThe build-fix runs first, then the \
+     conflict work.\nRecommendation:\nI recommend Yes because the pull request head already passes its checks.";
+
+/// The first question that was asked, with the change each answer means bound to it.
+fn skip_or_run(stuck: &Stuck) -> serde_json::Value {
+    json!({
+        "outcome": "blocked", "summary": "A cancelled build-fix blocks the conflict work", "criterion": "2",
+        "question": {"text": "Skip that build-fix so we can resolve the conflicts with main?",
+                     "answer_type": {"kind": "yes_no"}, "explanation": EXPLANATION},
+        "answer_actions": [
+            {"answer": "yes", "action": {"kind": "archive_revision", "revision": stuck.ci_fix}},
+            {"answer": "no", "action": {"kind": "start", "item": stuck.ci_fix}},
+        ],
+    })
+}
+
+/// Ask `payload` from a fresh run on the stuck item and park the item on it.
+fn ask(fx: &Fx, stuck: &Stuck, payload: serde_json::Value) -> String {
+    let run = fx.run(&stuck.item, FINGERPRINT, "S13_revision_chain");
+    let asked = done(fx, &run, payload, "ask");
+    assert_eq!(
+        asked.proposal.state,
+        ProposalState::Applied,
+        "{:?}",
+        asked.proposal.decision_reason
+    );
+    fx.db.finish_progression_declared(&run).unwrap();
+    assert_eq!(
+        fx.task(&stuck.item).blocked_reason.as_deref(),
+        Some("awaiting_operator_answer")
+    );
+    run
+}
+
+fn rejection(fx: &Fx, run: &str, payload: serde_json::Value, key: &str) -> String {
+    let outcome = done(fx, run, payload, key);
+    assert_eq!(outcome.proposal.state, ProposalState::Rejected);
+    outcome.proposal.decision_reason.expect("a rejection says why")
+}
+
+fn attempt_row(fx: &Fx, id: &str) -> CiRemediation {
+    query_ci_remediation(&fx.db.connect().unwrap(), id).unwrap().unwrap()
+}
+
+fn answer(fx: &Fx, item: &str, answer: OperatorAnswer) -> Result<OperatorAnswerOutcome> {
+    fx.db.answer_operator_question_with(item, answer, &fx.checker)
+}
+
+/// What made the run ask in the first place, and ask again after each Yes: its
+/// own verb needs the parent PR green, and the dead revision's own pending
+/// attempt is what keeps the stored state red.
+#[test]
+fn the_agents_own_archive_is_refused_while_the_dead_fix_keeps_ci_reported_red() {
+    let fx = fx();
+    let stuck = stuck(&fx);
+    let run = fx.run(&stuck.item, FINGERPRINT, "S13_revision_chain");
+    let refusal = fx
+        .submit(
+            &run,
+            ProposalKind::ArchiveRevision,
+            json!({"revision": stuck.ci_fix, "reason": "cancelled and moot"}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(refusal.contains("is not green"), "{refusal}");
+    assert_eq!(fx.task(&stuck.ci_fix).status, TaskStatus::Todo);
+}
+
+#[test]
+fn the_owners_yes_closes_the_dead_revision_and_releases_what_waited_on_it() {
+    let fx = fx();
+    let stuck = stuck(&fx);
+    ask(&fx, &stuck, skip_or_run(&stuck));
+
+    let outcome = answer(&fx, &stuck.item, OperatorAnswer::YesNo { value: true }).expect("the answer is applied");
+
+    // The revision is closed, as the owner, by the answer.
+    let closed = fx.task(&stuck.ci_fix);
+    assert_eq!(closed.status, TaskStatus::Archived);
+    assert!(closed.deleted_at.is_some());
+    assert_eq!(
+        closed.archived_by.as_deref(),
+        Some(crate::answer_actions::ARCHIVE_MECHANISM_OWNER_ANSWER)
+    );
+    assert_eq!(fx.actor(&stuck.ci_fix), "human");
+    // The conflict work is released.
+    assert!(fx.db.gating_prereqs_for(&stuck.conflict_work).unwrap().is_empty());
+    assert_ne!(fx.task(&stuck.conflict_work).status, TaskStatus::Blocked);
+    // The answer is recorded, the item is back in review, and the change is confirmed where the next run reads it.
+    assert_eq!(
+        fx.db.list_operator_questions(&stuck.item).unwrap()[0].status,
+        OperatorQuestionStatus::Answered
+    );
+    let item = fx.task(&stuck.item);
+    assert_eq!(item.status, TaskStatus::InReview);
+    assert!(
+        item.description
+            .contains("The engine made the change bound to this answer (`archive-revision"),
+        "{}",
+        item.description
+    );
+    assert!(item.description.contains("closed revision"), "{}", item.description);
+    // The board is told about every row that moved.
+    for moved in [&stuck.ci_fix, &stuck.conflict_work] {
+        assert!(outcome.touched_work_item_ids.contains(moved), "{moved}");
+    }
+    // Answering again is the idempotent repeat it always was.
+    answer(&fx, &stuck.item, OperatorAnswer::YesNo { value: true }).expect("idempotent repeat");
+}
+
+#[test]
+fn the_owners_no_starts_the_revision_instead() {
+    let fx = fx();
+    let stuck = stuck(&fx);
+    ask(&fx, &stuck, skip_or_run(&stuck));
+
+    answer(&fx, &stuck.item, OperatorAnswer::YesNo { value: false }).expect("the answer is applied");
+
+    let started = fx.task(&stuck.ci_fix);
+    assert!(!started.status.is_terminal(), "{:?}", started.status);
+    assert!(
+        fx.executions(&stuck.ci_fix)
+            .iter()
+            .any(|execution| execution.status == ExecutionStatus::Ready),
+        "the build-fix must have a run queued: {:?}",
+        fx.executions(&stuck.ci_fix)
+            .iter()
+            .map(|execution| execution.status.clone())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(attempt_row(&fx, &stuck.attempt).status, "pending");
+    assert!(
+        fx.task(&stuck.item)
+            .description
+            .contains("The engine made the change bound to this answer (`start")
+    );
+    // The conflict work still waits behind it: this is the order the owner chose.
+    assert_eq!(
+        fx.db.gating_prereqs_for(&stuck.conflict_work).unwrap(),
+        vec![stuck.ci_fix.clone()]
+    );
+}
+
+#[test]
+fn a_change_that_cannot_be_made_refuses_the_answer_and_leaves_the_question_open() {
+    let fx = fx();
+    let stuck = stuck(&fx);
+    ask(&fx, &stuck, skip_or_run(&stuck));
+    // A worker got onto the revision after the question was asked.
+    fx.db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&stuck.ci_fix)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+    let before = fx.task(&stuck.item);
+
+    let error = answer(&fx, &stuck.item, OperatorAnswer::YesNo { value: true }).unwrap_err();
+
+    let Some(OperatorQuestionError::ValidationFailed { message }) = error.downcast_ref::<OperatorQuestionError>()
+    else {
+        panic!("expected a typed refusal the card can show, got {error:#}");
+    };
+    assert!(message.contains("archive-revision"), "{message}");
+    assert!(message.contains("a worker is on"), "{message}");
+    assert!(message.contains("the question is still open"), "{message}");
+    // Nothing was recorded: not the answer, not the change, not the note.
+    assert_eq!(
+        fx.db.list_operator_questions(&stuck.item).unwrap()[0].status,
+        OperatorQuestionStatus::Open
+    );
+    assert_eq!(fx.task(&stuck.ci_fix).status, TaskStatus::Todo);
+    assert_eq!(attempt_row(&fx, &stuck.attempt).status, "pending");
+    let after = fx.task(&stuck.item);
+    assert_eq!(after.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+    assert_eq!(after.description, before.description);
+    // The other answer is still there to pick, and is already true: the build-fix is running.
+    answer(&fx, &stuck.item, OperatorAnswer::YesNo { value: false }).expect("the other answer applies");
+    assert!(fx.task(&stuck.item).description.contains("nothing was left to change"));
+}
+
+#[test]
+fn a_change_the_engine_already_made_is_not_an_error_when_the_answer_arrives() {
+    let fx = fx();
+    let stuck = stuck(&fx);
+    ask(&fx, &stuck, skip_or_run(&stuck));
+    // The revision is closed by something else before the owner answers.
+    fx.sql(&format!(
+        "UPDATE tasks SET status = 'archived', deleted_at = 'now' WHERE id = '{}'",
+        stuck.ci_fix
+    ));
+    assert_eq!(fx.task(&stuck.ci_fix).status, TaskStatus::Archived);
+
+    answer(&fx, &stuck.item, OperatorAnswer::YesNo { value: true }).expect("nothing left to do is not a failure");
+
+    let item = fx.task(&stuck.item);
+    assert!(
+        item.description.contains("nothing was left to change"),
+        "{}",
+        item.description
+    );
+    assert_eq!(
+        fx.db.list_operator_questions(&stuck.item).unwrap()[0].status,
+        OperatorQuestionStatus::Answered
+    );
+}
+
+#[test]
+fn a_dependency_can_be_dropped_by_the_owners_choice() {
+    let fx = fx();
+    let stuck = stuck(&fx);
+    let choices = ["Start the conflict work now", "Keep waiting for the build-fix"];
+    let options = [
+        json!({"label": choices[0], "disposition": "resume"}),
+        json!({"label": choices[1], "disposition": "resume"}),
+    ];
+    ask(
+        &fx,
+        &stuck,
+        json!({
+            "outcome": "blocked", "summary": "The conflict work waits on a cancelled build-fix", "criterion": "2",
+            "question": {"text": "Start the conflict work without waiting for the cancelled build-fix?",
+                         "answer_type": {"kind": "multiple_choice", "choices": choices, "options": options},
+                         "explanation": "Context:\nEither the conflict work starts now, or it keeps waiting.\n\
+                                         Recommendation:\nStart it now, because the head already passes its checks."},
+            "answer_actions": [{"answer": choices[0], "action": {
+                "kind": "undepend", "dependent": stuck.conflict_work, "prerequisite": stuck.ci_fix}}],
+        }),
+    );
+
+    answer(
+        &fx,
+        &stuck.item,
+        OperatorAnswer::MultipleChoice {
+            value: choices[0].into(),
+        },
+    )
+    .expect("the answer is applied");
+
+    assert!(fx.db.gating_prereqs_for(&stuck.conflict_work).unwrap().is_empty());
+    assert_ne!(fx.task(&stuck.conflict_work).status, TaskStatus::Blocked);
+    // Only the edge went: the build-fix row is as it was.
+    assert_eq!(fx.task(&stuck.ci_fix).status, TaskStatus::Todo);
+    assert_eq!(attempt_row(&fx, &stuck.attempt).status, "pending");
+    assert!(fx.task(&stuck.item).description.contains("no longer waits on"));
+}
+
+#[test]
+fn an_option_with_no_bound_change_still_only_carries_the_decision() {
+    let fx = fx();
+    let stuck = stuck(&fx);
+    let choices = ["Start the conflict work now", "Keep waiting for the build-fix"];
+    let options = [
+        json!({"label": choices[0], "disposition": "resume"}),
+        json!({"label": choices[1], "disposition": "resume"}),
+    ];
+    ask(
+        &fx,
+        &stuck,
+        json!({
+            "outcome": "blocked", "summary": "Waits on a cancelled build-fix", "criterion": "2",
+            "question": {"text": "Start the conflict work without waiting for the cancelled build-fix?",
+                         "answer_type": {"kind": "multiple_choice", "choices": choices, "options": options},
+                         "explanation": "Context:\nEither it starts now, or it keeps waiting.\nRecommendation:\nStart it."},
+            "answer_actions": [{"answer": choices[0], "action": {
+                "kind": "undepend", "dependent": stuck.conflict_work, "prerequisite": stuck.ci_fix}}],
+        }),
+    );
+
+    answer(
+        &fx,
+        &stuck.item,
+        OperatorAnswer::MultipleChoice {
+            value: choices[1].into(),
+        },
+    )
+    .expect("the answer is recorded");
+
+    assert_eq!(
+        fx.db.gating_prereqs_for(&stuck.conflict_work).unwrap(),
+        vec![stuck.ci_fix.clone()]
+    );
+    assert!(!fx.task(&stuck.item).description.contains("The engine made the change"));
+}
+
+/// The three questions that reached the owner. None could have changed
+/// anything, and the last two told the owner to make the change.
+#[test]
+fn a_question_no_answer_to_which_could_change_anything_is_refused() {
+    let fx = fx();
+    let stuck = stuck(&fx);
+    let run = fx.run(&stuck.item, FINGERPRINT, "S13_revision_chain");
+    let question = |text: &str, answer_type: serde_json::Value, explanation: &str| json!({"text": text, "answer_type": answer_type, "explanation": explanation});
+    let asking = |criterion: &str, question: &serde_json::Value| {
+        json!({"outcome": "blocked", "summary": "Blocked on a cancelled build-fix", "criterion": criterion,
+               "question": question})
+    };
+
+    // 1. Asked for an action, bound none: whatever the owner picks, nothing moves.
+    let first = question(
+        "Skip that build-fix so we can resolve the conflicts with main?",
+        json!({"kind": "yes_no"}),
+        EXPLANATION,
+    );
+    for (criterion, key) in [("1", "q1a"), ("2", "q1b")] {
+        let reason = rejection(&fx, &run, asking(criterion, &first), key);
+        assert!(reason.contains("none of its answers is carried out"), "{reason}");
+        assert!(reason.contains("--on-answer"), "{reason}");
+    }
+
+    // 2. "Yes: You archive the cancelled build-fix."
+    let second = question(
+        "Skipping the cancelled build-fix did not unblock the conflict work. Archive it so conflict resolution \
+         can start?",
+        json!({"kind": "yes_no"}),
+        "Context:\nThe conflict work cannot start.\nYes:\nYou archive the cancelled build-fix. The conflict work \
+         then starts.\nNo:\nThe build-fix runs after all.\nRecommendation:\nArchive the cancelled build-fix.",
+    );
+    let reason = rejection(&fx, &run, asking("2", &second), "q2");
+    assert!(reason.contains("you archive"), "{reason}");
+    assert!(reason.contains("the explanation of what an answer does"), "{reason}");
+
+    // 3. "Please delete that row on the board", with "I will delete the cancelled row now" as an option.
+    let third_text = "Answering yes did not remove the cancelled build-fix. Please delete that row on the board so \
+                      conflict work can start, or start that row to run the build-fix first?";
+    let third_explanation = "Context:\nDeleting the cancelled row on the board lets the conflict work \
+                             start.\nRecommendation:\nDelete the cancelled row on the board, because the pull \
+                             request already passes its checks.";
+    let resume_mc = |labels: [&str; 2]| {
+        json!({
+            "kind": "multiple_choice",
+            "choices": labels,
+            "options": [
+                {"label": labels[0], "disposition": "resume"},
+                {"label": labels[1], "disposition": "resume"}
+            ]
+        })
+    };
+    let third = question(
+        third_text,
+        resume_mc(["I will delete the cancelled row now", "Start the cancelled build-fix"]),
+        third_explanation,
+    );
+    // The option is refused before the question reaches the engine, for every kind of run.
+    let invalid = boss_engine_proposal_validation::validate_payload(ProposalKind::RunDone, &asking("2", &third))
+        .expect_err("an option that speaks as the owner is not a valid payload");
+    assert!(
+        invalid.iter().any(|error| error.field == "question.answer_type.choices"
+            && error.message.contains("speaks as the person answering")),
+        "{invalid:?}"
+    );
+    // With the option reworded, the question still tells the owner to do it.
+    let neutral_options = resume_mc(["Delete the cancelled row", "Start the cancelled build-fix"]);
+    let reason = rejection(
+        &fx,
+        &run,
+        asking("2", &question(third_text, neutral_options.clone(), third_explanation)),
+        "q3",
+    );
+    assert!(reason.contains("please delete"), "{reason}");
+    // And with the question reworded too, the recommendation still does.
+    let reason = rejection(
+        &fx,
+        &run,
+        asking("2", &question("Which first?", neutral_options, third_explanation)),
+        "q3b",
+    );
+    assert!(reason.contains("delete … on the board"), "{reason}");
+
+    // Binding the change does not excuse the wording.
+    let mut bound = asking("2", &second);
+    bound["answer_actions"] =
+        json!([{"answer": "yes", "action": {"kind": "archive_revision", "revision": stuck.ci_fix}}]);
+    assert!(rejection(&fx, &run, bound, "q2-bound").contains("you archive"));
+
+    assert!(
+        fx.db.list_operator_questions(&stuck.item).unwrap().is_empty(),
+        "a refused question never reaches the owner"
+    );
+    assert_eq!(fx.db.progression_disposition(&run).unwrap(), None);
+}
+
+#[test]
+fn an_action_question_may_offer_the_item_dispositions_the_engine_carries_out() {
+    let fx = fx();
+    let stuck = stuck(&fx);
+    ask(
+        &fx,
+        &stuck,
+        json!({
+            "outcome": "blocked", "summary": "Nothing left to try", "criterion": "1",
+            "question": {"text": "This change has stalled. Archive it, or keep it?",
+                         "answer_type": {"kind": "multiple_choice",
+                                         "choices": ["Archive this item", "Keep it"],
+                                         "options": [
+                                             {"label": "Archive this item", "disposition": "archive"},
+                                             {"label": "Keep it", "disposition": "resume"}
+                                         ]},
+                         "explanation": "Context:\nNothing is working it.\nRecommendation:\nKeep it."},
+        }),
+    );
+}
+
+#[test]
+fn a_bound_change_must_be_in_reach_possible_and_still_needed() {
+    let fx = fx();
+    let stuck = stuck(&fx);
+    let elsewhere = fx.chore("Unrelated work");
+    let closed = fx.revision_of(&stuck.item, "Already closed", "archived");
+    let run = fx.run(&stuck.item, FINGERPRINT, "S13_revision_chain");
+    let with = |action: serde_json::Value| {
+        let mut payload = skip_or_run(&stuck);
+        payload["answer_actions"] = json!([{"answer": "yes", "action": action}]);
+        payload
+    };
+
+    let outside = rejection(&fx, &run, with(json!({"kind": "start", "item": elsewhere})), "k1");
+    assert!(outside.contains("outside the neighbourhood"), "{outside}");
+
+    let itself = rejection(
+        &fx,
+        &run,
+        with(json!({"kind": "archive_revision", "revision": stuck.item})),
+        "k2",
+    );
+    assert!(itself.contains("Archive this item"), "{itself}");
+
+    let nothing = rejection(
+        &fx,
+        &run,
+        with(json!({"kind": "archive_revision", "revision": closed})),
+        "k3",
+    );
+    assert!(nothing.contains("would change nothing"), "{nothing}");
+
+    let no_edge = rejection(
+        &fx,
+        &run,
+        with(json!({"kind": "undepend", "dependent": stuck.ci_fix, "prerequisite": stuck.conflict_work})),
+        "k4",
+    );
+    assert!(no_edge.contains("would change nothing"), "{no_edge}");
+
+    // An ordinary worker has no neighbourhood to bound a change by.
+    let worker = fx
+        .db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&stuck.item)
+                .kind(ExecutionKind::TaskImplementation)
+                .status(ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+    let from_worker = rejection(&fx, &worker.id, skip_or_run(&stuck), "k5");
+    assert!(from_worker.contains("only a progression run"), "{from_worker}");
+}
+
+#[test]
+fn a_coordinator_answer_does_not_make_the_bound_change() {
+    let fx = fx();
+    let stuck = stuck(&fx);
+    ask(&fx, &stuck, skip_or_run(&stuck));
+
+    let error = fx
+        .db
+        .answer_operator_question_from(
+            &stuck.item,
+            OperatorAnswer::YesNo { value: true },
+            &fx.checker,
+            boss_protocol::LAST_STATUS_ACTOR_BOSS,
+            None,
+            false,
+        )
+        .unwrap_err();
+    let Some(OperatorQuestionError::ValidationFailed { message }) = error.downcast_ref::<OperatorQuestionError>()
+    else {
+        panic!("expected a typed refusal, got {error:#}");
+    };
+    assert!(message.contains("only the owner"), "{message}");
+    assert_eq!(
+        fx.db.list_operator_questions(&stuck.item).unwrap()[0].status,
+        OperatorQuestionStatus::Open
+    );
+    assert_eq!(fx.task(&stuck.ci_fix).status, TaskStatus::Todo);
+    assert_eq!(attempt_row(&fx, &stuck.attempt).status, "pending");
+}
+
+#[test]
+fn a_multiple_choice_handoff_in_context_is_refused_even_when_another_option_is_bound() {
+    let fx = fx();
+    let stuck = stuck(&fx);
+    let run = fx.run(&stuck.item, FINGERPRINT, "S13_revision_chain");
+    let reason = rejection(
+        &fx,
+        &run,
+        json!({
+            "outcome": "blocked", "summary": "A cancelled build-fix blocks the conflict work", "criterion": "2",
+            "question": {
+                "text": "Skip that build-fix so we can resolve the conflicts with main?",
+                "answer_type": {
+                    "kind": "multiple_choice",
+                    "choices": ["Skip", "Keep"],
+                    "options": [
+                        {"label": "Skip", "disposition": "resume"},
+                        {"label": "Keep", "disposition": "resume"}
+                    ]
+                },
+                "explanation": "Context:\nSkip: you delete the cancelled row on the board.\nKeep: the engine \
+                                archives it.\nRecommendation:\nKeep it."
+            },
+            "answer_actions": [{"answer": "Keep", "action": {
+                "kind": "archive_revision", "revision": stuck.ci_fix}}]
+        }),
+        "mc-context",
+    );
+    assert!(reason.contains("you delete"), "{reason}");
+    assert!(reason.contains("the explanation of what an answer does"), "{reason}");
+}
+
+#[test]
+fn a_prerequisite_question_is_an_executable_answer_under_criterion_2() {
+    let fx = fx();
+    let stuck = stuck(&fx);
+    ask(
+        &fx,
+        &stuck,
+        json!({
+            "outcome": "blocked", "summary": "Needs a precursor first", "criterion": "2",
+            "question": {
+                "text": "Create a prerequisite to land the fixture fix first?",
+                "answer_type": {"kind": "create_prerequisite_task", "name": "Fix the fixture race",
+                                "brief": "The fixture races retention cleanup."},
+                "explanation": "Context:\nThe next run cannot start until that work lands.\nYes:\nThat work is \
+                                created and this item waits on it.\nNo:\nThis item continues without it.\n\
+                                Recommendation:\nI recommend Yes because the next run cannot start until it lands."
+            }
+        }),
+    );
+    assert_eq!(
+        fx.db.list_operator_questions(&stuck.item).unwrap()[0].status,
+        OperatorQuestionStatus::Open
+    );
+}
+
+#[test]
+fn a_link_prerequisite_question_is_an_executable_answer_under_criterion_2() {
+    let fx = fx();
+    let stuck = stuck(&fx);
+    fx.keys.set(fx.keys.get() + 1);
+    let other = fx.pr_item("Land the wiring", "pass");
+    ask(
+        &fx,
+        &stuck,
+        json!({
+            "outcome": "blocked", "summary": "Wait for the open wiring PR", "criterion": "2",
+            "question": {
+                "text": "Wait for the wiring that already has a pull request?",
+                "answer_type": {"kind": "link_prerequisite_task", "existing_id": other,
+                                "name": "Land the wiring"},
+                "explanation": "Context:\nThat pull request is already open.\nYes:\nThis item waits for it.\nNo:\n\
+                                This item continues without it.\nRecommendation:\nI recommend Yes because that \
+                                work already exists."
+            }
+        }),
+    );
+    assert_eq!(
+        fx.db.list_operator_questions(&stuck.item).unwrap()[0].status,
+        OperatorQuestionStatus::Open
+    );
+}
+
+// ── A dependency the owner decided to drop ───────────────────────────────────
+//
+// The board when the owner was asked a second time: conflict work on a pull
+// request waited on another revision of the same pull request, which had a run
+// waiting to start. The owner had already chosen to drop the dependency and
+// rebase first. Nothing carried that out, the agent's own `undepend` was
+// refused because of the waiting run, and the next card asked the owner to
+// clear the dependency by hand.
+
+struct Reorder {
+    item: String,
+    /// The revision the conflict work waited on.
+    occupancy: String,
+    occupancy_run: String,
+    conflict_work: String,
+}
+
+fn reorder(fx: &Fx, occupancy_run: ExecutionStatus) -> Reorder {
+    let item = fx.pr_item("Show occupancy", "success");
+    let occupancy = fx.revision_of(&item, "Review: count occupancy once", "todo");
+    let occupancy_run = fx
+        .db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&occupancy)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(occupancy_run)
+                .build(),
+        )
+        .unwrap()
+        .id;
+    let conflict_work = fx.revision_of(&item, "Resolve conflicts with main", "blocked");
+    fx.sql(&format!(
+        "UPDATE tasks SET blocked_reason = 'dependency', autostart = 1 WHERE id = '{conflict_work}';
+         INSERT INTO work_item_dependencies (dependent_id, prerequisite_id, created_at)
+         VALUES ('{conflict_work}', '{occupancy}', 'now')"
+    ));
+    Reorder {
+        item,
+        occupancy,
+        occupancy_run,
+        conflict_work,
+    }
+}
+
+const DROP_CHOICES: [&str; 2] = ["Rebase first", "Keep waiting"];
+
+fn drop_or_wait(bound: Option<(&str, &str)>) -> serde_json::Value {
+    let options = DROP_CHOICES.map(|label| json!({"label": label, "disposition": "resume"}));
+    let mut payload = json!({
+        "outcome": "blocked", "summary": "The conflict work waits on another revision", "criterion": "3",
+        "question": {"text": "Rebase onto main before the other revision runs?",
+                     "answer_type": {"kind": "multiple_choice", "choices": DROP_CHOICES, "options": options},
+                     "explanation": "Context:\nEither the rebase goes first, or it keeps waiting for the other \
+                                     revision.\nRecommendation:\nRebase first, because the checks already pass."},
+    });
+    if let Some((dependent, prerequisite)) = bound {
+        payload["answer_actions"] = json!([{"answer": DROP_CHOICES[0], "action": {
+            "kind": "undepend", "dependent": dependent, "prerequisite": prerequisite}}]);
+    }
+    payload
+}
+
+fn execution_status(fx: &Fx, id: &str) -> String {
+    let conn = fx.db.connect().unwrap();
+    conn.query_row("SELECT status FROM work_executions WHERE id = ?1", [id], |row| {
+        row.get(0)
+    })
+    .unwrap()
+}
+
+fn count(fx: &Fx, sql: &str, id: &str) -> i64 {
+    fx.db.connect().unwrap().query_row(sql, [id], |row| row.get(0)).unwrap()
+}
+
+/// The decision is carried out in full: the edge is gone, the run that stood in
+/// the way left the queue with a recorded cause, the conflict work has a run to
+/// dispatch, the other revision waits its turn, and nothing is asked.
+fn assert_rebase_goes_first(fx: &Fx, board: &Reorder, asked_of: &str) {
+    assert!(fx.db.gating_prereqs_for(&board.conflict_work).unwrap().is_empty());
+    assert_eq!(fx.task(&board.conflict_work).status, TaskStatus::Todo);
+    assert_eq!(
+        count(
+            fx,
+            "SELECT COUNT(*) FROM work_executions WHERE work_item_id = ?1 AND status = 'ready'
+             AND kind = 'revision_implementation'",
+            &board.conflict_work
+        ),
+        1,
+        "the conflict work is dispatched"
+    );
+    assert_eq!(execution_status(fx, &board.occupancy_run), "abandoned");
+    assert_eq!(
+        count(
+            fx,
+            "SELECT COUNT(*) FROM task_status_audit WHERE execution_id = ?1
+             AND reason_code = 'owner_answer_dropped_dependency'",
+            &board.occupancy_run
+        ),
+        1,
+        "the withdrawn run records why"
+    );
+    // The other revision is not lost: it waits for the conflict work.
+    assert_eq!(
+        fx.db.gating_prereqs_for(&board.occupancy).unwrap(),
+        vec![board.conflict_work.clone()]
+    );
+    let occupancy = fx.task(&board.occupancy);
+    assert_eq!(occupancy.status, TaskStatus::Blocked);
+    assert_eq!(occupancy.blocked_reason.as_deref(), Some("dependency"));
+    assert_eq!(
+        count(
+            fx,
+            "SELECT COUNT(*) FROM operator_questions WHERE work_item_id = ?1 AND status = 'open'",
+            asked_of
+        ),
+        0,
+        "the owner is not asked again"
+    );
+}
+
+#[test]
+fn dropping_a_dependency_withdraws_the_waiting_run_in_its_way_and_dispatches_the_conflict_work() {
+    let fx = fx();
+    let board = reorder(&fx, ExecutionStatus::Ready);
+    let run = fx.run(&board.item, FINGERPRINT, "S13_revision_chain");
+    let asked = done(
+        &fx,
+        &run,
+        drop_or_wait(Some((&board.conflict_work, &board.occupancy))),
+        "ask",
+    );
+    assert_eq!(
+        asked.proposal.state,
+        ProposalState::Applied,
+        "{:?}",
+        asked.proposal.decision_reason
+    );
+    fx.db.finish_progression_declared(&run).unwrap();
+
+    answer(
+        &fx,
+        &board.item,
+        OperatorAnswer::MultipleChoice {
+            value: DROP_CHOICES[0].into(),
+        },
+    )
+    .expect("the answer is applied");
+
+    assert_rebase_goes_first(&fx, &board, &board.item);
+    let description = fx.task(&board.item).description;
+    assert!(description.contains("now waits on"), "{description}");
+}
+
+/// The sequence as it happened: the answer bound no change, so the run that
+/// followed had to act on it. Its `undepend` used to be refused for the waiting
+/// run, and the only way forward was a second question.
+#[test]
+fn the_run_acting_on_an_answer_drops_the_dependency_itself_instead_of_asking_again() {
+    let fx = fx();
+    let board = reorder(&fx, ExecutionStatus::WaitingDependency);
+    let asking = fx.run(&board.conflict_work, FINGERPRINT, "S4_dependency");
+    let refused = fx.refused(&asking, ProposalKind::Undepend, json!({"on": board.occupancy}));
+    assert!(refused.contains("live or pending work"), "{refused}");
+    let asked = done(&fx, &asking, drop_or_wait(None), "ask");
+    assert_eq!(
+        asked.proposal.state,
+        ProposalState::Applied,
+        "{:?}",
+        asked.proposal.decision_reason
+    );
+    fx.db.finish_progression_declared(&asking).unwrap();
+    answer(
+        &fx,
+        &board.conflict_work,
+        OperatorAnswer::MultipleChoice {
+            value: DROP_CHOICES[0].into(),
+        },
+    )
+    .expect("the answer is recorded");
+    assert_eq!(
+        fx.db.gating_prereqs_for(&board.conflict_work).unwrap(),
+        vec![board.occupancy.clone()],
+        "an answer that binds no change leaves the board to the next run"
+    );
+
+    let acting = fx.run(&board.conflict_work, FINGERPRINT, "S4_dependency");
+    let again = rejection(
+        &fx,
+        &acting,
+        drop_or_wait(Some((&board.conflict_work, &board.occupancy))),
+        "ask-again",
+    );
+    assert!(again.contains("do not ask again"), "{again}");
+    assert!(again.contains("undepend --on"), "{again}");
+    fx.applied(&acting, ProposalKind::Undepend, json!({"on": board.occupancy}));
+
+    assert_rebase_goes_first(&fx, &board, &board.conflict_work);
+}
+
+/// A worker already on the other revision is not stopped and the owner is not
+/// asked to wait for it: the dependency goes, the conflict work gets its run,
+/// and one-writer-per-pull-request dispatch starts it when the worker stops.
+#[test]
+fn a_worker_on_the_other_revision_is_left_to_finish_and_nothing_is_asked() {
+    let fx = fx();
+    let board = reorder(&fx, ExecutionStatus::Running);
+    fx.sql(&format!(
+        "UPDATE tasks SET status = 'active' WHERE id = '{}'",
+        board.occupancy
+    ));
+    let run = fx.run(&board.item, FINGERPRINT, "S13_revision_chain");
+    let asked = done(
+        &fx,
+        &run,
+        drop_or_wait(Some((&board.conflict_work, &board.occupancy))),
+        "ask",
+    );
+    assert_eq!(
+        asked.proposal.state,
+        ProposalState::Applied,
+        "{:?}",
+        asked.proposal.decision_reason
+    );
+    fx.db.finish_progression_declared(&run).unwrap();
+
+    answer(
+        &fx,
+        &board.item,
+        OperatorAnswer::MultipleChoice {
+            value: DROP_CHOICES[0].into(),
+        },
+    )
+    .expect("the answer is applied");
+
+    let conn = fx.db.connect().unwrap();
+    assert!(
+        crate::work_dependencies::query_edge(&conn, &board.conflict_work, &board.occupancy, "blocks")
+            .unwrap()
+            .is_none()
+    );
+    drop(conn);
+    assert_eq!(execution_status(&fx, &board.occupancy_run), "running");
+    assert_eq!(fx.task(&board.occupancy).status, TaskStatus::Active);
+    assert_eq!(
+        count(
+            &fx,
+            "SELECT COUNT(*) FROM operator_questions WHERE work_item_id = ?1 AND status = 'open'",
+            &board.item
+        ),
+        0
+    );
+    let description = fx.task(&board.item).description;
+    assert!(description.contains("is left to finish"), "{description}");
+}
+
+/// A yes/no question under criterion 1 whose answers carry the given changes.
+fn bound(actions: serde_json::Value) -> serde_json::Value {
+    json!({
+        "outcome": "blocked", "summary": "The owner decides what happens to the pull request", "criterion": "1",
+        "question": {"text": "Should the engine act on this pull request now?",
+                     "answer_type": {"kind": "yes_no"}, "explanation": EXPLANATION},
+        "answer_actions": actions,
+    })
+}
+
+fn live_worker(fx: &Fx, item: &str) -> String {
+    fx.db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(item)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap()
+        .id
+}
+
+#[test]
+fn the_owners_answer_sets_a_priority_including_critical() {
+    let fx = fx();
+    let stuck = stuck(&fx);
+    ask(
+        &fx,
+        &stuck,
+        bound(
+            json!([{"answer": "yes", "action": {"kind": "set_priority", "item": stuck.item, "priority": "critical"}}]),
+        ),
+    );
+
+    let outcome = answer(&fx, &stuck.item, OperatorAnswer::YesNo { value: true }).expect("applied");
+
+    let item = fx.task(&stuck.item);
+    assert_eq!(item.priority, "critical");
+    assert_eq!(fx.actor(&stuck.item), "human");
+    assert!(item.description.contains("set the priority"), "{}", item.description);
+    assert!(outcome.touched_work_item_ids.contains(&stuck.item));
+}
+
+#[test]
+fn a_priority_that_is_not_one_is_refused_when_the_question_is_asked() {
+    let fx = fx();
+    let stuck = stuck(&fx);
+    let run = fx.run(&stuck.item, FINGERPRINT, "S13_revision_chain");
+    let reason = rejection(
+        &fx,
+        &run,
+        bound(json!([{"answer": "yes", "action": {"kind": "set_priority", "item": stuck.item, "priority": "urgent"}}])),
+        "bad-priority",
+    );
+    assert!(reason.contains("urgent"), "{reason}");
+}
+
+#[test]
+fn a_priority_target_that_is_gone_refuses_the_answer_and_leaves_the_question_open() {
+    let fx = fx();
+    let stuck = stuck(&fx);
+    ask(
+        &fx,
+        &stuck,
+        bound(json!([{"answer": "yes", "action": {"kind": "set_priority", "item": stuck.ci_fix, "priority": "high"}}])),
+    );
+    let ci_fix = stuck.ci_fix.clone();
+    fx.sql(&format!(
+        "UPDATE tasks SET status = 'archived', deleted_at = 'now' WHERE id = '{ci_fix}'"
+    ));
+
+    let error = answer(&fx, &stuck.item, OperatorAnswer::YesNo { value: true }).unwrap_err();
+
+    assert!(matches!(
+        error.downcast_ref::<OperatorQuestionError>(),
+        Some(OperatorQuestionError::ValidationFailed { .. })
+    ));
+    assert_eq!(
+        fx.db.list_operator_questions(&stuck.item).unwrap()[0].status,
+        OperatorQuestionStatus::Open
+    );
+}
+
+#[test]
+fn a_coordinator_cannot_raise_priority_through_an_answer() {
+    let fx = fx();
+    let stuck = stuck(&fx);
+    ask(
+        &fx,
+        &stuck,
+        bound(
+            json!([{"answer": "yes", "action": {"kind": "set_priority", "item": stuck.item, "priority": "critical"}}]),
+        ),
+    );
+    let before = fx.task(&stuck.item).priority;
+
+    let error = fx
+        .db
+        .answer_operator_question_from(
+            &stuck.item,
+            OperatorAnswer::YesNo { value: true },
+            &fx.checker,
+            boss_protocol::LAST_STATUS_ACTOR_BOSS,
+            None,
+            false,
+        )
+        .unwrap_err();
+
+    assert!(error.downcast_ref::<OperatorQuestionError>().is_some(), "{error:#}");
+    assert_eq!(fx.task(&stuck.item).priority, before);
+    assert_eq!(
+        fx.db.list_operator_questions(&stuck.item).unwrap()[0].status,
+        OperatorQuestionStatus::Open
+    );
+}
+
+#[test]
+fn the_owners_answer_stops_the_worker_and_names_the_run_to_tear_down() {
+    let fx = fx();
+    let stuck = stuck(&fx);
+    let worker = live_worker(&fx, &stuck.ci_fix);
+    ask(
+        &fx,
+        &stuck,
+        bound(json!([{"answer": "yes", "action": {"kind": "stop_worker", "item": stuck.ci_fix}}])),
+    );
+
+    let outcome = answer(&fx, &stuck.item, OperatorAnswer::YesNo { value: true }).expect("applied");
+
+    assert_eq!(execution_status(&fx, &worker), "cancelled");
+    assert_eq!(outcome.stopped_execution_ids, vec![worker]);
+    assert!(outcome.touched_work_item_ids.contains(&stuck.ci_fix));
+    assert!(fx.task(&stuck.item).description.contains("stopped the worker"));
+}
+
+#[test]
+fn a_worker_that_finished_before_the_answer_is_not_an_error_and_names_nothing_to_tear_down() {
+    let fx = fx();
+    let stuck = stuck(&fx);
+    let worker = live_worker(&fx, &stuck.ci_fix);
+    ask(
+        &fx,
+        &stuck,
+        bound(json!([{"answer": "yes", "action": {"kind": "stop_worker", "item": stuck.ci_fix}}])),
+    );
+    fx.sql(&format!(
+        "UPDATE work_executions SET status = 'completed' WHERE id = '{worker}'"
+    ));
+
+    let outcome = answer(&fx, &stuck.item, OperatorAnswer::YesNo { value: true }).expect("applied");
+
+    assert!(outcome.stopped_execution_ids.is_empty());
+    assert!(fx.task(&stuck.item).description.contains("nothing was left to change"));
+}
+
+#[test]
+fn the_owners_answer_records_a_merge_request_for_the_items_pull_request() {
+    let fx = fx();
+    let stuck = stuck(&fx);
+    ask(
+        &fx,
+        &stuck,
+        bound(json!([{"answer": "yes", "action": {"kind": "merge", "item": stuck.item}}])),
+    );
+    let pr_url = fx.task(&stuck.item).pr_url.unwrap();
+    assert!(fx.db.active_merge_intent(&stuck.item, &pr_url).unwrap().is_none());
+
+    answer(&fx, &stuck.item, OperatorAnswer::YesNo { value: true }).expect("applied");
+
+    assert!(fx.db.active_merge_intent(&stuck.item, &pr_url).unwrap().is_some());
+    assert!(fx.task(&stuck.item).description.contains("merge"));
+}
+
+#[test]
+fn a_merge_request_for_an_item_that_left_review_refuses_the_answer() {
+    let fx = fx();
+    let stuck = stuck(&fx);
+    ask(
+        &fx,
+        &stuck,
+        bound(json!([{"answer": "yes", "action": {"kind": "merge", "item": stuck.item}}])),
+    );
+    let item = stuck.item.clone();
+    fx.sql(&format!("UPDATE tasks SET status = 'todo' WHERE id = '{item}'"));
+    let pr_url = fx.task(&stuck.item).pr_url.unwrap();
+
+    let error = answer(&fx, &stuck.item, OperatorAnswer::YesNo { value: true }).unwrap_err();
+
+    assert!(error.downcast_ref::<OperatorQuestionError>().is_some(), "{error:#}");
+    assert!(fx.db.active_merge_intent(&stuck.item, &pr_url).unwrap().is_none());
+}
+
+#[test]
+fn a_change_outside_the_neighbourhood_is_refused_for_the_new_actions_too() {
+    let fx = fx();
+    let stuck = stuck(&fx);
+    let stranger = fx.chore("Unrelated");
+    let run = fx.run(&stuck.item, FINGERPRINT, "S13_revision_chain");
+    for (n, action) in [
+        json!({"kind": "set_priority", "item": stranger, "priority": "high"}),
+        json!({"kind": "stop_worker", "item": stranger}),
+        json!({"kind": "merge", "item": stranger}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reason = rejection(
+            &fx,
+            &run,
+            bound(json!([{"answer": "yes", "action": action}])),
+            &format!("stranger-{n}"),
+        );
+        assert!(reason.contains(&stranger), "{reason}");
+    }
+}
