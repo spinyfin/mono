@@ -161,12 +161,17 @@ pub(super) async fn terminal_handoff(real_model: bool) -> Result<()> {
     };
     let draft = "UNSENT DRAFT: preserve this text and do not submit it";
     tmux(&program, &socket, &["send-keys", "-t", "fixture", "-l", draft]).await?;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let before = tmux(&program, &socket, &["capture-pane", "-p", "-t", "fixture"]).await?;
-    anyhow::ensure!(
-        before.contains(draft),
-        "draft was not present before injection: {before}"
-    );
+    loop {
+        let before = tmux(&program, &socket, &["capture-pane", "-p", "-t", "fixture"]).await?;
+        if before.contains(draft) {
+            break;
+        }
+        anyhow::ensure!(
+            started.elapsed() < Duration::from_secs(30),
+            "draft was not present before injection: {before}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let transcript = fixture_transcript(&config, &registration)?;
     let delivery_started = Instant::now();
     let turn = tokio::time::timeout(
