@@ -1,0 +1,33 @@
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+package(default_visibility = ["//visibility:private"])
+
+sh_binary(
+    name = "sample",
+    srcs = ["python.sh"],
+    args = ["$(location sample.py)"],
+    data = ["sample.py"],
+)
+
+sh_binary(
+    name = "compare",
+    srcs = ["python.sh"],
+    args = ["$(location compare.py)"],
+    data = [
+        "compare.py",
+        "sample.py",
+    ],
+)
+
+sh_test(
+    name = "sample_test",
+    size = "small",
+    srcs = ["python.sh"],
+    args = ["$(location sample_test.py)"],
+    data = [
+        "compare.py",
+        "sample.py",
+        "sample_test.py",
+    ],
+)
