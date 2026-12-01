@@ -143,12 +143,26 @@ pub(super) fn classify(
     })?;
     let (mut queued, mut idle_active, mut review) = (Vec::new(), Vec::new(), Vec::new());
     let mut held_cards = 0;
+    // Only a live run on an `in_review` item needs its kind, to tell a PR
+    // review from a CI-fix or conflict worker.
     let execution_ids: Vec<&str> = candidates
         .iter()
+        .filter(|candidate| {
+            candidate.task.status == TaskStatus::InReview
+                && matches!(
+                    candidate.latest,
+                    Some(ExecutionStatus::Running | ExecutionStatus::WaitingHuman)
+                )
+        })
         .filter_map(|candidate| candidate.execution_id)
         .collect();
-    let kinds = execution_kinds_among(conn, &execution_ids)?;
-    holds.statements += u64::from(!execution_ids.is_empty());
+    let mut kinds = HashMap::new();
+    let kind_cost = measured(counter, usize::from(!execution_ids.is_empty()), || {
+        kinds = execution_kinds_among(conn, &execution_ids)?;
+        Ok(())
+    })?;
+    holds.statements += kind_cost.statements;
+    holds.millis += kind_cost.millis;
     for candidate in candidates {
         // Deleted and terminal rows are not waiting to dispatch. Skip the hold
         // before `branch_of`: a leftover open attention on a done card would
@@ -739,6 +753,7 @@ fn classify_idle_active(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<
             None => HashSet::new(),
         },
     };
+    let mut awaiting_review = Vec::new();
     for task in rest {
         let code = if sweepable.contains(&task.id) && !review_owned.contains(&task.id) {
             if paused.contains(&task.id) {
@@ -747,11 +762,54 @@ fn classify_idle_active(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<
                 DISPATCH_WAIT_REASON_AWAITING_REDISPATCH
             }
         } else if review_owned.contains(&task.id) || review_recovery.contains(&task.id) {
+            awaiting_review.push(task);
             DISPATCH_WAIT_REASON_AWAITING_REVIEW
         } else {
             DISPATCH_WAIT_REASON_UNCLASSIFIED
         };
         name(waits, task, code);
+    }
+    name_focus_held_reviews(conn, &awaiting_review, waits)
+}
+
+/// A held `active` item (for example a revision kept active after its run
+/// completed) whose chain root has an AI review held by dispatch focus: say so
+/// instead of the generic "with review and merge handling" phrase.
+fn name_focus_held_reviews(
+    conn: &Connection,
+    tasks: &[&Task],
+    waits: &mut HashMap<String, DispatchWait>,
+) -> Result<()> {
+    if tasks.is_empty() {
+        return Ok(());
+    }
+    let roots = chain_roots(conn, &ids_of(tasks))?;
+    let mut owners: Vec<&str> = tasks.iter().map(|task| roots[&task.id].as_str()).collect();
+    owners.sort_unstable();
+    owners.dedup();
+    let live_reviews = live_family_reviews_among(conn, &owners)?;
+    if !live_reviews.values().any(LiveFamilyReview::focus_held) {
+        return Ok(());
+    }
+    let focus = super::dispatch_focus::load_dispatch_focus_on(conn)?;
+    if !focus.is_active() {
+        return Ok(());
+    }
+    let names = super::dispatch_focus::focus_target_names_for(conn, &focus)?;
+    let owner_ci = owner_ci_among(conn, &owners)?;
+    for task in tasks {
+        let owner = &roots[&task.id];
+        if !live_reviews.get(owner).is_some_and(LiveFamilyReview::focus_held) {
+            continue;
+        }
+        let ci = owner_ci.get(owner).cloned().flatten();
+        name_composed(
+            waits,
+            task,
+            DISPATCH_WAIT_REASON_FOCUS_MODE,
+            review_head_wait_label(ci.as_deref(), ReviewHeadReview::FocusHeld { names: names.clone() }),
+            true,
+        );
     }
     Ok(())
 }
@@ -788,9 +846,9 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
         !human
     });
 
-    // A live family `pr_review` (ready / claimed / running) is the current
-    // head's review. Match it before the batch-at-producer-head probe, which
-    // can miss a new-head review while an older batch is still recorded.
+    // A live family `pr_review` (queued / ready / claimed / running) of the
+    // owner's current head names the wait before the current-head batch
+    // check, so a focus-held or running reviewer is reported as such.
     let mut live_owners: Vec<&str> = rest.iter().map(|task| roots[&task.id].as_str()).collect();
     live_owners.sort_unstable();
     live_owners.dedup();
@@ -1149,6 +1207,39 @@ pub(super) fn review_targets_current_head(conn: &Connection, execution: &WorkExe
         current_head_review_predicate("e", "owner")
     );
     Ok(conn.query_row(&sql, params![execution.id, owner_id], |row| row.get(0))?)
+}
+
+/// Whether `execution` is a pre-merge review of a head older than its PR
+/// owner's current one: a live pre-merge batch member whose target differs, or
+/// an unbatched row whose recorded `pr_head_before` differs. Post-merge
+/// reviews and rows with no recorded head are not.
+pub(super) fn review_targets_earlier_pre_merge_head(conn: &Connection, execution: &WorkExecution) -> Result<bool> {
+    let roots = chain_roots(conn, &[execution.work_item_id.as_str()])?;
+    let owner_id = roots
+        .get(&execution.work_item_id)
+        .map(String::as_str)
+        .unwrap_or(execution.work_item_id.as_str());
+    Ok(conn.query_row(
+        "SELECT owner.pr_head_sha IS NOT NULL AND TRIM(owner.pr_head_sha) != '' AND (
+             EXISTS (
+                 SELECT 1 FROM pr_review_batch_members m
+                 JOIN pr_review_batches b ON b.id = m.batch_id
+                 WHERE m.execution_id = e.id
+                   AND b.phase = 'pre_merge'
+                   AND b.status NOT IN ('completed', 'failed')
+                   AND b.target_sha IS NOT NULL AND TRIM(b.target_sha) != ''
+                   AND b.target_sha != owner.pr_head_sha
+             )
+             OR (
+                 NOT EXISTS (SELECT 1 FROM pr_review_batch_members m WHERE m.execution_id = e.id)
+                 AND e.pr_head_before IS NOT NULL AND TRIM(e.pr_head_before) != ''
+                 AND TRIM(e.pr_head_before) != owner.pr_head_sha
+             )
+         )
+         FROM work_executions e CROSS JOIN tasks owner ON owner.id = ?2 WHERE e.id = ?1",
+        params![execution.id, owner_id],
+        |row| row.get(0),
+    )?)
 }
 
 /// Members of `ids` whose chain root has a live pre-merge batch at the

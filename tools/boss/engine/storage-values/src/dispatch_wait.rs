@@ -392,7 +392,7 @@ pub fn review_head_wait_label(ci_names: Option<&[String]>, review: ReviewHeadRev
     match (ci_names, review) {
         (None, ReviewHeadReview::Complete) => dispatch_wait_phrase(DISPATCH_WAIT_REASON_REVIEW_COMPLETE),
         (Some(ci), ReviewHeadReview::Complete) => waiting_on_ci_label(ci),
-        (None, ReviewHeadReview::Live) => "Waiting on an AI review of the latest push".to_owned(),
+        (None, ReviewHeadReview::Live) => dispatch_wait_phrase(DISPATCH_WAIT_REASON_REVIEW_BATCH),
         (Some(ci), ReviewHeadReview::Live) => {
             format!("{} and an AI review of the latest push", waiting_on_ci_label(ci))
         }
@@ -564,7 +564,7 @@ mod tests {
         );
         assert_eq!(
             review_head_wait_label(None, ReviewHeadReview::Live),
-            "Waiting on an AI review of the latest push"
+            dispatch_wait_phrase(DISPATCH_WAIT_REASON_REVIEW_BATCH)
         );
         assert_eq!(
             review_head_wait_label(Some(&[]), ReviewHeadReview::Live),

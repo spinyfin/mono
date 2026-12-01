@@ -620,6 +620,95 @@ fn ready_review_on_a_revision_reads_owner_ci_while_focus_held() {
     );
 }
 
+#[test]
+fn held_active_revision_names_the_focus_held_review_on_its_owner() {
+    let db = db();
+    let product = create_test_product(&db);
+    focus_on_named_project(&db, &product.id, "Other Project");
+    let owner = in_review_item(&db, &product.id, "owner with a held review");
+    complete_implementation(&db, &owner.id);
+    set_ci(&db, &owner.id, "success", None);
+    let revision = in_review_revision(&db, &product.id, &owner.id, "revision held active");
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [&revision.id])
+        .unwrap();
+    db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(&revision.id)
+            .kind(ExecutionKind::RevisionImplementation)
+            .status(ExecutionStatus::Completed)
+            .build(),
+    )
+    .unwrap();
+    let review = pending_review(&db, &owner.id, ExecutionStatus::Ready);
+    db.set_dispatch_wait_reason(&review.id, DISPATCH_WAIT_REASON_FOCUS_MODE)
+        .unwrap();
+
+    let runtime = wait(&db, &product.id, &revision.id);
+    assert_eq!(
+        runtime.dispatch_wait_reason.as_deref(),
+        Some(DISPATCH_WAIT_REASON_FOCUS_MODE)
+    );
+    assert_eq!(
+        runtime.dispatch_wait_label.as_deref(),
+        Some("Waiting on focus — AI review held while focus is on Other Project")
+    );
+}
+
+#[test]
+fn focus_held_post_merge_review_keeps_the_focus_mode_reason() {
+    let db = db();
+    let product = create_test_product(&db);
+    focus_on_named_project(&db, &product.id, "Other Project");
+    let item = in_review_item(&db, &product.id, "merged item with a post-merge review");
+    complete_implementation(&db, &item.id);
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&item.id])
+        .unwrap();
+    let review = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&item.id)
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    db.set_dispatch_wait_reason(&review.id, DISPATCH_WAIT_REASON_FOCUS_MODE)
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO pr_review_batches(id,cycle_root_id,base_sha,classification_json,created_at,phase,pr_number,pr_url,status,target_sha,updated_at)
+             VALUES ('post-batch',?1,'base','{}','1','post_merge',7,'https://github.com/test/repo/pull/7','collecting','merged','1')",
+            [&item.id],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO pr_review_batch_members(id,batch_id,attempt,created_at,provider_effort,requested_driver,resolved_model,role,status,updated_at,execution_id)
+             VALUES ('post-member','post-batch',1,'1','medium','claude','synthetic','supervisor','pending','1',?1)",
+            [&review.id],
+        )
+        .unwrap();
+
+    let runtime = db.get_task_runtime(&item.id).unwrap();
+    assert_eq!(
+        runtime.dispatch_wait_reason.as_deref(),
+        Some(DISPATCH_WAIT_REASON_FOCUS_MODE)
+    );
+    assert!(
+        db.list_unexplained_dispatch_waits()
+            .unwrap()
+            .iter()
+            .all(|wait| wait.work_item_id != item.id),
+        "a focus-held post-merge review is explained"
+    );
+}
+
 fn poll_ci(db: &WorkDb, id: &str, state: &str, detail: Option<&str>) -> bool {
     db.update_task_pr_poll_state(
         id,

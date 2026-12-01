@@ -1883,12 +1883,9 @@ pub fn mergeable_state_str(mergeability: OpenPrMergeability) -> &'static str {
     }
 }
 
-/// Build a compact JSON detail blob for CI checks (list of
-/// `{"name": "...", "conclusion": "..."}` objects). Failing checks include
-/// GitHub's conclusion so existing failing-only consumers keep working.
-/// In-flight outstanding checks are stored as `{"name": "..."}` without a
-/// failure conclusion. Returns `None` when the check list is empty so we
-/// don't write `"[]"` to the DB.
+/// Failing-only [`poll_ci_detail`] (no outstanding in-flight names): a list of
+/// `{"name": "...", "conclusion": "..."}` objects for failing checks.
+/// Returns `None` when there are none so we don't write `"[]"` to the DB.
 #[cfg(test)]
 pub(crate) fn ci_detail_json(ci: &OpenPrCiStatus) -> Option<String> {
     poll_ci_detail(ci, &[])

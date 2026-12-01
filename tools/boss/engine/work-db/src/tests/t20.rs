@@ -2019,8 +2019,8 @@ fn get_work_tree_instrumented_reports_task_runtime_nplus1() {
     assert_eq!(rows, Some(N as i64), "one runtime row per item");
     assert_eq!(
         db_queries,
-        Some(2 * N as i64 + 2),
-        "N+1 fan-out: 2 point queries per item (latest execution + latest run) plus bulk positioning-hold and latest-kind lookups"
+        Some(2 * N as i64 + 1),
+        "N+1 fan-out: 2 point queries per item (latest execution + latest run) plus the bulk positioning-hold lookup; the latest-kind read is skipped when no live run sits on an in_review item"
     );
 
     // The bulk chores query, by contrast, is a single statement — no
