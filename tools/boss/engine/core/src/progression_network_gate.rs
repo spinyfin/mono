@@ -86,7 +86,7 @@ use std::sync::Arc;
 use bazel_support::{logical_bazelrc_lines, shell_split};
 use boss_engine_network_verification::{
     BazelInvocation, BazelRemoteEndpoints, Endpoint, EndpointProbe, FailureClass, GeneralReachability, NetworkFailure,
-    ProbeCadence, Prober, RcFile, RetryPolicy, SystemProber, Verdict, bazel_remote_endpoints, decide,
+    ProbeCadence, Prober, RcFile, RetryPolicy, Scheme, SystemProber, Verdict, bazel_remote_endpoints, decide,
     default_references, detect, host_platform_config,
 };
 use boss_protocol::EngineHealthIssue;
@@ -181,12 +181,16 @@ struct Suspect {
     local_endpoint: bool,
     /// The endpoint's protocol was inferred from a bare address, not known.
     scheme_inferred: bool,
+    /// The failed build used TLS settings (a private CA, a client
+    /// certificate) on a `grpcs` service that a probe does not reproduce, so
+    /// a failed TLS exchange from here says nothing about the service.
+    custom_tls: bool,
 }
 
 impl Suspect {
     /// Ran on this machine and names an endpoint a probe from here can check.
     fn probeable_endpoint(&self) -> Option<&Endpoint> {
-        (self.evidence.host_id == boss_protocol::LOCAL_HOST_ID && !self.local_endpoint)
+        (self.evidence.host_id == boss_protocol::LOCAL_HOST_ID && !self.local_endpoint && !self.custom_tls)
             .then_some(self.endpoint.as_ref())
             .flatten()
     }
@@ -287,7 +291,7 @@ impl<P: Prober + 'static> NetworkGate<P> {
         // nothing was named: a reachable endpoint is transient whatever else
         // is going on.
         let needs_general = suspects.iter().filter(local).any(|suspect| {
-            if suspect.local_endpoint {
+            if suspect.local_endpoint || suspect.custom_tls {
                 return false;
             }
             match &suspect.endpoint {
@@ -334,34 +338,44 @@ impl<P: Prober + 'static> NetworkGate<P> {
             match recognised {
                 Some((evidence, failure)) => {
                     let remote_execution = failure.class == FailureClass::RemoteExecution;
-                    let configured = remote_execution
-                        .then(|| {
-                            let configured =
-                                (self.remote_endpoints)(evidence.workspace_path.as_deref(), &evidence.text)?;
-                            // A failure about the cache is about the cache's
-                            // endpoint when the build has one.
-                            let about_cache = failure.excerpt.to_ascii_lowercase().contains("cache");
-                            match about_cache {
-                                true => configured.cache.or(configured.executor),
-                                false => configured.executor.or(configured.cache),
-                            }
-                        })
+                    let remote = remote_execution
+                        .then(|| (self.remote_endpoints)(evidence.workspace_path.as_deref(), &evidence.text))
                         .flatten();
-                    // A named bare address in a Bazel failure is the remote
-                    // executor's, and is asked what Bazel asks of it.
+                    // A failure about the cache is about the cache's
+                    // endpoint when the build has one.
+                    let about_cache = failure.excerpt.to_ascii_lowercase().contains("cache");
+                    let configured = remote.as_ref().and_then(|remote| match about_cache {
+                        true => remote.cache.clone().or_else(|| remote.executor.clone()),
+                        false => remote.executor.clone().or_else(|| remote.cache.clone()),
+                    });
+                    let services: Vec<&Endpoint> = remote
+                        .iter()
+                        .flat_map(|remote| remote.executor.iter().chain(remote.cache.iter()))
+                        .collect();
+                    // A named address in a Bazel failure is probed as the
+                    // configured service when it is the same one (same port,
+                    // and the same host or both on loopback): with that
+                    // service's scheme. Otherwise a bare address is probed the
+                    // way Bazel talks to a scheme-less service, as a guess.
                     let (endpoint, scheme_inferred) = match failure.endpoint.clone() {
                         Some(named) if remote_execution => {
-                            let (endpoint, inferred) = named.as_remote_execution(configured.as_ref());
+                            let (endpoint, inferred) = named.as_remote_execution(&services);
                             (Some(endpoint), inferred)
                         }
                         Some(named) => (Some(named), false),
                         None => (configured, false),
                     };
-                    // Only an address the failure text names can be a service
-                    // the work started itself. One taken from the build's own
-                    // configuration is a real service the work reached as
-                    // this machine does, so it is probed.
-                    let local_endpoint = failure.endpoint.as_ref().is_some_and(Endpoint::is_local);
+                    // An address on the work's own machine is a service the
+                    // work started itself, unless it is the build's own
+                    // configured service (a loopback executor), which is
+                    // probed like any other.
+                    let local_endpoint = failure.endpoint.as_ref().is_some_and(|named| {
+                        named.is_local() && !(remote_execution && named.configured_service(&services).is_some())
+                    });
+                    let custom_tls = remote.as_ref().is_some_and(|remote| remote.custom_tls)
+                        && endpoint
+                            .as_ref()
+                            .is_some_and(|endpoint| endpoint.scheme == Scheme::Grpcs);
                     suspects.push(
                         Suspect::builder()
                             .work_item_id(candidate.work_item_id)
@@ -370,6 +384,7 @@ impl<P: Prober + 'static> NetworkGate<P> {
                             .maybe_endpoint(endpoint)
                             .local_endpoint(local_endpoint)
                             .scheme_inferred(scheme_inferred)
+                            .custom_tls(custom_tls)
                             .build(),
                     );
                 }
@@ -533,6 +548,18 @@ impl Apply {
                 "Not probed: the failure names `{endpoint}`, an address on the machine the work ran on. A service \
                  the work started itself says nothing about the network, and nothing probed from the engine can \
                  confirm or rule out an outage.",
+            );
+            self.work_db
+                .hold_for_network(&self.observation(suspect, evidence), NetworkVerdict::Unverified)?;
+            outcome.cleared.insert(item.to_owned());
+            return Ok(());
+        }
+
+        if let Some(endpoint) = suspect.endpoint.as_ref().filter(|_| suspect.custom_tls) {
+            let evidence = format!(
+                "Not probed: the build reached `{endpoint}` with TLS settings of its own (a private CA or a client \
+                 certificate), which a probe from the engine does not reproduce. A failed TLS exchange from here \
+                 would not show the service is down, so nothing confirms or rules out an outage.",
             );
             self.work_db
                 .hold_for_network(&self.observation(suspect, evidence), NetworkVerdict::Unverified)?;
@@ -774,7 +801,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use boss_engine_network_verification::{Scheme, Stage};
+    use boss_engine_network_verification::Stage;
     use boss_protocol::{CreateExecutionInput, ExecutionKind, ExecutionStatus, WorkItem};
 
     use super::*;
@@ -907,7 +934,7 @@ mod tests {
             Arc::new(|_, _| {
                 Some(BazelRemoteEndpoints {
                     executor: Endpoint::parse(HUB),
-                    cache: None,
+                    ..BazelRemoteEndpoints::default()
                 })
             }),
         )
@@ -1479,7 +1506,7 @@ mod tests {
             Arc::new(|_, _| {
                 Some(BazelRemoteEndpoints {
                     executor: Endpoint::parse("grpc://localhost:8980"),
-                    cache: None,
+                    ..BazelRemoteEndpoints::default()
                 })
             }),
         );
@@ -1497,20 +1524,146 @@ mod tests {
         let fx = fx();
         let item = fx.failed(
             "Named executor address",
-            "ERROR: Failed to query remote execution capabilities: connection timed out: rbe.example.com/203.0.113.7:8980",
+            "ERROR: Failed to query remote execution capabilities: connection timed out: hub.example.net/203.0.113.7:8980",
         );
 
         let (gated, _) = fx.pass(NOW).await;
 
         assert_eq!(
-            fx.prober.probed("grpc://rbe.example.com:8980"),
+            fx.prober.probed("grpc://hub.example.net:8980"),
             1,
             "{:?}",
             fx.prober.probes.lock().unwrap()
         );
-        assert_eq!(fx.prober.probed("tcp://rbe.example.com:8980"), 0);
+        assert_eq!(fx.prober.probed("tcp://hub.example.net:8980"), 0);
         assert_eq!(gated.retried, 1, "{gated:?}");
         assert!(fx.db.progression_network_record(&item).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn an_address_that_matches_only_the_configured_host_or_only_its_port_is_not_the_configured_service() {
+        for (named, probed) in [
+            // The same host on another port, and another host on the same port.
+            ("hub.example.net/203.0.113.7:443", "grpcs://hub.example.net:443"),
+            ("other.example.net/203.0.113.8:8980", "grpcs://other.example.net:8980"),
+        ] {
+            let fx = fx();
+            fx.prober.set_request_failing(&[probed]);
+            let item = fx.failed(
+                "Named address",
+                &format!("ERROR: Failed to query remote execution capabilities: connection timed out: {named}"),
+            );
+
+            let (gated, _) = fx.pass(NOW).await;
+
+            assert_eq!(fx.prober.probed(probed), 1, "{:?}", fx.prober.probes.lock().unwrap());
+            assert!(gated.signals.is_empty(), "{named}: {:?}", gated.signals);
+            let record = fx.db.progression_network_record(&item).unwrap().unwrap();
+            assert_eq!(record.verdict, NetworkVerdict::Unverified, "{named}");
+            assert!(record.evidence.contains("inferred"), "{named}: {}", record.evidence);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_loopback_executor_that_the_error_prints_by_address_is_probed_as_the_configured_service() {
+        let fx = fx_with_source(
+            NetworkGateConfig::default(),
+            Arc::new(|_, _| {
+                Some(BazelRemoteEndpoints {
+                    executor: Endpoint::parse("grpc://localhost:8980"),
+                    ..BazelRemoteEndpoints::default()
+                })
+            }),
+        );
+        let item = fx.failed(
+            "Local bazel-remote, named in the error",
+            "bazel build //... exited 34\nERROR: Failed to query remote execution capabilities: Connection refused: \
+             localhost/127.0.0.1:8980",
+        );
+
+        let (gated, _) = fx.pass(NOW).await;
+
+        assert_eq!(
+            fx.prober.probed("grpc://localhost:8980"),
+            1,
+            "{:?}",
+            fx.prober.probes.lock().unwrap()
+        );
+        assert_eq!(gated.retried, 1, "{gated:?}");
+        assert!(fx.db.progression_network_record(&item).unwrap().is_some());
+
+        // A loopback address that matches no configured service stays the
+        // work's own, and is not probed.
+        let other = fx.failed(
+            "Its own server",
+            "bazel build //... exited 34\nERROR: Failed to query remote execution capabilities: Connection refused: \
+             localhost/127.0.0.1:41234",
+        );
+        let before = fx.prober.calls();
+        let (gated, _) = fx.pass(NOW + 10).await;
+        assert_eq!(fx.prober.calls(), before, "{:?}", fx.prober.probes.lock().unwrap());
+        assert_eq!((gated.retried, gated.held), (0, 0), "{gated:?}");
+        assert_eq!(
+            fx.db.progression_network_record(&other).unwrap().unwrap().verdict,
+            NetworkVerdict::Unverified
+        );
+    }
+
+    #[tokio::test]
+    async fn an_executor_with_tls_settings_a_probe_cannot_reproduce_is_never_called_an_outage() {
+        let fx = fx_with_source(
+            NetworkGateConfig::default(),
+            Arc::new(|_, _| {
+                Some(BazelRemoteEndpoints {
+                    executor: Endpoint::parse("grpcs://hub.example.net:8443"),
+                    custom_tls: true,
+                    ..BazelRemoteEndpoints::default()
+                })
+            }),
+        );
+        fx.prober.set_down(&["grpcs://hub.example.net:8443"]);
+        let item = fx.failed("Private-CA executor", ERROR);
+
+        let (gated, mint) = fx.pass(NOW).await;
+
+        assert_eq!(fx.prober.probed("grpcs://hub.example.net:8443"), 0);
+        assert!(gated.signals.is_empty(), "{:?}", gated.signals);
+        assert_eq!((gated.retried, gated.held), (0, 0), "{gated:?}");
+        assert_eq!(mint.minted.len(), 1);
+        let record = fx.db.progression_network_record(&item).unwrap().unwrap();
+        assert_eq!(record.verdict, NetworkVerdict::Unverified);
+        assert!(record.evidence.contains("TLS settings"), "{}", record.evidence);
+    }
+
+    #[tokio::test]
+    async fn a_failure_with_no_command_line_is_not_checked_against_a_default_endpoint() {
+        // The real source: the failure text shows no Bazel command, so which
+        // config it ran under is unknown even though the default is healthy.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".bazelrc"),
+            "build --remote_executor=grpc://hub.example.net:8980\n",
+        )
+        .unwrap();
+        let workspace = dir.path().to_string_lossy().into_owned();
+        let roots = vec![dir.path().join(".bazelrc").to_string_lossy().into_owned()];
+        let fx = fx_with_source(
+            NetworkGateConfig::default(),
+            Arc::new(move |_, text| configured_remote_endpoints(&roots, &workspace, text)),
+        );
+        let item = fx.failed(
+            "No command shown",
+            "ERROR: Failed to query remote execution capabilities: connection timed out after 30000 ms",
+        );
+
+        let (gated, _) = fx.pass(NOW).await;
+
+        assert_eq!(fx.prober.probed(HUB), 0, "{:?}", fx.prober.probes.lock().unwrap());
+        assert_eq!(gated.retried, 0, "{gated:?}");
+        assert_eq!(
+            fx.db.progression_network_record(&item).unwrap().unwrap().verdict,
+            NetworkVerdict::Unverified
+        );
     }
 
     #[tokio::test]
