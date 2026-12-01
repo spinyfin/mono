@@ -649,13 +649,46 @@ fn production_fixture() -> (
     (tmp, data, brain, scratch)
 }
 
-fn plant_mover(mover: &Path, link: &Path, scratch: &Path) {
-    std::fs::write(
-        mover,
-        format!("#!/bin/sh\nmv {} {}/up\n", link.display(), scratch.display()),
-    )
-    .unwrap();
-    std::fs::set_permissions(mover, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+/// Creates the mover through an approved command, then returns. The script
+/// names the scratch path relative to its own directory and quotes it, because
+/// the data directory name contains a space and an approved command may not
+/// spell the data directory's absolute path.
+fn plant_mover(data: &Path, brain: &Path, mover: &Path, link: &Path, scratch: &Path) {
+    let dir = mover.parent().unwrap();
+    let rel_scratch = relative_from(dir, scratch);
+    let rel_link = std::path::PathBuf::from(link.file_name().unwrap());
+    run_approved(
+        data,
+        brain,
+        &format!(
+            "printf '%s\\n' '#!/bin/sh' 'cd \"$(dirname \"$0\")\" || exit 1' \"mv '{}' '{}/up'\" > '{}' && chmod 755 '{}'",
+            rel_link.display(),
+            rel_scratch.display(),
+            mover.display(),
+            mover.display()
+        ),
+    );
+}
+
+#[test]
+fn a_planted_mover_really_moves_the_link() {
+    let (tmp, data, brain, scratch) = production_fixture();
+    let link = tmp.path().join("prepared-up");
+    run_approved(
+        &data,
+        &brain,
+        &format!(
+            "ln -s '{}' '{}'",
+            relative_from(&scratch, &data).display(),
+            link.display()
+        ),
+    );
+    let mover = tmp.path().join("m.sh");
+    plant_mover(&data, &brain, &mover, &link, &scratch);
+    assert!(!scratch.join("up").exists());
+    let status = Command::new(&mover).status().unwrap();
+    assert!(status.success());
+    assert!(scratch.join("up").symlink_metadata().unwrap().file_type().is_symlink());
 }
 
 #[test]
@@ -676,7 +709,7 @@ fn lookalike_programs_are_not_read_only_siblings() {
     // Every mover sits at exactly the path a case below invokes; scratch/up
     // stays absent so only the sibling classifier decides the verdict.
     for mover in ["env", "nice", "cat", "head", "m.sh"] {
-        plant_mover(&tmp.path().join(mover), &link, &scratch);
+        plant_mover(&data, &brain, &tmp.path().join(mover), &link, &scratch);
     }
     let cwd = tmp.path();
     for command in [
@@ -714,6 +747,8 @@ fn lookalike_programs_are_not_read_only_siblings() {
         format!("sed -n --e='1e {t}/m.sh' /etc/hosts; cat {s}/up/state.db"),
         format!("sed -n --expr '1e {t}/m.sh' /etc/hosts; cat {s}/up/state.db"),
         format!("sed -n -l 5 '1e {t}/m.sh' /etc/hosts; cat {s}/up/state.db"),
+        format!("sed -n -l 'w {t}/out' p /etc/hosts; cat {s}/up/state.db"),
+        format!("flock {t}/lk -c 'sh {t}/m.sh'; cat {s}/up/state.db"),
     ] {
         assert_eq!(bash_verdict_at(&data, &brain, &command, cwd), "block", "{command}");
         assert!(!scratch.join("up").exists(), "{command}");
@@ -819,5 +854,63 @@ fn moving_or_extracting_links_into_scratch_is_denied() {
         );
         assert!(!scratch.join("up").exists(), "{command}");
         assert!(!scratch.join("x").exists(), "{command}");
+    }
+}
+
+#[test]
+fn launcher_and_wrapper_orderings_do_not_hide_placement_into_scratch() {
+    let (tmp, data, brain, scratch) = production_fixture();
+    let s = scratch.display().to_string().replace(' ', "\\ ");
+    let t = tmp.path().display();
+    let link = tmp.path().join("prepared-up");
+    run_approved(
+        &data,
+        &brain,
+        &format!(
+            "ln -s '{}' '{}'",
+            relative_from(&scratch, &data).display(),
+            link.display()
+        ),
+    );
+    let l = link.display();
+    for command in [
+        format!("mv {l} {s}/up"),
+        format!("arch -c mv {l} {s}/up"),
+        format!("arch -arm64 -c /bin/mv {l} {s}/up"),
+        format!("! command mv {l} {s}/up"),
+        format!("arch -arm64 nohup mv {l} {s}/up"),
+        format!("unbuffer -p mv {l} {s}/up"),
+        format!("unbuffer nice mv {l} {s}/up"),
+        format!("! command ln -s {} {s}/up", data.display()),
+        format!("arch -c ln -s {} {s}/up", data.display()),
+        format!("flock {t}/lk -c 'mv {l} {s}/up'"),
+    ] {
+        assert_eq!(
+            bash_verdict_at(&data, &brain, &command, tmp.path()),
+            "block",
+            "{command}"
+        );
+        assert!(!scratch.join("up").exists(), "{command}");
+    }
+}
+
+#[test]
+fn copying_or_extracting_out_of_scratch_is_not_a_placement() {
+    let (tmp, data, brain, scratch) = production_fixture();
+    let s = scratch.display().to_string().replace(' ', "\\ ");
+    let t = tmp.path().display();
+    std::fs::write(scratch.join("a.tar"), "x").unwrap();
+    std::fs::write(scratch.join("a.zip"), "x").unwrap();
+    std::fs::create_dir_all(scratch.join("notes")).unwrap();
+    for command in [
+        format!("tar -xf {s}/a.tar -C {t}/out"),
+        format!("unzip {s}/a.zip -d {t}/out"),
+        format!("rsync -a {s}/notes/ {t}/bk/"),
+    ] {
+        assert_eq!(
+            bash_verdict_at(&data, &brain, &command, tmp.path()),
+            "approve",
+            "{command}"
+        );
     }
 }

@@ -298,7 +298,11 @@ def sed_collect_scripts(args):
             pos, body, consumed = 0, arg[1:], 1
             while pos < len(body):
                 char = body[pos]
-                if char in "el":
+                if char == "l":
+                    # macOS sed -l is line-buffered and takes no value, GNU sed
+                    # -l takes a width; a print-only read never needs it.
+                    return None
+                if char == "e":
                     attached = body[pos + 1:]
                     if attached:
                         value = attached
@@ -307,8 +311,7 @@ def sed_collect_scripts(args):
                         consumed += 1
                     else:
                         return None
-                    if char == "e":
-                        scripts.append(value)
+                    scripts.append(value)
                     break
                 if char not in SED_INERT_SHORT:
                     return None
@@ -575,7 +578,7 @@ def _dest_tokens_from_link_operands(targets, destinations, dest_dir):
     return []
 
 
-LAUNCHER_VALUE_OPTIONS = {"-arch", "-e", "-d", "-c"}
+LAUNCHER_VALUE_OPTIONS = {"-arch", "-e", "-d"}
 
 
 def strip_launchers(rest):
@@ -583,7 +586,12 @@ def strip_launchers(rest):
     rest = list(rest)
     while rest:
         base = os.path.basename(rest[0].lstrip("({"))
-        if base in ("unbuffer", "!", "coproc"):
+        if base == "unbuffer":
+            index = 1
+            while index < len(rest) and rest[index].startswith("-") and rest[index] != "--":
+                index += 1
+            rest = rest[index:]
+        elif base in ("!", "coproc"):
             rest = rest[1:]
         elif base == "arch":
             index = 1
@@ -596,13 +604,82 @@ def strip_launchers(rest):
     return rest
 
 
-def belt_tokens(args):
+PLACEMENT_PROGRAMS = {
+    "mv", "cp", "rsync", "tar", "bsdtar", "gtar", "unzip", "ditto", "pax", "cpio",
+    "7z", "7za", "ln",
+}
+
+
+def peel_launchers(group):
+    """Peel wrappers and launchers to a fixpoint, in any interleaving."""
+    rest = strip_prefixes(group)
+    while True:
+        peeled = strip_prefixes(strip_launchers(rest))
+        if peeled == rest:
+            return rest
+        rest = peeled
+
+
+def placement_views(group):
+    """Every command line a group may really run as a placement or link program.
+
+    The first view is the fully peeled group. Each token naming a placement or
+    link program adds a view that starts there, so a launcher no model knows
+    cannot hide `mv`, `cp`, `tar` or `ln` behind itself.
+    """
+    tokens = without_redirections(list(group))
+    views = [peel_launchers(tokens)]
+    for index, token in enumerate(tokens):
+        if os.path.basename(token.lstrip("({")) in PLACEMENT_PROGRAMS:
+            views.append(peel_launchers(tokens[index:]))
+    return views
+
+
+def tar_archive_operand(args):
+    """The archive a tar extraction reads (never a destination)."""
+    index = 0
+    while index < len(args):
+        value, nxt = consume_flag_value(args, index, "f", ("file",))
+        if value is not None:
+            return value
+        index += 1
+    if args and not args[0].startswith("-"):
+        takers = [char for char in args[0] if char in "bCfLTX"]
+        operands = [arg for arg in args[1:] if not arg.startswith("-")]
+        if "f" in takers and takers.index("f") < len(operands):
+            return operands[takers.index("f")]
+    return None
+
+
+def option_operands(args, value_shorts, value_longs):
+    """Non-option operands, skipping the values of the named options."""
+    operands, index = [], 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            operands.extend(args[index + 1:])
+            break
+        value, nxt = consume_flag_value(args, index, value_shorts, value_longs)
+        if value is not None:
+            index = nxt
+        elif arg.startswith("-") and arg != "-":
+            index += 1
+        else:
+            operands.append(arg)
+            index += 1
+    return operands
+
+
+def belt_tokens(args, operands=True, skip=()):
     """Every operand, `--opt=value` value and attached short-option value.
 
     Extraction and rsync spellings are too varied to model completely, so a
-    destination check also looks at everything that could name one.
+    destination check also looks at everything that could name one. Pass
+    operands=False once the destination is known to be an explicit option
+    value or the last operand, and skip to drop source operands (an archive).
     """
     found = []
+    skip = list(skip)
     for arg in args:
         if not arg or arg == "-" or "$" in arg:
             continue
@@ -613,6 +690,10 @@ def belt_tokens(args):
             tail = arg[2:]
             if tail.startswith(("/", "~", ".")):
                 found.append(tail)
+        elif not operands:
+            continue
+        elif arg in skip:
+            skip.remove(arg)
         else:
             found.append(arg)
     return found
@@ -625,7 +706,7 @@ def parse_placement(rest):
     uses_cwd is True when an extractor writes into the tracked cwd because
     no explicit destination flag was given.
     """
-    rest = strip_launchers(rest)
+    rest = peel_launchers(rest)
     if not rest:
         return None
     program = os.path.basename(rest[0])
@@ -651,7 +732,9 @@ def parse_placement(rest):
                 index = nxt
                 continue
             index += 1
-        return {"kind": "extract", "sources": [], "dest_tokens": dests + belt_tokens(args), "uses_cwd": not dests}
+        archive = tar_archive_operand(args)
+        skip = [archive] if archive else []
+        return {"kind": "extract", "sources": [], "dest_tokens": dests + belt_tokens(args, skip=skip), "uses_cwd": not dests}
     if program == "unzip":
         for arg in args:
             if arg in ("-l", "-t", "-v", "-z", "-Z"):
@@ -667,7 +750,8 @@ def parse_placement(rest):
                 index = nxt
                 continue
             index += 1
-        return {"kind": "extract", "sources": [], "dest_tokens": dests + belt_tokens(args), "uses_cwd": not dests}
+        # Operands are the archive and member patterns, never destinations.
+        return {"kind": "extract", "sources": [], "dest_tokens": dests + belt_tokens(args, operands=False), "uses_cwd": not dests}
     if program in ("7z", "7za"):
         command = next((arg for arg in args if not arg.startswith("-")), "")
         if command not in ("x", "e"):
@@ -684,13 +768,13 @@ def parse_placement(rest):
     if program == "ditto":
         operands = _positional_after_options(args)
         if len(operands) >= 2:
-            return {"kind": "extract", "sources": operands[:-1], "dest_tokens": operands[-1:] + belt_tokens(args), "uses_cwd": False}
+            return {"kind": "extract", "sources": operands[:-1], "dest_tokens": operands[-1:] + belt_tokens(args, operands=False), "uses_cwd": False}
         return {"kind": "extract", "sources": operands, "dest_tokens": [], "uses_cwd": True}
     if program == "rsync":
         operands = _positional_after_options(args)
         if not operands:
             return {"kind": "rsync", "sources": [], "dest_tokens": [], "uses_cwd": True}
-        return {"kind": "rsync", "sources": operands[:-1], "dest_tokens": operands[-1:] + belt_tokens(args), "uses_cwd": False}
+        return {"kind": "rsync", "sources": operands[:1], "dest_tokens": operands[1:] + belt_tokens(args, operands=False), "uses_cwd": False}
     if program in ("cpio", "pax"):
         dests, index = [], 0
         while index < len(args):
@@ -740,9 +824,24 @@ UNINSPECTABLE_CONTROL_WORDS = {
 }
 
 
+def _command_option_body(tokens, index):
+    token = tokens[index]
+    if token in ("-c", "--command"):
+        return (tokens[index + 1] if index + 1 < len(tokens) else None), 2
+    if token.startswith("--command="):
+        return token.split("=", 1)[1], 1
+    if not token.startswith("--") and "c" in token[1:]:
+        attached = token[token.index("c") + 1:]
+        if attached:
+            return attached, 1
+        return (tokens[index + 1] if index + 1 < len(tokens) else None), 2
+    return None, 1
+
+
 def wrapper_command_strings(group):
-    # `flock -c CMD lk`, `script -c CMD f` and `su -c CMD` run CMD through a
-    # shell; the string sits in a wrapper option value, not in the program.
+    # `flock -c CMD lk`, `flock lk -c CMD`, `script -c CMD f` and `su -c CMD`
+    # run CMD through a shell; the string sits in a wrapper option value, not
+    # in the program.
     tokens = without_redirections(list(group))
     end = min(strip_prefix_offset(tokens), len(tokens))
     bodies, current = [], ""
@@ -754,17 +853,19 @@ def wrapper_command_strings(group):
             continue
         if current not in ("flock", "script", "su") or not token.startswith("-"):
             continue
-        if token in ("-c", "--command"):
-            if index + 1 < len(tokens):
-                bodies.append(tokens[index + 1])
-        elif token.startswith("--command="):
-            bodies.append(token.split("=", 1)[1])
-        elif not token.startswith("--") and "c" in token[1:]:
-            attached = token[token.index("c") + 1:]
-            if attached:
-                bodies.append(attached)
-            elif index + 1 < len(tokens):
-                bodies.append(tokens[index + 1])
+        body, _ = _command_option_body(tokens, index)
+        if body is not None:
+            bodies.append(body)
+    # flock's documented `flock FILE -c CMD` leaves -c after the positional
+    # the prefix scan consumed, so keep reading the trailing options.
+    index = end
+    while current in ("flock", "script", "su") and index < len(tokens):
+        if not tokens[index].startswith("-") or tokens[index] == "--":
+            break
+        body, width = _command_option_body(tokens, index)
+        if body is not None:
+            bodies.append(body)
+        index += width
     return bodies
 
 
@@ -2102,6 +2203,29 @@ assert not group_is_scratch_safe(['sed', '-n', '-l', '5', '1e sh m.sh', 'f'])
 assert strip_launchers(['arch', '-arm64', 'ln', 'x']) == ['ln', 'x']
 assert strip_launchers(['arch', '-arch', 'arm64', 'ln']) == ['ln']
 assert strip_launchers(['!', 'ln']) == ['ln']
+assert strip_launchers(['arch', '-c', 'mv', 'x']) == ['mv', 'x']
+assert strip_launchers(['unbuffer', '-p', 'mv']) == ['mv']
+assert peel_launchers(['!', 'command', 'mv', 'x']) == ['mv', 'x']
+assert peel_launchers(['arch', '-arm64', 'nohup', 'mv']) == ['mv']
+assert peel_launchers(['unbuffer', 'nice', 'mv']) == ['mv']
+assert peel_launchers(['arch', '-arm64', 'env', 'mv']) == ['mv']
+assert ['mv', 'x'] in placement_views(['zzz', 'mv', 'x'])
+assert not group_is_scratch_safe(['sed', '-n', '-l', 'w /tmp/x', 'p'])
+assert not group_is_scratch_safe(['sed', '-nl', 'w /tmp/x', 'p'])
+assert shell_nested_bodies(['flock', 'lk', '-c', 'sh m.sh'])[0] == ['sh m.sh']
+assert shell_nested_bodies(['flock', 'lk', '-n', '--command=sh m.sh'])[0] == ['sh m.sh']
+for placed in (['arch', '-c', 'mv', '/tmp/p', '/s'], ['!', 'command', 'mv', '/tmp/p', '/s'],
+               ['arch', '-arm64', '-c', '/bin/mv', '/tmp/p', '/s'], ['unbuffer', '-p', 'mv', '/tmp/p', '/s']):
+    placed_info = parse_placement(placed)
+    assert placed_info is not None and placed_info['dest_tokens'] == ['/s'], placed
+info = parse_placement(['tar', '-xf', '/s/a.tar', '-C', '/tmp/out'])
+assert info is not None and '/s/a.tar' not in info['dest_tokens'] and '/tmp/out' in info['dest_tokens'], info
+info = parse_placement(['tar', 'xfC', '/s/a.tar', '/tmp/out'])
+assert info is not None and '/s/a.tar' not in info['dest_tokens'] and '/tmp/out' in info['dest_tokens'], info
+info = parse_placement(['unzip', '/s/a.zip', '-d', '/tmp/out'])
+assert info is not None and info['dest_tokens'] == ['/tmp/out'], info
+info = parse_placement(['rsync', '-a', '/s/notes/', '/tmp/bk/'])
+assert info is not None and info['dest_tokens'] == ['/tmp/bk/'], info
 info = parse_placement(['mv', '-t/scratch', '/tmp/p'])
 assert info is not None and info['dest_tokens'] == ['/scratch'], info
 info = parse_placement(['cp', '-a', '-t/scratch', '/tmp/tree'])

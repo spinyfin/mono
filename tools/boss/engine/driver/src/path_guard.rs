@@ -592,23 +592,34 @@ def main():
             tokens.extend(group)
             tokens.append(";")
             candidates.extend(group)
+        first_base = conversation_scratch_base(
+            os.environ.get("BOSS_AGY_SCRATCH_ROOT"), payload.get("session_id"))
+
+        def placement_token_may_be_scratch(token):
+            try:
+                return conversation_scratch_contains(canonical(token, cwd), first_base)
+            except SystemExit:
+                raise
+            except Exception:
+                return True
+
         # Creating a link inside the conversation allowance is how a later
         # (or same-command) read walks out of scratch. `ln` / `cp -s` / `cp -l`
         # never get the scratch skip, including when wrapped in `bash -c`.
         for group in bash_groups:
-            rest = strip_launchers(strip_prefixes(group))
-            if parse_placement(rest):
-                creates_link = True
-                break
-            program = os.path.basename(rest[0]) if rest else ""
-            if program == "ln" or (program == "cp" and cp_creates_links(rest)):
-                creates_link = True
-                break
-            # Belt: a launcher no model peels (`arch -arm64 ln`, `unbuffer ln`)
-            # must not hide a link creator, so any token naming one counts.
-            for index, token in enumerate(group):
-                prog = os.path.basename(token.lstrip("({"))
-                if prog == "ln" or (prog == "cp" and cp_creates_links(list(group[index:]))):
+            # Peeled to a fixpoint, and every token naming a placement or link
+            # program is also judged as a command start, so no launcher or
+            # wrapper ordering hides a link creator.
+            for rest in placement_views(group):
+                program = os.path.basename(rest[0]) if rest else ""
+                if program == "ln" or (program == "cp" and cp_creates_links(rest)):
+                    creates_link = True
+                    break
+                info = parse_placement(rest)
+                if info and (info["uses_cwd"] or any(
+                        placement_token_may_be_scratch(token) for token in info["dest_tokens"])):
+                    # A placement elsewhere leaves the scratch skip alone;
+                    # one that can land in scratch never gets it.
                     creates_link = True
                     break
             if creates_link:
@@ -634,9 +645,12 @@ def main():
             os.environ.get("BOSS_AGY_SCRATCH_ROOT"), payload.get("session_id"))
         place_cwd = cwd
         for group in bash_groups:
-            rest = strip_launchers(strip_prefixes(group))
-            info = parse_placement(rest)
-            if info:
+            views = placement_views(group)
+            rest = views[0]
+            for view in views:
+                info = parse_placement(view)
+                if not info:
+                    continue
                 dest_tokens = list(info["dest_tokens"])
                 if info["uses_cwd"]:
                     dest_tokens.append(".")

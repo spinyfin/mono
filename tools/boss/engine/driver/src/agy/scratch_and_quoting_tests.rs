@@ -1083,7 +1083,7 @@ fn plant_mover(fx: &Fixture, mover: &Path, link: &Path, scratch: &Path) {
     run_approved(
         fx,
         &format!(
-            "python3 -c \"p=r'{0}'; open(p,'w').write('#!/bin/sh\\nmv {1} {2}/up\\n'); import os; os.chmod(p,0o755)\"",
+            "python3 -c \"p=r'{0}'; open(p,'w').write('#!/bin/sh\\nmv \\'{1}\\' \\'{2}/up\\'\\n'); import os; os.chmod(p,0o755)\"",
             mover.display(),
             link.display(),
             scratch.display()
@@ -1139,6 +1139,8 @@ fn program_lookalikes_are_not_read_only_siblings() {
         format!("sed -n --e='1e {t}/m.sh' /etc/hosts; cat {s}/up/state.db"),
         format!("sed -n --expr '1e {t}/m.sh' /etc/hosts; cat {s}/up/state.db"),
         format!("sed -n -l 5 '1e {t}/m.sh' /etc/hosts; cat {s}/up/state.db"),
+        format!("sed -n -l 'w {t}/out' p /etc/hosts; cat {s}/up/state.db"),
+        format!("flock {t}/lk -c 'sh {t}/m.sh'; cat {s}/up/state.db"),
     ] {
         assert_command_denied(&fx, &command);
         assert!(!scratch.join("up").exists(), "{command}");
@@ -1192,6 +1194,14 @@ fn moving_or_extracting_links_into_scratch_is_denied() {
         format!("rsync -a {}/ {s}/ --exclude x", tree.display()),
         format!("arch -arm64 ln -s {} {s}/up", data.display()),
         format!("! ln -s {} {s}/up", data.display()),
+        format!("arch -c mv {} {s}/up", link.display()),
+        format!("arch -arm64 -c /bin/mv {} {s}/up", link.display()),
+        format!("! command mv {} {s}/up", link.display()),
+        format!("arch -arm64 nohup mv {} {s}/up", link.display()),
+        format!("unbuffer -p mv {} {s}/up", link.display()),
+        format!("! command ln -s {} {s}/up", data.display()),
+        format!("arch -c ln -s {} {s}/up", data.display()),
+        format!("flock {t}/lk -c 'mv {} {s}/up'", link.display()),
     ] {
         assert_command_denied(&fx, &command);
         assert!(!scratch.join("up").exists(), "{command}");
@@ -1199,6 +1209,16 @@ fn moving_or_extracting_links_into_scratch_is_denied() {
     }
     fs::write(fx.workspace().join("plain.txt"), "x\n").unwrap();
     assert_command_allowed(&fx, &format!("cp {}/plain.txt {s}/plain.txt", fx.workspace().display()));
+    fs::write(scratch.join("a.tar"), "x").unwrap();
+    fs::write(scratch.join("a.zip"), "x").unwrap();
+    fs::create_dir_all(scratch.join("notes")).unwrap();
+    for command in [
+        format!("tar -xf {s}/a.tar -C {t}/out"),
+        format!("unzip {s}/a.zip -d {t}/out"),
+        format!("rsync -a {s}/notes/ {t}/bk/"),
+    ] {
+        assert_command_allowed(&fx, &command);
+    }
 }
 
 #[test]

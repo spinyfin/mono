@@ -1675,8 +1675,14 @@ def relocation_places_link(rest, policy, current):
     return False
 
 
-def link_creation_touches_protected(rest, policy, current):
-    rest = strip_launchers(rest)
+def link_creation_touches_protected(group, policy, current):
+    for view in placement_views(group):
+        if view and link_view_touches_protected(view, policy, current):
+            return True
+    return False
+
+
+def link_view_touches_protected(rest, policy, current):
     program = os.path.basename(rest[0]) if rest else ""
     if relocation_places_link(rest, policy, current):
         return True
@@ -1737,7 +1743,7 @@ def command_touches_protected(command, policy, cwd, enclosing_trust=True):
         if inner is not None and inner not in STDIN_ARGV_SAFE:
             fail_closed("stdin-to-argv runners cannot be inspected for protected paths")
         program = os.path.basename(rest[0]) if rest else ''
-        if rest and link_creation_touches_protected(rest, policy, current):
+        if link_creation_touches_protected(group, policy, current):
             return True
         # Python `-c` / heredoc / piped-stdin bodies are Python source, not
         # shell. Protected-root spellings in those bodies are scanned by
