@@ -263,7 +263,9 @@ def spawn_supervised(argv, master, slave):
 class BlockingDialogOnScreen(RuntimeError):
     def __init__(self, marker):
         self.marker = marker.decode("utf-8", "replace")
-        super().__init__(f"BlockingDialogOnScreen: pane input refused because a blocking dialog was on screen; matched marker {self.marker!r}")
+        credential = ("; agy credentials missing or invalid in worker home: CLI requested sign-in"
+                      if self.marker == "Select login method:" else "")
+        super().__init__(f"BlockingDialogOnScreen: pane input refused because a blocking dialog was on screen; matched marker {self.marker!r}" + credential)
 
 
 class BriefDropped(RuntimeError):
@@ -478,6 +480,7 @@ class SettingsLogWatcher:
         self.expected = check["expected"]
         # Lines that must appear before admission, and lines that must never
         # appear. Optional: a check file without them gates on settings alone.
+        self.authentication = check.get("authentication")
         self.required = frozenset(check.get("require", []))
         self.pending = set(self.required)
         self.forbid = list(check.get("forbid", []))
@@ -639,6 +642,8 @@ def run(argv, prompt, markers, starting_markers, readiness_timeout=30, landed_ma
             elif stage != "delivered" and now >= deadline:
                 # Name the startup screen that held delivery back, so the failure
                 # says what the driver was showing instead of only that it was slow.
+                if stage == "ready" and settings_watch is not None and settings_watch.authentication in settings_watch.pending:
+                    raise RuntimeError("agy credentials missing or invalid in worker home: CLI did not confirm authentication before startup deadline")
                 held = next((marker for marker in starting_markers if marker in view.tail()), None)
                 raise TimeoutError({
                     "ready": f"driver did not become ready for initial brief within {readiness_timeout}s"
@@ -774,6 +779,8 @@ def run(argv, prompt, markers, starting_markers, readiness_timeout=30, landed_ma
         code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 128 + os.WTERMSIG(status)
         if not delivered:
             log("driver_exited", exit_code=code)
+            if settings_watch is not None and settings_watch.authentication in settings_watch.pending:
+                raise RuntimeError(f"agy credentials missing or invalid in worker home: CLI exited without confirming authentication (exit status {code})")
             raise RuntimeError(f"driver exited before receiving the initial brief (exit status {code})")
         return code
     except Exception as error:

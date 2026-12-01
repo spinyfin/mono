@@ -817,7 +817,11 @@ fn log_check_matches_the_study_line_shape_exactly() {
         "request-review",
     );
     assert_eq!(
-        verify_settings_log(&file, &format!("{line}\n{HOOKS_LOADED_LINE}")).unwrap(),
+        verify_settings_log(
+            &file,
+            &format!("{line}\n{HOOKS_LOADED_LINE}\nChainedAuth: authenticated via keyring")
+        )
+        .unwrap(),
         SettingsLogCheck::ConsistentSoFar
     );
 }
@@ -830,6 +834,11 @@ fn log_check_requires_the_hooks_file_to_have_loaded() {
         &settings.allow_rules().join(" "),
         &settings.deny_rules().join(" "),
         "request-review",
+    );
+    assert_eq!(
+        verify_settings_log(&file, &format!("{init}\n{HOOKS_LOADED_LINE}\n")).unwrap(),
+        SettingsLogCheck::NotYetInitialized,
+        "hooks and settings cannot admit a signed-out pane"
     );
     // Settings alone are not admission: with no hooks the CLI still starts,
     // in review mode, with no authorization hook and no progress ingress.
@@ -867,7 +876,7 @@ fn log_check_waits_for_initialisation_and_then_accepts_a_matching_line() {
             "{kind:?}"
         );
         let log = format!(
-            "noise\n{}\n{HOOKS_LOADED_LINE}\nmore noise\n",
+            "noise\n{}\n{HOOKS_LOADED_LINE}\nChainedAuth: authenticated via keyring\nmore noise\n",
             init_line(
                 &settings.allow_rules().join(" "),
                 &settings.deny_rules().join(" "),
@@ -969,7 +978,7 @@ fn log_check_reads_the_run_files_and_treats_a_missing_log_as_not_yet_initialised
     fs::write(
         &log_path,
         format!(
-            "{}\n{HOOKS_LOADED_LINE}\n",
+            "{}\n{HOOKS_LOADED_LINE}\nChainedAuth: authenticated via keyring\n",
             init_line(
                 &settings.allow_rules().join(" "),
                 &settings.deny_rules().join(" "),

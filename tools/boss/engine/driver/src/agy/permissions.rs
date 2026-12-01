@@ -682,7 +682,8 @@ pub fn write_session_settings(input: &PermissionInput) -> anyhow::Result<Permiss
         serde_json::to_string(&serde_json::json!({
             "log_path": super::home::log_file_for_run(&input.run_id)?,
             "expected": expected_initialized_fragment(&settings),
-            "require": [HOOKS_LOADED_LINE],
+            "require": [HOOKS_LOADED_LINE, super::credentials::AUTHENTICATED],
+            "authentication": super::credentials::AUTHENTICATED,
             "forbid": [HOOKS_UNPARSEABLE_LINE, HOOKS_NONE_LOADED_LINE],
         }))?
         .as_bytes(),
@@ -780,9 +781,11 @@ pub fn verify_settings_log(rendered_settings: &str, log: &str) -> anyhow::Result
             );
         }
     }
-    // Settings alone are not admission: the guard chain rides on the hooks.
+    // This process must load the guard chain and authenticate independently
+    // of the earlier probe; a shared-keychain refresh can race between them.
     let hooks_loaded = log.lines().any(|line| line.contains(HOOKS_LOADED_LINE));
-    Ok(if initialised && hooks_loaded {
+    let authenticated = log.lines().any(|line| line.contains(super::credentials::AUTHENTICATED));
+    Ok(if initialised && hooks_loaded && authenticated {
         SettingsLogCheck::ConsistentSoFar
     } else {
         SettingsLogCheck::NotYetInitialized
