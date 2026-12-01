@@ -113,8 +113,8 @@ pub(crate) fn token(
     out: &mut dyn std::io::Write,
 ) -> Result<()> {
     // Claim the output file before minting: minting retires the host's earlier
-    // token, so a refused path must not cost the operator a token already in
-    // flight to the host.
+    // token, so a refused output path must not invalidate a token already on
+    // its way to the host.
     let mut file = match token_out {
         Some(path) => Some(
             std::fs::OpenOptions::new()
