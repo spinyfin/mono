@@ -125,7 +125,9 @@ struct WorkersDetailView: View, @MainActor Equatable {
                         // `isVisible` is false whenever another screen is
                         // showing: this view stays mounted under it at
                         // opacity 0, so its surfaces must be told to stop.
-                        isCellVisible: isVisible && isOnSelectedPage,
+                        isCellVisible: WorkerSlotView.cellVisible(
+                            screenVisible: isVisible, onSelectedPage: isOnSelectedPage
+                        ),
                         isHighlighted: grid.highlightedRunId == runId,
                         focusCoordinator: workspace.agentFocus,
                         focusRunId: runId,
@@ -306,6 +308,18 @@ struct WorkerSlotView: View, @MainActor Equatable {
         self.terminalContent = terminalContent
     }
 
+    /// A cell is visible only while the Agents screen is showing and the cell
+    /// is on the selected page.
+    static func cellVisible(screenVisible: Bool, onSelectedPage: Bool) -> Bool {
+        screenVisible && onSelectedPage
+    }
+
+    /// The surface stays mounted at opacity 0 under a placeholder or
+    /// viewer-missing card, so only a terminal body in a visible cell draws.
+    static func surfaceVisible(isCellVisible: Bool, bodyKind: WorkerSlotSnapshot.BodyKind) -> Bool {
+        isCellVisible && bodyKind == .terminal
+    }
+
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.runtime === rhs.runtime
             && lhs.snapshot == rhs.snapshot
@@ -352,7 +366,9 @@ struct WorkerSlotView: View, @MainActor Equatable {
                     liveStatePresent: snapshot.live != nil,
                     // The surface stays mounted at opacity 0 under a
                     // placeholder or viewer-missing card.
-                    isSurfaceVisible: isCellVisible && snapshot.bodyKind == .terminal
+                    isSurfaceVisible: Self.surfaceVisible(
+                        isCellVisible: isCellVisible, bodyKind: snapshot.bodyKind
+                    )
                 )
             }
         }

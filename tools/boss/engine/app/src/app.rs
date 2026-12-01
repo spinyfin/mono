@@ -130,6 +130,7 @@ mod projects;
 pub(crate) mod proposals;
 mod queued_dispatch;
 pub(crate) mod readoption;
+mod republish_coalescer;
 mod review;
 mod review_ci_rebase;
 mod review_guide;
@@ -785,11 +786,11 @@ struct ServerState {
     /// read it later.
     #[builder(default)]
     queued_dispatch_refresh: StdMutex<()>,
-    /// Single-flight state (`0 = IDLE`, `1 = RUNNING`, `2 = DIRTY`) coalescing
+    /// Single-flight state (IDLE / RUNNING / DIRTY) coalescing
     /// fire-and-forget queued-dispatch invalidation bursts onto at most one
     /// active refresh pass plus one trailing pass.
     #[builder(default)]
-    queued_dispatch_coalesce_state: std::sync::atomic::AtomicU8,
+    queued_dispatch_coalesce_state: republish_coalescer::RepublishCoalescer,
     /// Set while a retry of the queued-order refresh is scheduled behind an
     /// outstanding dispatch claim, so a burst of invalidations arms one.
     #[builder(default)]

@@ -71,65 +71,41 @@ impl ServerState {
     /// invalidation arrives mid-refresh. Prevents dozens of spawned async tasks
     /// from piling up on `queued_dispatch_refresh` on Tokio worker threads.
     pub(super) fn schedule_queued_dispatch_republish(self: &Arc<Self>) {
-        use std::sync::atomic::{AtomicU8, Ordering};
-        const IDLE: u8 = 0;
-        const RUNNING: u8 = 1;
-        const DIRTY: u8 = 2;
-
-        /// A refresh that panics must not leave the state at `RUNNING`: every
-        /// later invalidation would coalesce onto a pass that no longer exists.
-        struct ReopenOnPanic<'a>(&'a AtomicU8);
-        impl Drop for ReopenOnPanic<'_> {
-            fn drop(&mut self) {
-                if std::thread::panicking() {
-                    self.0.store(IDLE, Ordering::Release);
-                }
-            }
+        // Resolve the runtime before committing to RUNNING so a missing
+        // runtime cannot strand the state.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if !self.queued_dispatch_coalesce_state.request() {
+            return;
         }
 
-        loop {
-            match self.queued_dispatch_coalesce_state.load(Ordering::Acquire) {
-                IDLE => {
-                    if self
-                        .queued_dispatch_coalesce_state
-                        .compare_exchange(IDLE, RUNNING, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                    {
-                        break;
-                    }
+        /// Reopens the coalescer on any exit that skips the RUNNING -> IDLE
+        /// transition: a panic, the state being gone, or the future being
+        /// dropped. Without it every later request would only mark DIRTY.
+        struct ReopenOnExit(std::sync::Weak<ServerState>, bool);
+        impl Drop for ReopenOnExit {
+            fn drop(&mut self) {
+                if self.1
+                    && let Some(state) = self.0.upgrade()
+                {
+                    state.queued_dispatch_coalesce_state.reset();
                 }
-                RUNNING => {
-                    if self
-                        .queued_dispatch_coalesce_state
-                        .compare_exchange(RUNNING, DIRTY, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                    {
-                        return;
-                    }
-                }
-                _ => return,
             }
         }
 
         let weak = Arc::downgrade(self);
-        tokio::spawn(async move {
+        handle.spawn(async move {
+            let mut reopen = ReopenOnExit(weak.clone(), true);
             loop {
                 let Some(state) = weak.upgrade() else {
                     return;
                 };
-                {
-                    let _reopen = ReopenOnPanic(&state.queued_dispatch_coalesce_state);
-                    state.republish_queued_dispatch_if_changed().await;
-                }
-                if state
-                    .queued_dispatch_coalesce_state
-                    .compare_exchange(RUNNING, IDLE, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
+                state.republish_queued_dispatch_if_changed().await;
+                if !state.queued_dispatch_coalesce_state.finish_pass() {
+                    reopen.1 = false;
                     return;
                 }
-                state.queued_dispatch_coalesce_state.store(RUNNING, Ordering::Release);
-                drop(state);
             }
         });
     }

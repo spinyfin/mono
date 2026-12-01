@@ -232,14 +232,8 @@ impl WorkDb {
         // which takes its own connection holds on the rare `answer_agent` path.
         let (claimed_worker_id, binding) = {
             let conn = self.connect()?;
-            let member_driver: Option<String> = {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT requested_driver
-                       FROM pr_review_batch_members
-                      WHERE execution_id = ?1",
-                )?;
-                stmt.query_row([execution_id], |row| row.get(0)).optional()?
-            };
+            let member_driver = crate::review_batches::member_for_execution_in(&conn, execution_id)?
+                .map(|member| member.requested_driver);
             if let Some(requested_driver) = member_driver {
                 return Ok(Some(requested_driver));
             }

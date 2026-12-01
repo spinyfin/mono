@@ -195,4 +195,20 @@ final class TerminalSurfaceVisibilityTests: XCTestCase {
         XCTAssertEqual(secondPage.count, 2)
         XCTAssertTrue(firstPage.isDisjoint(with: secondPage), "a surface is visible on one page only")
     }
+
+    /// The grid-to-surface wiring production uses: hidden when the Agents
+    /// screen is hidden, the cell is on another page, or the body is not a
+    /// terminal.
+    func testSlotSurfaceVisibilityWiring() {
+        let cell = WorkerSlotView.cellVisible
+        XCTAssertTrue(cell(true, true))
+        XCTAssertFalse(cell(false, true), "Agents screen hidden")
+        XCTAssertFalse(cell(true, false), "cell on an unselected page")
+
+        let surface = WorkerSlotView.surfaceVisible
+        XCTAssertTrue(surface(true, .terminal))
+        XCTAssertFalse(surface(false, .terminal))
+        XCTAssertFalse(surface(true, .placeholder))
+        XCTAssertFalse(surface(true, .viewerMissing))
+    }
 }
