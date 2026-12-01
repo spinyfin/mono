@@ -80,6 +80,14 @@ fn clippy_manifest_parses_as_bazel_aspect() {
         vec!["rust_test".to_owned()],
         "lint/rust must set test_rdeps_kinds: [\"rust_test\"] to cover #[cfg(test)] modules"
     );
+    assert!(
+        CLIPPY_MANIFEST.contains("crate-inheriting rust_test"),
+        "lint/rust must document that test-rdep expansion is crate-inheriting tests only"
+    );
+    assert!(
+        CLIPPY_MANIFEST.contains("twin_test"),
+        "lint/rust must document that duplicate crate-inherit compiles use twin_test, not a tag exclusion"
+    );
 }
 
 #[test]

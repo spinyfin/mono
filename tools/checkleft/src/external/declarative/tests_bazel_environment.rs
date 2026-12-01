@@ -133,7 +133,7 @@ fn aspect_test_rdeps_query_covers_same_package_tests() {
     );
     assert_eq!(
         query,
-        "kind(\"rust_test\", same_pkg_direct_rdeps(set('//tools/boss/engine/core:runtime')))"
+        "attr(crate, \".+\", kind(\"rust_test\", same_pkg_direct_rdeps(set('//tools/boss/engine/core:runtime'))))"
     );
 }
 
@@ -145,7 +145,7 @@ fn aspect_test_rdeps_query_joins_kinds_and_quotes_each_target() {
     );
     assert_eq!(
         query,
-        "kind(\"rust_test|rust_doc_test\", same_pkg_direct_rdeps(set('//pkg:lib' '//pkg:bin')))"
+        "attr(crate, \".+\", kind(\"rust_test|rust_doc_test\", same_pkg_direct_rdeps(set('//pkg:lib' '//pkg:bin'))))"
     );
     assert!(
         !query.contains("except attr(tags"),

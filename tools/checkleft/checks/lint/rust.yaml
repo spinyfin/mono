@@ -60,10 +60,13 @@ invocations:
       # download only those, not every top-level crate output.
       - '--remote_download_regex=.*\.clippy\.out$'
     artifact_format: jsonl
-    # Apply the aspect to rust_test targets as well as lib/binary targets, so
-    # #[cfg(test)] modules — compiled only in the test build — are covered.
-    # Duplicate `crate =` compiles of a library already in this set belong in
-    # a twin_test of the default test, not a tag exclusion here.
+    # Apply the aspect to crate-inheriting rust_test targets as well as
+    # lib/binary targets, so #[cfg(test)] modules — compiled only in the test
+    # build — are covered. Other same-package tests that only `deps` the library
+    # are omitted: they do not compile those modules and each extra Clippy
+    # compile of a large crate exhausts the lint budget. Duplicate `crate =`
+    # compiles of a library already in this set belong in a twin_test of the
+    # default test, not a tag exclusion here.
     test_rdeps_kinds: ["rust_test"]
     # Exit semantics classify the `bazel build` step. With capture_clippy_output
     # the build succeeds even when clippy reports violations, so 0 → findings
