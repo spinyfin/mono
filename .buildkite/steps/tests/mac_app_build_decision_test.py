@@ -54,7 +54,10 @@ FILES = {
     'BUILD.bazel': '',
     'CHECKS.yaml': '',
     'Cargo.lock': '',
-    'Cargo.toml': '',
+    'Cargo.toml': '[workspace]\nmembers = [\n  "lib/rust/util",  # a member the lockfile below does not know\n  "tools/boss/engine/core",\n]\n',
+    'MODULE.bazel.lock': json.dumps({'moduleExtensions': {'crate': {'general': {'recordedInputs': [
+        'FILE:@@//Cargo.toml 00', 'FILE:@@//Cargo.lock 00', 'FILE:@@//tools/boss/engine/core/Cargo.toml 00',
+        'FILE:@@//tools/wasm/Cargo.toml 00', 'FILE:@@other+//Cargo.toml 00', 'REPO_MAPPING:@@//,foo bar']}}}}),
     'docs/guide.md': '',
     'third_party/patches/BUILD.bazel': '',
     'third_party/patches/rules_rust.patch': '',
@@ -284,6 +287,23 @@ class DecisionTest(unittest.TestCase):
         for path in ['third_party/patches/rules_rust.patch', 'Cargo.lock', 'Cargo.toml']:
             with self.subTest(path=path):
                 self.assert_runs([('M', path)], '%s is named by MODULE.bazel' % path)
+
+    def test_workspace_member_manifest_runs(self):
+        # An engine member, a non-engine member the lockfile records, and a member only the
+        # root Cargo.toml lists: crate_universe unifies features across all of them.
+        for path in ['tools/boss/engine/core/Cargo.toml', 'tools/wasm/Cargo.toml', 'lib/rust/util/Cargo.toml']:
+            with self.subTest(path=path):
+                self.assert_runs([('M', path)], '%s is named by' % path)
+
+    def test_manifest_of_another_repository_is_not_an_input(self):
+        self.assertNotIn('Cargo.toml@other', decision.module_inputs(decision.Workspace(str(self.root))).paths)
+        self.assert_skips([('M', 'docs/guide.md')])
+
+    def test_unusable_lockfile_cannot_be_decided(self):
+        self.write('MODULE.bazel.lock', '{not json')
+        self.assert_undecided([('M', 'docs/guide.md')], 'cannot parse MODULE.bazel.lock')
+        (self.root / 'MODULE.bazel.lock').unlink()
+        self.assert_undecided([('M', 'docs/guide.md')], 'cannot read MODULE.bazel.lock')
 
     def test_file_read_by_a_repository_rule_runs(self):
         self.assert_runs([('M', 'tools/test-sandbox/repositories.bzl')], 'is named by MODULE.bazel')

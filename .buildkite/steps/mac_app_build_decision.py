@@ -328,7 +328,44 @@ def module_inputs(workspace):
             nested = workspace.read_text(path)
             if nested is not None:
                 pending.append((path, nested))
+    _add_extension_files(workspace, inputs)
     return inputs
+
+
+_LOCK_FILE_INPUT = re.compile(r'^FILE:@@//([^\s]+)')
+_CARGO_MEMBERS = re.compile(r'^\s*members\s*=\s*\[(.*?)\]', re.M | re.S)
+
+
+def _add_extension_files(workspace, inputs):
+    """The files module extensions read that MODULE.bazel does not name.
+
+    crate_universe reads the Cargo.toml of every workspace member, not only the
+    root one `crate.from_cargo` names, and those manifests decide the features
+    and versions of the crates.io dependencies every Rust target is built with.
+    Bazel records every file an extension read in MODULE.bazel.lock, so the
+    list is taken from there rather than kept by hand. The members of the root
+    Cargo.toml are added as well, since the lockfile can be stale (CI does not
+    require it to be current) and a new member is not in it yet.
+    """
+    text = workspace.read_text('MODULE.bazel.lock')
+    if text is None:
+        raise CannotDecide('cannot read MODULE.bazel.lock')
+    try:
+        extensions = json.loads(text)['moduleExtensions']
+        recorded = [entry for extension in extensions.values() for variant in extension.values()
+                    for entry in variant.get('recordedInputs', [])]
+    except (ValueError, KeyError, AttributeError, TypeError) as error:
+        raise CannotDecide('cannot parse MODULE.bazel.lock: %s' % error)
+    for entry in recorded:
+        match = _LOCK_FILE_INPUT.match(entry) if isinstance(entry, str) else None
+        if match:
+            inputs.paths.setdefault(match.group(1), 'MODULE.bazel.lock')
+    cargo = workspace.read_text('Cargo.toml')
+    for block in _CARGO_MEMBERS.findall(_without_comment_lines(cargo or '')):
+        for member in re.findall(r'"([^"]+)"', block):
+            if any(char in member for char in '*?['):
+                raise CannotDecide('Cargo.toml lists the workspace member pattern %s' % member)
+            inputs.paths.setdefault(posixpath.join(member, 'Cargo.toml'), 'Cargo.toml')
 
 
 def rc_targets(workspace):

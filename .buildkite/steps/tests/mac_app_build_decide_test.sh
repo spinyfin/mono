@@ -47,6 +47,7 @@ cp "${workspace}/.buildkite/steps/mac-app-build-decide.sh" \
 cp "${workspace}/.buildkite/pipeline-mac-app-build.yml" \
   "${workspace}/.buildkite/pipeline-mac-app-build-skipped.yml" "${work}/.buildkite/"
 printf 'module(name = "fixture")\n' > "${work}/MODULE.bazel"
+printf '{"moduleExtensions": {}}\n' > "${work}/MODULE.bazel.lock"
 : > "${work}/tools/boss/app-macos/BUILD.bazel"
 : > "${work}/tools/boss/installer/BUILD.bazel"
 : > "${work}/tools/boss/engine/core/BUILD.bazel"
