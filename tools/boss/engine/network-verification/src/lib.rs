@@ -16,8 +16,8 @@
 //! - [`Prober`] / [`SystemProber`] probe an endpoint now, from this host, in
 //!   bounded stages: resolve, connect (with loss and latency), and one small
 //!   real request.
-//! - [`decide`] turns the probe of the failing endpoint and the probes of
-//!   independent reference endpoints into a [`Verdict`].
+//! - [`decide`] turns the probe of the failing endpoint, what failed, and the
+//!   probes of independent reference endpoints into a [`Verdict`].
 //! - [`RetryPolicy`] and [`ProbeCadence`] are the bounds: how often a
 //!   transient failure is retried before it is escalated, and how often one
 //!   endpoint is probed however many pieces of work are waiting on it.
@@ -32,7 +32,10 @@ use serde::{Deserialize, Serialize};
 mod detect;
 mod probe;
 
-pub use detect::{Endpoint, FailureClass, NetworkFailure, Scheme, detect, remote_executor_from_bazelrc};
+pub use detect::{
+    BazelRemoteEndpoints, Endpoint, FailureClass, NetworkFailure, Scheme, bazel_remote_endpoints, detect,
+    host_platform_config,
+};
 pub use probe::{EndpointProbe, ProbeLimits, Prober, Stage, SystemProber};
 
 /// What live conditions say about a network or infrastructure failure.
@@ -47,6 +50,13 @@ pub enum Verdict {
     /// The failing endpoint is not usable while the host reaches everything
     /// else: the endpoint (or the configuration naming it) is the problem.
     EndpointOutage,
+    /// Live conditions could not show either that the failure has passed or
+    /// that anything is down: the endpoint answers, but not in a way that
+    /// proves the failed operation would now succeed (a connect with no
+    /// request, an answer that rejected the probe's credentials), or no
+    /// endpoint could be determined to check. Never retried blind and never
+    /// called an outage.
+    Unverified,
 }
 
 impl Verdict {
@@ -55,6 +65,7 @@ impl Verdict {
             Verdict::Transient => "transient",
             Verdict::HostNetworkDegraded => "host_network_degraded",
             Verdict::EndpointOutage => "endpoint_outage",
+            Verdict::Unverified => "unverified",
         }
     }
 }
@@ -98,26 +109,35 @@ impl GeneralReachability {
 }
 
 /// Decide from probe results. `endpoint` is the probe of the endpoint the
-/// failure named, or `None` when it named none that could be determined.
+/// failure named, or `None` when none could be determined; `class` is what
+/// failed, which decides what counts as the failure having passed
+/// ([`EndpointProbe::confirms_recovery_from`]).
 ///
 /// | failing endpoint | general reachability | verdict |
 /// | --- | --- | --- |
-/// | reachable | any | [`Verdict::Transient`] |
+/// | answers, confirming recovery | any | [`Verdict::Transient`] |
+/// | answers, not confirming recovery | any | [`Verdict::Unverified`] |
 /// | not reachable | degraded | [`Verdict::HostNetworkDegraded`] |
 /// | not reachable | healthy | [`Verdict::EndpointOutage`] |
 /// | none to probe | degraded | [`Verdict::HostNetworkDegraded`] |
-/// | none to probe | healthy | [`Verdict::Transient`] |
+/// | none to probe | healthy | [`Verdict::Unverified`] |
 ///
-/// The last row is the weakest: nothing the failure pointed at could be
-/// checked, only that the host's network is healthy. It is still a bounded
-/// retry and never an outage claim, and the recorded evidence says no
-/// endpoint was verified, so an escalation after the retry budget carries
-/// that fact.
-pub fn decide(endpoint: Option<&EndpointProbe>, general: &GeneralReachability) -> Verdict {
-    match (endpoint.map(EndpointProbe::reachable), general.reachable()) {
-        (Some(true), _) | (None, true) => Verdict::Transient,
-        (Some(false), true) => Verdict::EndpointOutage,
-        (Some(false), false) | (None, false) => Verdict::HostNetworkDegraded,
+/// A failure is only called passed when the thing that failed was shown to
+/// work: a connect does not show a TLS or credential failure has passed, and a
+/// healthy host network shows nothing about a service nobody checked. Those
+/// rows are unverified, and the engine asks the owner rather than retrying.
+pub fn decide(endpoint: Option<&EndpointProbe>, class: FailureClass, general: &GeneralReachability) -> Verdict {
+    match endpoint {
+        Some(probe) if probe.reachable() => {
+            if probe.confirms_recovery_from(class) {
+                Verdict::Transient
+            } else {
+                Verdict::Unverified
+            }
+        }
+        Some(_) if general.reachable() => Verdict::EndpointOutage,
+        None if general.reachable() => Verdict::Unverified,
+        Some(_) | None => Verdict::HostNetworkDegraded,
     }
 }
 
@@ -202,6 +222,8 @@ impl Default for ProbeCadence {
 mod tests {
     use super::*;
 
+    const CLASS: FailureClass = FailureClass::ConnectionTimeout;
+
     fn probe(reachable: bool) -> EndpointProbe {
         EndpointProbe {
             endpoint: "grpc://hub.example.net:8980".to_owned(),
@@ -223,32 +245,61 @@ mod tests {
     #[test]
     fn the_three_outcomes_follow_the_probes() {
         // The endpoint answers now: transient, whatever else is going on.
-        assert_eq!(decide(Some(&probe(true)), &general(&[true, true])), Verdict::Transient);
         assert_eq!(
-            decide(Some(&probe(true)), &general(&[false, false])),
+            decide(Some(&probe(true)), CLASS, &general(&[true, true])),
+            Verdict::Transient
+        );
+        assert_eq!(
+            decide(Some(&probe(true)), CLASS, &general(&[false, false])),
             Verdict::Transient
         );
         // The endpoint is down and so is everything else: this host's network.
         assert_eq!(
-            decide(Some(&probe(false)), &general(&[false, false])),
+            decide(Some(&probe(false)), CLASS, &general(&[false, false])),
             Verdict::HostNetworkDegraded
         );
         // The endpoint is down while the host reaches the rest: a real outage.
         assert_eq!(
-            decide(Some(&probe(false)), &general(&[true, true])),
+            decide(Some(&probe(false)), CLASS, &general(&[true, true])),
             Verdict::EndpointOutage
         );
         // One healthy reference is enough: the other one being down is its problem.
         assert_eq!(
-            decide(Some(&probe(false)), &general(&[false, true])),
+            decide(Some(&probe(false)), CLASS, &general(&[false, true])),
             Verdict::EndpointOutage
         );
     }
 
     #[test]
-    fn a_failure_that_named_no_endpoint_is_never_called_an_outage() {
-        assert_eq!(decide(None, &general(&[true])), Verdict::Transient);
-        assert_eq!(decide(None, &general(&[false])), Verdict::HostNetworkDegraded);
+    fn a_failure_that_named_no_endpoint_is_never_called_an_outage_or_passed() {
+        assert_eq!(decide(None, CLASS, &general(&[true])), Verdict::Unverified);
+        assert_eq!(decide(None, CLASS, &general(&[false])), Verdict::HostNetworkDegraded);
+    }
+
+    #[test]
+    fn an_endpoint_that_answers_without_confirming_recovery_is_unverified() {
+        // A connect says nothing about a remote-execution failure.
+        assert_eq!(
+            decide(Some(&probe(true)), FailureClass::RemoteExecution, &general(&[true])),
+            Verdict::Unverified
+        );
+        // A rejected request is an answer, but not that the build's own would succeed.
+        let rejected = EndpointProbe {
+            operation: Some(Stage::inconclusive(80, "rejected with gRPC status Unauthenticated")),
+            ..probe(true)
+        };
+        assert_eq!(
+            decide(Some(&rejected), FailureClass::RemoteExecution, &general(&[true])),
+            Verdict::Unverified
+        );
+        let answered = EndpointProbe {
+            operation: Some(Stage::ok(80, "answered OK")),
+            ..probe(true)
+        };
+        assert_eq!(
+            decide(Some(&answered), FailureClass::RemoteExecution, &general(&[true])),
+            Verdict::Transient
+        );
     }
 
     #[test]
@@ -263,7 +314,10 @@ mod tests {
             references: vec![lossy],
         };
         assert!(!degraded.reachable());
-        assert_eq!(decide(Some(&probe(false)), &degraded), Verdict::HostNetworkDegraded);
+        assert_eq!(
+            decide(Some(&probe(false)), CLASS, &degraded),
+            Verdict::HostNetworkDegraded
+        );
         // No reference at all is no evidence against the host.
         assert!(GeneralReachability::default().reachable());
     }

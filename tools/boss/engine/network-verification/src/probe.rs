@@ -9,7 +9,13 @@
 //!    succeeded (loss) and how long the fastest took (latency).
 //! 3. **One small real operation**, where the scheme has one: a
 //!    remote-execution capabilities query for `grpc://` (the request Bazel
-//!    itself opens a build with), an HTTP GET for `http(s)://`.
+//!    itself opens a build with), an HTTP GET for `http(s)://`, and the same
+//!    GET over TLS for `grpcs://`, which completes a verified TLS handshake.
+//!
+//! What a probe established is not the same as "reachable". A connect proves
+//! the transport; only the operation proves a service answers. Whether a
+//! result is enough to call a failure passed depends on what failed
+//! ([`EndpointProbe::confirms_recovery_from`]).
 //!
 //! A probe never changes how the failing work was configured. It asks the
 //! endpoint the failure named a question that costs the endpoint nothing; it
@@ -22,7 +28,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tonic::codegen::http::uri::PathAndQuery;
 
-use crate::detect::{Endpoint, Scheme};
+use crate::detect::{Endpoint, FailureClass, Scheme};
 
 /// Upper bounds for one probe. Every stage is cut off at its bound and
 /// reported as failed, so a probe cannot outlive [`ProbeLimits::worst_case`].
@@ -57,6 +63,11 @@ impl Default for ProbeLimits {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stage {
     pub ok: bool,
+    /// The service answered, but not with anything that shows a build's own
+    /// requests would succeed (it rejected the probe's missing credentials).
+    /// Counts as reachable, never as confirmation that a failure has passed.
+    #[serde(default)]
+    pub inconclusive: bool,
     pub millis: u64,
     /// What was observed, in words: an address count, an HTTP status, an error.
     pub detail: String,
@@ -66,14 +77,25 @@ impl Stage {
     pub fn ok(millis: u64, detail: impl Into<String>) -> Self {
         Self {
             ok: true,
+            inconclusive: false,
             millis,
             detail: detail.into(),
+        }
+    }
+
+    /// The service answered, but in a way that proves nothing about whether
+    /// the failed work's own requests would succeed.
+    pub fn inconclusive(millis: u64, detail: impl Into<String>) -> Self {
+        Self {
+            inconclusive: true,
+            ..Self::ok(millis, detail)
         }
     }
 
     pub fn failed(millis: u64, detail: impl Into<String>) -> Self {
         Self {
             ok: false,
+            inconclusive: false,
             millis,
             detail: detail.into(),
         }
@@ -109,6 +131,33 @@ impl EndpointProbe {
         self.resolve.ok
             && (self.connect_attempts == 0 || self.connect_successes > 0)
             && self.operation.as_ref().is_none_or(|operation| operation.ok)
+    }
+
+    /// The probe established enough to call a failure of `class` passed.
+    ///
+    /// - A failure of a *service* (remote execution, GitHub, the model API, a
+    ///   gRPC `UNAVAILABLE`) passes only when the service answered a request:
+    ///   a connect or a name lookup says nothing about it, and an answer that
+    ///   rejected the probe's missing credentials is not an answer to the
+    ///   build's own.
+    /// - A failure to *resolve a name* passes when the name resolves.
+    /// - A failed or reset *connection* passes when a connection is made, or
+    ///   the service answered.
+    pub fn confirms_recovery_from(&self, class: FailureClass) -> bool {
+        if !self.reachable() {
+            return false;
+        }
+        match &self.operation {
+            Some(operation) => !operation.inconclusive,
+            None => match class {
+                FailureClass::Dns => true,
+                FailureClass::ConnectionTimeout | FailureClass::ConnectionReset => self.connect_attempts > 0,
+                FailureClass::RemoteExecution
+                | FailureClass::ServiceUnavailable
+                | FailureClass::GitHub
+                | FailureClass::ModelApi => false,
+            },
+        }
     }
 
     /// Share of connect attempts that failed, when any were made.
@@ -241,14 +290,24 @@ impl Prober for SystemProber {
         let started = Instant::now();
         let operation = match endpoint.scheme {
             Scheme::Grpc => Some(bounded(limits.operation, capabilities_query(endpoint, limits.operation)).await),
-            Scheme::Http | Scheme::Https => Some(bounded(limits.operation, http_get(endpoint, limits.operation)).await),
-            // No trust roots are configured for gRPC over TLS, and a bare
-            // socket or host name has no request to make: the connect result
-            // stands for these.
-            Scheme::Grpcs | Scheme::Tcp | Scheme::Host => None,
+            Scheme::Http | Scheme::Https => Some(
+                bounded(
+                    limits.operation,
+                    http_get(endpoint, endpoint.scheme.as_str(), limits.operation),
+                )
+                .await,
+            ),
+            // A TLS server answers a verified HTTPS handshake and request
+            // whatever protocol runs over it, so this shows the certificate
+            // chain is accepted and something is serving.
+            Scheme::Grpcs => Some(bounded(limits.operation, http_get(endpoint, "https", limits.operation)).await),
+            // A bare socket has no request to make: the connect result
+            // stands for it.
+            Scheme::Tcp | Scheme::Host => None,
         };
         probe.operation = operation.map(|outcome| match outcome {
-            Ok(detail) => Stage::ok(millis_since(started), detail),
+            Ok(Answer::Served(detail)) => Stage::ok(millis_since(started), detail),
+            Ok(Answer::Inconclusive(detail)) => Stage::inconclusive(millis_since(started), detail),
             Err(detail) => Stage::failed(millis_since(started), detail),
         });
         probe
@@ -259,7 +318,14 @@ fn millis_since(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-async fn bounded(limit: Duration, operation: impl Future<Output = Result<String, String>>) -> Result<String, String> {
+/// What a probe's request came back with, when it came back at all.
+enum Answer {
+    Served(String),
+    /// A service answered, but rejected the probe for want of credentials.
+    Inconclusive(String),
+}
+
+async fn bounded(limit: Duration, operation: impl Future<Output = Result<Answer, String>>) -> Result<Answer, String> {
     match tokio::time::timeout(limit, operation).await {
         Ok(outcome) => outcome,
         Err(_) => Err(format!("timed out after {} ms", limit.as_millis())),
@@ -290,14 +356,16 @@ struct ServerCapabilities {}
 /// Ask a remote-execution service for its capabilities: the first request a
 /// Bazel build makes of it, and the one that fails when the service is away.
 ///
-/// A status only a serving application sends (`OK`, `UNIMPLEMENTED`,
-/// `UNAUTHENTICATED`, `PERMISSION_DENIED`, ...) means a service is answering
-/// on the connection, which is what this probe verifies. The statuses a
-/// client reports when no answer arrived (`UNAVAILABLE`, `DEADLINE_EXCEEDED`,
+/// A status only a serving application sends (`OK`, `UNIMPLEMENTED`, ...)
+/// means a service is answering on the connection. The statuses a client
+/// reports when no answer arrived (`UNAVAILABLE`, `DEADLINE_EXCEEDED`,
 /// `CANCELLED` for its own timeout, and `UNKNOWN` / `INTERNAL` for a broken
-/// transport) mean it is not. The probe carries no credentials, so it cannot
-/// tell whether a build's own credentials are still accepted.
-async fn capabilities_query(endpoint: &Endpoint, limit: Duration) -> Result<String, String> {
+/// transport) mean it is not. `UNAUTHENTICATED` and `PERMISSION_DENIED` mean
+/// something is serving but the probe, which carries no credentials, cannot
+/// tell whether a build's own are accepted: that is an inconclusive answer,
+/// reachable but never proof that a failure has passed (an expired
+/// credential is one of the faults this exists to surface).
+async fn capabilities_query(endpoint: &Endpoint, limit: Duration) -> Result<Answer, String> {
     let channel = tonic::transport::Endpoint::from_shared(format!("http://{}", authority(endpoint)))
         .map_err(|error| error.to_string())?
         .connect_timeout(limit)
@@ -318,28 +386,38 @@ async fn capabilities_query(endpoint: &Endpoint, limit: Duration) -> Result<Stri
         )
         .await;
     match answer {
-        Ok(_) => Ok("remote-execution capabilities query answered OK".to_owned()),
-        Err(status) => match status.code() {
-            tonic::Code::Unavailable
-            | tonic::Code::DeadlineExceeded
-            | tonic::Code::Cancelled
-            | tonic::Code::Unknown
-            | tonic::Code::Internal => Err(format!(
-                "remote-execution capabilities query failed: {:?}: {}",
-                status.code(),
-                status.message()
-            )),
-            code => Ok(format!(
-                "remote-execution capabilities query answered with gRPC status {code:?}"
-            )),
-        },
+        Ok(_) => Ok(Answer::Served(
+            "remote-execution capabilities query answered OK".to_owned(),
+        )),
+        Err(status) => answer_from_status(status.code(), status.message()),
     }
 }
 
-/// One unauthenticated GET. Any HTTP response, whatever its status, shows the
-/// service is answering; a connection that never produces one does not.
-async fn http_get(endpoint: &Endpoint, limit: Duration) -> Result<String, String> {
-    let url = format!("{}://{}/", endpoint.scheme.as_str(), authority(endpoint));
+/// What a gRPC status to the capabilities query shows about the service.
+fn answer_from_status(code: tonic::Code, message: &str) -> Result<Answer, String> {
+    match code {
+        tonic::Code::Unavailable
+        | tonic::Code::DeadlineExceeded
+        | tonic::Code::Cancelled
+        | tonic::Code::Unknown
+        | tonic::Code::Internal => Err(format!(
+            "remote-execution capabilities query failed: {code:?}: {message}"
+        )),
+        tonic::Code::Unauthenticated | tonic::Code::PermissionDenied => Ok(Answer::Inconclusive(format!(
+            "remote-execution capabilities query was rejected with gRPC status {code:?} (the probe sends no \
+             credentials, so this does not show a build's own requests succeed)"
+        ))),
+        code => Ok(Answer::Served(format!(
+            "remote-execution capabilities query answered with gRPC status {code:?}"
+        ))),
+    }
+}
+
+/// One unauthenticated GET over `scheme`. Any HTTP response, whatever its
+/// status, shows the service is answering (and, over TLS, that its certificate
+/// is accepted); a connection that never produces one does not.
+async fn http_get(endpoint: &Endpoint, scheme: &str, limit: Duration) -> Result<Answer, String> {
+    let url = format!("{scheme}://{}/", authority(endpoint));
     let response = boss_http_retry::http_client()
         .get(url)
         .header(reqwest::header::USER_AGENT, "network-reachability-probe")
@@ -347,7 +425,7 @@ async fn http_get(endpoint: &Endpoint, limit: Duration) -> Result<String, String
         .send()
         .await
         .map_err(|error| format!("HTTP request failed: {}", error.without_url()))?;
-    Ok(format!("HTTP {}", response.status().as_u16()))
+    Ok(Answer::Served(format!("HTTP {}", response.status().as_u16())))
 }
 
 #[cfg(test)]
@@ -553,6 +631,84 @@ mod tests {
             ..base
         };
         assert!(!no_answer.reachable());
+    }
+
+    #[test]
+    fn a_rejected_capabilities_query_is_reachable_but_never_confirms_recovery() {
+        for code in [tonic::Code::Unauthenticated, tonic::Code::PermissionDenied] {
+            let answer = answer_from_status(code, "token expired").unwrap();
+            let Answer::Inconclusive(detail) = answer else {
+                panic!("{code:?} must be inconclusive");
+            };
+            let probe = EndpointProbe {
+                endpoint: "grpc://hub.example.net:8980".to_owned(),
+                resolve: Stage::ok(3, "1 address"),
+                connect_attempts: 3,
+                connect_successes: 3,
+                connect_millis: Some(40),
+                connect_error: None,
+                operation: Some(Stage::inconclusive(80, detail)),
+            };
+            assert!(probe.reachable(), "something is serving");
+            for class in [FailureClass::RemoteExecution, FailureClass::ConnectionTimeout] {
+                assert!(!probe.confirms_recovery_from(class), "{code:?} {class:?}");
+            }
+        }
+        assert!(matches!(
+            answer_from_status(tonic::Code::Unimplemented, ""),
+            Ok(Answer::Served(_))
+        ));
+        assert!(answer_from_status(tonic::Code::Unavailable, "down").is_err());
+    }
+
+    #[test]
+    fn what_confirms_recovery_depends_on_what_failed() {
+        let probe = |connects: u32, operation: Option<Stage>| EndpointProbe {
+            endpoint: "x".to_owned(),
+            resolve: Stage::ok(1, "1 address"),
+            connect_attempts: connects,
+            connect_successes: connects,
+            connect_millis: (connects > 0).then_some(5),
+            connect_error: None,
+            operation,
+        };
+        let name_only = probe(0, None);
+        let connect_only = probe(3, None);
+        let answered = probe(3, Some(Stage::ok(9, "HTTP 200")));
+        assert!(name_only.confirms_recovery_from(FailureClass::Dns));
+        assert!(!name_only.confirms_recovery_from(FailureClass::ConnectionTimeout));
+        assert!(!name_only.confirms_recovery_from(FailureClass::ModelApi));
+        assert!(connect_only.confirms_recovery_from(FailureClass::ConnectionReset));
+        for class in [
+            FailureClass::RemoteExecution,
+            FailureClass::GitHub,
+            FailureClass::ModelApi,
+            FailureClass::ServiceUnavailable,
+        ] {
+            assert!(!connect_only.confirms_recovery_from(class), "{class:?}");
+            assert!(answered.confirms_recovery_from(class), "{class:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tls_endpoint_that_accepts_and_never_handshakes_is_not_reachable() {
+        let (listener, port) = listener().await;
+        let accept = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                if let Ok((stream, _)) = listener.accept().await {
+                    held.push(stream);
+                }
+            }
+        });
+
+        let probe = prober().probe(&local(Scheme::Grpcs, port)).await;
+        accept.abort();
+
+        assert_eq!(probe.connect_successes, 2);
+        let operation = probe.operation.clone().expect("a grpcs endpoint is sent a TLS request");
+        assert!(!operation.ok, "{operation:?}");
+        assert!(!probe.reachable());
     }
 
     #[test]

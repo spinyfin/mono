@@ -15,7 +15,10 @@
 use std::fmt;
 use std::net::Ipv4Addr;
 
-use boss_engine_storage_values::environment_failure::is_environment_unreachable;
+use boss_engine_storage_values::environment_failure::{
+    DNS_FAILURE_MARKERS as DNS_MARKERS, RESET_FAILURE_MARKERS as RESET_MARKERS,
+    TIMEOUT_FAILURE_MARKERS as TIMEOUT_MARKERS, is_environment_unreachable,
+};
 use serde::{Deserialize, Serialize};
 
 /// How an endpoint is spoken to, which decides what the probe can ask of it.
@@ -101,6 +104,45 @@ impl Endpoint {
     pub fn key(&self) -> String {
         self.to_string()
     }
+
+    /// The endpoint is on this machine or its own link (loopback, link-local):
+    /// a service the failed work started itself, which says nothing about the
+    /// network and cannot be verified by probing from the engine.
+    pub fn is_local(&self) -> bool {
+        if self.host == "localhost" || self.host.ends_with(".localhost") {
+            return true;
+        }
+        match self.host.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_link_local() || ip.is_unspecified(),
+            Ok(std::net::IpAddr::V6(ip)) => {
+                ip.is_loopback() || ip.is_unspecified() || (ip.segments()[0] & 0xffc0) == 0xfe80
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// This endpoint as a remote-execution service. A bare `host:port` in a
+    /// Bazel failure is how the JVM prints the address it failed to reach, so
+    /// it is probed the way Bazel talks to it: with the scheme the configured
+    /// executor uses when it is the same service, otherwise gRPC over TLS on
+    /// 443 and plaintext gRPC elsewhere. An endpoint that already has a
+    /// scheme is left alone.
+    pub fn as_remote_execution(self, configured: Option<&Endpoint>) -> Endpoint {
+        if self.scheme != Scheme::Tcp {
+            return self;
+        }
+        let scheme = match configured {
+            Some(executor)
+                if matches!(executor.scheme, Scheme::Grpc | Scheme::Grpcs)
+                    && (executor.host == self.host || executor.port == self.port) =>
+            {
+                executor.scheme
+            }
+            _ if self.port == 443 => Scheme::Grpcs,
+            _ => Scheme::Grpc,
+        };
+        Endpoint { scheme, ..self }
+    }
 }
 
 impl fmt::Display for Endpoint {
@@ -158,40 +200,6 @@ pub struct NetworkFailure {
 }
 
 const EXCERPT_CHARS: usize = 300;
-
-const DNS_MARKERS: &[&str] = &[
-    "could not resolve host",
-    "couldn't resolve host",
-    "name or service not known",
-    "no such host",
-    "nodename nor servname",
-    "dns error",
-    "dns lookup",
-    "dns resolution",
-];
-
-const TIMEOUT_MARKERS: &[&str] = &[
-    "connection timed out",
-    "connect timed out",
-    "connect timeout",
-    "connecttimeoutexception",
-    "timed out while connecting",
-    "etimedout",
-    "operation timed out",
-    "i/o timeout",
-    "handshake timeout",
-];
-
-const RESET_MARKERS: &[&str] = &[
-    "connection reset",
-    "econnreset",
-    "tls handshake",
-    "ssl handshake",
-    "handshake failure",
-    "ssl_error_syscall",
-    "socket hang up",
-    "connection closed before",
-];
 
 /// Which of the shared host-unreachable markers
 /// ([`is_environment_unreachable`]) mean name resolution rather than a
@@ -269,10 +277,15 @@ pub fn detect(text: &str) -> Option<NetworkFailure> {
     })
 }
 
-/// The endpoint a class implies when the text named none.
+/// The endpoint a class implies when the text named none: GitHub's and the
+/// model API's, which are fixed. Anything else needs the configuration of the
+/// failing work, which the caller resolves.
 fn default_endpoint(class: FailureClass) -> Option<Endpoint> {
     match class {
         FailureClass::GitHub => Endpoint::new(Scheme::Https, "github.com", 443),
+        // Every model request goes to this API, so a failure to reach "the API"
+        // is about this host.
+        FailureClass::ModelApi => Endpoint::new(Scheme::Https, "api.anthropic.com", 443),
         _ => None,
     }
 }
@@ -428,22 +441,92 @@ fn is_dns_name(host: &str) -> bool {
             .is_some_and(|(_, tld)| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
 }
 
-/// The remote-execution endpoint a Bazel rc file configures: the last
-/// non-empty `--remote_executor=` it sets. A Bazel failure often names no
-/// endpoint ("Failed to query remote execution capabilities: connection
-/// timed out"), and the rc file is the configuration the failing build used.
-pub fn remote_executor_from_bazelrc(contents: &str) -> Option<Endpoint> {
-    const FLAG: &str = "--remote_executor=";
-    contents
-        .lines()
-        .map(|line| line.split('#').next().unwrap_or(""))
-        .filter_map(|line| {
-            let value = &line[line.find(FLAG)? + FLAG.len()..];
-            let value = value.split_whitespace().next().unwrap_or("");
-            Some(value.trim_matches(['\'', '"']))
-        })
-        .rfind(|value| !value.is_empty())
-        .and_then(Endpoint::parse)
+/// The remote services the Bazel configuration of a build names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BazelRemoteEndpoints {
+    pub executor: Option<Endpoint>,
+    pub cache: Option<Endpoint>,
+}
+
+/// The config `--enable_platform_specific_config` selects on this machine.
+pub fn host_platform_config() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(windows) {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
+/// The remote endpoints a build run with the given Bazel rc files uses. A
+/// Bazel failure often names no endpoint ("Failed to query remote execution
+/// capabilities: connection timed out"), and these are the configuration the
+/// failing build ran under.
+///
+/// `rcs` are the rc files' contents in the order Bazel reads them (workspace,
+/// then home), later lines overriding earlier ones. Only the `build` and
+/// `common` commands are read. A `build:<name>` line applies only when the
+/// config `<name>` is selected: by a `--config=<name>` flag on an applying
+/// line (followed transitively), or as `platform` (the config
+/// `--enable_platform_specific_config` selects). An explicit empty value
+/// (`--remote_executor=`) clears the endpoint, as in Bazel. `import` lines are
+/// not followed.
+pub fn bazel_remote_endpoints(rcs: &[&str], platform: &str) -> BazelRemoteEndpoints {
+    let mut parsed: Vec<(Option<&str>, Vec<&str>)> = Vec::new();
+    for line in rcs.iter().flat_map(|rc| rc.lines()) {
+        let line = line.split('#').next().unwrap_or("");
+        let mut words = line.split_whitespace();
+        let Some(head) = words.next() else { continue };
+        let (command, config) = match head.split_once(':') {
+            Some((command, config)) => (command, Some(config)),
+            None => (head, None),
+        };
+        if matches!(command, "build" | "common") {
+            parsed.push((config, words.collect()));
+        }
+    }
+
+    let mut active: Vec<&str> = vec![platform];
+    loop {
+        let before = active.len();
+        for (config, flags) in &parsed {
+            if config.is_some_and(|config| !active.contains(&config)) {
+                continue;
+            }
+            for flag in flags {
+                if let Some(selected) = flag.strip_prefix("--config=")
+                    && !active.contains(&selected)
+                {
+                    active.push(selected);
+                }
+            }
+        }
+        if active.len() == before {
+            break;
+        }
+    }
+
+    let mut endpoints = BazelRemoteEndpoints::default();
+    for (config, flags) in &parsed {
+        if config.is_some_and(|config| !active.contains(&config)) {
+            continue;
+        }
+        for flag in flags {
+            let value = |name: &str| {
+                flag.strip_prefix(name)
+                    .and_then(|rest| rest.strip_prefix('='))
+                    .map(|value| value.trim_matches(['\'', '"']))
+            };
+            if let Some(value) = value("--remote_executor") {
+                endpoints.executor = Endpoint::parse(value);
+            }
+            if let Some(value) = value("--remote_cache") {
+                endpoints.cache = Endpoint::parse(value);
+            }
+        }
+    }
+    endpoints
 }
 
 #[cfg(test)]
@@ -561,13 +644,68 @@ mod tests {
     }
 
     #[test]
+    fn loopback_and_link_local_endpoints_are_local() {
+        for key in [
+            "tcp://127.0.0.1:41234",
+            "tcp://localhost:8980",
+            "tcp://::1:8980",
+            "tcp://169.254.10.2:80",
+            "tcp://fe80::1:80",
+        ] {
+            let text = key.trim_start_matches("tcp://");
+            let (host, port) = text.rsplit_once(':').unwrap();
+            let endpoint = Endpoint::new(Scheme::Tcp, host, port.parse().unwrap()).unwrap();
+            assert!(endpoint.is_local(), "{key}");
+        }
+        assert!(!Endpoint::parse("203.0.113.7:8980").unwrap().is_local());
+        assert!(!Endpoint::parse("grpc://hub.example.net:8980").unwrap().is_local());
+        assert!(
+            found("connect ECONNREFUSED 127.0.0.1:41234")
+                .endpoint
+                .unwrap()
+                .is_local()
+        );
+    }
+
+    #[test]
+    fn a_bare_remote_execution_address_takes_the_executors_scheme() {
+        let configured = Endpoint::parse("grpcs://hub.example.net:8443");
+        let named = Endpoint::parse("203.0.113.7:8443").unwrap();
+        assert_eq!(
+            named.clone().as_remote_execution(configured.as_ref()).key(),
+            "grpcs://203.0.113.7:8443"
+        );
+        assert_eq!(
+            Endpoint::parse("203.0.113.7:8980")
+                .unwrap()
+                .as_remote_execution(None)
+                .key(),
+            "grpc://203.0.113.7:8980"
+        );
+        assert_eq!(
+            Endpoint::parse("203.0.113.7:443")
+                .unwrap()
+                .as_remote_execution(None)
+                .key(),
+            "grpcs://203.0.113.7:443"
+        );
+        let schemed = Endpoint::parse("https://api.github.com").unwrap();
+        assert_eq!(schemed.clone().as_remote_execution(None), schemed);
+    }
+
+    #[test]
     fn a_failure_that_names_no_endpoint_has_none_except_github() {
         let bazel = found("ERROR: Failed to query remote execution capabilities: connection timed out after 30000 ms");
         assert_eq!(bazel.class, FailureClass::RemoteExecution);
         assert_eq!(bazel.endpoint, None);
         // A source location is not a host, even beside a network error.
         assert_eq!(found("src/net.rs:42: connection reset by peer").endpoint, None);
-        // GitHub is the one class whose endpoint is known without being named.
+        // GitHub and the model API are the classes whose endpoint is known
+        // without being named.
+        assert_eq!(
+            endpoint("API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"),
+            "https://api.anthropic.com:443"
+        );
         assert_eq!(
             endpoint("gh: connection reset while talking to github.com"),
             "https://github.com:443"
@@ -608,16 +746,64 @@ mod tests {
         }
     }
 
+    const WORKSPACE_RC: &str = "build:macos --config=dev-remote-endpoint\n\
+                                build:dev-remote-endpoint --remote_executor=\n\
+                                build:dev-remote-endpoint --remote_cache=\n\
+                                build:ci --remote_executor=grpc://ci.example.net:1\n";
+
+    fn endpoints(rcs: &[&str], platform: &str) -> (Option<String>, Option<String>) {
+        let found = bazel_remote_endpoints(rcs, platform);
+        (found.executor.map(|e| e.key()), found.cache.map(|e| e.key()))
+    }
+
     #[test]
-    fn the_remote_executor_comes_from_the_last_non_empty_rc_line() {
-        let rc = "build:dev-remote-endpoint --remote_executor=\n\
-                  # build --remote_executor=grpc://commented.example.net:1\n\
-                  build:dev-remote-endpoint --remote_executor=grpc://hub.example.net:8980 --remote_cache=grpc://hub.example.net:8980\n\
-                  build:dev-remote-endpoint --remote_executor=\n";
+    fn the_endpoints_are_the_ones_the_selected_configs_set() {
+        let home = "# build --remote_executor=grpc://commented.example.net:1\n\
+                    build:dev-remote-endpoint --remote_executor=grpc://hub.example.net:8980 \
+                    --remote_cache=grpc://cache.example.net:9090\n";
+        // The workspace rc selects the config on macOS, so its endpoints apply,
+        // and the executor and the cache are separate endpoints.
         assert_eq!(
-            remote_executor_from_bazelrc(rc).unwrap().key(),
-            "grpc://hub.example.net:8980"
+            endpoints(&[WORKSPACE_RC, home], "macos"),
+            (
+                Some("grpc://hub.example.net:8980".to_owned()),
+                Some("grpc://cache.example.net:9090".to_owned())
+            )
         );
-        assert_eq!(remote_executor_from_bazelrc("build --jobs=8\n"), None);
+        // On another platform nothing selects it: a config that is defined
+        // but not selected is not the build's.
+        assert_eq!(endpoints(&[WORKSPACE_RC, home], "linux"), (None, None));
+        // A config the failed build did not select is never consulted,
+        // whichever endpoint it names.
+        let unrelated = "build:other --remote_executor=grpc://other.example.net:1\n";
+        assert_eq!(
+            endpoints(&[WORKSPACE_RC, home, unrelated], "macos").0.as_deref(),
+            Some("grpc://hub.example.net:8980")
+        );
+    }
+
+    #[test]
+    fn an_explicit_empty_value_clears_the_endpoint() {
+        let home = "build:dev-remote-endpoint --remote_executor=grpc://hub.example.net:8980\n\
+                    build:dev-remote-endpoint --remote_executor=\n";
+        assert_eq!(endpoints(&[WORKSPACE_RC, home], "macos"), (None, None));
+        // Plain `build` lines always apply.
+        let plain = "build --remote_executor=grpc://plain.example.net:1\n";
+        assert_eq!(
+            endpoints(&[plain], "linux").0.as_deref(),
+            Some("grpc://plain.example.net:1")
+        );
+        assert_eq!(endpoints(&["build --jobs=8\n"], "linux"), (None, None));
+    }
+
+    #[test]
+    fn configs_are_selected_transitively() {
+        let rc = "build --config=remote\n\
+                  build:remote --config=hub\n\
+                  build:hub --remote_executor=grpc://hub.example.net:8980\n";
+        assert_eq!(
+            endpoints(&[rc], "linux").0.as_deref(),
+            Some("grpc://hub.example.net:8980")
+        );
     }
 }

@@ -421,7 +421,7 @@ fn refuse_unverified_network_action(conn: &Connection, ctx: &VerbContext, kind: 
         NetworkVerdict::HostNetworkDegraded => "the engine found the network of the host it ran on degraded",
         NetworkVerdict::EndpointOutage => "the engine found that endpoint unreachable and has raised the outage once",
         NetworkVerdict::Unverified => {
-            "the engine could not probe from the host it ran on, so nothing confirms an outage"
+            "the engine could not verify it against live conditions, so nothing confirms an outage or that it has passed"
         }
         NetworkVerdict::Escalated => "the owner has been asked about it",
     };

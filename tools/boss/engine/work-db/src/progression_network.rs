@@ -55,14 +55,20 @@ pub(super) const MIGRATION_ID: &str = "20261130_2100_progression_network_verific
 pub const CREATED_VIA_NETWORK_RETRY: &str = "progression:network_retry";
 
 /// The stuck kinds whose evidence is a failed run of the item's own work on a
-/// Boss host, which is what a probe from that host can verify. A red required
-/// check (`S6`) failed on a CI machine and a conflict or dependency is not a
-/// network failure at all, so those never reach the gate.
+/// Boss host, which is what a probe from that host can verify: a dispatch
+/// failure, a failed worker (including a failed revision on a green PR), a
+/// retired spawning attempt, and a failed execution or worker recovery. A red
+/// required check (`S6`) failed on a CI machine and a conflict or dependency
+/// is not a network failure at all, so those never reach the gate.
 const GATED_STUCK_KINDS: &[&str] = &[
     "S1_dispatch_failure",
     "S2_churn_guard",
     "S3_deliberate_park",
     "S7_worker_failed",
+    "S9_execution_recovery",
+    "S10_retired_attempt",
+    "S13_revision_chain",
+    "S14_worker_recovery",
 ];
 
 /// Heading of the note a retry leaves in the item's description, so the next
@@ -147,10 +153,14 @@ impl NetworkVerdict {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkFailureEvidence {
     /// The latest finished work execution of the item: the run that failed.
+    /// Empty when the failure is a dispatch that never produced an execution.
     pub execution_id: String,
     /// `work_runs.host_id` of that execution's latest run (`local` for the
     /// engine's own machine).
     pub host_id: String,
+    /// The workspace that run built in, when it recorded one: where the Bazel
+    /// configuration the failed build used can be read.
+    pub workspace_path: Option<String>,
     /// Everything recorded about why it failed: the execution's error, the
     /// item's block and dispatch-failure detail, and what the worker declared.
     pub text: String,
@@ -420,7 +430,10 @@ impl WorkDb {
             "SELECT c.work_item_id, c.stuck_kind, COALESCE(t.blocked_detail, ''),
                     COALESCE(t.dispatch_failed_error, ''), x.id, {error},
                     COALESCE((SELECT r.host_id FROM work_runs r WHERE r.execution_id = x.id
-                              ORDER BY r.created_at DESC, r.id DESC LIMIT 1), 'local')
+                              ORDER BY r.created_at DESC, r.id DESC LIMIT 1), 'local'),
+                    CAST(COALESCE(x.finished_at, x.created_at, '0') AS INTEGER),
+                    CAST(COALESCE(NULLIF(t.dispatch_failed_at, ''), '0') AS INTEGER),
+                    NULLIF(x.workspace_path, '')
              FROM progression_candidates c
              JOIN tasks t ON t.id = c.work_item_id
              LEFT JOIN work_executions x ON x.id = (
@@ -440,23 +453,57 @@ impl WorkDb {
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, String>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, Option<String>>(9)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut candidates = Vec::with_capacity(rows.len());
-        for (work_item_id, stuck_kind, blocked_detail, dispatch_error, execution_id, error, host_id) in rows {
+        for (
+            work_item_id,
+            stuck_kind,
+            blocked_detail,
+            dispatch_error,
+            execution_id,
+            error,
+            host_id,
+            finished_at,
+            dispatch_failed_at,
+            workspace_path,
+        ) in rows
+        {
+            let gated = GATED_STUCK_KINDS.contains(&stuck_kind.as_str());
+            // A dispatch that failed after the latest finished execution is
+            // the failure on record, and that execution's error and host say
+            // nothing about it. An item bounced before any execution finished
+            // has only the dispatch error to verify.
+            let dispatch_is_latest =
+                !dispatch_error.trim().is_empty() && (execution_id.is_none() || finished_at < dispatch_failed_at);
             let evidence = match execution_id {
-                Some(execution_id) if GATED_STUCK_KINDS.contains(&stuck_kind.as_str()) => {
+                _ if !gated => None,
+                _ if dispatch_is_latest => {
+                    let mut parts = vec![blocked_detail, dispatch_error];
+                    parts.retain(|part| !part.trim().is_empty());
+                    Some(NetworkFailureEvidence {
+                        execution_id: String::new(),
+                        host_id: "local".to_owned(),
+                        workspace_path: None,
+                        text: parts.join("\n"),
+                    })
+                }
+                Some(execution_id) => {
                     let mut parts = vec![error.unwrap_or_default(), blocked_detail, dispatch_error];
                     parts.extend(declared_blocker_text(&conn, &execution_id)?);
                     parts.retain(|part| !part.trim().is_empty());
                     Some(NetworkFailureEvidence {
                         execution_id,
                         host_id,
+                        workspace_path,
                         text: parts.join("\n"),
                     })
                 }
-                _ => None,
+                None => None,
             };
             candidates.push(NetworkCandidate {
                 work_item_id,
@@ -658,11 +705,14 @@ impl WorkDb {
             "" => "no endpoint the failure named could be determined".to_owned(),
             endpoint => format!("endpoint `{endpoint}`"),
         };
+        let execution = match observation.execution_id.as_str() {
+            "" => "the failed dispatch".to_owned(),
+            id => format!("execution {id}"),
+        };
         let details = format!(
-            "The failure, as recorded on execution {execution} (host `{host}`, {endpoint}):\n{excerpt}\n\
+            "The failure, as recorded on {execution} (host `{host}`, {endpoint}):\n{excerpt}\n\
              Automatic retries spent: {retries_used}.\n\
              The latest check from that host:\n{evidence}",
-            execution = observation.execution_id,
             host = observation.host_id,
             excerpt = observation.failure_excerpt,
             evidence = observation.evidence,
@@ -690,6 +740,21 @@ impl WorkDb {
             stmt.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?
         };
         for item in held.iter().filter(|item| !active_items.contains(*item)) {
+            // A progression agent minted for an item the gate cleared is still
+            // assessing this failure. Its pass drops out of the candidates
+            // while the agent runs, and the record must keep refusing the
+            // repair and restart verbs until it is done.
+            let assessed: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM work_executions x
+                               WHERE x.work_item_id = ?1 AND x.kind = 'progression'
+                                 AND x.status IN ('queued', 'ready', 'claimed', 'running', 'waiting_human',
+                                                  'waiting_dependency'))",
+                [item],
+                |row| row.get(0),
+            )?;
+            if assessed {
+                continue;
+            }
             tx.execute(
                 "UPDATE progression_network_items SET active = 0 WHERE work_item_id = ?1",
                 [item],
@@ -890,6 +955,84 @@ mod tests {
         // A conflict is not a failed run of the item's work: nothing to verify.
         assert_eq!(of(&conflicted).stuck_kind, "S5_merge_conflict");
         assert_eq!(of(&conflicted).evidence, None);
+    }
+
+    #[test]
+    fn a_dispatch_that_failed_before_any_execution_finished_is_verified_from_its_own_error() {
+        let fx = fx();
+        let item = create_test_chore_manual(&fx.db, &fx.product, "Clone failed").id;
+        fx.sql(
+            "UPDATE tasks SET dispatch_failed_reason = 'clone_failed',
+                    dispatch_failed_error = 'fatal: Could not resolve host: github.com',
+                    dispatch_failed_at = '5000' WHERE id = ?1",
+            [&item],
+        );
+        fx.sql(
+            "UPDATE task_status_audit SET changed_at = CAST(changed_at AS INTEGER) - 10800 WHERE work_item_id = ?1",
+            [&item],
+        );
+
+        let candidates = fx.db.progression_network_candidates().unwrap();
+
+        let candidate = candidates.iter().find(|c| c.work_item_id == item).expect("a candidate");
+        assert_eq!(candidate.stuck_kind, "S1_dispatch_failure");
+        let evidence = candidate.evidence.clone().expect("the dispatch error is the evidence");
+        assert!(
+            evidence.text.contains("Could not resolve host: github.com"),
+            "{evidence:?}"
+        );
+        assert_eq!(
+            (evidence.execution_id.as_str(), evidence.host_id.as_str()),
+            ("", "local")
+        );
+    }
+
+    #[test]
+    fn an_older_execution_does_not_supply_the_evidence_for_a_later_dispatch_failure() {
+        let fx = fx();
+        let (item, _) = fx.failed("Failed, then failed to dispatch", ERROR, 3);
+        fx.sql(
+            "UPDATE tasks SET status = 'todo', blocked_reason = NULL, dispatch_failed_reason = 'clone_failed',
+                    dispatch_failed_error = 'fatal: Could not resolve host: github.com',
+                    dispatch_failed_at = '99999999999' WHERE id = ?1",
+            [&item],
+        );
+        fx.sql(
+            "UPDATE task_status_audit SET changed_at = CAST(changed_at AS INTEGER) - 10800 WHERE work_item_id = ?1",
+            [&item],
+        );
+
+        let candidates = fx.db.progression_network_candidates().unwrap();
+
+        let evidence = candidates
+            .iter()
+            .find(|c| c.work_item_id == item)
+            .and_then(|c| c.evidence.clone())
+            .expect("evidence");
+        assert!(evidence.text.contains("Could not resolve host"), "{evidence:?}");
+        assert!(!evidence.text.contains("remote execution capabilities"), "{evidence:?}");
+        assert_eq!(evidence.execution_id, "");
+    }
+
+    #[test]
+    fn a_failed_revision_on_a_green_pr_is_a_candidate_with_evidence() {
+        let fx = fx();
+        let parent = create_test_chore_manual(&fx.db, &fx.product, "Parent").id;
+        fx.sql(
+            "UPDATE tasks SET status = 'in_review', ci_required_state = 'success' WHERE id = ?1",
+            [&parent],
+        );
+        let (revision, execution) = fx.failed("Revision", ERROR, 3);
+        fx.sql(
+            "UPDATE tasks SET kind = 'revision', parent_task_id = ?2 WHERE id = ?1",
+            params![revision, parent],
+        );
+
+        let candidates = fx.db.progression_network_candidates().unwrap();
+
+        let candidate = candidates.iter().find(|c| c.work_item_id == revision).unwrap();
+        assert_eq!(candidate.stuck_kind, "S13_revision_chain");
+        assert_eq!(candidate.evidence.as_ref().unwrap().execution_id, execution);
     }
 
     #[test]

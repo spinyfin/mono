@@ -6,10 +6,11 @@
 //!
 //! A stuck item whose work failed with a connection timeout, a DNS error, a
 //! reset, a remote-execution `UNAVAILABLE` or an unreachable GitHub or model
-//! API used to go to a progression agent like any other. The agent has no way
-//! to look at the network, so it classified the failure from its error text:
-//! guess "infrastructure fault" and it files a repair chore against a healthy
-//! service; guess "transient" and an outage is retried with nothing surfaced.
+//! API cannot be diagnosed from its error text: the same text comes from a
+//! flaky uplink that has since recovered, from this host's own network, and
+//! from a service that is really down. Progression agents have no network
+//! tools, so the gate verifies the failure before any agent is spent on the
+//! item.
 //!
 //! The gate runs before every mint and takes those items off the agent's
 //! plate. For each one it:
@@ -22,10 +23,15 @@
 //!    endpoints, to tell "that endpoint is down" from "this host reaches
 //!    nothing".
 //! 3. **Decides** from the results (`decide`) and acts:
-//!    - *reachable now*: the failure was transient. The item is restarted,
+//!    - *reachable now, and shown to work*: the failure was transient. The item is restarted,
 //!      within a per-item retry budget and a backoff, with the evidence in the
 //!      next worker's brief. No repair work is filed. When the budget is
 //!      spent the owner is asked one question, with the evidence.
+//!    - *reachable but not shown to work* (a connect with no request, a
+//!      request rejected for want of credentials, no endpoint to check): the
+//!      failure is unverified. It is neither retried nor called an outage; an
+//!      agent takes it with the repair and restart verbs refused, and asks the
+//!      owner.
 //!    - *not reachable, host degraded*: the item is held. One host-level
 //!      signal is raised, however many items are held behind it.
 //!    - *not reachable, host healthy*: the item is held. One signal is raised
@@ -66,16 +72,19 @@
 //!
 //! Work that ran on another host is not probed: the engine has no bounded
 //! probe to run there, and a probe from this machine would say nothing about
-//! that one. Such an item is recorded as unverified and goes to an agent,
-//! which is refused the repair verbs and a blind restart, and so asks the
-//! owner. A failed required check ran on a CI machine and is not this gate's
-//! business either.
+//! that one. The same holds for an endpoint on the failed work's own machine
+//! (loopback, link-local): a service the work started itself says nothing
+//! about the network. Such an item is recorded as unverified and goes to an
+//! agent, which is refused the repair verbs and a blind restart, and so asks
+//! the owner. A failed required check ran on a CI machine and is not this
+//! gate's business either.
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use boss_engine_network_verification::{
-    Endpoint, EndpointProbe, FailureClass, GeneralReachability, NetworkFailure, ProbeCadence, Prober, RetryPolicy,
-    SystemProber, Verdict, decide, default_references, detect, remote_executor_from_bazelrc,
+    BazelRemoteEndpoints, Endpoint, EndpointProbe, FailureClass, GeneralReachability, NetworkFailure, ProbeCadence,
+    Prober, RetryPolicy, SystemProber, Verdict, bazel_remote_endpoints, decide, default_references, detect,
+    host_platform_config,
 };
 use boss_protocol::EngineHealthIssue;
 
@@ -113,17 +122,17 @@ impl Default for NetworkGateConfig {
     }
 }
 
-/// Supplies the remote-execution endpoint this host's builds are configured
-/// with, for a Bazel failure that named none.
-pub type RemoteExecutorSource = Arc<dyn Fn() -> Option<Endpoint> + Send + Sync>;
+/// Supplies the remote endpoints the failed build was configured with, given
+/// the workspace it ran in, for a Bazel failure that named none.
+pub type RemoteEndpointSource = Arc<dyn Fn(Option<&str>) -> BazelRemoteEndpoints + Send + Sync>;
 
 /// The gate. Generic over the prober so every decision is testable without a
 /// network.
 pub struct NetworkGate<P> {
-    prober: P,
+    prober: Arc<P>,
     pr_checker: Arc<dyn PrStateChecker>,
     config: NetworkGateConfig,
-    remote_executor: RemoteExecutorSource,
+    remote_endpoints: RemoteEndpointSource,
 }
 
 /// What one gate pass did.
@@ -160,6 +169,18 @@ struct Suspect {
     /// The endpoint to probe: the one the failure named, or the host's
     /// configured remote executor for a Bazel failure that named none.
     endpoint: Option<Endpoint>,
+    /// The endpoint is on the failed work's own machine, so nothing probed
+    /// from here can confirm or refute the failure.
+    local_endpoint: bool,
+}
+
+impl Suspect {
+    /// Ran on this machine and names an endpoint a probe from here can check.
+    fn probeable_endpoint(&self) -> Option<&Endpoint> {
+        (self.evidence.host_id == boss_protocol::LOCAL_HOST_ID && !self.local_endpoint)
+            .then_some(self.endpoint.as_ref())
+            .flatten()
+    }
 }
 
 /// The probes one pass has in hand, by endpoint key. `None` marks an endpoint
@@ -175,27 +196,34 @@ impl NetworkGate<SystemProber> {
             SystemProber::default(),
             Arc::new(GhPrStateChecker),
             NetworkGateConfig::default(),
-            Arc::new(|| {
-                let home = std::env::var_os("HOME")?;
-                let contents = std::fs::read_to_string(std::path::Path::new(&home).join(".bazelrc")).ok()?;
-                remote_executor_from_bazelrc(&contents)
+            Arc::new(|workspace| {
+                // Bazel reads the workspace rc, then the home rc.
+                let home = std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".bazelrc"));
+                let workspace = workspace.map(|workspace| std::path::Path::new(workspace).join(".bazelrc"));
+                let contents: Vec<String> = [workspace, home]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|path| std::fs::read_to_string(path).ok())
+                    .collect();
+                let contents: Vec<&str> = contents.iter().map(String::as_str).collect();
+                bazel_remote_endpoints(&contents, host_platform_config())
             }),
         )
     }
 }
 
-impl<P: Prober> NetworkGate<P> {
+impl<P: Prober + 'static> NetworkGate<P> {
     pub fn new(
         prober: P,
         pr_checker: Arc<dyn PrStateChecker>,
         config: NetworkGateConfig,
-        remote_executor: RemoteExecutorSource,
+        remote_endpoints: RemoteEndpointSource,
     ) -> Self {
         Self {
-            prober,
+            prober: Arc::new(prober),
             pr_checker,
             config,
-            remote_executor,
+            remote_endpoints,
         }
     }
 
@@ -209,22 +237,25 @@ impl<P: Prober> NetworkGate<P> {
         let mut book = ProbeBook::new();
         let mut fresh_probes = 0usize;
         let local = |suspect: &&Suspect| suspect.evidence.host_id == boss_protocol::LOCAL_HOST_ID;
-        for endpoint in suspects.iter().filter(local).filter_map(|s| s.endpoint.as_ref()) {
-            self.shared_probe(work_db, endpoint, now, &mut book, &mut fresh_probes)
-                .await;
-        }
+        let named: Vec<&Endpoint> = suspects.iter().filter_map(Suspect::probeable_endpoint).collect();
+        self.shared_probes(work_db, named, now, &mut book, &mut fresh_probes)
+            .await;
         // References are only consulted when something is unreachable or
         // nothing was named: a reachable endpoint is transient whatever else
         // is going on.
-        let needs_general = suspects.iter().filter(local).any(|suspect| match &suspect.endpoint {
-            Some(endpoint) => matches!(book.get(&endpoint.key()), Some(Some(probe)) if !probe.reachable()),
-            None => true,
+        let needs_general = suspects.iter().filter(local).any(|suspect| {
+            if suspect.local_endpoint {
+                return false;
+            }
+            match &suspect.endpoint {
+                Some(endpoint) => matches!(book.get(&endpoint.key()), Some(Some(probe)) if !probe.reachable()),
+                None => true,
+            }
         });
         if needs_general {
-            for reference in &self.config.references {
-                self.shared_probe(work_db, reference, now, &mut book, &mut fresh_probes)
-                    .await;
-            }
+            let references: Vec<&Endpoint> = self.config.references.iter().collect();
+            self.shared_probes(work_db, references, now, &mut book, &mut fresh_probes)
+                .await;
         }
 
         let apply = Apply::builder()
@@ -259,16 +290,33 @@ impl<P: Prober> NetworkGate<P> {
                 .and_then(|evidence| detect(&evidence.text).map(|failure| (evidence, failure)));
             match recognised {
                 Some((evidence, failure)) => {
-                    let endpoint = failure.endpoint.clone().or_else(|| {
-                        (failure.class == FailureClass::RemoteExecution)
-                            .then(|| (self.remote_executor)())
-                            .flatten()
-                    });
+                    let remote_execution = failure.class == FailureClass::RemoteExecution;
+                    let configured = remote_execution
+                        .then(|| {
+                            let configured = (self.remote_endpoints)(evidence.workspace_path.as_deref());
+                            // A failure about the cache is about the cache's
+                            // endpoint when the build has one.
+                            let about_cache = failure.excerpt.to_ascii_lowercase().contains("cache");
+                            match about_cache {
+                                true => configured.cache.or(configured.executor),
+                                false => configured.executor.or(configured.cache),
+                            }
+                        })
+                        .flatten();
+                    // A named bare address in a Bazel failure is the remote
+                    // executor's, and is asked what Bazel asks of it.
+                    let endpoint = match failure.endpoint.clone() {
+                        Some(named) if remote_execution => Some(named.as_remote_execution(configured.as_ref())),
+                        Some(named) => Some(named),
+                        None => configured,
+                    };
+                    let local_endpoint = endpoint.as_ref().is_some_and(Endpoint::is_local);
                     suspects.push(Suspect {
                         work_item_id: candidate.work_item_id,
                         evidence,
                         failure,
                         endpoint,
+                        local_endpoint,
                     });
                 }
                 None => {
@@ -279,66 +327,85 @@ impl<P: Prober> NetworkGate<P> {
         (cleared, suspects)
     }
 
-    /// Put the probe of `endpoint` in the book: the stored one while it is
+    /// Put the probe of every endpoint in the book: the stored one while it is
     /// fresh, a new one when this pass still has room, and otherwise nothing.
     /// A stale stored result is not evidence of current conditions, so it is
-    /// never put in the book.
-    async fn shared_probe(
+    /// never put in the book. The fresh probes run concurrently, so a degraded
+    /// network costs one probe's worst case rather than their sum.
+    async fn shared_probes(
         &self,
         work_db: &Arc<WorkDb>,
-        endpoint: &Endpoint,
+        endpoints: Vec<&Endpoint>,
         now: i64,
         book: &mut ProbeBook,
         fresh_probes: &mut usize,
     ) {
-        let key = endpoint.key();
-        if book.contains_key(&key) {
-            return;
-        }
         let host = boss_protocol::LOCAL_HOST_ID;
-        let db = work_db.clone();
-        let lookup_key = key.clone();
-        let stored = match tokio::task::spawn_blocking(move || db.network_probe_result(host, &lookup_key)).await {
-            Ok(Ok(stored)) => stored,
-            error => {
-                tracing::warn!(?error, endpoint = %key, "network gate: could not read the stored probe");
-                None
+        let mut to_probe: Vec<Endpoint> = Vec::new();
+        for endpoint in endpoints {
+            let key = endpoint.key();
+            if book.contains_key(&key) {
+                continue;
             }
-        };
-        let fresh = stored.and_then(|stored| {
-            let probe = serde_json::from_str::<EndpointProbe>(&stored.evidence_json).ok()?;
-            // The first failure waits the minimum interval; each one after it doubles.
-            let interval = self
-                .config
-                .cadence
-                .interval(stored.consecutive_failures.saturating_sub(1));
-            let age = now.saturating_sub(stored.probed_at);
-            (age < i64::try_from(interval.as_secs()).unwrap_or(i64::MAX)).then_some(probe)
-        });
-        if let Some(probe) = fresh {
+            let db = work_db.clone();
+            let lookup_key = key.clone();
+            let stored = match tokio::task::spawn_blocking(move || db.network_probe_result(host, &lookup_key)).await {
+                Ok(Ok(stored)) => stored,
+                error => {
+                    tracing::warn!(?error, endpoint = %key, "network gate: could not read the stored probe");
+                    None
+                }
+            };
+            let fresh = stored.and_then(|stored| {
+                let probe = serde_json::from_str::<EndpointProbe>(&stored.evidence_json).ok()?;
+                // The first failure waits the minimum interval; each one after it doubles.
+                let interval = self
+                    .config
+                    .cadence
+                    .interval(stored.consecutive_failures.saturating_sub(1));
+                let age = now.saturating_sub(stored.probed_at);
+                (age < i64::try_from(interval.as_secs()).unwrap_or(i64::MAX)).then_some(probe)
+            });
+            if let Some(probe) = fresh {
+                book.insert(key, Some(probe));
+            } else if *fresh_probes >= self.config.max_probes_per_pass {
+                book.insert(key, None);
+            } else {
+                *fresh_probes += 1;
+                // Reserve the key so a duplicate in this call is not probed twice.
+                book.insert(key, None);
+                to_probe.push(endpoint.clone());
+            }
+        }
+
+        let mut probes = tokio::task::JoinSet::new();
+        for endpoint in to_probe {
+            let prober = self.prober.clone();
+            probes.spawn(async move {
+                let probe = prober.probe(&endpoint).await;
+                (endpoint.key(), probe)
+            });
+        }
+        while let Some(joined) = probes.join_next().await {
+            let Ok((key, probe)) = joined else {
+                tracing::warn!("network gate: a probe task did not finish");
+                continue;
+            };
+            tracing::info!(endpoint = %key, reachable = probe.reachable(), summary = %probe.summary(), "network gate: probed");
+            let db = work_db.clone();
+            let record_key = key.clone();
+            let reachable = probe.reachable();
+            let evidence_json = serde_json::to_string(&probe).unwrap_or_default();
+            match tokio::task::spawn_blocking(move || {
+                db.record_network_probe(host, &record_key, reachable, &evidence_json, now)
+            })
+            .await
+            {
+                Ok(Ok(_)) => {}
+                error => tracing::warn!(?error, endpoint = %key, "network gate: could not store the probe"),
+            }
             book.insert(key, Some(probe));
-            return;
         }
-        if *fresh_probes >= self.config.max_probes_per_pass {
-            book.insert(key, None);
-            return;
-        }
-        *fresh_probes += 1;
-        let probe = self.prober.probe(endpoint).await;
-        tracing::info!(endpoint = %key, reachable = probe.reachable(), summary = %probe.summary(), "network gate: probed");
-        let db = work_db.clone();
-        let record_key = key.clone();
-        let reachable = probe.reachable();
-        let evidence_json = serde_json::to_string(&probe).unwrap_or_default();
-        match tokio::task::spawn_blocking(move || {
-            db.record_network_probe(host, &record_key, reachable, &evidence_json, now)
-        })
-        .await
-        {
-            Ok(Ok(_)) => {}
-            error => tracing::warn!(?error, endpoint = %key, "network gate: could not store the probe"),
-        }
-        book.insert(key, Some(probe));
     }
 }
 
@@ -407,6 +474,18 @@ impl Apply {
             return Ok(());
         }
 
+        if let Some(endpoint) = suspect.endpoint.as_ref().filter(|_| suspect.local_endpoint) {
+            let evidence = format!(
+                "Not probed: the failure names `{endpoint}`, an address on the machine the work ran on. A service \
+                 the work started itself says nothing about the network, and nothing probed from the engine can \
+                 confirm or rule out an outage.",
+            );
+            self.work_db
+                .hold_for_network(&self.observation(suspect, evidence), NetworkVerdict::Unverified)?;
+            outcome.cleared.insert(item.to_owned());
+            return Ok(());
+        }
+
         let endpoint_probe = match &suspect.endpoint {
             Some(endpoint) => match self.book.get(&endpoint.key()).cloned().flatten() {
                 Some(probe) => Some(probe),
@@ -463,7 +542,7 @@ impl Apply {
                 return Ok(());
             }
         }
-        let verdict = decide(endpoint_probe.as_ref(), &general);
+        let verdict = decide(endpoint_probe.as_ref(), suspect.failure.class, &general);
         let observation = self.observation(suspect, self.evidence(verdict, endpoint_probe.as_ref(), &general));
 
         match verdict {
@@ -516,6 +595,14 @@ impl Apply {
                     }
                 }
             }
+            Verdict::Unverified => {
+                // Nothing shows the failure has passed or that anything is
+                // down. An agent takes it with the repair and restart verbs
+                // refused, and asks the owner.
+                self.work_db
+                    .hold_for_network(&observation, NetworkVerdict::Unverified)?;
+                outcome.cleared.insert(item.to_owned());
+            }
             Verdict::HostNetworkDegraded => {
                 self.work_db
                     .hold_for_network(&observation, NetworkVerdict::HostNetworkDegraded)?;
@@ -534,9 +621,13 @@ impl Apply {
     fn evidence(&self, verdict: Verdict, endpoint: Option<&EndpointProbe>, general: &GeneralReachability) -> String {
         let checked = boss_engine_utils::iso8601::format_epoch_iso8601(self.now);
         let endpoint = match endpoint {
+            Some(probe) if verdict == Verdict::Unverified => format!(
+                "{}\nThat shows the endpoint answers, but not that what failed would now succeed.",
+                probe.summary()
+            ),
             Some(probe) => probe.summary(),
-            None => "The failure named no endpoint and none is configured for it, so no endpoint was checked; \
-                     only general reachability was."
+            None => "The failure named no endpoint and none could be determined for it, so no endpoint was checked; \
+                     only general reachability was. That shows nothing about the service that failed."
                 .to_owned(),
         };
         let general = if general.references.is_empty() {
@@ -635,11 +726,29 @@ mod tests {
         down: Arc<Mutex<HashSet<String>>>,
         probes: Arc<Mutex<Vec<String>>>,
         calls: Arc<AtomicUsize>,
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+        /// Endpoints that accept connections but answer no request.
+        connect_only: Arc<Mutex<HashSet<String>>>,
+        /// Endpoints whose service rejects the probe for want of credentials.
+        rejecting: Arc<Mutex<HashSet<String>>>,
     }
 
     impl FakeProber {
         fn set_down(&self, endpoints: &[&str]) {
             *self.down.lock().unwrap() = endpoints.iter().map(|e| (*e).to_owned()).collect();
+        }
+
+        fn set_connect_only(&self, endpoints: &[&str]) {
+            *self.connect_only.lock().unwrap() = endpoints.iter().map(|e| (*e).to_owned()).collect();
+        }
+
+        fn set_rejecting(&self, endpoints: &[&str]) {
+            *self.rejecting.lock().unwrap() = endpoints.iter().map(|e| (*e).to_owned()).collect();
+        }
+
+        fn max_in_flight(&self) -> usize {
+            self.max_in_flight.load(Ordering::SeqCst)
         }
 
         fn calls(&self) -> usize {
@@ -657,6 +766,13 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.probes.lock().unwrap().push(key.clone());
             let up = !self.down.lock().unwrap().contains(&key);
+            let connect_only = self.connect_only.lock().unwrap().contains(&key);
+            let rejecting = self.rejecting.lock().unwrap().contains(&key);
+            let now_in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(now_in_flight, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            let has_request = !matches!(endpoint.scheme, Scheme::Tcp | Scheme::Host) && !connect_only;
             EndpointProbe {
                 endpoint: key,
                 resolve: Stage::ok(2, "1 address"),
@@ -664,7 +780,13 @@ mod tests {
                 connect_successes: if up { 3 } else { 0 },
                 connect_millis: up.then_some(785),
                 connect_error: (!up).then(|| "timed out after 5000 ms".to_owned()),
-                operation: None,
+                operation: (up && has_request).then(|| {
+                    if rejecting {
+                        Stage::inconclusive(40, "rejected with gRPC status Unauthenticated")
+                    } else {
+                        Stage::ok(40, "answered")
+                    }
+                }),
             }
         }
     }
@@ -710,7 +832,10 @@ mod tests {
             prober.clone(),
             Arc::new(FakePrStateChecker::always(PrOpenState::Open)),
             config,
-            Arc::new(|| Endpoint::parse(HUB)),
+            Arc::new(|_| BazelRemoteEndpoints {
+                executor: Endpoint::parse(HUB),
+                cache: None,
+            }),
         );
         Fx {
             _dir: dir,
@@ -773,6 +898,76 @@ mod tests {
                         progression_grace_waived_at = strftime('%s','now') WHERE id = ?1",
                 [id],
             );
+        }
+
+        /// Start the progression agent the mint produced for `item`, the way
+        /// the runner does, and return its execution id.
+        fn start_progression(&self, mint: &crate::work::ProgressionMint, item: &str) -> String {
+            assert_eq!(mint.minted.len(), 1, "an agent is minted for {item}");
+            let run = mint.minted[0].1.id.clone();
+            self.sql("UPDATE work_executions SET status = 'running' WHERE id = ?1", [&run]);
+            self.db.capture_progression_neighbourhood(&run).unwrap();
+            self.db
+                .record_progression_episode(&run, "fp-1", "S7_worker_failed")
+                .unwrap();
+            run
+        }
+
+        /// Every repair verb and the blind restart are refused to `run`, for
+        /// a network failure the engine has not verified as passed.
+        fn assert_repair_and_blind_restart_refused(&self, run: &str, item: &str) {
+            for (kind, payload) in [
+                (
+                    boss_protocol::ProposalKind::Precursor,
+                    r#"{"name":"Restore remote execution connectivity","brief":"diagnose the endpoint"}"#,
+                ),
+                (
+                    boss_protocol::ProposalKind::Revise,
+                    r#"{"brief":"work around the outage"}"#,
+                ),
+                (boss_protocol::ProposalKind::Redispatch, "{}"),
+            ] {
+                let refusal = self
+                    .db
+                    .submit_progression_verb(
+                        crate::work::SubmitWorkerProposalInput {
+                            execution_id: run,
+                            work_item_id: item,
+                            kind,
+                            payload_json: payload,
+                            idempotency_key: kind.as_str(),
+                        },
+                        &FakePrStateChecker::always(PrOpenState::Open),
+                    )
+                    .unwrap()
+                    .expect_err("the verb is refused");
+                assert!(
+                    refusal.message.contains("network or infrastructure error"),
+                    "{kind}: {}",
+                    refusal.message
+                );
+                assert!(
+                    refusal.message.contains("could not verify"),
+                    "{kind}: {}",
+                    refusal.message
+                );
+            }
+        }
+
+        /// A revision of an open PR whose CI is green, with its worker failed
+        /// by `error`: stuck kind `S13_revision_chain`.
+        fn failed_revision(&self, name: &str, error: &str) -> String {
+            let parent = create_test_chore_manual(&self.db, &self.product, "Parent").id;
+            self.sql(
+                "UPDATE tasks SET status = 'in_review', ci_required_state = 'success' WHERE id = ?1",
+                [&parent],
+            );
+            let revision = self.failed(name, error);
+            self.sql(
+                "UPDATE tasks SET kind = 'revision', parent_task_id = ?2 WHERE id = ?1",
+                rusqlite::params![revision, parent],
+            );
+            revision
         }
 
         fn task(&self, id: &str) -> boss_protocol::Task {
@@ -1050,15 +1245,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failure_that_names_no_endpoint_is_retried_only_when_the_host_reaches_the_references() {
+    async fn a_failure_that_names_no_endpoint_is_never_retried_on_the_references_alone() {
         let fx = fx_with(NetworkGateConfig {
             references: references(),
             ..NetworkGateConfig::default()
         });
-        let item = fx.failed(
-            "Model API unreachable",
-            "API Error: Can't reach the API server (ENOTFOUND)",
-        );
+        // Nothing in this text names an endpoint, and no class implies one.
+        let item = fx.failed("Unnamed timeout", "operation failed: connection timed out");
         fx.prober.set_down(&REFERENCES);
 
         let (degraded, _) = fx.pass(NOW).await;
@@ -1073,9 +1266,130 @@ mod tests {
             record.evidence
         );
 
+        // The host reaches the references, which shows nothing about the
+        // service that failed: the item goes to an agent that is refused the
+        // guesses, and nothing is restarted.
         fx.prober.set_down(&[]);
-        let (healthy, _) = fx.pass(NOW + 3_600).await;
-        assert_eq!(healthy.retried, 1, "{healthy:?}");
+        let (healthy, mint) = fx.pass(NOW + 3_600).await;
+        assert_eq!((healthy.retried, healthy.held), (0, 0), "{healthy:?}");
+        assert!(healthy.cleared.contains(&item), "{healthy:?}");
+        assert_eq!(mint.minted.len(), 1);
+        assert_eq!(fx.live_work(&item), 0);
+        let record = fx.db.progression_network_record(&item).unwrap().unwrap();
+        assert_eq!(record.verdict, NetworkVerdict::Unverified);
+        assert!(
+            record.evidence.contains("shows nothing about the service that failed"),
+            "{}",
+            record.evidence
+        );
+    }
+
+    #[tokio::test]
+    async fn a_model_api_failure_that_names_no_host_is_checked_against_the_model_api() {
+        let fx = fx();
+        let item = fx.failed(
+            "Model API unreachable",
+            "API Error: Can't reach the API server (ENOTFOUND)",
+        );
+
+        let (gated, _) = fx.pass(NOW).await;
+
+        assert_eq!(fx.prober.probed("https://api.anthropic.com:443"), 1);
+        assert_eq!(gated.retried, 1, "{gated:?}");
+        let record = fx.db.progression_network_record(&item).unwrap().unwrap();
+        assert_eq!(record.endpoint, "https://api.anthropic.com:443");
+    }
+
+    #[tokio::test]
+    async fn a_bare_address_in_a_remote_execution_failure_is_asked_what_bazel_asks() {
+        let fx = fx();
+        let item = fx.failed(
+            "Named executor address",
+            "ERROR: Failed to query remote execution capabilities: connection timed out: rbe.example.com/203.0.113.7:8980",
+        );
+
+        let (gated, _) = fx.pass(NOW).await;
+
+        assert_eq!(
+            fx.prober.probed("grpc://rbe.example.com:8980"),
+            1,
+            "{:?}",
+            fx.prober.probes.lock().unwrap()
+        );
+        assert_eq!(fx.prober.probed("tcp://rbe.example.com:8980"), 0);
+        assert_eq!(gated.retried, 1, "{gated:?}");
+        assert!(fx.db.progression_network_record(&item).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_service_that_only_accepts_connections_is_not_shown_to_have_recovered() {
+        let fx = fx();
+        fx.prober.set_connect_only(&[HUB]);
+        let item = fx.failed("Accepts and never answers", ERROR);
+
+        let (gated, mint) = fx.pass(NOW).await;
+
+        assert_eq!((gated.retried, gated.held), (0, 0), "{gated:?}");
+        assert_eq!(mint.minted.len(), 1, "an agent takes it, refused the guesses");
+        assert_eq!(fx.live_work(&item), 0, "nothing was restarted");
+        let record = fx.db.progression_network_record(&item).unwrap().unwrap();
+        assert_eq!(record.verdict, NetworkVerdict::Unverified);
+        assert!(
+            record.evidence.contains("not that what failed would now succeed"),
+            "{}",
+            record.evidence
+        );
+    }
+
+    #[tokio::test]
+    async fn a_service_that_rejects_the_probe_is_not_shown_to_have_recovered() {
+        let fx = fx();
+        fx.prober.set_rejecting(&[HUB]);
+        let item = fx.failed("Credentials expired", ERROR);
+
+        let (gated, _) = fx.pass(NOW).await;
+
+        assert_eq!((gated.retried, gated.held), (0, 0), "{gated:?}");
+        assert_eq!(fx.live_work(&item), 0);
+        assert_eq!(
+            fx.db.progression_network_record(&item).unwrap().unwrap().verdict,
+            NetworkVerdict::Unverified
+        );
+    }
+
+    #[tokio::test]
+    async fn a_loopback_endpoint_in_the_failure_is_neither_probed_nor_an_outage() {
+        let fx = fx();
+        let item = fx.failed("Its own test server", "connect ECONNREFUSED 127.0.0.1:41234");
+
+        let (gated, mint) = fx.pass(NOW).await;
+
+        assert_eq!(fx.prober.calls(), 0, "nothing probed from the engine can answer for it");
+        assert!(gated.signals.is_empty(), "{:?}", gated.signals);
+        assert_eq!((gated.retried, gated.held), (0, 0), "{gated:?}");
+        assert_eq!(mint.minted.len(), 1);
+        let record = fx.db.progression_network_record(&item).unwrap().unwrap();
+        assert_eq!(record.verdict, NetworkVerdict::Unverified);
+        assert!(record.evidence.contains("127.0.0.1:41234"), "{}", record.evidence);
+    }
+
+    #[tokio::test]
+    async fn fresh_probes_in_one_pass_run_concurrently() {
+        let fx = fx_with(NetworkGateConfig {
+            references: references(),
+            ..NetworkGateConfig::default()
+        });
+        fx.prober.set_down(&[HUB]);
+        fx.failed("Needs the hub", ERROR);
+
+        let (gated, _) = fx.pass(NOW).await;
+
+        assert_eq!(fx.prober.calls(), 3, "{gated:?}");
+        assert_eq!(
+            fx.prober.max_in_flight(),
+            2,
+            "both references are probed together, not one after the other"
+        );
     }
 
     #[tokio::test]
@@ -1116,48 +1430,8 @@ mod tests {
         assert!(record.evidence.contains("spoke-1"), "{}", record.evidence);
         // It goes to an agent, which the engine refuses the guesses.
         assert_eq!(mint.minted.len(), 1);
-        let run = &mint.minted[0].1;
-        fx.sql("UPDATE work_executions SET status = 'running' WHERE id = ?1", [&run.id]);
-        fx.db.capture_progression_neighbourhood(&run.id).unwrap();
-        fx.db
-            .record_progression_episode(&run.id, "fp-1", "S7_worker_failed")
-            .unwrap();
-        for (kind, payload) in [
-            (
-                boss_protocol::ProposalKind::Precursor,
-                r#"{"name":"Restore remote execution connectivity","brief":"diagnose the endpoint"}"#,
-            ),
-            (
-                boss_protocol::ProposalKind::Revise,
-                r#"{"brief":"work around the outage"}"#,
-            ),
-            (boss_protocol::ProposalKind::Redispatch, "{}"),
-        ] {
-            let refusal = fx
-                .db
-                .submit_progression_verb(
-                    crate::work::SubmitWorkerProposalInput {
-                        execution_id: &run.id,
-                        work_item_id: &item,
-                        kind,
-                        payload_json: payload,
-                        idempotency_key: kind.as_str(),
-                    },
-                    &FakePrStateChecker::always(PrOpenState::Open),
-                )
-                .unwrap()
-                .expect_err("the verb is refused");
-            assert!(
-                refusal.message.contains("network or infrastructure error"),
-                "{kind}: {}",
-                refusal.message
-            );
-            assert!(
-                refusal.message.contains("could not probe"),
-                "{kind}: {}",
-                refusal.message
-            );
-        }
+        let run = fx.start_progression(&mint, &item);
+        fx.assert_repair_and_blind_restart_refused(&run, &item);
         let tasks: i64 = fx
             .db
             .connect()
@@ -1165,6 +1439,57 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
             .unwrap();
         assert_eq!(tasks, 1, "no repair chore was filed");
+    }
+
+    #[tokio::test]
+    async fn a_failed_revision_on_a_green_pr_is_verified_and_retried_like_any_other_work() {
+        let fx = fx();
+        let revision = fx.failed_revision("Revision on the network", ERROR);
+        let kind = fx
+            .db
+            .progression_network_candidates()
+            .unwrap()
+            .into_iter()
+            .find(|candidate| candidate.work_item_id == revision)
+            .map(|candidate| candidate.stuck_kind);
+        assert_eq!(kind.as_deref(), Some("S13_revision_chain"));
+
+        let (gated, mint) = fx.pass(NOW).await;
+
+        assert_eq!((gated.retried, gated.held), (1, 0), "{gated:?}");
+        assert!(mint.minted.is_empty(), "no agent is spent on a verified failure");
+        assert_eq!(fx.live_work(&revision), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_revision_on_a_green_pr_that_is_not_verified_is_refused_repair_work() {
+        let fx = fx();
+        fx.prober.set_connect_only(&[HUB]);
+        let revision = fx.failed_revision("Revision on the network", ERROR);
+
+        let (_, mint) = fx.pass(NOW).await;
+
+        let run = fx.start_progression(&mint, &revision);
+        fx.assert_repair_and_blind_restart_refused(&run, &revision);
+    }
+
+    #[tokio::test]
+    async fn the_verbs_stay_refused_while_the_agent_the_gate_cleared_is_still_running() {
+        let fx = fx();
+        fx.prober.set_connect_only(&[HUB]);
+        let item = fx.failed("Unverified at the hub", ERROR);
+        let (_, mint) = fx.pass(NOW).await;
+        let run = fx.start_progression(&mint, &item);
+        fx.assert_repair_and_blind_restart_refused(&run, &item);
+
+        // The next sweep passes while the agent works: its item is not a
+        // candidate now, and the record behind the refusals must survive that.
+        let (later, _) = fx.pass(NOW + 60).await;
+
+        assert!(!later.cleared.contains(&item), "{later:?}");
+        let record = fx.db.progression_network_record(&item).unwrap().unwrap();
+        assert!(record.active, "the record outlives the pass that cleared it");
+        fx.assert_repair_and_blind_restart_refused(&run, &item);
     }
 
     #[tokio::test]
@@ -1256,7 +1581,7 @@ mod tests {
             connect_successes: 3,
             connect_millis: Some(40),
             connect_error: None,
-            operation: None,
+            operation: Some(Stage::ok(40, "remote-execution capabilities query answered OK")),
         };
         fx.db
             .record_network_probe(

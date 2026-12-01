@@ -402,7 +402,10 @@ pub async fn run_one_pass(work_db: Arc<WorkDb>) -> ProgressionSweepOutcome {
 /// restricted to the candidates the gate cleared. A gate that cannot read the
 /// candidates ends the pass with nothing minted: an unexamined candidate must
 /// not reach an agent, and the next pass tries again.
-pub async fn run_gated_pass<P: Prober>(work_db: Arc<WorkDb>, gate: &NetworkGate<P>) -> ProgressionSweepOutcome {
+pub async fn run_gated_pass<P: Prober + 'static>(
+    work_db: Arc<WorkDb>,
+    gate: &NetworkGate<P>,
+) -> ProgressionSweepOutcome {
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let gated = match gate.run(&work_db, now).await {
         Ok(gated) => gated,
