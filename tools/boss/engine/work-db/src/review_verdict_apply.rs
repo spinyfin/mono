@@ -290,6 +290,27 @@ impl WorkDb {
             );
         }
 
+        // A stale-head verdict mints nothing, so a decision chore raised by an
+        // earlier pass that failed before its bookkeeping commit would be left
+        // parked for a head nobody owns (answering it would mint a revision
+        // from that review). Tombstone it, which also drops its decision rows.
+        if stale_head {
+            let decision_via = crate::review_scope_gate::created_via_for_decision(&batch.cycle_root_id, &proposal.id);
+            let mut conn = self.connect()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let stale_decision = tx
+                .query_row(
+                    "SELECT id FROM tasks WHERE created_via = ?1 AND deleted_at IS NULL LIMIT 1",
+                    params![decision_via],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            if let Some(decision) = stale_decision {
+                tombstone_orphaned_remediation_in_tx(&tx, &decision, &now_string())?;
+            }
+            tx.commit()?;
+        }
+
         // incident-002 both-parents deletion tripwire, same halt as the
         // legacy `finalize_pr_review_pass` path: a conflict-resolution PR
         // that removed a merged parent's surface is held at

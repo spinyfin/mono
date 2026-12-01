@@ -251,6 +251,12 @@ pub fn render_delta_rereviewer_initial_prompt(
          \n\
          {embedded_delta_diff_section}\
          {rubric}\n\
+         ## Scope gate\n\
+         \n\
+         {scope_gate_guidance}\n\
+         Prior-round findings that were held for a scope decision are not listed above; \
+         do not carry them forward or re-raise them.\n\
+         \n\
          ## `revision_warranted`\n\
          \n\
          Set to `true` when there is at least one finding at `critical`/`high` severity, \
@@ -285,6 +291,7 @@ pub fn render_delta_rereviewer_initial_prompt(
                \"title\": \"<short scannable title>\",\n\
                \"detail\": \"<concrete description + what to change>\",\n\
                \"sources\": [\"claude\"]\n\
+               // set `scope_expanding`: true and `scope_reason`: \"A+C\" only for A–D scope-expanding fixes\n\
              }}\n\
            ],\n\
            \"contradictions\": []\n\
@@ -294,7 +301,9 @@ pub fn render_delta_rereviewer_initial_prompt(
          `findings` may be empty when every prior finding is resolved and {clean_subject}. \
          `contradictions` is always `[]` here — there is no second reviewer to disagree \
          with. Give every finding a unique `id` (`C1`, `C2`, ...); `sources` on every \
-         finding must be exactly `[\"claude\"]`; omit `location` when it does not apply. \
+         finding must be exactly `[\"claude\"]`; omit `location` when it does not apply. Omit \
+         `scope_expanding` and `scope_reason` unless the finding is scope-expanding under A–D; \
+         when it is, both are required and `scope_reason` is unique letters A–D joined by `+`. \
          There are no separate leaf reports in a single-reviewer re-review, so omit \
          `rejected`.\n",
         title = title,
@@ -313,6 +322,7 @@ pub fn render_delta_rereviewer_initial_prompt(
         verify_step = verify_step,
         embedded_delta_diff_section = embedded_delta_diff_section,
         rubric = rubric,
+        scope_gate_guidance = crate::scope_gate_prompt::SCOPE_GATE_GUIDANCE,
         clean_subject = clean_subject,
         summary_placeholder = summary_placeholder,
         verdict_submission_block = verdict_submission_block,
@@ -766,6 +776,19 @@ mod tests {
             delta,
             "org/repo",
         )
+    }
+
+    #[test]
+    fn delta_prompt_carries_scope_gate_guidance_and_schema_fields() {
+        let prompt = render_with(
+            &DeltaRereviewContext::builder()
+                .prior_round(sample_prior_round())
+                .build(),
+        );
+        assert!(prompt.contains("**Scope gate.**"));
+        assert!(prompt.contains("scope_reason: \"A+C\""));
+        assert!(prompt.contains("still awaiting a decision"));
+        assert!(prompt.contains("held for a scope decision are not listed above"));
     }
 
     fn assert_no_delta_only_restrictions(prompt: &str) {

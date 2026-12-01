@@ -599,6 +599,10 @@ impl WorkDb {
             let findings = verdict
                 .findings
                 .into_iter()
+                // Scope-expanding findings are routed to a human decision (or
+                // already queued/dropped); carrying them into the delta brief
+                // would make the reviewer re-emit them as ordinary must-fix.
+                .filter(|finding| !finding.scope_expanding)
                 .map(|finding| {
                     boss_pr_review::PriorReviewFinding::builder()
                         .maybe_id(finding.id)

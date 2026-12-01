@@ -347,9 +347,9 @@ pub fn render_brief_packet_block(packet: &ReviewBriefPacket) -> String {
 
     if !packet.dropped_scope_findings.is_empty() {
         out.push_str(
-            "**Prior scope decisions** (do not re-raise findings marked out of scope or routed \
-             to separate work, including rephrasings; findings marked in scope are already queued \
-             for revision):\n",
+            "**Prior scope decisions** (do not re-raise findings marked out of scope, routed \
+             to separate work, or still awaiting a decision, including rephrasings; findings \
+             marked in scope are already queued for revision):\n",
         );
         for finding in &packet.dropped_scope_findings {
             let id = finding.id.as_deref().unwrap_or("?");

@@ -40,6 +40,7 @@ mod delta_render;
 mod parsing;
 mod post_merge_render;
 mod render;
+mod scope_gate_prompt;
 mod supervisor_render;
 mod supervisor_types;
 mod types;
