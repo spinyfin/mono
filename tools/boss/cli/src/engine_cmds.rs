@@ -821,7 +821,11 @@ pub(crate) async fn run_engine_conflicts_command(
             let response = client
                 .send_request(&FrontendRequest::GetConflictRules { run_id })
                 .await
-                .map_err(CliError::internal)?;
+                .map_err(|err| {
+                    CliError::engine_unavailable(format!(
+                        "boss engine conflicts rules lost the engine connection mid-request: {err}"
+                    ))
+                })?;
             match response {
                 FrontendEvent::ConflictRulesResult { rules } => print_entity(ctx, &rules, || {
                     println!(
@@ -841,7 +845,9 @@ pub(crate) async fn run_engine_conflicts_command(
                         println!("keep-both {}: {}", rule.name, rule.glob);
                     }
                 }),
-                FrontendEvent::ProposalRejected { error } => Err(CliError::application(error.message)),
+                FrontendEvent::ProposalRejected { error } => {
+                    Err(crate::propose::render_proposal_rejection(None, error))
+                }
                 FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
                     Err(CliError::application(message))
                 }

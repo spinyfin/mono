@@ -704,14 +704,10 @@ mod tests {
         assert_eq!(interdiff_files(Version(26), metadata), metadata);
     }
 
-    /// Reproduces the live incident (flunge, PR brianduff/flunge#906,
-    /// 2026-07-16): rung 1's `conflicted_files` come straight from `jj
-    /// resolve --list`, whose entries carry a trailing conflict-type
-    /// descriptor glued onto the path (e.g. `"MODULE.bazel.lock    2-sided
-    /// conflict"`). Left unstripped, rung 0's resolver lookup does a
-    /// `file_name()` match against the whole annotated string and never
-    /// matches, so the batch gets declined and escalated to an agent even
-    /// though a resolver for the bare filename exists.
+    /// `jj resolve --list` pads each path and appends a trailing conflict-type
+    /// descriptor (e.g. `"MODULE.bazel.lock    2-sided conflict"`). Callers
+    /// that match on the file name need the bare path, so the descriptor must
+    /// be stripped without truncating paths that contain spaces.
     #[test]
     fn strip_jj_conflict_descriptor_removes_trailing_annotation() {
         assert_eq!(

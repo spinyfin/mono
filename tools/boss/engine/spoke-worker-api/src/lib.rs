@@ -1104,6 +1104,12 @@ impl Gateway {
             }
             FrontendRequest::GetPrBody { .. } => self.read(&run, v1::WorkerMethod::PrBody, false, stamp).await,
             FrontendRequest::GetConflictRules { .. } => {
+                // Cached per run like RunContext/PrBody: conflict-recipes.toml is
+                // human-edited host config that rarely changes within a single
+                // worker run, and `self.read(..., true, ...)` bypasses the cache
+                // without falling back to it when the hub is unreachable.
+                // Run-scoped caching keeps repeated reads fast and resilient to
+                // transient hub disconnects.
                 self.read(&run, v1::WorkerMethod::ConflictRules, false, stamp).await
             }
             FrontendRequest::GetPrStatus { refresh, .. } => {

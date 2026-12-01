@@ -25,8 +25,8 @@
 //! bounds attempts across changing states.
 
 use boss_deterministic_resolvers::{
-    ConflictRecipesStore, ConflictRules, ConflictedFile, DeclinedFile, FailedFile, RegistryResolution, ResolvedFile,
-    ResolverRegistry,
+    ConflictRecipe, ConflictRecipesStore, ConflictRules, ConflictedFile, DeclinedFile, FailedFile, KeepBothRule,
+    RegistryResolution, ResolvedFile, ResolverRegistry,
 };
 use boss_protocol::{ConflictRecipeView, ConflictRulesView, FrontendEvent, KeepBothRuleView};
 
@@ -57,7 +57,7 @@ pub(crate) fn builtin_resolvers(base_revision: &str) -> ResolverRegistry {
 /// without a restart. A missing file is the normal case and yields no
 /// rules. A file that does not parse yields no rules either, and says so:
 /// half of a broken rule file is not applied.
-pub fn load_conflict_rules(work_db: &WorkDb) -> ConflictRules {
+pub(crate) fn load_conflict_rules(work_db: &WorkDb) -> ConflictRules {
     if work_db.is_in_memory() {
         return ConflictRules::default();
     }
@@ -66,22 +66,12 @@ pub fn load_conflict_rules(work_db: &WorkDb) -> ConflictRules {
     };
     let store = ConflictRecipesStore::new(ConflictRecipesStore::default_path(state_root));
     match store.load_rules() {
-        Ok(rules) => {
-            if !rules.is_empty() {
-                tracing::info!(
-                    path = %store.path().display(),
-                    recipes = rules.recipes.len(),
-                    keep_both_rules = rules.keep_both.len(),
-                    "conflict_ladder: loaded per-path conflict rules for rung 0",
-                );
-            }
-            rules
-        }
+        Ok(rules) => rules,
         Err(err) => {
             tracing::warn!(
                 path = %store.path().display(),
                 error = %format!("{err:#}"),
-                "conflict_ladder: conflict rules file is invalid; rung 0 runs with the built-in resolvers only",
+                "conflict_ladder: conflict rules file is invalid; ignoring all configured rules",
             );
             ConflictRules::default()
         }
@@ -92,27 +82,39 @@ pub fn load_conflict_rules(work_db: &WorkDb) -> ConflictRules {
 /// worker-facing `GetConflictRules` read. Workers get the same rules rung 0
 /// runs with, from the engine, never from the Boss state directory.
 pub fn conflict_rules_view(work_db: &WorkDb) -> ConflictRulesView {
-    let rules = load_conflict_rules(work_db);
+    let ConflictRules { recipes, keep_both } = load_conflict_rules(work_db);
     ConflictRulesView {
-        recipes: rules
-            .recipes
+        recipes: recipes
             .into_iter()
-            .map(|r| ConflictRecipeView {
-                name: r.name,
-                glob: r.glob,
-                resolve_command: r.resolve_command,
-                verify_command: r.verify_command,
-                workdir: r.workdir,
-            })
+            .map(
+                |ConflictRecipe {
+                     name,
+                     glob,
+                     resolve_command,
+                     verify_command,
+                     workdir,
+                 }| ConflictRecipeView {
+                    name,
+                    glob,
+                    resolve_command,
+                    verify_command,
+                    workdir,
+                },
+            )
             .collect(),
-        keep_both: rules
-            .keep_both
+        keep_both: keep_both
             .into_iter()
-            .map(|r| KeepBothRuleView {
-                name: r.name,
-                glob: r.glob,
-                format_command: r.format_command,
-            })
+            .map(
+                |KeepBothRule {
+                     name,
+                     glob,
+                     format_command,
+                 }| KeepBothRuleView {
+                    name,
+                    glob,
+                    format_command,
+                },
+            )
             .collect(),
     }
 }
@@ -370,6 +372,13 @@ pub(crate) async fn try_mechanical_rungs(
     attempt: &ConflictResolution,
 ) -> LadderOutcome {
     let rules = load_conflict_rules(work_db);
+    if !rules.is_empty() {
+        tracing::info!(
+            recipes = rules.recipes.len(),
+            keep_both_rules = rules.keep_both.len(),
+            "conflict_ladder: loaded per-path conflict rules for rung 0",
+        );
+    }
     let resolvers = |base_revision: &str| configured_resolvers(&rules, base_revision);
     try_mechanical_rungs_with(work_db, publisher, cube_client, candidate, attempt, &resolvers).await
 }
