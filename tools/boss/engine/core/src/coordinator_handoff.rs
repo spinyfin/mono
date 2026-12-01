@@ -102,12 +102,20 @@ impl CoordinatorStartReason {
             Self::RecreateWithoutHandoff(CoordinatorRecreateReason::OperatorReset) => {
                 "the operator reset the coordinator without waiting for a fresh handoff"
             }
+            Self::RecreateWithoutHandoff(CoordinatorRecreateReason::ContextSizeRotation) => {
+                "the engine rotated the previous coordinator because its context size passed the rotation threshold, \
+                 without receiving a fresh handoff"
+            }
             Self::Recreate(CoordinatorRecreateReason::ModelMismatch) => {
                 "the operator confirmed replacing the previous coordinator to change its model"
             }
             Self::Recreate(CoordinatorRecreateReason::OperatorReset) => {
                 "the operator explicitly reset the coordinator (typically to pick up a Claude Code update or \
                  clear context)"
+            }
+            Self::Recreate(CoordinatorRecreateReason::ContextSizeRotation) => {
+                "the engine rotated the previous coordinator session because its context size passed the rotation \
+                 threshold"
             }
         }
     }
@@ -120,11 +128,15 @@ impl CoordinatorStartReason {
             Self::RecreateWithoutHandoff(CoordinatorRecreateReason::OperatorReset) => {
                 "recreate_operator_reset_without_handoff"
             }
+            Self::RecreateWithoutHandoff(CoordinatorRecreateReason::ContextSizeRotation) => {
+                "recreate_context_size_rotation_without_handoff"
+            }
             Self::FirstCreation => "first_creation",
             Self::SessionMissing => "session_missing",
             Self::PaneDead => "pane_dead",
             Self::Recreate(CoordinatorRecreateReason::ModelMismatch) => "recreate_model_mismatch",
             Self::Recreate(CoordinatorRecreateReason::OperatorReset) => "recreate_operator_reset",
+            Self::Recreate(CoordinatorRecreateReason::ContextSizeRotation) => "recreate_context_size_rotation",
         }
     }
 
@@ -135,12 +147,16 @@ impl CoordinatorStartReason {
             "pane_dead" => Some(Self::PaneDead),
             "recreate_model_mismatch" => Some(Self::Recreate(CoordinatorRecreateReason::ModelMismatch)),
             "recreate_operator_reset" => Some(Self::Recreate(CoordinatorRecreateReason::OperatorReset)),
+            "recreate_context_size_rotation" => Some(Self::Recreate(CoordinatorRecreateReason::ContextSizeRotation)),
             "recreate_model_mismatch_without_handoff" => {
                 Some(Self::RecreateWithoutHandoff(CoordinatorRecreateReason::ModelMismatch))
             }
             "recreate_operator_reset_without_handoff" => {
                 Some(Self::RecreateWithoutHandoff(CoordinatorRecreateReason::OperatorReset))
             }
+            "recreate_context_size_rotation_without_handoff" => Some(Self::RecreateWithoutHandoff(
+                CoordinatorRecreateReason::ContextSizeRotation,
+            )),
             _ => None,
         }
     }
@@ -282,7 +298,14 @@ pub(crate) fn compose_start_brief(inputs: StartBriefInputs<'_>) -> String {
             let written = when(handoff.written_at, now);
             let by_previous =
                 previous.is_some_and(|p| !p.spawn_token.is_empty() && p.spawn_token == handoff.writer_spawn_token);
-            if matches!(reason, CoordinatorStartReason::RecreateWithoutHandoff(_)) {
+            if matches!(
+                reason,
+                CoordinatorStartReason::RecreateWithoutHandoff(CoordinatorRecreateReason::ContextSizeRotation)
+            ) {
+                out.push_str(&format!(
+                    "HANDOFF STALE: the engine rotated the session for context size without receiving a fresh handoff. The saved handoff was written {written}; confirm what changed with the operator before relying on it.\n"
+                ));
+            } else if matches!(reason, CoordinatorStartReason::RecreateWithoutHandoff(_)) {
                 out.push_str(&format!(
                     "HANDOFF STALE: the operator reset without waiting for a fresh handoff. The saved handoff was written {written}; confirm what changed with the operator before relying on it.\n"
                 ));
@@ -652,7 +675,9 @@ mod tests {
             CoordinatorStartReason::SessionMissing,
             CoordinatorStartReason::PaneDead,
             CoordinatorStartReason::Recreate(CoordinatorRecreateReason::OperatorReset),
+            CoordinatorStartReason::Recreate(CoordinatorRecreateReason::ContextSizeRotation),
             CoordinatorStartReason::RecreateWithoutHandoff(CoordinatorRecreateReason::ModelMismatch),
+            CoordinatorStartReason::RecreateWithoutHandoff(CoordinatorRecreateReason::ContextSizeRotation),
         ] {
             assert_eq!(
                 CoordinatorStartReason::from_audit_label(reason.audit_label()),
@@ -660,6 +685,34 @@ mod tests {
             );
         }
         assert_eq!(CoordinatorStartReason::from_audit_label("not-a-reason"), None);
+    }
+
+    #[test]
+    fn brief_describes_context_size_rotation_with_and_without_handoff() {
+        let state = present(NOW - 30, "token-a");
+        let prev = previous("token-a", Some(NOW - 3600));
+        let with_handoff = brief(
+            &state,
+            Some(&prev),
+            CoordinatorStartReason::Recreate(CoordinatorRecreateReason::ContextSizeRotation),
+        );
+        assert!(
+            with_handoff.contains("context size passed the rotation threshold"),
+            "{with_handoff}"
+        );
+        assert!(with_handoff.contains("HANDOFF PRESENT:"), "{with_handoff}");
+
+        let without_handoff = brief(
+            &state,
+            Some(&prev),
+            CoordinatorStartReason::RecreateWithoutHandoff(CoordinatorRecreateReason::ContextSizeRotation),
+        );
+        assert!(
+            without_handoff.contains(
+                "HANDOFF STALE: the engine rotated the session for context size without receiving a fresh handoff"
+            ),
+            "{without_handoff}"
+        );
     }
 
     #[test]

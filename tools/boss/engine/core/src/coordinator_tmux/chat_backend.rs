@@ -146,7 +146,7 @@ impl ChatReplacementCause {
         observed: String,
         auth_state: CoordinatorChatAuthState,
     ) -> Self {
-        if trigger == "operator_confirmation" {
+        if matches!(trigger, "operator_confirmation" | "context_size_rotation") {
             return Self::OperatorConfirmed;
         }
         match failed_check {

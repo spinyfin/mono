@@ -8,11 +8,39 @@ use boss_engine_runtime::coordinator_tmux::ClaudeVersionProbe;
 
 const COORDINATOR_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
-/// Canonical coordinator-lane experiment arm set in force now. Passed into
-/// [`boss_engine_runtime::coordinator_tmux::CoordinatorSpawn`] so a new
-/// session records launch-time evidence rather than sampling live flags later.
-pub(super) fn coordinator_experiment_arms(feature_flags: &boss_feature_flags::FeatureFlagsStore) -> String {
-    feature_flags.resolve_coordinator_experiment_arms().encode()
+/// Launch-time coordinator-lane experiment resolution. Resolved once per
+/// spawn so the durable `experiment_arms` record and the `--autocompact`
+/// launch flag always agree.
+pub(super) struct CoordinatorLaunchExperiments {
+    pub(super) experiment_arms: String,
+    pub(super) auto_compact_window: Option<&'static str>,
+}
+
+pub(super) fn coordinator_launch_experiments(
+    feature_flags: &boss_feature_flags::FeatureFlagsStore,
+) -> CoordinatorLaunchExperiments {
+    let arms = feature_flags.resolve_coordinator_experiment_arms();
+    let auto_compact_window = arms
+        .is_treated(boss_feature_flags::COORDINATOR_AUTOCOMPACT_EXPERIMENT)
+        .then_some(boss_engine_runtime::coordinator_tmux::inbox::COORDINATOR_AUTO_COMPACT_WINDOW);
+    CoordinatorLaunchExperiments {
+        experiment_arms: arms.encode(),
+        auto_compact_window,
+    }
+}
+
+fn coordinator_session_enrolled_in_size_rotation(record: &boss_work_db::CoordinatorTmuxRecord) -> bool {
+    record
+        .experiment_arms
+        .as_deref()
+        .and_then(|raw| boss_feature_flags::ExperimentArmSet::decode(raw).ok())
+        .is_some_and(|arms| arms.is_treated(boss_feature_flags::COORDINATOR_SIZE_ROTATION_EXPERIMENT))
+}
+
+fn coordinator_size_rotation_flag_active(feature_flags: &boss_feature_flags::FeatureFlagsStore) -> bool {
+    feature_flags
+        .resolve_coordinator_experiment_arms()
+        .is_treated(boss_feature_flags::COORDINATOR_SIZE_ROTATION_EXPERIMENT)
 }
 
 pub(super) async fn handle_register_app_session(ctx: Dispatch, req: FrontendRequest) {
@@ -201,7 +229,7 @@ pub(super) async fn attach_coordinator_to_registered_app(server_state: Arc<Serve
         let active_tmux = boss_engine_runtime::coordinator_tmux::resolve_active_handle(&tmux, legacy_tmux.as_ref())
             .await
             .clone();
-        let experiment_arms = coordinator_experiment_arms(&server_state.feature_flags);
+        let launch_experiments = coordinator_launch_experiments(&server_state.feature_flags);
         let outcome = match boss_engine_runtime::coordinator_tmux::ensure_for_attach_with_chat(
             &boss_engine_runtime::coordinator_tmux::CoordinatorSpawn::builder()
                 .work_db(server_state.work_db.as_ref())
@@ -212,7 +240,8 @@ pub(super) async fn attach_coordinator_to_registered_app(server_state: Arc<Serve
                 .version_probe(&boss_engine_runtime::coordinator_tmux::RealClaudeVersionProbe)
                 .design_docs(&server_state.design_docs)
                 .maybe_engine_socket_path(server_state.coordinator_engine_socket())
-                .experiment_arms(experiment_arms.as_str())
+                .experiment_arms(launch_experiments.experiment_arms.as_str())
+                .maybe_auto_compact_window(launch_experiments.auto_compact_window)
                 .backend(desired_backend)
                 .chat(&chat_ctx)
                 .build(),
@@ -817,6 +846,7 @@ impl CoordinatorReset {
                     .force(force_without_handoff)
                     .timeout(server_state.coordinator_handoff_timeout)
                     .delivery(&delivery)
+                    .reason(reason)
                     .build(),
             )
             .await
@@ -871,7 +901,7 @@ impl CoordinatorReset {
             server_state.sync_coordinator_usage_best_effort(None).await;
             let active_tmux =
                 boss_engine_runtime::coordinator_tmux::resolve_active_handle(&tmux, legacy_tmux.as_ref()).await;
-            let experiment_arms = coordinator_experiment_arms(&server_state.feature_flags);
+            let launch_experiments = coordinator_launch_experiments(&server_state.feature_flags);
             let desired_backend = server_state.coordinator_desired_backend();
             let chat_ctx = server_state.coordinator_chat_launch_context(&_guard);
             let result = boss_engine_runtime::coordinator_tmux::recreate_after_confirmation_with_chat(
@@ -884,7 +914,8 @@ impl CoordinatorReset {
                     .version_probe(&boss_engine_runtime::coordinator_tmux::RealClaudeVersionProbe)
                     .design_docs(&server_state.design_docs)
                     .maybe_engine_socket_path(server_state.coordinator_engine_socket())
-                    .experiment_arms(experiment_arms.as_str())
+                    .experiment_arms(launch_experiments.experiment_arms.as_str())
+                    .maybe_auto_compact_window(launch_experiments.auto_compact_window)
                     .backend(desired_backend)
                     .chat(&chat_ctx)
                     .build(),
@@ -931,6 +962,298 @@ impl CoordinatorReset {
                     },
                 )
             }
+        }
+    }
+}
+
+/// Evaluate whether the live coordinator session should rotate automatically
+/// because its observed main-session context passed the
+/// `coordinator_size_rotation` threshold, and if so spawn the detached
+/// handoff-and-recreate task.
+pub(super) fn maybe_rotate_coordinator_for_context_size(
+    server_state: Arc<ServerState>,
+    tmux: boss_tmux::Tmux,
+    record: &boss_work_db::CoordinatorTmuxRecord,
+) -> Option<tokio::task::JoinHandle<()>> {
+    maybe_rotate_coordinator_for_context_size_at(
+        server_state,
+        tmux,
+        record,
+        boss_engine_utils::epoch_time::now_epoch_secs(),
+    )
+}
+
+pub(super) fn maybe_rotate_coordinator_for_context_size_at(
+    server_state: Arc<ServerState>,
+    tmux: boss_tmux::Tmux,
+    record: &boss_work_db::CoordinatorTmuxRecord,
+    now_epoch_s: i64,
+) -> Option<tokio::task::JoinHandle<()>> {
+    use boss_engine_runtime::coordinator_tmux::size_rotation::{SizeRotationDecision, SizeRotationInput};
+
+    let observed_context_tokens = server_state
+        .coordinator_usage_recorder
+        .observed_context_tokens_for(&record.spawn_token);
+    let decision = server_state
+        .coordinator_size_rotation_gate
+        .lock()
+        .expect("coordinator size rotation gate mutex poisoned")
+        .evaluate(SizeRotationInput {
+            backend: record.backend,
+            live_spawn_token: &record.spawn_token,
+            session_enrolled: coordinator_session_enrolled_in_size_rotation(record),
+            flag_active: coordinator_size_rotation_flag_active(&server_state.feature_flags),
+            observed_context_tokens,
+            now_epoch_s,
+        });
+    let SizeRotationDecision::Rotate {
+        observed_context_tokens,
+        threshold_tokens,
+    } = decision
+    else {
+        return None;
+    };
+    let working_directory = match server_state.coordinator_session_directory() {
+        Ok(path) => path,
+        Err(error) => {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "coordinator size rotation skipped: session directory unavailable"
+            );
+            return None;
+        }
+    };
+    if server_state
+        .coordinator_reset_in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return None;
+    }
+    let expected_spawn_token = record.spawn_token.clone();
+    tracing::info!(
+        spawn_token = %expected_spawn_token,
+        observed_context_tokens,
+        threshold_tokens,
+        "coordinator context passed size-rotation threshold; starting handoff rotation"
+    );
+    boss_engine_runtime::audit::record_event(
+        "coordinator_size_rotation_started",
+        &serde_json::json!({
+            "ts_epoch_ms": boss_engine_utils::epoch_time::now_epoch_ms(),
+            "spawn_token": expected_spawn_token,
+            "observed_context_tokens": observed_context_tokens,
+            "threshold_tokens": threshold_tokens,
+        }),
+    );
+    Some(boss_task_scope::spawn(async move {
+        let _in_flight = ResetInFlight(server_state.coordinator_reset_in_flight.clone());
+        rotate_coordinator_for_context_size(
+            server_state,
+            tmux,
+            working_directory,
+            expected_spawn_token,
+            observed_context_tokens,
+            threshold_tokens,
+            now_epoch_s,
+        )
+        .await;
+    }))
+}
+
+async fn rotate_coordinator_for_context_size(
+    server_state: Arc<ServerState>,
+    tmux: boss_tmux::Tmux,
+    working_directory: std::path::PathBuf,
+    expected_spawn_token: String,
+    observed_context_tokens: i64,
+    threshold_tokens: i64,
+    started_at_epoch_s: i64,
+) {
+    let reason = boss_protocol::CoordinatorRecreateReason::ContextSizeRotation;
+    let legacy_tmux =
+        boss_tmux::Tmux::for_legacy_label_server_with_runner(tmux.program().to_path_buf(), tmux.runner()).ok();
+    let replacement = {
+        let active_tmux =
+            boss_engine_runtime::coordinator_tmux::resolve_active_handle(&tmux, legacy_tmux.as_ref()).await;
+        let fresh_handoff = match boss_engine_runtime::coordinator_tmux::reset_handoff::request_and_wait(
+            boss_engine_runtime::coordinator_tmux::reset_handoff::HandoffRequest::builder()
+                .work_db(server_state.work_db.as_ref())
+                .tmux(active_tmux)
+                .lifecycle_lock(&server_state.coordinator_tmux_lock)
+                .written(&server_state.coordinator_handoff_written)
+                .expected_token(&expected_spawn_token)
+                .force(false)
+                .timeout(server_state.coordinator_handoff_timeout)
+                .delivery(server_state.coordinator_handoff_delivery.as_ref())
+                .reason(reason)
+                .build(),
+        )
+        .await
+        {
+            Ok(fresh) => fresh,
+            Err(error) => {
+                let error_text = format!("{error:#}");
+                tracing::warn!(
+                    spawn_token = %expected_spawn_token,
+                    observed_context_tokens,
+                    threshold_tokens,
+                    error = %error_text,
+                    "coordinator size rotation deferred: handoff delivery failed"
+                );
+                server_state
+                    .coordinator_size_rotation_gate
+                    .lock()
+                    .expect("coordinator size rotation gate mutex poisoned")
+                    .record_failure(started_at_epoch_s);
+                boss_engine_runtime::audit::record_event(
+                    "coordinator_size_rotation_failed",
+                    &serde_json::json!({
+                        "ts_epoch_ms": boss_engine_utils::epoch_time::now_epoch_ms(),
+                        "spawn_token": expected_spawn_token,
+                        "observed_context_tokens": observed_context_tokens,
+                        "threshold_tokens": threshold_tokens,
+                        "phase": "handoff_delivery",
+                        "error": error_text,
+                    }),
+                );
+                return;
+            }
+        };
+        let _guard = match boss_engine_runtime::coordinator_tmux::reset_handoff::acquire_lifecycle_lock(
+            &server_state.coordinator_tmux_lock,
+            &expected_spawn_token,
+            "recreation",
+        )
+        .await
+        {
+            Ok(guard) => guard,
+            Err(error) => {
+                let error_text = format!("{error:#}");
+                tracing::warn!(
+                    spawn_token = %expected_spawn_token,
+                    error = %error_text,
+                    "coordinator size rotation deferred: recreation lock busy"
+                );
+                server_state
+                    .coordinator_size_rotation_gate
+                    .lock()
+                    .expect("coordinator size rotation gate mutex poisoned")
+                    .record_failure(started_at_epoch_s);
+                boss_engine_runtime::audit::record_event(
+                    "coordinator_size_rotation_failed",
+                    &serde_json::json!({
+                        "ts_epoch_ms": boss_engine_utils::epoch_time::now_epoch_ms(),
+                        "spawn_token": expected_spawn_token,
+                        "observed_context_tokens": observed_context_tokens,
+                        "threshold_tokens": threshold_tokens,
+                        "phase": "recreation_lock",
+                        "error": error_text,
+                    }),
+                );
+                return;
+            }
+        };
+        if !coordinator_size_rotation_flag_active(&server_state.feature_flags) {
+            tracing::info!(
+                spawn_token = %expected_spawn_token,
+                "coordinator size rotation aborted: kill switch turned off before recreation"
+            );
+            boss_engine_runtime::audit::record_event(
+                "coordinator_size_rotation_aborted",
+                &serde_json::json!({
+                    "ts_epoch_ms": boss_engine_utils::epoch_time::now_epoch_ms(),
+                    "spawn_token": expected_spawn_token,
+                    "reason": "flag_disabled",
+                }),
+            );
+            return;
+        }
+        server_state.sync_coordinator_usage_best_effort(None).await;
+        let active_tmux =
+            boss_engine_runtime::coordinator_tmux::resolve_active_handle(&tmux, legacy_tmux.as_ref()).await;
+        let launch_experiments = coordinator_launch_experiments(&server_state.feature_flags);
+        let desired_backend = server_state.coordinator_desired_backend();
+        let chat_ctx = server_state.coordinator_chat_launch_context(&_guard);
+        let result = boss_engine_runtime::coordinator_tmux::recreate_after_confirmation_with_chat(
+            &boss_engine_runtime::coordinator_tmux::CoordinatorSpawn::builder()
+                .work_db(server_state.work_db.as_ref())
+                .tmux(active_tmux)
+                .create_tmux(&tmux)
+                .model(&server_state.coordinator_model)
+                .working_directory(&working_directory)
+                .version_probe(&boss_engine_runtime::coordinator_tmux::RealClaudeVersionProbe)
+                .design_docs(&server_state.design_docs)
+                .maybe_engine_socket_path(server_state.coordinator_engine_socket())
+                .experiment_arms(launch_experiments.experiment_arms.as_str())
+                .maybe_auto_compact_window(launch_experiments.auto_compact_window)
+                .backend(desired_backend)
+                .chat(&chat_ctx)
+                .build(),
+            &expected_spawn_token,
+            reason,
+            !fresh_handoff,
+        )
+        .await;
+        if let Ok(outcome) = &result {
+            match outcome.chat_service.clone() {
+                Some(service) => server_state.install_coordinator_chat_service(service, &_guard).await,
+                None => server_state.clear_coordinator_chat_service().await,
+            }
+        }
+        (result, fresh_handoff)
+    };
+    match replacement {
+        (Ok(outcome), fresh_handoff) => {
+            server_state
+                .coordinator_size_rotation_gate
+                .lock()
+                .expect("coordinator size rotation gate mutex poisoned")
+                .record_rotated(started_at_epoch_s);
+            tracing::info!(
+                old_spawn_token = %expected_spawn_token,
+                new_spawn_token = %outcome.record.spawn_token,
+                observed_context_tokens,
+                threshold_tokens,
+                fresh_handoff,
+                "coordinator size rotation completed"
+            );
+            boss_engine_runtime::audit::record_event(
+                "coordinator_size_rotation_completed",
+                &serde_json::json!({
+                    "ts_epoch_ms": boss_engine_utils::epoch_time::now_epoch_ms(),
+                    "old_spawn_token": expected_spawn_token,
+                    "new_spawn_token": outcome.record.spawn_token,
+                    "observed_context_tokens": observed_context_tokens,
+                    "threshold_tokens": threshold_tokens,
+                    "fresh_handoff": fresh_handoff,
+                }),
+            );
+            request_coordinator_attachment(server_state, &tmux, outcome.record).await;
+        }
+        (Err(error), _) => {
+            let error_text = format!("{error:#}");
+            tracing::warn!(
+                spawn_token = %expected_spawn_token,
+                error = %error_text,
+                "coordinator size rotation failed during recreation"
+            );
+            server_state
+                .coordinator_size_rotation_gate
+                .lock()
+                .expect("coordinator size rotation gate mutex poisoned")
+                .record_failure(started_at_epoch_s);
+            boss_engine_runtime::audit::record_event(
+                "coordinator_size_rotation_failed",
+                &serde_json::json!({
+                    "ts_epoch_ms": boss_engine_utils::epoch_time::now_epoch_ms(),
+                    "spawn_token": expected_spawn_token,
+                    "observed_context_tokens": observed_context_tokens,
+                    "threshold_tokens": threshold_tokens,
+                    "phase": "recreation",
+                    "error": error_text,
+                }),
+            );
         }
     }
 }

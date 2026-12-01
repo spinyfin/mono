@@ -142,6 +142,16 @@ pub const TERSE_WORKER_OUTPUT_EXPERIMENT: &str = "terse_worker_output";
 /// Splits [`TERSE_WORKER_OUTPUT_EXPERIMENT`] between half of families and all.
 pub const TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG: &str = "terse_worker_output_ab_split";
 
+/// Key of the coordinator auto-compact experiment (R8 step 1): launch the
+/// coordinator with a 150k auto-compact window. All-or-nothing in lane
+/// [`ExperimentLane::CoordinatorContext`].
+pub const COORDINATOR_AUTOCOMPACT_EXPERIMENT: &str = "coordinator_autocompact";
+
+/// Key of the coordinator size-rotation experiment (R8 step 2): rotate the
+/// coordinator through its handoff when observed context passes 150k.
+/// All-or-nothing in lane [`ExperimentLane::CoordinatorContext`].
+pub const COORDINATOR_SIZE_ROTATION_EXPERIMENT: &str = "coordinator_size_rotation";
+
 /// A surface on which at most one experiment may be assigned at a time.
 ///
 /// Two experiments that rewrite the same instructions, or reshape the same
@@ -381,6 +391,26 @@ central_experiments! {
         splits: true,
         focus: ExperimentFocus {
             primary_stage: "filed_work",
+            applicable_drivers: ApplicableDrivers::All,
+        },
+    }),
+    (140, ExperimentSpec {
+        key: COORDINATOR_AUTOCOMPACT_EXPERIMENT,
+        lane: Some(ExperimentLane::CoordinatorContext),
+        requires: &[],
+        splits: false,
+        focus: ExperimentFocus {
+            primary_stage: "coordinator_session",
+            applicable_drivers: ApplicableDrivers::All,
+        },
+    }),
+    (150, ExperimentSpec {
+        key: COORDINATOR_SIZE_ROTATION_EXPERIMENT,
+        lane: Some(ExperimentLane::CoordinatorContext),
+        requires: &[],
+        splits: false,
+        focus: ExperimentFocus {
+            primary_stage: "coordinator_session",
             applicable_drivers: ApplicableDrivers::All,
         },
     }),
@@ -1830,7 +1860,7 @@ mod tests {
         let (_tmp, store) = store();
         assert!(
             store.resolve_coordinator_experiment_arms().is_empty(),
-            "no coordinator-lane experiment is registered yet"
+            "coordinator-lane experiments ship inert"
         );
         store.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
         store.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
@@ -1839,6 +1869,46 @@ mod tests {
             "laneless experiments do not appear on the coordinator arm set"
         );
         assert_eq!(store.resolve_coordinator_experiment_arms().encode(), "{}");
+
+        store.set(COORDINATOR_SIZE_ROTATION_EXPERIMENT, true).unwrap();
+        assert_eq!(
+            store.experiment_state(COORDINATOR_SIZE_ROTATION_EXPERIMENT),
+            ExperimentState::All
+        );
+        assert_eq!(
+            store.resolve_coordinator_experiment_arms().encode(),
+            r#"{"coordinator_size_rotation":"treatment"}"#
+        );
+
+        // Enabling coordinator_autocompact wins the coordinator_context lane and
+        // holds coordinator_size_rotation.
+        store.set(COORDINATOR_AUTOCOMPACT_EXPERIMENT, true).unwrap();
+        assert_eq!(
+            store.experiment_state(COORDINATOR_AUTOCOMPACT_EXPERIMENT),
+            ExperimentState::All
+        );
+        assert_eq!(
+            store.experiment_state(COORDINATOR_SIZE_ROTATION_EXPERIMENT),
+            ExperimentState::Held {
+                holder: COORDINATOR_AUTOCOMPACT_EXPERIMENT,
+            }
+        );
+        assert_eq!(
+            store.resolve_coordinator_experiment_arms().encode(),
+            r#"{"coordinator_autocompact":"treatment"}"#
+        );
+
+        // Master switch stops both at once.
+        store.set(TOKEN_EXPERIMENTS_FLAG, false).unwrap();
+        assert_eq!(
+            store.experiment_state(COORDINATOR_AUTOCOMPACT_EXPERIMENT),
+            ExperimentState::Off
+        );
+        assert_eq!(
+            store.experiment_state(COORDINATOR_SIZE_ROTATION_EXPERIMENT),
+            ExperimentState::Off
+        );
+        assert!(store.resolve_coordinator_experiment_arms().is_empty());
     }
 
     #[test]
@@ -2118,6 +2188,8 @@ mod tests {
             (MIN_REVIEW_CHANGED_LINES_EXPERIMENT, ApplicableDrivers::All),
             (BLOCKING_WAITS_EXPERIMENT, ApplicableDrivers::Only(&["claude", "codex"])),
             (TERSE_WORKER_OUTPUT_EXPERIMENT, ApplicableDrivers::All),
+            (COORDINATOR_AUTOCOMPACT_EXPERIMENT, ApplicableDrivers::All),
+            (COORDINATOR_SIZE_ROTATION_EXPERIMENT, ApplicableDrivers::All),
         ];
         assert_eq!(EXPERIMENTS.len(), expected.len());
         for (key, drivers) in expected {
