@@ -25,6 +25,7 @@ pub mod discovery;
 pub mod git_store_guard;
 pub mod hook_settings;
 pub mod initial_prompt;
+mod investigation_routing;
 pub mod path_guard;
 pub mod scoped_home;
 pub mod transcript_store;
@@ -566,6 +567,9 @@ pub struct ModelMenu {
     /// driver is eligible for that tier. Kept in the driver menu so model
     /// vocabulary remains owned by the driver that accepts it.
     pub design_investigation_model: Option<fn() -> &'static str>,
+    /// Optional per-effort step-down for the `investigation_routing` experiment.
+    /// `None` for drivers that do not participate in the treatment.
+    pub investigation_routing: Option<fn(Option<EffortLevel>) -> InvestigationRouting>,
     /// Optional per-level worker-prompt addendum to prepend to the initial-prompt body.
     /// `None` for levels where no addendum is appropriate.
     pub prompt_addendum_for_level: fn(EffortLevel) -> Option<&'static str>,
@@ -2780,6 +2784,7 @@ pub use bounded_command::abandon_in_flight_commands;
 pub use claude::ClaudeDriver;
 pub use codex::CodexDriver;
 pub use grok::GrokDriver;
+pub use investigation_routing::InvestigationRouting;
 pub use registry::{DriverRegistry, UnknownDriverSlug};
 
 pub mod test_support;
