@@ -325,7 +325,7 @@ fn linux_identity_recognizes_exit_before_zombie_state() {
 }
 
 #[test]
-fn staged_scope_discovers_original_bazel_identity_without_owning_reused_checkout() {
+fn staged_scope_discovers_original_bazel_identity_without_owning_cwd_at_original_path() {
     let mut server = fake_process(60, 1, "java", Some("/elsewhere"));
     server.argv = vec![
         "bazel(original)".into(),

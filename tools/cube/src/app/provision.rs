@@ -19,7 +19,7 @@ use crate::app::errors::{CubeError, Result};
 use crate::app::jj::{
     is_retryable_backend_lock_error, jj_update_stale_recovery_kind, network_cmd_timeout, workspace_path_exists,
 };
-use crate::app::process_guard::{SweepPhase, ensure_no_live_processes, sweep_is_noteworthy, sweep_json};
+use crate::app::process_guard::{audit_sweep, ensure_no_live_processes};
 use crate::app::reclaim::assert_mint_headroom;
 use crate::app::util::current_epoch_s;
 
@@ -275,17 +275,7 @@ pub(super) fn gc_broken_empty_workspace(
         let verification = ensure_no_live_processes(table, workspace_id, workspace_path);
         let removal_allowed = verification.is_ok();
         let sweep = verification.unwrap_or_else(|refusal| refusal.report);
-        if sweep_is_noteworthy(&sweep, SweepPhase::Remove) {
-            audit!(
-                database_path,
-                "workspace.processes_reaped",
-                repo = repo,
-                workspace_id = workspace_id,
-                phase = "remove",
-                refused = !removal_allowed,
-                processes = sweep_json(&sweep),
-            );
-        }
+        audit_sweep(database_path, repo, workspace_id, "remove", &sweep);
         if !removal_allowed {
             let detail = sweep.verification_error().unwrap_or_else(|| sweep.survivor_summary());
             eprintln!(

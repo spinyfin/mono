@@ -36,7 +36,7 @@ use crate::app::lease_reclaim::{
     report_provisioning,
 };
 use crate::app::process_guard::{
-    ProcessSnapshot, SweepPhase, ensure_no_live_processes_or, inspect_workspace_processes, is_occupied,
+    ProcessSnapshot, SweepPhase, audit_sweep, ensure_no_live_processes_or, inspect_workspace_processes, is_occupied,
     sweep_is_noteworthy, sweep_json, sweep_workspace_processes,
 };
 use crate::app::provision::{
@@ -306,17 +306,21 @@ pub(super) fn run_workspace_with_process_table(
             // have a live holder. Never signal it or reset its working copy.
             let free = store.list_workspaces_filtered(&WorkspaceListFilter {
                 repo: Some(&repo),
+                // A row reserved for retention or repo cleanup is being worked
+                // on by another cube process; its jj/sh subprocesses must not
+                // be mistaken for a live holder, and this lease cannot select it.
+                exclude_cleanup_marked: true,
                 ..Default::default()
             })?;
-            // One read of the process table covers every free workspace, and a
-            // row already quarantined is not selectable anyway, so it is not
-            // re-inspected or re-audited on every lease.
+            // One read of the process table covers every free workspace. A row
+            // already quarantined stays quarantined, but quarantine reclaim
+            // selects such rows, so an occupied one is still excluded here
+            // (without rewriting its health or re-auditing it) to keep reclaim
+            // from probing inside a live holder's working copy.
             let process_snapshot = ProcessSnapshot::capture(process_table);
             process_snapshot.warn_verification();
-            for workspace in free
-                .into_iter()
-                .filter(|w| w.state == WorkspaceState::Free && w.health_status != Some(WorkspaceHealth::Quarantined))
-            {
+            for workspace in free.into_iter().filter(|w| w.state == WorkspaceState::Free) {
+                let already_quarantined = workspace.health_status == Some(WorkspaceHealth::Quarantined);
                 let phase = if expired.iter().any(|e| e.workspace_id == workspace.workspace_id) {
                     SweepPhase::Expire
                 } else {
@@ -324,8 +328,11 @@ pub(super) fn run_workspace_with_process_table(
                 };
                 let report = process_snapshot.inspect(&workspace.workspace_path);
                 if is_occupied(&report) {
-                    store.update_workspace_health(&repo, &workspace.workspace_id, WorkspaceHealth::Quarantined)?;
                     exclude.push(workspace.workspace_id.clone());
+                    if already_quarantined {
+                        continue;
+                    }
+                    store.update_workspace_health(&repo, &workspace.workspace_id, WorkspaceHealth::Quarantined)?;
                     audit!(
                         database_path,
                         "workspace.processes_quarantined",
@@ -1883,6 +1890,16 @@ pub(super) fn run_workspace_with_process_table(
                 // normal lease candidate discovery. Does not touch the
                 // working copy — an operator should inspect it first.
                 if !store.clear_workspace_quarantine(&target.repo, &target.workspace_id)? {
+                    if store
+                        .get_workspace_cleanup_status(&target.repo, &target.workspace_id)?
+                        .is_some()
+                    {
+                        return Err(CubeError::InvalidArgument(format!(
+                            "workspace `{}/{}` is being cleaned up (retention or repo cleanup is in progress); \
+                             retry force-release once it finishes",
+                            target.repo, target.workspace_id
+                        )));
+                    }
                     return Err(CubeError::InvalidArgument(format!(
                         "workspace `{}/{}` is no longer quarantined; nothing to clear",
                         target.repo, target.workspace_id
@@ -2097,31 +2114,18 @@ pub(super) fn run_workspace_with_process_table(
             let process_sweep = if expunge && record.workspace_path.is_dir() {
                 ensure_no_live_processes_or(process_table, &record.workspace_id, &record.workspace_path, |refused| {
                     // A refused removal still sent signals; audit them.
-                    if sweep_is_noteworthy(refused, SweepPhase::Remove) {
-                        audit!(
-                            database_path,
-                            "workspace.processes_reaped",
-                            repo = record.repo,
-                            workspace_id = record.workspace_id,
-                            phase = "remove",
-                            refused = true,
-                            processes = sweep_json(refused),
-                        );
-                    }
+                    audit_sweep(database_path, &record.repo, &record.workspace_id, "remove", refused);
                 })?
             } else {
                 Default::default()
             };
-            if sweep_is_noteworthy(&process_sweep, SweepPhase::Remove) {
-                audit!(
-                    database_path,
-                    "workspace.processes_reaped",
-                    repo = record.repo,
-                    workspace_id = record.workspace_id,
-                    phase = "remove",
-                    processes = sweep_json(&process_sweep),
-                );
-            }
+            audit_sweep(
+                database_path,
+                &record.repo,
+                &record.workspace_id,
+                "remove",
+                &process_sweep,
+            );
 
             store.forget_workspace(&record.repo, &record.workspace_id)?;
 

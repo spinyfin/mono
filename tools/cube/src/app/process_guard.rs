@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use workspace_procs::{ReapReport, Scope, WorkspaceProcessTable, reap};
 
 use crate::app::errors::{CubeError, Result};
+use crate::audit;
 
 /// How long a release or removal waits for `SIGTERM` to take effect before
 /// escalating to `SIGKILL`. Short: everything a run leaves behind is a tool
@@ -150,6 +151,24 @@ pub(super) fn ensure_no_live_processes_or(
     on_refusal: impl FnOnce(&ReapReport),
 ) -> Result<ReapReport> {
     ensure_no_live_processes(table, workspace_id, workspace_path).map_err(|refusal| {
+        on_refusal(&refusal.report);
+        refusal.error
+    })
+}
+
+/// Sweep a staged leftover whose original path has since been re-minted for a
+/// new workspace. Only the staged tree is swept: the Bazel output base derived
+/// from the original path now belongs to the new checkout, so it must not be
+/// followed or signalled.
+pub(super) fn ensure_reused_leftover_removal(
+    table: &dyn WorkspaceProcessTable,
+    workspace_id: &str,
+    staged: &Path,
+    on_refusal: impl FnOnce(&ReapReport),
+) -> Result<ReapReport> {
+    let mut scope = Scope::for_workspace(staged);
+    scope.include_bazel_output_bases = false;
+    ensure_scope(table, workspace_id, staged, &scope).map_err(|refusal| {
         on_refusal(&refusal.report);
         refusal.error
     })
@@ -553,4 +572,28 @@ mod verification_tests {
         assert!(sweep_is_noteworthy(&report, SweepPhase::Remove));
         assert_eq!(sweep_json(&report)["spared"][0]["pid"], 60);
     }
+}
+
+/// Audit a removal- or retention-time sweep that killed something or left a
+/// survivor; a quiet sweep is the normal case and not worth a line. `refused`
+/// is always derived from the sweep so every phase reports it identically.
+pub(super) fn audit_sweep(
+    database_path: Option<&Path>,
+    repo: &str,
+    workspace_id: &str,
+    phase: &str,
+    sweep: &ReapReport,
+) {
+    if !sweep_is_noteworthy(sweep, SweepPhase::Remove) {
+        return;
+    }
+    audit!(
+        database_path,
+        "workspace.processes_reaped",
+        repo = repo,
+        workspace_id = workspace_id,
+        phase = phase,
+        refused = !sweep.is_clean(),
+        processes = sweep_json(sweep),
+    );
 }
