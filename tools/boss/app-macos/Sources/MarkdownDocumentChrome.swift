@@ -457,6 +457,10 @@ private struct MarkdownDocumentColumn: View {
             if matchingPrepared == nil {
                 refreshCachedChunks(source: source, headings: collapsedByDefaultHeadings)
             }
+            // Invalidate once after first appearance so the lazily built chunk
+            // views render even though no search corpus is parsed here (the
+            // corpus is built on demand when the find bar opens).
+            highlightGeneration &+= 1
             if findState.isActive {
                 syncFindState()
             }
