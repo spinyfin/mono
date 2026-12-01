@@ -30,7 +30,9 @@
 #     scrapes every 30 s, so a sample older than 300 s is five missed
 #     samples. fseventsd itself restarts in well under a second (launchd
 #     respawned it in 7 ms on rascal), so `for: 5m` of "no fseventsd process"
-#     is not a restart.
+#     is not a restart. The rule also fires when `top` gave no memory
+#     footprint for a running fseventsd (fseventsd_monitor_footprint_up is
+#     0), since the footprint alert would otherwise stay silent.
 apiVersion: 1
 groups:
   - orgId: 1
@@ -223,7 +225,9 @@ groups:
           description: >-
             Prometheus cannot scrape the fseventsd exporter on
             {{ $labels.instance }}, the exporter found no fseventsd process,
-            or its last sample is more than 300 s old. The footprint alert
+            its last sample is more than 300 s old, or `top` gave no memory
+            footprint for a running fseventsd (fseventsd_monitor_footprint_up
+            is 0; see exporter.log for top errors). The footprint alert
             cannot be trusted for that host until this is restored: check
             `launchctl print gui/$(id -u)/com.brianduff.fseventsd-monitor` and
             ~/Library/Logs/fseventsd-monitor/exporter.log on the host.
