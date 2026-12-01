@@ -29,7 +29,11 @@ bazel_dep(name = "rules_rust", version = "0.70.0")
 single_version_override(
     module_name = "rules_rust",
     patch_strip = 1,
-    patches = ["//third_party/patches:rules_rust-0.70.0-test-wrapper.patch"],
+    patches = [
+        "//third_party/patches:rules_rust-0.70.0-test-wrapper.patch",
+        # Clippy never links; binary/test lint actions can use dependency metadata.
+        "//third_party/patches:rules_rust-0.70.0-clippy-metadata.patch",
+    ],
     version = "0.70.0",
 )
 
@@ -316,6 +320,17 @@ register_toolchains("//third_party/prost:prost_toolchain")
 
 crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
 
+# witx embeds CARGO_MANIFEST_DIR in its phase lookup fallback. An absolute
+# sandbox path gives separate metadata/object compilations different crate
+# identities. Keep the package path execroot-relative; WASI_REPO remains the
+# runtime override for locating the WASI source tree.
+crate.annotation(
+    crate = "witx",
+    repositories = ["mono_crates"],
+    rustc_env = {"CARGO_MANIFEST_DIR": "external/rules_rust++crate+mono_crates__witx-0.9.1"},
+    version = "0.9.1",
+)
+
 # Feature-detection metadata is temporary, but cargo_build_script exports
 # OUT_DIR to all consumers. Remove the unused probe so per-agent compiler
 # metadata cannot invalidate otherwise identical downstream Rust actions.
@@ -402,7 +417,12 @@ crate.from_cargo(
         "x86_64-unknown-nixos-gnu",
     ],
 )
-use_repo(crate, "mono_crates", rustix_probe = "mono_crates__rustix-1.1.4")
+use_repo(
+    crate,
+    "mono_crates",
+    rustix_probe = "mono_crates__rustix-1.1.4",
+    witx = "mono_crates__witx-0.9.1",
+)
 
 swift_deps = use_extension(
     "@rules_swift_package_manager//:extensions.bzl",

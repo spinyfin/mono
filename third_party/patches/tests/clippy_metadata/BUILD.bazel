@@ -1,0 +1,50 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_proc_macro", "rust_test")
+load(":test.bzl", "clippy_metadata_test", "clippy_objects_test", "witx_manifest_test")
+
+rust_library(
+    name = "dependency",
+    srcs = ["dep.rs"],
+    edition = "2024",
+)
+
+rust_proc_macro(
+    name = "fixture_macro",
+    srcs = ["macro.rs"],
+    edition = "2024",
+)
+
+rust_binary(
+    name = "binary",
+    srcs = ["main.rs"],
+    edition = "2024",
+    proc_macro_deps = [":fixture_macro"],
+    deps = [":dependency"],
+)
+
+rust_test(
+    name = "unit_test",
+    crate = ":binary",
+    edition = "2024",
+    proc_macro_deps = [":fixture_macro"],
+    deps = [":dependency"],
+)
+
+clippy_metadata_test(
+    name = "binary_metadata_test",
+    target_under_test = ":binary",
+)
+
+clippy_metadata_test(
+    name = "test_metadata_test",
+    target_under_test = ":unit_test",
+)
+
+clippy_objects_test(
+    name = "metadata_unavailable_test",
+    target_under_test = ":binary",
+)
+
+witx_manifest_test(
+    name = "witx_manifest_test",
+    target_under_test = "@witx//:witx",
+)
