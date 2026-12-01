@@ -1133,6 +1133,108 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
         XCTAssertEqual(nodes[2].children?.map(\.name), ["answer_agent"])
     }
 
+    func testCoordinatorRowsCarryTheEnginesContextFiguresWithoutReducingThem() throws {
+        var coordExec = sampleExecution(
+            id: "coord_sess_abcd1234-5678-90ab-cdef-1234567890ab",
+            driver: "claude",
+            total: 120_000,
+            kind: TokenUsageTree.coordinatorKind
+        )
+        var slice = sampleRun(
+            id: "coord_run_1",
+            coverage: .measured,
+            total: 120_000,
+            convention: .net,
+            model: "claude-opus-5-5"
+        )
+        slice.peakContextTokens = 173_801
+        slice.compactions = 2
+        slice.inboundTurns = 5
+        coordExec.runs = [slice]
+        coordExec.coordinatorDays = [
+            CoordinatorDayUsage(
+                dayStartEpochS: 1_795_478_400,
+                peakContextTokens: 173_801,
+                compactions: 2,
+                inboundTurns: nil,
+                experimentArms: "{}"
+            ),
+        ]
+        coordExec.coordinatorContext = CoordinatorContextSummary(
+            peakContextTokens: 173_801,
+            compactions: 2,
+            inboundTurns: nil,
+            sessions: 1
+        )
+        var report = sampleReport(tasks: [], taskless: [coordExec])
+        report.coordinatorMeasurement = measurement(measured: 1, totalTokens: 120_000)
+        report.coordinatorContext = CoordinatorContextSummary(
+            peakContextTokens: 173_801,
+            compactions: nil,
+            inboundTurns: 5,
+            sessions: 1
+        )
+
+        let coordNode = try XCTUnwrap(TokenUsageTree.build(report).first)
+        let summary = try XCTUnwrap(coordNode.coordinatorContext)
+        XCTAssertEqual(summary.peakContextTokens, 173_801)
+        XCTAssertNil(summary.compactions, "a count the engine could not total stays unknown, not zero")
+        XCTAssertEqual(summary.inboundTurns, 5)
+        XCTAssertEqual(summary.sessions, 1)
+        XCTAssertEqual(TokenUsageFormatter.peakContextCell(for: coordNode)?.display, "max 173,801")
+        XCTAssertEqual(TokenUsageFormatter.compactionsCell(for: coordNode)?.display, "— not recorded")
+        XCTAssertEqual(TokenUsageFormatter.inboundTurnsCell(for: coordNode)?.display, "5")
+        XCTAssertEqual(coordNode.sortPeakContext, 173_801)
+        XCTAssertEqual(coordNode.sortCompactions, -1)
+        XCTAssertEqual(coordNode.sortInboundTurns, 5)
+
+        let session = try XCTUnwrap(coordNode.children?.first)
+        XCTAssertEqual(session.coordinatorContext?.days.count, 1)
+        XCTAssertEqual(session.coordinatorContext?.peakContextTokens, 173_801)
+        XCTAssertEqual(session.coordinatorContext?.compactions, 2)
+        XCTAssertNil(session.coordinatorContext?.inboundTurns)
+        XCTAssertEqual(TokenUsageFormatter.peakContextCell(for: session)?.display, "max 173,801")
+        XCTAssertEqual(TokenUsageFormatter.compactionsCell(for: session)?.display, "2")
+        XCTAssertEqual(TokenUsageFormatter.inboundTurnsCell(for: session)?.display, "— not recorded")
+        XCTAssertEqual(session.sortPeakContext, 173_801)
+        XCTAssertEqual(session.sortCompactions, 2)
+        XCTAssertEqual(session.sortInboundTurns, Int64.min)
+
+        let run = try XCTUnwrap(session.children?.first)
+        XCTAssertEqual(run.coordinatorContext?.peakContextTokens, 173_801)
+        XCTAssertEqual(run.coordinatorContext?.compactions, 2)
+        XCTAssertEqual(run.coordinatorContext?.inboundTurns, 5)
+        XCTAssertEqual(TokenUsageFormatter.peakContextCell(for: run)?.display, "173,801")
+        XCTAssertEqual(TokenUsageFormatter.compactionsCell(for: run)?.display, "2")
+        XCTAssertEqual(TokenUsageFormatter.inboundTurnsCell(for: run)?.display, "5")
+        XCTAssertEqual(run.sortInboundTurns, 5)
+
+        // Worker rows leave the Inbound column blank rather than showing "not recorded".
+        let workerReport = sampleReport(tasks: [sampleGrokLikeTask(id: "t1", driver: "claude")], taskless: [])
+        let workerTask = try XCTUnwrap(TokenUsageTree.build(workerReport).first)
+        XCTAssertNil(TokenUsageFormatter.inboundTurnsCell(for: workerTask))
+        XCTAssertEqual(workerTask.sortInboundTurns, Int64.min)
+    }
+
+    func testCoordinatorContextDecodesFromTheEngineReplyAndOlderRepliesStillDecode() throws {
+        let withContext = """
+        {"coordinator_context": {"peak_context_tokens": 90000, "compactions": 1, "inbound_turns": 3, "sessions": 2}}
+        """
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoded = try decoder.decode([String: CoordinatorContextSummary].self, from: Data(withContext.utf8))
+        XCTAssertEqual(decoded["coordinator_context"]?.compactions, 1)
+        XCTAssertEqual(decoded["coordinator_context"]?.sessions, 2)
+
+        let day = try decoder.decode(
+            CoordinatorDayUsage.self,
+            from: Data(#"{"day_start_epoch_s": 0, "peak_context_tokens": null, "compactions": 0, "inbound_turns": null}"#.utf8)
+        )
+        XCTAssertNil(day.peakContextTokens)
+        XCTAssertEqual(day.compactions, 0)
+        XCTAssertNil(day.experimentArms)
+    }
+
     func testUnmeasuredCoordinatorMeasurementRendersUnknownNeverZero() throws {
         var unmeasured = CostMeasurement.empty
         unmeasured.runsTotal = 1

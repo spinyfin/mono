@@ -833,6 +833,10 @@ struct TokenUsageWindow: View {
             callStatCell(compactFigure(node), node: node)
         }
         .width(min: 70, ideal: 90)
+        TableColumn("Inbound", value: \.sortInboundTurns) { node in
+            callStatCell(inboundTurnsFigure(node), node: node)
+        }
+        .width(min: 65, ideal: 80)
     }
 
     @TableColumnBuilder<TokenUsageTableNode, KeyPathComparator<TokenUsageTableNode>>
@@ -1454,19 +1458,15 @@ struct TokenUsageWindow: View {
     }
 
     private func peakContextFigure(_ node: TokenUsageTableNode) -> TokenUsageFormatter.Figure? {
-        if node.kind == .run {
-            return TokenUsageFormatter.recordedCount(node.peakContextTokens)
-        }
-        guard let calls = node.calls else { return nil }
-        return TokenUsageFormatter.maxPeakContext(calls)
+        TokenUsageFormatter.peakContextCell(for: node)
     }
 
     private func compactFigure(_ node: TokenUsageTableNode) -> TokenUsageFormatter.Figure? {
-        if node.kind == .run {
-            return TokenUsageFormatter.recordedCount(node.compactions)
-        }
-        guard let calls = node.calls else { return nil }
-        return TokenUsageFormatter.compactedRuns(calls)
+        TokenUsageFormatter.compactionsCell(for: node)
+    }
+
+    private func inboundTurnsFigure(_ node: TokenUsageTableNode) -> TokenUsageFormatter.Figure? {
+        TokenUsageFormatter.inboundTurnsCell(for: node)
     }
 
     @ViewBuilder
@@ -1522,6 +1522,7 @@ struct TokenUsageInspector: View {
                     Text("Sums token usage across Boss coordinator sessions (including coordinator subagents) in this range.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
+                    coordinatorContextBlock
                 case .tasklessHeader, .tasklessKind:
                     Text("Executions with no task row (answer agent, review guide, automation triage). Totals live on each execution so this header does not add token counts.")
                         .font(.callout)
@@ -1592,6 +1593,40 @@ struct TokenUsageInspector: View {
         }
     }
 
+    /// The coordinator's context shape: the engine's peak, compaction and
+    /// inbound-turn figures for this row, and for a session its per-day lines
+    /// with the experiment arms in force.
+    @ViewBuilder
+    private var coordinatorContextBlock: some View {
+        if let context = node.coordinatorContext {
+            Text("Context")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            if let sessions = context.sessions {
+                labeled("Sessions", "\(sessions)")
+            }
+            if node.kind != .run {
+                labeled("Peak context", TokenUsageFormatter.peakContext(context.peakContextTokens))
+                labeled("Compactions", TokenUsageFormatter.contextCount(context.compactions))
+            }
+            if let inboundTurns = context.inboundTurns {
+                labeled("Inbound-message turns", TokenUsageFormatter.contextCount(inboundTurns))
+            }
+            if !context.days.isEmpty {
+                ForEach(context.days) { day in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(TokenUsageFormatter.coordinatorDayLine(day))
+                            .font(.callout)
+                            .monospacedDigit()
+                        Text("Experiments: \(TokenUsageFormatter.coordinatorArms(day.experimentArms))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+
     @ViewBuilder
     private var executionInspector: some View {
         labeled("Driver", node.driver)
@@ -1613,6 +1648,7 @@ struct TokenUsageInspector: View {
                 dominantCaveat: node.dominantCaveat
             )
         }
+        coordinatorContextBlock
         let caveats = TokenUsageFormatter.uniqueCaveats(node.caveats)
         if !caveats.isEmpty {
             Text("Caveats")
@@ -1636,6 +1672,7 @@ struct TokenUsageInspector: View {
         labeled("Compactions", TokenUsageFormatter.recordedCount(node.compactions).display)
         labeled("First-call context", TokenUsageFormatter.recordedCount(node.firstCallContextTokens).display)
         labeled("First-call cache write", TokenUsageFormatter.recordedCount(node.firstCallCacheWriteTokens).display)
+        coordinatorContextBlock
         labeled("Active time", TokenUsageFormatter.duration(ms: node.agentActiveMs))
         if !node.caveats.isEmpty {
             Text("Caveats")

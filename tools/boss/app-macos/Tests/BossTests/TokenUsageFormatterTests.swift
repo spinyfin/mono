@@ -642,4 +642,27 @@ final class TokenUsageFormatterTests: XCTestCase {
         )
         XCTAssertEqual(overall.display, "— not instrumented")
     }
+
+    func testCoordinatorContextFiguresNeverRenderUnknownAsZero() {
+        XCTAssertEqual(TokenUsageFormatter.peakContext(173_801), "173,801 tokens")
+        XCTAssertEqual(TokenUsageFormatter.peakContext(nil), "Unknown")
+        XCTAssertEqual(TokenUsageFormatter.contextCount(0), "0")
+        XCTAssertEqual(TokenUsageFormatter.contextCount(nil), "Not recorded")
+        XCTAssertEqual(TokenUsageFormatter.coordinatorArms(nil), "Not recorded")
+        XCTAssertEqual(TokenUsageFormatter.coordinatorArms("{}"), "No coordinator experiments")
+        XCTAssertEqual(
+            TokenUsageFormatter.coordinatorArms(#"{"coordinator_size_rotation":"treatment"}"#),
+            #"{"coordinator_size_rotation":"treatment"}"#
+        )
+        let day = CoordinatorDayUsage(
+            dayStartEpochS: 1_795_478_400,
+            peakContextTokens: nil,
+            compactions: 2,
+            inboundTurns: 5
+        )
+        XCTAssertEqual(
+            TokenUsageFormatter.coordinatorDayLine(day),
+            "2026-11-24 · peak Unknown · compactions 2 · inbound turns 5"
+        )
+    }
 }

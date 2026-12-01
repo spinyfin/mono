@@ -74,6 +74,7 @@ struct TokenUsageTableNode: Identifiable, Hashable {
     let firstCallCacheWriteTokens: Int64?
     let compactions: Int64?
     let experimentArms: String?
+    var coordinatorContext: CoordinatorContextFigures? = nil
 
     var sortName: String { name }
     var sortDriver: String { driver }
@@ -108,13 +109,30 @@ struct TokenUsageTableNode: Identifiable, Hashable {
     }
     var sortPeakContext: Int64 {
         if kind == .run { return peakContextTokens ?? Int64.min }
+        if let context = coordinatorContext { return context.peakContextTokens ?? Int64.min }
         return calls?.maxPeakContext ?? Int64.min
     }
     var sortCompactions: Double {
         if kind == .run { return compactions.map(Double.init) ?? -1 }
+        if let context = coordinatorContext { return context.compactions.map(Double.init) ?? -1 }
         guard let calls, calls.runsWithCompactionsRecorded > 0 else { return -1 }
         return Double(calls.runsCompacted) / Double(calls.runsWithCompactionsRecorded)
     }
+    var sortInboundTurns: Int64 {
+        coordinatorContext?.inboundTurns ?? Int64.min
+    }
+}
+
+/// The coordinator context shape a row carries for the inspector: the
+/// engine-computed peak, compaction and inbound-turn figures, and for a
+/// session its per-day breakdown. The app never reduces them itself.
+struct CoordinatorContextFigures: Hashable {
+    let peakContextTokens: Int64?
+    let compactions: Int64?
+    let inboundTurns: Int64?
+    /// Sessions the figures cover; set on the Coordinator row only.
+    let sessions: UInt32?
+    let days: [CoordinatorDayUsage]
 }
 
 enum TokenUsageTree {
@@ -128,7 +146,12 @@ enum TokenUsageTree {
         if !report.groups.isEmpty {
             return report.groups.map { groupNode($0, path: []) }
         }
-        return coordinatorNodes(report.taskless, measurement: report.coordinatorMeasurement, path: "root")
+        return coordinatorNodes(
+            report.taskless,
+            measurement: report.coordinatorMeasurement,
+            context: report.coordinatorContext,
+            path: "root"
+        )
             + taskNodes(report.tasks, path: "root")
             + tasklessNodes(report.taskless.filter { $0.kind != Self.coordinatorKind }, path: "root")
     }
@@ -220,7 +243,12 @@ enum TokenUsageTree {
         if !group.subgroups.isEmpty {
             children = group.subgroups.map { groupNode($0, path: path + [leaf?.value ?? ""]) }
         } else {
-            children = coordinatorNodes(group.taskless, measurement: group.coordinatorMeasurement, path: id)
+            children = coordinatorNodes(
+                group.taskless,
+                measurement: group.coordinatorMeasurement,
+                context: group.coordinatorContext,
+                path: id
+            )
                 + taskNodes(group.tasks, path: id)
                 + tasklessNodes(group.taskless.filter { $0.kind != Self.coordinatorKind }, path: id)
         }
@@ -312,6 +340,29 @@ enum TokenUsageTree {
     // MARK: - Executions and runs
 
     private static func executionNode(_ execution: ExecutionUsageNode, path: String) -> TokenUsageTableNode {
+        var node = baseExecutionNode(execution, path: path)
+        let days = execution.coordinatorDays ?? []
+        if let summary = execution.coordinatorContext {
+            node.coordinatorContext = CoordinatorContextFigures(
+                peakContextTokens: summary.peakContextTokens,
+                compactions: summary.compactions,
+                inboundTurns: summary.inboundTurns,
+                sessions: nil,
+                days: days
+            )
+        } else if !days.isEmpty {
+            node.coordinatorContext = CoordinatorContextFigures(
+                peakContextTokens: nil,
+                compactions: nil,
+                inboundTurns: nil,
+                sessions: nil,
+                days: days
+            )
+        }
+        return node
+    }
+
+    private static func baseExecutionNode(_ execution: ExecutionUsageNode, path: String) -> TokenUsageTableNode {
         let id = "\(path)/exec:\(execution.executionId)"
         let children = execution.runs.map { runNode($0, execution: execution, path: id) }
         let convention = execution.runs.first?.inputConvention
@@ -387,6 +438,20 @@ enum TokenUsageTree {
     }
 
     private static func runNode(_ run: RunUsageRow, execution: ExecutionUsageNode, path: String) -> TokenUsageTableNode {
+        var node = baseRunNode(run, execution: execution, path: path)
+        if execution.kind == Self.coordinatorKind {
+            node.coordinatorContext = CoordinatorContextFigures(
+                peakContextTokens: run.peakContextTokens,
+                compactions: run.compactions,
+                inboundTurns: run.inboundTurns,
+                sessions: nil,
+                days: []
+            )
+        }
+        return node
+    }
+
+    private static func baseRunNode(_ run: RunUsageRow, execution: ExecutionUsageNode, path: String) -> TokenUsageTableNode {
         let id = "\(path)/run:\(run.runId)"
         let displayName = execution.kind == Self.coordinatorKind
             ? TokenUsageFormatter.utcTimestampString(epochS: run.startedAtEpochS ?? run.createdAtEpochS)
@@ -460,6 +525,7 @@ enum TokenUsageTree {
     private static func coordinatorNodes(
         _ executions: [ExecutionUsageNode],
         measurement: CostMeasurement?,
+        context: CoordinatorContextSummary?,
         path: String
     ) -> [TokenUsageTableNode] {
         let coordinatorExecutions = executions.filter { $0.kind == Self.coordinatorKind }
@@ -469,67 +535,75 @@ enum TokenUsageTree {
         let effective = measurement
             ?? (coordinatorExecutions.count == 1 ? coordinatorExecutions[0].measurement : CostMeasurement.empty)
         let status = coordinatorExecutions.contains(where: { $0.status == "active" }) ? "active" : "completed"
-        return [
-            TokenUsageTableNode(
-                id: id,
-                kind: .coordinator,
-                children: children,
-                name: coordinatorName,
-                kindLabel: coordinatorKind,
-                driver: uniqueDriver(coordinatorExecutions),
-                driverSource: nil,
-                model: uniqueModel(coordinatorExecutions),
-                modelIsSynthetic: children.contains(where: \.modelIsSynthetic),
-                launchedModel: nil,
-                launchedEffort: nil,
-                effort: "",
-                reasoning: "",
-                status: status,
-                runsMeasured: effective.runsMeasured,
-                runsTotal: effective.runsTotal,
-                runsOutsideWindow: 0,
-                inputTokens: effective.inputTokens,
-                outputTokens: effective.outputTokens,
-                cacheCreationTokens: effective.cacheCreationTokens,
-                cacheCreation5m: nil,
-                cacheCreation1h: nil,
-                cacheReadTokens: effective.cacheReadTokens,
-                totalTokens: effective.runsMeasured == 0 ? nil : effective.totalTokens,
-                tokensPartial: effective.tokensPartial,
-                agentActiveMs: effective.runsMeasured == 0 ? nil : effective.agentActiveMs,
-                estimatedUsd: effective.estimatedUsd,
-                estimatedUsdPartial: effective.estimatedUsdPartial,
-                unpriceableCause: aggregateUnpriceableCause(of: children),
-                inputConvention: convention(of: children),
-                containsGross: containsGrossInput(children),
-                inclusiveContainsGross: false,
-                coverage: nil,
-                caveats: [],
-                dominantCaveat: dominantCaveatCode(of: children),
-                inclusiveDominantCaveat: nil,
-                usageUnavailable: effective.usageUnavailable.first,
-                taskId: nil,
-                productId: nil,
-                prUrl: nil,
-                inclusive: nil,
-                bySpendClass: [],
-                measurement: effective,
-                createdAtEpochS: nil,
-                startedAtEpochS: nil,
-                finishedAtEpochS: nil,
-                hostId: nil,
-                spendClass: .overhead,
-                rounds: nil,
-                models: [],
-                tokens: nil,
-                calls: nil,
-                peakContextTokens: nil,
-                firstCallContextTokens: nil,
-                firstCallCacheWriteTokens: nil,
-                compactions: nil,
-                experimentArms: nil
-            ),
-        ]
+        var node = TokenUsageTableNode(
+            id: id,
+            kind: .coordinator,
+            children: children,
+            name: coordinatorName,
+            kindLabel: coordinatorKind,
+            driver: uniqueDriver(coordinatorExecutions),
+            driverSource: nil,
+            model: uniqueModel(coordinatorExecutions),
+            modelIsSynthetic: children.contains(where: \.modelIsSynthetic),
+            launchedModel: nil,
+            launchedEffort: nil,
+            effort: "",
+            reasoning: "",
+            status: status,
+            runsMeasured: effective.runsMeasured,
+            runsTotal: effective.runsTotal,
+            runsOutsideWindow: 0,
+            inputTokens: effective.inputTokens,
+            outputTokens: effective.outputTokens,
+            cacheCreationTokens: effective.cacheCreationTokens,
+            cacheCreation5m: nil,
+            cacheCreation1h: nil,
+            cacheReadTokens: effective.cacheReadTokens,
+            totalTokens: effective.runsMeasured == 0 ? nil : effective.totalTokens,
+            tokensPartial: effective.tokensPartial,
+            agentActiveMs: effective.runsMeasured == 0 ? nil : effective.agentActiveMs,
+            estimatedUsd: effective.estimatedUsd,
+            estimatedUsdPartial: effective.estimatedUsdPartial,
+            unpriceableCause: aggregateUnpriceableCause(of: children),
+            inputConvention: convention(of: children),
+            containsGross: containsGrossInput(children),
+            inclusiveContainsGross: false,
+            coverage: nil,
+            caveats: [],
+            dominantCaveat: dominantCaveatCode(of: children),
+            inclusiveDominantCaveat: nil,
+            usageUnavailable: effective.usageUnavailable.first,
+            taskId: nil,
+            productId: nil,
+            prUrl: nil,
+            inclusive: nil,
+            bySpendClass: [],
+            measurement: effective,
+            createdAtEpochS: nil,
+            startedAtEpochS: nil,
+            finishedAtEpochS: nil,
+            hostId: nil,
+            spendClass: .overhead,
+            rounds: nil,
+            models: [],
+            tokens: nil,
+            calls: nil,
+            peakContextTokens: nil,
+            firstCallContextTokens: nil,
+            firstCallCacheWriteTokens: nil,
+            compactions: nil,
+            experimentArms: nil
+        )
+        node.coordinatorContext = context.map {
+            CoordinatorContextFigures(
+                peakContextTokens: $0.peakContextTokens,
+                compactions: $0.compactions,
+                inboundTurns: $0.inboundTurns,
+                sessions: $0.sessions,
+                days: []
+            )
+        }
+        return [node]
     }
 
     // MARK: - Taskless

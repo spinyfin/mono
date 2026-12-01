@@ -313,18 +313,12 @@ impl CostAccumulator {
         if let Some((step_index, call)) = native::planner_call_context(value) {
             self.context.observe_agy_step(step_index, call);
         }
-        match value.get("type").and_then(Value::as_str) {
-            Some("system")
-                if value.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
-                    && value.get("isSidechain").and_then(Value::as_bool) != Some(true) =>
-            {
-                self.context
-                    .observe_claude_compaction(value.get("uuid").and_then(Value::as_str));
-            }
-            Some("compacted") => self
-                .context
-                .observe_codex_compacted_item(value.get("timestamp").and_then(Value::as_str)),
-            _ => {}
+        if let Some(uuid) = claude_compact_boundary_uuid(value) {
+            self.context.observe_claude_compaction(uuid);
+        }
+        if value.get("type").and_then(Value::as_str) == Some("compacted") {
+            self.context
+                .observe_codex_compacted_item(value.get("timestamp").and_then(Value::as_str));
         }
     }
 
@@ -349,19 +343,14 @@ impl CostAccumulator {
         else {
             return;
         };
-        // A synthesized assistant record is not a model call, and a sidechain
-        // record belongs to a subagent's own context. Reserve the message id in
-        // transcript order even when a record omits `usage`, so an absent-usage
-        // first call is not replaced by the second and a later absent-usage call
-        // makes the peak unknown; a later usage-bearing split record fills it
-        // in, and a later usage-less split record never erases a known one.
-        if value.get("isSidechain").and_then(Value::as_bool) != Some(true)
-            && message.get("model").and_then(Value::as_str).map(str::trim) != Some(SYNTHETIC_MODEL)
-        {
-            match message.get("usage").and_then(Value::as_object) {
-                Some(usage) => self
-                    .context
-                    .observe_claude_call(&message_id, claude_call_context(usage)),
+        // Reserve the message id in transcript order even when a record omits
+        // `usage`, so an absent-usage first call is not replaced by the second
+        // and a later absent-usage call makes the peak unknown; a later
+        // usage-bearing split record fills it in, and a later usage-less split
+        // record never erases a known one.
+        if let Some(call) = claude_main_call(value) {
+            match call.usage_context {
+                Some(context) => self.context.observe_claude_call(&message_id, context),
                 None => self.context.reserve_claude_call(&message_id),
             }
         }
@@ -611,6 +600,53 @@ fn codex_token_count_key(value: &Value) -> Option<String> {
         }
     }
     None
+}
+
+/// A top-level Claude assistant record that is a real model call.
+///
+/// A synthesized assistant record is not a model call, and a sidechain record
+/// belongs to a subagent's own context, so neither yields one. Worker run
+/// capture and coordinator capture both read calls through this one rule, which
+/// is what keeps their peak-context figures comparable.
+pub(crate) struct ClaudeMainCall {
+    /// The call's prompt, when the record carries a `usage` object; `None` for
+    /// a record that omits `usage` (the call happened, its size is not given).
+    usage_context: Option<CallContext>,
+}
+
+impl ClaudeMainCall {
+    /// Size of the prompt this call sent, or `None` when this record does not
+    /// expose it (no `usage` object, or one missing a token class).
+    pub(crate) fn context_tokens(&self) -> Option<i64> {
+        self.usage_context.and_then(|context| context.context_tokens)
+    }
+
+    /// Whether the record carried a `usage` object. A usage-less record still
+    /// reserves a call, but never overwrites a known observation.
+    pub(crate) fn has_usage(&self) -> bool {
+        self.usage_context.is_some()
+    }
+}
+
+/// Reads a record's call, or `None` when it is not a top-level model call.
+pub(crate) fn claude_main_call(value: &Value) -> Option<ClaudeMainCall> {
+    let message = value.get("message")?.as_object()?;
+    if value.get("isSidechain").and_then(Value::as_bool) == Some(true)
+        || message.get("model").and_then(Value::as_str).map(str::trim) == Some(SYNTHETIC_MODEL)
+    {
+        return None;
+    }
+    Some(ClaudeMainCall {
+        usage_context: message.get("usage").and_then(Value::as_object).map(claude_call_context),
+    })
+}
+
+/// Whether a record is a top-level (non-sidechain) `compact_boundary`.
+pub(crate) fn claude_compact_boundary_uuid(value: &Value) -> Option<Option<&str>> {
+    (value.get("type").and_then(Value::as_str) == Some("system")
+        && value.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
+        && value.get("isSidechain").and_then(Value::as_bool) != Some(true))
+    .then(|| value.get("uuid").and_then(Value::as_str))
 }
 
 /// The prompt of one Claude call: fresh input plus cache writes plus cache

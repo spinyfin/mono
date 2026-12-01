@@ -48,6 +48,8 @@ impl ServerState {
         if live_record.is_none() && !working_directory.is_dir() {
             return;
         }
+        // Arms come from the live tmux record written at spawn. A transcript
+        // with no matching launch stays unrecorded; live flags are not sampled.
         let context = boss_engine_runtime::coordinator_usage::CoordinatorUsageContext::builder()
             .working_directory(working_directory)
             .maybe_live_record(live_record)

@@ -177,12 +177,17 @@ impl RunFacts<'_> {
             InputConvention::Gross => normalized_gross_tokens(&tokens),
             InputConvention::Unknown => None,
         };
+        // A coordinator slice is an hour of one session, not a run: its peak
+        // and compactions are reduced per session and day by
+        // `coordinator_context`, and must not enter the per-run medians and
+        // compacted-run counts that describe worker runs.
+        let coordinator = self.rec.execution_kind == boss_protocol::COORDINATOR_USAGE_KIND;
         RunCalls {
             rounds: self.rec.rounds,
             known_tokens,
             first_call_context: self.rec.first_call_context_tokens,
-            peak_context: self.rec.peak_context_tokens,
-            compactions: self.rec.compactions,
+            peak_context: self.rec.peak_context_tokens.filter(|_| !coordinator),
+            compactions: self.rec.compactions.filter(|_| !coordinator),
         }
     }
 }

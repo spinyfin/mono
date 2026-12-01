@@ -100,6 +100,10 @@ pub struct UsageRunRecord {
     /// `work_runs.compactions`: context compactions the transcript records.
     /// `None` is "not exposed", never a recorded zero.
     pub compactions: Option<i64>,
+    /// Turns started by an inbound message rather than by the user. Recorded
+    /// for coordinator slices only; `None` for worker runs, which are not
+    /// started or driven by inbound messages in the same sense.
+    pub inbound_turns: Option<i64>,
     /// `work_runs.tool_calls_json`: serialized `boss_protocol::RunToolCalls`
     /// JSON captured from Claude transcripts and Codex rollouts. `None` where
     /// unavailable (Grok, Antigravity, pre-migration runs, coordinator slices).

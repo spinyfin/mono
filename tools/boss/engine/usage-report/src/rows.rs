@@ -25,6 +25,7 @@ use crate::classify::{
     ClassifyContext, RunFacts, UsdEstimator, classify, dimension_value, finalize_kept, mark_overlapping_executions,
 };
 use crate::classify::{known_total, model_label, token_classes};
+use crate::coordinator_context::{coordinator_context, coordinator_days};
 use crate::fold::{CallFold, RunFold, ToolCallFold, UsdOutcome};
 use crate::record::{UsageRunRecord, UsageTaskRecord, UsageWindowRecords};
 
@@ -180,6 +181,7 @@ pub fn build_usage_rows_report(
     let overall_calls = call_stats(&kept);
     let overall_tool_calls = tool_call_stats(&kept);
     let coordinator_measurement = coordinator_measure(&kept);
+    let coordinator_context = coordinator_context(&kept);
     let gaps = pricing_gaps(&kept);
     let mut coverage = coverage(query, &kept, &gaps, want_usd);
     if truncated
@@ -229,6 +231,7 @@ pub fn build_usage_rows_report(
         .taskless(taskless)
         .tasks(task_nodes)
         .maybe_coordinator_measurement(coordinator_measurement)
+        .maybe_coordinator_context(coordinator_context)
         .build()
 }
 
@@ -474,6 +477,7 @@ fn build_groups(
             let calls = call_stats(&members);
             let tool_calls = tool_call_stats(&members);
             let coordinator_measurement = coordinator_measure(&members);
+            let coordinator_context = coordinator_context(&members);
             if dims.len() > 1 {
                 UsageGroup::builder()
                     .key(key.clone())
@@ -482,6 +486,7 @@ fn build_groups(
                     .tool_calls(tool_calls)
                     .subgroups(build_groups(ctx, &members, &dims[1..], &key))
                     .maybe_coordinator_measurement(coordinator_measurement)
+                    .maybe_coordinator_context(coordinator_context)
                     .build()
             } else {
                 let (tasks, taskless) = build_tree(ctx, &members);
@@ -493,6 +498,7 @@ fn build_groups(
                     .tasks(tasks)
                     .taskless(taskless)
                     .maybe_coordinator_measurement(coordinator_measurement)
+                    .maybe_coordinator_context(coordinator_context)
                     .build()
             }
         })
@@ -633,6 +639,16 @@ fn execution_nodes(runs: &[&RunFacts<'_>]) -> Vec<ExecutionUsageNode> {
                         .then(|| coordinator_session_label(&rec.execution_id)),
                 )
                 .maybe_experiment_arms(rec.experiment_arms.clone())
+                .coordinator_days(if rec.execution_kind == COORDINATOR_USAGE_KIND {
+                    coordinator_days(&members)
+                } else {
+                    Vec::new()
+                })
+                .maybe_coordinator_context(
+                    (rec.execution_kind == COORDINATOR_USAGE_KIND)
+                        .then(|| coordinator_context(&members))
+                        .flatten(),
+                )
                 .maybe_driver(first.driver.map(str::to_owned))
                 .maybe_effort_launched(rec.execution_effort.clone())
                 .maybe_finished_at_epoch_s(rec.execution_finished_at_epoch_s)
@@ -682,7 +698,12 @@ fn run_row(facts: &RunFacts<'_>) -> RunUsageRow {
         .maybe_first_call_cache_write_tokens(rec.first_call_cache_write_tokens)
         .maybe_first_call_context_tokens(rec.first_call_context_tokens)
         .maybe_compactions(rec.compactions)
-        .maybe_peak_context_tokens(rec.peak_context_tokens)
+        .maybe_peak_context_tokens(rec.peak_context_tokens.filter(|&peak| {
+            // A coordinator slice made only of subagent calls stores a peak of
+            // zero: it carries no coordinator prompt, so it shows no figure.
+            rec.execution_kind != COORDINATOR_USAGE_KIND || peak > 0
+        }))
+        .maybe_inbound_turns(rec.inbound_turns)
         .maybe_model_observed(rec.run_model.clone())
         .maybe_rounds(rec.rounds)
         .maybe_started_at_epoch_s(rec.run_started_at_epoch_s)

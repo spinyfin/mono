@@ -17,6 +17,7 @@
 //! in the engine and reaches the builders through [`UsdEstimator`].
 
 pub mod classify;
+mod coordinator_context;
 mod dimensions;
 pub mod end_reason;
 pub mod fold;

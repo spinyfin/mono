@@ -48,6 +48,9 @@ pub(super) const MIGRATION_ID: &str = "20261127_2035_coordinator_usage_slices";
 /// Unique migration id for [`migrate_facts_typed_and_indexes`].
 pub(super) const FACTS_TYPED_AND_INDEXES_MIGRATION_ID: &str = "20261128_0235_coordinator_usage_facts_typed_and_indexes";
 
+/// Unique migration id for [`migrate_context_events`].
+pub(super) const CONTEXT_EVENTS_MIGRATION_ID: &str = "20261130_1500_coordinator_usage_context_events";
+
 const MISSING_FACTS_GAP: &str = "Previously captured transcript contributions are missing; retained known usage";
 const LEGACY_FLOOR_GAP: &str =
     "Legacy aggregate usage lacks message identities; totals retain a known floor and may omit missing-source usage";
@@ -185,12 +188,14 @@ pub(super) fn migrate_facts_typed_and_indexes(conn: &Connection) -> Result<()> {
                 slice.agent_active_ms,
                 slice.usage_unavailable,
             ])?;
-            let entry = session_meta.entry(session_id).or_insert_with(|| SessionMeta {
-                spawn_token: slice.spawn_token.clone(),
-                launched_model: slice.launched_model.clone(),
-                source: slice.source.clone(),
-                driver: slice.driver.clone(),
-                host_id: slice.host_id.clone(),
+            let entry = session_meta.entry(session_id).or_insert_with(|| {
+                SessionMeta::builder()
+                    .maybe_spawn_token(slice.spawn_token.clone())
+                    .maybe_launched_model(slice.launched_model.clone())
+                    .source(slice.source.clone())
+                    .maybe_driver(slice.driver.clone())
+                    .host_id(slice.host_id.clone())
+                    .build()
             });
             if entry.spawn_token.is_none() {
                 entry.spawn_token = slice.spawn_token;
@@ -248,6 +253,47 @@ pub(super) fn migrate_facts_typed_and_indexes(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Adds the context-shape and experiment columns.
+///
+/// * Slices and facts gain `peak_context_tokens`, `compactions` and
+///   `inbound_turns`; facts also gain `context_unknown`.
+/// * Slices and capture state gain `experiment_arms`.
+///
+/// Facts captured before this migration never recorded a call's prompt size, so
+/// every identified message fact is marked `context_unknown`: a bucket that
+/// mixes such a fact with newly captured ones must not report a peak that the
+/// unseen fact could exceed. Re-reading a surviving transcript replaces the
+/// marker with the real figure. A fact whose transcript is gone stays unknown,
+/// which the report shows as "not exposed" rather than as zero.
+pub(super) fn migrate_context_events(conn: &Connection) -> Result<()> {
+    let additions: [(&str, &str, &str); 9] = [
+        ("coordinator_usage_slices", "peak_context_tokens", "INTEGER"),
+        ("coordinator_usage_slices", "compactions", "INTEGER"),
+        ("coordinator_usage_slices", "inbound_turns", "INTEGER"),
+        ("coordinator_usage_slices", "experiment_arms", "TEXT"),
+        ("coordinator_usage_facts", "peak_context_tokens", "INTEGER"),
+        ("coordinator_usage_facts", "compactions", "INTEGER"),
+        ("coordinator_usage_facts", "inbound_turns", "INTEGER"),
+        (
+            "coordinator_usage_facts",
+            "context_unknown",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        ("coordinator_usage_capture_state", "experiment_arms", "TEXT"),
+    ];
+    for (table, column, ddl) in additions {
+        if !table_has_column(conn, table, column)? {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ddl};"))?;
+        }
+    }
+    conn.execute_batch(
+        "UPDATE coordinator_usage_facts SET context_unknown = 1
+         WHERE fact_id LIKE 'message:%' AND assistant_message_id IS NULL
+           AND peak_context_tokens IS NULL;",
+    )?;
+    Ok(())
+}
+
 /// One durable `(session_id, bucket_start_epoch_s, model)` usage slice for the
 /// Boss coordinator. Token columns are `None` when unknown/unavailable — never
 /// coerced to zero.
@@ -279,6 +325,29 @@ pub struct CoordinatorUsageSlice {
     pub rounds: Option<i64>,
     pub agent_active_ms: Option<i64>,
     pub usage_unavailable: Option<String>,
+    /// Largest prompt (input plus cache writes plus cache reads) any call in
+    /// this slice sent. `None` when no call exposed its size, or when any call
+    /// did not, because the unseen call could be the largest.
+    #[serde(default)]
+    pub peak_context_tokens: Option<i64>,
+    /// Fact-level marker, never stored on a slice: a call whose prompt size is
+    /// unknown. Summing a fact that carries it clears the slice's peak.
+    #[serde(default)]
+    #[builder(default)]
+    pub context_unknown: bool,
+    /// `compact_boundary` records in this slice's hour; `None` where the
+    /// transcript was not read for them (not zero).
+    #[serde(default)]
+    pub compactions: Option<i64>,
+    /// Turns started by an inbound message (a peer session or an engine
+    /// delivery) in this slice's hour; `None` where not read.
+    #[serde(default)]
+    pub inbound_turns: Option<i64>,
+    /// The coordinator experiment arms the session ran under, set once when
+    /// the session is first captured. `None` for sessions captured before the
+    /// arms were recorded.
+    #[serde(default)]
+    pub experiment_arms: Option<String>,
 }
 
 /// Complete or incremental usage update for one coordinator session produced by
@@ -317,6 +386,10 @@ pub struct CoordinatorSessionSnapshot {
     pub status: Option<String>,
     /// Session-level launched model alias (preserved across completion).
     pub launched_model: Option<String>,
+    /// Encoded coordinator experiment arms in force now. Recorded once, when
+    /// the session is first captured, and ignored for a session already known:
+    /// a later flag change does not change what a running session was under.
+    pub experiment_arms: Option<String>,
 }
 
 impl CoordinatorUsageSlice {
@@ -529,7 +602,7 @@ impl WorkDb {
 /// Token-bearing columns of a slice. A merge keeps the larger of the stored
 /// and incoming value (a session's usage only grows) and treats NULL as
 /// "unknown", so an unknown incoming value never erases a known stored one.
-const MERGED_COLUMNS: [&str; 8] = [
+const MERGED_COLUMNS: [&str; 11] = [
     "input_tokens",
     "output_tokens",
     "cache_creation_tokens",
@@ -538,6 +611,9 @@ const MERGED_COLUMNS: [&str; 8] = [
     "cache_read_tokens",
     "rounds",
     "agent_active_ms",
+    "peak_context_tokens",
+    "compactions",
+    "inbound_turns",
 ];
 
 fn upsert_sql(merge: bool) -> String {
@@ -569,13 +645,15 @@ fn upsert_sql(merge: bool) -> String {
              host_id, status, bucket_start_epoch_s, first_event_at, last_event_at,
              model_key, model, input_tokens, output_tokens,
              cache_creation_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens,
-             cache_read_tokens, rounds, agent_active_ms, usage_unavailable, updated_at
+             cache_read_tokens, rounds, agent_active_ms, usage_unavailable, updated_at,
+             peak_context_tokens, compactions, inbound_turns, experiment_arms
          ) VALUES (
              ?1, ?2, ?3, ?4, ?5, ?6,
              ?7, ?8, ?9, ?10, ?11,
              ?12, ?13, ?14, ?15,
              ?16, ?17, ?18,
-             ?19, ?20, ?21, ?22, ?23
+             ?19, ?20, ?21, ?22, ?23,
+             ?24, ?25, ?26, ?27
          )
          ON CONFLICT(session_id, bucket_start_epoch_s, model_key) DO UPDATE SET
              id = excluded.id,
@@ -589,6 +667,7 @@ fn upsert_sql(merge: bool) -> String {
              model = excluded.model,
              {column_updates},
              usage_unavailable = excluded.usage_unavailable,
+             experiment_arms = COALESCE(coordinator_usage_slices.experiment_arms, excluded.experiment_arms),
              updated_at = excluded.updated_at"
     )
 }
@@ -617,6 +696,10 @@ fn load_slices(conn: &Connection, session: &str) -> Result<Vec<CoordinatorUsageS
         "rounds",
         "agent_active_ms",
         "usage_unavailable",
+        "peak_context_tokens",
+        "compactions",
+        "inbound_turns",
+        "experiment_arms",
     ];
     let pairs = columns
         .iter()
@@ -693,6 +776,10 @@ fn execute_slice_upsert(stmt: &mut rusqlite::Statement<'_>, slice: &CoordinatorU
         slice.agent_active_ms,
         slice.usage_unavailable,
         now,
+        slice.peak_context_tokens,
+        slice.compactions,
+        slice.inbound_turns,
+        slice.experiment_arms,
     ])?;
     Ok(())
 }
@@ -716,6 +803,10 @@ struct StoredFact {
     agent_active_ms: Option<i64>,
     usage_unavailable: Option<String>,
     source_missing: bool,
+    peak_context_tokens: Option<i64>,
+    context_unknown: bool,
+    compactions: Option<i64>,
+    inbound_turns: Option<i64>,
 }
 
 impl StoredFact {
@@ -737,6 +828,10 @@ impl StoredFact {
             agent_active_ms: row.get(13)?,
             usage_unavailable: row.get(14)?,
             source_missing: row.get::<_, i64>(15)? != 0,
+            peak_context_tokens: row.get(16)?,
+            context_unknown: row.get::<_, i64>(17)? != 0,
+            compactions: row.get(18)?,
+            inbound_turns: row.get(19)?,
         })
     }
 
@@ -759,6 +854,10 @@ impl StoredFact {
             agent_active_ms: incoming.agent_active_ms,
             usage_unavailable: incoming.usage_unavailable.clone(),
             source_missing: false,
+            peak_context_tokens: incoming.peak_context_tokens,
+            context_unknown: incoming.context_unknown,
+            compactions: incoming.compactions,
+            inbound_turns: incoming.inbound_turns,
         }
     }
 
@@ -778,6 +877,12 @@ impl StoredFact {
         self.cache_read_tokens = self.cache_read_tokens.max(previous.cache_read_tokens);
         self.rounds = self.rounds.max(previous.rounds);
         self.agent_active_ms = self.agent_active_ms.max(previous.agent_active_ms);
+        // Context figures follow the same "never lose a known value" rule. A
+        // call stays unknown only while neither read has seen its prompt size.
+        self.peak_context_tokens = self.peak_context_tokens.max(previous.peak_context_tokens);
+        self.compactions = self.compactions.max(previous.compactions);
+        self.inbound_turns = self.inbound_turns.max(previous.inbound_turns);
+        self.context_unknown = self.peak_context_tokens.is_none() && (self.context_unknown || previous.context_unknown);
     }
 
     fn into_slice(self, session_id: &str, meta: &SessionMeta, status: &str) -> CoordinatorUsageSlice {
@@ -803,12 +908,19 @@ impl StoredFact {
             rounds: self.rounds,
             agent_active_ms: self.agent_active_ms,
             usage_unavailable: self.usage_unavailable,
+            peak_context_tokens: self.peak_context_tokens,
+            context_unknown: self.context_unknown,
+            compactions: self.compactions,
+            inbound_turns: self.inbound_turns,
+            experiment_arms: meta.experiment_arms.clone(),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 struct SessionMeta {
+    experiment_arms: Option<String>,
     spawn_token: Option<String>,
     launched_model: Option<String>,
     source: String,
@@ -826,13 +938,15 @@ struct CaptureStateRow {
     source: Option<String>,
     driver: Option<String>,
     host_id: Option<String>,
+    experiment_arms: Option<String>,
 }
 
 const SELECT_FACT_SQL: &str = "
     SELECT bucket_start_epoch_s, model_key, model, assistant_message_id,
            first_event_at, last_event_at, input_tokens, output_tokens,
            cache_creation_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens,
-           cache_read_tokens, rounds, agent_active_ms, usage_unavailable, source_missing
+           cache_read_tokens, rounds, agent_active_ms, usage_unavailable, source_missing,
+           peak_context_tokens, context_unknown, compactions, inbound_turns
     FROM coordinator_usage_facts
     WHERE session_id = ?1 AND fact_id = ?2";
 
@@ -843,14 +957,15 @@ const UPSERT_FACT_SQL: &str = "
         input_tokens, output_tokens, cache_creation_tokens,
         cache_creation_5m_tokens, cache_creation_1h_tokens,
         cache_read_tokens, rounds, agent_active_ms, usage_unavailable,
-        source_missing
+        source_missing, peak_context_tokens, context_unknown, compactions,
+        inbound_turns
     ) VALUES (
         ?1, ?2, ?3, ?4, ?5,
         ?6, ?7, ?8,
         ?9, ?10, ?11,
         ?12, ?13,
         ?14, ?15, ?16, ?17,
-        0
+        0, ?18, ?19, ?20, ?21
     )
     ON CONFLICT(session_id, fact_id) DO UPDATE SET
         bucket_start_epoch_s = excluded.bucket_start_epoch_s,
@@ -868,13 +983,50 @@ const UPSERT_FACT_SQL: &str = "
         rounds = excluded.rounds,
         agent_active_ms = excluded.agent_active_ms,
         usage_unavailable = excluded.usage_unavailable,
-        source_missing = 0";
+        source_missing = 0,
+        peak_context_tokens = excluded.peak_context_tokens,
+        context_unknown = excluded.context_unknown,
+        compactions = excluded.compactions,
+        inbound_turns = excluded.inbound_turns";
+
+fn execute_fact_upsert(
+    stmt: &mut rusqlite::Statement<'_>,
+    session_id: &str,
+    fact_id: &str,
+    fact: &StoredFact,
+) -> Result<()> {
+    stmt.execute(params![
+        session_id,
+        fact_id,
+        fact.bucket_start_epoch_s,
+        fact.model_key,
+        fact.model,
+        fact.assistant_message_id,
+        fact.first_event_at,
+        fact.last_event_at,
+        fact.input_tokens,
+        fact.output_tokens,
+        fact.cache_creation_tokens,
+        fact.cache_creation_5m_tokens,
+        fact.cache_creation_1h_tokens,
+        fact.cache_read_tokens,
+        fact.rounds,
+        fact.agent_active_ms,
+        fact.usage_unavailable,
+        fact.peak_context_tokens,
+        i64::from(fact.context_unknown),
+        fact.compactions,
+        fact.inbound_turns,
+    ])?;
+    Ok(())
+}
 
 const SELECT_BUCKET_FACTS_SQL: &str = "
     SELECT bucket_start_epoch_s, model_key, model, assistant_message_id,
            first_event_at, last_event_at, input_tokens, output_tokens,
            cache_creation_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens,
-           cache_read_tokens, rounds, agent_active_ms, usage_unavailable, source_missing
+           cache_read_tokens, rounds, agent_active_ms, usage_unavailable, source_missing,
+           peak_context_tokens, context_unknown, compactions, inbound_turns
     FROM coordinator_usage_facts
     WHERE session_id = ?1 AND bucket_start_epoch_s = ?2 AND model_key = ?3";
 
@@ -886,7 +1038,8 @@ fn upsert_facts_snapshot(
 ) -> Result<usize> {
     let state_row: Option<CaptureStateRow> = conn
         .query_row(
-            "SELECT gap, legacy_slices, spawn_token, launched_model, source, driver, host_id
+            "SELECT gap, legacy_slices, spawn_token, launched_model, source, driver, host_id,
+                    experiment_arms
              FROM coordinator_usage_capture_state
              WHERE session_id = ?1",
             [&snapshot.session_id],
@@ -899,6 +1052,7 @@ fn upsert_facts_snapshot(
                     source: row.get(4)?,
                     driver: row.get(5)?,
                     host_id: row.get(6)?,
+                    experiment_arms: row.get(7)?,
                 })
             },
         )
@@ -913,36 +1067,57 @@ fn upsert_facts_snapshot(
         None => load_slices(conn, &snapshot.session_id)?,
     };
 
+    // Arms are fixed when the session is first captured, from launch-time
+    // evidence on the snapshot. A session with stored state or slices from
+    // before arms were recorded, or a historical transcript with no launch
+    // record, stays unrecorded: live flags are never sampled onto it later.
+    let first_capture = !state_existed && legacy.is_empty();
+    let experiment_arms = state_row
+        .as_ref()
+        .and_then(|s| s.experiment_arms.clone())
+        .or_else(|| first_capture.then(|| snapshot.experiment_arms.clone()).flatten());
+
     let sample = incoming_facts.values().next().or_else(|| snapshot.slices.first());
     let legacy_sample = legacy.first();
-    let meta = SessionMeta {
-        spawn_token: snapshot
-            .spawn_token
-            .clone()
-            .or_else(|| sample.and_then(|s| s.spawn_token.clone()))
-            .or_else(|| state_row.as_ref().and_then(|s| s.spawn_token.clone()))
-            .or_else(|| legacy_sample.and_then(|s| s.spawn_token.clone())),
-        launched_model: snapshot
-            .launched_model
-            .clone()
-            .or_else(|| sample.and_then(|s| s.launched_model.clone()))
-            .or_else(|| state_row.as_ref().and_then(|s| s.launched_model.clone()))
-            .or_else(|| legacy_sample.and_then(|s| s.launched_model.clone())),
-        source: sample
-            .map(|s| s.source.clone())
-            .or_else(|| state_row.as_ref().and_then(|s| s.source.clone()))
-            .or_else(|| legacy_sample.map(|s| s.source.clone()))
-            .unwrap_or_else(|| "claude_transcript".to_owned()),
-        driver: sample
-            .and_then(|s| s.driver.clone())
-            .or_else(|| state_row.as_ref().and_then(|s| s.driver.clone()))
-            .or_else(|| legacy_sample.and_then(|s| s.driver.clone())),
-        host_id: sample
-            .map(|s| s.host_id.clone())
-            .or_else(|| state_row.as_ref().and_then(|s| s.host_id.clone()))
-            .or_else(|| legacy_sample.map(|s| s.host_id.clone()))
-            .unwrap_or_else(|| "local".to_owned()),
-    };
+    let meta = SessionMeta::builder()
+        .maybe_experiment_arms(experiment_arms)
+        .maybe_spawn_token(
+            snapshot
+                .spawn_token
+                .clone()
+                .or_else(|| sample.and_then(|s| s.spawn_token.clone()))
+                .or_else(|| state_row.as_ref().and_then(|s| s.spawn_token.clone()))
+                .or_else(|| legacy_sample.and_then(|s| s.spawn_token.clone())),
+        )
+        .maybe_launched_model(
+            snapshot
+                .launched_model
+                .clone()
+                .or_else(|| sample.and_then(|s| s.launched_model.clone()))
+                .or_else(|| state_row.as_ref().and_then(|s| s.launched_model.clone()))
+                .or_else(|| legacy_sample.and_then(|s| s.launched_model.clone())),
+        )
+        .source(
+            sample
+                .map(|s| s.source.clone())
+                .or_else(|| state_row.as_ref().and_then(|s| s.source.clone()))
+                .or_else(|| legacy_sample.map(|s| s.source.clone()))
+                .unwrap_or_else(|| "claude_transcript".to_owned()),
+        )
+        .maybe_driver(
+            sample
+                .and_then(|s| s.driver.clone())
+                .or_else(|| state_row.as_ref().and_then(|s| s.driver.clone()))
+                .or_else(|| legacy_sample.and_then(|s| s.driver.clone())),
+        )
+        .host_id(
+            sample
+                .map(|s| s.host_id.clone())
+                .or_else(|| state_row.as_ref().and_then(|s| s.host_id.clone()))
+                .or_else(|| legacy_sample.map(|s| s.host_id.clone()))
+                .unwrap_or_else(|| "local".to_owned()),
+        )
+        .build();
     let effective_status = snapshot
         .status
         .clone()
@@ -975,25 +1150,7 @@ fn upsert_facts_snapshot(
             fact.merge_with_previous(prev);
         }
         if previous.as_ref() != Some(&fact) {
-            upsert_fact_stmt.execute(params![
-                snapshot.session_id,
-                key,
-                fact.bucket_start_epoch_s,
-                fact.model_key,
-                fact.model,
-                fact.assistant_message_id,
-                fact.first_event_at,
-                fact.last_event_at,
-                fact.input_tokens,
-                fact.output_tokens,
-                fact.cache_creation_tokens,
-                fact.cache_creation_5m_tokens,
-                fact.cache_creation_1h_tokens,
-                fact.cache_read_tokens,
-                fact.rounds,
-                fact.agent_active_ms,
-                fact.usage_unavailable,
-            ])?;
+            execute_fact_upsert(&mut upsert_fact_stmt, &snapshot.session_id, key, &fact)?;
             touched_buckets.insert((fact.bucket_start_epoch_s, fact.model_key.clone()));
             if let Some(prev) = &previous
                 && (prev.bucket_start_epoch_s, &prev.model_key) != (fact.bucket_start_epoch_s, &fact.model_key)
@@ -1043,25 +1200,7 @@ fn upsert_facts_snapshot(
             fact.model_key = msg.model_key;
         }
         if previous.as_ref() != Some(&fact) {
-            upsert_fact_stmt.execute(params![
-                snapshot.session_id,
-                key,
-                fact.bucket_start_epoch_s,
-                fact.model_key,
-                fact.model,
-                fact.assistant_message_id,
-                fact.first_event_at,
-                fact.last_event_at,
-                fact.input_tokens,
-                fact.output_tokens,
-                fact.cache_creation_tokens,
-                fact.cache_creation_5m_tokens,
-                fact.cache_creation_1h_tokens,
-                fact.cache_read_tokens,
-                fact.rounds,
-                fact.agent_active_ms,
-                fact.usage_unavailable,
-            ])?;
+            execute_fact_upsert(&mut upsert_fact_stmt, &snapshot.session_id, key, &fact)?;
             touched_buckets.insert((fact.bucket_start_epoch_s, fact.model_key.clone()));
             if let Some(prev) = &previous
                 && (prev.bucket_start_epoch_s, &prev.model_key) != (fact.bucket_start_epoch_s, &fact.model_key)
@@ -1159,6 +1298,12 @@ fn upsert_facts_snapshot(
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let has_missing_fact = bucket_facts.iter().any(|f| f.source_missing);
+            let mut compactions_unknown = bucket_facts
+                .iter()
+                .any(|f| f.rounds.unwrap_or(0) > 0 && f.compactions.is_none());
+            let mut inbound_turns_unknown = bucket_facts
+                .iter()
+                .any(|f| f.rounds.unwrap_or(0) > 0 && f.inbound_turns.is_none());
             let mut summed: Option<CoordinatorUsageSlice> = None;
             for fact in bucket_facts {
                 let slice = fact.into_slice(&snapshot.session_id, &meta, &effective_status);
@@ -1173,7 +1318,18 @@ fn upsert_facts_snapshot(
                 .copied();
             let has_legacy_floor = legacy_floor.is_some();
             if let Some(old) = legacy_floor {
+                if old.rounds.unwrap_or(0) > 0 {
+                    if old.compactions.is_none() {
+                        compactions_unknown = true;
+                    }
+                    if old.inbound_turns.is_none() {
+                        inbound_turns_unknown = true;
+                    }
+                }
                 if let Some(total) = summed.as_mut() {
+                    if old.rounds.unwrap_or(0) > 0 && old.peak_context_tokens.is_none() {
+                        total.context_unknown = true;
+                    }
                     retain_counts(total, old);
                 } else {
                     let mut slice = old.clone();
@@ -1184,6 +1340,7 @@ fn upsert_facts_snapshot(
                 }
             }
             if let Some(mut slice) = summed {
+                finish_context(&mut slice, compactions_unknown, inbound_turns_unknown);
                 slice.usage_unavailable = if has_legacy_floor {
                     Some(LEGACY_FLOOR_GAP.to_owned())
                 } else if let Some(gap) = &snapshot.capture_gap {
@@ -1325,12 +1482,14 @@ fn upsert_facts_snapshot(
         source: Some(meta.source),
         driver: meta.driver,
         host_id: Some(meta.host_id),
+        experiment_arms: meta.experiment_arms,
     };
     if state_row.as_ref() != Some(&next_state) {
         conn.execute(
             "INSERT INTO coordinator_usage_capture_state (
-                 session_id, gap, legacy_slices, spawn_token, launched_model, source, driver, host_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 session_id, gap, legacy_slices, spawn_token, launched_model, source, driver, host_id,
+                 experiment_arms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(session_id) DO UPDATE SET
                  gap = excluded.gap,
                  legacy_slices = excluded.legacy_slices,
@@ -1338,7 +1497,8 @@ fn upsert_facts_snapshot(
                  launched_model = excluded.launched_model,
                  source = excluded.source,
                  driver = excluded.driver,
-                 host_id = excluded.host_id",
+                 host_id = excluded.host_id,
+                 experiment_arms = excluded.experiment_arms",
             params![
                 snapshot.session_id,
                 next_state.read_gap,
@@ -1348,6 +1508,7 @@ fn upsert_facts_snapshot(
                 next_state.source,
                 next_state.driver,
                 next_state.host_id,
+                next_state.experiment_arms,
             ],
         )?;
     }
@@ -1400,6 +1561,35 @@ fn sum_fact(total: &mut CoordinatorUsageSlice, fact: &CoordinatorUsageSlice) {
         total.cache_creation_5m_tokens = None;
         total.cache_creation_1h_tokens = None;
     }
+    total.peak_context_tokens = total.peak_context_tokens.max(fact.peak_context_tokens);
+    total.context_unknown |= fact.context_unknown;
+    total.compactions = match (total.compactions, fact.compactions) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (a, b) => a.or(b),
+    };
+    total.inbound_turns = match (total.inbound_turns, fact.inbound_turns) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (a, b) => a.or(b),
+    };
+}
+
+/// Settles a summed slice's context figures once every fact is in: a single
+/// call whose prompt size is unknown leaves the peak unknown, because the
+/// unseen call could be the largest; a single call fact that predates event
+/// counting (NULL compactions or inbound turns) leaves the corresponding
+/// bucket count unknown rather than reporting a partial sum. The marker is
+/// fact-level and is not stored.
+fn finish_context(slice: &mut CoordinatorUsageSlice, compactions_unknown: bool, inbound_turns_unknown: bool) {
+    if slice.context_unknown {
+        slice.peak_context_tokens = None;
+    }
+    if compactions_unknown {
+        slice.compactions = None;
+    }
+    if inbound_turns_unknown {
+        slice.inbound_turns = None;
+    }
+    slice.context_unknown = false;
 }
 
 pub(super) fn query_coordinator_cost_records(
@@ -1469,7 +1659,8 @@ pub(super) fn query_coordinator_usage_records(
                 model, input_tokens, output_tokens,
                 cache_creation_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens,
                 cache_read_tokens, rounds, agent_active_ms, usage_unavailable,
-                bucket_start_epoch_s
+                bucket_start_epoch_s, peak_context_tokens, compactions, inbound_turns,
+                experiment_arms
          FROM coordinator_usage_slices
          WHERE bucket_start_epoch_s >= ?1 AND bucket_start_epoch_s < ?2
          ORDER BY bucket_start_epoch_s ASC, id ASC",
@@ -1519,8 +1710,9 @@ fn map_usage_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
         // Hourly coordinator slices are not worker runs with a first-call context.
         first_call_context_tokens: None,
         first_call_cache_write_tokens: None,
-        peak_context_tokens: None,
-        compactions: None,
+        peak_context_tokens: row.get(21)?,
+        compactions: row.get(22)?,
+        inbound_turns: row.get(23)?,
         tool_calls_json: None,
         execution_started_at_epoch_s: Some(session_started_at),
         execution_finished_at_epoch_s: is_completed.then_some(session_last_event_at),
@@ -1535,7 +1727,7 @@ fn map_usage_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
         execution_launch_failed: false,
         owning_task_id: None,
         experiment_family_id: None,
-        experiment_arms: None,
+        experiment_arms: row.get(24)?,
         review_member_role: None,
     })
 }
@@ -1654,7 +1846,8 @@ mod tests {
                 DELETE FROM schema_migrations WHERE id IN (
                     '20261127_2215_coordinator_usage_facts',
                     '20261127_2305_coordinator_usage_capture_state',
-                    '{FACTS_TYPED_AND_INDEXES_MIGRATION_ID}'
+                    '{FACTS_TYPED_AND_INDEXES_MIGRATION_ID}',
+                    '{CONTEXT_EVENTS_MIGRATION_ID}'
                 );"
             ))
             .unwrap();
@@ -1692,7 +1885,8 @@ mod tests {
                 "DROP TABLE coordinator_usage_capture_state;
                 DELETE FROM schema_migrations WHERE id IN (
                     '20261127_2305_coordinator_usage_capture_state',
-                    '{FACTS_TYPED_AND_INDEXES_MIGRATION_ID}'
+                    '{FACTS_TYPED_AND_INDEXES_MIGRATION_ID}',
+                    '{CONTEXT_EVENTS_MIGRATION_ID}'
                 );"
             ))
             .unwrap();
@@ -1854,5 +2048,278 @@ mod tests {
         assert_eq!(db.cost_records_for_window(3_600, 7_200).unwrap().len(), 1);
         assert!(db.cost_records_for_window(0, 3_600).unwrap().is_empty());
         assert!(db.cost_records_for_window(7_200, 10_800).unwrap().is_empty());
+    }
+
+    /// A fact the way the transcript tail emits it: `message:` carries a call's
+    /// tokens and prompt size; `event:` carries a compaction or inbound turn.
+    fn call_fact(bucket: i64, peak: Option<i64>, input: i64) -> CoordinatorUsageSlice {
+        CoordinatorUsageSlice::builder()
+            .session_id("sess-1")
+            .source("claude_transcript")
+            .driver("claude")
+            .bucket_start_epoch_s(bucket)
+            .first_event_at(bucket + 5)
+            .last_event_at(bucket + 5)
+            .model("claude-opus-4-6")
+            .input_tokens(input)
+            .output_tokens(1)
+            .cache_creation_tokens(0)
+            .cache_read_tokens(0)
+            .rounds(1)
+            .maybe_peak_context_tokens(peak)
+            .context_unknown(peak.is_none())
+            .compactions(0)
+            .inbound_turns(0)
+            .build()
+    }
+
+    fn event_fact(bucket: i64, compactions: i64, inbound: i64, model: Option<&str>) -> CoordinatorUsageSlice {
+        CoordinatorUsageSlice::builder()
+            .maybe_model(model)
+            .session_id("sess-1")
+            .source("claude_transcript")
+            .driver("claude")
+            .bucket_start_epoch_s(bucket)
+            .first_event_at(bucket + 20)
+            .last_event_at(bucket + 20)
+            .compactions(compactions)
+            .inbound_turns(inbound)
+            .build()
+    }
+
+    fn facts_snapshot(facts: Vec<(&str, CoordinatorUsageSlice)>, arms: Option<&str>) -> CoordinatorSessionSnapshot {
+        CoordinatorSessionSnapshot::builder()
+            .session_id("sess-1")
+            .facts(facts.into_iter().map(|(key, fact)| (key.to_owned(), fact)).collect())
+            .maybe_experiment_arms(arms)
+            .build()
+    }
+
+    const OPUS: Option<&str> = Some("claude-opus-4-6");
+
+    fn coordinator_runs(db: &WorkDb) -> Vec<UsageRunRecord> {
+        db.usage_records_for_window(0, 100_000).unwrap().runs
+    }
+
+    #[test]
+    fn context_figures_are_summed_per_slice_and_event_slices_stay_tokenless() {
+        let (_dir, db) = open_db();
+        db.upsert_coordinator_session_usage(&facts_snapshot(
+            vec![
+                ("message:m1", call_fact(3_600, Some(100), 10)),
+                ("message:m2", call_fact(3_600, Some(180), 20)),
+                ("event:c1", event_fact(3_600, 1, 0, OPUS)),
+                ("event:i1", event_fact(3_600, 0, 1, OPUS)),
+                ("event:i2", event_fact(3_600, 0, 1, OPUS)),
+                // An event in an hour with no calls makes its own tokenless slice.
+                ("event:i3", event_fact(7_200, 0, 1, None)),
+            ],
+            None,
+        ))
+        .unwrap();
+        let runs = coordinator_runs(&db);
+        assert_eq!(runs.len(), 2);
+        let busy = runs.iter().find(|r| r.run_created_at_epoch_s == 3_600).unwrap();
+        assert_eq!(busy.peak_context_tokens, Some(180));
+        assert_eq!(busy.compactions, Some(1));
+        assert_eq!(busy.inbound_turns, Some(2));
+        assert_eq!(busy.input_tokens, Some(30));
+        let quiet = runs.iter().find(|r| r.run_created_at_epoch_s == 7_200).unwrap();
+        assert_eq!(quiet.rounds, None);
+        assert_eq!(quiet.peak_context_tokens, None);
+        assert_eq!(quiet.input_tokens, None, "an event adds no tokens");
+        assert_eq!(quiet.inbound_turns, Some(1));
+
+        // Re-reading is idempotent: the same facts never double count.
+        db.upsert_coordinator_session_usage(&facts_snapshot(
+            vec![
+                ("event:i1", event_fact(3_600, 0, 1, OPUS)),
+                ("message:m1", call_fact(3_600, Some(100), 10)),
+            ],
+            None,
+        ))
+        .unwrap();
+        let busy = coordinator_runs(&db)
+            .into_iter()
+            .find(|r| r.run_created_at_epoch_s == 3_600)
+            .unwrap();
+        assert_eq!(busy.inbound_turns, Some(2));
+        assert_eq!(busy.compactions, Some(1));
+        assert_eq!(busy.peak_context_tokens, Some(180));
+    }
+
+    #[test]
+    fn one_call_with_an_unknown_prompt_size_leaves_the_slice_peak_unknown() {
+        let (_dir, db) = open_db();
+        db.upsert_coordinator_session_usage(&facts_snapshot(
+            vec![
+                ("message:m1", call_fact(3_600, Some(500), 10)),
+                ("message:m2", call_fact(3_600, None, 20)),
+            ],
+            None,
+        ))
+        .unwrap();
+        let runs = coordinator_runs(&db);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0].peak_context_tokens, None,
+            "the unseen call could be larger than 500, so no peak is claimed"
+        );
+        assert_eq!(runs[0].input_tokens, Some(30), "tokens are unaffected");
+
+        // A later read that exposes the size settles the figure; it never
+        // regresses to unknown once known.
+        db.upsert_coordinator_session_usage(&facts_snapshot(
+            vec![("message:m2", call_fact(3_600, Some(900), 20))],
+            None,
+        ))
+        .unwrap();
+        assert_eq!(coordinator_runs(&db)[0].peak_context_tokens, Some(900));
+        db.upsert_coordinator_session_usage(&facts_snapshot(vec![("message:m2", call_fact(3_600, None, 20))], None))
+            .unwrap();
+        assert_eq!(coordinator_runs(&db)[0].peak_context_tokens, Some(900));
+    }
+
+    #[test]
+    fn experiment_arms_are_set_once_when_the_session_is_first_captured() {
+        let (_dir, db) = open_db();
+        db.upsert_coordinator_session_usage(&facts_snapshot(
+            vec![("message:m1", call_fact(3_600, Some(100), 10))],
+            Some(r#"{"coordinator_size_rotation":"treatment"}"#),
+        ))
+        .unwrap();
+        // The flag changes while the session keeps running.
+        db.upsert_coordinator_session_usage(&facts_snapshot(
+            vec![("message:m2", call_fact(7_200, Some(100), 10))],
+            Some("{}"),
+        ))
+        .unwrap();
+        let runs = coordinator_runs(&db);
+        assert_eq!(runs.len(), 2);
+        for run in &runs {
+            assert_eq!(
+                run.experiment_arms.as_deref(),
+                Some(r#"{"coordinator_size_rotation":"treatment"}"#),
+                "every slice of a session reports the arms it started under"
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_captured_before_arms_were_recorded_stays_not_recorded() {
+        let (_dir, db) = open_db();
+        // Captured without a resolver, as every session was before arms existed.
+        db.upsert_coordinator_session_usage(&facts_snapshot(
+            vec![("message:m1", call_fact(3_600, Some(100), 10))],
+            None,
+        ))
+        .unwrap();
+        db.upsert_coordinator_session_usage(&facts_snapshot(
+            vec![("message:m2", call_fact(3_600, Some(100), 10))],
+            Some(r#"{"coordinator_size_rotation":"treatment"}"#),
+        ))
+        .unwrap();
+        assert!(
+            coordinator_runs(&db).iter().all(|r| r.experiment_arms.is_none()),
+            "a flag turned on later is never read back onto earlier usage"
+        );
+    }
+
+    #[test]
+    fn migration_is_idempotent_and_marks_legacy_facts_context_unknown() {
+        let (dir, db) = open_db();
+        let path = db.path().to_path_buf();
+        db.upsert_coordinator_session_usage(&facts_snapshot(
+            vec![("message:m1", call_fact(3_600, Some(100), 10))],
+            None,
+        ))
+        .unwrap();
+        {
+            // Shape the stored fact as a pre-migration row: no recorded size.
+            let conn = db.connect().unwrap();
+            conn.execute_batch(&format!(
+                "UPDATE coordinator_usage_facts
+                    SET peak_context_tokens = NULL, context_unknown = 0, compactions = NULL, inbound_turns = NULL;
+                 UPDATE coordinator_usage_slices
+                    SET peak_context_tokens = NULL, compactions = NULL, inbound_turns = NULL;
+                 DELETE FROM schema_migrations WHERE id = '{CONTEXT_EVENTS_MIGRATION_ID}';"
+            ))
+            .unwrap();
+        }
+        drop(db);
+        let upgraded = WorkDb::open(path).unwrap();
+        let conn = upgraded.connect().unwrap();
+        let unknown: i64 = conn
+            .query_row(
+                "SELECT context_unknown FROM coordinator_usage_facts WHERE fact_id = 'message:m1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(unknown, 1, "a legacy fact has no recorded prompt size until re-read");
+        drop(conn);
+        let runs = coordinator_runs(&upgraded);
+        assert_eq!(
+            runs[0].peak_context_tokens, None,
+            "legacy slices report no figure, never zero"
+        );
+        assert_eq!(runs[0].compactions, None);
+        assert_eq!(runs[0].inbound_turns, None);
+        drop(dir);
+    }
+
+    #[test]
+    fn kept_legacy_fact_in_same_bucket_keeps_peak_compactions_and_inbound_unknown() {
+        let (dir, db) = open_db();
+        let path = db.path().to_path_buf();
+        db.upsert_coordinator_session_usage(&facts_snapshot(
+            vec![("message:legacy", call_fact(3_600, Some(100), 10))],
+            None,
+        ))
+        .unwrap();
+        {
+            let conn = db.connect().unwrap();
+            conn.execute_batch(&format!(
+                "UPDATE coordinator_usage_facts
+                    SET peak_context_tokens = NULL, context_unknown = 0, compactions = NULL, inbound_turns = NULL;
+                 UPDATE coordinator_usage_slices
+                    SET peak_context_tokens = NULL, compactions = NULL, inbound_turns = NULL;
+                 DELETE FROM schema_migrations WHERE id = '{CONTEXT_EVENTS_MIGRATION_ID}';"
+            ))
+            .unwrap();
+        }
+        drop(db);
+        let upgraded = WorkDb::open(path).unwrap();
+        // A later incremental snapshot adds a newly scanned call and event fact
+        // in the same hour bucket while the legacy fact is missing from the
+        // reread and kept. Its unknown state must not be overwritten by the new
+        // facts' known values.
+        let mut event = call_fact(3_600, None, 20);
+        event.rounds = None;
+        event.peak_context_tokens = None;
+        event.context_unknown = false;
+        event.compactions = Some(1);
+        event.inbound_turns = Some(2);
+        upgraded
+            .upsert_coordinator_session_usage(&facts_snapshot(
+                vec![("message:new", call_fact(3_600, Some(50_000), 15)), ("event:c1", event)],
+                None,
+            ))
+            .unwrap();
+        let runs = coordinator_runs(&upgraded);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0].peak_context_tokens, None,
+            "a kept legacy fact with unknown prompt size keeps the bucket peak unknown"
+        );
+        assert_eq!(
+            runs[0].compactions, None,
+            "a kept legacy fact predating event counts keeps bucket compactions unknown"
+        );
+        assert_eq!(
+            runs[0].inbound_turns, None,
+            "a kept legacy fact predating event counts keeps bucket inbound turns unknown"
+        );
+        drop(dir);
     }
 }

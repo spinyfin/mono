@@ -77,6 +77,8 @@ Two experiments that rewrite the same instructions, or reshape the same review, 
 
 **The rule is enforced, not advised.** If two experiments in one lane are switched on, the one registered first runs and the other resolves to off and records nothing. An experiment held back by a missing required flag does not hold its lane. Experiments with no lane may overlap with anything and are kept apart by independent assignment.
 
+**The coordinator records its arms too.** The coordinator is a singleton session, not a task family, so only experiments in the `coordinator_context` lane apply to it. The spawn path writes those arms onto the live coordinator record, and usage capture copies them onto the live session: `boss cost rows --filter pipeline_stage=coordinator_session --group-by experiment_arm` groups its tokens, peak context, compactions and inbound turns by them. The set is `{}` ("recorded, nothing running") while no coordinator experiment is registered, and `not_recorded` for a historical transcript with no spawn record or a session captured before arms were recorded. It is set once and never rewritten, so a flag change shows up from the next session on.
+
 Run at most four experiments at once. The fall-back read for a surprising result is one experiment inside the control arms of the others, and each extra experiment halves the families per arm.
 
 ## Experiments

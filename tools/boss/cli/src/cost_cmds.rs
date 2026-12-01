@@ -1078,7 +1078,13 @@ fn usage_tree_rows(
         depth: UsageDepth,
         usd: bool,
     ) {
-        let [rounds, peak, compacted] = node_call_cells(&execution.calls);
+        let [rounds, peak, compacted] = if let Some(context) = &execution.coordinator_context {
+            let [rounds, ..] = node_call_cells(&execution.calls);
+            let [peak, compacted] = coordinator_context_cells(context);
+            [rounds, peak, compacted]
+        } else {
+            node_call_cells(&execution.calls)
+        };
         let [tools_total, read_search, poll_wait_ci] = node_tool_call_cells(&execution.tool_calls);
         let mut row = vec![
             format!("{indent}{} ({})", execution.kind, execution.spend_class.as_str()),
@@ -1172,8 +1178,33 @@ fn run_call_cells(run: &boss_protocol::RunUsageRow) -> [String; 3] {
     [
         cell(run.rounds, |rounds| rounds.to_string()),
         cell(run.peak_context_tokens, format_tokens),
-        cell(run.compactions, |compactions| compactions.to_string()),
+        match run.inbound_turns {
+            // A coordinator slice also counts the turns an inbound message started.
+            Some(inbound) => format!(
+                "{}, {inbound} inbound",
+                cell(run.compactions, |compactions| compactions.to_string())
+            ),
+            None => cell(run.compactions, |compactions| compactions.to_string()),
+        },
     ]
+}
+
+/// The peak and compactions columns of a coordinator session row, printed
+/// directly from the engine's per-session summary: the largest peak across
+/// every slice, and the compactions with inbound-message turns beside them.
+/// Any figure unknown for any contributing slice is `None` and renders as a
+/// dash, never a partial max or sum.
+fn coordinator_context_cells(summary: &boss_protocol::CoordinatorContextSummary) -> [String; 2] {
+    let peak = summary
+        .peak_context_tokens
+        .map_or_else(|| NO_FIGURE.to_owned(), |peak| format!("max {}", format_tokens(peak)));
+    let compactions = summary
+        .compactions
+        .map_or_else(|| NO_FIGURE.to_owned(), |sum| sum.to_string());
+    let inbound = summary
+        .inbound_turns
+        .map_or_else(|| NO_FIGURE.to_owned(), |sum| sum.to_string());
+    [peak, format!("{compactions}, {inbound} inbound")]
 }
 
 /// The three call columns of a task or execution row: the average rounds per
@@ -2104,6 +2135,41 @@ mod tests {
             ["3", "—", "—"],
             "a peak or compaction count that was not recorded is a dash, never 0"
         );
+    }
+
+    #[test]
+    fn coordinator_rows_show_peak_compactions_and_inbound_turns_and_never_a_partial_sum() {
+        let summary = |peak, compactions, inbound| boss_protocol::CoordinatorContextSummary {
+            peak_context_tokens: peak,
+            compactions,
+            inbound_turns: inbound,
+            sessions: 1,
+        };
+        assert_eq!(
+            coordinator_context_cells(&summary(Some(173_801), Some(3), Some(5))),
+            ["max 173,801", "3, 5 inbound"]
+        );
+        assert_eq!(
+            coordinator_context_cells(&summary(None, None, None)),
+            ["—", "—, — inbound"],
+            "a peak or count unknown for any slice is a dash, never a partial max or sum"
+        );
+        assert_eq!(
+            coordinator_context_cells(&summary(None, Some(2), Some(4))),
+            ["—", "2, 4 inbound"],
+            "an unknown peak renders as a dash even when counts are known"
+        );
+        let slice = boss_protocol::RunUsageRow::builder()
+            .run_id("slice")
+            .coverage(boss_protocol::RunCoverage::Measured)
+            .created_at_epoch_s(1)
+            .host_id("local")
+            .input_convention(boss_protocol::InputConvention::Net)
+            .status("completed")
+            .compactions(2)
+            .inbound_turns(5)
+            .build();
+        assert_eq!(run_call_cells(&slice)[2], "2, 5 inbound");
     }
 
     #[test]
