@@ -1,5 +1,25 @@
 import SwiftUI
 
+enum WorkItemCostDetailsPreference {
+    static let key = "workItemCostDetailsExpanded"
+    /// Collapsed until the user opens it; persisted app-wide via `key`.
+    static let defaultExpanded = false
+}
+
+enum WorkItemCostRefresh {
+    /// Refresh lives in expanded report content when a report exists. After a
+    /// failed first load there is no report, so the control has to sit beside
+    /// the error. A later refresh failure keeps that control on the error row
+    /// so retry stays available while the header is collapsed.
+    static func showsBesideError(error: String?) -> Bool {
+        error != nil
+    }
+
+    static func showsInExpandedContent(hasReport: Bool, error: String?) -> Bool {
+        hasReport && error == nil
+    }
+}
+
 /// A work item's lifetime cost, from the engine's `get_work_item_cost_report`
 /// with the item's revisions rolled up: tokens by class, runs, and an estimated
 /// USD figure when the shared Estimated USD toggle is on. The engine computes
@@ -9,6 +29,7 @@ struct WorkItemCostSection: View {
     let workItemId: String
 
     @AppStorage(TokenUsageEstimatePreference.key, store: BossDefaults.store) private var estimateUsd = false
+    @AppStorage(WorkItemCostDetailsPreference.key, store: BossDefaults.store) private var detailsExpanded = WorkItemCostDetailsPreference.defaultExpanded
     @Environment(\.openWindow) private var openWindow
 
     private var state: WorkItemCostSessionState {
@@ -19,16 +40,24 @@ struct WorkItemCostSection: View {
         VStack(alignment: .leading, spacing: 8) {
             header
             if let message = state.error {
-                Label(message, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .accessibilityIdentifier("work-item-cost-error")
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Label(message, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .accessibilityIdentifier("work-item-cost-error")
+                    Spacer(minLength: 8)
+                    if WorkItemCostRefresh.showsBesideError(error: state.error) {
+                        refreshCostButton
+                    }
+                }
             }
             if let report = state.report {
                 // While a re-request is in flight the estimate is hidden rather than shown as
                 // "no estimate": the cached reply may predate the toggle's current setting.
-                content(TokenUsageFormatter.workItemCostSummary(report, estimateUsd: estimateUsd && !state.loading))
-                    .opacity(state.error != nil ? 0.55 : 1)
+                if detailsExpanded {
+                    content(TokenUsageFormatter.workItemCostSummary(report, estimateUsd: estimateUsd && !state.loading))
+                        .opacity(state.error != nil ? 0.55 : 1)
+                }
             } else if state.loading {
                 ProgressView().controlSize(.small)
             } else if !model.isConnected {
@@ -71,35 +100,87 @@ struct WorkItemCostSection: View {
     }
 
     private var header: some View {
-        HStack(spacing: 8) {
-            Text("Cost").font(.headline)
-            Spacer()
-            Toggle("Estimated USD", isOn: $estimateUsd)
-                .toggleStyle(.checkbox)
-                .font(.caption)
+        HStack(spacing: 6) {
+            summaryHeader
+            Spacer(minLength: 0)
+            controls
+        }
+        .lineLimit(1)
+    }
+
+    private var summaryHeader: some View {
+        HStack(spacing: 6) {
             Button {
-                request()
+                detailsExpanded.toggle()
             } label: {
-                Image(systemName: "arrow.clockwise")
+                HStack(spacing: 4) {
+                    Image(systemName: detailsExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                    Text("Cost").font(.headline)
+                }
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Cost details")
+            .accessibilityValue(detailsExpanded ? "Expanded" : "Collapsed")
+            .help(detailsExpanded ? "Hide cost details" : "Show cost details")
+            .accessibilityIdentifier("work-item-cost-disclosure")
+            if let report = state.report {
+                let summary = TokenUsageFormatter.workItemCostSummary(report, estimateUsd: estimateUsd && !state.loading)
+                Text(summary.compactTotal)
+                    .font(.callout.weight(.semibold))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help("Total tokens: \(summary.total.display)")
+                Text(summary.compactRuns)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .help(summary.runs)
+            }
+        }
+    }
+
+    private func openTokenUsage() {
+        model.openWorkItemInTokenUsage(workItemId: workItemId)
+        openWindow(id: "token-usage")
+    }
+
+    private var refreshCostButton: some View {
+        Button("Refresh cost", systemImage: "arrow.clockwise", action: request)
             .buttonStyle(.borderless)
             .disabled(!model.isConnected)
             .help(model.isConnected ? "Refresh cost" : "Waiting for engine connection")
-            Button("Open in Token Usage") {
-                model.openWorkItemInTokenUsage(workItemId: workItemId)
-                openWindow(id: "token-usage")
+            .accessibilityIdentifier("work-item-cost-refresh")
+    }
+
+    private var controls: some View {
+        HStack(spacing: 8) {
+            Toggle("Est. USD", isOn: $estimateUsd)
+                .accessibilityLabel("Estimated USD")
+                .help("Estimated USD")
+                .toggleStyle(.checkbox)
+                .font(.caption)
+            Button(action: openTokenUsage) {
+                Image(systemName: "arrow.up.forward.square")
             }
-            .buttonStyle(.link)
-            .font(.caption)
-            .disabled(state.report == nil)
-            .help(openTokenUsageHelp)
-            .accessibilityIdentifier("work-item-cost-open-token-usage")
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Open in Token Usage")
+                .disabled(state.report == nil)
+                .help("Open in Token Usage. \(openTokenUsageHelp)")
+                .accessibilityIdentifier("work-item-cost-open-token-usage")
         }
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     @ViewBuilder
     private func content(_ summary: TokenUsageFormatter.WorkItemCostSummary) -> some View {
         VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                if WorkItemCostRefresh.showsInExpandedContent(hasReport: state.report != nil, error: state.error) {
+                    refreshCostButton
+                }
+                Spacer()
+            }
             HStack(alignment: .firstTextBaseline) {
                 Text("Total tokens")
                     .font(.caption)
@@ -157,7 +238,7 @@ struct WorkItemCostSection: View {
                     .foregroundStyle(.orange)
             }
             if !summary.executions.isEmpty {
-                Text("By execution")
+                Text("By execution · top \(TokenUsageFormatter.maxExecutionRows) by tokens")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .padding(.top, 2)
@@ -176,6 +257,11 @@ struct WorkItemCostSection: View {
                             .foregroundStyle(execution.total.isUnknown ? .secondary : .primary)
                             .monospacedDigit()
                     }
+                }
+                if summary.remainingExecutions > 0 {
+                    Button("\(summary.remainingExecutions) more… Open in Token Usage", action: openTokenUsage)
+                        .buttonStyle(.link)
+                        .font(.caption)
                 }
             }
         }

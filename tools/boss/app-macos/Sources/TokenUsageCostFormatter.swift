@@ -150,6 +150,8 @@ extension TokenUsageFormatter {
         "\(utcDateString(epochS: sinceEpochS)) to \(utcDateString(epochS: untilEpochS)) UTC"
     }
 
+    static let maxExecutionRows = 5
+
     // MARK: - Work item cost
 
     struct ClassFigure: Equatable, Sendable {
@@ -169,8 +171,11 @@ extension TokenUsageFormatter {
     /// Everything the work-item cost section renders, so the view stays layout.
     struct WorkItemCostSummary: Equatable, Sendable {
         var total: Figure
+        var compactTotal: String { total.isUnknown ? "not recorded" : total.display }
         var classes: [ClassFigure]
         var runs: String
+        var compactRuns: String
+        var remainingExecutions: Int
         var runsDetail: String?
         var revisions: String
         var activeTime: String
@@ -225,7 +230,13 @@ extension TokenUsageFormatter {
             notes.append(reason)
         }
 
-        let executions = report.byExecution.map { row in
+        let ranked = report.byExecution.sorted { lhs, rhs in
+            if lhs.measurement.totalTokens != rhs.measurement.totalTokens {
+                return lhs.measurement.totalTokens > rhs.measurement.totalTokens
+            }
+            return lhs.executionId < rhs.executionId
+        }
+        let executions = ranked.prefix(maxExecutionRows).map { row in
             ExecutionFigure(
                 id: row.executionId,
                 kind: row.kind,
@@ -244,6 +255,8 @@ extension TokenUsageFormatter {
             total: total,
             classes: classes,
             runs: "\(overall.runsMeasured) of \(overall.runsTotal) runs measured",
+            compactRuns: "\(overall.runsMeasured)/\(overall.runsTotal) runs",
+            remainingExecutions: max(0, report.byExecution.count - executions.count),
             runsDetail: runsDetail.isEmpty ? nil : runsDetail.joined(separator: " · "),
             revisions: revisionsSentence(report.revisionsIncluded),
             activeTime: overall.runsMeasured == 0 ? "—" : duration(ms: overall.agentActiveMs),
