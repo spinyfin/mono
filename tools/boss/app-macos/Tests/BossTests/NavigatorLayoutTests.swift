@@ -132,20 +132,13 @@ final class NavigatorLayoutTests: XCTestCase {
         }
     }
 
-    func testBriefPreviewControllerResolvesHeadingsOffTheClickFrame() async throws {
+    func testBriefPreviewControllerPreparesDefaultFoldsAfterTheClickFrame() async throws {
         let cache = PreparedMarkdownCache(maxEntries: 8, maxTotalBytes: 1024 * 1024)
-        let controller = NavigatorBriefPreviewController(cache: cache) { key in
-            await MainActor.run {
-                PreparedMarkdownDocument.prepare(
-                    source: key.source, collapsedHeadings: key.collapsedHeadings, baseURL: key.baseURL
-                )
-            }
-        }
+        let controller = NavigatorBriefPreviewController(cache: cache)
         let source = "# \(RevisionBriefCollapsibleHeadings.hardRule)\n\nBoilerplate."
         controller.select(
             source: source,
-            documentID: "doc",
-            resolveHeadings: { RevisionBriefCollapsibleHeadings.collapsedByDefault(in: $0) }
+            documentID: "doc"
         )
         // Synchronously after the call: loading, nothing parsed yet.
         XCTAssertTrue(controller.state?.isLoading == true)
@@ -166,7 +159,8 @@ final class NavigatorLayoutTests: XCTestCase {
             await MainActor.run {
                 loadCalls += 1
                 return PreparedMarkdownDocument.prepare(
-                    source: key.source, collapsedHeadings: key.collapsedHeadings, baseURL: key.baseURL
+                    source: key.source, collapsedHeadings: key.collapsedHeadings, baseURL: key.baseURL,
+                    automaticBriefFolding: key.automaticBriefFolding
                 )
             }
         }
@@ -178,16 +172,14 @@ final class NavigatorLayoutTests: XCTestCase {
             XCTAssertEqual(controller.state?.preparedDocument?.key.source, source)
         }
         let plain = "# Plain brief\n\nNo fold heading."
-        let resolve: @Sendable (String) -> Set<String> = { _ in [] }
 
         // Cold document with an empty heading result must still load.
-        controller.select(source: plain, documentID: "a", resolveHeadings: resolve)
+        controller.select(source: plain, documentID: "a")
         XCTAssertTrue(controller.state?.isLoading == true)
         try await waitReady(plain)
         XCTAssertEqual(loadCalls, 1)
 
-        // Already-cached document (fresh controller, shared cache): heading
-        // completion consults the cache instead of staying on .loading.
+        // A fresh controller consults the shared cache before entering loading.
         let second = NavigatorBriefPreviewController(cache: cache) { _ in
             XCTFail("loader must not run for a cached document")
             return PreparedMarkdownDocument(
@@ -195,11 +187,7 @@ final class NavigatorLayoutTests: XCTestCase {
                 chunks: [], parsed: [], editorialTopSpacings: [], documentMeasure: 0
             )
         }
-        second.select(source: plain, documentID: "a", resolveHeadings: resolve)
-        let deadline = Date().addingTimeInterval(5)
-        while second.state?.preparedDocument == nil, Date() < deadline {
-            try await Task.sleep(for: .milliseconds(5))
-        }
+        second.select(source: plain, documentID: "a")
         XCTAssertNotNil(second.state?.preparedDocument)
     }
 
@@ -208,35 +196,61 @@ final class NavigatorLayoutTests: XCTestCase {
         let controller = NavigatorBriefPreviewController(cache: cache) { key in
             await MainActor.run {
                 PreparedMarkdownDocument.prepare(
-                    source: key.source, collapsedHeadings: key.collapsedHeadings, baseURL: key.baseURL
+                    source: key.source, collapsedHeadings: key.collapsedHeadings, baseURL: key.baseURL,
+                    automaticBriefFolding: key.automaticBriefFolding
                 )
             }
         }
-        let resolve: @Sendable (String) -> Set<String> = { _ in [] }
         func settle(_ source: String) async throws {
             let deadline = Date().addingTimeInterval(5)
             while controller.state?.preparedDocument?.key.source != source, Date() < deadline {
                 try await Task.sleep(for: .milliseconds(5))
             }
         }
-        controller.select(source: "# A\n\nOne.", documentID: "a", resolveHeadings: resolve)
+        controller.select(source: "# A\n\nOne.", documentID: "a")
         try await settle("# A\n\nOne.")
-        controller.select(source: "# B\n\nTwo.", documentID: "b", resolveHeadings: resolve)
+        controller.select(source: "# B\n\nTwo.", documentID: "b")
         try await settle("# B\n\nTwo.")
-        controller.select(source: "# A\n\nOne.", documentID: "a", resolveHeadings: resolve)
+        controller.select(source: "# A\n\nOne.", documentID: "a")
         XCTAssertEqual(controller.state?.preparedDocument?.key.source, "# A\n\nOne.")
     }
 
-    func testBriefPreviewRequestIgnoresHeadingDetection() {
-        let hard = "# \(RevisionBriefCollapsibleHeadings.hardRule)\n\nBody."
-        XCTAssertEqual(
-            NavigatorBriefPreviewRequest(source: hard, documentID: "d"),
-            NavigatorBriefPreviewRequest(source: hard, documentID: "d")
-        )
-        XCTAssertNotEqual(
-            NavigatorBriefPreviewRequest(source: hard, documentID: "d"),
-            NavigatorBriefPreviewRequest(source: hard, documentID: "e")
-        )
+    func testFirstChunkAppearanceIdentityIsStableAcrossViewEvaluations() {
+        let signpost = NavigatorBriefSwitchSignpost()
+        let first = MarkdownFirstChunkAppearance(signpost: signpost, documentID: "a")
+        XCTAssertEqual(first, MarkdownFirstChunkAppearance(signpost: signpost, documentID: "a"))
+        XCTAssertNotEqual(first, MarkdownFirstChunkAppearance(signpost: signpost, documentID: "b"))
+        XCTAssertNotEqual(first, MarkdownFirstChunkAppearance(signpost: NavigatorBriefSwitchSignpost(), documentID: "a"))
+    }
+
+    func testBriefSourceSelectionDefersAndDeduplicatesPreparation() async throws {
+        let cache = PreparedMarkdownCache()
+        var calls = 0
+        let controller = NavigatorBriefPreviewController(cache: cache) { key in
+            await MainActor.run {
+                calls += 1
+                return PreparedMarkdownDocument.prepare(
+                    source: key.source, collapsedHeadings: [], baseURL: key.baseURL,
+                    automaticBriefFolding: key.automaticBriefFolding
+                )
+            }
+        }
+        let source = "# \(RevisionBriefCollapsibleHeadings.hardRule)\n\nRules."
+        controller.select(source: source, documentID: "doc")
+        controller.select(source: source, documentID: "doc")
+        XCTAssertEqual(calls, 0, "selection must yield before parsing")
+        let deadline = Date().addingTimeInterval(5)
+        while controller.state?.preparedDocument == nil, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(controller.state?.preparedDocument?.key.collapsedHeadings,
+                       [RevisionBriefCollapsibleHeadings.hardRule])
+        controller.select(source: source, documentID: "doc")
+        XCTAssertEqual(calls, 1)
+        let remounted = NavigatorBriefPreviewController(cache: cache)
+        remounted.select(source: source, documentID: "doc")
+        XCTAssertNotNil(remounted.state?.preparedDocument, "warm remount must be synchronous")
     }
 
     func testBriefPreviewControllerShowsImmediateLoadingRejectsStaleRepliesAndCaches() async throws {
@@ -322,15 +336,29 @@ final class NavigatorLayoutTests: XCTestCase {
         try await waitUntil("edited B ready") { controller.state?.preparedDocument?.key == editedB }
     }
 
+    func testAutomaticBriefFoldingUsesOnlyStructuralHeadings() {
+        let hard = RevisionBriefCollapsibleHeadings.hardRule
+        for source in ["```\n# \(hard)\n```", "Ordinary text: \(hard)", "# HARD RULE: no punting"] {
+            let prepared = PreparedMarkdownDocument.prepare(
+                source: source, collapsedHeadings: [], baseURL: nil, automaticBriefFolding: true
+            )
+            XCTAssertTrue(prepared.key.collapsedHeadings.isEmpty)
+            XCTAssertFalse(prepared.chunks.contains {
+                if case .collapsible = $0 { return true }
+                return false
+            })
+        }
+    }
+
     func testPreparedMarkdownCollapsesHardRuleAndPreservesFindings() {
         let source = RevisionBriefCaptureFixture.engineShaped
-        let collapsed = RevisionBriefCollapsibleHeadings.collapsedByDefault(in: source)
-        XCTAssertEqual(collapsed, [RevisionBriefCollapsibleHeadings.hardRule])
+        let collapsed: Set<String> = [RevisionBriefCollapsibleHeadings.hardRule]
 
         let prepared = PreparedMarkdownDocument.prepare(
             source: source,
-            collapsedHeadings: collapsed,
-            baseURL: nil
+            collapsedHeadings: [],
+            baseURL: nil,
+            automaticBriefFolding: true
         )
         let legacyChunks = MarkdownHeadingSections.chunks(in: source, collapsibleHeadings: collapsed)
         XCTAssertEqual(prepared.chunks, legacyChunks)

@@ -257,6 +257,7 @@ private struct StructuredTextHeightKey: PreferenceKey {
 @MainActor
 final class MarkdownChunkAppearProbe {
     private(set) var appeared: Set<Int> = []
+    var columnAppearGenerations: [Int] = []
     func record(_ index: Int) { appeared.insert(index) }
 }
 
@@ -271,23 +272,28 @@ extension EnvironmentValues {
     }
 }
 
-/// Whether the column's `onAppear` must bump the highlight generation. Only an
-/// unprepared document needs it; a prepared one supplies parsed chunks up front.
-enum MarkdownAppearHighlightNudge {
-    static func isNeeded(matchingPrepared: PreparedMarkdownDocument?) -> Bool {
-        matchingPrepared == nil
-    }
-}
-
 /// Optional callback fired when the document's first chunk (plain or collapsed)
 /// appears. Generic hook so callers can measure click-to-content time without
 /// the renderer knowing about them.
+struct MarkdownFirstChunkAppearance: Equatable {
+    let signpost: NavigatorBriefSwitchSignpost
+    let documentID: String
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.signpost === rhs.signpost && lhs.documentID == rhs.documentID
+    }
+
+    @MainActor func callAsFunction() {
+        signpost.end(documentID: documentID)
+    }
+}
+
 private struct MarkdownFirstChunkAppearKey: EnvironmentKey {
-    static var defaultValue: (@MainActor () -> Void)? { nil }
+    static var defaultValue: MarkdownFirstChunkAppearance? { nil }
 }
 
 extension EnvironmentValues {
-    var markdownFirstChunkAppear: (@MainActor () -> Void)? {
+    var markdownFirstChunkAppear: MarkdownFirstChunkAppearance? {
         get { self[MarkdownFirstChunkAppearKey.self] }
         set { self[MarkdownFirstChunkAppearKey.self] = newValue }
     }
@@ -313,6 +319,7 @@ private struct MarkdownDocumentColumn: View {
     let initialFragment: String?
     @Environment(\.openWindow) private var openWindow
     @Environment(\.markdownFirstChunkAppear) private var firstChunkAppear
+    @Environment(\.markdownChunkAppearProbe) private var columnProbe
     @Environment(\.markdownRepositoryContext) private var repositoryContext
     let projectShortID: String
     let clickStartTime: Date?
@@ -366,7 +373,10 @@ private struct MarkdownDocumentColumn: View {
     }
 
     private var matchingPrepared: PreparedMarkdownDocument? {
-        guard let preparedDocument, preparedDocument.key == currentPreparedKey else { return nil }
+        guard let preparedDocument,
+              preparedDocument.key.source == source,
+              preparedDocument.key.collapsedHeadings == collapsedByDefaultHeadings,
+              preparedDocument.key.baseURL == baseURL else { return nil }
         return preparedDocument
     }
 
@@ -485,9 +495,10 @@ private struct MarkdownDocumentColumn: View {
             // StructuredText re-parses only when its tagged markup changes. A
             // prepared document supplies its parsed chunks up front, so bumping
             // here would re-parse and re-lay-out every visible chunk for nothing.
-            if MarkdownAppearHighlightNudge.isNeeded(matchingPrepared: matchingPrepared) {
+            if matchingPrepared == nil {
                 highlightGeneration &+= 1
             }
+            columnProbe?.columnAppearGenerations.append(highlightGeneration)
             if findState.isActive {
                 syncFindState()
             }

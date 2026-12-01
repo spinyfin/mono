@@ -111,68 +111,26 @@ final class NavigatorBriefPreviewController: ObservableObject {
                 source: key.source,
                 collapsedHeadings: key.collapsedHeadings,
                 baseURL: key.baseURL,
+                automaticBriefFolding: key.automaticBriefFolding,
                 precomputedMeasure: measure,
                 precomputedLineStarts: lineStarts
             )
         }
     }
 
-    /// Fold-by-default headings already resolved per source, so repeat switches
-    /// never re-run heading detection.
-    private var headingsMemo: [String: Set<String>] = [:]
-
-    /// Like `select(_:documentID:)`, but resolves the fold-by-default headings
-    /// off the caller's frame: heading detection is a full CommonMark parse for
-    /// documents that mention the fold heading, which must not run in a click
-    /// handler before the loading state can paint.
-    func select(
-        source: String,
-        documentID: String?,
-        baseURL: URL? = nil,
-        resolveHeadings: @escaping @Sendable (String) -> Set<String> = {
-            RevisionBriefCollapsibleHeadings.collapsedByDefault(in: $0)
-        }
-    ) {
-        // Already showing, loading or resolving this exact request.
-        if let state, state.key.source == source, state.key.baseURL == baseURL,
-           documentID == currentDocumentID {
+    /// The cache lookup and preparation share one source request. Default folds
+    /// are resolved from the prepared document's own structural heading extraction.
+    func select(source: String, documentID: String?, baseURL: URL? = nil) {
+        if let cached = cache.getBrief(source: source, baseURL: baseURL) {
+            loadTask?.cancel()
+            generation &+= 1
+            currentDocumentID = documentID
+            state = .ready(cached)
             return
         }
-        if let known = headingsMemo[source] {
-            select(
-                PreparedMarkdownKey(source: source, collapsedHeadings: known, baseURL: baseURL),
-                documentID: documentID
-            )
-            return
-        }
-        loadTask?.cancel()
-        generation &+= 1
-        let targetGeneration = generation
-        let sameDocument = documentID != nil && documentID == currentDocumentID
-        currentDocumentID = documentID
-        if !(sameDocument && state?.preparedDocument != nil) {
-            state = .loading(
-                PreparedMarkdownKey(source: source, collapsedHeadings: [], baseURL: baseURL)
-            )
-        }
-        loadTask = Task { [weak self] in
-            let headings = await Task.detached(priority: .userInitiated) {
-                resolveHeadings(source)
-            }.value
-            guard let self, !Task.isCancelled, self.generation == targetGeneration else {
-                return
-            }
-            if self.headingsMemo.count >= 32 { self.headingsMemo.removeAll() }
-            self.headingsMemo[source] = headings
-            // Forced: the placeholder key may equal the resolved key (no
-            // fold headings), and heading completion must still consult the
-            // cache and start the loader.
-            self.prepare(
-                PreparedMarkdownKey(source: source, collapsedHeadings: headings, baseURL: baseURL),
-                documentID: documentID,
-                headingsJustResolved: true
-            )
-        }
+        var key = PreparedMarkdownKey(source: source, collapsedHeadings: [], baseURL: baseURL)
+        key.automaticBriefFolding = true
+        select(key, documentID: documentID)
     }
 
     /// Ensure the preview reflects `key`. Cache hits apply synchronously. A
@@ -183,15 +141,14 @@ final class NavigatorBriefPreviewController: ObservableObject {
     /// detached and the parse in a later main-actor turn, under a fresh
     /// generation number.
     func select(_ key: PreparedMarkdownKey, documentID: String? = nil) {
-        prepare(key, documentID: documentID, headingsJustResolved: false)
+        prepare(key, documentID: documentID)
     }
 
     private func prepare(
         _ key: PreparedMarkdownKey,
-        documentID: String?,
-        headingsJustResolved: Bool
+        documentID: String?
     ) {
-        if let state, state.key == key, !(headingsJustResolved && state.isLoading) {
+        if let state, state.key == key {
             currentDocumentID = documentID
             return
         }
@@ -259,8 +216,7 @@ struct WorkNavigatorBrief: View {
         preview.state?.preparedDocument
     }
 
-    /// The single preparation path: heading detection runs off the main actor
-    /// inside the controller, never in `body` or a click handler. The preview is
+    /// The single preparation path defers parsing beyond the click frame. The preview is
     /// not refreshed while the editor shows (the text is a live draft).
     private func requestPreview(_ request: NavigatorBriefPreviewRequest) {
         preview.select(source: request.source, documentID: request.documentID)
@@ -290,9 +246,8 @@ struct WorkNavigatorBrief: View {
                 onReload: { model.reloadNavigatorBrief(document) }
             )
         }
-        .environment(\.markdownFirstChunkAppear, { [signpost, documentID = request.documentID] in
-            signpost.end(documentID: documentID)
-        })
+        .environment(\.markdownFirstChunkAppear,
+                     MarkdownFirstChunkAppearance(signpost: signpost, documentID: request.documentID))
         .onAppear {
             if !model.navigatorBriefIsEditing(document.id) {
                 requestPreview(request)
