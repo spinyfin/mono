@@ -170,6 +170,67 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
         XCTAssertNil(decoded.measurement.inputTokens, "an unreported class stays nil, never 0")
     }
 
+    private func emptySeriesJSON(extra: String = "") -> String {
+        """
+        {
+          "bucket_secs": 86400, "bucket_width": "day", "capture_start_epoch_s": 5,
+          "coverage": {"by_caveat": [], "notes": [], "runs_excluded_from_active_hour": 0,
+                       "data_from_epoch_s": null, "dimension_from_epoch_s": null},
+          "generated_at_epoch_s": 9, "since_epoch_s": 1, "spans_capture_boundary": false,
+          "until_epoch_s": 9, "group_by": "experiment_arm", "groups": ["control", "treatment"],
+          "pricing_gaps": [], "group_labels": {"control": "control", "treatment": "treatment"},
+          "buckets": []\(extra)
+        }
+        """
+    }
+
+    func testParseReadsObservedExperimentsAndTheirArmCounts() throws {
+        let extra = """
+        , "observed_experiments": [
+          {"experiment": "batched_search", "arms": [
+            {"arm": "control", "runs": 7, "families": 3},
+            {"arm": "treatment", "runs": 9, "families": 4}]}]
+        """
+        let object = try JSONSerialization.jsonObject(with: Data(emptySeriesJSON(extra: extra).utf8))
+        let parsed = try XCTUnwrap(TokenUsageSeriesReport.parse(object))
+        XCTAssertEqual(parsed.groupBy, .experimentArm)
+        XCTAssertEqual(parsed.groups, ["control", "treatment"])
+        XCTAssertEqual(parsed.observedExperiments.map(\.experiment), ["batched_search"])
+        XCTAssertEqual(parsed.observedExperiments.first?.arms.map(\.arm), ["control", "treatment"])
+        XCTAssertEqual(parsed.observedExperiments.first?.arms.map(\.runs), [7, 9])
+    }
+
+    func testParseOfAReplyWithoutObservedExperimentsStillDecodes() throws {
+        let object = try JSONSerialization.jsonObject(with: Data(emptySeriesJSON().utf8))
+        let parsed = try XCTUnwrap(TokenUsageSeriesReport.parse(object))
+        XCTAssertEqual(parsed.observedExperiments, [])
+        XCTAssertEqual(parsed.groupLabels["treatment"], "treatment")
+    }
+
+    func testExperimentArmGroupsUseTheEngineLabelsAndKeepTheMissingArmAsAGap() {
+        let treatment = cell("treatment", ratios: UsageRatios(tokensPerRun: 300))
+        let control = cell("control", ratios: UsageRatios())
+        let mapper = makeMapper(report(
+            buckets: [(day0, [treatment, control]), (day0 + day, [treatment])],
+            groups: ["treatment", "control"],
+            groupBy: .experimentArm,
+            labels: ["treatment": "treatment", "control": "control"]
+        ))
+        XCTAssertEqual(mapper.groupLabels, ["treatment", "control"])
+        // Only the cells the engine measured are drawn: no zero is invented
+        // for the control arm's missing ratio or its absent second bucket.
+        let segments = mapper.normalizedSegments(.perRun)
+        XCTAssertEqual(segments.map(\.series), ["treatment"])
+        XCTAssertEqual(segments.first?.points.count, 2)
+    }
+
+    func testGroupingByExperimentArmDefaultsTheNormalizerToPerRunOnly() {
+        XCTAssertEqual(UsageNormalizer.defaultNormalizer(groupingBy: .experimentArm, current: .perActiveHour), .perRun)
+        XCTAssertEqual(UsageNormalizer.defaultNormalizer(groupingBy: .experimentArm, current: .perPr), .perRun)
+        XCTAssertEqual(UsageNormalizer.defaultNormalizer(groupingBy: .pipelineStage, current: .perActiveHour), .perActiveHour)
+        XCTAssertEqual(UsageNormalizer.defaultNormalizer(groupingBy: nil, current: .perCompletedTask), .perCompletedTask)
+    }
+
     func testParseRejectsAPayloadThatIsNotAnObject() {
         XCTAssertNil(TokenUsageSeriesReport.parse([1, 2, 3]))
     }

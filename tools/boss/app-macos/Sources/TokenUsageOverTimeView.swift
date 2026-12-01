@@ -62,6 +62,8 @@ struct TokenUsageOverTimeView: View {
     let loading: Bool
     let estimateUsd: Bool
     let connected: Bool
+    /// The toolbar's group-by, which changes before the next reply arrives.
+    let requestedGroupBy: UsageDimension?
 
     @State private var tokensByClass: Bool
     @State private var workMetric: UsageWorkMetric?
@@ -73,12 +75,14 @@ struct TokenUsageOverTimeView: View {
         loading: Bool,
         estimateUsd: Bool,
         connected: Bool,
+        requestedGroupBy: UsageDimension? = nil,
         initial: TokenUsageOverTimeInitial = TokenUsageOverTimeInitial()
     ) {
         self.report = report
         self.loading = loading
         self.estimateUsd = estimateUsd
         self.connected = connected
+        self.requestedGroupBy = requestedGroupBy
         _tokensByClass = State(initialValue: initial.tokensByClass)
         _workMetric = State(initialValue: initial.workMetric)
         _normalizer = State(initialValue: initial.normalizer)
@@ -86,6 +90,14 @@ struct TokenUsageOverTimeView: View {
     }
 
     var body: some View {
+        content
+            .onChange(of: requestedGroupBy) { _, grouping in
+                normalizer = UsageNormalizer.defaultNormalizer(groupingBy: grouping, current: normalizer)
+            }
+    }
+
+    @ViewBuilder
+    private var content: some View {
         if let report {
             let mapper = UsageSeriesMapper(report: report)
             ScrollView {

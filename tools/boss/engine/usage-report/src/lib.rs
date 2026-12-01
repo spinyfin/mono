@@ -39,6 +39,8 @@ pub use series::{
 };
 
 #[cfg(test)]
+mod series_experiment_tests;
+#[cfg(test)]
 mod series_tests;
 #[cfg(test)]
 mod tests;

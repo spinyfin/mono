@@ -50,6 +50,8 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
     case overTimeGrouped = "over-time-grouped"
     /// Over time tab grouped by execution kind, showing Coordinator alongside worker kinds.
     case overTimeByKind = "over-time-by-kind"
+    /// Over time tab grouped by experiment arm for `batched_search`, normalized per run.
+    case overTimeByArm = "over-time-by-arm"
     /// Over time tab over all history, showing the shaded pre-capture region.
     case overTimeAll = "over-time-all"
     /// Over time tab with the pointer readout on the normalized card.
@@ -63,7 +65,7 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
 
     var isOverTime: Bool {
         switch self {
-        case .overTime, .overTimeGrouped, .overTimeByKind, .overTimeAll, .overTimeHover: return true
+        case .overTime, .overTimeGrouped, .overTimeByKind, .overTimeByArm, .overTimeAll, .overTimeHover: return true
         default: return false
         }
     }
@@ -138,7 +140,7 @@ struct TokenUsageWindow: View {
         switch captureScene {
         case .captureBoundary, .overTimeAll:
             _range = State(initialValue: .all)
-        case .overTime, .overTimeGrouped, .overTimeByKind, .overTimeHover:
+        case .overTime, .overTimeGrouped, .overTimeByKind, .overTimeByArm, .overTimeHover:
             _range = State(initialValue: .d30)
         case .experiments, .experimentsPerDriver, .experimentsSol:
             _range = State(initialValue: .d90)
@@ -168,6 +170,11 @@ struct TokenUsageWindow: View {
             _groupSecondary = State(initialValue: nil)
             _selectedExperiment = State(initialValue: nil)
             _selectedComparisonTarget = State(initialValue: nil)
+        case .overTimeByArm:
+            _groupPrimary = State(initialValue: .experimentArm)
+            _groupSecondary = State(initialValue: nil)
+            _selectedExperiment = State(initialValue: "batched_search")
+            _selectedComparisonTarget = State(initialValue: .experiment("batched_search"))
         case .byArm:
             _groupPrimary = State(initialValue: .experimentArm)
             _groupSecondary = State(initialValue: nil)
@@ -256,10 +263,22 @@ struct TokenUsageWindow: View {
                 selectedFilterValues = TokenUsageTree.filtersAfterExperimentChange(selectedFilterValues)
             }
         }
+        .onChange(of: chatModel.tokenUsageSeries.report) { _, report in
+            // The Over time picker lists the series reply's experiments, so a
+            // selection that reply no longer observes resets like Breakdown's.
+            guard tab == .overTime, let report else { return }
+            let reconciled = TokenUsageTree.reconciledExperiment(
+                selected: selectedExperiment,
+                observed: report.observedExperiments
+            )
+            if reconciled != selectedExperiment {
+                selectedExperiment = reconciled
+            }
+        }
         .onChange(of: chatModel.tokenUsage.report) { _, report in
             rebuildTree(from: report)
             applyCaptureSelection()
-            if tab != .experiments, let report {
+            if tab == .breakdown, let report {
                 let reconciled = TokenUsageTree.reconciledExperiment(
                     selected: selectedExperiment,
                     observed: report.observedExperiments
@@ -320,6 +339,7 @@ struct TokenUsageWindow: View {
             loading: chatModel.tokenUsageSeries.loading,
             estimateUsd: estimateUsd,
             connected: chatModel.isConnected,
+            requestedGroupBy: groupPrimary,
             initial: overTimeInitial
         )
         .opacity(chatModel.tokenUsageSeries.error != nil && chatModel.tokenUsageSeries.report != nil ? 0.55 : 1)
@@ -468,7 +488,11 @@ struct TokenUsageWindow: View {
     }
 
     private var toolbarExperiments: [UsageObservedExperiment] {
-        chatModel.tokenUsage.report?.observedExperiments ?? []
+        TokenUsageTree.toolbarExperiments(
+            overTime: tab == .overTime,
+            rows: chatModel.tokenUsage.report?.observedExperiments ?? [],
+            series: chatModel.tokenUsageSeries.report?.observedExperiments ?? []
+        )
     }
 
     private var experimentPicker: some View {

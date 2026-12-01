@@ -77,11 +77,14 @@ struct TokenUsageSeriesReport: Codable, Equatable, Hashable, Sendable {
     /// raw payload: `JSONDecoder.convertFromSnakeCase` would rewrite these
     /// dictionary keys (`task_kind` → `taskKind`), so they never go through it.
     var groupLabels: [String: String] = [:]
+    /// Experiments recorded by runs in the requested range, before filters.
+    /// Replies from an older engine omit it, which reads as none observed.
+    var observedExperiments: [UsageObservedExperiment] = []
 
     private enum CodingKeys: String, CodingKey {
         case bucketSecs, bucketWidth, captureStartEpochS, coverage, generatedAtEpochS
         case sinceEpochS, spansCaptureBoundary, untilEpochS, buckets, groups
-        case pricingGaps, groupBy
+        case pricingGaps, groupBy, observedExperiments
     }
 
     static func parse(_ value: Any) -> TokenUsageSeriesReport? {
@@ -99,6 +102,25 @@ struct TokenUsageSeriesReport: Codable, Equatable, Hashable, Sendable {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         return try? decoder.decode(TokenUsageSeriesReport.self, from: data)
+    }
+}
+
+extension TokenUsageSeriesReport {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        bucketSecs = try c.decode(Int64.self, forKey: .bucketSecs)
+        bucketWidth = try c.decode(UsageBucketWidth.self, forKey: .bucketWidth)
+        captureStartEpochS = try c.decode(Int64.self, forKey: .captureStartEpochS)
+        coverage = try c.decode(UsageSeriesCoverage.self, forKey: .coverage)
+        generatedAtEpochS = try c.decode(Int64.self, forKey: .generatedAtEpochS)
+        sinceEpochS = try c.decode(Int64.self, forKey: .sinceEpochS)
+        spansCaptureBoundary = try c.decode(Bool.self, forKey: .spansCaptureBoundary)
+        untilEpochS = try c.decode(Int64.self, forKey: .untilEpochS)
+        buckets = try c.decode([UsageBucket].self, forKey: .buckets)
+        groups = try c.decode([String].self, forKey: .groups)
+        pricingGaps = try c.decode([String].self, forKey: .pricingGaps)
+        groupBy = try c.decodeIfPresent(UsageDimension.self, forKey: .groupBy)
+        observedExperiments = try c.decodeIfPresent([UsageObservedExperiment].self, forKey: .observedExperiments) ?? []
     }
 }
 

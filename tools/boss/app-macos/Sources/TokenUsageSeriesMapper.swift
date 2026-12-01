@@ -36,6 +36,14 @@ enum UsageNormalizer: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    /// The normalizer to show after the grouping changes. Raw totals compare
+    /// experiment arms that ran different numbers of runs, so grouping by
+    /// arm starts at per run. Any other grouping keeps the user's choice, and
+    /// the picker stays free to change it afterwards.
+    static func defaultNormalizer(groupingBy dimension: UsageDimension?, current: UsageNormalizer) -> UsageNormalizer {
+        dimension == .experimentArm ? .perRun : current
+    }
+
     func value(_ ratios: UsageRatios) -> Double? {
         switch self {
         case .perRun: return ratios.tokensPerRun
