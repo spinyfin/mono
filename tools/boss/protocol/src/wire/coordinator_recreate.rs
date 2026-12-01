@@ -26,4 +26,8 @@ pub enum CoordinatorRecreateReason {
     /// An automatic engine-initiated upgrade triggered while the coordinator
     /// chat session was idle.
     AutoUpgrade,
+    /// Automatic rotation triggered by the `coordinator_size_rotation`
+    /// experiment once observed main-session context passes the rotation
+    /// threshold. Runs through the existing handoff flow.
+    ContextSizeRotation,
 }

@@ -774,7 +774,7 @@ fn the_store_resolves_coordinator_arms_from_the_live_flags() {
     let (_tmp, store) = store();
     assert!(
         store.resolve_coordinator_experiment_arms().is_empty(),
-        "no coordinator-lane experiment is registered yet"
+        "coordinator-lane experiments ship inert"
     );
     store.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
     store.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
@@ -783,6 +783,46 @@ fn the_store_resolves_coordinator_arms_from_the_live_flags() {
         "laneless experiments do not appear on the coordinator arm set"
     );
     assert_eq!(store.resolve_coordinator_experiment_arms().encode(), "{}");
+
+    store.set(COORDINATOR_SIZE_ROTATION_EXPERIMENT, true).unwrap();
+    assert_eq!(
+        store.experiment_state(COORDINATOR_SIZE_ROTATION_EXPERIMENT),
+        ExperimentState::All
+    );
+    assert_eq!(
+        store.resolve_coordinator_experiment_arms().encode(),
+        r#"{"coordinator_size_rotation":"treatment"}"#
+    );
+
+    // Enabling coordinator_autocompact wins the coordinator_context lane and
+    // holds coordinator_size_rotation.
+    store.set(COORDINATOR_AUTOCOMPACT_EXPERIMENT, true).unwrap();
+    assert_eq!(
+        store.experiment_state(COORDINATOR_AUTOCOMPACT_EXPERIMENT),
+        ExperimentState::All
+    );
+    assert_eq!(
+        store.experiment_state(COORDINATOR_SIZE_ROTATION_EXPERIMENT),
+        ExperimentState::Held {
+            holder: COORDINATOR_AUTOCOMPACT_EXPERIMENT,
+        }
+    );
+    assert_eq!(
+        store.resolve_coordinator_experiment_arms().encode(),
+        r#"{"coordinator_autocompact":"treatment"}"#
+    );
+
+    // Master switch stops both at once.
+    store.set(TOKEN_EXPERIMENTS_FLAG, false).unwrap();
+    assert_eq!(
+        store.experiment_state(COORDINATOR_AUTOCOMPACT_EXPERIMENT),
+        ExperimentState::Off
+    );
+    assert_eq!(
+        store.experiment_state(COORDINATOR_SIZE_ROTATION_EXPERIMENT),
+        ExperimentState::Off
+    );
+    assert!(store.resolve_coordinator_experiment_arms().is_empty());
 }
 
 #[test]

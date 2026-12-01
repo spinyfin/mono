@@ -151,6 +151,9 @@ impl ChatReplacementCause {
         if trigger == "operator_confirmation" {
             return Self::OperatorConfirmed;
         }
+        if trigger == "context_size_rotation" {
+            return Self::OperatorConfirmed;
+        }
         match failed_check {
             "tmux_session_exists" => Self::SessionMissing,
             "tmux_pane_dead" => Self::PaneDead { observed },

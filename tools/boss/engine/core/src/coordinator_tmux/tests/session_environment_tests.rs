@@ -281,3 +281,35 @@ async fn failed_delivery_leaves_hash_unadvanced_for_retry() {
         "a successful retry must advance the stored hash"
     );
 }
+
+#[tokio::test]
+async fn operator_reset_brief_names_the_reset_and_an_unreadable_handoff() {
+    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
+    let (tmux, _server) = tmux_for(FakeTmux::new(vec![], None, "0"));
+    let created = ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+        .await
+        .unwrap();
+    db.set_metadata(crate::work::HANDOFF_METADATA_KEY, "{corrupt").unwrap();
+
+    let (tmux, _server) = tmux_for(FakeTmux::new(
+        vec![COORDINATOR_SESSION_NAME],
+        Some(&created.spawn_token),
+        "0",
+    ));
+    recreate_after_confirmation(
+        &spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe),
+        &created.spawn_token,
+        CoordinatorRecreateReason::OperatorReset,
+        false,
+    )
+    .await
+    .unwrap();
+
+    let brief = start_brief(dir.path());
+    assert!(brief.contains("operator explicitly reset the coordinator"), "{brief}");
+    assert!(brief.contains("HANDOFF UNREADABLE"), "{brief}");
+    assert!(brief.contains("not valid JSON"), "{brief}");
+    assert!(!brief.contains("NO HANDOFF AVAILABLE"), "{brief}");
+}
