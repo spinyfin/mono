@@ -319,12 +319,13 @@ def authorized(policy, canonical, overwrite=None):
 # REVIEWER_BLOCKED_FRAGMENT
 # COMMAND_TOKENIZER_FRAGMENT
 # NESTED_SHELL_BODIES_FRAGMENT
+# PLACEMENT_COMMANDS_FRAGMENT
 
 
 # Variables whose value bash later executes or evaluates (command hash tables,
 # startup files, xtrace prompts, callbacks, option strings). They are denied by
 # name wherever they could be written, not by enumerating spellings.
-DYNAMIC_NAMES = "BASH_ALIASES|BASH_CMDS|BASH_ENV|PS4|PS0|PROMPT_COMMAND|SHELLOPTS|BASHOPTS"
+DYNAMIC_NAMES = "CDPATH|BASH_ALIASES|BASH_CMDS|BASH_ENV|PS4|PS0|PROMPT_COMMAND|SHELLOPTS|BASHOPTS"
 DYNAMIC_NAME_RE = re.compile(r"(?<![A-Za-z0-9_])(?:%s)(?![A-Za-z0-9_])" % DYNAMIC_NAMES)
 DYNAMIC_ASSIGN_RE = re.compile(r"^(?:%s)(?:\[|\+?=)" % DYNAMIC_NAMES)
 LITERAL_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -535,15 +536,27 @@ PYTHON_LINK_RE = re.compile(
 # `name(` call -- so an alias, `__dict__`/`vars` lookup or trailing-comma call
 # cannot hide the primitive. A body that needs none of these is unaffected.
 PYTHON_RELOCATE_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:rename|renames|replace|move|copy|copy2|copyfile|copyfileobj"
+    r"(?<![A-Za-z0-9_])(?:rename|renames|move|copy|copy2|copyfile|copyfileobj"
     r"|copytree|copymode|copystat|link|system|popen\w*|spawn\w*|posix_spawn\w*"
     r"|exec\w*|fork\w*|startfile|extract\w*|unpack_archive|tarfile|zipfile|shutil"
     r"|subprocess|ctypes|importlib|pty|runpy|pexpect|multiprocessing|asyncio"
-    r"|eval|compile|getattr|setattr|vars|globals|locals|__dict__|__builtins__"
+    r"|eval|getattr|setattr|vars|globals|locals|__dict__|__builtins__"
     r"|__import__|__getattribute__|__loader__|builtins)(?![A-Za-z0-9_])"
     r"|(?<![A-Za-z0-9_])import\s+\*"
-    r"|(?<![A-Za-z0-9_])from\s+\S+\s+import\b"
-    r"|(?<![A-Za-z0-9_])import\b[^\n;]*(?<![A-Za-z0-9_])as\b"
+    # `replace` is a rename only as os.replace, an imported name, or
+    # Path(...).replace; str.replace on scratch text is routine.
+    # `p = Path(...); p.replace(...)` is accepted residue: it can only move a
+    # path the body already names. Aliased imports (`from os import replace`,
+    # `import os as o`, `from pathlib import Path as P`) are not.
+    r"|(?<![A-Za-z0-9_])(?:os|posix|nt)\s*\.\s*replace(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9_])Path\s*\([^)]*\)\s*\.\s*replace(?![A-Za-z0-9_])"
+    # A from-import list may be parenthesised across lines.
+    r"|(?<![A-Za-z0-9_])from\s+(?:os|posix|nt|pathlib|shutil)\s+import\s*"
+    r"(?:\([^)]*?\b(?:replace|rename|renames|move)\b|[^\n;(]*\b(?:replace|rename|renames|move)\b)"
+    r"|(?<![A-Za-z0-9_])from\s+pathlib\s+import\s*(?:\([^)]*?|[^\n;(]*)\bPath\s+as\b"
+    # Any `os as x` / `posix as x` / `pathlib as x` in an import statement,
+    # including later items of a comma list.
+    r"|(?<![A-Za-z0-9_])import\s+[^\n;]*?(?<![A-Za-z0-9_.])(?:os|posix|nt|pathlib)\s+as\b"
 )
 PYTHON_HOME_BUILDER_RE = re.compile(
     r"HOME|expanduser|\.home\s*\(|getenv|environ|getpwuid|getpass|~"
@@ -659,7 +672,8 @@ def python_body_creates_link(body):
 
 
 def python_body_relocates_or_spawns(body):
-    return bool(PYTHON_RELOCATE_RE.search(body))
+    match = PYTHON_RELOCATE_RE.search(body)
+    return match.group(0) if match else None
 
 
 def allowed_scratch_spellings(policy):
@@ -823,14 +837,24 @@ SCRATCH_WALK_LIMIT = 20000
 
 def scratch_link_is_dangerous(real, policy):
     # A link that stays in scratch or reaches the workspace is no bypass; only
-    # one that resolves into protected state or leaves both is.
+    # one that resolves into (or above) protected state, or to a directory
+    # that can be traversed or later holds protected state, is. A link to a
+    # regular file elsewhere (a venv's interpreter) cannot be walked through.
     if within_conversation_scratch(real, policy):
         return False
+    roots = []
     for root in policy.get("protected_paths", []):
-        for spelling in protected_spellings(root):
-            root_abs = spelling.rstrip(os.sep)
-            if root_abs and (real == root_abs or real.startswith(root_abs + os.sep)):
-                return True
+        roots.extend(protected_spellings(root))
+    process_home = policy.get("process_home") or ""
+    if process_home:
+        roots.extend(protected_spellings(os.path.join(process_home, ".gemini")))
+    for spelling in roots:
+        root_abs = spelling.rstrip(os.sep)
+        if root_abs and (real == root_abs or real.startswith(root_abs + os.sep)
+                         or root_abs.startswith(real.rstrip(os.sep) + os.sep)):
+            return True
+    if os.path.isfile(real):
+        return False
     workspace = policy.get("workspace_path")
     if isinstance(workspace, str) and workspace:
         root = os.path.realpath(workspace)
@@ -848,7 +872,7 @@ def scratch_tree_has_escape(policy):
     # granted to a body that names scratch.
     base = conversation_scratch_dir(policy)
     if base is None:
-        return False
+        return None
     roots = (
         os.path.join(base, "scratch"),
         os.path.join(base, ".system_generated", "steps"),
@@ -860,18 +884,18 @@ def scratch_tree_has_escape(policy):
             continue
         try:
             if not within_conversation_scratch(os.path.realpath(top), policy):
-                return True
+                return ("link", top)
             for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
                 for name in dirnames + filenames:
                     seen += 1
                     if seen > SCRATCH_WALK_LIMIT:
-                        return True
+                        return ("limit", top)
                     entry = os.path.join(dirpath, name)
                     if os.path.islink(entry) and scratch_link_is_dangerous(os.path.realpath(entry), policy):
-                        return True
+                        return ("link", entry)
         except Exception:
-            return True
-    return False
+            return ("link", top)
+    return None
 
 
 def python_body_touches_protected(body, policy, cwd=None, trust_scratch=True):
@@ -926,15 +950,21 @@ def python_body_touches_protected(body, policy, cwd=None, trust_scratch=True):
         spelling and (spelling in blob)
         for spelling in spellings
         for blob in [body, "".join(contents), "".join(decoded)])
-    if names_scratch and python_body_relocates_or_spawns(body):
-        return True
+    relocating = python_body_relocates_or_spawns(body) if names_scratch else None
+    if relocating:
+        fail_closed("Python that names or runs from scratch may not use %r (a move, copy, extract, "
+                    "spawn or indirection primitive); rewrite the body without it." % relocating)
     # The walk runs for every body: a path built from $HOME, expanduser or
     # Path.home() at run time names no scratch spelling, and the allowance is
     # only as good as what scratch holds. It is bounded and fails closed.
-    if scratch_tree_has_escape(policy):
-        fail_closed("Python is denied while this conversation's scratch holds a link that "
-                    "resolves outside scratch and the workspace (or is too large to check); "
-                    "remove that link, then retry.")
+    escape = scratch_tree_has_escape(policy)
+    if escape:
+        kind, detail = escape
+        if kind == "limit":
+            fail_closed("Python is denied because %s holds more than %d entries, too many to check for "
+                        "links; remove files from it, then retry." % (detail, SCRATCH_WALK_LIMIT))
+        fail_closed("Python is denied while this conversation's scratch holds a link to a directory "
+                    "or protected state outside scratch (%s); remove that link, then retry." % detail)
     haystacks = [text]
     haystacks.extend(mask_scratch(blob) for blob in decoded)
     if decoded:
@@ -1591,63 +1621,6 @@ def path_operand_positions(group):
     return positions
 
 
-def parse_link_operands(rest):
-    """Targets and destination paths for `ln` / `cp -s` / `cp -l`."""
-    args = rest[1:]
-    dest_dir = None
-    operands = []
-    index = 0
-    while index < len(args):
-        arg = args[index]
-        if arg == "--":
-            operands.extend(args[index + 1:])
-            break
-        if arg in ("-t", "--target-directory") and index + 1 < len(args):
-            dest_dir = args[index + 1]
-            index += 2
-            continue
-        if arg.startswith("--target-directory="):
-            dest_dir = arg.split("=", 1)[1]
-            index += 1
-            continue
-        if arg.startswith("-") and arg != "-" and not arg.startswith("--"):
-            # `-t` as the last short flag takes the next argument.
-            if arg.endswith("t") and "T" not in arg[1:]:
-                if index + 1 < len(args):
-                    dest_dir = args[index + 1]
-                    index += 2
-                    continue
-            index += 1
-            continue
-        if arg.startswith("--"):
-            index += 1
-            continue
-        operands.append(arg)
-        index += 1
-    if dest_dir is not None:
-        return operands, [os.path.join(dest_dir, os.path.basename(target) or target) for target in operands], dest_dir
-    if not operands:
-        return [], [], None
-    if len(operands) == 1:
-        return operands, [os.path.basename(operands[0]) or operands[0]], None
-    dest = operands[-1]
-    targets = operands[:-1]
-    if len(targets) == 1:
-        return targets, [dest], None
-    return targets, [os.path.join(dest, os.path.basename(target) or target) for target in targets], dest
-
-
-def cp_creates_links(rest):
-    for arg in rest[1:]:
-        if arg == "--":
-            break
-        if arg in ("-s", "--symbolic-link", "-l", "--link"):
-            return True
-        if arg.startswith("-") and not arg.startswith("--") and ("s" in arg[1:] or "l" in arg[1:]):
-            return True
-    return False
-
-
 # SCRATCH_SAFE_PROGRAMS_FRAGMENT
 FILE_FLAGS = SCRATCH_PATTERN_FILE_FLAGS
 
@@ -1675,8 +1648,44 @@ def other_groups_are_scratch_safe(groups, index, include_own_nested=True):
     return all(group_is_scratch_safe(group) for group in others)
 
 
-def link_creation_touches_protected(rest, policy, current):
+def relocation_places_link(rest, policy, current):
+    """A move, link-preserving copy or extraction into the conversation
+    scratch can plant a link the later readers only check at their own time."""
+    info = parse_placement(rest)
+    if not info:
+        return False
+    cwd = current or policy["workspace_path"]
+
+    def in_scratch(token):
+        return within_conversation_scratch(resolve_path(token, policy, cwd), policy)
+
+    dest_tokens = list(info["dest_tokens"])
+    if info["uses_cwd"]:
+        dest_tokens.append(".")
+    if not any(in_scratch(token) for token in dest_tokens):
+        return False
+    if info["kind"] in ("extract", "rsync"):
+        return True
+    for source in info["sources"]:
+        resolved = resolve_path(source, policy, cwd)
+        if os.path.islink(resolved) or os.path.isdir(resolved):
+            return True
+        if info["kind"] == "mv" and not os.path.lexists(resolved):
+            return True
+    return False
+
+
+def link_creation_touches_protected(group, policy, current):
+    for view in placement_views(group):
+        if view and link_view_touches_protected(view, policy, current):
+            return True
+    return False
+
+
+def link_view_touches_protected(rest, policy, current):
     program = os.path.basename(rest[0]) if rest else ""
+    if relocation_places_link(rest, policy, current):
+        return True
     if program == "ln":
         pass
     elif program == "cp" and cp_creates_links(rest):
@@ -1734,7 +1743,7 @@ def command_touches_protected(command, policy, cwd, enclosing_trust=True):
         if inner is not None and inner not in STDIN_ARGV_SAFE:
             fail_closed("stdin-to-argv runners cannot be inspected for protected paths")
         program = os.path.basename(rest[0]) if rest else ''
-        if rest and link_creation_touches_protected(rest, policy, current):
+        if link_creation_touches_protected(group, policy, current):
             return True
         # Python `-c` / heredoc / piped-stdin bodies are Python source, not
         # shell. Protected-root spellings in those bodies are scanned by
@@ -1787,6 +1796,10 @@ def command_touches_protected(command, policy, cwd, enclosing_trust=True):
                     return True
         if rest and rest[0] in ("cd", "pushd", "popd"):
             if len(rest) != 2 or rest[1] == "-" or re.match(r"^~[^/]", rest[1]) or any(c in rest[1] for c in "`*?["):
+                return True
+            if os.environ.get("CDPATH") and not rest[1].startswith(("/", "./", "../")) and rest[1] not in (".", ".."):
+                # An inherited CDPATH makes bash search other directories for
+                # a relative operand, so the tracked cwd could be wrong.
                 return True
             rest_ids = strip_prefix_indices(group)
             arg_index = rest_ids[1] if len(rest_ids) > 1 else None

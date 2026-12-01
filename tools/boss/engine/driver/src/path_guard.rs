@@ -441,6 +441,7 @@ def emit(decision, reason=None):
         crate::render_command_tokenizer!("", ""),
         crate::render_nested_shell_bodies!(),
         crate::render_scratch_safe_programs!(),
+        crate::render_placement_commands!(),
         r#"
 # Heredoc bodies fed to these programs are data. Every other consumer (a
 # shell, an interpreter, `source`, `xargs`, awk, sqlite3, a script, anything
@@ -591,30 +592,97 @@ def main():
             tokens.extend(group)
             tokens.append(";")
             candidates.extend(group)
+        first_base = conversation_scratch_base(
+            os.environ.get("BOSS_AGY_SCRATCH_ROOT"), payload.get("session_id"))
+
+        def placement_token_may_be_scratch(token):
+            try:
+                return conversation_scratch_contains(canonical(token, cwd), first_base)
+            except SystemExit:
+                raise
+            except Exception:
+                return True
+
         # Creating a link inside the conversation allowance is how a later
         # (or same-command) read walks out of scratch. `ln` / `cp -s` / `cp -l`
         # never get the scratch skip, including when wrapped in `bash -c`.
         for group in bash_groups:
-            for index, token in enumerate(group):
-                prog = os.path.basename(token.lstrip("({"))
-                if prog == "ln":
+            # Peeled to a fixpoint, and every token naming a placement or link
+            # program is also judged as a command start, so no launcher or
+            # wrapper ordering hides a link creator.
+            for rest in placement_views(group):
+                program = os.path.basename(rest[0]) if rest else ""
+                if program == "ln" or (program == "cp" and cp_creates_links(rest)):
                     creates_link = True
                     break
-                if prog != "cp":
-                    continue
-                for w in group[index + 1:]:
-                    if w == "--":
-                        break
-                    clustered = w.startswith("-") and not w.startswith("--")
-                    if w in ("-s", "--symbolic-link", "-l", "--link") or (
-                        clustered and ("s" in w[1:] or "l" in w[1:])
-                    ):
-                        creates_link = True
-                        break
-                if creates_link:
+                info = parse_placement(rest)
+                if info and (info["uses_cwd"] or any(
+                        placement_token_may_be_scratch(token) for token in info["dest_tokens"])):
+                    # A placement elsewhere leaves the scratch skip alone;
+                    # one that can land in scratch never gets it.
+                    creates_link = True
                     break
             if creates_link:
                 break
+        # Any binding of CDPATH (or an inherited one) makes `cd <rel>` enter a
+        # directory this guard does not track, so a `cd` beside it is refused.
+        cd_operands = [
+            group[i + 1] if i + 1 < len(group) else ""
+            for group in bash_groups
+            for i, token in enumerate(group)
+            if os.path.basename(token) in ("cd", "pushd")
+        ]
+        cdpath_mentioned = re.search(r"(?<![A-Za-z0-9_])CDPATH(?![A-Za-z0-9_])", raw_command)
+        if cd_operands and cdpath_mentioned:
+            emit("block", RECOVERY)
+        if os.environ.get("CDPATH") and any(
+                operand and not operand.startswith(("/", "./", "../")) and operand not in (".", "..")
+                for operand in cd_operands):
+            emit("block", RECOVERY)
+        # A move or link-preserving copy that brings a link (or a directory
+        # that can hold one) into scratch plants it for a later reader.
+        place_base = conversation_scratch_base(
+            os.environ.get("BOSS_AGY_SCRATCH_ROOT"), payload.get("session_id"))
+        place_cwd = cwd
+        for group in bash_groups:
+            views = placement_views(group)
+            rest = views[0]
+            for view in views:
+                info = parse_placement(view)
+                if not info:
+                    continue
+                dest_tokens = list(info["dest_tokens"])
+                if info["uses_cwd"]:
+                    dest_tokens.append(".")
+                dests_in_scratch = []
+                for token in dest_tokens:
+                    try:
+                        dests_in_scratch.append(
+                            conversation_scratch_contains(canonical(token, place_cwd), place_base)
+                        )
+                    except SystemExit:
+                        raise
+                    except Exception:
+                        continue
+                if any(dests_in_scratch):
+                    if info["kind"] in ("extract", "rsync"):
+                        emit("block", RECOVERY)
+                    else:
+                        for source in info["sources"]:
+                            try:
+                                path = expanded_path(source, place_cwd)
+                                if os.path.islink(path) or os.path.isdir(path) or not os.path.lexists(path):
+                                    emit("block", RECOVERY)
+                            except SystemExit:
+                                raise
+                            except Exception:
+                                continue
+            rest_prog = rest[0] if rest else ""
+            if rest_prog in ("cd", "pushd") and len(rest) == 2 and rest[1] not in ("-",):
+                try:
+                    place_cwd = canonical(rest[1], place_cwd)
+                except Exception:
+                    pass
         # Worker shells do not inherit BOSS_DATA_DIR. Any expansion of
         # $BOSS_DATA_DIR or ${BOSS_DATA_DIR} is therefore empty or
         # attacker-controlled, while expandvars still resolves this process's

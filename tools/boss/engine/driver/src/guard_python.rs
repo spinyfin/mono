@@ -140,6 +140,193 @@ def program_uses_pattern_file(rest):
     return False
 
 
+RG_COMMAND_RUNNING_FLAGS = ("--pre", "--hostname-bin")
+SED_PRINT_COMMANDS = set("pdnNPqQl=xhHgG")
+SED_SAFE_S_FLAGS = set("gipImM0123456789")
+
+
+def program_runs_helper_command(rest):
+    program = os.path.basename(rest[0]) if rest else ""
+    if program != "rg":
+        return False
+    for arg in rest[1:]:
+        if arg == "--":
+            break
+        if any(arg == flag or arg.startswith(flag + "=") for flag in RG_COMMAND_RUNNING_FLAGS):
+            return True
+    return False
+
+
+def _sed_delimited(script, index, delim):
+    length = len(script)
+    while index < length:
+        char = script[index]
+        if char == chr(92) and index + 1 < length:
+            index += 2
+            continue
+        if char == delim:
+            return index + 1
+        if char == chr(10):
+            return None
+        index += 1
+    return None
+
+
+def _sed_address(script, index):
+    length = len(script)
+    while index < length and script[index] in " \t":
+        index += 1
+    if index >= length:
+        return index, True
+    char = script[index]
+    if char.isdigit():
+        while index < length and script[index].isdigit():
+            index += 1
+        return index, True
+    if char == "$":
+        return index + 1, True
+    if char == "/":
+        nxt = _sed_delimited(script, index + 1, "/")
+        return (nxt, True) if nxt is not None else (index, False)
+    if char == chr(92) and index + 1 < length:
+        nxt = _sed_delimited(script, index + 2, script[index + 1])
+        return (nxt, True) if nxt is not None else (index, False)
+    return index, True
+
+
+def _sed_script_is_print_only(script):
+    # Fail closed: only addresses plus print/delete/hold/s///y/// with a
+    # fully modelled flag run are trusted. e/w/W, other delimiters' exec
+    # flags, and any unparsed remainder keep the group untrusted.
+    index, length = 0, len(script)
+    while index < length:
+        char = script[index]
+        if char in " \t\r\n;{}":
+            index += 1
+            continue
+        if char == chr(35):
+            while index < length and script[index] != chr(10):
+                index += 1
+            continue
+        nxt, ok = _sed_address(script, index)
+        if not ok:
+            return False
+        had_address = nxt != index
+        index = nxt
+        if had_address and index < length and script[index] == ",":
+            index += 1
+            nxt, ok = _sed_address(script, index)
+            if not ok:
+                return False
+            index = nxt
+        while index < length and script[index] in " \t":
+            index += 1
+        if index < length and script[index] == "!":
+            index += 1
+            while index < length and script[index] in " \t":
+                index += 1
+        if index >= length:
+            return True
+        cmd = script[index]
+        index += 1
+        if cmd in "sS":
+            if index >= length:
+                return False
+            delim = script[index]
+            index += 1
+            index = _sed_delimited(script, index, delim)
+            if index is None:
+                return False
+            index = _sed_delimited(script, index, delim)
+            if index is None:
+                return False
+            while index < length and script[index] not in " \t\r\n;{}#":
+                if script[index] not in SED_SAFE_S_FLAGS:
+                    return False
+                index += 1
+        elif cmd in "yY":
+            if index >= length:
+                return False
+            delim = script[index]
+            index += 1
+            index = _sed_delimited(script, index, delim)
+            if index is None:
+                return False
+            index = _sed_delimited(script, index, delim)
+            if index is None:
+                return False
+        elif cmd not in SED_PRINT_COMMANDS:
+            return False
+    return True
+
+
+SED_INERT_LONG = {
+    "--quiet", "--silent", "--regexp-extended", "--posix", "--debug", "--sandbox",
+    "--null-data", "--separate", "--unbuffered", "--binary", "--follow-symlinks",
+}
+SED_INERT_SHORT = set("nEsrzub")
+
+
+def sed_collect_scripts(args):
+    # Walk all of argv: GNU sed permutes options, so an -e/--expression can
+    # follow a positional. Once any expression is seen, every positional is an
+    # input file. Anything unmodelled (an unknown or abbreviated long option,
+    # -f, -i, an unknown short flag) returns None so the group stays untrusted.
+    scripts, positionals = [], []
+    index, length = 0, len(args)
+    while index < length:
+        arg = args[index]
+        if arg == "--":
+            positionals.extend(args[index + 1:])
+            break
+        if arg == "--expression":
+            if index + 1 >= length:
+                return None
+            scripts.append(args[index + 1])
+            index += 2
+            continue
+        if arg.startswith("--expression="):
+            scripts.append(arg.split("=", 1)[1])
+            index += 1
+            continue
+        if arg.startswith("--"):
+            if arg not in SED_INERT_LONG:
+                return None
+            index += 1
+            continue
+        if arg.startswith("-") and arg != "-":
+            pos, body, consumed = 0, arg[1:], 1
+            while pos < len(body):
+                char = body[pos]
+                if char == "l":
+                    # macOS sed -l is line-buffered and takes no value, GNU sed
+                    # -l takes a width; a print-only read never needs it.
+                    return None
+                if char == "e":
+                    attached = body[pos + 1:]
+                    if attached:
+                        value = attached
+                    elif index + consumed < length:
+                        value = args[index + consumed]
+                        consumed += 1
+                    else:
+                        return None
+                    scripts.append(value)
+                    break
+                if char not in SED_INERT_SHORT:
+                    return None
+                pos += 1
+            index += consumed
+            continue
+        positionals.append(arg)
+        index += 1
+    if not scripts:
+        if not positionals:
+            return None
+        scripts.append(positionals[0])
+    return scripts
+
+
 def sed_is_scratch_safe(args):
     has_n = False
     for arg in args:
@@ -147,21 +334,81 @@ def sed_is_scratch_safe(args):
             break
         if arg in ("-i", "--in-place") or arg.startswith("--in-place="):
             return False
-        if arg.startswith("-") and not arg.startswith("--") and "i" in arg[1:]:
-            return False
         if arg in ("-n", "--quiet", "--silent") or (
                 arg.startswith("-") and not arg.startswith("--") and "n" in arg[1:]):
             has_n = True
-    return has_n
+    if not has_n:
+        return False
+    scripts = sed_collect_scripts(args)
+    if scripts is None:
+        return False
+    return all(_sed_script_is_print_only(script) for script in scripts)
+
+
+ENV_INERT_FLAGS = {"-i", "--ignore-environment", "-", "-0", "--null", "-v", "--debug", "--"}
+COMMAND_STRING_WRAPPERS = ("flock", "script", "su")
+
+
+def wrapper_prefix_is_inert(prefix):
+    # Only env options that cannot change which program runs are trusted
+    # (BSD `env -P dir` searches `dir` for the utility, so a planted ./cat would
+    # run). flock/script/su take their command as an option value, which is a
+    # shell string this classifier does not model.
+    index = 0
+    while index < len(prefix):
+        base = wrapper_basename(prefix[index])
+        index += 1
+        if base in COMMAND_STRING_WRAPPERS:
+            return False
+        if base != "env":
+            continue
+        while index < len(prefix) and prefix[index].startswith("-"):
+            option = prefix[index]
+            index += 1
+            if option in ENV_INERT_FLAGS:
+                if option == "--":
+                    break
+                continue
+            if option in ("-u", "--unset"):
+                index += 1
+                continue
+            if option.startswith("--unset=") or (option.startswith("-u") and not option.startswith("--")):
+                continue
+            return False
+    return True
 
 
 def group_is_scratch_safe(group):
-    rest = strip_prefixes(group)
+    stripped = expand_env_split_string(without_redirections(list(group)))
+    offset = strip_prefix_offset(stripped)
+    if not wrapper_prefix_is_inert(stripped[:offset]):
+        return False
+    # An assignment prefix (PATH=..., or env NAME=...) can redirect which
+    # program a bare name resolves to, so no assignment is trusted.
+    if any(ASSIGNMENT_RE.match(token) for token in stripped[:offset]):
+        return False
+    # strip_prefix_offset matches wrappers by basename, so /tmp/env or
+    # ./nice would otherwise be treated as the real launcher.
+    for token in stripped[:offset]:
+        if ASSIGNMENT_RE.match(token):
+            continue
+        name = token[1:] if token.startswith("=") else token
+        if "/" in name:
+            return False
+    rest = stripped[offset:]
     if not rest:
-        return True
-    program = os.path.basename(rest[0])
+        # A wrapper that consumed option values and left nothing may have run
+        # a command string; only a truly empty group is trivially safe.
+        return offset == 0
+    # Only a bare name resolves through PATH to the real read-only program;
+    # a path-qualified name can be any planted script.
+    if "/" in rest[0]:
+        return False
+    program = rest[0]
     if program in SCRATCH_SAFE_PROGRAMS:
         return True
+    if program == "rg" and program_runs_helper_command(rest):
+        return False
     if program in ("grep", "rg") and not program_uses_pattern_file(rest):
         return True
     if program == "sed" and sed_is_scratch_safe(rest[1:]):
@@ -172,6 +419,390 @@ def group_is_scratch_safe(group):
 }
 
 pub const SCRATCH_SAFE_PROGRAMS_PY: &str = crate::render_scratch_safe_programs!();
+
+/// Shared placement-command parser for both command guards.
+///
+/// Returns normalised sources, destination tokens and whether extraction
+/// uses the tracked cwd. Each guard applies its own path policy to those
+/// tokens. Must be rendered after [`render_command_tokenizer!`].
+#[macro_export]
+macro_rules! render_placement_commands {
+    () => {
+        r#"
+LINK_PRESERVING_CP_FLAGS = set("aRrPdp")
+LINK_PRESERVING_CP_LONG = ("--archive", "--recursive", "--no-dereference", "--preserve")
+
+
+def parse_link_operands(rest):
+    """Targets and destination paths for ln / mv / cp -t."""
+    args = rest[1:]
+    dest_dir = None
+    operands = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            operands.extend(args[index + 1:])
+            break
+        long_name = arg.split("=", 1)[0]
+        if arg.startswith("--") and len(long_name) >= 3 and "--target-directory".startswith(long_name):
+            if "=" in arg:
+                dest_dir = arg.split("=", 1)[1]
+                index += 1
+            elif index + 1 < len(args):
+                dest_dir = args[index + 1]
+                index += 2
+            else:
+                index += 1
+            continue
+        if arg.startswith("-") and arg != "-" and not arg.startswith("--"):
+            # Walk the cluster: -t (and -S, the backup suffix) take a value
+            # that is either the rest of the word or the next argument.
+            body, pos, step = arg[1:], 0, 1
+            while pos < len(body):
+                if body[pos] in "tS":
+                    attached = body[pos + 1:]
+                    if attached:
+                        value = attached
+                    elif index + 1 < len(args):
+                        value = args[index + 1]
+                        step = 2
+                    else:
+                        value = None
+                    if body[pos] == "t" and value is not None and "T" not in body[:pos]:
+                        dest_dir = value
+                    break
+                pos += 1
+            index += step
+            continue
+        if arg.startswith("--"):
+            index += 1
+            continue
+        operands.append(arg)
+        index += 1
+    if dest_dir is not None:
+        return operands, [os.path.join(dest_dir, os.path.basename(target) or target) for target in operands], dest_dir
+    if not operands:
+        return [], [], None
+    if len(operands) == 1:
+        return operands, [os.path.basename(operands[0]) or operands[0]], None
+    dest = operands[-1]
+    targets = operands[:-1]
+    if len(targets) == 1:
+        return targets, [dest], None
+    return targets, [os.path.join(dest, os.path.basename(target) or target) for target in targets], dest
+
+
+def cp_creates_links(rest):
+    for arg in rest[1:]:
+        if arg == "--":
+            break
+        if arg in ("-s", "--symbolic-link", "-l", "--link"):
+            return True
+        if arg.startswith("-") and not arg.startswith("--") and ("s" in arg[1:] or "l" in arg[1:]):
+            return True
+    return False
+
+
+def cp_preserves_links(rest):
+    for arg in rest[1:]:
+        if arg == "--":
+            break
+        if arg.startswith("--"):
+            if arg.split("=", 1)[0] in LINK_PRESERVING_CP_LONG:
+                return True
+        elif arg.startswith("-") and arg != "-" and any(c in LINK_PRESERVING_CP_FLAGS for c in arg[1:]):
+            return True
+    return False
+
+
+def tar_extracts(rest):
+    for arg in rest[1:]:
+        if arg in ("--extract", "--get", "--list-extract"):
+            return True
+        if not arg.startswith("--") and (arg.startswith("-") or arg is rest[1]) and "x" in arg.lstrip("-").split("=")[0]:
+            return True
+    return False
+
+
+def consume_flag_value(args, index, shorts, longs):
+    arg = args[index]
+    for name in longs:
+        flag = "--" + name
+        if arg == flag:
+            if index + 1 < len(args):
+                return args[index + 1], index + 2
+            return "", index + 1
+        prefix = flag + "="
+        if arg.startswith(prefix):
+            return arg[len(prefix):], index + 1
+    if arg.startswith("--") or not arg.startswith("-") or arg == "-":
+        return None, index
+    body = arg[1:]
+    pos = 0
+    while pos < len(body):
+        if body[pos] in shorts:
+            attached = body[pos + 1:]
+            if attached:
+                return attached, index + 1
+            if index + 1 < len(args):
+                return args[index + 1], index + 2
+            return "", index + 1
+        pos += 1
+    return None, index
+
+
+def _positional_after_options(args):
+    operands = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            operands.extend(args[index + 1:])
+            break
+        if arg.startswith("-") and arg != "-":
+            index += 1
+            continue
+        operands.append(arg)
+        index += 1
+    return operands
+
+
+def _dest_tokens_from_link_operands(targets, destinations, dest_dir):
+    if dest_dir is not None:
+        return [dest_dir]
+    if len(targets) == 1:
+        return destinations[:1]
+    if destinations:
+        return [os.path.dirname(destinations[0]) or "."]
+    return []
+
+
+LAUNCHER_VALUE_OPTIONS = {"-arch", "-e", "-d"}
+
+
+def strip_launchers(rest):
+    """Peel launchers WRAPPERS does not model (`arch -arm64`, `unbuffer`, `!`, `coproc`)."""
+    rest = list(rest)
+    while rest:
+        base = os.path.basename(rest[0].lstrip("({"))
+        if base == "unbuffer":
+            index = 1
+            while index < len(rest) and rest[index].startswith("-") and rest[index] != "--":
+                index += 1
+            rest = rest[index:]
+        elif base in ("!", "coproc"):
+            rest = rest[1:]
+        elif base == "arch":
+            index = 1
+            while index < len(rest) and rest[index].startswith("-"):
+                option = rest[index]
+                index += 2 if option in LAUNCHER_VALUE_OPTIONS else 1
+            rest = rest[index:]
+        else:
+            break
+    return rest
+
+
+PLACEMENT_PROGRAMS = {
+    "mv", "cp", "rsync", "tar", "bsdtar", "gtar", "unzip", "ditto", "pax", "cpio",
+    "7z", "7za", "ln",
+}
+
+
+def peel_launchers(group):
+    """Peel wrappers and launchers to a fixpoint, in any interleaving."""
+    rest = strip_prefixes(group)
+    while True:
+        peeled = strip_prefixes(strip_launchers(rest))
+        if peeled == rest:
+            return rest
+        rest = peeled
+
+
+def placement_views(group):
+    """Every command line a group may really run as a placement or link program.
+
+    The first view is the fully peeled group. Each token naming a placement or
+    link program adds a view that starts there, so a launcher no model knows
+    cannot hide `mv`, `cp`, `tar` or `ln` behind itself.
+    """
+    tokens = without_redirections(list(group))
+    views = [peel_launchers(tokens)]
+    for index, token in enumerate(tokens):
+        if os.path.basename(token.lstrip("({")) in PLACEMENT_PROGRAMS:
+            views.append(peel_launchers(tokens[index:]))
+    return views
+
+
+def tar_archive_operand(args):
+    """The archive a tar extraction reads (never a destination)."""
+    index = 0
+    while index < len(args):
+        value, nxt = consume_flag_value(args, index, "f", ("file",))
+        if value is not None:
+            return value
+        index += 1
+    if args and not args[0].startswith("-"):
+        takers = [char for char in args[0] if char in "bCfLTX"]
+        operands = [arg for arg in args[1:] if not arg.startswith("-")]
+        if "f" in takers and takers.index("f") < len(operands):
+            return operands[takers.index("f")]
+    return None
+
+
+def option_operands(args, value_shorts, value_longs):
+    """Non-option operands, skipping the values of the named options."""
+    operands, index = [], 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            operands.extend(args[index + 1:])
+            break
+        value, nxt = consume_flag_value(args, index, value_shorts, value_longs)
+        if value is not None:
+            index = nxt
+        elif arg.startswith("-") and arg != "-":
+            index += 1
+        else:
+            operands.append(arg)
+            index += 1
+    return operands
+
+
+def belt_tokens(args, operands=True, skip=()):
+    """Every operand, `--opt=value` value and attached short-option value.
+
+    Extraction and rsync spellings are too varied to model completely, so a
+    destination check also looks at everything that could name one. Pass
+    operands=False once the destination is known to be an explicit option
+    value or the last operand, and skip to drop source operands (an archive).
+    """
+    found = []
+    skip = list(skip)
+    for arg in args:
+        if not arg or arg == "-" or "$" in arg:
+            continue
+        if arg.startswith("--"):
+            if "=" in arg:
+                found.append(arg.split("=", 1)[1])
+        elif arg.startswith("-"):
+            tail = arg[2:]
+            if tail.startswith(("/", "~", ".")):
+                found.append(tail)
+        elif not operands:
+            continue
+        elif arg in skip:
+            skip.remove(arg)
+        else:
+            found.append(arg)
+    return found
+
+
+def parse_placement(rest):
+    """Normalised sources/destinations for a move, link-preserving copy or extraction.
+
+    Each guard resolves the returned tokens with its own path policy.
+    uses_cwd is True when an extractor writes into the tracked cwd because
+    no explicit destination flag was given.
+    """
+    rest = peel_launchers(rest)
+    if not rest:
+        return None
+    program = os.path.basename(rest[0])
+    args = rest[1:]
+    if program in ("mv", "cp"):
+        if program == "cp" and not cp_preserves_links(rest):
+            return None
+        targets, destinations, dest_dir = parse_link_operands(rest)
+        return {
+            "kind": program,
+            "sources": targets,
+            "dest_tokens": _dest_tokens_from_link_operands(targets, destinations, dest_dir),
+            "uses_cwd": False,
+        }
+    if program in ("tar", "bsdtar", "gtar"):
+        if not tar_extracts(rest):
+            return None
+        dests, index = [], 0
+        while index < len(args):
+            value, nxt = consume_flag_value(args, index, "C", ("directory",))
+            if value is not None:
+                dests.append(value)
+                index = nxt
+                continue
+            index += 1
+        archive = tar_archive_operand(args)
+        skip = [archive] if archive else []
+        return {"kind": "extract", "sources": [], "dest_tokens": dests + belt_tokens(args, skip=skip), "uses_cwd": not dests}
+    if program == "unzip":
+        for arg in args:
+            if arg in ("-l", "-t", "-v", "-z", "-Z"):
+                return None
+            if arg.startswith("-") and not arg.startswith("--") and not arg.startswith("-d"):
+                if any(c in arg[1:] for c in "ltvzZ"):
+                    return None
+        dests, index = [], 0
+        while index < len(args):
+            value, nxt = consume_flag_value(args, index, "d", ("exdir",))
+            if value is not None:
+                dests.append(value)
+                index = nxt
+                continue
+            index += 1
+        # Operands are the archive and member patterns, never destinations.
+        return {"kind": "extract", "sources": [], "dest_tokens": dests + belt_tokens(args, operands=False), "uses_cwd": not dests}
+    if program in ("7z", "7za"):
+        command = next((arg for arg in args if not arg.startswith("-")), "")
+        if command not in ("x", "e"):
+            return None
+        dests, index = [], 0
+        while index < len(args):
+            value, nxt = consume_flag_value(args, index, "o", ("output",))
+            if value is not None:
+                dests.append(value)
+                index = nxt
+                continue
+            index += 1
+        return {"kind": "extract", "sources": [], "dest_tokens": dests + belt_tokens(args), "uses_cwd": not dests}
+    if program == "ditto":
+        operands = _positional_after_options(args)
+        if len(operands) >= 2:
+            return {"kind": "extract", "sources": operands[:-1], "dest_tokens": operands[-1:] + belt_tokens(args, operands=False), "uses_cwd": False}
+        return {"kind": "extract", "sources": operands, "dest_tokens": [], "uses_cwd": True}
+    if program == "rsync":
+        operands = _positional_after_options(args)
+        if not operands:
+            return {"kind": "rsync", "sources": [], "dest_tokens": [], "uses_cwd": True}
+        return {"kind": "rsync", "sources": operands[:1], "dest_tokens": operands[1:] + belt_tokens(args, operands=False), "uses_cwd": False}
+    if program in ("cpio", "pax"):
+        dests, index = [], 0
+        while index < len(args):
+            value, nxt = consume_flag_value(args, index, "D", ("directory",))
+            if value is not None:
+                dests.append(value)
+                index = nxt
+                continue
+            index += 1
+        shorts = "".join(arg[1:] for arg in args if arg.startswith("-") and not arg.startswith("--"))
+        pass_through = "--pass-through" in args or (program == "cpio" and "p" in shorts)
+        copies = program == "pax" and "r" in shorts and "w" in shorts
+        extracts = pass_through or copies or any(
+            arg in ("-i", "-r", "--extract") or (
+                arg.startswith("-") and not arg.startswith("--") and ("i" in arg[1:] or "r" in arg[1:]))
+            for arg in args)
+        if program == "pax" and not extracts:
+            return None
+        operands = _positional_after_options(args)
+        if (pass_through or copies) and operands:
+            dests.append(operands[-1])
+        return {"kind": "extract", "sources": [], "dest_tokens": dests + belt_tokens(args), "uses_cwd": not dests}
+    return None
+"#
+    };
+}
+
+pub const PLACEMENT_COMMANDS_PY: &str = crate::render_placement_commands!();
 
 /// Nested shell body extraction shared by the adapter and the data-dir guard.
 ///
@@ -193,7 +824,57 @@ UNINSPECTABLE_CONTROL_WORDS = {
 }
 
 
+def _command_option_body(tokens, index):
+    token = tokens[index]
+    if token in ("-c", "--command"):
+        return (tokens[index + 1] if index + 1 < len(tokens) else None), 2
+    if token.startswith("--command="):
+        return token.split("=", 1)[1], 1
+    if not token.startswith("--") and "c" in token[1:]:
+        attached = token[token.index("c") + 1:]
+        if attached:
+            return attached, 1
+        return (tokens[index + 1] if index + 1 < len(tokens) else None), 2
+    return None, 1
+
+
+def wrapper_command_strings(group):
+    # `flock -c CMD lk`, `flock lk -c CMD`, `script -c CMD f` and `su -c CMD`
+    # run CMD through a shell; the string sits in a wrapper option value, not
+    # in the program.
+    tokens = without_redirections(list(group))
+    end = min(strip_prefix_offset(tokens), len(tokens))
+    bodies, current = [], ""
+    for index in range(end):
+        token = tokens[index]
+        base = wrapper_basename(token)
+        if base in WRAPPERS:
+            current = base
+            continue
+        if current not in ("flock", "script", "su") or not token.startswith("-"):
+            continue
+        body, _ = _command_option_body(tokens, index)
+        if body is not None:
+            bodies.append(body)
+    # flock's documented `flock FILE -c CMD` leaves -c after the positional
+    # the prefix scan consumed, so keep reading the trailing options.
+    index = end
+    while current in ("flock", "script", "su") and index < len(tokens):
+        if not tokens[index].startswith("-") or tokens[index] == "--":
+            break
+        body, width = _command_option_body(tokens, index)
+        if body is not None:
+            bodies.append(body)
+        index += width
+    return bodies
+
+
 def shell_nested_bodies(group):
+    bodies, reason = _shell_nested_bodies_base(group)
+    return bodies + wrapper_command_strings(group), reason
+
+
+def _shell_nested_bodies_base(group):
     normalized = without_redirections(group)
     for index, token in enumerate(normalized):
         if os.path.basename(token) == "env" and any(
@@ -1214,6 +1895,7 @@ pub fn with_command_tokenizer(template: &str) -> String {
         .replace("# COMMAND_TOKENIZER_FRAGMENT", CODEX_COMMAND_TOKENIZER_PY)
         .replace("# REVIEWER_BLOCKED_FRAGMENT", REVIEWER_BLOCKED_PROGRAMS_PY)
         .replace("# SCRATCH_SAFE_PROGRAMS_FRAGMENT", SCRATCH_SAFE_PROGRAMS_PY)
+        .replace("# PLACEMENT_COMMANDS_FRAGMENT", PLACEMENT_COMMANDS_PY)
         .replace("# NESTED_SHELL_BODIES_FRAGMENT", NESTED_SHELL_BODIES_PY)
 }
 
@@ -1479,5 +2161,112 @@ assert records[2][:1] == ["rg"], records
             .output()
             .unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    #[test]
+    fn scratch_safe_and_placement_parse_wrappers_sed_and_destinations() {
+        let script = super::with_command_tokenizer(
+            r#"
+import os, re, shlex
+# COMMAND_TOKENIZER_FRAGMENT
+# NESTED_SHELL_BODIES_FRAGMENT
+# SCRATCH_SAFE_PROGRAMS_FRAGMENT
+# PLACEMENT_COMMANDS_FRAGMENT
+assert group_is_scratch_safe(['cat', '/etc/hosts'])
+assert group_is_scratch_safe(['env', 'cat', '/etc/hosts'])
+assert not group_is_scratch_safe(['/tmp/env', 'cat', '/etc/hosts'])
+assert not group_is_scratch_safe(['./nice', 'cat', '/etc/hosts'])
+assert not group_is_scratch_safe(['./cat', '/etc/hosts'])
+assert group_is_scratch_safe(['sed', '-n', 'p', '/etc/hosts'])
+assert group_is_scratch_safe(['sed', '-n', 's/a/b/g', '/etc/hosts'])
+assert not group_is_scratch_safe(['sed', '-n', 's/a/b/gw', 'out', '/etc/hosts'])
+assert not group_is_scratch_safe(['sed', '-n', 's/a/b/ge', '/etc/hosts'])
+assert not group_is_scratch_safe(['sed', '-n', 's|a|b|e', '/etc/hosts'])
+assert not group_is_scratch_safe(['sed', '-n', 's#a#b#w', 'out', '/etc/hosts'])
+assert not group_is_scratch_safe(['sed', '-n', "-e1e /tmp/m.sh", '/etc/hosts'])
+assert not group_is_scratch_safe(['sed', '-n', '-f', 's.sed', '/etc/hosts'])
+assert group_is_scratch_safe(['env', '-i', 'cat', '/etc/hosts'])
+assert group_is_scratch_safe(['env', '-u', 'X', 'cat', '/etc/hosts'])
+assert not group_is_scratch_safe(['env', '-P.', 'cat', '/etc/hosts'])
+assert not group_is_scratch_safe(['env', '-P', '.', 'cat', '/etc/hosts'])
+assert not group_is_scratch_safe(['env', '-i', '-P.', 'cat', '/etc/hosts'])
+assert not group_is_scratch_safe(['flock', '-c', 'sh m.sh', 'lk'])
+assert not group_is_scratch_safe(['script', '-q', '-c', 'sh m.sh', 'out'])
+assert not group_is_scratch_safe(['su', '-c', 'sh m.sh'])
+assert shell_nested_bodies(['flock', '-c', 'sh m.sh', 'lk'])[0] == ['sh m.sh']
+assert shell_nested_bodies(['script', '-q', '--command=sh m.sh', 'out'])[0] == ['sh m.sh']
+assert group_is_scratch_safe(['sed', '-n', '-e', 'p', '/etc/hosts'])
+assert not group_is_scratch_safe(['sed', '-n', 'p', '-e', '1e m.sh', '/etc/hosts'])
+assert not group_is_scratch_safe(['sed', '-n', '--e=1e sh m.sh', 'f'])
+assert not group_is_scratch_safe(['sed', '-n', '--expr', '1e sh m.sh', 'f'])
+assert not group_is_scratch_safe(['sed', '-n', '-l', '5', '1e sh m.sh', 'f'])
+assert strip_launchers(['arch', '-arm64', 'ln', 'x']) == ['ln', 'x']
+assert strip_launchers(['arch', '-arch', 'arm64', 'ln']) == ['ln']
+assert strip_launchers(['!', 'ln']) == ['ln']
+assert strip_launchers(['arch', '-c', 'mv', 'x']) == ['mv', 'x']
+assert strip_launchers(['unbuffer', '-p', 'mv']) == ['mv']
+assert peel_launchers(['!', 'command', 'mv', 'x']) == ['mv', 'x']
+assert peel_launchers(['arch', '-arm64', 'nohup', 'mv']) == ['mv']
+assert peel_launchers(['unbuffer', 'nice', 'mv']) == ['mv']
+assert peel_launchers(['arch', '-arm64', 'env', 'mv']) == ['mv']
+assert ['mv', 'x'] in placement_views(['zzz', 'mv', 'x'])
+assert not group_is_scratch_safe(['sed', '-n', '-l', 'w /tmp/x', 'p'])
+assert not group_is_scratch_safe(['sed', '-nl', 'w /tmp/x', 'p'])
+assert shell_nested_bodies(['flock', 'lk', '-c', 'sh m.sh'])[0] == ['sh m.sh']
+assert shell_nested_bodies(['flock', 'lk', '-n', '--command=sh m.sh'])[0] == ['sh m.sh']
+for placed in (['arch', '-c', 'mv', '/tmp/p', '/s'], ['!', 'command', 'mv', '/tmp/p', '/s'],
+               ['arch', '-arm64', '-c', '/bin/mv', '/tmp/p', '/s'], ['unbuffer', '-p', 'mv', '/tmp/p', '/s']):
+    placed_info = parse_placement(placed)
+    assert placed_info is not None and placed_info['dest_tokens'] == ['/s'], placed
+info = parse_placement(['tar', '-xf', '/s/a.tar', '-C', '/tmp/out'])
+assert info is not None and '/s/a.tar' not in info['dest_tokens'] and '/tmp/out' in info['dest_tokens'], info
+info = parse_placement(['tar', 'xfC', '/s/a.tar', '/tmp/out'])
+assert info is not None and '/s/a.tar' not in info['dest_tokens'] and '/tmp/out' in info['dest_tokens'], info
+info = parse_placement(['unzip', '/s/a.zip', '-d', '/tmp/out'])
+assert info is not None and info['dest_tokens'] == ['/tmp/out'], info
+info = parse_placement(['rsync', '-a', '/s/notes/', '/tmp/bk/'])
+assert info is not None and info['dest_tokens'] == ['/tmp/bk/'], info
+info = parse_placement(['mv', '-t/scratch', '/tmp/p'])
+assert info is not None and info['dest_tokens'] == ['/scratch'], info
+info = parse_placement(['cp', '-a', '-t/scratch', '/tmp/tree'])
+assert info is not None and info['dest_tokens'] == ['/scratch'], info
+info = parse_placement(['cp', '--targ=/scratch', '-a', '/tmp/tree'])
+assert info is not None and info['dest_tokens'] == ['/scratch'], info
+info = parse_placement(['pax', '-rw', '/tmp/tree', '/scratch'])
+assert info is not None and '/scratch' in info['dest_tokens'] and not info['uses_cwd'], info
+info = parse_placement(['cpio', '-pdm', '/scratch'])
+assert info is not None and '/scratch' in info['dest_tokens'] and not info['uses_cwd'], info
+info = parse_placement(['tar', 'xfC', 'a.tar', '/scratch'])
+assert info is not None and '/scratch' in info['dest_tokens'], info
+info = parse_placement(['tar', '-xf', 'a.tar', '--dir=/scratch'])
+assert info is not None and '/scratch' in info['dest_tokens'], info
+info = parse_placement(['rsync', '-a', 'src/', '/scratch/', '--exclude', 'x'])
+assert info is not None and '/scratch/' in info['dest_tokens'], info
+info = parse_placement(['arch', '-arm64', 'mv', '-t', '/scratch', '/tmp/p'])
+assert info is not None and info['dest_tokens'] == ['/scratch'], info
+info = parse_placement(['mv', '-t', '/scratch', '/tmp/p'])
+assert info is not None and info['dest_tokens'] == ['/scratch'], info
+info = parse_placement(['mv', '--target-directory=/scratch', '/tmp/p'])
+assert info is not None and info['dest_tokens'] == ['/scratch'], info
+info = parse_placement(['tar', '-xf', 'a.tar', '--directory=/scratch'])
+assert info is not None and '/scratch' in info['dest_tokens'] and not info['uses_cwd'], info
+info = parse_placement(['tar', '-xf', 'a.tar'])
+assert info is not None and info['uses_cwd'], info
+info = parse_placement(['unzip', 'a.zip', '-d/scratch'])
+assert info is not None and '/scratch' in info['dest_tokens'], info
+info = parse_placement(['cp', '-a', '/tmp/tree', '/scratch/'])
+assert info is not None and info['kind'] == 'cp' and info['dest_tokens'] == ['/scratch/'], info
+"#,
+        );
+        let output = std::process::Command::new("python3")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

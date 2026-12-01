@@ -71,6 +71,14 @@ fn a_body_that_moves_a_prepared_link_into_scratch_is_denied() {
         for mover in [
             format!("import os; os.rename(\"{source}\", \"{dest}\")"),
             format!("import os; os.replace(\"{source}\", \"{dest}\")"),
+            format!("from os import replace; replace(\"{source}\", \"{dest}\")"),
+            format!("import os as o; o.replace(\"{source}\", \"{dest}\")"),
+            format!("import posix; posix.replace(\"{source}\", \"{dest}\")"),
+            format!("from posix import replace; replace(\"{source}\", \"{dest}\")"),
+            format!("from os import (\n    replace,\n)\nreplace(\"{source}\", \"{dest}\")"),
+            format!("from pathlib import (\n    Path as P,\n)\nP(\"{source}\").replace(\"{dest}\")"),
+            format!("import json, os as o; o.replace(\"{source}\", \"{dest}\")"),
+            format!("from pathlib import Path as P; P(\"{source}\").replace(\"{dest}\")"),
             format!("import shutil; shutil.move(\"{source}\", \"{dest}\")"),
             format!("import shutil; shutil.copytree(\"{source}\", \"{dest}\", symlinks=True)"),
             format!("import pathlib; pathlib.Path(\"{source}\").rename(\"{dest}\")"),
@@ -148,7 +156,12 @@ fn a_scratch_link_into_the_workspace_does_not_deny_unrelated_python() {
     for command in ["python3 -c 'print(1)'", "python3 -c 'import os; print(os.getcwd())'"] {
         assert_allowed(&p.fx, &command_in(&p.fx, Some(CONVERSATION), command), command);
     }
-    // A link that leaves both scratch and the workspace still denies.
+    // A link to a regular file elsewhere (a venv interpreter) cannot be
+    // walked through, so it is no bypass.
     std::os::unix::fs::symlink("/etc/hosts", std::path::Path::new(&p.scratch).join("out-link")).unwrap();
+    let command = "python3 -c 'print(1)'";
+    assert_allowed(&p.fx, &command_in(&p.fx, Some(CONVERSATION), command), command);
+    // A link to a directory that leaves both scratch and the workspace denies.
+    std::os::unix::fs::symlink("/etc", std::path::Path::new(&p.scratch).join("dir-link")).unwrap();
     deny(&p.fx, "python3 -c 'print(1)'");
 }
