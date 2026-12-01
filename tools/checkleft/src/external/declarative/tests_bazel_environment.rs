@@ -115,16 +115,14 @@ fn ci_flags_follow_the_subcommand_and_precede_other_flags() {
 }
 
 #[test]
-fn aspect_test_rdeps_query_excludes_manual_and_credential_tests() {
+fn aspect_test_rdeps_query_covers_same_package_tests() {
     let query = aspect_test_rdeps_query(
         &["rust_test".to_owned()],
         &["//tools/boss/engine/core:runtime".to_owned()],
     );
     assert_eq!(
         query,
-        "kind(\"rust_test\", same_pkg_direct_rdeps(set('//tools/boss/engine/core:runtime'))) \
-except attr(tags, \"manual|requires-credentials\", \
-kind(\"rust_test\", same_pkg_direct_rdeps(set('//tools/boss/engine/core:runtime'))))"
+        "kind(\"rust_test\", same_pkg_direct_rdeps(set('//tools/boss/engine/core:runtime')))"
     );
 }
 
@@ -134,13 +132,13 @@ fn aspect_test_rdeps_query_joins_kinds_and_quotes_each_target() {
         &["rust_test".to_owned(), "rust_doc_test".to_owned()],
         &["//pkg:lib".to_owned(), "//pkg:bin".to_owned()],
     );
-    assert!(
-        query.starts_with("kind(\"rust_test|rust_doc_test\", same_pkg_direct_rdeps(set('//pkg:lib' '//pkg:bin')))"),
-        "kinds must be a kind() regex and targets a quoted set; got {query}"
+    assert_eq!(
+        query,
+        "kind(\"rust_test|rust_doc_test\", same_pkg_direct_rdeps(set('//pkg:lib' '//pkg:bin')))"
     );
     assert!(
-        query.contains("except attr(tags, \"manual|requires-credentials\""),
-        "opt-in tests must be excluded from Clippy test-rdep expansion; got {query}"
+        !query.contains("except attr(tags"),
+        "test-rdep expansion must not drop tagged tests; got {query}"
     );
 }
 

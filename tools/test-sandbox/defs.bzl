@@ -91,3 +91,26 @@ and --test_filter are the twin's own and behave as for any test rule; sharding a
 filtering are handled by the primary's rust_test wrapper, which the twin execs.
 """,
 )
+
+def network_enabled_twin_test(name, env = None, tags = None, **kwargs):
+    """Declares a twin_test with the cross-platform external-network opt-in.
+
+    Same env/tag pairing as `network_enabled_rust_test`, for twins that reuse
+    another rust_test's compiled binary instead of compiling a second crate.
+
+    Args:
+      name: Bazel target name.
+      env: Additional test environment variables.
+      tags: Additional Bazel target tags.
+      **kwargs: Remaining arguments forwarded to twin_test.
+    """
+    network_env = dict(env or {})
+    network_env["MONO_TEST_ALLOW_NETWORK"] = "1"
+    network_tags = list(tags or [])
+    network_tags.append("requires-network")
+    twin_test(
+        name = name,
+        env = network_env,
+        tags = network_tags,
+        **kwargs
+    )

@@ -69,10 +69,6 @@ fn clippy_manifest_parses_as_bazel_aspect() {
         vec!["rust_test".to_owned()],
         "lint/rust must set test_rdeps_kinds: [\"rust_test\"] to cover #[cfg(test)] modules"
     );
-    assert!(
-        CLIPPY_MANIFEST.contains("`manual` or `requires-credentials`"),
-        "lint/rust must document that opt-in tests are excluded from test-rdep expansion"
-    );
 }
 
 #[test]

@@ -46,9 +46,8 @@ invocations:
     artifact_format: jsonl
     # Apply the aspect to rust_test targets as well as lib/binary targets, so
     # #[cfg(test)] modules — compiled only in the test build — are covered.
-    # Opt-in tests tagged `manual` or `requires-credentials` are excluded from
-    # that expansion: they often recompile the same crate as the default test
-    # and are already omitted from default CI `bazel test`.
+    # Duplicate `crate =` compiles of a library already in this set belong in
+    # a twin_test of the default test, not a tag exclusion here.
     test_rdeps_kinds: ["rust_test"]
     # Exit semantics classify the `bazel build` step. With capture_clippy_output
     # the build succeeds even when clippy reports violations, so 0 → findings
