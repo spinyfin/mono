@@ -28,8 +28,8 @@ pub(super) fn restore_review_in(conn: &Connection, id: &str, actor: &str) -> Res
     Ok(())
 }
 
-/// Clear the failure stamp without touching status (an active owner whose
-/// guide failed keeps running).
+/// Clear the failure stamp without touching status or review-admission
+/// attention (an active owner whose guide failed keeps running).
 fn clear_dispatch_failed_stamp(conn: &Connection, id: &str) -> Result<bool> {
     let updated = crate::task_status_audit::execute(
         conn,
@@ -39,20 +39,30 @@ fn clear_dispatch_failed_stamp(conn: &Connection, id: &str) -> Result<bool> {
          WHERE id = ?1 AND dispatch_failed_reason IS NOT NULL",
         [id],
     )?;
+    Ok(updated > 0)
+}
+
+/// Stamp cleanup used by review recovery: the review obligation has been
+/// admitted or retired, so the deferred-admission marker can close.
+fn clear_dispatch_failed_stamp_and_resolve_deferred(conn: &Connection, id: &str) -> Result<bool> {
+    let updated = clear_dispatch_failed_stamp(conn, id)?;
     resolve_attention_kind_in_tx(
         conn,
         id,
         super::review_batches::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
     )?;
-    Ok(updated > 0)
+    Ok(updated)
 }
 
 #[work_db_boundary::instrument]
 impl WorkDb {
-    /// Drop a leftover `dispatch_failed_*` stamp without changing status.
-    /// Used when the recovery sweep cannot re-enable the owner (it is
-    /// `in_review` or `blocked`) and leaving the stamp would keep blocking
-    /// review admission.
+    /// Drop a leftover `dispatch_failed_*` stamp without changing status
+    /// and without resolving review-admission attention. Used when the
+    /// recovery sweep cannot re-enable the owner (it is `in_review` or
+    /// `blocked`) and leaving the stamp would keep blocking review
+    /// admission. An open `pr_review_admission_deferred` marker is the
+    /// owner's route into ordinary admission when no batch exists yet,
+    /// so this path must leave that marker open.
     pub fn clear_dispatch_failed_stamp(&self, work_item_id: &str) -> Result<bool> {
         let conn = self.connect()?;
         clear_dispatch_failed_stamp(&conn, work_item_id)
@@ -188,7 +198,7 @@ impl WorkDb {
             let mut conn = self.connect()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             restore_review_in(&tx, id, "engine")?;
-            clear_dispatch_failed_stamp(&tx, id)?;
+            clear_dispatch_failed_stamp_and_resolve_deferred(&tx, id)?;
             // The marker hands even capped generations to normal admission,
             // which fetches the new head's base and classification.
             super::workitems::upsert_refreshing_work_item_attention_in_tx(
@@ -305,7 +315,7 @@ impl WorkDb {
         if !has_dispatch_failure {
             if guide_execution.is_some() {
                 let conn = self.connect()?;
-                clear_dispatch_failed_stamp(&conn, &id)?;
+                clear_dispatch_failed_stamp_and_resolve_deferred(&conn, &id)?;
             }
             return Ok(guide_execution);
         }
@@ -327,7 +337,7 @@ impl WorkDb {
                     .is_some_and(|batch| batch.status == boss_protocol::ReviewBatchStatus::Completed)
             {
                 let conn = self.connect()?;
-                clear_dispatch_failed_stamp(&conn, &id)?;
+                clear_dispatch_failed_stamp_and_resolve_deferred(&conn, &id)?;
             }
             Ok(admitted)
         } else if !legacy_owed && (guide_owned || self.review_guide_is_live(&id)? || active) {
@@ -338,7 +348,7 @@ impl WorkDb {
             if guide_execution.is_some() {
                 let conn = self.connect()?;
                 restore_review_in(&conn, &id, "engine")?;
-                clear_dispatch_failed_stamp(&conn, &id)?;
+                clear_dispatch_failed_stamp_and_resolve_deferred(&conn, &id)?;
             }
             Ok(None)
         } else {
