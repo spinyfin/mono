@@ -24,15 +24,50 @@ fn read_sysctl(name: &mut [c_int], buffer: &mut [u8]) -> Option<usize> {
 
 #[cfg(target_os = "macos")]
 pub fn arguments(pid: u32) -> Option<Vec<String>> {
-    let mut size = [0; size_of::<c_int>()];
-    read_sysctl(&mut [libc::CTL_KERN, libc::KERN_ARGMAX], &mut size)?;
-    let capacity = usize::try_from(c_int::from_ne_bytes(size)).ok()?;
-    let mut buffer = vec![0; capacity];
-    let len = read_sysctl(
-        &mut [libc::CTL_KERN, libc::KERN_PROCARGS2, pid.try_into().ok()?],
-        &mut buffer,
-    )?;
-    parse_arguments(&buffer[..len])
+    // `kern.argmax` is fixed for the life of the boot; read it once rather
+    // than once per process of an enumeration.
+    static ARGMAX: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let capacity = (*ARGMAX.get_or_init(|| {
+        let mut size = [0; size_of::<c_int>()];
+        read_sysctl(&mut [libc::CTL_KERN, libc::KERN_ARGMAX], &mut size)?;
+        usize::try_from(c_int::from_ne_bytes(size)).ok()
+    }))?;
+    with_argument_buffer(capacity, |buffer| {
+        let len = read_sysctl(
+            &mut [libc::CTL_KERN, libc::KERN_PROCARGS2, pid.try_into().ok()?],
+            buffer,
+        )?;
+        parse_arguments(&buffer[..len])
+    })
+}
+
+// sysctl overwrites the returned prefix; keep one allocation per reader thread.
+#[cfg(any(target_os = "macos", test))]
+fn with_argument_buffer<T>(capacity: usize, read: impl FnOnce(&mut [u8]) -> T) -> T {
+    thread_local! {
+        static BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    BUFFER.with_borrow_mut(|buffer| {
+        if buffer.len() < capacity {
+            buffer.resize(capacity, 0);
+        }
+        read(buffer)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn argument_reads_reuse_the_allocation() {
+    let first = with_argument_buffer(1024, |buffer| {
+        buffer[0] = 42;
+        buffer.as_ptr() as usize
+    });
+    let second = with_argument_buffer(1024, |buffer| {
+        assert_eq!(buffer[0], 42, "the existing buffer must survive between reads");
+        buffer.as_ptr() as usize
+    });
+    assert_eq!(first, second);
+    assert_eq!(with_argument_buffer(16, |buffer| buffer.as_ptr() as usize), first);
 }
 
 #[cfg(target_os = "macos")]

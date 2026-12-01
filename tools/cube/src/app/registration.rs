@@ -29,6 +29,16 @@ pub(super) fn quarantined_workspace_ids(repo: &crate::metadata::RepoRecord) -> R
         {
             ids.push(format!("{}{number}", repo.workspace_prefix));
         }
+        // A `.removing-<id>` dir is trim's staged removal of workspace `<id>`.
+        // Its identity (original path, Bazel output base) is still in use by the
+        // staged cleanup, so the id must not be minted again while it exists.
+        if let Some(number) = name
+            .strip_prefix(".removing-")
+            .and_then(|s| s.strip_prefix(&repo.workspace_prefix))
+            && number.parse::<u32>().is_ok()
+        {
+            ids.push(format!("{}{number}", repo.workspace_prefix));
+        }
     }
     Ok(ids)
 }

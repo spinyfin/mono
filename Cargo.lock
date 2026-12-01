@@ -900,7 +900,6 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
- "workspace-procs",
 ]
 
 [[package]]

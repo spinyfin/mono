@@ -37,6 +37,8 @@ pub struct Scope {
     /// via the workspace's `bazel-out` symlink and via the command line of
     /// a live Bazel server whose `--workspace_directory=` is one of `paths`.
     pub include_bazel_output_bases: bool,
+    /// Workspace identities used only to discover Bazel servers, never cwd ownership.
+    pub bazel_workspace_paths: Vec<PathBuf>,
 }
 
 impl Scope {
@@ -46,6 +48,7 @@ impl Scope {
             roots: Vec::new(),
             paths: vec![path.into()],
             include_bazel_output_bases: true,
+            bazel_workspace_paths: Vec::new(),
         }
     }
 
@@ -112,14 +115,20 @@ pub struct SparedProcess {
 pub struct Scan {
     pub owned: Vec<OwnedProcess>,
     pub spared: Vec<SparedProcess>,
+    /// Live processes whose working directory could not be inspected.
+    pub unknown_cwd: Vec<i32>,
     /// The directories the working-directory rule matched against after
     /// canonicalisation and Bazel output-base discovery.
     pub paths: Vec<PathBuf>,
 }
 
 impl Scan {
+    pub fn verification_error(&self) -> Option<String> {
+        (!self.unknown_cwd.is_empty()).then(|| format!("unknown working directory for pids {:?}", self.unknown_cwd))
+    }
+
     pub fn is_clean(&self) -> bool {
-        self.owned.is_empty()
+        self.owned.is_empty() && self.unknown_cwd.is_empty()
     }
 }
 
@@ -161,6 +170,8 @@ pub struct ReapReport {
     pub passes: usize,
     /// Inconclusive verification, retaining the partial signal audit.
     pub error: Option<String>,
+    /// Live processes whose working directory could not be inspected.
+    pub unknown_cwd: Vec<i32>,
 }
 
 impl ReapReport {
@@ -175,7 +186,14 @@ impl ReapReport {
     }
 
     pub fn is_clean(&self) -> bool {
-        self.survivors.is_empty() && self.error.is_none()
+        self.survivors.is_empty() && self.error.is_none() && self.unknown_cwd.is_empty()
+    }
+
+    /// Explain inconclusive verification separately from named survivors.
+    pub fn verification_error(&self) -> Option<String> {
+        self.error.clone().or_else(|| {
+            (!self.unknown_cwd.is_empty()).then(|| format!("unknown working directory for pids {:?}", self.unknown_cwd))
+        })
     }
 
     /// `pid (command)` for each survivor, for an error message.
@@ -191,6 +209,13 @@ impl ReapReport {
 /// Classify every live process against `scope`. Read-only.
 pub fn scan(table: &dyn WorkspaceProcessTable, scope: &Scope) -> io::Result<Scan> {
     let processes = table.list()?;
+    scan_processes(table, &processes, scope)
+}
+
+/// [`scan`] against an already-listed process table. Classifying many scopes
+/// (every free workspace in a pool) against one listing costs one table read
+/// instead of one per scope.
+pub fn scan_processes(table: &dyn WorkspaceProcessTable, processes: &[LiveProcess], scope: &Scope) -> io::Result<Scan> {
     let by_pid: HashMap<i32, &LiveProcess> = processes.iter().map(|p| (p.pid, p)).collect();
     let protected = ancestry(table.own_pid(), &by_pid);
     let roots: HashSet<i32> = scope
@@ -200,6 +225,9 @@ pub fn scan(table: &dyn WorkspaceProcessTable, scope: &Scope) -> io::Result<Scan
         .collect();
 
     let mut paths: Vec<PathBuf> = scope.paths.iter().map(|p| canonical(p)).collect();
+    for identity in &scope.bazel_workspace_paths {
+        validate_path(&canonical(identity))?;
+    }
     let servers: Vec<&LiveProcess> = processes.iter().filter(|p| bazel::is_bazel_server(p)).collect();
     if scope.include_bazel_output_bases {
         for path in scope.paths.iter() {
@@ -209,7 +237,11 @@ pub fn scan(table: &dyn WorkspaceProcessTable, scope: &Scope) -> io::Result<Scan
         }
         for server in &servers {
             if let Some(ws) = bazel::server_workspace_directory(server)
-                && paths.iter().any(|p| canonical(&ws).starts_with(p))
+                && scope
+                    .paths
+                    .iter()
+                    .chain(&scope.bazel_workspace_paths)
+                    .any(|p| canonical(&ws).starts_with(canonical(p)))
                 && let Some(base) = bazel::server_output_base(server)
             {
                 paths.push(canonical(&base));
@@ -225,7 +257,7 @@ pub fn scan(table: &dyn WorkspaceProcessTable, scope: &Scope) -> io::Result<Scan
 
     let mut owned = Vec::new();
     let mut spared = Vec::new();
-    for process in &processes {
+    for process in processes {
         if process.pid <= 1 || protected.contains(&process.pid) {
             continue;
         }
@@ -257,7 +289,13 @@ pub fn scan(table: &dyn WorkspaceProcessTable, scope: &Scope) -> io::Result<Scan
     }
     owned.sort_by_key(|o| o.process.pid);
     spared.sort_by_key(|s| s.process.pid);
-    Ok(Scan { owned, spared, paths })
+    let unknown_cwd = processes.iter().filter(|p| p.cwd.is_none()).map(|p| p.pid).collect();
+    Ok(Scan {
+        owned,
+        spared,
+        unknown_cwd,
+        paths,
+    })
 }
 
 /// Deliver `signal` to each of `owned`, skipping any whose pid now belongs to
@@ -314,6 +352,7 @@ pub fn reap(table: &dyn WorkspaceProcessTable, scope: &Scope, grace: Duration) -
     let first = scan(table, scope)?;
     let mut report = ReapReport {
         passes: 1,
+        unknown_cwd: first.unknown_cwd,
         ..ReapReport::default()
     };
     if first.owned.is_empty() {
@@ -356,6 +395,7 @@ pub fn reap(table: &dyn WorkspaceProcessTable, scope: &Scope, grace: Duration) -
         }
     };
     report.passes = 3;
+    report.unknown_cwd = third.unknown_cwd;
     report.survivors = third.owned;
     report.spared = third.spared;
     Ok(report)

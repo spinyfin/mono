@@ -160,6 +160,7 @@ fn descendant_of_a_root_is_owned_even_outside_the_paths() {
         roots: vec![(me, table.snapshot(me).unwrap().start_micros)],
         paths: vec![],
         include_bazel_output_bases: false,
+        ..Scope::default()
     };
     let seen = scan(&table, &scope).unwrap();
     assert!(

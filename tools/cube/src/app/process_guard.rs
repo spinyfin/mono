@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use workspace_procs::{ReapReport, Scope, SystemWorkspaceProcessTable, WorkspaceProcessTable, reap};
+use workspace_procs::{ReapReport, Scope, WorkspaceProcessTable, reap};
 
 use crate::app::errors::{CubeError, Result};
 
@@ -45,13 +45,17 @@ pub(super) fn sweep_workspace_processes(
     workspace_path: &Path,
     phase: SweepPhase,
 ) -> ReapReport {
-    let report = match reap(table, &Scope::for_workspace(workspace_path), TEARDOWN_GRACE) {
+    sweep_scope(table, workspace_id, &Scope::for_workspace(workspace_path), phase)
+}
+
+fn sweep_scope(table: &dyn WorkspaceProcessTable, workspace_id: &str, scope: &Scope, phase: SweepPhase) -> ReapReport {
+    let report = match reap(table, scope, TEARDOWN_GRACE) {
         Ok(report) => report,
         Err(err) => {
             eprintln!(
-                "warning: cube {}: {workspace_id}: could not read the process table to sweep {}: {err}",
+                "warning: cube {}: {workspace_id}: could not read the process table to sweep {:?}: {err}",
                 phase.as_str(),
-                workspace_path.display(),
+                scope.paths,
             );
             ReapReport {
                 error: Some(err.to_string()),
@@ -87,15 +91,6 @@ pub(super) fn sweep_workspace_processes(
     report
 }
 
-/// [`sweep_workspace_processes`] against the real process table.
-pub(super) fn sweep_live_workspace_processes(
-    workspace_id: &str,
-    workspace_path: &Path,
-    phase: SweepPhase,
-) -> ReapReport {
-    sweep_workspace_processes(&SystemWorkspaceProcessTable, workspace_id, workspace_path, phase)
-}
-
 /// A refused removal retains its complete sweep for auditing and diagnostics.
 #[derive(Debug, thiserror::Error)]
 #[error("{error}")]
@@ -111,23 +106,69 @@ pub(super) fn ensure_no_live_processes(
     workspace_id: &str,
     workspace_path: &Path,
 ) -> std::result::Result<ReapReport, Box<RemovalRefusal>> {
-    let report = sweep_workspace_processes(table, workspace_id, workspace_path, SweepPhase::Remove);
+    ensure_scope(
+        table,
+        workspace_id,
+        workspace_path,
+        &Scope::for_workspace(workspace_path),
+    )
+}
+
+fn ensure_scope(
+    table: &dyn WorkspaceProcessTable,
+    workspace_id: &str,
+    workspace_path: &Path,
+    scope: &Scope,
+) -> std::result::Result<ReapReport, Box<RemovalRefusal>> {
+    let report = sweep_scope(table, workspace_id, scope, SweepPhase::Remove);
     if report.is_clean() {
         return Ok(report);
     }
-    Err(Box::new(RemovalRefusal {
-        error: CubeError::WorkspaceBusy {
+    // Named survivors are a known hazard; an inspection failure with none is
+    // an unverified directory, which reads differently and is retried.
+    let verification_error = report.verification_error();
+    let error = match &verification_error {
+        Some(error) if report.survivors.is_empty() => CubeError::WorkspaceUnverified {
             path: workspace_path.to_path_buf(),
-            processes: report.error.clone().unwrap_or_else(|| report.survivor_summary()),
+            error: error.clone(),
         },
-        report,
-    }))
+        _ => CubeError::WorkspaceBusy {
+            path: workspace_path.to_path_buf(),
+            processes: report.survivor_summary(),
+        },
+    };
+    Err(Box::new(RemovalRefusal { error, report }))
 }
 
-/// [`ensure_no_live_processes`] against the real process table.
-pub(super) fn ensure_no_live_processes_in(workspace_id: &str, workspace_path: &Path) -> Result<ReapReport> {
-    ensure_no_live_processes(&SystemWorkspaceProcessTable, workspace_id, workspace_path)
-        .map_err(|refusal| refusal.error)
+/// [`ensure_no_live_processes`] for callers that only propagate the error. A
+/// refusal still carries the partial signal report, so `on_refusal` receives
+/// it first (to audit the signals that were sent before verification failed).
+pub(super) fn ensure_no_live_processes_or(
+    table: &dyn WorkspaceProcessTable,
+    workspace_id: &str,
+    workspace_path: &Path,
+    on_refusal: impl FnOnce(&ReapReport),
+) -> Result<ReapReport> {
+    ensure_no_live_processes(table, workspace_id, workspace_path).map_err(|refusal| {
+        on_refusal(&refusal.report);
+        refusal.error
+    })
+}
+
+/// Keep the original Bazel identity while matching cwd only against the staged tree.
+pub(super) fn ensure_staged_removal(
+    table: &dyn WorkspaceProcessTable,
+    workspace_id: &str,
+    staged: &Path,
+    original: &Path,
+    on_refusal: impl FnOnce(&ReapReport),
+) -> Result<ReapReport> {
+    let mut scope = Scope::for_workspace(staged);
+    scope.bazel_workspace_paths.push(original.to_path_buf());
+    ensure_scope(table, workspace_id, staged, &scope).map_err(|refusal| {
+        on_refusal(&refusal.report);
+        refusal.error
+    })
 }
 
 /// Read-only occupancy verification for expired leases and prospective claims.
@@ -135,6 +176,7 @@ pub(super) fn ensure_no_live_processes_in(workspace_id: &str, workspace_path: &P
 pub(super) fn inspect_workspace_processes(table: &dyn WorkspaceProcessTable, workspace_path: &Path) -> ReapReport {
     match workspace_procs::scan(table, &Scope::for_workspace(workspace_path)) {
         Ok(scan) => ReapReport {
+            unknown_cwd: scan.unknown_cwd,
             survivors: scan.owned,
             spared: scan.spared,
             passes: 1,
@@ -147,8 +189,67 @@ pub(super) fn inspect_workspace_processes(table: &dyn WorkspaceProcessTable, wor
     }
 }
 
-pub(super) fn inspect_live_workspace_processes(workspace_path: &Path) -> ReapReport {
-    inspect_workspace_processes(&SystemWorkspaceProcessTable, workspace_path)
+/// One read of the process table, classified against any number of
+/// workspaces. A lease checks every free workspace of a repo while holding the
+/// repo lock; listing the table once keeps that cost independent of the pool
+/// size.
+pub(super) struct ProcessSnapshot<'a> {
+    table: &'a dyn WorkspaceProcessTable,
+    processes: std::result::Result<Vec<workspace_procs::LiveProcess>, String>,
+}
+
+impl<'a> ProcessSnapshot<'a> {
+    pub(super) fn capture(table: &'a dyn WorkspaceProcessTable) -> Self {
+        Self {
+            table,
+            processes: table.list().map_err(|error| error.to_string()),
+        }
+    }
+
+    pub(super) fn warn_verification(&self) {
+        match &self.processes {
+            Err(error) => eprintln!(
+                "warning: cube lease: could not list running processes; occupancy gating unavailable: {error}"
+            ),
+            Ok(processes) if processes.iter().any(|p| p.cwd.is_none()) => eprintln!(
+                "warning: cube lease: unknown working directories block removal verification; lease gating uses readable processes"
+            ),
+            _ => {}
+        }
+    }
+
+    /// Read-only occupancy of one workspace, as of the capture.
+    pub(super) fn inspect(&self, workspace_path: &Path) -> ReapReport {
+        match &self.processes {
+            Ok(processes) => {
+                match workspace_procs::scan_processes(self.table, processes, &Scope::for_workspace(workspace_path)) {
+                    Ok(scan) => ReapReport {
+                        unknown_cwd: scan.unknown_cwd,
+                        survivors: scan.owned,
+                        spared: scan.spared,
+                        passes: 1,
+                        ..ReapReport::default()
+                    },
+                    Err(error) => ReapReport {
+                        error: Some(error.to_string()),
+                        ..ReapReport::default()
+                    },
+                }
+            }
+            Err(error) => ReapReport {
+                error: Some(error.clone()),
+                ..ReapReport::default()
+            },
+        }
+    }
+}
+
+/// Whether a read-only inspection found a live holder. An unreadable process
+/// table is a fact about the host, not about this workspace: it is reported
+/// but never treated as occupancy, so one unreadable process cannot take every
+/// workspace out of circulation.
+pub(super) fn is_occupied(report: &ReapReport) -> bool {
+    !report.survivors.is_empty()
 }
 
 /// Whether the sweep did anything worth an audit line.
@@ -157,12 +258,14 @@ pub(super) fn sweep_is_noteworthy(report: &ReapReport, phase: SweepPhase) -> boo
         || !report.survivors.is_empty()
         || (phase == SweepPhase::Remove && !report.spared.is_empty())
         || report.error.is_some()
+        || (phase == SweepPhase::Remove && !report.unknown_cwd.is_empty())
 }
 
 /// The sweep as audit-log / `--json` fields.
 pub(super) fn sweep_json(report: &ReapReport) -> Value {
     json!({
         "error": report.error,
+        "unknown_cwd": report.unknown_cwd,
         "killed": report
             .signalled
             .iter()
@@ -282,7 +385,7 @@ mod tests {
         };
         let err = CubeError::WorkspaceBusy {
             path: PathBuf::from(WS),
-            processes: report.error.clone().unwrap_or_else(|| report.survivor_summary()),
+            processes: report.survivor_summary(),
         };
         let text = err.to_string();
         assert!(text.contains("40 (zsh)"), "{text}");
@@ -375,7 +478,61 @@ mod verification_tests {
         for fail_at in [0, 1, 2] {
             let error = ensure_no_live_processes(&failing(fail_at), "test", Path::new("/pool/test")).unwrap_err();
             assert!(error.to_string().contains("process list unavailable"), "{error}");
+            assert!(
+                matches!(error.error, CubeError::WorkspaceUnverified { .. }),
+                "an inspection failure is not a survivor: {error}"
+            );
+            assert!(!error.to_string().contains("after SIGTERM and SIGKILL"), "{error}");
         }
+    }
+    #[test]
+    fn one_listing_classifies_every_workspace_and_never_signals() {
+        let mut other = fake_process(50, 1, "tool", Some("/pool/b"));
+        other.argv = vec!["tool".into()];
+        let table = StaticProcessTable::new(vec![fake_process(40, 1, "tool", Some("/pool/a")), other], 900);
+        let snapshot = ProcessSnapshot::capture(&table);
+        assert_eq!(snapshot.inspect(Path::new("/pool/a")).survivor_summary(), "40 (tool)");
+        assert_eq!(snapshot.inspect(Path::new("/pool/b")).survivor_summary(), "50 (tool)");
+        assert!(snapshot.inspect(Path::new("/pool/c")).is_clean());
+        assert!(table.signals().is_empty());
+    }
+    #[test]
+    fn unknown_cwd_preserves_named_occupancy_and_only_blocks_removal() {
+        let table = StaticProcessTable::new(
+            vec![
+                fake_process(40, 1, "holder", Some("/pool/a")),
+                fake_process(50, 1, "unreadable", None),
+            ],
+            900,
+        );
+        let snapshot = ProcessSnapshot::capture(&table);
+        let occupied = snapshot.inspect(Path::new("/pool/a"));
+        assert!(is_occupied(&occupied));
+        assert_eq!(occupied.survivor_summary(), "40 (holder)");
+        let free = snapshot.inspect(Path::new("/pool/b"));
+        assert!(!is_occupied(&free));
+        assert_eq!(free.unknown_cwd, vec![50]);
+        assert!(free.error.is_none());
+        assert!(!sweep_is_noteworthy(&free, SweepPhase::Release));
+        let released = sweep_workspace_processes(&table, "b", Path::new("/pool/b"), SweepPhase::Release);
+        assert_eq!(released.unknown_cwd, vec![50]);
+        assert!(!sweep_is_noteworthy(&released, SweepPhase::Release));
+        assert!(sweep_is_noteworthy(&released, SweepPhase::Remove));
+        assert_eq!(sweep_json(&released)["unknown_cwd"], json!([50]));
+        assert!(table.signals().is_empty());
+        let refusal = ensure_no_live_processes(&table, "b", Path::new("/pool/b")).unwrap_err();
+        assert!(matches!(refusal.error, CubeError::WorkspaceUnverified { .. }));
+        assert!(table.signals().is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_table_is_reported_but_is_not_occupancy() {
+        let table = failing(0);
+        let snapshot = ProcessSnapshot::capture(&table);
+        let report = snapshot.inspect(Path::new("/pool/test"));
+        assert!(!report.is_clean());
+        assert!(!is_occupied(&report));
+        assert_eq!(report.error.as_deref(), Some("process list unavailable"));
     }
     #[test]
     fn post_term_failure_retains_signal_audit() {

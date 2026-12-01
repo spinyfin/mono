@@ -117,6 +117,7 @@ fn a_root_below_a_bazel_server_still_owns_its_descendants() {
         roots: vec![(620, table.snapshot(620).unwrap().start_micros)],
         paths: vec![],
         include_bazel_output_bases: false,
+        ..Scope::default()
     };
     let scan = scan(&table, &scope).unwrap();
     assert_eq!(pids(&scan.owned), vec![620, 630]);
@@ -144,6 +145,7 @@ fn scan_without_bazel_output_bases_stays_inside_the_workspace() {
         roots: vec![],
         paths: vec![PathBuf::from(WS)],
         include_bazel_output_bases: false,
+        ..Scope::default()
     };
     let scan = scan(&table, &scope).unwrap();
     assert_eq!(pids(&scan.owned), vec![100, 200, 400, 401, 700]);
@@ -320,4 +322,30 @@ fn linux_identity_recognizes_exit_before_zombie_state() {
         parse_linux_identity(42, &stat("R", "unreadable")).err().unwrap().kind(),
         std::io::ErrorKind::InvalidData
     );
+}
+
+#[test]
+fn staged_scope_discovers_original_bazel_identity_without_owning_reused_checkout() {
+    let mut server = fake_process(60, 1, "java", Some("/elsewhere"));
+    server.argv = vec![
+        "bazel(original)".into(),
+        format!("--workspace_directory={WS}"),
+        "--output_base=/cache/original-base".into(),
+    ];
+    let table = StaticProcessTable::new(
+        vec![
+            server,
+            fake_process(40, 1, "detached-test", Some("/cache/original-base/sandbox")),
+            fake_process(50, 1, "new-holder", Some(WS)),
+            fake_process(70, 1, "staged-holder", Some("/ws/.removing-mono-agent-001")),
+        ],
+        900,
+    );
+    let mut scope = Scope::for_workspace("/ws/.removing-mono-agent-001");
+    scope.bazel_workspace_paths.push(WS.into());
+    let report = reap(&table, &scope, Duration::ZERO).unwrap();
+    assert!(report.is_clean());
+    assert_eq!(report.killed_pids(), vec![40, 70]);
+    assert!(table.is_alive(50));
+    assert!(table.is_alive(60));
 }

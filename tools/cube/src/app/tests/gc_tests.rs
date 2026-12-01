@@ -1,3 +1,4 @@
+use super::support::no_processes;
 use super::support::{
     ExpectedCommand, FakeRunner, audit_events, gc_exec_sweep_command, gc_exec_unpublished_command, gc_noop_command,
     head_status_command, head_status_output, lease_runner_for, release_guard_reusable_command, release_runner_for,
@@ -564,6 +565,7 @@ fn pool_gc_backlog_retriggers_before_24h_elapsed() {
 
     maybe_trigger_pool_gc(
         &FakeRunner::failing_every_command(),
+        &no_processes(),
         &mut store,
         Some(&database_path),
         now,
@@ -604,6 +606,7 @@ fn pool_gc_skips_before_24h_when_no_backlog() {
 
     maybe_trigger_pool_gc(
         &FakeRunner::failing_every_command(),
+        &no_processes(),
         &mut store,
         Some(&database_path),
         now,
@@ -810,7 +813,15 @@ fn gc_resets_aged_dirty_workspace_to_clean() {
     ];
     script.extend(reset_after_fetch_commands_for(&ws_path));
     let runner = FakeRunner::new(script);
-    gc_aged_unhealthy_workspaces(&runner, &store, Some(&database_path), fake_now, max_age_secs, None);
+    gc_aged_unhealthy_workspaces(
+        &runner,
+        &no_processes(),
+        &store,
+        Some(&database_path),
+        fake_now,
+        max_age_secs,
+        None,
+    );
     runner.assert_exhausted();
 
     let ws_after = store.get_workspace_by_path(&ws_path).unwrap().unwrap();
@@ -847,6 +858,7 @@ fn gc_aged_unhealthy_workspaces_stops_at_deadline() {
     let deadline = Instant::now() - Duration::from_secs(1);
     let recycled = gc_aged_unhealthy_workspaces(
         &runner,
+        &no_processes(),
         &store,
         Some(&database_path),
         fake_now,
@@ -886,7 +898,15 @@ fn gc_resets_aged_conflicted_workspace_to_clean() {
     ];
     script.extend(reset_after_fetch_commands_for(&ws_path));
     let runner = FakeRunner::new(script);
-    gc_aged_unhealthy_workspaces(&runner, &store, Some(&database_path), fake_now, max_age_secs, None);
+    gc_aged_unhealthy_workspaces(
+        &runner,
+        &no_processes(),
+        &store,
+        Some(&database_path),
+        fake_now,
+        max_age_secs,
+        None,
+    );
     runner.assert_exhausted();
 
     let ws_after = store.get_workspace_by_path(&ws_path).unwrap().unwrap();
@@ -922,7 +942,15 @@ fn gc_reclaims_aged_quarantined_workspace_once_nothing_is_orphaned() {
     script.extend(reset_after_fetch_commands_for(&ws_path));
     let runner = FakeRunner::new(script);
 
-    let recycled = gc_aged_unhealthy_workspaces(&runner, &store, Some(&database_path), fake_now, max_age_secs, None);
+    let recycled = gc_aged_unhealthy_workspaces(
+        &runner,
+        &no_processes(),
+        &store,
+        Some(&database_path),
+        fake_now,
+        max_age_secs,
+        None,
+    );
     runner.assert_exhausted();
     assert_eq!(recycled, 1);
 
@@ -939,6 +967,100 @@ fn gc_reclaims_aged_quarantined_workspace_once_nothing_is_orphaned() {
     assert_eq!(cleared.len(), 1);
     assert_eq!(cleared[0]["source"], "unhealthy_gc");
     assert_eq!(cleared[0]["reuse_reason"], "nothing_orphaned");
+}
+
+/// A quarantine taken for live processes must survive the retention window
+/// while they are alive: resetting would rewrite the working copy under them.
+#[test]
+fn gc_keeps_an_aged_quarantined_workspace_with_a_surviving_occupant() {
+    use workspace_procs_testing::{StaticProcessTable, fake_process};
+    let (tempdir, database_path) = with_database_path();
+    let (store, ws_path) = setup_unhealthy_gc_scenario(&tempdir, &database_path);
+    store
+        .update_workspace_health("mono", "mono-agent-001", crate::metadata::WorkspaceHealth::Quarantined)
+        .expect("mark quarantined");
+    let ws = store.get_workspace_by_path(&ws_path).unwrap().unwrap();
+    let fake_now = ws.unhealthy_since_epoch_s.unwrap() + 6 * 86_400;
+
+    let canonical = std::fs::canonicalize(&ws_path).unwrap();
+    let table = StaticProcessTable::new(
+        vec![fake_process(40, 1, "tool", Some(canonical.to_str().unwrap()))],
+        900,
+    );
+    table.immortal(40);
+    // Nothing may be issued: no probe, no reset.
+    let runner = FakeRunner::default();
+    let recycled = gc_aged_unhealthy_workspaces(
+        &runner,
+        &table,
+        &store,
+        Some(&database_path),
+        fake_now,
+        5 * 86_400,
+        None,
+    );
+    runner.assert_exhausted();
+    assert_eq!(recycled, 0);
+
+    let ws_after = store.get_workspace_by_path(&ws_path).unwrap().unwrap();
+    assert_eq!(
+        ws_after.health_status,
+        Some(crate::metadata::WorkspaceHealth::Quarantined)
+    );
+    let reaped: Vec<_> = audit_events(&tempdir)
+        .into_iter()
+        .filter(|e| e["event"] == "workspace.processes_reaped")
+        .collect();
+    assert_eq!(reaped.len(), 1);
+    assert_eq!(reaped[0]["phase"], "retention");
+    assert_eq!(reaped[0]["refused"], true);
+    assert_eq!(reaped[0]["processes"]["survivors"][0]["pid"], 40);
+    assert!(
+        store
+            .get_workspace_cleanup_status("mono", "mono-agent-001")
+            .unwrap()
+            .is_none(),
+        "a refused reap must release its reservation for a later pass"
+    );
+}
+
+/// Leftovers of a holder whose lease expired long ago are reaped, after which
+/// the normal probe-and-reset proceeds.
+#[test]
+fn gc_reaps_a_killable_occupant_before_resetting_an_aged_workspace() {
+    use workspace_procs_testing::{StaticProcessTable, fake_process};
+    let (tempdir, database_path) = with_database_path();
+    let (store, ws_path) = setup_unhealthy_gc_scenario(&tempdir, &database_path);
+    store
+        .update_workspace_health("mono", "mono-agent-001", crate::metadata::WorkspaceHealth::Quarantined)
+        .expect("mark quarantined");
+    let ws = store.get_workspace_by_path(&ws_path).unwrap().unwrap();
+    let fake_now = ws.unhealthy_since_epoch_s.unwrap() + 6 * 86_400;
+
+    let canonical = std::fs::canonicalize(&ws_path).unwrap();
+    let table = StaticProcessTable::new(
+        vec![fake_process(40, 1, "tool", Some(canonical.to_str().unwrap()))],
+        900,
+    );
+    let mut script = vec![
+        ExpectedCommand::ok(ws_path.to_path_buf(), "jj", &["git", "fetch"], ""),
+        head_status_command(&ws_path, &head_status_output("abcd1234", true, "", "", "")),
+        unpushed_probe_command(&ws_path, ""),
+    ];
+    script.extend(reset_after_fetch_commands_for(&ws_path));
+    let runner = FakeRunner::new(script);
+    let recycled = gc_aged_unhealthy_workspaces(
+        &runner,
+        &table,
+        &store,
+        Some(&database_path),
+        fake_now,
+        5 * 86_400,
+        None,
+    );
+    runner.assert_exhausted();
+    assert_eq!(recycled, 1);
+    assert!(!table.is_alive(40));
 }
 
 /// The protection that must survive the retention TTL: a workspace whose `@`
@@ -961,7 +1083,15 @@ fn gc_leaves_quarantined_workspace_with_unpushed_work_alone_inside_the_ttl() {
 
     // Nothing may be issued at all: the workspace is not even a candidate yet.
     let runner = FakeRunner::default();
-    let recycled = gc_aged_unhealthy_workspaces(&runner, &store, Some(&database_path), fake_now, max_age_secs, None);
+    let recycled = gc_aged_unhealthy_workspaces(
+        &runner,
+        &no_processes(),
+        &store,
+        Some(&database_path),
+        fake_now,
+        max_age_secs,
+        None,
+    );
     runner.assert_exhausted();
     assert_eq!(recycled, 0);
 
@@ -1006,7 +1136,15 @@ fn gc_salvages_unpushed_work_before_reclaiming_past_the_ttl() {
     script.extend(reset_after_fetch_commands_for(&ws_path));
     let runner = FakeRunner::new(script);
 
-    let recycled = gc_aged_unhealthy_workspaces(&runner, &store, Some(&database_path), fake_now, max_age_secs, None);
+    let recycled = gc_aged_unhealthy_workspaces(
+        &runner,
+        &no_processes(),
+        &store,
+        Some(&database_path),
+        fake_now,
+        max_age_secs,
+        None,
+    );
     runner.assert_exhausted();
     assert_eq!(recycled, 1, "an expired retention is reclaimed once salvaged");
 
@@ -1080,7 +1218,15 @@ fn gc_leaves_workspace_retained_when_salvage_fails() {
         ),
     ]);
 
-    let recycled = gc_aged_unhealthy_workspaces(&runner, &store, Some(&database_path), fake_now, max_age_secs, None);
+    let recycled = gc_aged_unhealthy_workspaces(
+        &runner,
+        &no_processes(),
+        &store,
+        Some(&database_path),
+        fake_now,
+        max_age_secs,
+        None,
+    );
     runner.assert_exhausted();
     assert_eq!(recycled, 0, "a workspace whose work could not be captured is not reset");
 
@@ -1162,7 +1308,15 @@ fn gc_skips_recently_unhealthy_workspace() {
 
     // No reset commands should be issued.
     let runner = FakeRunner::default();
-    gc_aged_unhealthy_workspaces(&runner, &store, Some(&database_path), fake_now, max_age_secs, None);
+    gc_aged_unhealthy_workspaces(
+        &runner,
+        &no_processes(),
+        &store,
+        Some(&database_path),
+        fake_now,
+        max_age_secs,
+        None,
+    );
     runner.assert_exhausted();
 
     let ws_after = store.get_workspace_by_path(&ws_path).unwrap().unwrap();
@@ -1241,7 +1395,15 @@ fn gc_refuses_to_reclaim_when_the_unpushed_stack_exceeds_the_salvage_cap() {
     script.extend(salvage_commands_for(&ws_path, &log, &[]));
     let runner = FakeRunner::new(script);
 
-    let recycled = gc_aged_unhealthy_workspaces(&runner, &store, Some(&database_path), fake_now, max_age_secs, None);
+    let recycled = gc_aged_unhealthy_workspaces(
+        &runner,
+        &no_processes(),
+        &store,
+        Some(&database_path),
+        fake_now,
+        max_age_secs,
+        None,
+    );
     runner.assert_exhausted();
     assert_eq!(recycled, 0, "a stack too long to export completely is not reclaimed");
 
@@ -1309,7 +1471,15 @@ fn gc_refuses_to_reclaim_when_the_salvage_log_comes_back_empty() {
     script.extend(salvage_commands_for(&ws_path, "", &[]));
     let runner = FakeRunner::new(script);
 
-    let recycled = gc_aged_unhealthy_workspaces(&runner, &store, Some(&database_path), fake_now, max_age_secs, None);
+    let recycled = gc_aged_unhealthy_workspaces(
+        &runner,
+        &no_processes(),
+        &store,
+        Some(&database_path),
+        fake_now,
+        max_age_secs,
+        None,
+    );
     runner.assert_exhausted();
     assert_eq!(recycled, 0, "an empty capture is not a successful salvage");
 
@@ -1385,7 +1555,15 @@ fn gc_discards_the_salvage_record_when_the_reset_fails() {
     ));
     let runner = FakeRunner::new(script);
 
-    let recycled = gc_aged_unhealthy_workspaces(&runner, &store, Some(&database_path), fake_now, max_age_secs, None);
+    let recycled = gc_aged_unhealthy_workspaces(
+        &runner,
+        &no_processes(),
+        &store,
+        Some(&database_path),
+        fake_now,
+        max_age_secs,
+        None,
+    );
     runner.assert_exhausted();
     assert_eq!(recycled, 0);
 
@@ -1463,7 +1641,15 @@ fn salvage_record_attributes_the_holder_and_task_from_the_prior_lease() {
     script.extend(reset_after_fetch_commands_for(&ws_path));
     let runner = FakeRunner::new(script);
 
-    let recycled = gc_aged_unhealthy_workspaces(&runner, &store, Some(&database_path), fake_now, 86_400, None);
+    let recycled = gc_aged_unhealthy_workspaces(
+        &runner,
+        &no_processes(),
+        &store,
+        Some(&database_path),
+        fake_now,
+        86_400,
+        None,
+    );
     runner.assert_exhausted();
     assert_eq!(recycled, 1);
 
@@ -1547,6 +1733,7 @@ fn aged_quarantined_rows_count_as_backlog_so_gc_retries_in_minutes() {
     store.set_pool_metadata_i(POOL_GC_LAST_AT_KEY, now - (10 * 60)).unwrap();
     maybe_trigger_pool_gc(
         &FakeRunner::failing_every_command(),
+        &no_processes(),
         &mut store,
         Some(&database_path),
         now,
@@ -1611,11 +1798,12 @@ fn gc_bounds_the_reuse_probe_by_the_remaining_pass_deadline() {
     let fake_now = ws.unhealthy_since_epoch_s.unwrap() + 6 * 86_400;
 
     // A fetch that would take far longer than the whole pass is allowed.
-    // Comfortably above `MIN_SUBPROCESS_BUDGET` so the probe is still spawned
+    // Above both the four-second reap admission floor and `MIN_SUBPROCESS_BUDGET`
+    // so the probe is still spawned
     // (and clipped) rather than deferred outright before it ever starts —
     // that floor has its own coverage in
     // `gc_defers_a_probe_whose_remaining_budget_is_too_small_to_spawn`.
-    let budget = Duration::from_secs(2);
+    let budget = Duration::from_secs(5);
     let runner = FakeRunner::new(vec![
         ExpectedCommand::ok(ws_path.to_path_buf(), "jj", &["git", "fetch"], "").taking(Duration::from_secs(30)),
     ]);
@@ -1623,6 +1811,7 @@ fn gc_bounds_the_reuse_probe_by_the_remaining_pass_deadline() {
     let started = Instant::now();
     let recycled = gc_aged_unhealthy_workspaces(
         &runner,
+        &no_processes(),
         &store,
         Some(&database_path),
         fake_now,
@@ -1637,7 +1826,7 @@ fn gc_bounds_the_reuse_probe_by_the_remaining_pass_deadline() {
         "a candidate whose probe cannot finish in budget is deferred"
     );
     assert!(
-        elapsed < Duration::from_secs(5),
+        elapsed < budget + Duration::from_secs(3),
         "the pass must end near its own budget, not at the network timeout: took {elapsed:?}",
     );
 
@@ -1686,6 +1875,7 @@ fn gc_defers_a_probe_whose_remaining_budget_is_too_small_to_spawn() {
     let started = Instant::now();
     let recycled = gc_aged_unhealthy_workspaces(
         &runner,
+        &no_processes(),
         &store,
         Some(&database_path),
         fake_now,
@@ -1703,4 +1893,166 @@ fn gc_defers_a_probe_whose_remaining_budget_is_too_small_to_spawn() {
     // Untouched, and eligible again next pass.
     let ws_after = store.get_workspace_by_path(&ws_path).unwrap().unwrap();
     assert_eq!(ws_after.health_status, Some(crate::metadata::WorkspaceHealth::Dirty));
+}
+
+#[test]
+fn retention_leaves_occupants_alone_when_the_ladder_cannot_fit() {
+    use std::time::{Duration, Instant};
+    use workspace_procs_testing::{StaticProcessTable, fake_process};
+    let (tempdir, database) = with_database_path();
+    let (store, path) = setup_unhealthy_gc_scenario(&tempdir, &database);
+    store
+        .update_workspace_health("mono", "mono-agent-001", crate::metadata::WorkspaceHealth::Quarantined)
+        .unwrap();
+    let row = store.get_workspace_by_path(&path).unwrap().unwrap();
+    let now = row.unhealthy_since_epoch_s.unwrap() + 6 * 86_400;
+    let canonical = std::fs::canonicalize(&path).unwrap();
+    let table = StaticProcessTable::new(vec![fake_process(40, 1, "worker", canonical.to_str())], 900);
+    let runner = FakeRunner::default();
+    assert_eq!(
+        gc_aged_unhealthy_workspaces(
+            &runner,
+            &table,
+            &store,
+            Some(&database),
+            now,
+            5 * 86_400,
+            Some(Instant::now() + Duration::from_secs(1)),
+        ),
+        0
+    );
+    runner.assert_exhausted();
+    assert!(table.signals().is_empty());
+    assert!(table.is_alive(40));
+    assert_eq!(
+        store.get_workspace_by_path(&path).unwrap().unwrap().health_status,
+        row.health_status
+    );
+}
+
+#[test]
+fn bounded_retention_skips_a_contended_repo_lock_without_work() {
+    use std::time::{Duration, Instant};
+    use workspace_procs_testing::{StaticProcessTable, fake_process};
+    let (tempdir, database) = with_database_path();
+    let (store, path) = setup_unhealthy_gc_scenario(&tempdir, &database);
+    store
+        .update_workspace_health("mono", "mono-agent-001", crate::metadata::WorkspaceHealth::Dirty)
+        .unwrap();
+    let row = store.get_workspace_by_path(&path).unwrap().unwrap();
+    let now = row.unhealthy_since_epoch_s.unwrap() + 6 * 86_400;
+    let lock_path = crate::app::util::repo_lock_path("mono", Some(&database)).unwrap();
+    let _held = crate::lock::RepoLock::acquire(&lock_path).unwrap();
+    let table = StaticProcessTable::new(vec![fake_process(40, 1, "holder", path.to_str())], 900);
+    let runner = FakeRunner::default();
+    let started = Instant::now();
+    assert_eq!(
+        gc_aged_unhealthy_workspaces(
+            &runner,
+            &table,
+            &store,
+            Some(&database),
+            now,
+            5 * 86_400,
+            Some(started + Duration::from_secs(20))
+        ),
+        0
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(table.signals().is_empty());
+    runner.assert_exhausted();
+    assert!(
+        store
+            .get_workspace_cleanup_status("mono", "mono-agent-001")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn retention_fetch_runs_without_lease_lock_and_with_a_claim_exclusion() {
+    use crate::command_runner::{CommandInvocation, CommandRunner};
+    struct CheckReservation<'a> {
+        inner: FakeRunner,
+        database: &'a std::path::Path,
+    }
+    impl CommandRunner for CheckReservation<'_> {
+        fn run(&self, invocation: &CommandInvocation) -> Result<String, crate::app::errors::CubeError> {
+            let lock_path = crate::app::util::repo_lock_path("mono", Some(self.database)).unwrap();
+            let _lock = crate::lock::RepoLock::try_acquire(&lock_path)
+                .unwrap()
+                .expect("lease lock must be free during fetch and reset");
+            let mut store = crate::store::Store::open_at(self.database).unwrap();
+            assert!(
+                store
+                    .get_workspace_cleanup_status("mono", "mono-agent-001")
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                store
+                    .claim_specific_workspace("mono", "mono-agent-001", "worker", "work", "racing-lease", 1, None)
+                    .unwrap()
+                    .is_none()
+            );
+            self.inner.run(invocation)
+        }
+    }
+    let (tempdir, database) = with_database_path();
+    let (store, path) = setup_unhealthy_gc_scenario(&tempdir, &database);
+    store
+        .update_workspace_health("mono", "mono-agent-001", crate::metadata::WorkspaceHealth::Dirty)
+        .unwrap();
+    let row = store.get_workspace_by_path(&path).unwrap().unwrap();
+    let now = row.unhealthy_since_epoch_s.unwrap() + 6 * 86_400;
+    let mut script = vec![
+        ExpectedCommand::ok(path.clone(), "jj", &["git", "fetch"], ""),
+        head_status_command(&path, &head_status_output("abcd1234", true, "main", "main", "main")),
+    ];
+    script.extend(reset_after_fetch_commands_for(&path));
+    let runner = CheckReservation {
+        inner: FakeRunner::new(script),
+        database: &database,
+    };
+    assert_eq!(
+        gc_aged_unhealthy_workspaces(&runner, &no_processes(), &store, Some(&database), now, 5 * 86_400, None),
+        1
+    );
+    runner.inner.assert_exhausted();
+    assert!(
+        store
+            .get_workspace_cleanup_status("mono", "mono-agent-001")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn a_retention_reserved_quarantined_row_is_not_reclaimed_or_unquarantined() {
+    let (tempdir, database) = with_database_path();
+    let (store, _path) = setup_unhealthy_gc_scenario(&tempdir, &database);
+    store
+        .update_workspace_health("mono", "mono-agent-001", crate::metadata::WorkspaceHealth::Quarantined)
+        .unwrap();
+    assert!(store.begin_retention_cleanup("mono", "mono-agent-001", 1_000).unwrap());
+
+    // No command is scripted: a probe (fetch + status) in the reserved working
+    // copy would fail the runner.
+    let runner = FakeRunner::default();
+    let reclaimed =
+        crate::app::gc::reclaim_quarantined_workspace(&runner, &store, Some(&database), "mono", "main", &[], None)
+            .unwrap();
+    assert_eq!(reclaimed, None);
+    runner.assert_exhausted();
+    assert!(
+        !store.clear_workspace_quarantine("mono", "mono-agent-001").unwrap(),
+        "a reserved row's quarantine must not be cleared",
+    );
+    let row = store
+        .list_workspaces("mono")
+        .unwrap()
+        .into_iter()
+        .find(|r| r.workspace_id == "mono-agent-001")
+        .unwrap();
+    assert_eq!(row.health_status, Some(crate::metadata::WorkspaceHealth::Quarantined));
 }

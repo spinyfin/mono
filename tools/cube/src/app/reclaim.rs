@@ -71,7 +71,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::command_runner::{CommandInvocation, CommandRunner, RealCommandRunner};
-use crate::config::PoolConfig;
 use crate::lock::RepoLock;
 use crate::metadata::{RepoRecord, WorkspaceRecord, WorkspaceState};
 use crate::store::{Store, WorkspaceListFilter};
@@ -82,8 +81,12 @@ use crate::app::disk::{DiskSpace, human_bytes};
 use crate::app::errors::Result;
 use crate::app::health::probe_workspace_reuse;
 use crate::app::jj::{self, budgeted_timeout, cleanup_workspace_logs, workspace_path_exists};
-use crate::app::process_guard::{SweepPhase, ensure_no_live_processes_in, sweep_is_noteworthy, sweep_json};
+use crate::app::process_guard::{
+    SweepPhase, ensure_no_live_processes_or, ensure_staged_removal, inspect_workspace_processes, sweep_is_noteworthy,
+    sweep_json,
+};
 use crate::app::util::repo_lock_path;
+use workspace_procs::WorkspaceProcessTable;
 
 /// Wall-clock bound for the purely local jj subprocesses this module spawns:
 /// the tracked-files probe and the `jj workspace forget` that de-registers a
@@ -314,8 +317,8 @@ pub(super) fn compact_free_workspaces(
             continue;
         }
         // Re-read state immediately before acting. The routine pass runs
-        // without the repo lock (the same trade the aged-unhealthy pass
-        // makes), so a lease could have claimed this row since the list above.
+        // without the repo lock, so a lease could have claimed this row
+        // since the list above.
         if !still_free(store, record) {
             continue;
         }
@@ -369,11 +372,12 @@ pub(super) fn compact_free_workspaces(
 /// reach its mark, which is correct: the mark is a disk target, not a promise
 /// that outranks somebody's afternoon.
 ///
-/// Only dropping the registry row runs under the repo lock; both deciding
-/// (which fetches) and unlinking (which is slow) run without it. The split is
+/// The occupancy recheck, row removal and staging rename run under the repo
+/// lock; the fetch probe, signalling and unlink run without it. The split is
 /// deliberate and explained at the acquisition site in `trim_one_repo`.
 pub(super) fn trim_free_workspaces_to_mark(
     runner: &dyn CommandRunner,
+    process_table: &dyn WorkspaceProcessTable,
     store: &Store,
     database_path: Option<&Path>,
     now_epoch_s: i64,
@@ -396,26 +400,40 @@ pub(super) fn trim_free_workspaces_to_mark(
         }
         report.merge(trim_one_repo(
             runner,
+            process_table,
             store,
             database_path,
-            &pool,
             repo_record,
-            now_epoch_s,
-            deadline,
+            TrimPass {
+                mark: pool.max_free_workspaces(&repo_record.repo),
+                now_epoch_s,
+                deadline,
+            },
         ));
     }
     report
 }
 
-fn trim_one_repo(
-    runner: &dyn CommandRunner,
-    store: &Store,
-    database_path: Option<&Path>,
-    pool: &PoolConfig,
-    repo_record: &RepoRecord,
+/// Per-repo inputs of one trim pass.
+struct TrimPass {
+    mark: usize,
     now_epoch_s: i64,
     deadline: Option<Instant>,
+}
+
+fn trim_one_repo(
+    runner: &dyn CommandRunner,
+    process_table: &dyn WorkspaceProcessTable,
+    store: &Store,
+    database_path: Option<&Path>,
+    repo_record: &RepoRecord,
+    pass: TrimPass,
 ) -> ReclaimReport {
+    let TrimPass {
+        mark,
+        now_epoch_s,
+        deadline,
+    } = pass;
     let repo = repo_record.repo.as_str();
     // Lazy: discovered on first use (inside `remove_workspace_from_disk`), so
     // a repo pass that ends up removing nothing pays for no `bazel info`
@@ -425,7 +443,37 @@ fn trim_one_repo(
     // down — rather than another cube-managed workspace (which could be
     // mid-removal itself in the same pass).
     let bazel_root_cache = BazelUserRootCache::new(runner, repo_record.source.clone().into_iter().collect());
-    let mark = pool.max_free_workspaces(repo);
+    // Leftovers have no registry row and must be retried even below the pool mark.
+    if let Ok(entries) = fs::read_dir(&repo_record.workspace_root) {
+        for entry in entries.flatten() {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                break;
+            }
+            let name = entry.file_name();
+            let Some(id) = name.to_str().and_then(|n| n.strip_prefix(".removing-")) else {
+                continue;
+            };
+            if !id.starts_with(&repo_record.workspace_prefix) {
+                continue;
+            }
+            let original = repo_record.workspace_root.join(id);
+            // A reused identity can own the same output base; never sweep it.
+            if original.exists() {
+                continue;
+            }
+            if let Err(error) = reap_staged_leftover(
+                process_table,
+                database_path,
+                repo_record,
+                id,
+                &original,
+                &entry.path(),
+                &bazel_root_cache,
+            ) {
+                eprintln!("cube: pool trim: {id}: leftover not cleared: {error}");
+            }
+        }
+    }
     let free = free_workspaces(store, repo);
     let mut report = ReclaimReport::default();
 
@@ -512,40 +560,19 @@ fn trim_one_repo(
             continue;
         }
 
-        // Everything above answered "is this workspace removable?" without the
-        // repo lock, on purpose: the probe fetches, and holding the lock
-        // across a network round trip is what once wedged every lease and
-        // release for a repo. Claiming the row is a different question, and it
-        // takes the lock — the lease path claims a workspace under this same
-        // lock, so holding it makes the re-check and the row's removal one
-        // indivisible step. Without it the fetch above sits inside a
-        // check-to-delete window minutes wide, and a lease that claimed this
-        // row during it would have its directory deleted underneath it.
-        //
-        // The critical section is the two sqlite statements, an `fs::rename`
-        // and the `jj workspace forget` — and the `rm -rf` is deliberately
-        // outside it. `RepoLock::acquire` is a blocking flock with no timeout
-        // and no way for the pass deadline to preempt a waiter, so every second
-        // spent holding it is a second every lease and release for this repo
-        // can spend blocked, and `remove_dir_all` on a ~600 MB checkout is
-        // seconds, not microseconds.
-        //
-        // Dropping the registry row is NOT on its own enough to make the
-        // workspace unselectable, which is why the rename is inside the lock
-        // too: the lease path re-derives the registry from disk under this same
-        // lock (`discover_workspaces` then `Store::sync_workspaces`, which
-        // INSERTs every directory matching the repo's `workspace_prefix` as a
-        // free row). A directory left in place after its row is gone is
-        // therefore rediscovered and re-registered — with a NULL
-        // `last_activity_at_epoch_s`, i.e. as the most-idle candidate there
-        // is — and handed to a worker while this pass unlinks it. Moving it to
-        // a dotted staging name closes that: dotted names do not match the
-        // prefix, so `discover_workspaces` cannot see it, and the same lock
-        // that covers the rename covers the `jj workspace forget`, so that
-        // forget cannot detach a registration a concurrent mint has re-minted
-        // under the same id. It is the mirror of the `.incoming-` staging
-        // `auto_create_workspace` uses for the inverse operation. A rename is
-        // one inode operation, so the lock still costs microseconds.
+        // The network probe runs unlocked. Under the lease lock, recheck the
+        // row, verify occupancy without signals, then forget and rename it out
+        // of discovery. The kill/verify ladder and unlink run unlocked against
+        // that unleaseable staging name. Refusals are retried independently on
+        // later trim passes, including passes with no surplus.
+        if let Err(error) = reap_removal_leftover(process_table, database_path, repo_record, record, &bazel_root_cache)
+        {
+            eprintln!(
+                "cube: pool trim: {}: leftover not cleared: {error}",
+                record.workspace_id
+            );
+            continue;
+        }
         let lock_path = match repo_lock_path(repo, database_path) {
             Ok(path) => path,
             Err(e) => {
@@ -567,6 +594,9 @@ fn trim_one_repo(
             if !still_free(store, record) {
                 continue;
             }
+            if !inspect_workspace_processes(process_table, &record.workspace_path).is_clean() {
+                continue;
+            }
             if let Err(e) = store.forget_workspace(&record.repo, &record.workspace_id) {
                 eprintln!(
                     "cube: pool trim: {}: could not drop the registry row, leaving it alone: {e}",
@@ -574,7 +604,7 @@ fn trim_one_repo(
                 );
                 continue;
             }
-            stage_workspace_for_removal(runner, database_path, repo_record, record, deadline)
+            stage_prepared_workspace(runner, repo_record, record, deadline)
         };
         let staged_path = match staged {
             Ok(path) => path,
@@ -598,6 +628,7 @@ fn trim_one_repo(
             free_on_disk,
         };
         match remove_workspace_from_disk(
+            process_table,
             database_path,
             repo_record,
             record,
@@ -674,8 +705,8 @@ pub(super) fn removal_staging_name(workspace_id: &str) -> String {
 ///
 /// Everything expensive — the `rm -rf` of the staged tree — is left to
 /// [`remove_workspace_from_disk`], which runs unlocked. A crash between the two
-/// leaves an invisible `.removing-` directory: cosmetic cruft, not a workspace
-/// a lease can be handed.
+/// leaves a `.removing-` directory that every subsequent trim pass retries.
+/// A lease cannot discover that staging name.
 ///
 /// `jj workspace forget` against the *canonical* store is what stops the
 /// shared repo accumulating dead registrations — without it the removed
@@ -685,9 +716,97 @@ pub(super) fn removal_staging_name(workspace_id: &str) -> String {
 /// `provision.rs` that created the attachment, bounded by
 /// [`LOCAL_JJ_CMD_TIMEOUT`] like every other subprocess here, and best-effort:
 /// a failure leaves cosmetic cruft in the shared store, not a broken pool.
+#[cfg(test)]
 pub(super) fn stage_workspace_for_removal(
     runner: &dyn CommandRunner,
+    process_table: &dyn WorkspaceProcessTable,
     database_path: Option<&Path>,
+    repo_record: &RepoRecord,
+    record: &WorkspaceRecord,
+    deadline: Option<Instant>,
+) -> Result<PathBuf> {
+    let cache = BazelUserRootCache::new(runner, repo_record.source.clone().into_iter().collect());
+    reap_removal_leftover(process_table, database_path, repo_record, record, &cache)?;
+    stage_prepared_workspace(runner, repo_record, record, deadline)
+}
+
+/// Clear only the unleaseable staging name before a new rename.
+fn reap_removal_leftover(
+    process_table: &dyn WorkspaceProcessTable,
+    database_path: Option<&Path>,
+    repo_record: &RepoRecord,
+    record: &WorkspaceRecord,
+    cache: &BazelUserRootCache<'_>,
+) -> Result<()> {
+    let staged_path = repo_record
+        .workspace_root
+        .join(removal_staging_name(&record.workspace_id));
+    if staged_path.exists() {
+        if record.workspace_path.exists() {
+            // The id was reused: only the old staging tree belongs to this
+            // leftover. Its original Bazel identity now belongs to the new row.
+            let sweep = ensure_no_live_processes_or(process_table, &record.workspace_id, &staged_path, |refused| {
+                audit_processes_reaped(database_path, record, "remove-leftover", refused);
+            })?;
+            audit_processes_reaped(database_path, record, "remove-leftover", &sweep);
+            fs::remove_dir_all(&staged_path).map_err(|source| crate::app::errors::CubeError::WorkspaceDirRemove {
+                path: staged_path.clone(),
+                source,
+            })?;
+        } else {
+            reap_staged_leftover(
+                process_table,
+                database_path,
+                repo_record,
+                &record.workspace_id,
+                &record.workspace_path,
+                &staged_path,
+                cache,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn reap_staged_leftover(
+    table: &dyn WorkspaceProcessTable,
+    database_path: Option<&Path>,
+    repo: &RepoRecord,
+    id: &str,
+    original: &Path,
+    staged: &Path,
+    cache: &BazelUserRootCache<'_>,
+) -> Result<()> {
+    let audit_sweep = |sweep: &workspace_procs::ReapReport| {
+        if sweep_is_noteworthy(sweep, SweepPhase::Remove) {
+            audit!(
+                database_path,
+                "workspace.processes_reaped",
+                repo = repo.repo,
+                workspace_id = id,
+                phase = "remove-leftover",
+                refused = !sweep.is_clean(),
+                processes = sweep_json(sweep)
+            );
+        }
+    };
+    let sweep = ensure_staged_removal(table, id, staged, original, audit_sweep)?;
+    audit_sweep(&sweep);
+    if let CleanupOutcome::Failed(error) = cleanup_output_base_for_workspace(cache, original) {
+        return Err(crate::app::errors::CubeError::InvalidArgument(format!(
+            "output-base cleanup for {id} failed: {error}"
+        )));
+    }
+    fs::remove_dir_all(staged).map_err(|source| crate::app::errors::CubeError::WorkspaceDirRemove {
+        path: staged.to_path_buf(),
+        source,
+    })?;
+    Ok(())
+}
+
+/// The lock-held half of staging: one rename and the shared-store forget.
+fn stage_prepared_workspace(
+    runner: &dyn CommandRunner,
     repo_record: &RepoRecord,
     record: &WorkspaceRecord,
     deadline: Option<Instant>,
@@ -695,24 +814,6 @@ pub(super) fn stage_workspace_for_removal(
     let staged_path = repo_record
         .workspace_root
         .join(removal_staging_name(&record.workspace_id));
-    if staged_path.exists() {
-        // A leftover from a pass that died between staging and unlinking.
-        // Clearing it is what lets the rename below succeed — `fs::rename`
-        // onto a non-empty directory fails. It may still have occupants
-        // (that is one way a pass dies here), so the same guard applies.
-        let sweep = ensure_no_live_processes_in(&record.workspace_id, &staged_path)?;
-        audit_processes_reaped(database_path, record, "remove-leftover", &sweep);
-        fs::remove_dir_all(&staged_path).map_err(|source| crate::app::errors::CubeError::WorkspaceDirRemove {
-            path: staged_path.clone(),
-            source,
-        })?;
-    }
-    // A workspace is not taken out of circulation while anything is still
-    // running inside it. Kill what a finished run left behind; if something
-    // survives, refuse (loudly, with its pid) and leave the directory where a
-    // later pass — or an operator — can find it. See `process_guard`.
-    let sweep = ensure_no_live_processes_in(&record.workspace_id, &record.workspace_path)?;
-    audit_processes_reaped(database_path, record, "remove", &sweep);
     fs::rename(&record.workspace_path, &staged_path).map_err(|source| {
         crate::app::errors::CubeError::WorkspaceDirRemove {
             path: record.workspace_path.clone(),
@@ -770,12 +871,13 @@ fn audit_processes_reaped(
         repo = record.repo,
         workspace_id = record.workspace_id,
         phase = phase,
+        refused = !sweep.is_clean(),
         processes = sweep_json(sweep),
     );
 }
 
 /// Unlink a workspace already staged out of circulation by
-/// [`stage_workspace_for_removal`], and clear up everything else it left
+/// [`stage_prepared_workspace`], and clear up everything else it left
 /// behind.
 ///
 /// Called with the repo lock **released**, which is safe precisely because
@@ -785,6 +887,7 @@ fn audit_processes_reaped(
 /// is nothing left for the unlink to race, so the seconds it takes on a ~600 MB
 /// checkout are seconds no lease or release for this repo spends blocked.
 fn remove_workspace_from_disk(
+    process_table: &dyn WorkspaceProcessTable,
     database_path: Option<&Path>,
     repo_record: &RepoRecord,
     record: &WorkspaceRecord,
@@ -792,12 +895,17 @@ fn remove_workspace_from_disk(
     context: TrimContext,
     bazel_root_cache: &BazelUserRootCache<'_>,
 ) -> Result<u64> {
-    // Re-check under the staged name: the kernel reports a process's working
-    // directory by its current path, so an occupant that appeared or
-    // re-parented since the pre-stage sweep is found here as living inside
-    // `.removing-<id>`. A survivor fails the removal rather than being
-    // unlinked out from under.
-    let sweep = ensure_no_live_processes_in(&record.workspace_id, staged_path)?;
+    // This is the first signalling sweep. Match cwd under the staged name,
+    // retaining the original identity only for Bazel output-base discovery.
+    let sweep = ensure_staged_removal(
+        process_table,
+        &record.workspace_id,
+        staged_path,
+        &record.workspace_path,
+        |refused| {
+            audit_processes_reaped(database_path, record, "remove-staged", refused);
+        },
+    )?;
     audit_processes_reaped(database_path, record, "remove-staged", &sweep);
     let before = DiskSpace::probe(&repo_record.workspace_root).ok();
     fs::remove_dir_all(staged_path).map_err(|source| crate::app::errors::CubeError::WorkspaceDirRemove {

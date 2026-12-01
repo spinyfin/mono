@@ -354,18 +354,21 @@ pub(super) fn purge_workspace_trees(
                 repo = repo,
                 workspace_id = workspace_id,
                 phase = "remove",
+                refused = !removal_allowed,
                 processes = sweep_json(&sweep),
             );
         }
         if !removal_allowed {
-            let detail = sweep.error.clone().unwrap_or_else(|| sweep.survivor_summary());
+            let reason = sweep.verification_error();
+            let detail = reason.clone().unwrap_or_else(|| sweep.survivor_summary());
             eprintln!(
                 "warning: cube repo remove: keeping {} because it could not be verified free of running processes ({detail})",
                 path.display(),
             );
             outcome.refused.push(json!({
                 "path": path.display().to_string(),
-                "error": sweep.error,
+                "error": reason,
+                "unknown_cwd_pids": sweep.unknown_cwd,
                 "survivors": sweep_json(&sweep)["survivors"],
                 "survivor_pids": sweep.survivors.iter().map(|s| s.process.pid).collect::<Vec<_>>(),
             }));

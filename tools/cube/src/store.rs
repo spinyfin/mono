@@ -1031,6 +1031,7 @@ impl Store {
                   AND workspace_id = ?2
                   AND state = ?3
                   AND health_status = ?4
+                  AND cleanup_status IS NULL
                 "#,
                 params![
                     repo,
@@ -1108,6 +1109,21 @@ impl Store {
                     CleanupStatus::Failed.as_str(),
                     stale_before_epoch_s,
                 ],
+            )
+            .map_err(CubeError::Storage)?;
+        Ok(updated > 0)
+    }
+
+    /// Reserve a free retained workspace using the lease-exclusion cleanup mark.
+    /// A per-workspace retention lock excludes live attempts during stale recovery.
+    pub fn begin_retention_cleanup(&self, repo: &str, id: &str, now: i64) -> Result<bool, CubeError> {
+        let updated = self
+            .connection
+            .execute(
+                "UPDATE workspaces SET cleanup_status = 'running', cleanup_started_at_epoch_s = ?3
+             WHERE repo = ?1 AND workspace_id = ?2 AND state = 'free'
+             AND (cleanup_status IS NULL OR (cleanup_status = 'running' AND cleanup_started_at_epoch_s <= ?4))",
+                params![repo, id, now, now.saturating_sub(86_400)],
             )
             .map_err(CubeError::Storage)?;
         Ok(updated > 0)
