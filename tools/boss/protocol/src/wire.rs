@@ -11,6 +11,8 @@ pub use topics::*;
 mod envelope;
 pub use envelope::{FrontendEventEnvelope, FrontendRequestEnvelope, TaskListQuery, UnpopulatePreservedTask};
 
+mod serde_defaults;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FrontendRequest {
@@ -81,7 +83,7 @@ pub enum FrontendRequest {
     AddHost {
         id: String,
         ssh_target: String,
-        #[serde(default = "default_pool_size")]
+        #[serde(default = "serde_defaults::default_pool_size")]
         pool_size: i64,
         #[serde(default)]
         tags: Vec<String>,
@@ -1995,7 +1997,7 @@ pub enum FrontendRequest {
         /// possibly a partial edit or an in-flight build — so a probe that
         /// genuinely can wait for a boundary should say so and let the
         /// worker finish.
-        #[serde(default = "default_probe_interrupt")]
+        #[serde(default = "serde_defaults::default_probe_interrupt")]
         interrupt: bool,
     },
 
