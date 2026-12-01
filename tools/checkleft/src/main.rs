@@ -1447,7 +1447,7 @@ async fn dispatch_fix(
         .map(|c| (c.check_id.clone(), c.failing_files.clone()))
         .collect();
 
-    // Execute declarative fix blocks inside T2 sandboxes; non-declarative checks
+    // Execute declarative fix blocks inside writable copy sandboxes; non-declarative checks
     // produce empty outcome vecs (no fix available). The same reporter is reused
     // for the apply phase so the LiveProgress instance covers both phases before
     // finalization.
@@ -1459,7 +1459,7 @@ async fn dispatch_fix(
         reporter,
     )?;
 
-    // Apply suggested_fix edits from built-in check findings (T10). Only fills in
+    // Apply suggested_fix edits from built-in check findings. Only fills in
     // entries that run_declarative_fixes left empty (no declarative fix block); a
     // non-empty entry means the declarative path already ran for that check and
     // takes precedence.

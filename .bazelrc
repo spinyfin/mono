@@ -345,11 +345,10 @@ build --run_under=//tools/test-sandbox:hermetic_test_wrapper
 # build settings on its `bazel build` (tools/checkleft/checks/lint/rust.yaml).
 # A build setting is part of the configuration, so a command that sets them
 # and a command that does not disagree, and Bazel discards its analysis cache
-# on every switch between the two. `checkleft run` sits between a developer's
-# own builds and interleaves its lint build with plain builds of its
-# formatters, so one run discarded the cache two or three times ("Build
-# options ... have changed, discarding analysis cache"), each time re-analysing
-# every package the changed crates depend on.
+# ("Build options ... have changed, discarding analysis cache") on every switch
+# between the two, re-analysing every package the changed crates depend on.
+# Setting them here keeps the lint build, a developer's own builds and the
+# formatter builds in one configuration, so the cache survives across them.
 #
 # Only the clippy aspect reads these settings; no compile, link or test action
 # does, so they change nothing a plain build produces. The values must stay

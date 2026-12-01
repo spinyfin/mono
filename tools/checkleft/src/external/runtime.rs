@@ -357,11 +357,11 @@ pub struct DefaultExternalCheckExecutor {
     /// Every check, fix and exclusion-audit call for an artifact shares the one
     /// loaded [`Component`]. That matters most for the preinstalled bundle: a
     /// dozen configured checks resolve to the same embedded component, and
-    /// loading it per check meant hashing and mapping the same megabytes a
-    /// dozen times, concurrently. Each load (and each unload) registers every
+    /// sharing one load avoids hashing and mapping the same megabytes once per
+    /// check, concurrently. Each load (and each unload) registers every
     /// function's unwind tables with the process-wide unwinder, which on macOS
-    /// serializes on one lock, so those loads spent most of their time waiting
-    /// for each other rather than running checks.
+    /// serializes on one lock, so concurrent loads would spend most of their
+    /// time waiting for each other rather than running checks.
     ///
     /// A slot's mutex is held for the duration of the first load, so callers
     /// that arrive meanwhile wait for it and reuse the result.

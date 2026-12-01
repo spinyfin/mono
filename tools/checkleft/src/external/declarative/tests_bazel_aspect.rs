@@ -356,6 +356,167 @@ fn unusable_build_events_are_an_error_not_an_empty_artifact_list() {
 }
 
 #[test]
+fn build_events_list_files_a_group_carries_inline() {
+    let events = r#"
+{"id":{"targetCompleted":{"label":"//p:a","aspect":"x"}},"completed":{"success":true,"outputGroup":[{"name":"g","inlineFiles":[{"name":"p/a.out","pathPrefix":["bazel-out","cfg","bin"]}]},{"name":"other","inlineFiles":[{"name":"p/ignored.out","pathPrefix":["bazel-out","cfg","bin"]}]}]}}
+"#;
+    let files = super::executor::output_group_files_from_build_events(events, &groups(&["g"])).expect("stream parses");
+    assert_eq!(files, vec!["bazel-out/cfg/bin/p/a.out".to_owned()]);
+}
+
+#[test]
+fn a_stream_without_target_completions_is_an_error() {
+    let events = r#"{"id":{"started":{}},"started":{}}
+{"id":{"buildFinished":{}},"finished":{}}
+"#;
+    let err = super::executor::output_group_files_from_build_events(events, &groups(&["g"])).unwrap_err();
+    assert!(err.to_string().contains("no target completion events"), "{err:#}");
+}
+
+/// What the stand-in launcher does.
+#[cfg(unix)]
+struct FakeBazel {
+    /// Write a build event stream naming the artifact on `build`.
+    writes_build_events: bool,
+    /// Reject the combined owners-plus-tests query.
+    rejects_combined_query: bool,
+}
+
+#[cfg(unix)]
+struct AspectRun {
+    findings: Vec<crate::output::Finding>,
+    /// One line per Bazel command: the subcommand, then its arguments.
+    commands: Vec<String>,
+}
+
+/// Run the real `bazel_aspect` command sequence for `lint/rust` against a
+/// stand-in `bazel` that logs its commands and produces one clippy artifact.
+#[cfg(unix)]
+fn run_aspect_against_fake_bazel(fake: &FakeBazel) -> AspectRun {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = tempfile::tempdir().unwrap();
+    let artifact_dir = repo.path().join("bazel-out/cfg/bin/pkg");
+    std::fs::create_dir_all(&artifact_dir).unwrap();
+    std::fs::write(
+        artifact_dir.join("lib.clippy.out"),
+        r#"{"$message_type":"diagnostic","message":"unneeded `return` statement","code":{"code":"clippy::needless_return"},"level":"warning","spans":[{"file_name":"pkg/lib.rs","line_start":3,"column_start":5}]}"#,
+    )
+    .unwrap();
+    let log = repo.path().join("bazel.log");
+    let events = r#"{"id":{"targetCompleted":{"label":"//pkg:lib","aspect":"x"}},"completed":{"success":true,"outputGroup":[{"name":"clippy_checks","fileSets":[{"id":"0"}]}]}}
+{"id":{"namedSet":{"id":"0"}},"namedSetOfFiles":{"files":[{"name":"pkg/lib.clippy.out","pathPrefix":["bazel-out","cfg","bin"]}]}}"#;
+    // The build event file is written only when `build` is given a path for it.
+    let script = format!(
+        r#"#!/bin/sh
+sub=
+bep=
+for a in "$@"; do
+  case "$a" in
+    query|build|cquery) [ -z "$sub" ] && sub=$a;;
+    --build_event_json_file=*) bep=${{a#*=}};;
+  esac
+done
+echo "$sub $*" >> '{log}'
+case "$sub" in
+  query)
+    if {rejects}; then
+      case "$*" in *"let owners"*) echo 'rejected' >&2; exit 2;; esac
+    fi
+    echo '//pkg:lib'
+    ;;
+  build)
+    if {writes} && [ -n "$bep" ]; then
+      cat > "$bep" <<'EVENTS'
+{events}
+EVENTS
+    fi
+    ;;
+  cquery) echo 'bazel-out/cfg/bin/pkg/lib.clippy.out';;
+esac
+exit 0
+"#,
+        log = log.display(),
+        rejects = fake.rejects_combined_query,
+        writes = fake.writes_build_events,
+        events = events,
+    );
+    let launcher = repo.path().join("bazel");
+    std::fs::write(&launcher, script).unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let package = parse_clippy_package();
+    let invocation = &package.invocations[0];
+    let findings = super::executor::run_bazel_aspect_with_launcher(
+        &launcher,
+        repo.path(),
+        invocation,
+        aspect(invocation),
+        &["pkg/lib.rs".to_owned()],
+        Some(Severity::Error),
+    )
+    .expect("aspect invocation runs");
+    let commands = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    AspectRun { findings, commands }
+}
+
+#[cfg(unix)]
+fn subcommands(run: &AspectRun) -> Vec<&str> {
+    run.commands
+        .iter()
+        .map(|line| line.split_whitespace().next().unwrap())
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn aspect_artifacts_come_from_the_build_event_stream_without_a_cquery() {
+    let run = run_aspect_against_fake_bazel(&FakeBazel {
+        writes_build_events: true,
+        rejects_combined_query: false,
+    });
+    assert_eq!(subcommands(&run), ["query", "build"], "{:?}", run.commands);
+    assert!(
+        run.commands[1].contains("--build_event_json_file="),
+        "the build must write its event stream: {}",
+        run.commands[1]
+    );
+    assert!(run.commands[1].contains("//pkg:lib"), "{}", run.commands[1]);
+    assert_eq!(run.findings.len(), 1, "{:?}", run.findings);
+}
+
+#[cfg(unix)]
+#[test]
+fn aspect_artifacts_fall_back_to_cquery_when_the_build_wrote_no_events() {
+    let run = run_aspect_against_fake_bazel(&FakeBazel {
+        writes_build_events: false,
+        rejects_combined_query: false,
+    });
+    assert_eq!(subcommands(&run), ["query", "build", "cquery"], "{:?}", run.commands);
+    assert!(run.commands[2].contains("--output=files"), "{}", run.commands[2]);
+    assert!(run.commands[2].contains("set(//pkg:lib)"), "{}", run.commands[2]);
+    assert_eq!(run.findings.len(), 1, "{:?}", run.findings);
+}
+
+#[cfg(unix)]
+#[test]
+fn aspect_owner_targets_are_linted_when_the_combined_query_is_rejected() {
+    let run = run_aspect_against_fake_bazel(&FakeBazel {
+        writes_build_events: true,
+        rejects_combined_query: true,
+    });
+    assert_eq!(subcommands(&run), ["query", "query", "build"], "{:?}", run.commands);
+    assert!(run.commands[0].contains("kind("), "{}", run.commands[0]);
+    assert!(!run.commands[1].contains("kind("), "{}", run.commands[1]);
+    assert!(run.commands[2].contains("//pkg:lib"), "{}", run.commands[2]);
+    assert_eq!(run.findings.len(), 1, "{:?}", run.findings);
+}
+
+#[test]
 fn bazel_aspect_invocation_rejects_tool_fields() {
     let manifest = r#"
 id: bad

@@ -1095,7 +1095,7 @@ fn bundled_package(name: &str) -> ExternalCheckPackage {
 /// several of them at once — as `checkleft run` does — must load that component
 /// once and share it, not once per check: each load maps the whole component and
 /// registers its unwind tables with the process, and concurrent loads of the same
-/// megabytes spent their time contending for that registration instead of
+/// megabytes would spend their time contending for that registration instead of
 /// running checks.
 #[test]
 fn checks_from_one_component_share_a_single_load() {
@@ -1206,7 +1206,7 @@ fn modified(paths: &[&str]) -> ChangeSet {
 /// `md/link-integrity` reads the whole repository, but only to check links in
 /// changed markdown files. A run that changed no markdown has nothing for it to
 /// report, so the host must not link every file in the repository into a
-/// sandbox for it — that was most of the cost of a small non-markdown change.
+/// sandbox for it: that is the dominant cost of a small non-markdown change.
 #[test]
 fn a_check_with_declared_triggers_builds_no_sandbox_when_none_of_them_changed() {
     let temp = tempdir().expect("create temp dir");

@@ -161,11 +161,17 @@ impl Drop for Span {
 
 /// Record one finished subprocess against the check running on this thread, or
 /// against `fallback_check_id` when the caller is not inside [`with_check`].
-pub fn record_subprocess(fallback_check_id: &str, command: &Command, elapsed: Duration, stderr: &[u8]) {
+pub fn record_subprocess(
+    fallback_check_id: &str,
+    command: &Command,
+    elapsed: Duration,
+    stderr: &[u8],
+    outcome: SubprocessOutcome,
+) {
     if !is_enabled() {
         return;
     }
-    let label = subprocess_label(command);
+    let label = outcome.decorate(subprocess_label(command));
     let notes = if label.starts_with("bazel") {
         BazelNotes::from_stderr(stderr)
     } else {
@@ -183,6 +189,28 @@ pub fn render() -> Option<String> {
     let recorder = RECORDER.get()?;
     let recorder = recorder.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     Some(recorder.render(recorder.started.elapsed()))
+}
+
+/// How a recorded subprocess ended, when that is not the ordinary case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubprocessOutcome {
+    Finished,
+    /// Killed after exceeding its wall-clock limit.
+    TimedOut,
+    /// Polling or draining its output failed before it produced a result.
+    Failed,
+}
+
+impl SubprocessOutcome {
+    /// Mark the label so the slowest commands (the ones that ran out of time)
+    /// are visibly distinct from ones that completed.
+    fn decorate(self, label: String) -> String {
+        match self {
+            Self::Finished => label,
+            Self::TimedOut => format!("{label} [timed out]"),
+            Self::Failed => format!("{label} [failed]"),
+        }
+    }
 }
 
 /// A short, stable name for a subprocess: `bazel build`, `npx oxfmt@0.55.0`,
@@ -644,6 +672,19 @@ timings:               0.050s  rustfmt x2
     }
 
     #[test]
+    fn subprocesses_that_ran_out_of_time_are_marked() {
+        assert_eq!(
+            SubprocessOutcome::Finished.decorate("bazel build".into()),
+            "bazel build"
+        );
+        assert_eq!(
+            SubprocessOutcome::TimedOut.decorate("bazel build".into()),
+            "bazel build [timed out]"
+        );
+        assert_eq!(SubprocessOutcome::Failed.decorate("rustfmt".into()), "rustfmt [failed]");
+    }
+
+    #[test]
     fn recording_is_inert_until_enabled() {
         // The global recorder is never enabled by the test binary, so every
         // entry point must be a no-op that still runs the wrapped work.
@@ -651,7 +692,13 @@ timings:               0.050s  rustfmt x2
         assert_eq!(with_check("format/rust", || 7), 7);
         drop(span(|| unreachable!("the label is not built while recording is off")));
         drop(phase("resolve change plan"));
-        record_subprocess("format/rust", &Command::new("rustfmt"), ms(1), b"");
+        record_subprocess(
+            "format/rust",
+            &Command::new("rustfmt"),
+            ms(1),
+            b"",
+            SubprocessOutcome::Finished,
+        );
         assert_eq!(render(), None);
     }
 }
