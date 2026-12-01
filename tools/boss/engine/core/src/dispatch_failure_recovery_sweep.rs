@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use boss_protocol::{ExecutionKind, RequestExecutionInput};
+use boss_protocol::RequestExecutionInput;
 
 use crate::coordinator::ExecutionCoordinator;
 use crate::dispatch_events::{DispatchEvent, DispatchEventSink, Outcome, Stage};
@@ -166,23 +166,25 @@ pub async fn run_one_pass_with_pr_checker(
         };
         let churn_cutoff = now_epoch_secs - churn_window_secs;
 
-        let latest_kind = match work_db.latest_non_progression_execution_kind(&work_item_id) {
-            Ok(kind) => kind,
+        let is_pr_review_candidate = match work_db.dispatch_failure_requires_review_recovery(&work_item_id) {
+            Ok(owed) => owed,
             Err(err) => {
-                tracing::warn!(
-                    work_item_id = %work_item_id,
-                    ?err,
-                    "dispatch-failure recovery sweep: failed to read latest execution kind; skipping item",
-                );
+                tracing::warn!(work_item_id = %work_item_id, ?err, "failed to classify dispatch recovery");
                 continue;
             }
         };
-        let is_pr_review_candidate = work_db.primary_pr_awaits_review(&work_item_id).unwrap_or(false)
-            && latest_kind.is_none_or(|kind| matches!(kind, ExecutionKind::PrReview | ExecutionKind::PrReviewGuide));
+        // Re-enable only matches todo/active. A leftover stamp on
+        // in_review/blocked cannot be recovered on that path, and
+        // waiting for churn/idle/re-enable would leave it blocking
+        // review admission. Release first; the Ok(None) call below
+        // remains a race backstop if status moves after this check.
+        if !is_pr_review_candidate && release_stranded_non_review_stamp(work_db, &work_item_id) {
+            continue;
+        }
         let recent_count = if is_pr_review_candidate {
             work_db.count_recent_review_dispatch_failures(&work_item_id, churn_cutoff)
         } else {
-            work_db.count_recent_terminal_executions(&work_item_id, churn_cutoff, None)
+            work_db.count_recent_dispatch_failure_attempts(&work_item_id, churn_cutoff)
         };
         let recent_terminal = match recent_count {
             Ok(n) => n,
@@ -287,6 +289,8 @@ pub async fn run_one_pass_with_pr_checker(
                         ) {
                             tracing::warn!(?err, "could not file review recovery attention");
                     }
+                } else {
+                    release_stranded_non_review_stamp(work_db, &work_item_id);
                 }
                 continue;
             }
@@ -329,6 +333,41 @@ pub async fn run_one_pass_with_pr_checker(
     outcome
 }
 
+/// Re-enable only matches todo/active. A leftover stamp on in_review or
+/// blocked (from an earlier todo/active failure) cannot be recovered on
+/// that path and would keep blocking review admission. Called before the
+/// churn, idle, and re-enable steps, and again as a race backstop when
+/// re-enable returns `Ok(None)`. Returns whether this owner was a
+/// stranded non-review case. A remaining never-started failure stays on
+/// the execution for an explicit retry.
+fn release_stranded_non_review_stamp(work_db: &WorkDb, work_item_id: &str) -> bool {
+    let owner = match work_db.get_work_item(work_item_id) {
+        Ok(boss_protocol::WorkItem::Task(task) | boss_protocol::WorkItem::Chore(task)) => task,
+        _ => return false,
+    };
+    if !matches!(
+        owner.status,
+        boss_protocol::TaskStatus::InReview | boss_protocol::TaskStatus::Blocked
+    ) || owner.dispatch_failed_reason.is_none()
+    {
+        return false;
+    }
+    match work_db.clear_dispatch_failed_stamp(work_item_id) {
+        Ok(true) => tracing::info!(
+            work_item_id = %work_item_id,
+            status = %owner.status,
+            "dispatch-failure recovery sweep: cleared leftover stamp on an owner re-enable cannot recover",
+        ),
+        Ok(false) => {}
+        Err(err) => tracing::warn!(
+            work_item_id = %work_item_id,
+            ?err,
+            "dispatch-failure recovery sweep: failed to clear leftover non-review stamp",
+        ),
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -339,6 +378,7 @@ mod tests {
     use crate::test_support::*;
     use crate::work::PreStartFailureOutcome;
     use crate::work::{CreateChoreInput, CreateExecutionInput, ExecutionStatus, TaskStatus, WorkDb, WorkItemPatch};
+    use boss_protocol::ExecutionKind;
 
     // `NoopCube` and `NoopRunner` come from `crate::test_support::*`.
 
@@ -755,6 +795,11 @@ mod tests {
 
     #[tokio::test]
     async fn guide_retry_exhaustion_stamps_owner_and_sweep_recovers_on_same_build() {
+        assert_guide_recovery_with_newer_ci(false).await;
+        assert_guide_recovery_with_newer_ci(true).await;
+    }
+
+    async fn assert_guide_recovery_with_newer_ci(clear_stamp: bool) {
         use crate::work::{FakePrStateChecker, PrOpenState};
         let (_dir, db) = open_db();
         let root = create_active_chore(&db, &create_product(&db), "guide host outage");
@@ -811,6 +856,33 @@ mod tests {
                 .unwrap()
                 .failed_pre_start
         );
+        let newer_ci = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(root.clone())
+                    .kind(ExecutionKind::CiRemediation)
+                    .status(ExecutionStatus::Failed)
+                    .build(),
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET created_at = CAST(strftime('%s','now') AS INTEGER) + 1 WHERE id = ?1",
+                [&newer_ci.id],
+            )
+            .unwrap();
+        if clear_stamp {
+            db.record_pre_start_host(&newer_ci.id, "local").unwrap();
+            assert!(get_task(&db, &root).dispatch_failed_reason.is_none());
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE pr_review_guide_attempts SET finished_at = '1' WHERE id = ?1",
+                    [&attempt.id],
+                )
+                .unwrap();
+        }
         make_failure_old(&db, &root, DISPATCH_FAILURE_RECOVERY_MIN_AGE_SECS + 60);
         let sink = RecordingDispatchEventSink::new();
         let coordinator = make_coordinator(db.clone(), 1);
@@ -1014,6 +1086,22 @@ mod tests {
             after_bounce.dispatch_failed_reason.as_deref(),
             Some("cube_repo_ensure_failed")
         );
+        let newer_ci = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(chore.id.clone())
+                    .kind(ExecutionKind::CiRemediation)
+                    .status(ExecutionStatus::Failed)
+                    .build(),
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET created_at = CAST(strftime('%s','now') AS INTEGER) + 1 WHERE id = ?1",
+                [&newer_ci.id],
+            )
+            .unwrap();
         let failed_batch = db.review_batch(&batch.id).unwrap().unwrap();
         assert_eq!(failed_batch.status, ReviewBatchStatus::Failed);
 
@@ -1336,5 +1424,210 @@ mod tests {
                 .iter()
                 .any(|execution| execution.kind == ExecutionKind::PrReview)
         );
+        assert_eq!(newest_live.pre_start_failure_count, 0);
+        assert!(newest_live.dispatch_not_before.is_none());
+        assert!(newest_live.last_error.is_none());
+        for attempt in 2..=DISPATCH_FAILURE_RECOVERY_CHURN_GUARD_THRESHOLD {
+            db.claim_execution_for_dispatch(&ci.id).unwrap();
+            let (_, _, retry) = db
+                .record_pre_start_failure(&ci.id, "worker-1", None, "still down", &[std::time::Duration::ZERO])
+                .unwrap();
+            assert!(matches!(retry, PreStartFailureOutcome::Retry { .. }));
+            db.claim_execution_for_dispatch(&ci.id).unwrap();
+            let (_, _, failure) = db
+                .record_pre_start_failure(&ci.id, "worker-1", None, "still down", &[std::time::Duration::ZERO])
+                .unwrap();
+            assert!(matches!(failure, PreStartFailureOutcome::PermanentFail));
+            db.bounce_dispatch_failed_to_backlog_for_kind(
+                &chore.id,
+                "no_eligible_host",
+                "down",
+                Some(ExecutionKind::CiRemediation),
+            )
+            .unwrap();
+            make_failure_old(&db, &chore.id, DISPATCH_FAILURE_RECOVERY_MIN_AGE_SECS + 60);
+            assert_eq!(
+                db.count_recent_dispatch_failure_attempts(&chore.id, 0).unwrap(),
+                attempt
+            );
+            let outcome = run_one_pass(&db, make_coordinator(db.clone(), 1), sink.as_ref()).await;
+            if attempt < DISPATCH_FAILURE_RECOVERY_CHURN_GUARD_THRESHOLD {
+                assert_eq!(outcome.redispatched, 1);
+            } else {
+                assert_eq!(outcome.redispatched, 0);
+                assert_eq!(outcome.churn_skipped, 1);
+                assert_eq!(db.get_execution(&ci.id).unwrap().status, ExecutionStatus::Failed);
+            }
+        }
+    }
+
+    /// A stamp applied while todo/active and later moved to in_review cannot
+    /// be recovered by re-enable. The leftover stamp must be cleared so it
+    /// does not block review admission on every later pass.
+    #[tokio::test]
+    async fn stamped_in_review_owner_with_failed_ci_clears_leftover_stamp() {
+        let (_dir, db) = open_db();
+        let chore = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(create_product(&db))
+                    .name("stamped then reviewed")
+                    .build(),
+            )
+            .unwrap();
+        db.update_work_item(
+            &chore.id,
+            WorkItemPatch {
+                pr_url: Some("https://github.com/test/repo/pull/88".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ci = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(chore.id.clone())
+                    .kind(ExecutionKind::CiRemediation)
+                    .status(ExecutionStatus::Ready)
+                    .build(),
+            )
+            .unwrap();
+        db.claim_execution_for_dispatch(&ci.id).unwrap();
+        let (_, _, outcome) = db
+            .record_pre_start_failure(&ci.id, "worker-1", None, "no eligible host", &[])
+            .unwrap();
+        assert!(matches!(outcome, PreStartFailureOutcome::PermanentFail));
+        assert!(
+            db.bounce_dispatch_failed_to_backlog_for_kind(
+                &chore.id,
+                "no_eligible_host",
+                "down",
+                Some(ExecutionKind::CiRemediation),
+            )
+            .unwrap()
+        );
+        assert!(get_task(&db, &chore.id).dispatch_failed_reason.is_some());
+        db.update_work_item(
+            &chore.id,
+            WorkItemPatch {
+                status: Some("in_review".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        make_failure_old(&db, &chore.id, DISPATCH_FAILURE_RECOVERY_MIN_AGE_SECS + 60);
+        db.upsert_refreshing_work_item_attention(
+            &chore.id,
+            crate::work::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
+            "Review waiting for admission",
+            "No pre-merge batch yet; ordinary admission uses this marker.",
+        )
+        .unwrap();
+        assert!(db.review_batches_for_cycle_root(&chore.id).unwrap().is_empty());
+
+        let db = Arc::new(db);
+        let coordinator = make_coordinator(db.clone(), 1);
+        let sink = Arc::new(RecordingDispatchEventSink::new());
+        let outcome = run_one_pass(db.as_ref(), coordinator, sink.as_ref()).await;
+
+        assert_eq!(outcome.redispatched, 0);
+        assert!(get_task(&db, &chore.id).dispatch_failed_reason.is_none());
+        assert_eq!(get_task(&db, &chore.id).status, TaskStatus::InReview);
+        assert_eq!(db.get_execution(&ci.id).unwrap().status, ExecutionStatus::Failed);
+        assert!(
+            !db.list_dispatch_failed_recovery_candidates(0)
+                .unwrap()
+                .contains(&chore.id)
+        );
+        assert_eq!(
+            db.list_open_attention_items_of_kind(crate::work::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND)
+                .unwrap()
+                .iter()
+                .filter(|item| item.work_item_id.as_deref() == Some(chore.id.as_str()))
+                .count(),
+            1,
+            "stamp-only cleanup must leave the deferred-admission marker open"
+        );
+        assert!(
+            db.list_tasks_awaiting_pre_merge_review_admission()
+                .unwrap()
+                .iter()
+                .any(|candidate| candidate.task_id == chore.id || candidate.cycle_root_id == chore.id),
+            "in_review owner with no batch must remain a pre-merge admission candidate"
+        );
+    }
+
+    /// A leftover stamp on in_review must be released before the churn
+    /// guard, even when recent terminal executions would otherwise skip
+    /// the item and leave the stamp blocking review admission.
+    #[tokio::test]
+    async fn stamped_in_review_owner_clears_leftover_stamp_despite_churn_guard() {
+        let (_dir, db) = open_db();
+        let chore = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(create_product(&db))
+                    .name("stamped in review under churn")
+                    .build(),
+            )
+            .unwrap();
+        db.update_work_item(
+            &chore.id,
+            WorkItemPatch {
+                pr_url: Some("https://github.com/test/repo/pull/89".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ci = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(chore.id.clone())
+                    .kind(ExecutionKind::CiRemediation)
+                    .status(ExecutionStatus::Ready)
+                    .build(),
+            )
+            .unwrap();
+        db.claim_execution_for_dispatch(&ci.id).unwrap();
+        let (_, _, outcome) = db
+            .record_pre_start_failure(&ci.id, "worker-1", None, "no eligible host", &[])
+            .unwrap();
+        assert!(matches!(outcome, PreStartFailureOutcome::PermanentFail));
+        assert!(
+            db.bounce_dispatch_failed_to_backlog_for_kind(
+                &chore.id,
+                "no_eligible_host",
+                "down",
+                Some(ExecutionKind::CiRemediation),
+            )
+            .unwrap()
+        );
+        db.update_work_item(
+            &chore.id,
+            WorkItemPatch {
+                status: Some("in_review".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        make_failure_old(&db, &chore.id, DISPATCH_FAILURE_RECOVERY_MIN_AGE_SECS + 60);
+        let now_epoch = boss_engine_utils::epoch_time::now_epoch_secs();
+        for i in 0..DISPATCH_FAILURE_RECOVERY_CHURN_GUARD_THRESHOLD {
+            db.insert_terminal_execution_for_test(&chore.id, "chore_implementation", "failed", now_epoch - i)
+                .unwrap();
+        }
+
+        let db = Arc::new(db);
+        let coordinator = make_coordinator(db.clone(), 1);
+        let sink = Arc::new(RecordingDispatchEventSink::new());
+        let outcome = run_one_pass(db.as_ref(), coordinator, sink.as_ref()).await;
+
+        assert_eq!(
+            outcome.churn_skipped, 0,
+            "stamp release must run before the churn guard"
+        );
+        assert_eq!(outcome.redispatched, 0);
+        assert!(get_task(&db, &chore.id).dispatch_failed_reason.is_none());
+        assert_eq!(get_task(&db, &chore.id).status, TaskStatus::InReview);
     }
 }

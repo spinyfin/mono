@@ -41,7 +41,31 @@ pub enum BoardExecutionRollback {
         workspace_path: Option<String>,
         preferred_workspace_id: Option<String>,
         finished_at: Option<String>,
+        pre_start_failure_count: i64,
+        dispatch_not_before: Option<String>,
+        last_error: Option<String>,
     },
+}
+
+// Keep this column set paired with BoardExecutionRollback::RestoreStaleCiRemediation.
+pub(super) fn requeue_ci_remediation_in_place(
+    conn: &Connection,
+    existing: &WorkExecution,
+    preferred_workspace_id: Option<String>,
+    reset_start_failure: bool,
+) -> Result<()> {
+    let preferred = preferred_workspace_id.or_else(|| existing.cube_workspace_id.clone());
+    conn.execute(
+        "UPDATE work_executions SET status = 'ready',
+            cube_lease_id = NULL, cube_workspace_id = NULL, workspace_path = NULL,
+            preferred_workspace_id = ?2, finished_at = NULL,
+            pre_start_failure_count = CASE WHEN ?3 THEN 0 ELSE pre_start_failure_count END,
+            dispatch_not_before = CASE WHEN ?3 THEN NULL ELSE dispatch_not_before END,
+            last_error = CASE WHEN ?3 THEN NULL ELSE last_error END
+         WHERE id = ?1",
+        params![existing.id, preferred, reset_start_failure],
+    )?;
+    Ok(())
 }
 
 /// Prepared board execution and its durable admission result. Allocation refusals
@@ -193,6 +217,9 @@ impl WorkDb {
                                 workspace_path: prior.workspace_path,
                                 preferred_workspace_id: prior.preferred_workspace_id,
                                 finished_at: prior.finished_at,
+                                pre_start_failure_count: prior.pre_start_failure_count,
+                                dispatch_not_before: prior.dispatch_not_before,
+                                last_error: prior.last_error,
                             })
                         }
                         _ => Some(BoardExecutionRollback::ReleaseToReady),
@@ -281,6 +308,9 @@ impl WorkDb {
                 workspace_path,
                 preferred_workspace_id,
                 finished_at,
+                pre_start_failure_count,
+                dispatch_not_before,
+                last_error,
             } => {
                 tx.execute(
                     "UPDATE work_executions
@@ -290,6 +320,9 @@ impl WorkDb {
                          workspace_path         = ?5,
                          preferred_workspace_id = ?6,
                          finished_at            = ?7,
+                         pre_start_failure_count = ?8,
+                         dispatch_not_before = ?9,
+                         last_error = ?10,
                          dispatch_wait_reason   = NULL,
                          dispatch_wait_since    = NULL
                      WHERE id = ?1 AND status = 'claimed'",
@@ -301,6 +334,9 @@ impl WorkDb {
                         workspace_path,
                         preferred_workspace_id,
                         finished_at,
+                        pre_start_failure_count,
+                        dispatch_not_before,
+                        last_error,
                     ],
                 )?;
                 if let Some(restored) = query_execution(&tx, execution_id)? {
@@ -700,6 +736,8 @@ impl WorkDb {
     /// kind. The in-review move applies only to `pr_review`; other kinds on a
     /// PR-bound item are stamped without changing status so a CI-remediation
     /// (or other non-review) start failure is not turned into a review retry.
+    /// Only todo/active owners can be recovered by the non-review sweep;
+    /// blocked/in-review owners surface the execution attention item instead.
     pub fn bounce_dispatch_failed_to_backlog_for_kind(
         &self,
         work_item_id: &str,
@@ -717,7 +755,7 @@ impl WorkDb {
             let review_kind = kind.as_ref().is_none_or(|kind| *kind == ExecutionKind::PrReview);
             if !review_kind {
                 drop(conn);
-                return self.stamp_dispatch_failed_preserving_status(work_item_id, reason, error_text);
+                return self.stamp_dispatch_failed_for_status(work_item_id, reason, error_text, true);
             }
             // PR-bound review items must never be demoted to Backlog (`todo`)
             // or have `autostart` cleared; keep/restore `in_review` and stamp
@@ -774,6 +812,16 @@ impl WorkDb {
         reason: &str,
         error_text: &str,
     ) -> Result<bool> {
+        self.stamp_dispatch_failed_for_status(work_item_id, reason, error_text, false)
+    }
+
+    fn stamp_dispatch_failed_for_status(
+        &self,
+        work_item_id: &str,
+        reason: &str,
+        error_text: &str,
+        recoverable_only: bool,
+    ) -> Result<bool> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now_string();
@@ -784,8 +832,9 @@ impl WorkDb {
             "UPDATE tasks
              SET dispatch_failed_reason = ?2, dispatch_failed_error = ?3, dispatch_failed_at = ?4,
                  updated_at = ?4
-             WHERE id = ?1 AND deleted_at IS NULL",
-            params![work_item_id, reason, error_text, now],
+             WHERE id = ?1 AND deleted_at IS NULL
+               AND (NOT ?5 OR status IN ('todo', 'active'))",
+            params![work_item_id, reason, error_text, now, recoverable_only],
         )?;
         if updated == 0 {
             tx.commit()?;

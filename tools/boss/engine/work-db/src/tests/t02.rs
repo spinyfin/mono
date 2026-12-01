@@ -600,6 +600,127 @@ fn request_execution_requeues_ci_remediation_from_blocked_bossctl_path() {
     );
 }
 
+/// An explicit restart of a `blocked: ci_failure` owner whose CI
+/// remediation failed before starting clears the block, suppresses the
+/// existing CI failure, and reuses the failed execution.
+#[test]
+fn request_execution_clears_ci_failure_block_for_failed_start_ci_remediation() {
+    let path = temp_db_path("req-ci-remediation-failed-start");
+    let db = WorkDb::open(path.clone()).unwrap();
+    let product = create_test_product(&db);
+    let chore = create_test_chore_manual(&db, product.id.clone(), "CI failed-start chore");
+    let pr_url = "https://github.com/spinyfin/mono/pull/777".to_owned();
+    db.update_work_item(
+        &chore.id,
+        WorkItemPatch {
+            status: Some("in_review".to_owned()),
+            pr_url: Some(pr_url.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.insert_ci_remediation(CiRemediationInsertInput {
+        product_id: product.id.clone(),
+        work_item_id: chore.id.clone(),
+        pr_url: pr_url.clone(),
+        pr_number: 777,
+        head_branch: "boss/ci-failed-start".into(),
+        head_sha_at_trigger: "sha-failed-start".into(),
+        attempt_kind: "fix".into(),
+        consumes_budget: 1,
+        failed_checks: "[]".into(),
+        failure_kind: "pr_branch_ci".into(),
+        before_commit_sha: None,
+    })
+    .unwrap();
+    db.mark_chore_blocked_ci_failure(&chore.id, &pr_url, None).unwrap();
+    let ci_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .kind(ExecutionKind::CiRemediation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    db.claim_execution_for_dispatch(&ci_exec.id).unwrap();
+    let (failed, _, outcome) = db
+        .record_pre_start_failure(&ci_exec.id, "worker-1", None, "no eligible host", &[])
+        .unwrap();
+    assert!(matches!(outcome, crate::PreStartFailureOutcome::PermanentFail));
+    assert_eq!(failed.status, ExecutionStatus::Failed);
+    assert!(failed.started_at.is_none());
+    assert!(failed.pre_start_failure_count > 0);
+
+    let requeued = db
+        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
+        .unwrap();
+
+    assert_eq!(requeued.id, ci_exec.id, "must reuse the failed-start ci_remediation");
+    assert_eq!(requeued.status, ExecutionStatus::Ready);
+    assert_eq!(requeued.kind, ExecutionKind::CiRemediation);
+
+    let task_after = match db.get_work_item(&chore.id).unwrap() {
+        WorkItem::Chore(t) | WorkItem::Task(t) => t,
+        other => panic!("expected Task/Chore, got {other:?}"),
+    };
+    assert_eq!(task_after.status, TaskStatus::Todo, "ci_failure block cleared to todo");
+    assert!(task_after.blocked_reason.is_none());
+    assert!(
+        db.is_ci_failure_suppressed(&chore.id, "sha-failed-start").unwrap(),
+        "suppression row must be keyed on the ci_remediations head sha",
+    );
+}
+
+/// A plain `request_execution` (no force, explicit start, deferred start
+/// effects, or dispatch-failure-recovery audit basis) re-queues a
+/// failed-start ci_remediation without resetting its pre-start counter.
+#[test]
+fn request_execution_keeps_pre_start_failure_count_for_failed_start_ci_remediation() {
+    let path = temp_db_path("req-ci-remediation-keep-pre-start-count");
+    let db = WorkDb::open(path.clone()).unwrap();
+    let product = create_test_product(&db);
+    let chore = create_test_chore_manual(&db, product.id.clone(), "CI keep-count chore");
+    let ci_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .kind(ExecutionKind::CiRemediation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    db.claim_execution_for_dispatch(&ci_exec.id).unwrap();
+    let (failed, _, outcome) = db
+        .record_pre_start_failure(&ci_exec.id, "worker-1", None, "no eligible host", &[])
+        .unwrap();
+    assert!(matches!(outcome, crate::PreStartFailureOutcome::PermanentFail));
+    assert_eq!(failed.status, ExecutionStatus::Failed);
+    assert!(failed.started_at.is_none());
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET dispatch_not_before = '999' WHERE id = ?1",
+            [&ci_exec.id],
+        )
+        .unwrap();
+    let before = db.get_execution(&ci_exec.id).unwrap();
+    assert!(before.pre_start_failure_count > 0);
+    assert_eq!(before.dispatch_not_before.as_deref(), Some("999"));
+    assert_eq!(before.last_error.as_deref(), Some("no eligible host"));
+
+    let requeued = db
+        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
+        .unwrap();
+
+    assert_eq!(requeued.id, ci_exec.id, "must reuse the failed-start ci_remediation");
+    assert_eq!(requeued.status, ExecutionStatus::Ready);
+    assert_eq!(requeued.kind, ExecutionKind::CiRemediation);
+    assert_eq!(requeued.pre_start_failure_count, before.pre_start_failure_count);
+    assert_eq!(requeued.dispatch_not_before, before.dispatch_not_before);
+    assert_eq!(requeued.last_error, before.last_error);
+}
+
 /// Re-dispatch storm guard (`task_18b347260cd7da80_e`). A work item
 /// whose genuinely-live `running` execution is shadowed by a NEWER
 /// terminal execution (a prior re-dispatch that stalled and was

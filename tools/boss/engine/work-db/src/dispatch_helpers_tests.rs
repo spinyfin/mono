@@ -1486,3 +1486,76 @@ fn record_pre_start_host_clears_banner_but_reconcile_does_not() {
     };
     assert_eq!(after2.dispatch_failed_reason.as_deref(), Some("no_eligible_host"));
 }
+
+#[test]
+fn ci_retry_restores_failure_state_when_board_admission_is_refused() {
+    let db = open_db();
+    let product = product_with_repo(&db, Some("https://github.com/test/repo"));
+    let chore = create_test_chore_manual(&db, product, "CI retry");
+    let ci = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .kind(ExecutionKind::CiRemediation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    db.record_pre_start_failure(&ci.id, "worker", None, "host unavailable", &[])
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET dispatch_not_before = '123' WHERE id = ?1",
+            [&ci.id],
+        )
+        .unwrap();
+    let before = db.get_execution(&ci.id).unwrap();
+    let prepared = db
+        .prepare_board_execution(RequestExecutionInput::builder().work_item_id(chore.id).build(), |_| {
+            false
+        })
+        .unwrap();
+    assert!(prepared.claimed);
+    assert_eq!(prepared.execution.id, ci.id);
+    assert_eq!(prepared.execution.pre_start_failure_count, 0);
+    assert!(prepared.execution.last_error.is_none());
+    assert!(prepared.execution.dispatch_not_before.is_none());
+    db.rollback_board_execution(&ci.id, prepared.rollback.unwrap(), "pool full")
+        .unwrap();
+    let restored = db.get_execution(&ci.id).unwrap();
+    assert_eq!(restored.status, before.status);
+    assert_eq!(restored.pre_start_failure_count, before.pre_start_failure_count);
+    assert_eq!(restored.last_error, before.last_error);
+    assert_eq!(restored.dispatch_not_before, before.dispatch_not_before);
+}
+
+#[test]
+fn unrelated_stamp_does_not_requeue_a_ci_execution_that_ran() {
+    let db = open_db();
+    let product = product_with_repo(&db, Some("https://github.com/test/repo"));
+    let chore = create_test_chore_manual(&db, product, "CI completed start");
+    let ci = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .kind(ExecutionKind::CiRemediation)
+                .status(ExecutionStatus::Failed)
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET started_at = '1', pre_start_failure_count = 4 WHERE id = ?1",
+            [&ci.id],
+        )
+        .unwrap();
+    db.stamp_dispatch_failed_preserving_status(&chore.id, "review_guide_recovery_pending", "guide down")
+        .unwrap();
+    let next = db
+        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id).build())
+        .unwrap();
+    assert_ne!(next.id, ci.id);
+    assert_eq!(db.get_execution(&ci.id).unwrap().status, ExecutionStatus::Failed);
+}

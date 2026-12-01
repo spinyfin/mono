@@ -28,10 +28,10 @@ pub(super) fn restore_review_in(conn: &Connection, id: &str, actor: &str) -> Res
     Ok(())
 }
 
-/// Clear the failure stamp without touching status (an active owner whose
-/// guide failed keeps running).
-fn clear_dispatch_failed_stamp(conn: &Connection, id: &str) -> Result<()> {
-    crate::task_status_audit::execute(
+/// Clear the failure stamp without touching status or review-admission
+/// attention (an active owner whose guide failed keeps running).
+fn clear_dispatch_failed_stamp(conn: &Connection, id: &str) -> Result<bool> {
+    let updated = crate::task_status_audit::execute(
         conn,
         "clear_dispatch_failed_stamp",
         "engine",
@@ -39,16 +39,83 @@ fn clear_dispatch_failed_stamp(conn: &Connection, id: &str) -> Result<()> {
          WHERE id = ?1 AND dispatch_failed_reason IS NOT NULL",
         [id],
     )?;
+    Ok(updated > 0)
+}
+
+/// Stamp cleanup used by review recovery: the review obligation has been
+/// admitted or retired, so the deferred-admission marker can close.
+fn clear_dispatch_failed_stamp_and_resolve_deferred(conn: &Connection, id: &str) -> Result<bool> {
+    let updated = clear_dispatch_failed_stamp(conn, id)?;
     resolve_attention_kind_in_tx(
         conn,
         id,
         super::review_batches::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
     )?;
-    Ok(())
+    Ok(updated)
 }
 
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// Drop a leftover `dispatch_failed_*` stamp without changing status
+    /// and without resolving review-admission attention. Used when the
+    /// recovery sweep cannot re-enable the owner (it is `in_review` or
+    /// `blocked`) and leaving the stamp would keep blocking review
+    /// admission. An open `pr_review_admission_deferred` marker is the
+    /// owner's route into ordinary admission when no batch exists yet,
+    /// so this path must leave that marker open.
+    pub fn clear_dispatch_failed_stamp(&self, work_item_id: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        clear_dispatch_failed_stamp(&conn, work_item_id)
+    }
+
+    /// Prefer outstanding review obligations over unrelated newer executions.
+    pub fn dispatch_failure_requires_review_recovery(&self, id: &str) -> Result<bool> {
+        if !self.primary_pr_awaits_review(id)? {
+            return Ok(false);
+        }
+        let batch_owed = {
+            let conn = self.connect()?;
+            let due = super::review_recovery_eligibility::dispatch_failed_review_due_sql("?1");
+            conn.query_row(&format!("SELECT {due}"), [id], |row| row.get::<_, bool>(0))?
+        };
+        if batch_owed || self.dispatch_failed_review_guide_is_owed(id)? || self.legacy_review_is_owed(id)? {
+            return Ok(true);
+        }
+        let conn = self.connect()?;
+        let ids = super::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
+        let kind: Option<String> = conn
+            .query_row(
+                &format!(
+                    "SELECT kind FROM work_executions
+                WHERE id IN ({ids}) AND kind <> 'progression'
+                  AND status = 'failed' AND started_at IS NULL
+                ORDER BY created_at DESC, id DESC LIMIT 1"
+                ),
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(kind.is_none_or(|kind| matches!(kind.as_str(), "pr_review" | "pr_review_guide")))
+    }
+
+    /// Count permanent attempts, including repeated failures of a reused CI row.
+    pub fn count_recent_dispatch_failure_attempts(&self, id: &str, since: i64) -> Result<i64> {
+        let conn = self.connect()?;
+        let ids = super::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
+        Ok(conn.query_row(
+            &format!(
+                "SELECT COALESCE(SUM(MAX(
+                CASE WHEN e.status IN ('orphaned', 'abandoned', 'failed', 'cancelled')
+                          AND CAST(e.created_at AS INTEGER) >= ?2 THEN 1 ELSE 0 END,
+                (SELECT COUNT(*) FROM work_runs r WHERE r.execution_id = e.id
+                    AND r.status = 'failed' AND CAST(r.created_at AS INTEGER) >= ?2)
+            )), 0) FROM work_executions e WHERE e.id IN ({ids}) AND e.kind <> 'progression'"
+            ),
+            params![id, since],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Capture a bounced review before preparation changes its status.
     pub fn board_launch_restores_review(&self, id: &str) -> Result<bool> {
         let conn = self.connect()?;
@@ -131,7 +198,7 @@ impl WorkDb {
             let mut conn = self.connect()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             restore_review_in(&tx, id, "engine")?;
-            clear_dispatch_failed_stamp(&tx, id)?;
+            clear_dispatch_failed_stamp_and_resolve_deferred(&tx, id)?;
             // The marker hands even capped generations to normal admission,
             // which fetches the new head's base and classification.
             super::workitems::upsert_refreshing_work_item_attention_in_tx(
@@ -248,7 +315,7 @@ impl WorkDb {
         if !has_dispatch_failure {
             if guide_execution.is_some() {
                 let conn = self.connect()?;
-                clear_dispatch_failed_stamp(&conn, &id)?;
+                clear_dispatch_failed_stamp_and_resolve_deferred(&conn, &id)?;
             }
             return Ok(guide_execution);
         }
@@ -270,7 +337,7 @@ impl WorkDb {
                     .is_some_and(|batch| batch.status == boss_protocol::ReviewBatchStatus::Completed)
             {
                 let conn = self.connect()?;
-                clear_dispatch_failed_stamp(&conn, &id)?;
+                clear_dispatch_failed_stamp_and_resolve_deferred(&conn, &id)?;
             }
             Ok(admitted)
         } else if !legacy_owed && (guide_owned || self.review_guide_is_live(&id)? || active) {
@@ -281,7 +348,7 @@ impl WorkDb {
             if guide_execution.is_some() {
                 let conn = self.connect()?;
                 restore_review_in(&conn, &id, "engine")?;
-                clear_dispatch_failed_stamp(&conn, &id)?;
+                clear_dispatch_failed_stamp_and_resolve_deferred(&conn, &id)?;
             }
             Ok(None)
         } else {
