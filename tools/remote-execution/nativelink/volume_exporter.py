@@ -51,8 +51,12 @@ class Monitor:
         try:
             self.loop()
         except BaseException as error:
-            print(f"monitor loop crashed: {error!r}", flush=True)
-            os._exit(1)
+            # The exit is unconditional: the crash may itself come from a full
+            # disk, in which case this log write raises too.
+            try:
+                print(f"monitor loop crashed: {error!r}", flush=True)
+            finally:
+                os._exit(1)
 
     def loop(self):
         while True:
