@@ -1306,7 +1306,10 @@ pub use trunk_merge_intents::{ActiveTrunkMergeIntent, TrunkMergeIntent, TrunkMer
 
 mod legacy_store_cleanup;
 pub use legacy_store_cleanup::{LegacyStoreCleanup, LegacyStoreCleanupStatus};
+mod finding_confirmation;
+mod finding_disposition_report;
 mod finding_dispositions;
+pub use finding_confirmation::{ANSWER_CONFIRMED, ANSWER_OVERTURNED, CONFIRM_REJECTIONS, OVERTURN_REJECTIONS};
 pub use finding_dispositions::FindingDispositionRecord;
 mod preserved_cleanup;
 mod preserved_work;

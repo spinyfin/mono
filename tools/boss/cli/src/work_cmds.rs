@@ -1561,6 +1561,20 @@ pub(crate) async fn run_show_leaf(
             .send_request(&FrontendRequest::ListTaskFieldAudit { id: item.id.clone() })
             .await,
     );
+    // Review findings the worker rejected with evidence, and how the owner ruled.
+    // Additive like `field_audit`: degrade to empty + stderr warning on error
+    // (for example, talking to an older engine).
+    let finding_dispositions = finding_dispositions_from_reply(
+        boss_client::finding_disposition_report::fetch(
+            client,
+            boss_protocol::FindingDispositionFilter {
+                work_item_id: Some(item.id.clone()),
+                include_chain_revisions: true,
+                ..Default::default()
+            },
+        )
+        .await,
+    );
     let mut task_json = task_json_with_runtime(&item, &runtime)?;
     // These keys share a namespace with `Task`'s own serialized fields, so a
     // future `Task` field named `dependencies`/`executions`/`attention_items`/
@@ -1577,6 +1591,10 @@ pub(crate) async fn run_show_leaf(
         map.insert(
             "executions".to_owned(),
             serde_json::to_value(&execution_runs).map_err(CliError::internal)?,
+        );
+        map.insert(
+            "finding_dispositions".to_owned(),
+            serde_json::to_value(&finding_dispositions).map_err(CliError::internal)?,
         );
         map.insert(
             "attention_items".to_owned(),
@@ -1602,6 +1620,13 @@ pub(crate) async fn run_show_leaf(
             for line in crate::operator_question_text::operator_question_lines(record) {
                 println!("{line}");
             }
+        }
+        if !finding_dispositions.is_empty() {
+            println!("Rejected review findings:");
+            print!(
+                "{}",
+                boss_client::finding_disposition_report::render_rows(&finding_dispositions)
+            );
         }
         print_attention_items_section(&attention_items);
         print_attention_groups_section(&attention_groups);
@@ -1631,6 +1656,20 @@ pub(crate) fn field_audit_from_reply(
         }
         Err(err) => {
             eprintln!("warning: task flag history unavailable ({err})");
+            Vec::new()
+        }
+    }
+}
+
+/// Rejected review findings are additive: an older engine or a failed read
+/// must not fail `boss task show`. Treat errors as no dispositions and warn.
+pub(crate) fn finding_dispositions_from_reply(
+    reply: anyhow::Result<boss_protocol::FindingDispositionReport>,
+) -> Vec<boss_protocol::FindingDispositionRow> {
+    match reply {
+        Ok(report) => report.rows,
+        Err(err) => {
+            eprintln!("warning: rejected review findings unavailable ({err})");
             Vec::new()
         }
     }
@@ -2428,6 +2467,7 @@ mod field_audit_show_tests {
             .is_empty()
         );
         assert!(field_audit_from_reply(Err(anyhow::anyhow!("engine closed"))).is_empty());
+        assert!(finding_dispositions_from_reply(Err(anyhow::anyhow!("engine closed"))).is_empty());
     }
 }
 

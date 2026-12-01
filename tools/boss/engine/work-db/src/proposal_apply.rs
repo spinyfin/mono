@@ -1203,6 +1203,18 @@ fn apply_run_done(
         return Ok(ApplyDecision::Rejected(reason));
     }
 
+    // A revision that rejected findings the owner must rule on cannot finish
+    // or block on an unrelated/mismatched question until the confirm/overturn
+    // decision is raised; the refusal tells the worker how.
+    if let Some(reason) = super::finding_confirmation::refuse_unconfirmed_finish(
+        tx,
+        execution_id,
+        payload.outcome,
+        payload.question.as_ref(),
+    )? {
+        return Ok(ApplyDecision::Rejected(reason));
+    }
+
     let stored_question = if let Some(question) = &payload.question {
         let asking = query_task(tx, &execution.work_item_id)?;
         if let Err(reason) = super::operator_disposition::validate_question_for_creation(asking.as_ref(), question) {
@@ -1245,7 +1257,11 @@ fn apply_run_done(
     supersede_prior_run_done_declarations(tx, execution_id, proposal_id)?;
     super::queue_ci_evidence::record_delivery(tx, execution_id, &payload)?;
     if let Some(question) = &stored_question {
-        super::pr_flow::insert_question_with_liveness(tx, execution_id, proposal_id, question, question_worker)?;
+        let question_id =
+            super::pr_flow::insert_question_with_liveness(tx, execution_id, proposal_id, question, question_worker)?;
+        if let Some(question_id) = question_id.as_deref() {
+            super::finding_confirmation::link_question(tx, execution_id, question_id, question)?;
+        }
     } else if payload.outcome == boss_protocol::RunDoneOutcome::Blocked
         && !preserve_mismatch_question
         && let Some((attempt_id, question)) = super::conflict_mismatch::take_pending_question(tx, execution_id)?
@@ -1256,7 +1272,7 @@ fn apply_run_done(
         // Shared parkability: a task already blocked awaiting this answer
         // can still park; any other status, a deleted task, or a changed
         // blocked reason withdraws the row as `task_not_parkable`.
-        super::pr_flow::insert_question_with_liveness(tx, execution_id, proposal_id, &question, None)?;
+        let _ = super::pr_flow::insert_question_with_liveness(tx, execution_id, proposal_id, &question, None)?;
         super::conflict_mismatch::link_question(tx, execution_id, proposal_id, &attempt_id)?;
     }
 

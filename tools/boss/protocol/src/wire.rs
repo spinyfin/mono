@@ -850,6 +850,13 @@ pub enum FrontendRequest {
         until_epoch_s: Option<i64>,
     },
 
+    /// Recorded review-finding dispositions and the rejection statistics over
+    /// them, narrowed by the filter. Read-only. Replies with
+    /// [`FrontendEvent::FindingDispositionReport`].
+    GetFindingDispositionReport {
+        filter: crate::FindingDispositionFilter,
+    },
+
     /// Full details for one registered host, including all capabilities.
     /// Replies with [`FrontendEvent::HostResult`] or
     /// [`FrontendEvent::Error`] when the id is unknown.

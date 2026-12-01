@@ -1,0 +1,26 @@
+# Rejected review findings
+
+A revision worker that has checkable evidence a review finding is wrong can say so instead of building the change: `boss propose finding-disposition --finding <id> --disposition rejected_premise|not_reproducible|already_handled --evidence "<text>"`. The engine stores each rejection in `pr_review_finding_dispositions` (work item, PR, review round, finding id, severity, reviewer sources, disposition, evidence). This page covers what the engine does with those rows afterwards.
+
+## What shows where
+
+- **The work item.** `boss task show <id>` lists the item's rejections with the evidence and how the owner ruled (`finding_dispositions` in `--json`). When run on a PR's chain-root task or chore, it includes rejections recorded on that item's revisions (`include_chain_revisions: true`). Work-item-scoped disposition reads are allowed on worker-tier connections, and `task show` warns to stderr and continues with an empty list if the read fails.
+- **The next review round.** The review brief packet (`ReviewBriefPacket::rejected_findings`, assembled by `WorkDb::rejected_findings_for_review` for the chain root and every revision on it) puts the rejections and their evidence in front of every reviewer, including the post-merge reviewer. A reviewer may raise one again only with new evidence; repeating the finding is not new evidence. Rejections the owner overturned are listed separately and may be raised like any finding.
+
+## The owner's decision
+
+Rejections are recorded without asking, except when a revision rejects **more than half of its non-overturned findings** or **any critical or high finding**. That marks uncovered rejections `triggered_confirmation`, and the owner is asked for all owed rejections together. Rejections already covered by an open or answered decision are left untouched, so a later high/critical or majority-crossing rejection (after Confirm or Overturn) triggers a fresh decision covering only the new uncovered rejections.
+
+The question is an ordinary multiple-choice operator question (`Confirm: the rejections stand` / `Overturn: fix the rejected findings`), so it appears on the board's decision surface and answers like any other. While a decision is owed:
+
+- The engine refuses `delivered`, `no-changes-needed`, bare `blocked`, or `blocked` with an unrelated question or mismatched choice labels (`finding_confirmation::refuse_unconfirmed_finish`), and puts the exact command in the refusal so the decision cannot be skipped and the owner's answer cannot be lost.
+- If the worker ends without declaring done (a crash, reap, driver fatal exit, or nudge breaker), the engine builds and inserts the confirm/overturn `OperatorQuestion` itself, links it to every owed rejection, and parks the revision as `blocked: awaiting_operator_answer` so the decision still appears on the board.
+- Answering restarts the revision with the recorded answer in its brief, and writes `confirmed` or `overturned` plus the time onto every rejection the question covers. An overturned rejection cannot be submitted again for the same finding.
+
+## `boss report findings`
+
+Reads the stored rows and the findings sent to revision workers (counted from non-deleted review revisions' descriptions created in the requested window) over a window: `--product`, `--since`, `--until`, `--severity`, `--disposition`, `--source`, `--json`.
+
+- **Consistent cohort and distinct finding counts.** Both numerator and denominator select non-deleted revisions created in the window. Repeated proposals for the same `(work_item_id, review_round, finding_id)` are preserved in `rows` as history, while counts and rates count each distinct rejected finding once using its latest (canonical effective) disposition.
+- **Rejection counts and rates** per product, severity, disposition and reviewer source. A rate divides distinct rejected findings by findings sent in the same cohort; for `by_disposition`, the denominator is total findings sent in the cohort, so each disposition's rate is its share of reviewed findings.
+- **Owner decisions** raised, confirmed, overturned and pending, and the **overturn rate** (overturned over answered). Only decisions linked to an operator question (`confirmation_question_id IS NOT NULL`) count as raised or pending. A high overturn rate means workers are dodging work; a reviewer source with many confirmed rejections is producing bad findings.

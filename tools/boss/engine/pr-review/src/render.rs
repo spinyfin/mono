@@ -189,6 +189,11 @@ pub fn render_revision_instructions(result: &ReviewResult, origin: ReviewOrigin)
          Cite something checkable in `--evidence` (a `file:line` reference, a backticked\n\
          test/command/symbol, or a quoted passage from the task description). Never reject or skip\n\
          a finding silently.\n\
+         \n\
+         Rejections are checked by the repo owner when you reject more than half of these findings or\n\
+         any critical or high one: the engine then refuses `delivered` and `no-changes-needed` until\n\
+         you declare the run blocked with the confirm-or-overturn question (the refusal gives the exact\n\
+         command). A rejection the owner overturns must be fixed, not rejected again.\n\
          \n",
         origin.describe(),
         findings.len()
@@ -245,6 +250,8 @@ pub struct ParsedRevisionFinding {
     pub id: String,
     pub severity: ReviewFindingSeverity,
     pub sources: Vec<String>,
+    /// The finding's title, from its `### [<severity>] <title>` heading.
+    pub title: String,
 }
 
 /// Parse finding ids, severities, and reviewer sources from a revision
@@ -259,22 +266,26 @@ pub fn parse_revision_findings(description: &str) -> Vec<ParsedRevisionFinding> 
     let mut current_severity: Option<ReviewFindingSeverity> = None;
     let mut current_id: Option<String> = None;
     let mut current_sources: Vec<String> = Vec::new();
+    let mut current_title = String::new();
     let mut in_header = false;
 
     let flush = |findings: &mut Vec<ParsedRevisionFinding>,
                  severity: &mut Option<ReviewFindingSeverity>,
                  id: &mut Option<String>,
-                 sources: &mut Vec<String>| {
+                 sources: &mut Vec<String>,
+                 title: &mut String| {
         if let (Some(sev), Some(finding_id)) = (severity.take(), id.take()) {
             findings.push(ParsedRevisionFinding {
                 id: finding_id,
                 severity: sev,
                 sources: std::mem::take(sources),
+                title: std::mem::take(title),
             });
         } else {
             *severity = None;
             *id = None;
             sources.clear();
+            title.clear();
         }
     };
 
@@ -286,8 +297,10 @@ pub fn parse_revision_findings(description: &str) -> Vec<ParsedRevisionFinding> 
                 &mut current_severity,
                 &mut current_id,
                 &mut current_sources,
+                &mut current_title,
             );
             if let Some(end) = rest.find(']') {
+                current_title = rest[end + 1..].trim().to_owned();
                 current_severity = match &rest[..end] {
                     "critical" => Some(ReviewFindingSeverity::Critical),
                     "high" => Some(ReviewFindingSeverity::High),
@@ -338,6 +351,7 @@ pub fn parse_revision_findings(description: &str) -> Vec<ParsedRevisionFinding> 
         &mut current_severity,
         &mut current_id,
         &mut current_sources,
+        &mut current_title,
     );
     findings
 }
@@ -2381,6 +2395,10 @@ mod tests {
             instructions.contains("Never reject or skip\na finding silently."),
             "instructions must forbid silent rejection: {instructions}"
         );
+        assert!(
+            instructions.contains("confirm-or-overturn question"),
+            "instructions must say when the owner confirms rejections: {instructions}"
+        );
     }
 
     #[test]
@@ -2434,11 +2452,13 @@ mod tests {
                     id: "f_crit".into(),
                     severity: ReviewFindingSeverity::Critical,
                     sources: vec!["claude_reviewer".into(), "codex_reviewer".into()],
+                    title: "Critical bug".into(),
                 },
                 ParsedRevisionFinding {
                     id: "f_low".into(),
                     severity: ReviewFindingSeverity::Low,
                     sources: vec!["grok_reviewer".into()],
+                    title: "Minor style".into(),
                 },
             ]
         );

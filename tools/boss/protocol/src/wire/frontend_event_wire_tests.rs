@@ -2524,6 +2524,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::EffortAuditReport { .. }
         | FrontendEvent::EffortEscalationRecorded { .. }
         | FrontendEvent::StuckReport { .. }
+        | FrontendEvent::FindingDispositionReport { .. }
         | FrontendEvent::WorkItemCostReport { .. }
         | FrontendEvent::CostWindowReport { .. }
         | FrontendEvent::TopCostConsumers { .. }

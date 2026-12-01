@@ -1883,14 +1883,22 @@ pub(crate) fn print_attention_groups_section(groups: &[AttentionGroup]) {
 }
 
 pub(crate) async fn get_task_runtime(client: &mut BossClient, work_item_id: &str) -> Result<TaskRuntime, CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::GetTaskRuntime {
+    match client
+        .send_request(&FrontendRequest::GetTaskRuntime {
             work_item_id: work_item_id.to_owned(),
-        },
-        "task runtime",
-        FrontendEvent::TaskRuntimeResult { runtime } => runtime,
-    )
+        })
+        .await
+        .map_err(CliError::internal)?
+    {
+        FrontendEvent::TaskRuntimeResult { runtime } => Ok(runtime),
+        // Runtime state (panes, dispatch) is off-limits to workers; degrade to
+        // an empty runtime so worker-tier `boss task show` still succeeds.
+        FrontendEvent::WorkerTierDenied { .. } => Ok(TaskRuntime::builder().work_item_id(work_item_id).build()),
+        FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
+            Err(CliError::application(message))
+        }
+        other => Err(unexpected_event("task runtime", &other)),
+    }
 }
 
 /// An execution paired with its durable run history for `task show` / `chore

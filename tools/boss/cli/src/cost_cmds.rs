@@ -521,7 +521,10 @@ fn resolve_window(since: &str, until: Option<&str>) -> Result<(i64, i64), CliErr
     ))
 }
 
-fn resolve_optional_window(since: Option<&str>, until: Option<&str>) -> Result<(Option<i64>, Option<i64>), CliError> {
+pub(crate) fn resolve_optional_window(
+    since: Option<&str>,
+    until: Option<&str>,
+) -> Result<(Option<i64>, Option<i64>), CliError> {
     resolve_window_bounds(since, until, false)
 }
 

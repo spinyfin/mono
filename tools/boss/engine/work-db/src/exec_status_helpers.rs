@@ -123,6 +123,20 @@ pub(crate) fn stage_execution_terminal(
     execution_id: &str,
     task_id: &str,
 ) -> Result<()> {
+    if super::finding_confirmation::raise_engine_decision_in_tx(
+        conn,
+        execution_id,
+        "engine:finding_confirmation",
+        None,
+    )?
+    .is_some()
+    {
+        conn.execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer',
+             blocked_detail = 'Review finding rejections require an owner answer' WHERE id = ?1",
+            [task_id],
+        )?;
+    }
     let host_id: Option<String> = conn
         .query_row(
             "SELECT host_id FROM work_executions WHERE id = ?1",

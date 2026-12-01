@@ -429,6 +429,13 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         | R::ListTaskFieldAudit { .. }
         | R::ListTasks { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
 
+        // Work-item-scoped finding dispositions are part of `boss task show`
+        // (same read boundary as `ListOperatorQuestions` / `ListTaskFieldAudit`);
+        // aggregate reports without a `work_item_id` stay Coordinator-only below.
+        R::GetFindingDispositionReport { filter } if filter.work_item_id.is_some() => {
+            bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow)
+        }
+
         // Coordinator diagnostics/control reads are outside the exposed model:
         // planner, editorial, CI/conflict operator state, auth and merge state.
         // Automation state is coordinator configuration. Triage gets its id in
@@ -443,6 +450,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         // Cost and usage reports are operator/coordinator diagnostics, not work context.
         | R::GetCostWindowReport { .. }
         | R::GetExperimentOutcomes { .. }
+        | R::GetFindingDispositionReport { .. }
         // Ideas are human/coordinator drafts, deliberately not work items;
         // a worker's task does not depend on reading or editing those drafts.
         | R::GetIdea { .. }

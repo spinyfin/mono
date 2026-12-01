@@ -8,6 +8,7 @@
 
 #[cfg(target_os = "macos")]
 use boss_engine_utils::process_args;
+pub mod finding_disposition_report;
 mod replay;
 mod retry;
 #[cfg(test)]

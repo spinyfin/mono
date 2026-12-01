@@ -1297,6 +1297,10 @@ mod floor_tests {
             "20261130_1630_review_scope_decisions",
             Box::new(|c| super::super::review_scope_gate::migrate_review_scope_decisions(c).unwrap()),
         ));
+        steps.push((
+            super::super::finding_confirmation::MIGRATION_ID,
+            Box::new(|c| super::super::finding_confirmation::migrate(c).unwrap()),
+        ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {
             apply(&expected);

@@ -738,12 +738,24 @@ impl WorkDb {
             );
         }
 
+        let raised_confirmation_question = if question.is_none() {
+            super::finding_confirmation::raise_engine_decision_in_tx(
+                &tx,
+                execution_id,
+                "engine:finding_confirmation",
+                None,
+            )?
+        } else {
+            None
+        };
+        let question = question.or(raised_confirmation_question.as_ref());
+
         let deliberately_blocked: bool = tx.query_row(
             "SELECT COALESCE(run_done_outcome = 'blocked', 0) FROM work_executions WHERE id = ?1",
             [execution_id],
             |row| row.get(0),
         )?;
-        if deliberately_blocked {
+        if deliberately_blocked || raised_confirmation_question.is_some() {
             exec_tail::preserve_execution_workspace_preference(&tx, execution_id)?;
         }
 
@@ -2502,17 +2514,20 @@ pub fn insert_question(
     proposal_id: &str,
     question: &OperatorQuestion,
 ) -> Result<()> {
-    insert_question_with_liveness(conn, execution_id, proposal_id, question, None)
+    let _ = insert_question_with_liveness(conn, execution_id, proposal_id, question, None)?;
+    Ok(())
 }
 
 /// Persist the pre-transaction observation, rechecking durable eligibility.
+/// Returns the inserted question id when the row was opened (parkable), or
+/// `None` when the task could not park on it.
 pub(super) fn insert_question_with_liveness(
     conn: &Connection,
     execution_id: &str,
     proposal_id: &str,
     question: &OperatorQuestion,
     worker: Option<&super::stuck_report::QuestionWorkerObservation>,
-) -> Result<()> {
+) -> Result<Option<String>> {
     question
         .answer_type
         .validate_for_creation()
@@ -2524,7 +2539,7 @@ pub(super) fn insert_question_with_liveness(
     // surface where this decision can be answered. The row is `open` only when
     // the item can actually park on it (see `record_worker_failure_or_question`).
     let Some(task) = query_task(conn, &execution.work_item_id)? else {
-        return Ok(());
+        return Ok(None);
     };
     // Open only when the item can actually park on the question. Active and
     // Todo can. A task already blocked awaiting this same operator answer
@@ -2554,12 +2569,13 @@ pub(super) fn insert_question_with_liveness(
     } else {
         "S8_operator_question".to_owned()
     };
+    let question_id = next_id("oq");
     conn.execute(
         "INSERT INTO operator_questions
          (id, work_item_id, execution_id, proposal_id, question_json, status, withdrawn_reason, created_at, stuck_classification)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
-            next_id("oq"),
+            question_id,
             task.id,
             execution_id,
             proposal_id,
@@ -2570,7 +2586,7 @@ pub(super) fn insert_question_with_liveness(
             stuck_classification
         ],
     )?;
-    Ok(())
+    Ok(parkable.then_some(question_id))
 }
 
 pub(super) use crate::mappers::{OPERATOR_QUESTION_RECORD_SELECT, map_question};
@@ -2606,12 +2622,15 @@ impl WorkDb {
             return Ok(declared);
         }
         // A question the engine raised on the run's behalf (an
-        // architectural-mismatch stop) is stored with the run, not in what the
-        // worker declared.
+        // architectural-mismatch stop or a review-finding confirmation
+        // decision) is stored with the run, not in what the worker declared.
         let stored: Option<String> = conn
             .query_row(
                 "SELECT question_json FROM operator_questions
-                 WHERE execution_id = ?1 AND status = 'open' AND conflict_resolution_id IS NOT NULL
+                 WHERE execution_id = ?1 AND status = 'open'
+                   AND (conflict_resolution_id IS NOT NULL
+                        OR id IN (SELECT confirmation_question_id FROM pr_review_finding_dispositions
+                                  WHERE confirmation_question_id IS NOT NULL))
                  ORDER BY created_at DESC, id DESC LIMIT 1",
                 [execution_id],
                 |row| row.get(0),
@@ -2727,6 +2746,9 @@ impl WorkDb {
             params![question.question.id, serde_json::to_string(&answer)?, now],
         )?;
         anyhow::ensure!(changed == 1, "question transition lost inside its transaction");
+        if let OperatorAnswer::MultipleChoice { value } = &answer {
+            super::finding_confirmation::record_answer(&tx, &question.question.id, value, &now)?;
+        }
         let mut pending = PendingEvents::new();
         let mut minted_execution = false;
         let mut prerequisite_work_item_id = None;

@@ -54,6 +54,9 @@ pub struct FindingDispositionRecord {
     pub disposition: FindingDisposition,
     pub evidence: String,
     pub triggered_confirmation: bool,
+    /// The operator question that asks the repo owner to confirm or overturn
+    /// this rejection, once it has been raised.
+    pub confirmation_question_id: Option<String>,
     pub owner_answer: Option<String>,
     pub owner_answered_at: Option<String>,
     pub created_at: String,
@@ -62,7 +65,8 @@ pub struct FindingDispositionRecord {
 
 const SELECT_FINDING_DISPOSITION: &str = "SELECT id, proposal_id, work_item_id, pr_url, review_round,
             finding_id, severity, reviewer_sources_json, disposition, evidence,
-            triggered_confirmation, owner_answer, owner_answered_at, created_at, updated_at
+            triggered_confirmation, owner_answer, owner_answered_at, created_at, updated_at,
+            confirmation_question_id
      FROM pr_review_finding_dispositions";
 
 fn map_finding_disposition(row: &Row<'_>) -> rusqlite::Result<FindingDispositionRecord> {
@@ -91,6 +95,7 @@ fn map_finding_disposition(row: &Row<'_>) -> rusqlite::Result<FindingDisposition
         owner_answered_at: row.get(12)?,
         created_at: row.get(13)?,
         updated_at: row.get(14)?,
+        confirmation_question_id: row.get(15)?,
     })
 }
 
@@ -126,6 +131,13 @@ pub(super) fn apply_finding_disposition(
             payload.finding_id
         )));
     };
+
+    if super::finding_confirmation::overturned_finding_ids(tx, &task.id)?.contains(&payload.finding_id) {
+        return Ok(ApplyDecision::Rejected(format!(
+            "the repo owner overturned your rejection of finding `{}`; fix it instead of rejecting it again",
+            payload.finding_id
+        )));
+    }
 
     let root_id = chain_helpers::chain_root(tx, &task.id)?;
     let root_task = if root_id == task.id {
@@ -178,6 +190,8 @@ pub(super) fn apply_finding_disposition(
         ],
     )?;
 
+    super::finding_confirmation::evaluate_trigger(tx, &task.id, parsed_findings.len(), &matched.severity)?;
+
     Ok(ApplyDecision::Applied(ApplyOutcome {
         applied_ref: Some(id),
         post_commit_audit_line: None,
@@ -222,7 +236,7 @@ impl WorkDb {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use boss_pr_review::{
         RegressionCheck, ReviewFinding, ReviewFindingCategory, ReviewFindingConfidence, ReviewFindingSeverity,
@@ -230,25 +244,9 @@ mod tests {
     };
     use boss_protocol::{FindingDispositionProposalPayload, ProposalErrorCode, ProposalKind, ProposalState};
 
-    fn fixture_with_revision(tag: &str) -> (WorkDb, String, String, String) {
-        let dir = std::env::temp_dir().join(format!(
-            "boss-finding-disposition-{tag}-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = WorkDb::open(dir.join("state.db")).unwrap();
-
-        let pr_url = "https://github.com/org/repo/pull/42";
-        let now = now_string();
-        let parent_id = next_id("task");
-        let revision_id = next_id("task");
-        let execution_id = next_id("exec");
-
+    pub(crate) fn fixture_with_revision(tag: &str) -> (WorkDb, String, String, String) {
         let review = ReviewResult {
-            pr_url: pr_url.into(),
+            pr_url: "https://github.com/org/repo/pull/42".into(),
             head_sha: "cafebabe".into(),
             summary: "Two issues found.".into(),
             revision_warranted: true,
@@ -280,7 +278,28 @@ mod tests {
                 suspected_deletions: vec![],
             },
         };
-        let description = render_revision_instructions(&review, ReviewOrigin { pr_number: Some(42) });
+        fixture_for_review(tag, &review)
+    }
+
+    /// A revision worker mid-run on the findings of `review`.
+    pub(crate) fn fixture_for_review(tag: &str, review: &ReviewResult) -> (WorkDb, String, String, String) {
+        let dir = std::env::temp_dir().join(format!(
+            "boss-finding-disposition-{tag}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = WorkDb::open(dir.join("state.db")).unwrap();
+
+        let pr_url = "https://github.com/org/repo/pull/42";
+        let now = now_string();
+        let parent_id = next_id("task");
+        let revision_id = next_id("task");
+        let execution_id = next_id("exec");
+
+        let description = render_revision_instructions(review, ReviewOrigin { pr_number: Some(42) });
 
         let product = db
             .create_product(boss_protocol::CreateProductInput {
@@ -404,7 +423,10 @@ mod tests {
         assert_eq!(row.reviewer_sources, vec!["claude_reviewer", "codex_reviewer"]);
         assert_eq!(row.disposition, FindingDisposition::RejectedPremise);
         assert_eq!(row.evidence, evidence);
-        assert!(!row.triggered_confirmation);
+        assert!(
+            row.triggered_confirmation,
+            "a high-severity rejection is one the repo owner has to confirm"
+        );
         assert_eq!(row.owner_answer, None);
         assert_eq!(row.owner_answered_at, None);
         assert!(!row.created_at.is_empty());

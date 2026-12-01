@@ -77,5 +77,9 @@
   left running in its workspace, why working directory rather than process
   group, and how a workspace's Bazel server is told apart and spared):
   [`tools/boss/docs/run-process-teardown.md`](run-process-teardown.md)
+- Rejected review findings (how a revision worker rejects a finding with
+  evidence, when the repo owner is asked to confirm or overturn, what the next
+  review round is told, and `boss report findings`):
+  [`tools/boss/docs/finding-dispositions.md`](finding-dispositions.md)
 - Operator runbooks:
   [`tools/boss/docs/runbooks/`](runbooks/)

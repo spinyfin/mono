@@ -92,8 +92,33 @@ pub struct ReviewBriefPacket {
     /// plus findings still awaiting a decision. Do not re-raise them.
     #[builder(default)]
     pub dropped_scope_findings: Vec<DroppedScopeFinding>,
+    /// Findings a revision worker rejected earlier in this PR's chain, with
+    /// the evidence it gave. The reviewer must not re-raise one without new
+    /// evidence.
+    #[builder(default)]
+    pub rejected_findings: Vec<RejectedFindingContext>,
     #[builder(default)]
     pub unresolved: Vec<UnresolvedReviewInput>,
+}
+
+/// A review finding a revision worker rejected with evidence, as the next
+/// review round sees it.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct RejectedFindingContext {
+    pub finding_id: String,
+    /// The finding's title, when it can still be read from the revision brief.
+    pub title: Option<String>,
+    pub severity: String,
+    /// `rejected_premise`, `not_reproducible` or `already_handled`.
+    pub disposition: String,
+    pub evidence: String,
+    #[builder(default)]
+    pub sources: Vec<String>,
+    /// The repo owner overturned the rejection: the finding stands and may be
+    /// raised again like any other.
+    #[builder(default)]
+    pub overturned: bool,
 }
 
 impl ReviewBriefPacket {
@@ -112,6 +137,7 @@ impl ReviewBriefPacket {
                 design_section: None,
                 deferred_scope_declarations: Vec::new(),
                 dropped_scope_findings: Vec::new(),
+                rejected_findings: Vec::new(),
                 unresolved: vec![UnresolvedReviewInput::Brief {
                     reason: "work item description is empty".to_owned(),
                 }],
@@ -124,6 +150,7 @@ impl ReviewBriefPacket {
                 design_section: None,
                 deferred_scope_declarations: Vec::new(),
                 dropped_scope_findings: Vec::new(),
+                rejected_findings: Vec::new(),
                 unresolved: Vec::new(),
             }
         }
@@ -367,6 +394,8 @@ pub fn render_brief_packet_block(packet: &ReviewBriefPacket) -> String {
         out.push('\n');
     }
 
+    out.push_str(&render_rejected_findings(&packet.rejected_findings));
+
     let brief_gaps: Vec<_> = packet
         .unresolved
         .iter()
@@ -410,6 +439,54 @@ pub fn render_brief_packet_block(packet: &ReviewBriefPacket) -> String {
         out.push('\n');
     }
 
+    out
+}
+
+/// The block telling a reviewer which findings the PR worker already
+/// rejected with evidence. Empty when there are none.
+fn render_rejected_findings(findings: &[RejectedFindingContext]) -> String {
+    let describe = |finding: &RejectedFindingContext| {
+        let title = finding.title.as_deref().map(|t| format!(" {t}")).unwrap_or_default();
+        let sources = if finding.sources.is_empty() {
+            String::new()
+        } else {
+            format!(" (raised by {})", finding.sources.join(", "))
+        };
+        format!(
+            "- `{}` [{}]{title}{sources} — `{}`. Worker's evidence: {}\n",
+            finding.finding_id,
+            finding.severity,
+            finding.disposition,
+            finding.evidence.trim().replace('\n', " ")
+        )
+    };
+    let mut out = String::new();
+    let standing: Vec<_> = findings.iter().filter(|f| !f.overturned).collect();
+    if !standing.is_empty() {
+        out.push_str(
+            "**Findings the PR worker rejected with evidence** (an earlier review round raised these; the \
+             worker recorded why each is wrong, and the engine kept the record). **Do NOT raise any of \
+             them again** — the same finding, or the same concern worded differently — unless you can \
+             give NEW evidence that the worker's evidence is wrong or no longer holds (a `file:line` \
+             that contradicts it, a failing command, a test). If you do, say what is new in the \
+             finding's detail. Repeating the original claim is not new evidence:\n",
+        );
+        for finding in standing {
+            out.push_str(&describe(finding));
+        }
+        out.push('\n');
+    }
+    let overturned: Vec<_> = findings.iter().filter(|f| f.overturned).collect();
+    if !overturned.is_empty() {
+        out.push_str(
+            "**Rejections the repo owner overturned** (the worker's rejection was reviewed and the \
+             finding stands; raise it again if the code still has the problem):\n",
+        );
+        for finding in overturned {
+            out.push_str(&describe(finding));
+        }
+        out.push('\n');
+    }
     out
 }
 
@@ -511,6 +588,7 @@ mod tests {
             }),
             deferred_scope_declarations: Vec::new(),
             dropped_scope_findings: Vec::new(),
+            rejected_findings: Vec::new(),
             unresolved: Vec::new(),
         };
         let block = render_brief_packet_block(&packet);
@@ -539,6 +617,7 @@ mod tests {
             design_section: None,
             deferred_scope_declarations: Vec::new(),
             dropped_scope_findings: Vec::new(),
+            rejected_findings: Vec::new(),
             unresolved: Vec::new(),
         };
         let block = render_brief_packet_block(&packet);
@@ -556,6 +635,7 @@ mod tests {
             revision_ask: None,
             design_section: None,
             deferred_scope_declarations: Vec::new(),
+            rejected_findings: Vec::new(),
             dropped_scope_findings: vec![DroppedScopeFinding {
                 id: Some("C2".to_owned()),
                 file: Some("src/store.rs".to_owned()),
@@ -573,6 +653,64 @@ mod tests {
     }
 
     #[test]
+    fn rejected_findings_render_with_evidence_and_a_new_evidence_rule() {
+        let packet = ReviewBriefPacket {
+            task_name: "Address review findings".to_owned(),
+            work_item_brief: Some("Sync stored events.".to_owned()),
+            revision_ask: Some("Fix the findings.".to_owned()),
+            design_section: None,
+            deferred_scope_declarations: Vec::new(),
+            dropped_scope_findings: Vec::new(),
+            rejected_findings: vec![
+                RejectedFindingContext::builder()
+                    .finding_id("f_dup")
+                    .title("Stored events duplicate on re-sync")
+                    .severity("high")
+                    .disposition("rejected_premise")
+                    .evidence("No stored events exist: `sqlite3 state.db 'select count(*) from events'` printed 0")
+                    .sources(vec!["claude_reviewer".to_owned()])
+                    .build(),
+                RejectedFindingContext::builder()
+                    .finding_id("f_guard")
+                    .severity("medium")
+                    .disposition("already_handled")
+                    .evidence("src/lib.rs:42 returns early on None")
+                    .overturned(true)
+                    .build(),
+            ],
+            unresolved: Vec::new(),
+        };
+        let block = render_brief_packet_block(&packet);
+        assert!(
+            block.contains("Findings the PR worker rejected with evidence"),
+            "{block}"
+        );
+        assert!(block.contains("Do NOT raise any of them again"), "{block}");
+        assert!(block.contains("NEW evidence"), "{block}");
+        assert!(block.contains("`f_dup` [high] Stored events duplicate on re-sync (raised by claude_reviewer)"));
+        assert!(
+            block.contains("printed 0"),
+            "the worker's evidence must reach the reviewer: {block}"
+        );
+        let overturned = block
+            .split("Rejections the repo owner overturned")
+            .nth(1)
+            .expect("overturned section");
+        assert!(overturned.contains("`f_guard`"), "{block}");
+        assert!(
+            !block
+                .split("Rejections the repo owner overturned")
+                .next()
+                .unwrap()
+                .contains("`f_guard`"),
+            "an overturned rejection must not be listed as standing: {block}"
+        );
+
+        let none = render_brief_packet_block(&ReviewBriefPacket::from_task("Task", "Brief."));
+        assert!(!none.contains("rejected with evidence"), "{none}");
+    }
+
+    #[test]
     fn unresolved_inputs_render_as_required_blocking_finding() {
         let packet = ReviewBriefPacket {
             task_name: "Add broker".to_owned(),
@@ -581,6 +719,7 @@ mod tests {
             design_section: None,
             deferred_scope_declarations: Vec::new(),
             dropped_scope_findings: Vec::new(),
+            rejected_findings: Vec::new(),
             unresolved: vec![
                 UnresolvedReviewInput::Brief {
                     reason: "work item description is empty".to_owned(),
