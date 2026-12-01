@@ -1091,6 +1091,234 @@ fn bundled_package(name: &str) -> ExternalCheckPackage {
         .expect("bundled package must exist")
 }
 
+/// Every preinstalled check resolves to the one bundled component. Running
+/// several of them at once — as `checkleft run` does — must load that component
+/// once and share it, not once per check: each load maps the whole component and
+/// registers its unwind tables with the process, and concurrent loads of the same
+/// megabytes spent their time contending for that registration instead of
+/// running checks.
+#[test]
+fn checks_from_one_component_share_a_single_load() {
+    let temp = tempdir().expect("create temp dir");
+    write_file(temp.path(), "src/lib.rs", "pub struct Small { a: u8 }\n");
+    write_file(temp.path(), "README.md", "See [the source](src/lib.rs).\n");
+    let tree = LocalSourceTree::new(temp.path()).expect("create source tree");
+    let changeset = ChangeSet::new(vec![
+        ChangedFile {
+            path: "src/lib.rs".into(),
+            kind: ChangeKind::Modified,
+            old_path: None,
+        },
+        ChangedFile {
+            path: "README.md".into(),
+            kind: ChangeKind::Modified,
+            old_path: None,
+        },
+    ]);
+    let executor = crate::external::test_support::executor_with_precompiled_cache(temp.path());
+    let config = toml::Value::Table(Default::default());
+    let checks = [
+        "rust/giant-structs",
+        "file/size",
+        "change/file-count",
+        "md/link-integrity",
+    ];
+
+    // Two rounds of every check, all started together.
+    let results: Vec<CheckResult> = std::thread::scope(|scope| {
+        let handles: Vec<_> = checks
+            .iter()
+            .cycle()
+            .take(checks.len() * 2)
+            .map(|name| {
+                let (executor, tree, changeset, config) = (&executor, &tree, &changeset, &config);
+                scope.spawn(move || {
+                    executor
+                        .execute(
+                            &bundled_package(name),
+                            changeset,
+                            tree,
+                            config,
+                            std::path::Path::new(""),
+                            None,
+                            &crate::path_scope::PathScope::default(),
+                        )
+                        .unwrap_or_else(|err| panic!("{name} failed: {err:#}"))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("check thread"))
+            .collect()
+    });
+
+    assert_eq!(results.len(), checks.len() * 2);
+    for result in &results {
+        assert!(result.findings.is_empty(), "{}: {:?}", result.check_id, result.findings);
+    }
+    assert_eq!(
+        executor.component_load_count(),
+        1,
+        "all bundled checks must share one loaded component"
+    );
+}
+
+/// A source tree that cannot enumerate the repository, so any attempt to build
+/// a whole-repo sandbox from it fails loudly.
+struct NoEnumerationTree(LocalSourceTree);
+
+impl SourceTree for NoEnumerationTree {
+    fn read_file(&self, path: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+        self.0.read_file(path)
+    }
+
+    fn read_file_versioned(&self, path: &std::path::Path, version: TreeVersion) -> anyhow::Result<Vec<u8>> {
+        self.0.read_file_versioned(path, version)
+    }
+
+    fn exists(&self, path: &std::path::Path) -> bool {
+        self.0.exists(path)
+    }
+
+    fn list_dir(&self, path: &std::path::Path) -> anyhow::Result<Vec<PathBuf>> {
+        self.0.list_dir(path)
+    }
+
+    fn glob(&self, pattern: &str) -> anyhow::Result<Vec<PathBuf>> {
+        anyhow::bail!("the repository must not be enumerated (pattern `{pattern}`)")
+    }
+}
+
+fn modified(paths: &[&str]) -> ChangeSet {
+    ChangeSet::new(
+        paths
+            .iter()
+            .map(|path| ChangedFile {
+                path: (*path).into(),
+                kind: ChangeKind::Modified,
+                old_path: None,
+            })
+            .collect(),
+    )
+}
+
+/// `md/link-integrity` reads the whole repository, but only to check links in
+/// changed markdown files. A run that changed no markdown has nothing for it to
+/// report, so the host must not link every file in the repository into a
+/// sandbox for it — that was most of the cost of a small non-markdown change.
+#[test]
+fn a_check_with_declared_triggers_builds_no_sandbox_when_none_of_them_changed() {
+    let temp = tempdir().expect("create temp dir");
+    write_file(temp.path(), "src/lib.rs", "// see [the guide](docs/missing.md)\n");
+    write_file(temp.path(), "README.md", "See [the guide](docs/missing.md).\n");
+    let tree = NoEnumerationTree(LocalSourceTree::new(temp.path()).expect("create source tree"));
+    let executor = crate::external::test_support::executor_with_precompiled_cache(temp.path());
+    let config = toml::Value::Table(Default::default());
+    let run = |changeset: &ChangeSet| {
+        executor.execute(
+            &bundled_package("md/link-integrity"),
+            changeset,
+            &tree,
+            &config,
+            std::path::Path::new(""),
+            None,
+            &crate::path_scope::PathScope::default(),
+        )
+    };
+
+    // No markdown changed: an empty result, with no sandbox and no component.
+    let result = run(&modified(&["src/lib.rs"])).expect("nothing to enumerate when no markdown changed");
+    assert_eq!(result.check_id, "md/link-integrity");
+    assert!(result.findings.is_empty(), "{:?}", result.findings);
+    assert_eq!(executor.component_load_count(), 0);
+
+    // Markdown changed: the check really runs, which needs the repository.
+    let error = run(&modified(&["src/lib.rs", "README.md"])).expect_err("a changed markdown file must run the check");
+    assert!(
+        format!("{error:#}").contains("must not be enumerated"),
+        "the check must have tried to build its whole-repo sandbox: {error:#}"
+    );
+}
+
+/// Each entry in `bundled_component_triggers` claims the check reports only on
+/// changed files matching its patterns. Hold every entry to that: run the check
+/// itself, without the host's shortcut, on files outside the patterns that hold
+/// exactly what it would flag, and require silence. A check that grows to cover
+/// more files then fails here until its entry is widened to match.
+#[test]
+fn bundled_check_triggers_match_what_the_checks_report_on() {
+    use crate::external::bundled::{bundled_check_names, bundled_component_triggers};
+
+    let declared: Vec<&str> = bundled_check_names()
+        .filter(|name| !bundled_component_triggers(name).is_empty())
+        .collect();
+    assert_eq!(
+        declared,
+        ["md/link-integrity"],
+        "a check with declared triggers must be exercised by this test"
+    );
+
+    let temp = tempdir().expect("create temp dir");
+    let broken_link = "See [the guide](docs/missing.md).\n";
+    let outside_triggers = [
+        "notes.txt",
+        "README.markdown",
+        "docs/guide.mdx",
+        "src/lib.rs",
+        "README.MD",
+    ];
+    for path in outside_triggers {
+        write_file(temp.path(), path, broken_link);
+    }
+    write_file(temp.path(), "docs/index.md", broken_link);
+    let tree = LocalSourceTree::new(temp.path()).expect("create source tree");
+    let engine = build_wasmtime_engine().expect("engine");
+    let component = giant_structs_component_for_test(&engine);
+    let package = bundled_package("md/link-integrity");
+    let config = toml::Value::Table(Default::default());
+    let run = |changeset: &ChangeSet| {
+        super::run_component_check(
+            &engine,
+            temp.path(),
+            super::ComponentRun {
+                package: &package,
+                check_name: "md/link-integrity",
+                component: &component,
+                limits: None,
+                changeset,
+                source_tree: &tree,
+                config: &config,
+                config_dir: std::path::Path::new(""),
+            },
+        )
+        .expect("run md/link-integrity")
+    };
+
+    let patterns: Vec<String> = bundled_component_triggers("md/link-integrity")
+        .iter()
+        .map(|pattern| (*pattern).to_owned())
+        .collect();
+    let scope = crate::path_scope::PathScope::new(&patterns, &[]).expect("trigger patterns parse");
+    for path in outside_triggers {
+        assert!(!scope.is_included(std::path::Path::new(path)), "{path} is a trigger");
+    }
+    let silent = run(&modified(&outside_triggers));
+    assert!(
+        silent.findings.is_empty(),
+        "md/link-integrity reported on a file outside its declared triggers: {:?}",
+        silent.findings
+    );
+
+    // The same content in a file the patterns do cover is reported, so the
+    // silence above is the check ignoring those files, not a fixture that
+    // cannot fail.
+    assert!(scope.is_included(std::path::Path::new("docs/index.md")));
+    let reported = run(&modified(&["docs/index.md"]));
+    assert_eq!(reported.findings.len(), 1, "{:?}", reported.findings);
+    assert!(reported.findings[0].message.contains("docs/missing.md"));
+}
+
 fn write_file(root: &std::path::Path, rel: &str, contents: &str) {
     let path = root.join(rel);
     fs::create_dir_all(path.parent().expect("rel path has a parent")).expect("create parent dirs");

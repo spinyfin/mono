@@ -43,6 +43,13 @@ include:
 # in CI_BAZEL_FLAGS inherit opt unless their CI step configures fastbuild /
 # pipelining explicitly.
 #
+# These are build settings, so a workspace whose ordinary builds do not set
+# them has two configurations, and bazel discards its analysis cache each time
+# a plain build follows this one or the other way round. Put the same three
+# `build --@rules_rust//rust/settings:...` lines in the workspace .bazelrc to
+# keep one configuration; only the clippy aspect reads them. `checkleft
+# --timings` marks a bazel command that discarded the cache.
+#
 # Scope note: clippy diagnoses the whole owning crate, so artifacts may carry
 # findings for files that did not change. The runner's change-scope filter
 # drops findings outside the changed-file set (a no-op under --all).

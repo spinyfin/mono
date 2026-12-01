@@ -26,4 +26,4 @@ The injected-clock regression test `default_stays_quiet_above_sampled_healthy_ci
 
 ## Deferred: per-check CI timings
 
-The logs carry no per-check durations, so the threshold cannot yet be set from the per-check peak in CI. Gathering them needs a CI-side change (opt-in per-check timing output in the `checks` job) that is outside this change. Until then 600s over the whole-run bound is the justified margin; once per-check CI timings exist, it should be re-derived from their peak.
+The logs carry no per-check durations, so the threshold cannot yet be set from the per-check peak in CI. `checkleft run --timings` (or `CHECKLEFT_TIMINGS=1`) now prints each check's wall clock and what it spent it on, so gathering them needs only that opt-in in the `checks` job, which is outside this change. Until then 600s over the whole-run bound is the justified margin; once per-check CI timings exist, it should be re-derived from their peak.

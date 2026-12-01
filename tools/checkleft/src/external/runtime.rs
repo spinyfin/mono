@@ -1,7 +1,8 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -351,12 +352,44 @@ pub struct DefaultExternalCheckExecutor {
     /// directory could not be created (disk full, read-only FS, etc.); in that
     /// case every component-v1 invocation falls back to JIT compilation.
     component_cache: Option<ComponentAotCache>,
-    /// Per-run cache of loaded audit components, keyed by `artifact_sha256`.
-    /// Avoids re-reading the WASM bytes and re-computing the SHA-256 digest
-    /// for every `declared_exclusions_for_component` / `evaluate_exclusion_for_component`
-    /// call when many exclusion entries share the same component.
-    audit_component_cache: Mutex<HashMap<String, Component>>,
+    /// Components already loaded by this executor, one slot per artifact.
+    ///
+    /// Every check, fix and exclusion-audit call for an artifact shares the one
+    /// loaded [`Component`]. That matters most for the preinstalled bundle: a
+    /// dozen configured checks resolve to the same embedded component, and
+    /// loading it per check meant hashing and mapping the same megabytes a
+    /// dozen times, concurrently. Each load (and each unload) registers every
+    /// function's unwind tables with the process-wide unwinder, which on macOS
+    /// serializes on one lock, so those loads spent most of their time waiting
+    /// for each other rather than running checks.
+    ///
+    /// A slot's mutex is held for the duration of the first load, so callers
+    /// that arrive meanwhile wait for it and reuse the result.
+    loaded_components: Mutex<HashMap<ComponentArtifactKey, ComponentSlot>>,
+    /// How many artifacts were actually read, verified and loaded (slot
+    /// misses). Lets tests assert that sharing happens.
+    component_loads: AtomicUsize,
 }
+
+/// One component artifact as a package names it, plus the digest that package
+/// expects it to have. Keying on both means a second package that names the
+/// same bytes under a different expected digest is still verified against its
+/// own expectation rather than served the first package's component.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ComponentArtifactKey {
+    source: ComponentArtifactSource,
+    expected_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ComponentArtifactSource {
+    /// Bytes embedded in this binary, identified by where they live.
+    Embedded { address: usize, len: usize },
+    /// A component file under the runtime root.
+    File(PathBuf),
+}
+
+type ComponentSlot = Arc<Mutex<Option<Component>>>;
 
 impl DefaultExternalCheckExecutor {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
@@ -389,7 +422,8 @@ impl DefaultExternalCheckExecutor {
             engine,
             ticker,
             component_cache,
-            audit_component_cache: Mutex::new(HashMap::new()),
+            loaded_components: Mutex::new(HashMap::new()),
+            component_loads: AtomicUsize::new(0),
         })
     }
 
@@ -414,7 +448,8 @@ impl DefaultExternalCheckExecutor {
             engine,
             ticker,
             component_cache,
-            audit_component_cache: Mutex::new(HashMap::new()),
+            loaded_components: Mutex::new(HashMap::new()),
+            component_loads: AtomicUsize::new(0),
         })
     }
 
@@ -433,32 +468,23 @@ impl DefaultExternalCheckExecutor {
                 package.id
             );
         }
-        let load_start = Instant::now();
-        let component_bytes = if let Some(bytes) = component.artifact_bytes {
-            bytes.to_vec()
-        } else {
-            let artifact_path = self.resolve_artifact_path(&component.artifact_path)?;
-            fs::read(&artifact_path)
-                .with_context(|| format!("failed to read wasm artifact {}", artifact_path.display()))?
-        };
-
-        let actual_sha256 = sha256_hex(&component_bytes);
-        if actual_sha256 != component.artifact_sha256 {
-            bail!(
-                "artifact sha256 mismatch for component package `{}` (artifact_path `{}`): \
-                 expected `{}`, got `{}`",
-                package.id,
-                component.artifact_path,
-                component.artifact_sha256,
-                actual_sha256
+        if has_no_triggering_file(component, changeset) {
+            tracing::debug!(
+                check_id = %package.id,
+                changed_files = changeset.changed_files.len(),
+                "no changed file matches the check's declared triggers; nothing to report on"
             );
+            return Ok(CheckResult {
+                check_id: package.id.clone(),
+                findings: Vec::new(),
+            });
         }
 
-        let wasm_component =
-            self.load_or_compile_component(&package.id, &component_bytes, &component.artifact_sha256)?;
+        let load_start = Instant::now();
+        let wasm_component = self.load_component(package, component)?;
         tracing::debug!(
             check_id = %package.id,
-            artifact_sha256 = %actual_sha256,
+            artifact_sha256 = %component.artifact_sha256,
             elapsed_ms = load_start.elapsed().as_millis(),
             "component loaded"
         );
@@ -515,9 +541,7 @@ impl DefaultExternalCheckExecutor {
             );
         }
 
-        // Reuse the audit loader: it reads + sha-verifies + AOT-loads the bytes
-        // and memoizes the result per run, exactly the lifecycle a fix needs.
-        let wasm_component = self.load_component_for_audit(package, component)?;
+        let wasm_component = self.load_component(package, component)?;
 
         run_component_fix(
             &self.engine,
@@ -563,50 +587,77 @@ impl DefaultExternalCheckExecutor {
         Ok(self.root.join(path))
     }
 
-    /// Load and compile the component for a lightweight exclusion-audit call.
-    /// Uses the AOT cache when available, same as normal execution.
+    /// Return the loaded component for `component`, loading it on first use.
     ///
-    /// Results are memoized in `audit_component_cache` for the duration of the
-    /// run so that the stale-exclusion audit hashes each distinct component at
-    /// most once, regardless of how many exclusion entries reference it.
-    fn load_component_for_audit(
+    /// The first caller for an artifact reads its bytes, verifies them against
+    /// the digest the package declares, and loads them through the AOT cache.
+    /// Every later caller — and every caller that arrives while that load is
+    /// still running — gets a clone of the same [`Component`], which is a cheap
+    /// reference-counted handle. A failed load is not remembered: the error is
+    /// returned to that caller and the next one tries again, so each failure is
+    /// reported against the package that hit it.
+    fn load_component(
         &self,
         package: &ExternalCheckPackage,
         component: &ExternalCheckComponentPackage,
     ) -> Result<Component> {
-        // Fast path: component already loaded for this run.
-        if let Some(cached) = self
-            .audit_component_cache
-            .lock()
-            .unwrap()
-            .get(&component.artifact_sha256)
-        {
-            return Ok(cached.clone());
-        }
+        let source = match component.artifact_bytes {
+            Some(bytes) => ComponentArtifactSource::Embedded {
+                address: bytes.as_ptr() as usize,
+                len: bytes.len(),
+            },
+            None => ComponentArtifactSource::File(self.resolve_artifact_path(&component.artifact_path)?),
+        };
+        let slot = Arc::clone(
+            self.loaded_components
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entry(ComponentArtifactKey {
+                    source: source.clone(),
+                    expected_sha256: component.artifact_sha256.clone(),
+                })
+                .or_default(),
+        );
 
-        let component_bytes = if let Some(bytes) = component.artifact_bytes {
-            bytes.to_vec()
-        } else {
-            let artifact_path = self.resolve_artifact_path(&component.artifact_path)?;
-            fs::read(&artifact_path)
-                .with_context(|| format!("failed to read wasm artifact {}", artifact_path.display()))?
+        let waiting = crate::timings::span(|| "wait for a wasm component another check is loading".to_owned());
+        let mut loaded = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(wasm_component) = loaded.as_ref() {
+            return Ok(wasm_component.clone());
+        }
+        waiting.cancel();
+
+        let _loading = crate::timings::span(|| "load wasm component".to_owned());
+        let component_bytes: Cow<'_, [u8]> = match &source {
+            ComponentArtifactSource::Embedded { .. } => {
+                Cow::Borrowed(component.artifact_bytes.expect("embedded source has bytes"))
+            }
+            ComponentArtifactSource::File(artifact_path) => Cow::Owned(
+                fs::read(artifact_path)
+                    .with_context(|| format!("failed to read wasm artifact {}", artifact_path.display()))?,
+            ),
         };
         let actual_sha256 = sha256_hex(&component_bytes);
         if actual_sha256 != component.artifact_sha256 {
             bail!(
-                "artifact sha256 mismatch for component package `{}`: expected `{}`, got `{}`",
+                "artifact sha256 mismatch for component package `{}` (artifact_path `{}`): \
+                 expected `{}`, got `{}`",
                 package.id,
+                component.artifact_path,
                 component.artifact_sha256,
                 actual_sha256
             );
         }
         let wasm_component =
             self.load_or_compile_component(&package.id, &component_bytes, &component.artifact_sha256)?;
-        self.audit_component_cache
-            .lock()
-            .unwrap()
-            .insert(component.artifact_sha256.clone(), wasm_component.clone());
+        self.component_loads.fetch_add(1, Ordering::Relaxed);
+        *loaded = Some(wasm_component.clone());
         Ok(wasm_component)
+    }
+
+    /// Number of artifacts this executor has loaded so far.
+    #[cfg(test)]
+    pub(crate) fn component_load_count(&self) -> usize {
+        self.component_loads.load(Ordering::Relaxed)
     }
 }
 
@@ -725,7 +776,7 @@ impl ExternalCheckExecutor for DefaultExternalCheckExecutor {
         // Use the manifest timeout (or proportional default with n_files=0) so
         // the audit call is bounded by the same policy as the run-check phase.
         let (timeout_ticks, _) = resolve_component_limits(component.limits.as_ref(), 0);
-        let wasm_component = self.load_component_for_audit(package, component)?;
+        let wasm_component = self.load_component(package, component)?;
         let raw = call_declared_exclusions(&self.engine, &wasm_component, check_name, config_json, timeout_ticks)
             .with_context(|| {
                 format!(
@@ -766,7 +817,7 @@ impl ExternalCheckExecutor for DefaultExternalCheckExecutor {
         // Use the manifest timeout (or proportional default with n_files=0) so
         // the audit call is bounded by the same policy as the run-check phase.
         let (timeout_ticks, _) = resolve_component_limits(component.limits.as_ref(), 0);
-        let wasm_component = self.load_component_for_audit(package, component)?;
+        let wasm_component = self.load_component(package, component)?;
         let wit_excl = wit_types::DeclaredExclusion {
             entry: exclusion.entry.clone(),
             depends_on: exclusion
@@ -792,6 +843,29 @@ impl ExternalCheckExecutor for DefaultExternalCheckExecutor {
         })?;
         Ok(lift_exclusion_status(status))
     }
+}
+
+/// True when `component` is a preinstalled check that declares which changed
+/// files it reports on (see [`super::bundled::bundled_component_triggers`]) and
+/// none of this run's files is one of them. Such a run has no finding to
+/// produce, so the caller skips building the check's sandbox.
+fn has_no_triggering_file(component: &ExternalCheckComponentPackage, changeset: &ChangeSet) -> bool {
+    // Only the components embedded in this binary: their logic is known here.
+    if component.artifact_bytes.is_none() {
+        return false;
+    }
+    let triggers: Vec<String> = super::bundled::bundled_component_triggers(&component.check_name)
+        .iter()
+        .map(|pattern| (*pattern).to_owned())
+        .collect();
+    if triggers.is_empty() {
+        return false;
+    }
+    let Ok(scope) = PathScope::new(&triggers, &[]) else {
+        // An unparseable pattern must never skip a check.
+        return false;
+    };
+    !changeset.changed_files.iter().any(|file| scope.is_included(&file.path))
 }
 
 /// Resolve the effective timeout and memory cap for a component-v1 execution.
@@ -1058,19 +1132,31 @@ fn run_component_check(engine: &Engine, root: &Path, run: ComponentRun) -> Resul
         config_dir,
     } = run;
 
-    let check_fs = prepare_check_filesystem(changeset, access_scope, source_tree, &ceiling)
-        .with_context(|| format!("failed to create FS sandbox for check `{}`", package.id))?;
+    let fs_kind = match &access_scope {
+        AccessScope::ModifiedOnly => "changed-files",
+        AccessScope::WholeRepo => "whole-repo",
+        AccessScope::Globs(_) => "globs",
+        AccessScope::ExplicitFiles(_) => "declared-files",
+    };
+    let check_fs = {
+        let _span = crate::timings::span(|| format!("prepare {fs_kind} filesystem"));
+        prepare_check_filesystem(changeset, access_scope, source_tree, &ceiling)
+            .with_context(|| format!("failed to create FS sandbox for check `{}`", package.id))?
+    };
 
     let setup_ms = setup_start.elapsed().as_millis();
     // Loading base versions may wait on VCS subprocesses under contention.
     // Charge only instantiation and execution to the guest's wall-clock budget.
     let input_start = Instant::now();
-    let input = match lowered_changeset {
-        Some(wit_changeset) => wit_types::CheckInput {
-            changeset: wit_changeset,
-            config_json: serialize_check_config(config)?,
-        },
-        None => lower_check_input(changeset, source_tree, config, needs_base_files)?,
+    let input = {
+        let _span = crate::timings::span(|| "prepare check input".to_owned());
+        match lowered_changeset {
+            Some(wit_changeset) => wit_types::CheckInput {
+                changeset: wit_changeset,
+                config_json: serialize_check_config(config)?,
+            },
+            None => lower_check_input(changeset, source_tree, config, needs_base_files)?,
+        }
     };
     let input_ms = input_start.elapsed().as_millis();
     let file_list = format_file_list(changeset);
@@ -1100,16 +1186,23 @@ fn run_component_check(engine: &Engine, root: &Path, run: ComponentRun) -> Resul
         "component prepared"
     );
     let execute_start = Instant::now();
-    let run_result = wasmtime(bindings.call_run_check(&mut store, check_name, &input));
+    let run_result = {
+        let _span = crate::timings::span(|| "run wasm check".to_owned());
+        wasmtime(bindings.call_run_check(&mut store, check_name, &input))
+    };
+    // The guest is finished; release its filesystem before reporting. When a
+    // materialized sandbox was used, attribute its removal to a named step.
+    drop(store);
+    if sandbox.is_some() {
+        let _span = crate::timings::span(|| format!("remove {fs_kind} sandbox"));
+        remove_sandbox(sandbox, &package.id);
+    }
     tracing::debug!(
         check_id = %package.id,
         execute_ms = execute_start.elapsed().as_millis(),
         success = run_result.is_ok(),
         "component executed"
     );
-    // The guest is finished; release its filesystem before reporting.
-    drop(store);
-    remove_sandbox(sandbox, &package.id);
     let run_result = run_result.map_err(|err| {
         if is_interrupt_error(&err) {
             anyhow::anyhow!(

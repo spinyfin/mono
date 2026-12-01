@@ -25,11 +25,13 @@
 //! Resolution fails closed instead of falling back to a host PATH binary.
 //! Alternate Bazel/npm bindings may still declare a pinned fallback.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
 
 use super::{BinaryBinding, BinaryRequirement};
 use crate::external::timeout::{CheckDeadline, SubprocessTimeout, output_with_timeout};
@@ -463,15 +465,186 @@ pub(super) fn bazel_resolve_command_with_ci_flags(
     command
 }
 
-/// Builds `target` and resolves its executable path via `bazel cquery --output=starlark`.
-/// Returns an absolute path to the built binary.
+/// Workspace files that decide what a Bazel label resolves to: the module
+/// graph and its lock, the legacy workspace files, the Bazel version pin, and
+/// the workspace rc file. Their contents are part of the key a resolved
+/// executable is remembered under (see [`resolve_bazel_target_executable`]).
+const BAZEL_RESOLUTION_INPUTS: &[&str] = &[
+    "MODULE.bazel",
+    "MODULE.bazel.lock",
+    "WORKSPACE",
+    "WORKSPACE.bazel",
+    "WORKSPACE.bzlmod",
+    ".bazelversion",
+    ".bazeliskrc",
+    ".bazelrc",
+];
+
+/// One resolved-executable slot. Its mutex is held while the first caller
+/// builds, so callers that arrive meanwhile wait for that build instead of
+/// queueing their own.
+type ResolvedTool = Arc<Mutex<Option<PathBuf>>>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ResolvedToolKey {
+    repo_root: PathBuf,
+    target: String,
+    /// Digest of [`BAZEL_RESOLUTION_INPUTS`] when the lookup was made.
+    inputs_sha256: String,
+}
+
+fn resolved_tools() -> &'static Mutex<HashMap<ResolvedToolKey, ResolvedTool>> {
+    static RESOLVED: OnceLock<Mutex<HashMap<ResolvedToolKey, ResolvedTool>>> = OnceLock::new();
+    RESOLVED.get_or_init(Default::default)
+}
+
+/// Digest of the contents of [`BAZEL_RESOLUTION_INPUTS`] under `repo_root`. A
+/// missing file contributes its absence, so adding or removing one changes the
+/// digest just as editing one does.
+fn bazel_resolution_inputs_sha256(repo_root: &Path) -> String {
+    let mut hasher = Sha256::new();
+    for name in BAZEL_RESOLUTION_INPUTS {
+        hasher.update(name.as_bytes());
+        match std::fs::read(repo_root.join(name)) {
+            Ok(contents) => {
+                hasher.update([1u8]);
+                hasher.update((contents.len() as u64).to_le_bytes());
+                hasher.update(&contents);
+            }
+            Err(_) => hasher.update([0u8]),
+        }
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+/// Resolve a Bazel label to its built executable, building it at most once per
+/// process for a given state of the workspace's Bazel inputs.
+///
+/// Several checks declare the same tool (`format/bazel` and `lint/bazel` both
+/// run buildifier), and they run concurrently. Resolving per check meant each
+/// one ran its own `bazel build` and `bazel cquery` for the same label, and
+/// every one of those commands queues for the workspace's single Bazel server.
+/// The first caller for a label now does that work; callers that arrive while
+/// it runs wait for it, and later callers reuse the path.
+///
+/// The slot is keyed on the label and on the contents of the files that decide
+/// what the label resolves to, so a `checkleft fix` pass that rewrites one of
+/// them is followed by a fresh resolution rather than the earlier answer. A
+/// failed resolution is not remembered: the next caller tries again and reports
+/// its own error.
 pub(crate) fn resolve_bazel_target_executable(
     repo_root: &Path,
     target: &str,
     check_id: &str,
     deadline: CheckDeadline,
 ) -> Result<PathBuf> {
-    let mut build = bazel_resolve_command(repo_root, Path::new("bazel"), target, true);
+    resolve_bazel_target_executable_with(repo_root, target, || {
+        build_and_locate_bazel_target(repo_root, Path::new("bazel"), target, check_id, deadline)
+    })
+}
+
+/// How many Bazel tool resolutions this process has in progress, counting the
+/// ones still waiting for another check's build of the same label.
+struct ResolutionsInFlight {
+    count: Mutex<usize>,
+    idle: std::sync::Condvar,
+}
+
+fn resolutions_in_flight() -> &'static ResolutionsInFlight {
+    static IN_FLIGHT: ResolutionsInFlight = ResolutionsInFlight {
+        count: Mutex::new(0),
+        idle: std::sync::Condvar::new(),
+    };
+    &IN_FLIGHT
+}
+
+/// Marks one resolution as in progress until dropped.
+struct ResolutionInFlight;
+
+impl ResolutionInFlight {
+    fn enter() -> Self {
+        *resolutions_in_flight()
+            .count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
+        Self
+    }
+}
+
+impl Drop for ResolutionInFlight {
+    fn drop(&mut self) {
+        let in_flight = resolutions_in_flight();
+        let mut count = in_flight.count.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            in_flight.idle.notify_all();
+        }
+    }
+}
+
+/// Wait until no check in this process is resolving a Bazel tool, for at most
+/// `max_wait`. Returns whether that state was reached.
+///
+/// A Bazel server runs one command at a time. Resolving a tool takes two short
+/// commands; an aspect build can take minutes. A check about to start the long
+/// one calls this first, so the checks that only need a formatter are not left
+/// queued behind it for the whole build (and past their own time limits when
+/// the build is slow). Checks start together and reach their resolution within
+/// moments, well before a caller here has finished its own target query, so
+/// this orders the commands the way a person would: short ones first.
+pub(super) fn wait_for_bazel_tool_resolutions(max_wait: std::time::Duration) -> bool {
+    let in_flight = resolutions_in_flight();
+    let count = in_flight.count.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (count, _timed_out) = in_flight
+        .idle
+        .wait_timeout_while(count, max_wait, |count| *count > 0)
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *count == 0
+}
+
+/// [`resolve_bazel_target_executable`] with the build step supplied, so the
+/// sharing can be tested without a Bazel workspace.
+fn resolve_bazel_target_executable_with(
+    repo_root: &Path,
+    target: &str,
+    build: impl FnOnce() -> Result<PathBuf>,
+) -> Result<PathBuf> {
+    let _in_flight = ResolutionInFlight::enter();
+    let key = ResolvedToolKey {
+        repo_root: repo_root.to_owned(),
+        target: target.to_owned(),
+        inputs_sha256: bazel_resolution_inputs_sha256(repo_root),
+    };
+    let slot = Arc::clone(
+        resolved_tools()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(key)
+            .or_default(),
+    );
+
+    let waiting = crate::timings::span(|| format!("wait for `{target}`, which another check is resolving"));
+    let mut resolved = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(executable) = resolved.as_ref() {
+        return Ok(executable.clone());
+    }
+    waiting.cancel();
+
+    let executable = build()?;
+    *resolved = Some(executable.clone());
+    Ok(executable)
+}
+
+/// Builds `target` and resolves its executable path via `bazel cquery --output=starlark`.
+/// Returns an absolute path to the built binary.
+fn build_and_locate_bazel_target(
+    repo_root: &Path,
+    launcher: &Path,
+    target: &str,
+    check_id: &str,
+    deadline: CheckDeadline,
+) -> Result<PathBuf> {
+    let mut build = bazel_resolve_command(repo_root, launcher, target, true);
     let build_output = output_with_timeout(
         &mut build,
         check_id,
@@ -488,7 +661,7 @@ pub(crate) fn resolve_bazel_target_executable(
         );
     }
 
-    let mut cquery = bazel_resolve_command(repo_root, Path::new("bazel"), target, false);
+    let mut cquery = bazel_resolve_command(repo_root, launcher, target, false);
     let cquery_output = output_with_timeout(
         &mut cquery,
         check_id,
@@ -528,6 +701,135 @@ pub(crate) fn resolve_bazel_target_executable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stand-in for `bazel` that appends its subcommand to `log` and, for
+    /// `cquery`, prints the path of a "built" executable. Lets the real
+    /// build-then-locate sequence run without a Bazel workspace.
+    #[cfg(unix)]
+    fn fake_bazel(dir: &Path, log: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let launcher = dir.join("bazel");
+        std::fs::write(
+            &launcher,
+            format!(
+                "#!/bin/sh\nfor arg in \"$@\"; do case \"$arg\" in build|cquery) echo \"$arg\" >> '{log}'; \
+                 [ \"$arg\" = cquery ] && echo 'bazel-out/bin/tool'; exit 0;; esac; done\n",
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        launcher
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checks_that_share_a_bazel_tool_build_it_once() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join(".bazelversion"), "9.3.3\n").unwrap();
+        std::fs::write(repo.path().join("MODULE.bazel"), "module(name = \"m\")\n").unwrap();
+        let log = repo.path().join("bazel.log");
+        let launcher = fake_bazel(repo.path(), &log);
+        let resolve = |target: &str| {
+            resolve_bazel_target_executable_with(repo.path(), target, || {
+                build_and_locate_bazel_target(
+                    repo.path(),
+                    &launcher,
+                    target,
+                    "format/bazel",
+                    CheckDeadline::new(60_000),
+                )
+            })
+        };
+
+        // Eight concurrent requests for one label, as concurrent checks make them.
+        let resolved: Vec<PathBuf> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| resolve("@tools//:fmt").unwrap()))
+                .collect();
+            handles.into_iter().map(|handle| handle.join().unwrap()).collect()
+        });
+        assert!(
+            resolved
+                .iter()
+                .all(|path| path == &repo.path().join("bazel-out/bin/tool"))
+        );
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "build\ncquery\n");
+
+        // A different label is its own resolution.
+        resolve("@tools//:lint").unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "build\ncquery\nbuild\ncquery\n");
+
+        // Changing a file that decides what the label resolves to invalidates
+        // the remembered path; an unrelated file does not.
+        std::fs::write(repo.path().join("README.md"), "unrelated\n").unwrap();
+        resolve("@tools//:fmt").unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 4);
+        std::fs::write(repo.path().join("MODULE.bazel.lock"), "{}\n").unwrap();
+        resolve("@tools//:fmt").unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 6);
+    }
+
+    #[test]
+    fn a_failed_bazel_tool_resolution_is_retried_by_the_next_caller() {
+        let repo = tempfile::tempdir().unwrap();
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let attempt = || {
+            resolve_bazel_target_executable_with(repo.path(), "@tools//:flaky", || {
+                if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    bail!("`bazel build @tools//:flaky` failed (exit 1): boom")
+                }
+                Ok(PathBuf::from("/out/flaky"))
+            })
+        };
+        assert!(attempt().unwrap_err().to_string().contains("boom"));
+        assert_eq!(attempt().unwrap(), PathBuf::from("/out/flaky"));
+        assert_eq!(attempt().unwrap(), PathBuf::from("/out/flaky"));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_long_bazel_command_can_wait_for_tool_resolutions_to_finish() {
+        let repo = tempfile::tempdir().unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let repo_root = repo.path();
+        std::thread::scope(|scope| {
+            // `move`: the channel ends used on the resolving thread are owned by it.
+            scope.spawn(move || {
+                resolve_bazel_target_executable_with(repo_root, "@tools//:slow", || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(PathBuf::from("/out/slow"))
+                })
+                .unwrap()
+            });
+            started_rx.recv().unwrap();
+            // The resolution is running: a bounded wait gives up rather than
+            // reporting an idle state that is not there.
+            assert!(!wait_for_bazel_tool_resolutions(std::time::Duration::from_millis(20)));
+            release_tx.send(()).unwrap();
+            // Once it finishes, the wait returns.
+            assert!(wait_for_bazel_tool_resolutions(std::time::Duration::from_secs(60)));
+        });
+    }
+
+    #[test]
+    fn resolution_inputs_digest_tracks_content_and_presence() {
+        let repo = tempfile::tempdir().unwrap();
+        let empty = bazel_resolution_inputs_sha256(repo.path());
+        std::fs::write(repo.path().join("MODULE.bazel"), "").unwrap();
+        let present_but_empty = bazel_resolution_inputs_sha256(repo.path());
+        assert_ne!(empty, present_but_empty, "an empty file is not a missing file");
+        std::fs::write(repo.path().join("MODULE.bazel"), "module()").unwrap();
+        let edited = bazel_resolution_inputs_sha256(repo.path());
+        assert_ne!(present_but_empty, edited);
+        assert_eq!(
+            edited,
+            bazel_resolution_inputs_sha256(repo.path()),
+            "stable for unchanged content"
+        );
+    }
 
     #[test]
     fn legacy_host_fallback_fails_closed() {
