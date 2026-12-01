@@ -80,7 +80,9 @@ final class TokenUsageCostFormatterTests: XCTestCase {
         overall: CostMeasurement,
         revisions: UInt32 = 0,
         executions: [ExecutionCostRow] = [],
-        gaps: [String] = []
+        gaps: [String] = [],
+        firstRunCreatedAtEpochS: Int64? = nil,
+        lastRunCreatedAtEpochS: Int64? = nil
     ) -> TaskCostReport {
         TaskCostReport(
             workItemId: "task_1",
@@ -90,7 +92,9 @@ final class TokenUsageCostFormatterTests: XCTestCase {
             name: "Fix cursor flicker",
             overall: overall,
             pricingGaps: gaps,
-            revisionsIncluded: revisions
+            revisionsIncluded: revisions,
+            firstRunCreatedAtEpochS: firstRunCreatedAtEpochS,
+            lastRunCreatedAtEpochS: lastRunCreatedAtEpochS
         )
     }
 
@@ -586,6 +590,54 @@ final class TokenUsageCostFormatterTests: XCTestCase {
 
         model.failTokenUsageOnDisconnect()
         XCTAssertFalse(model.topRuns.loading)
+    }
+
+    @MainActor
+    func testOpenInTokenUsageBeforeFirstResponseDoesNotJumpUnbounded() {
+        let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        model.engine.simulateConnectedForTesting = true
+        model.isConnected = true
+        model.requestWorkItemCost(workItemId: "task_a", estimateUsd: false)
+        let requestId = model.workItemCosts["task_a"]?.pendingRequestId
+        XCTAssertNotNil(requestId)
+        XCTAssertNil(model.workItemCosts["task_a"]?.report)
+
+        model.openWorkItemInTokenUsage(workItemId: "task_a")
+        XCTAssertNil(model.tokenUsageFocus, "must not jump all-history before the report lands")
+        XCTAssertEqual(model.pendingTokenUsageOpenWorkItemId, "task_a")
+
+        var loaded = report(
+            overall: measurement(),
+            firstRunCreatedAtEpochS: 100,
+            lastRunCreatedAtEpochS: 250
+        )
+        loaded.workItemId = "task_a"
+        model.receiveWorkItemCost(loaded, requestId: requestId)
+        XCTAssertEqual(model.tokenUsageFocus?.workItemId, "task_a")
+        XCTAssertEqual(model.tokenUsageFocus?.firstRunCreatedAtEpochS, 100)
+        XCTAssertEqual(model.tokenUsageFocus?.lastRunCreatedAtEpochS, 250)
+        XCTAssertNil(model.pendingTokenUsageOpenWorkItemId)
+    }
+
+    @MainActor
+    func testOpenInTokenUsageWithNoRunsIsDistinctFromUnloaded() throws {
+        let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        model.engine.simulateConnectedForTesting = true
+        model.isConnected = true
+        model.requestWorkItemCost(workItemId: "task_a", estimateUsd: false)
+        let requestId = model.workItemCosts["task_a"]?.pendingRequestId
+        var empty = report(overall: measurement(measured: 0, runsTotal: 0))
+        empty.workItemId = "task_a"
+        model.receiveWorkItemCost(empty, requestId: requestId)
+        XCTAssertNotNil(model.workItemCosts["task_a"]?.report)
+        XCTAssertNil(model.workItemCosts["task_a"]?.report?.firstRunCreatedAtEpochS)
+
+        model.openWorkItemInTokenUsage(workItemId: "task_a")
+        let request = try XCTUnwrap(model.tokenUsageFocus)
+        XCTAssertEqual(request.workItemId, "task_a")
+        XCTAssertNil(request.firstRunCreatedAtEpochS)
+        XCTAssertNil(request.lastRunCreatedAtEpochS)
+        XCTAssertNil(TokenUsageFocus.jumpBounds(from: request))
     }
 
     @MainActor

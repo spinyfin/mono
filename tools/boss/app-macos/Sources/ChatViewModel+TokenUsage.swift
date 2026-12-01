@@ -151,6 +151,7 @@ extension ChatViewModel {
             return
         }
         _ = workItemCosts[key]?.receive(report, requestId: requestId)
+        fulfillPendingTokenUsageOpen(for: key)
     }
 
     func receiveWorkItemCostError(message: String, requestId: String?) -> Bool {
@@ -173,6 +174,35 @@ extension ChatViewModel {
             workItemId: workItemId,
             firstRunCreatedAtEpochS: firstRunCreatedAtEpochS,
             lastRunCreatedAtEpochS: lastRunCreatedAtEpochS
+        )
+    }
+
+    /// Open Token Usage for a work item. Issues the jump immediately when the
+    /// cost report is already loaded, including the no-runs case (nil span).
+    /// While the first report is still in flight, records the intent and waits:
+    /// jumping now would fall back to unscoped all-history.
+    func openWorkItemInTokenUsage(workItemId: String) {
+        if let report = workItemCosts[workItemId]?.report {
+            pendingTokenUsageOpenWorkItemId = nil
+            requestTokenUsageFocus(
+                workItemId: workItemId,
+                firstRunCreatedAtEpochS: report.firstRunCreatedAtEpochS,
+                lastRunCreatedAtEpochS: report.lastRunCreatedAtEpochS
+            )
+            return
+        }
+        pendingTokenUsageOpenWorkItemId = workItemId
+        tokenUsageFocus = nil
+    }
+
+    private func fulfillPendingTokenUsageOpen(for workItemId: String) {
+        guard pendingTokenUsageOpenWorkItemId == workItemId else { return }
+        pendingTokenUsageOpenWorkItemId = nil
+        guard let report = workItemCosts[workItemId]?.report else { return }
+        requestTokenUsageFocus(
+            workItemId: workItemId,
+            firstRunCreatedAtEpochS: report.firstRunCreatedAtEpochS,
+            lastRunCreatedAtEpochS: report.lastRunCreatedAtEpochS
         )
     }
 

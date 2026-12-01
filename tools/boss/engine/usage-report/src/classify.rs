@@ -165,6 +165,7 @@ impl RunFacts<'_> {
             agent_active_ms: self.rec.agent_active_ms,
             usage_unavailable: self.rec.usage_unavailable.as_deref(),
             usd: self.usd,
+            convention: self.convention,
         }
     }
 
@@ -472,39 +473,57 @@ fn price_run(
     }
 }
 
+/// Fields the per-run caveat predicates read. Shared by the usage Breakdown
+/// and `boss cost top` so the same run cannot disagree about its caveats.
+#[derive(Clone, Copy, bon::Builder)]
+pub struct CaveatInput<'a> {
+    pub driver: Option<&'a str>,
+    pub execution_kind: &'a str,
+    pub run_model: Option<&'a str>,
+    pub execution_model: Option<&'a str>,
+    pub tokens: RunTokens,
+    pub usage_unavailable: Option<&'a str>,
+    pub usd: UsdOutcome,
+    pub created_at_epoch_s: i64,
+    pub capture_start_epoch_s: i64,
+    /// Implementation peers whose active interval overlapped this run's.
+    /// Empty when the caller has no peer set (cost records do not).
+    pub overlapping_executions: Option<&'a [String]>,
+}
+
 /// Single source of truth for per-run caveat predicates. Detail strings are
 /// computed lazily so callers that only need caveat codes (such as
 /// `build_usage_series_report`) avoid per-run allocations without duplicating
 /// any predicate.
-fn visit_caveats(
-    facts: &RunFacts<'_>,
-    ctx: &ClassifyContext<'_>,
-    mut visit: impl FnMut(&'static str, &dyn Fn() -> Option<String>),
-) {
-    let rec = facts.rec;
-    let measured = facts.coverage != RunCoverage::Unmeasured;
+pub fn visit_run_caveats(input: CaveatInput<'_>, mut visit: impl FnMut(&'static str, &dyn Fn() -> Option<String>)) {
+    let measured = input.tokens.is_measured();
+    let convention = input_convention(input.driver);
+    let overlapping = input.overlapping_executions.unwrap_or(&[]);
 
-    if rec.run_created_at_epoch_s < ctx.capture_start_epoch_s {
+    if input.created_at_epoch_s < input.capture_start_epoch_s {
         visit(caveat::PRE_CAPTURE, &|| None);
     }
-    if facts.driver.is_none() {
+    if input.driver.is_none() {
         visit(caveat::DRIVER_NOT_RECORDED, &|| None);
     }
-    if measured && facts.convention == InputConvention::Gross {
+    if measured && convention == InputConvention::Gross {
         visit(caveat::GROSS_INPUT, &|| None);
     }
-    if measured && facts.driver == Some(DRIVER_SLUG_CLAUDE) && rec.execution_kind != COORDINATOR_USAGE_KIND {
+    if measured && input.driver == Some(DRIVER_SLUG_CLAUDE) && input.execution_kind != COORDINATOR_USAGE_KIND {
         visit(caveat::SUBAGENTS_EXCLUDED, &|| None);
     }
-    if rec.run_model.as_deref() == Some(SYNTHETIC_MODEL) {
-        visit(caveat::SYNTHETIC_MODEL, &|| rec.execution_model.clone());
+    if input.run_model == Some(SYNTHETIC_MODEL) {
+        visit(caveat::SYNTHETIC_MODEL, &|| input.execution_model.map(str::to_owned));
     }
-    if rec.run_model.is_none() && rec.execution_model.is_some() {
-        visit(caveat::MODEL_FROM_LAUNCH_TUPLE, &|| rec.execution_model.clone());
+    if input.run_model.is_none() && input.execution_model.is_some() {
+        visit(caveat::MODEL_FROM_LAUNCH_TUPLE, &|| {
+            input.execution_model.map(str::to_owned)
+        });
     }
-    if facts.coverage == RunCoverage::Partial {
+    if input.tokens.coverage() == RunCoverage::Partial {
         visit(caveat::TOKENS_PARTIAL, &|| {
-            let missing: Vec<&str> = run_tokens(rec)
+            let missing: Vec<&str> = input
+                .tokens
                 .classes()
                 .into_iter()
                 .filter(|(_, value)| value.is_none())
@@ -513,15 +532,13 @@ fn visit_caveats(
             Some(format!("not reported: {}", missing.join(", ")))
         });
     }
-    if let Some(reason) = &rec.usage_unavailable {
-        visit(caveat::USAGE_UNAVAILABLE, &|| Some(reason.clone()));
+    if let Some(reason) = input.usage_unavailable {
+        visit(caveat::USAGE_UNAVAILABLE, &|| Some(reason.to_owned()));
     }
-    if !facts.overlapping_executions.is_empty() {
-        visit(caveat::OVERLAPPING_EXECUTION, &|| {
-            Some(facts.overlapping_executions.join(", "))
-        });
+    if !overlapping.is_empty() {
+        visit(caveat::OVERLAPPING_EXECUTION, &|| Some(overlapping.join(", ")));
     }
-    match facts.usd {
+    match input.usd {
         UsdOutcome::Estimate {
             unsplit_cache_write, ..
         } => {
@@ -531,10 +548,45 @@ fn visit_caveats(
             }
         }
         UsdOutcome::Unpriceable(cause::UNKNOWN_MODEL) => {
-            visit(caveat::UNPRICED_MODEL, &|| Some(model_label(rec)));
+            visit(caveat::UNPRICED_MODEL, &|| Some(observed_or_missing(input.run_model)));
         }
         UsdOutcome::Unpriceable(_) | UsdOutcome::NotRequested => {}
     }
+}
+
+/// Allocate caveat codes and details for one run from the shared predicates.
+pub fn run_caveats(input: CaveatInput<'_>) -> Vec<UsageCaveat> {
+    let mut out = Vec::new();
+    visit_run_caveats(input, |code, detail| {
+        out.push(UsageCaveat {
+            code: code.to_owned(),
+            detail: detail(),
+        });
+    });
+    out
+}
+
+fn visit_caveats(
+    facts: &RunFacts<'_>,
+    ctx: &ClassifyContext<'_>,
+    visit: impl FnMut(&'static str, &dyn Fn() -> Option<String>),
+) {
+    let rec = facts.rec;
+    visit_run_caveats(
+        CaveatInput::builder()
+            .maybe_driver(facts.driver)
+            .execution_kind(rec.execution_kind.as_str())
+            .maybe_run_model(rec.run_model.as_deref())
+            .maybe_execution_model(rec.execution_model.as_deref())
+            .tokens(run_tokens(rec))
+            .maybe_usage_unavailable(rec.usage_unavailable.as_deref())
+            .usd(facts.usd)
+            .created_at_epoch_s(rec.run_created_at_epoch_s)
+            .capture_start_epoch_s(ctx.capture_start_epoch_s)
+            .overlapping_executions(facts.overlapping_executions.as_slice())
+            .build(),
+        visit,
+    );
 }
 
 fn caveats(facts: &RunFacts<'_>, ctx: &ClassifyContext<'_>) -> Vec<UsageCaveat> {
@@ -551,8 +603,12 @@ fn caveats(facts: &RunFacts<'_>, ctx: &ClassifyContext<'_>) -> Vec<UsageCaveat> 
 /// The model a USD gap is reported under: the observed model, or a marker
 /// when none was observed.
 pub(crate) fn model_label(rec: &UsageRunRecord) -> String {
-    rec.run_model
-        .clone()
+    observed_or_missing(rec.run_model.as_deref())
+}
+
+fn observed_or_missing(run_model: Option<&str>) -> String {
+    run_model
+        .map(str::to_owned)
         .unwrap_or_else(|| "(no model recorded)".to_owned())
 }
 
@@ -814,5 +870,88 @@ mod tests {
         .map(str::to_owned)
         .collect();
         assert_eq!(seen_codes, expected_all, "parity test must cover every caveat code");
+    }
+
+    fn shared_input<'a>(
+        rec: &'a UsageRunRecord,
+        usd: UsdOutcome,
+        capture_start: i64,
+        peers: &'a [String],
+    ) -> CaveatInput<'a> {
+        CaveatInput::builder()
+            .maybe_driver(rec.driver.slug())
+            .execution_kind(rec.execution_kind.as_str())
+            .maybe_run_model(rec.run_model.as_deref())
+            .maybe_execution_model(rec.execution_model.as_deref())
+            .tokens(run_tokens(rec))
+            .maybe_usage_unavailable(rec.usage_unavailable.as_deref())
+            .usd(usd)
+            .created_at_epoch_s(rec.run_created_at_epoch_s)
+            .capture_start_epoch_s(capture_start)
+            .overlapping_executions(peers)
+            .build()
+    }
+
+    #[test]
+    fn shared_caveat_api_matches_visit_caveats_including_partial_and_unavailable() {
+        let capture_start = 1_000;
+        let ctx = ClassifyContext {
+            capture_start_epoch_s: capture_start,
+            pricer: None,
+        };
+
+        let mut partial = base_run("r_partial", capture_start + 10);
+        partial.driver = RecordedDriver::LaunchTuple(DRIVER_SLUG_CLAUDE.to_owned());
+        partial.input_tokens = Some(10);
+        partial.output_tokens = Some(2);
+        partial.usage_unavailable = Some("provider omitted cache classes".to_owned());
+
+        let mut facts = classify(&partial, None);
+        let from_facts = caveats(&facts, &ctx);
+        let from_shared = run_caveats(shared_input(&partial, facts.usd, capture_start, &[]));
+        assert_eq!(from_shared, from_facts);
+        let codes: Vec<&str> = from_shared.iter().map(|c| c.code.as_str()).collect();
+        assert_eq!(
+            codes,
+            [
+                caveat::SUBAGENTS_EXCLUDED,
+                caveat::TOKENS_PARTIAL,
+                caveat::USAGE_UNAVAILABLE
+            ]
+        );
+        assert_eq!(
+            from_shared
+                .iter()
+                .find(|c| c.code == caveat::TOKENS_PARTIAL)
+                .and_then(|c| c.detail.as_deref()),
+            Some("not reported: cache_creation, cache_read")
+        );
+        assert_eq!(
+            from_shared
+                .iter()
+                .find(|c| c.code == caveat::USAGE_UNAVAILABLE)
+                .and_then(|c| c.detail.as_deref()),
+            Some("provider omitted cache classes")
+        );
+
+        let mut synthetic = base_run("r_synth", capture_start + 20);
+        synthetic.driver = RecordedDriver::LaunchTuple(DRIVER_SLUG_CLAUDE.to_owned());
+        synthetic.run_model = Some(SYNTHETIC_MODEL.to_owned());
+        synthetic.execution_model = Some("opus".to_owned());
+        synthetic.input_tokens = Some(1);
+        synthetic.output_tokens = Some(1);
+        synthetic.cache_creation_tokens = Some(0);
+        synthetic.cache_read_tokens = Some(0);
+        facts = classify(&synthetic, None);
+        let from_facts = caveats(&facts, &ctx);
+        let from_shared = run_caveats(shared_input(&synthetic, facts.usd, capture_start, &[]));
+        assert_eq!(from_shared, from_facts);
+        assert_eq!(
+            from_shared
+                .iter()
+                .find(|c| c.code == caveat::SYNTHETIC_MODEL)
+                .and_then(|c| c.detail.as_deref()),
+            Some("opus")
+        );
     }
 }
