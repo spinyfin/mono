@@ -1271,7 +1271,7 @@
           "REPO_MAPPING:rules_rust+,bazel_tools bazel_tools",
           "REPO_MAPPING:rules_rust+,rules_cc rules_cc+",
           "REPO_MAPPING:rules_rust+,rules_rust rules_rust+",
-          "FILE:@@//Cargo.lock f18bf0b7ca9190e775e1955b0620f0ded9d8920710d0b8e451fe08e168d47ade",
+          "FILE:@@//Cargo.lock a12090eb72ab133db6f02573419c1347591133260e4ee0ac0533db121a7c2aa2",
           "FILE:@@//Cargo.toml eb8db0e3a248ca4444514dc84b48f45d54ea9ce1137e87b75478a53cb171f8fe",
           "FILE:@@//lib/rust/bazel_support/Cargo.toml 0cdec0a454a3df0c8cfae5aea35be567343f6b62464efa252c31d84f40fc2f77",
           "FILE:@@//lib/rust/broker-robinhood/Cargo.toml 283446ff4724eb01b6f89291264a15a3904596fb9df32f157c50f8f691c3ed23",
@@ -1303,10 +1303,11 @@
           "FILE:@@//tools/boss/http_retry/Cargo.toml f7d47131534aea87f54608004b7a340e32be5ea91d5e735d2918fa26fde985a9",
           "FILE:@@//tools/boss/engine/utility-model/Cargo.toml 6049148fb4a1250aa3d9943f6db98c94cc63de7a0da12c4a9709141a9e72f1fc",
           "FILE:@@//tools/boss/engine/completion/Cargo.toml 863e44255593d9779cd277382d3a6c00ada7d5a05f37c45a1933c2a99795c2fa",
-          "FILE:@@//tools/boss/engine/driver/Cargo.toml eeb8cae89ea1e94438ea05eeb585455953f839e244a4482a564419ac0f2cc6e5",
+          "FILE:@@//tools/boss/engine/driver/Cargo.toml 864bbdad7521e92f044e86aa541ea3c65593e0d1ad1bae57c025bf08d138e7b5",
           "FILE:@@//tools/boss/codex_auth/Cargo.toml 115a56b58302c6437f89b587bac4ba93fa1f3927a971b50420376f24242401b3",
           "FILE:@@//tools/boss/engine/codex-hook-trust/Cargo.toml 6fdfa0b62d0620d8048d8d39f7fded22e9c111c8816d0d487cb713749bf9a34a",
           "FILE:@@//tools/boss/engine/codex-rollout/Cargo.toml 1fa71cc15b9bee399a461c56c43ad361e51bc997aaeade4cd86e42569b6612fa",
+          "FILE:@@//tools/boss/engine/live-status-redact/Cargo.toml bcb9cd7a0475e31a348b86ae6b1755885458480c77bb91d3601f4b6787079f30",
           "FILE:@@//tools/boss/engine/structured-output/Cargo.toml 5144c7aeaac9d00617ae9f23284faaa7985d8d20324d7ecdddc87f573bcc5fcb",
           "FILE:@@//tools/boss/engine/transient-error/Cargo.toml 7a22ad8cc6ba7b8b7453892a3f693f0c4f03c93045f3c0751f0acb9d5f6540d8",
           "FILE:@@//tools/boss/engine/worker-bin/Cargo.toml b10b3c826235139895d89d71a05146c99a9b560443a0c074334b0ee6251bd629",
@@ -1367,7 +1368,6 @@
           "FILE:@@//tools/boss/engine/automation-schedule/Cargo.toml f9151939dbf475dd14fb7c85912a7ed80d8323de75ccba518bc7a3c2d8a0f796",
           "FILE:@@//tools/boss/engine/codex-rollout-retention/Cargo.toml 4b121cff5a1a46ebec44bab5af63a9d746ad38ad1d2ee58faab4b77f6a42bea4",
           "FILE:@@//tools/boss/engine/grok-home-retention/Cargo.toml d9158b5a8ca6a8926e8432f737c5edd58875c16c9724edf9e0de13830ab5f831",
-          "FILE:@@//tools/boss/engine/live-status-redact/Cargo.toml bcb9cd7a0475e31a348b86ae6b1755885458480c77bb91d3601f4b6787079f30",
           "FILE:@@//tools/boss/engine/network-verification/Cargo.toml 8ec1770919707bf85b041a07a943a2c6d0408cd3bc3a4fd2210602862720dd0d",
           "FILE:@@//tools/boss/engine/planner-validation/Cargo.toml 135fe3e019cd90aaa88cfec7c9f40557dc9aebdce0aba539d401ca45bfe70427",
           "FILE:@@//tools/boss/engine/stdout-progress/Cargo.toml 8ba8812bea487cc7f3539cbf3cc797668ee19a02c871b0cfa8bda12d70636d1b",
@@ -8921,7 +8921,7 @@
     },
     "@@rules_rust+//crate_universe/private:internal_extensions.bzl%cu_nr": {
       "general": {
-        "bzlTransitiveDigest": "QwkdTqHJInPVS+wE4jLEkbY47rmYuY9TWd4zlyBStzU=",
+        "bzlTransitiveDigest": "VYL+6/4vVHt3gjM2vP6bsLNceHSK/9d+6joTMVEescQ=",
         "usagesDigest": "ZmL90WEq2B6/NJ8rtHAqdnDPn+/9xG/GWR5K4UU4tyo=",
         "recordedInputs": [
           "REPO_MAPPING:bazel_features+,bazel_features_globals bazel_features++version_extension+bazel_features_globals",
