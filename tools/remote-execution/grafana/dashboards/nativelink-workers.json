@@ -2867,6 +2867,96 @@
         "x": 16,
         "y": 122
       }
+    },
+    {
+      "id": 60,
+      "type": "timeseries",
+      "title": "Volume response age: $volume_host",
+      "repeat": "volume_host",
+      "repeatDirection": "h",
+      "maxPerRow": 3,
+      "gridPos": {
+        "x": 0,
+        "y": 130,
+        "w": 8,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PBFA97CFB590B2093"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "nativelink_volume_seconds_since_response{host=~\"$volume_host\"}",
+          "legendFormat": "{{path}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 60
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "description": "Each configured worker/cache path must answer within 2 seconds. Alert after 60 seconds without a successful response. TCC captures: ~/Library/Logs/nativelink-volume/tcc-*.log on this host."
+    },
+    {
+      "id": 61,
+      "type": "timeseries",
+      "title": "Volume probe errors: $volume_host",
+      "repeat": "volume_host",
+      "repeatDirection": "h",
+      "maxPerRow": 3,
+      "gridPos": {
+        "x": 0,
+        "y": 138,
+        "w": 8,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PBFA97CFB590B2093"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "nativelink_volume_probe_error{host=~\"$volume_host\"} * on(host,path) (nativelink_volume_seconds_since_success{host=~\"$volume_host\"} > bool 900)",
+          "legendFormat": "{{path}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "description": "1 means a path answers quickly with an error and has not succeeded for 15 minutes (unmounted volume, deleted worker directory, denied privacy prompt). Alert after a further 5 minutes."
     }
   ],
   "editable": true,
@@ -2878,5 +2968,25 @@
       "icon": "dashboard"
     }
   ],
-  "description": "Per-worker view of the remote-execution pool: the macOS and the Linux workers of the one hub, from the hub's own metrics. The host name is the prefix of the worker id. Host CPU, memory and swap come from node_exporter on each worker host (Prometheus job node, label platform)."
+  "description": "Per-worker view of the remote-execution pool: the macOS and the Linux workers of the one hub, from the hub's own metrics. The host name is the prefix of the worker id. Host CPU, memory and swap come from node_exporter on each worker host (Prometheus job node, label platform).",
+  "templating": {
+    "list": [
+      {
+        "name": "volume_host",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "PBFA97CFB590B2093"
+        },
+        "query": "label_values(nativelink_volume_up, host)",
+        "refresh": 1,
+        "multi": true,
+        "includeAll": true,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      }
+    ]
+  }
 }

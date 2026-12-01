@@ -8,13 +8,12 @@ The PromQL operators and Grafana threshold models come from the provisioning
 file. Only source series are replaced, so no production thresholds are changed.
 Preview evaluates the firing condition; it does not wait out the rule's `for`.
 """
-import copy
-import json
 import re
 import sys
-import urllib.request
 
 import yaml
+
+import alert_preview
 
 rules = yaml.safe_load(open(sys.argv[1]))["groups"][0]["rules"]
 values = {
@@ -40,8 +39,7 @@ _TEXTFILE_MTIME = 'node_textfile_mtime_seconds{file=~".*nativelink_hub.prom"}'
 
 
 def preview(rule, inputs, scrape_up=0, expected=1, omit=()):
-    data = copy.deepcopy(rule["data"])
-    expr = data[0]["model"]["expr"]
+    expr = rule["data"][0]["model"]["expr"]
     # A synthetic linear counter exercises increase() over the original window.
     expr = re.sub(r"increase\((\w+)\[(\d+)m\]\)",
                   lambda m: f"increase((vector(time() * {inputs[m[1]]} / {int(m[2]) * 60}))[{m[2]}m:15s])", expr)
@@ -65,17 +63,7 @@ def preview(rule, inputs, scrape_up=0, expected=1, omit=()):
         if name == "node_textfile_mtime_seconds":
             continue
         expr = re.sub(rf"\b{name}\b", f"{name}_missing_preview", expr)
-    data[0]["model"]["expr"] = expr
-    request = urllib.request.Request(
-        sys.argv[2] + "/api/v1/eval",
-        data=json.dumps({"data": data, "condition": rule["condition"]}).encode(),
-        headers={"Content-Type": "application/json"},
-    )
-    response = json.load(urllib.request.urlopen(request, timeout=30))
-    result = response["results"][rule["condition"]]
-    assert result["status"] == 200 and not result.get("error"), response
-    outputs = [v for frame in result["frames"] for column in frame["data"]["values"] for v in column]
-    assert outputs and all(v == expected for v in outputs), response
+    alert_preview.evaluate(sys.argv[2], rule, expr, expected)
     state = "Alerting" if expected else "Normal"
     print(f"{rule['uid']}: {state} threshold={expected}; synthetic query: {expr}")
 
