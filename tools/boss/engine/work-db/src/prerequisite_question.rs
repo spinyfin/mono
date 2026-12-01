@@ -500,6 +500,10 @@ pub(super) struct RestartOptions<'a> {
     /// True for background coordinator answers: never inherit force-launch
     /// lineage or operator-forced admission on ready or gated continuations.
     pub background_admission: bool,
+    /// Start an ordinary worker even when a progression run asked the question.
+    /// Used by owner-executable dispositions whose meaning is "do this, then
+    /// dispatch" rather than "restore the stuck state for another progression pass".
+    pub force_ordinary_start: bool,
 }
 
 impl<'a> RestartOptions<'a> {
@@ -508,12 +512,20 @@ impl<'a> RestartOptions<'a> {
             now,
             suppress_start,
             background_admission: false,
+            force_ordinary_start: false,
         }
     }
 
     pub(super) fn with_background_admission(mut self, background_admission: bool) -> Self {
         self.background_admission = background_admission;
         self
+    }
+
+    pub(super) fn with_ordinary_start(self) -> Self {
+        Self {
+            force_ordinary_start: true,
+            ..self
+        }
     }
 }
 

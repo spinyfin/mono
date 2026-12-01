@@ -257,6 +257,25 @@ pub(super) fn apply_owner_disposition_in_tx(
             let touched = crate::operator_disposition::park_chain_root_in_tx(tx, pending, &task, actor, &now)?;
             Ok(Some(("parked".to_owned(), reference, touched)))
         }
+        boss_protocol::ChoiceDisposition::RemoveDependency
+        | boss_protocol::ChoiceDisposition::Restart
+        | boss_protocol::ChoiceDisposition::ArchiveRevision
+        | boss_protocol::ChoiceDisposition::RetryCi => {
+            let now = now_string();
+            let answered_at = chrono::DateTime::from_timestamp(now.parse::<i64>()?, 0)
+                .context("answer timestamp is outside the supported range")?;
+            let effect = crate::operator_disposition::apply_executable_choice_in_tx(
+                tx,
+                pending,
+                crate::operator_disposition::ExecutableChoice::new(&task, &record.question, choice, &now, &answered_at),
+                false,
+                crate::task_status_audit::WriteAttribution {
+                    actor,
+                    provenance: Some(provenance.unwrap_or("operator_question")),
+                },
+            )?;
+            Ok(Some((disposition.as_str().to_owned(), reference, effect.touched)))
+        }
         // Engine-reserved dispositions only appear on engine-built cards
         // answered through their own handler, never on a worker question.
         boss_protocol::ChoiceDisposition::Resume

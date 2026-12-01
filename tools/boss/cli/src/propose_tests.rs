@@ -207,6 +207,50 @@ fn multiple_choice_flags_build_the_typed_question_and_enforce_the_choice_rules()
     };
     assert_eq!(args.choice.as_deref(), Some("Bypass limit"));
     assert!(!args.yes && !args.no);
+    let targeted = payload(&[
+        "--choices",
+        "Remove the wait and start the worker",
+        "Archive this follow-up",
+        "--dispositions",
+        "remove_dependency",
+        "archive",
+        "--choice-targets",
+        "task_prereq",
+        "",
+    ])
+    .unwrap();
+    assert_eq!(
+        targeted["question"]["answer_type"]["options"],
+        serde_json::json!([
+            {
+                "disposition": "remove_dependency",
+                "label": "Remove the wait and start the worker",
+                "target": "task_prereq"
+            },
+            {"disposition": "archive", "label": "Archive this follow-up"}
+        ])
+    );
+    let mut instruct = base;
+    instruct[8] = "Run 'boss task depend rm' on it now, or archive?";
+    assert!(
+        payload_for({
+            let Commands::Propose(args) = Cli::try_parse_from(instruct.iter().chain(&[
+                "--choices",
+                "a",
+                "b",
+                "--dispositions",
+                "resume",
+                "archive",
+            ]))
+            .unwrap()
+            .command
+            else {
+                panic!("expected propose")
+            };
+            args.command.unwrap()
+        })
+        .is_err()
+    );
 }
 
 #[test]

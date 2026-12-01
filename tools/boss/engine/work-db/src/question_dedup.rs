@@ -886,6 +886,15 @@ pub(super) fn apply_item_answer_in_tx(
         {
             archive_reason = Some(value.clone());
         }
+        (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
+            if crate::operator_disposition::is_executable_choice_disposition(ctx.disposition) =>
+        {
+            crate::operator_disposition::apply_executable_choice_in_tx(
+                tx, pending,
+                crate::operator_disposition::ExecutableChoice::new(task, &question.question, value, ctx.now, &ctx.answered_at),
+                ctx.suppress_start, attribution,
+            )?.apply_to(&mut effect.minted_execution, &mut effect.dispatch_work_item_id, &mut effect.touched_work_item_ids);
+        }
         (OperatorAnswer::PerItemChoice { choices }, OperatorAnswerType::PerItemChoice { .. })
             if ctx.is_canonical && crate::review_scope_gate::is_scope_gate_item(task) =>
         {

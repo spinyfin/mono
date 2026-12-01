@@ -76,15 +76,17 @@ pub(crate) fn restart_after_answer_from(
         now,
         suppress_start,
         background_admission,
+        force_ordinary_start,
     } = options;
     let description = format!("{}{block}", task.description);
     super::super::description_guard::validate_description_update(&task.description, &description, false)?;
     let actor = attribution.actor;
     let basis = attribution.basis("restart_after_answer");
-    // Progression consumes its own answers; ordinary dispatch must not replace it.
+    // Progression consumes its own answers; ordinary dispatch must not replace it
+    // unless the chosen disposition is an owner-executable "do this, then start".
     let asked_by_progression =
         query_execution(tx, &question.execution_id)?.is_some_and(|asking| asking.kind == ExecutionKind::Progression);
-    if asked_by_progression {
+    if asked_by_progression && !force_ordinary_start {
         let has_pr = crate::dispatch_admission::primary_pr_awaits_review(tx, &task.id)?;
         let restore = |property: &str| -> Result<Option<String>> {
             Ok(tx

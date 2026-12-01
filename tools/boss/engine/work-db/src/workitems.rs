@@ -2324,9 +2324,25 @@ impl WorkDb {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = now_string();
         let mut pending = PendingEvents::new();
-        let unblocked = maybe_engine_unblock_dependent(&mut pending, &tx, work_item_id, &now)?;
+        let was_blocked = deps::lookup_work_item_status(&tx, work_item_id)?.as_deref() == Some("blocked");
+        crate::dep_helpers::repair_stale_dependency_graph(&mut pending, &tx, work_item_id, &now)?;
+        let still_blocked = deps::lookup_work_item_status(&tx, work_item_id)?.as_deref() == Some("blocked");
         commit_and_publish(tx, pending, self.event_bus())?;
-        Ok(unblocked)
+        Ok(was_blocked && !still_blocked)
+    }
+
+    /// Drop finished waits and same-chain owner↔revision cycles on this item,
+    /// cancel a leftover waiting execution it will not auto-start, and unblock
+    /// when gating is empty. Used by tests and as the shared repair the
+    /// dependency sweep applies to waiting rows.
+    pub fn repair_stale_dependency_graph(&self, work_item_id: &str) -> Result<bool> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = now_string();
+        let mut pending = PendingEvents::new();
+        let changed = crate::dep_helpers::repair_stale_dependency_graph(&mut pending, &tx, work_item_id, &now)?;
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(changed)
     }
 
     /// Recovery sweep: find `todo, autostart=true` tasks whose latest execution
@@ -2356,6 +2372,20 @@ impl WorkDb {
             stmt.query_map([], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
+        let mut pending = PendingEvents::new();
+        let waiting: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT work_item_id FROM work_executions
+                 WHERE status = 'waiting_dependency' AND kind <> 'progression'
+                 ORDER BY work_item_id ASC",
+            )?;
+            stmt.query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let now = now_string();
+        for work_item_id in &waiting {
+            crate::dep_helpers::repair_stale_dependency_graph(&mut pending, &tx, work_item_id, &now)?;
+        }
         let mut promoted = Vec::new();
         for work_item_id in candidates {
             if !deps::gating_prereqs_for(&tx, &work_item_id)?.is_empty() {
@@ -2388,7 +2418,6 @@ impl WorkDb {
         // Writers parked behind a conflict fix keep a non-`todo` task status
         // (restarted `in_review`, released `active`), so the loop above never
         // sees them.
-        let mut pending = PendingEvents::new();
         promoted.extend(super::revision_sequencing::promote_waiting_writers(
             &mut pending,
             &tx,
