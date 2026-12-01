@@ -486,6 +486,120 @@ pub struct ExperimentOutcomeDeltas {
     pub tokens_per_merged_family: Option<f64>,
 }
 
+/// Whether a smaller or larger value is an improvement for one PR-family
+/// outcome metric. Declared next to each [`OutcomeMetric`] variant so a new
+/// delta field cannot ship without a direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutcomeMetricBetterWhen {
+    Lower,
+    Higher,
+}
+
+/// Evaluation of a treatment-minus-control delta against [`OutcomeMetricBetterWhen`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutcomeDeltaTone {
+    Better,
+    Worse,
+    Neutral,
+}
+
+/// One field on [`ExperimentOutcomeDeltas`]. The exhaustive `better_when`
+/// match is the shared direction map used by `boss cost experiment` and the
+/// macOS comparison table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutcomeMetric {
+    MergeRate,
+    FirstAttemptCiPassRate,
+    CiFixLoopsPerFamily,
+    MedianCiFixLoopsPerFamily,
+    MedianTimeToMergeSecs,
+    RevisionsPerFamily,
+    RevisionsPerMergedPr,
+    ReviewBatchesPerPr,
+    ReviewFindingsPerPr,
+    PostMergeFollowupsPerMergedPr,
+    TokensPerMergedFamily,
+}
+
+impl OutcomeMetric {
+    pub const ALL: [OutcomeMetric; 11] = [
+        Self::MergeRate,
+        Self::FirstAttemptCiPassRate,
+        Self::CiFixLoopsPerFamily,
+        Self::MedianCiFixLoopsPerFamily,
+        Self::MedianTimeToMergeSecs,
+        Self::RevisionsPerFamily,
+        Self::RevisionsPerMergedPr,
+        Self::ReviewBatchesPerPr,
+        Self::ReviewFindingsPerPr,
+        Self::PostMergeFollowupsPerMergedPr,
+        Self::TokensPerMergedFamily,
+    ];
+
+    pub fn wire_key(self) -> &'static str {
+        match self {
+            Self::MergeRate => "merge_rate",
+            Self::FirstAttemptCiPassRate => "first_attempt_ci_pass_rate",
+            Self::CiFixLoopsPerFamily => "ci_fix_loops_per_family",
+            Self::MedianCiFixLoopsPerFamily => "median_ci_fix_loops_per_family",
+            Self::MedianTimeToMergeSecs => "median_time_to_merge_secs",
+            Self::RevisionsPerFamily => "revisions_per_family",
+            Self::RevisionsPerMergedPr => "revisions_per_merged_pr",
+            Self::ReviewBatchesPerPr => "review_batches_per_pr",
+            Self::ReviewFindingsPerPr => "review_findings_per_pr",
+            Self::PostMergeFollowupsPerMergedPr => "post_merge_followups_per_merged_pr",
+            Self::TokensPerMergedFamily => "tokens_per_merged_family",
+        }
+    }
+
+    pub fn better_when(self) -> OutcomeMetricBetterWhen {
+        match self {
+            Self::MergeRate | Self::FirstAttemptCiPassRate => OutcomeMetricBetterWhen::Higher,
+            Self::CiFixLoopsPerFamily
+            | Self::MedianCiFixLoopsPerFamily
+            | Self::MedianTimeToMergeSecs
+            | Self::RevisionsPerFamily
+            | Self::RevisionsPerMergedPr
+            | Self::ReviewBatchesPerPr
+            | Self::ReviewFindingsPerPr
+            | Self::PostMergeFollowupsPerMergedPr
+            | Self::TokensPerMergedFamily => OutcomeMetricBetterWhen::Lower,
+        }
+    }
+
+    pub fn delta(self, deltas: &ExperimentOutcomeDeltas) -> Option<f64> {
+        match self {
+            Self::MergeRate => deltas.merge_rate,
+            Self::FirstAttemptCiPassRate => deltas.first_attempt_ci_pass_rate,
+            Self::CiFixLoopsPerFamily => deltas.ci_fix_loops_per_family,
+            Self::MedianCiFixLoopsPerFamily => deltas.median_ci_fix_loops_per_family,
+            Self::MedianTimeToMergeSecs => deltas.median_time_to_merge_secs,
+            Self::RevisionsPerFamily => deltas.revisions_per_family,
+            Self::RevisionsPerMergedPr => deltas.revisions_per_merged_pr,
+            Self::ReviewBatchesPerPr => deltas.review_batches_per_pr,
+            Self::ReviewFindingsPerPr => deltas.review_findings_per_pr,
+            Self::PostMergeFollowupsPerMergedPr => deltas.post_merge_followups_per_merged_pr,
+            Self::TokensPerMergedFamily => deltas.tokens_per_merged_family,
+        }
+    }
+
+    /// Classify a signed treatment-minus-control delta. Zero is neutral.
+    pub fn tone(self, delta: f64) -> OutcomeDeltaTone {
+        if !delta.is_finite() || delta == 0.0 {
+            return OutcomeDeltaTone::Neutral;
+        }
+        let improved = match self.better_when() {
+            OutcomeMetricBetterWhen::Lower => delta < 0.0,
+            OutcomeMetricBetterWhen::Higher => delta > 0.0,
+        };
+        if improved {
+            OutcomeDeltaTone::Better
+        } else {
+            OutcomeDeltaTone::Worse
+        }
+    }
+}
+
 /// [`FamilyOutcomeMetrics`] for the families whose first launched execution
 /// ran on one driver.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -668,6 +782,58 @@ mod experiment_outcomes_wire_tests {
         assert_eq!(json["until_epoch_s"], 500);
         assert_eq!(json["deltas"]["merge_rate"], 0.1);
         assert_eq!(serde_json::from_value::<ExperimentOutcomes>(json).unwrap(), comparable);
+    }
+
+    #[test]
+    fn every_experiment_outcome_delta_field_declares_a_direction() {
+        let deltas = ExperimentOutcomeDeltas::builder().build();
+        let json = serde_json::to_value(&deltas).unwrap();
+        let keys: std::collections::BTreeSet<_> = json.as_object().expect("deltas object").keys().cloned().collect();
+        let catalog: std::collections::BTreeSet<_> = OutcomeMetric::ALL
+            .iter()
+            .map(|metric| metric.wire_key().to_string())
+            .collect();
+        assert_eq!(
+            keys, catalog,
+            "a new delta field must get an OutcomeMetric variant and better_when"
+        );
+    }
+
+    #[test]
+    fn outcome_metric_direction_matches_table_contract() {
+        assert_eq!(OutcomeMetric::MergeRate.better_when(), OutcomeMetricBetterWhen::Higher);
+        assert_eq!(
+            OutcomeMetric::FirstAttemptCiPassRate.better_when(),
+            OutcomeMetricBetterWhen::Higher
+        );
+        for metric in [
+            OutcomeMetric::TokensPerMergedFamily,
+            OutcomeMetric::RevisionsPerFamily,
+            OutcomeMetric::RevisionsPerMergedPr,
+            OutcomeMetric::ReviewFindingsPerPr,
+            OutcomeMetric::ReviewBatchesPerPr,
+            OutcomeMetric::CiFixLoopsPerFamily,
+            OutcomeMetric::MedianCiFixLoopsPerFamily,
+            OutcomeMetric::MedianTimeToMergeSecs,
+            OutcomeMetric::PostMergeFollowupsPerMergedPr,
+        ] {
+            assert_eq!(metric.better_when(), OutcomeMetricBetterWhen::Lower, "{metric:?}");
+        }
+        assert_eq!(OutcomeMetric::MergeRate.tone(0.075), OutcomeDeltaTone::Better);
+        assert_eq!(OutcomeMetric::MergeRate.tone(-0.05), OutcomeDeltaTone::Worse);
+        assert_eq!(
+            OutcomeMetric::TokensPerMergedFamily.tone(-120_000.0),
+            OutcomeDeltaTone::Better
+        );
+        assert_eq!(
+            OutcomeMetric::TokensPerMergedFamily.tone(1_500.0),
+            OutcomeDeltaTone::Worse
+        );
+        assert_eq!(OutcomeMetric::ReviewBatchesPerPr.tone(0.0), OutcomeDeltaTone::Neutral);
+        assert_eq!(
+            OutcomeMetric::FirstAttemptCiPassRate.tone(-0.05),
+            OutcomeDeltaTone::Worse
+        );
     }
 }
 

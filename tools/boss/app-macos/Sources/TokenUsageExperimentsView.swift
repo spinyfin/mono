@@ -263,7 +263,7 @@ struct TokenUsageExperimentsView: View {
                             rows: breakdown.rows,
                             treatmentTitle: snapshot.treatmentColumnTitle,
                             controlTitle: snapshot.controlColumnTitle,
-                            showDelta: false,
+                            showDelta: snapshot.showDeltaColumn,
                             experimentKey: nil
                         )
                     }
@@ -340,8 +340,10 @@ struct TokenUsageExperimentsView: View {
 
                     if showDelta {
                         let deltaFigure = row.delta ?? .unknown("unknown")
-                        figureLabel(deltaFigure)
+                        let tone = row.displayedDeltaTone
+                        figureLabel(deltaFigure, tone: tone)
                             .frame(width: 120, alignment: .trailing)
+                            .accessibilityLabel(deltaAccessibilityLabel(figure: deltaFigure, tone: tone))
                     }
                 }
                 .padding(.horizontal, 10)
@@ -384,14 +386,13 @@ struct TokenUsageExperimentsView: View {
 
     private func figureLabel(
         _ figure: TokenUsageFormatter.Figure,
-        accentWhenKnown: Bool = false
+        accentWhenKnown: Bool = false,
+        tone: OutcomeDeltaTone = .neutral
     ) -> some View {
         HStack(spacing: 4) {
             Text(figure.text)
                 .font(.callout.monospacedDigit())
-                .foregroundStyle(
-                    figure.isUnknown ? Color.secondary : (accentWhenKnown ? Color.accentColor : Color.primary)
-                )
+                .foregroundStyle(figureColor(figure, accentWhenKnown: accentWhenKnown, tone: tone))
             if let annotation = figure.annotation, !annotation.isEmpty {
                 Text(annotation)
                     .font(.caption.monospacedDigit())
@@ -400,6 +401,36 @@ struct TokenUsageExperimentsView: View {
             }
         }
         .help(figure.annotation ?? "")
+    }
+
+    /// Semantic success / failure colours (`systemGreen` / `systemRed`) so
+    /// better/worse deltas read in both light and dark mode.
+    private func figureColor(
+        _ figure: TokenUsageFormatter.Figure,
+        accentWhenKnown: Bool,
+        tone: OutcomeDeltaTone
+    ) -> Color {
+        if figure.isUnknown {
+            return .secondary
+        }
+        switch tone {
+        case .better:
+            return Color(nsColor: .systemGreen)
+        case .worse:
+            return Color(nsColor: .systemRed)
+        case .neutral:
+            return accentWhenKnown ? Color.accentColor : Color.primary
+        }
+    }
+
+    private func deltaAccessibilityLabel(
+        figure: TokenUsageFormatter.Figure,
+        tone: OutcomeDeltaTone
+    ) -> String {
+        if let word = tone.accessibilityWord {
+            return "\(figure.display), \(word)"
+        }
+        return figure.display
     }
 
     // MARK: - Notes

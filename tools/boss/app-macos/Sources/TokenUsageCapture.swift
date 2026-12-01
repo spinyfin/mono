@@ -6,7 +6,7 @@ import SwiftUI
 /// Optional `--capture-token-usage-scene=tree|grouped|end-reason|capture-boundary|inspector|
 /// by-arm|arm-then-stage|no-experiments|
 /// over-time|over-time-grouped|over-time-by-kind|over-time-by-arm|over-time-all|over-time-hover|
-/// experiments|experiments-per-driver|experiments-sol|top-runs|work-item-cost`
+/// experiments|experiments-per-driver|experiments-sol|experiments-delta-colors|top-runs|work-item-cost`
 /// selects which screenshot to take; default is `tree`. The Over time and
 /// Experiments scenes use a taller window so cards fit without scrolling.
 /// `work-item-cost` captures the work-item cost section alone, for the item
@@ -54,8 +54,12 @@ enum TokenUsageCapture {
             fputs("token-usage capture requires an isolated socket\n", stderr)
             exit(1)
         }
-        model.startIfNeeded()
         let captureScene = Self.scene
+        if captureScene == .experimentsDeltaColors {
+            scheduleDeltaColorFixture(to: path, after: delay)
+            return
+        }
+        model.startIfNeeded()
         if captureScene == .workItemCost {
             scheduleWorkItemCost(to: path, after: delay)
             return
@@ -65,7 +69,7 @@ enum TokenUsageCapture {
             if captureScene.isOverTime {
                 height = 1200
             } else if captureScene.isExperiments {
-                height = captureScene == .experimentsPerDriver ? 1350 : 1080
+                height = (captureScene == .experimentsPerDriver || captureScene == .experimentsDeltaColors) ? 1350 : 1080
             } else {
                 height = 720
             }
@@ -128,6 +132,71 @@ enum TokenUsageCapture {
                 exit(1)
             }
         }
+    }
+
+    /// Host the PR Family Outcomes table with a fixture snapshot so delta
+    /// colouring can be captured in light or dark without a live engine.
+    private static func scheduleDeltaColorFixture(to path: String, after delay: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            let appearance = parseAppearance(from: CommandLine.arguments)
+            NSApp.appearance = appearance
+            let captureWindow = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 1180, height: 1350),
+                styleMask: [.titled, .closable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            captureWindow.title = "PR Family Outcomes [agent capture]"
+            captureWindow.appearance = appearance
+            captureWindow.contentView = NSHostingView(
+                rootView: TokenUsageExperimentsView(
+                    snapshot: ExperimentComparisonBuilder.previewSnapshotForDeltaColors(),
+                    loading: false,
+                    connected: true,
+                    initialSplitByDriver: true,
+                    onDrillDown: { _, _ in },
+                    onJumpToOverTime: { _ in }
+                )
+                .frame(width: 1180, height: 1350)
+                .background(Color(nsColor: .windowBackgroundColor))
+            )
+            window = captureWindow
+            captureWindow.contentView?.layoutSubtreeIfNeeded()
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                do {
+                    try BossWindowCapture.captureWindow(captureWindow, to: path)
+                    NSApp.terminate(nil)
+                } catch {
+                    fputs("token-usage capture failed: \(error)\n", stderr)
+                    exit(1)
+                }
+            }
+        }
+    }
+
+    nonisolated static func parseAppearance(from arguments: [String]) -> NSAppearance {
+        var i = 1
+        while i < arguments.count {
+            let arg = arguments[i]
+            let value: String?
+            if arg == "--capture-appearance", i + 1 < arguments.count {
+                value = arguments[i + 1]
+            } else if arg.hasPrefix("--capture-appearance=") {
+                value = String(arg.dropFirst("--capture-appearance=".count))
+            } else {
+                value = nil
+            }
+            if let value {
+                switch value {
+                case "dark": return NSAppearance(named: .darkAqua)!
+                case "light": return NSAppearance(named: .aqua)!
+                default: break
+                }
+            }
+            i += 1
+        }
+        return NSAppearance(named: .aqua)!
     }
 
     /// The cost section on its own: a work-item inspector column's worth of

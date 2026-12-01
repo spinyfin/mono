@@ -1547,19 +1547,23 @@ fn family_outcome_line(label: &str, metrics: &boss_protocol::FamilyOutcomeMetric
 }
 
 fn experiment_delta_line(deltas: &boss_protocol::ExperimentOutcomeDeltas) -> String {
+    // Field access goes through `OutcomeMetric` so a new delta must be
+    // named here. Direction (better/worse) lives on that enum; this line
+    // stays numeric.
+    use boss_protocol::OutcomeMetric as Metric;
     format!(
         "Delta (treatment - control): merge rate {}; first CI {}; CI-fix loops/family {} (median {}); median time to merge {}; revisions/family {}; revisions/merged PR {}; review batches/PR {}; findings/PR {}; post-merge follow-ups/merged PR {}; tokens/merged family {}",
-        format_optional_pp_delta(deltas.merge_rate),
-        format_optional_pp_delta(deltas.first_attempt_ci_pass_rate),
-        format_optional_signed_average(deltas.ci_fix_loops_per_family),
-        format_optional_signed_average(deltas.median_ci_fix_loops_per_family),
-        format_optional_signed_duration_secs(deltas.median_time_to_merge_secs),
-        format_optional_signed_average(deltas.revisions_per_family),
-        format_optional_signed_average(deltas.revisions_per_merged_pr),
-        format_optional_signed_average(deltas.review_batches_per_pr),
-        format_optional_signed_average(deltas.review_findings_per_pr),
-        format_optional_signed_average(deltas.post_merge_followups_per_merged_pr),
-        format_optional_signed_tokens(deltas.tokens_per_merged_family),
+        format_optional_pp_delta(Metric::MergeRate.delta(deltas)),
+        format_optional_pp_delta(Metric::FirstAttemptCiPassRate.delta(deltas)),
+        format_optional_signed_average(Metric::CiFixLoopsPerFamily.delta(deltas)),
+        format_optional_signed_average(Metric::MedianCiFixLoopsPerFamily.delta(deltas)),
+        format_optional_signed_duration_secs(Metric::MedianTimeToMergeSecs.delta(deltas)),
+        format_optional_signed_average(Metric::RevisionsPerFamily.delta(deltas)),
+        format_optional_signed_average(Metric::RevisionsPerMergedPr.delta(deltas)),
+        format_optional_signed_average(Metric::ReviewBatchesPerPr.delta(deltas)),
+        format_optional_signed_average(Metric::ReviewFindingsPerPr.delta(deltas)),
+        format_optional_signed_average(Metric::PostMergeFollowupsPerMergedPr.delta(deltas)),
+        format_optional_signed_tokens(Metric::TokensPerMergedFamily.delta(deltas)),
     )
 }
 
@@ -2620,6 +2624,23 @@ mod tests {
                 "Delta (treatment - control): merge rate +12.5pp; first CI -5.0pp; CI-fix loops/family -0.50 (median -1.00); median time to merge -6m 40s; revisions/family -0.25; revisions/merged PR -0.50; review batches/PR +0.00; findings/PR -1.25; post-merge follow-ups/merged PR -0.10; tokens/merged family -250,000"
             ),
             "{text}"
+        );
+        let deltas = report.outcomes.deltas.as_ref().expect("deltas");
+        assert_eq!(
+            boss_protocol::OutcomeMetric::MergeRate.tone(deltas.merge_rate.unwrap()),
+            boss_protocol::OutcomeDeltaTone::Better
+        );
+        assert_eq!(
+            boss_protocol::OutcomeMetric::FirstAttemptCiPassRate.tone(deltas.first_attempt_ci_pass_rate.unwrap()),
+            boss_protocol::OutcomeDeltaTone::Worse
+        );
+        assert_eq!(
+            boss_protocol::OutcomeMetric::TokensPerMergedFamily.tone(deltas.tokens_per_merged_family.unwrap()),
+            boss_protocol::OutcomeDeltaTone::Better
+        );
+        assert_eq!(
+            boss_protocol::OutcomeMetric::ReviewBatchesPerPr.tone(deltas.review_batches_per_pr.unwrap()),
+            boss_protocol::OutcomeDeltaTone::Neutral
         );
     }
 

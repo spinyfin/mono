@@ -70,6 +70,8 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
     case experimentsPerDriver = "experiments-per-driver"
     /// Experiments tab showing the Sol vs Astra Codex comparison adapter.
     case experimentsSol = "experiments-sol"
+    /// Experiments tab with a fixture snapshot of mixed better/worse deltas.
+    case experimentsDeltaColors = "experiments-delta-colors"
     /// Top runs tab with the first row selected and its run inspector open.
     case topRuns = "top-runs"
     /// The work-item cost section on its own, for the item named by
@@ -85,7 +87,7 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
 
     var isExperiments: Bool {
         switch self {
-        case .experiments, .experimentsPerDriver, .experimentsSol: return true
+        case .experiments, .experimentsPerDriver, .experimentsSol, .experimentsDeltaColors: return true
         default: return false
         }
     }
@@ -170,7 +172,7 @@ struct TokenUsageWindow: View {
             _range = State(initialValue: .all)
         case .overTime, .overTimeGrouped, .overTimeByKind, .overTimeByArm, .overTimeHover:
             _range = State(initialValue: .d30)
-        case .experiments, .experimentsPerDriver, .experimentsSol:
+        case .experiments, .experimentsPerDriver, .experimentsSol, .experimentsDeltaColors:
             _range = State(initialValue: .d90)
         case .noExperiments:
             _range = State(initialValue: .custom)
