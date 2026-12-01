@@ -22,7 +22,7 @@ pub fn render_verb_catalogue(budget: &VerbBudget) -> String {
          \n\
          - `revise --brief '<text>'` — create a revision on this item's open PR. Counts against the create budget. One unfinished progression revision per PR; delivered revisions in review do not count. Refused if the PR is closed.\n\
          - `precursor --name … --brief '<text>'` — create a chore in the same product and make this item depend on it. Canonical use: a red required check that is unrelated to this PR or flaky. Counts against the create budget. At most one open progression-created precursor per item.\n\
-         - `depend --on <id>` / `undepend --on <id>` — add or remove a dependency edge in the neighbourhood. `undepend` only when the prerequisite is terminal, archived, or a hidden revision with no live execution and a green parent PR. One exception: in a run that acts on the owner's answer, `undepend` on a revision of the same PR is carried out with the owner's authority. The engine takes that revision's not-yet-started runs out of the queue and queues it behind this item; if a worker is on it, this item starts when that worker stops. Use it instead of asking again.\n\
+         - `depend --on <id>` / `undepend --on <id>` — add or remove a dependency edge in the neighbourhood. `undepend` only when the prerequisite is terminal, archived, or a hidden revision with no live or pending work and a green parent PR.\n\
          - `redispatch [--brief-addendum '<text>']` — explicit start. Clears `churn_guard`, `deliberate_park` (and its attention), and non-operator-No `worker_failed`. Refused with a live execution, `awaiting_operator_answer`, `question_dismissed`, or operator-No `worker_failed`.\n\
          - `clear-signal --reason <r>` — clear a `blocked_reason` whose probe is already clear (for example `merge_conflict` while GitHub reports MERGEABLE). Refused when the probe disagrees.\n\
          - `archive-revision <id> --reason …` — archive a hidden revision of this chain with no live or pending execution when it has delivered (in review or its latest implementation completed), or its parent PR is green. Never the item itself.\n\
@@ -46,7 +46,7 @@ pub fn render_question_criteria() -> &'static str {
      \n\
      Human escalations are rare and reserved for a progression agent that is truly blocked. You may ask (`done --outcome blocked --question`) only when one of these holds:\n\
      \n\
-     1. The action the item needs is on the human-only list above (park, archive the item itself, change priority, merge, reap a worker, answer an open question).\n\
+     1. The action the item needs is on the human-only list above (park, archive the item itself, change priority, merge, reap a worker).\n\
      2. Every direct verb that applies to the item's stuck kind has been tried or is refused (fingerprint, redispatch bound, budget), which the progression-history section shows.\n\
      3. A worker's declared blocker, or the item's own brief and design doc, names a decision only the owner can make, and you cannot resolve it from the recorded state, the docs, or the PR.\n\
      4. The evidence contradicts itself in a way that changes product behaviour (two dependents want incompatible things; a precursor's purpose no longer matches the item), so any direct action would be a guess.\n\
@@ -61,7 +61,7 @@ pub fn render_question_criteria() -> &'static str {
      - `--on-answer '<answer>=merge <id>'` records the owner's request to merge an in-review item's pull request.\n\
      - Multiple-choice options with `--dispositions park` or `--dispositions archive` need no `--on-answer` binding: the engine carries them out.\n\
      \n\
-     Use `yes` or `no` for a yes-no question and the option label, verbatim, for a multiple-choice one; repeat `--on-answer` to bind more than one answer. A question under criterion 1 or 2 asks for an action, so at least one of its answers must be one the engine carries out (a bound change, a `park`/`archive` disposition, or a create-prerequisite or link-prerequisite question). Without one it is refused: no answer could change anything, and the next run would be refused exactly as you were. An answer cannot be bound to another item's open question, so do not ask the owner to answer one; ask your own question about the decision it needs, which stays an actionable question. Criteria 3 and 4 are decisions: the answer reaches the next run, which acts on it with the verbs above.\n\
+     Use `yes` or `no` for a yes-no question and the option label, verbatim, for a multiple-choice one; repeat `--on-answer` to bind more than one answer. A question under criterion 1 or 2 asks for an action, so at least one of its answers must be one the engine carries out (a bound change, a `park`/`archive` disposition, or a create-prerequisite or link-prerequisite question). Without one it is refused: no answer could change anything, and the next run would be refused exactly as you were. An answer cannot be bound to another item's open question, so do not ask the owner to answer one; ask your own question about the decision it needs under criterion 3. Criteria 3 and 4 are decisions: the answer reaches the next run, which acts on it with the verbs above.\n\
      \n\
      Do not ask to confirm an action you may take directly. Do not ask \"should I keep trying\" (the engine files that question after two attempts). Do not restate a worker's free-text blocker as a question without first classifying it. `no-changes-needed` is refused for a declared-blocker item: either redispatch with the evidence the blocker is stale, or ask a specific question.\n"
 }
@@ -114,6 +114,8 @@ mod tests {
         ] {
             assert!(criteria.contains(taught), "the criteria must teach: {taught}");
         }
+        assert!(!criteria.contains("answer an open question"));
+        assert!(criteria.contains("decision it needs under criterion 3"));
         let done = render_verb_catalogue(&budget());
         let line = done
             .lines()

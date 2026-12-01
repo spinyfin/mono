@@ -406,14 +406,10 @@ mod tests {
         OperatorAnswer::MultipleChoice { value: value.into() }
     }
 
-    fn short_id(n: u32) -> String {
-        format!("T{n}")
-    }
-
     #[test]
     fn a_change_is_parsed_from_its_command_line_spelling_and_back() {
-        let revision = short_id(12);
-        let dependent = short_id(13);
+        let revision = String::from("task-rev");
+        let dependent = String::from("task-dependent");
         let archive = format!("archive-revision {revision}");
         let undepend = format!("undepend {dependent} {revision}");
         for spec in [
@@ -441,7 +437,7 @@ mod tests {
             "",
             "archive-revision",
             &format!("delete {revision}"),
-            &format!("start {} {}", short_id(1), short_id(2)),
+            "start task-one task-two",
             &format!("undepend {dependent}"),
             "set-priority task_abc",
             "stop-worker",
@@ -460,7 +456,7 @@ mod tests {
 
     #[test]
     fn a_bound_action_splits_at_the_last_equals_and_matches_its_answer() {
-        let revision = short_id(12);
+        let revision = String::from("task-rev");
         let bound = AnswerAction::parse(&format!("yes=archive-revision {revision}")).unwrap();
         assert_eq!(bound.answer, "yes");
         assert!(bound.applies_to(&yes()));
@@ -480,7 +476,9 @@ mod tests {
     fn bound_actions_must_name_an_answer_the_question_offers() {
         let archive = |answer: &str| AnswerAction {
             answer: answer.into(),
-            action: OwnerAction::ArchiveRevision { revision: short_id(12) },
+            action: OwnerAction::ArchiveRevision {
+                revision: String::from("task-rev"),
+            },
         };
         assert!(validate_answer_actions(&OperatorAnswerType::YesNo, &[archive("Yes"), archive("no")]).is_ok());
         assert!(validate_answer_actions(&OperatorAnswerType::YesNo, &[archive("maybe")]).is_err());
@@ -506,7 +504,7 @@ mod tests {
 
     #[test]
     fn stored_actions_are_read_from_beside_the_typed_payload() {
-        let revision = short_id(12);
+        let revision = String::from("task-rev");
         let stored = format!(
             r#"{{"outcome":"blocked","summary":"s","answer_actions":[
             {{"answer":"yes","action":{{"kind":"archive_revision","revision":"{revision}"}}}},
