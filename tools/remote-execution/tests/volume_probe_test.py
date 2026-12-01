@@ -401,6 +401,8 @@ class VolumeTests(unittest.TestCase):
         probe = Probe("fake volume", timeout=0.1, command=["/bin/sleep", "120"])
         with mock.patch("volume_probe.os.killpg", side_effect=PermissionError):
             sweep([probe])
+        # The probe runs in its own session, so nothing else reaps it.
+        self.addCleanup(lambda: (probe.child.kill(), probe.child.wait()))
         self.assertEqual(probe.kind, "timeout")
         self.assertFalse(probe.up)
 
