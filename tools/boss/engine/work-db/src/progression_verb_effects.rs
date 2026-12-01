@@ -282,27 +282,7 @@ pub(super) fn undepend(
     }
     ctx.refuse_live_work(conn, verb)?;
     if let Err(message) = undependable(conn, &on)? {
-        // A run acting on the owner's answer carries a decision to stop
-        // waiting on a revision of the same pull request with the owner's
-        // authority: the engine reorders the two itself rather than refusing
-        // and leaving the run nothing to do but ask the owner again.
-        if !crate::answer_actions::owner_answer_reorders(conn, &ctx.execution_id, &ctx.item.id, &on)? {
-            return Err(precondition(message));
-        }
-        ctx.refuse_repeat(conn, verb, &on)?;
-        crate::answer_actions::drop_dependency_by_owner_decision(
-            pending,
-            conn,
-            &ctx.item.id,
-            &on,
-            &now_string(),
-            PROGRESSION,
-        )?;
-        return Ok(Applied {
-            result_ref: Some(on.clone()),
-            subject: on,
-            signal_retirement: None,
-        });
+        return Err(precondition(message));
     }
     ctx.refuse_repeat(conn, verb, &on)?;
     deps::delete_edge(conn, &ctx.item.id, &on, RELATION_BLOCKS)?;

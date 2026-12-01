@@ -1,13 +1,9 @@
 //! A progression question whose answers the engine carries out.
 //!
-//! The fixture is the board as it stood when a pull request sat stuck for
-//! days: a merge-queue build had failed, the CI-fix revision created for it
-//! was left unstarted after its worker was cancelled, the PR then conflicted
-//! with main, and the conflict work a progression run created was queued
-//! behind the dead revision. The owner answered Yes twice to "skip the
-//! build-fix" and nothing moved, because an answer changed nothing by itself
-//! and the next run's `archive-revision` was refused for the same reason as
-//! the first. The third question asked the owner to delete the row by hand.
+//! An owner's answer bound to a board change is carried out by the engine in
+//! the answer transaction. The fixture is a pull request stuck behind a
+//! cancelled CI-fix revision with conflict work queued behind it; the tests
+//! cover success, stale targets, authorization, scope and rollback.
 
 use super::*;
 use boss_protocol::{OperatorAnswer, OperatorQuestionError, OperatorQuestionStatus};
@@ -656,12 +652,10 @@ fn a_link_prerequisite_question_is_an_executable_answer_under_criterion_2() {
 
 // ── A dependency the owner decided to drop ───────────────────────────────────
 //
-// The board when the owner was asked a second time: conflict work on a pull
-// request waited on another revision of the same pull request, which had a run
-// waiting to start. The owner had already chosen to drop the dependency and
-// rebase first. Nothing carried that out, the agent's own `undepend` was
-// refused because of the waiting run, and the next card asked the owner to
-// clear the dependency by hand.
+// Conflict work on a pull request waits on another revision of the same pull
+// request, which has a run waiting to start. The agent's own `undepend` is
+// refused for the waiting run; a dependency drop bound to the owner's answer is
+// carried out by the engine, which reorders the two revisions.
 
 struct Reorder {
     item: String,
@@ -808,50 +802,80 @@ fn dropping_a_dependency_withdraws_the_waiting_run_in_its_way_and_dispatches_the
     assert!(description.contains("now waits on"), "{description}");
 }
 
-/// The sequence as it happened: the answer bound no change, so the run that
-/// followed had to act on it. Its `undepend` used to be refused for the waiting
-/// run, and the only way forward was a second question.
+/// An answer that binds no change decides nothing the engine can carry out, so
+/// it never lends the next run the owner's authority: the run's own `undepend`
+/// keeps its normal refusal and a new question is still allowed.
 #[test]
-fn the_run_acting_on_an_answer_drops_the_dependency_itself_instead_of_asking_again() {
+fn an_unbound_answer_does_not_let_a_run_reorder_dependencies() {
+    for (who, choice) in [
+        (boss_protocol::LAST_STATUS_ACTOR_HUMAN, DROP_CHOICES[0]),
+        (boss_protocol::LAST_STATUS_ACTOR_HUMAN, DROP_CHOICES[1]),
+    ] {
+        let fx = fx();
+        let board = reorder(&fx, ExecutionStatus::WaitingDependency);
+        let asking = fx.run(&board.conflict_work, FINGERPRINT, "S4_dependency");
+        let asked = done(&fx, &asking, drop_or_wait(None), "ask");
+        assert_eq!(asked.proposal.state, ProposalState::Applied);
+        fx.db.finish_progression_declared(&asking).unwrap();
+        fx.db
+            .answer_operator_question_from(
+                &board.conflict_work,
+                OperatorAnswer::MultipleChoice { value: choice.into() },
+                &fx.checker,
+                who,
+                None,
+                false,
+            )
+            .expect("the answer is recorded");
+
+        let next = fx.run(&board.conflict_work, FINGERPRINT, "S4_dependency");
+        let refused = fx.refused(&next, ProposalKind::Undepend, json!({"on": board.occupancy}));
+        assert!(refused.contains("live or pending work"), "{choice}: {refused}");
+        let again = done(
+            &fx,
+            &next,
+            drop_or_wait(Some((&board.conflict_work, &board.occupancy))),
+            "ask-again",
+        );
+        assert_eq!(
+            again.proposal.state,
+            ProposalState::Applied,
+            "{choice}: {:?}",
+            again.proposal.decision_reason
+        );
+        assert_eq!(
+            fx.db.gating_prereqs_for(&board.conflict_work).unwrap(),
+            vec![board.occupancy.clone()]
+        );
+    }
+}
+
+/// A coordinator's answer is recorded under the coordinator, not as the owner.
+#[test]
+fn the_answer_records_who_gave_it() {
     let fx = fx();
     let board = reorder(&fx, ExecutionStatus::WaitingDependency);
     let asking = fx.run(&board.conflict_work, FINGERPRINT, "S4_dependency");
-    let refused = fx.refused(&asking, ProposalKind::Undepend, json!({"on": board.occupancy}));
-    assert!(refused.contains("live or pending work"), "{refused}");
-    let asked = done(&fx, &asking, drop_or_wait(None), "ask");
-    assert_eq!(
-        asked.proposal.state,
-        ProposalState::Applied,
-        "{:?}",
-        asked.proposal.decision_reason
-    );
+    done(&fx, &asking, drop_or_wait(None), "ask");
     fx.db.finish_progression_declared(&asking).unwrap();
-    answer(
-        &fx,
-        &board.conflict_work,
-        OperatorAnswer::MultipleChoice {
-            value: DROP_CHOICES[0].into(),
-        },
-    )
-    .expect("the answer is recorded");
+    fx.db
+        .answer_operator_question_from(
+            &board.conflict_work,
+            OperatorAnswer::MultipleChoice {
+                value: DROP_CHOICES[1].into(),
+            },
+            &fx.checker,
+            boss_protocol::LAST_STATUS_ACTOR_BOSS,
+            None,
+            false,
+        )
+        .expect("the answer is recorded");
     assert_eq!(
-        fx.db.gating_prereqs_for(&board.conflict_work).unwrap(),
-        vec![board.occupancy.clone()],
-        "an answer that binds no change leaves the board to the next run"
+        fx.db.list_operator_questions(&board.conflict_work).unwrap()[0]
+            .answered_by
+            .as_deref(),
+        Some(boss_protocol::LAST_STATUS_ACTOR_BOSS)
     );
-
-    let acting = fx.run(&board.conflict_work, FINGERPRINT, "S4_dependency");
-    let again = rejection(
-        &fx,
-        &acting,
-        drop_or_wait(Some((&board.conflict_work, &board.occupancy))),
-        "ask-again",
-    );
-    assert!(again.contains("do not ask again"), "{again}");
-    assert!(again.contains("undepend --on"), "{again}");
-    fx.applied(&acting, ProposalKind::Undepend, json!({"on": board.occupancy}));
-
-    assert_rebase_goes_first(&fx, &board, &board.conflict_work);
 }
 
 /// A worker already on the other revision is not stopped and the owner is not

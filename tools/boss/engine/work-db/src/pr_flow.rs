@@ -2749,8 +2749,8 @@ impl WorkDb {
             .context("answer timestamp is outside the supported range")?;
         let changed = tx.execute(
             "UPDATE operator_questions SET status = 'answered', answer_json = ?2,
-             answered_by = 'human', answered_at = ?3 WHERE id = ?1 AND status = 'open'",
-            params![question.question.id, serde_json::to_string(&answer)?, now],
+             answered_by = ?4, answered_at = ?3 WHERE id = ?1 AND status = 'open'",
+            params![question.question.id, serde_json::to_string(&answer)?, now, actor],
         )?;
         anyhow::ensure!(changed == 1, "question transition lost inside its transaction");
         if let OperatorAnswer::MultipleChoice { value } = &answer {

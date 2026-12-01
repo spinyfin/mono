@@ -61,7 +61,7 @@ pub fn render_question_criteria() -> &'static str {
      - `--on-answer '<answer>=merge <id>'` records the owner's request to merge an in-review item's pull request.\n\
      - Multiple-choice options with `--dispositions park` or `--dispositions archive` need no `--on-answer` binding: the engine carries them out.\n\
      \n\
-     Use `yes` or `no` for a yes-no question and the option label, verbatim, for a multiple-choice one; repeat `--on-answer` to bind more than one answer. A question under criterion 1 or 2 asks for an action, so at least one of its answers must be one the engine carries out (a bound change, a `park`/`archive` disposition, or a create-prerequisite or link-prerequisite question). Without one it is refused: no answer could change anything, and the next run would be refused exactly as you were. Answering someone else's question is not an `--on-answer` change, so do not ask the owner to do it: end the run and say what is needed in `--summary`. Criteria 3 and 4 are decisions: the answer reaches the next run, which acts on it with the verbs above.\n\
+     Use `yes` or `no` for a yes-no question and the option label, verbatim, for a multiple-choice one; repeat `--on-answer` to bind more than one answer. A question under criterion 1 or 2 asks for an action, so at least one of its answers must be one the engine carries out (a bound change, a `park`/`archive` disposition, or a create-prerequisite or link-prerequisite question). Without one it is refused: no answer could change anything, and the next run would be refused exactly as you were. An answer cannot be bound to another item's open question, so do not ask the owner to answer one; ask your own question about the decision it needs, which stays an actionable question. Criteria 3 and 4 are decisions: the answer reaches the next run, which acts on it with the verbs above.\n\
      \n\
      Do not ask to confirm an action you may take directly. Do not ask \"should I keep trying\" (the engine files that question after two attempts). Do not restate a worker's free-text blocker as a question without first classifying it. `no-changes-needed` is refused for a declared-blocker item: either redispatch with the evidence the blocker is stale, or ask a specific question.\n"
 }
@@ -110,7 +110,7 @@ mod tests {
             "--on-answer '<answer>=set-priority <id> <low|medium|high|critical>'",
             "--on-answer '<answer>=stop-worker <id>'",
             "--on-answer '<answer>=merge <id>'",
-            "Answering someone else's question is not an `--on-answer` change",
+            "An answer cannot be bound to another item's open question",
         ] {
             assert!(criteria.contains(taught), "the criteria must teach: {taught}");
         }

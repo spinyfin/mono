@@ -240,6 +240,7 @@ mod force_launched_resume;
 mod multiple_choice;
 mod pr_created_seam;
 mod prerequisites;
+mod stop_worker_answer;
 
 #[tokio::test]
 async fn question_answer_reports_a_minted_execution_only_for_the_first_answer() {

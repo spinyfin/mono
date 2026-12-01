@@ -81,7 +81,7 @@ The same two functions (`owner_handoff_wording`, `owner_voiced_label` in `boss_p
 ### What a bound change does not do
 
 - **`merge` records the request; it does not perform the merge.** A standing merge request is the durable owner approval described in [merge-intent](merge-intent.md). Today no code path turns a standing request into a merge attempt (see "Not yet automatic" there), so the answer takes effect as a recorded approval, not as a merged pull request.
-- **Answering a different open question is not a bound change.** A question belongs to one item and one run; answering another item's question needs that question's own identity and authority, and the answer transaction records one question. A run that needs the owner's decision on another question asks its own question and lets the owner answer the other one where it was asked.
+- **Binding an answer to another open question is not supported.** A question belongs to one item and one run, and the answer transaction records one question; answering another item's question would need that question's identity, a check that it is still open, and the owner's authority, none of which a bound change carries. A run that needs the owner's decision on another question asks its own question about that decision.
 - **Stop is refused for no live worker.** `stop-worker` on an item with no worker is refused when the question is asked (it would change nothing), and an answer whose worker has finished in the meantime records that nothing was left to stop.
 
 ### What happens when the board moved since the question was asked

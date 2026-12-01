@@ -44,9 +44,8 @@ const HOW_TO_ASK: &str = "The owner decides and the engine acts: word each answe
      `archive-revision <id>`, `start <id>`, `undepend <dependent-id> <prerequisite-id>`, \
      `set-priority <id> <low|medium|high|critical>`, `stop-worker <id>` or `merge <id>`. Multiple-choice options \
      with `park` or `archive` disposition are also carried out by the engine. A create-prerequisite or \
-     link-prerequisite question is carried out without a binding. Answering a different open question on the \
-     owner's behalf is not a bound change: ask the owner the decision, and let the answer to that other question \
-     stay with the item it was asked about.";
+     link-prerequisite question is carried out without a binding. A different open question cannot be answered by \
+     a bound change: ask your own question about the decision it needs.";
 
 /// A bound change resolved against the board: what making it would do.
 enum Plan {
@@ -121,32 +120,6 @@ fn open_revision_of_same_pr(conn: &Connection, dependent: &str, prerequisite: &s
         return Ok(None);
     };
     Ok((chain_root(conn, prerequisite)? == chain_root(conn, dependent)?).then_some(task))
-}
-
-/// Whether progression run `run` exists to act on an owner's answer: an earlier
-/// progression run asked a question about `item`, it was answered, and no
-/// other progression run has started on the item since.
-fn acting_on_owner_answer(conn: &Connection, item: &str, run: &str) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM operator_questions q
-             JOIN work_executions asked ON asked.id = q.execution_id AND asked.kind = 'progression'
-             WHERE q.work_item_id = ?1 AND q.status = 'answered'
-               AND NOT EXISTS(SELECT 1 FROM work_executions later
-                   WHERE later.work_item_id = ?1 AND later.kind = 'progression' AND later.id <> ?2
-                     AND CAST(later.created_at AS INTEGER) > CAST(q.answered_at AS INTEGER)))",
-        params![item, run],
-        |row| row.get(0),
-    )?)
-}
-
-/// Whether progression run `run` may drop `dependent`'s dependency on
-/// `prerequisite` although the prerequisite still has work of its own: the
-/// run is acting on an owner's answer, and the prerequisite is a revision of
-/// the same pull request, so [`drop_dependency_by_owner_decision`] reorders
-/// the two instead of dropping work. The owner is not asked a second time.
-pub(crate) fn owner_answer_reorders(conn: &Connection, run: &str, dependent: &str, prerequisite: &str) -> Result<bool> {
-    Ok(acting_on_owner_answer(conn, dependent, run)?
-        && open_revision_of_same_pr(conn, dependent, prerequisite)?.is_some())
 }
 
 /// Remove `dependent`'s dependency on `prerequisite` because the owner decided
@@ -488,25 +461,6 @@ pub(crate) fn refuse_question_shape(
                     "`{spelling}` is bound to `{}`, but {target} is outside the neighbourhood this run was spawned \
                      for (the item, its revisions, and its direct prerequisites and dependents)",
                     bound.answer
-                )));
-            }
-        }
-        if let OwnerAction::Undepend {
-            dependent,
-            prerequisite,
-        } = &bound.action
-        {
-            let (dependent, prerequisite) = (resolve_target(conn, dependent)?, resolve_target(conn, prerequisite)?);
-            if dependent == item.id
-                && deps::query_edge(conn, &dependent, &prerequisite, RELATION_BLOCKS)?.is_some()
-                && owner_answer_reorders(conn, &execution.id, &dependent, &prerequisite)?
-            {
-                return Ok(Some(format!(
-                    "the owner has already answered a question about this item, so do not ask again whether to \
-                     drop its dependency on {prerequisite}. If that is what the answer decided, carry it out now \
-                     with `boss propose undepend --on {prerequisite}`: in this run it is not refused for work \
-                     queued on {prerequisite}, whose waiting runs the engine takes out of the queue and puts \
-                     behind this item. If a worker is on {prerequisite}, this item starts when that worker stops"
                 )));
             }
         }
