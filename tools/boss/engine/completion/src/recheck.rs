@@ -597,29 +597,12 @@ impl WorkerCompletionHandler {
         let merged = matches!(pr_status, PrStatus::Merged { .. });
         // A new bind of an open PR on a non-default base parks for a retarget.
         // A new bind of a PR already merged into a non-default base cannot be
-        // retargeted: file a `pr_merged_unsupported_base` attention, leave the
-        // work unbound, and fail a still-live execution. Closed-unmerged PRs
-        // never reach this arm. An already-recorded row for this PR skips the
-        // base probe for a non-live execution so a late-recovery pass does
-        // not re-log or re-upsert. A live execution still runs the failure
-        // write (without re-probing).
+        // retargeted: file a `pr_merged_unsupported_base` attention and leave
+        // the work unbound. Closed-unmerged PRs never reach this arm. Late
+        // recovery candidates are always terminal executions, so there is no
+        // live execution to fail here; an already-recorded row for this PR
+        // skips the base probe so a repeat pass does not re-log or re-file.
         if merged && self.already_recorded_merged_unsupported_base(&candidate.work_item_id, &pr_url) {
-            let execution = match self.work_db.get_execution(&candidate.execution_id) {
-                Ok(execution) => execution,
-                Err(err) => {
-                    tracing::error!(
-                        execution_id = %candidate.execution_id,
-                        ?err,
-                        "pr-recheck-late: execution lookup failed while skipping a recorded merged-base refusal"
-                    );
-                    return StopOutcome::DbError;
-                }
-            };
-            if execution.status.is_live() {
-                return self
-                    .refuse_merged_unsupported_base(&execution, &pr_url, "already recorded", "pr_recheck_late")
-                    .await;
-            }
             tracing::info!(
                 execution_id = %candidate.execution_id,
                 work_item_id = %candidate.work_item_id,
@@ -674,12 +657,17 @@ impl WorkerCompletionHandler {
                 );
                 let body = format!("{pr_url}: {reason}");
                 // Avoid re-raising and republishing an unchanged refusal each sweep.
+                // The abandoned-branch sweep owns the same condition once it files
+                // `abandoned_branch_no_pr` for this PR; do not raise a second card.
                 let already_raised = self
                     .work_db
                     .list_attention_items_for_work_item(&candidate.work_item_id)
                     .map(|items| {
                         items.iter().any(|item| {
-                            item.kind == PR_BASE_REFUSED && item.status == "open" && item.body_markdown == body
+                            item.status == "open"
+                                && ((item.kind == PR_BASE_REFUSED && item.body_markdown == body)
+                                    || (item.kind == boss_engine_storage_values::attention_kinds::ATTENTION_KIND_ABANDONED_BRANCH_NO_PR
+                                        && item.body_markdown.contains(&format!("{pr_url}:"))))
                         })
                     })
                     .unwrap_or(false);

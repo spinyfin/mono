@@ -413,10 +413,7 @@ async fn repair_candidate(
         }
         Ok(crate::work::PrBaseVerdict::NotChecked) => {}
         Ok(crate::work::PrBaseVerdict::Refused(reason)) => {
-            if let Err(err) = work_db.resolve_external_tracker_attention(
-                &candidate.task_id,
-                boss_engine_storage_values::attention_kinds::PR_BASE_REFUSED,
-            ) {
+            if let Err(err) = work_db.resolve_legacy_pr_base_refused_attention(&candidate.task_id) {
                 tracing::warn!(?err, "could not clear recovered PR base refusal");
             }
             outcome.base_refused += 1;
@@ -428,8 +425,14 @@ async fn repair_candidate(
                 "pr-binding-repair sweep: PR on the execution's branch targets a non-default base; clearing the foreign binding",
             );
             if merged {
-                if let Err(err) =
-                    work_db.file_merged_unsupported_base_attention(&candidate.task_id, &own_pr_url, &reason)
+                // File the attention only once the foreign binding is cleared:
+                // while the old binding is still present the reconciler would
+                // resolve the row on its own, without any human action.
+                let parked_before = outcome.unresolved;
+                let parked = park_unresolved(work_db, candidate, "", None, outcome);
+                if outcome.unresolved > parked_before
+                    && let Err(err) =
+                        work_db.file_merged_unsupported_base_attention(&candidate.task_id, &own_pr_url, &reason)
                 {
                     tracing::warn!(
                         task_id = %candidate.task_id,
@@ -437,7 +440,7 @@ async fn repair_candidate(
                         "pr-binding-repair sweep: failed to file merged-unsupported-base attention",
                     );
                 }
-                return park_unresolved(work_db, candidate, "", None, outcome);
+                return parked;
             }
             let detail = format!(
                 "This row was bound to {bound}, a PR its own execution (`{exec}`) did not open. The PR on its \

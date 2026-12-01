@@ -24,6 +24,7 @@ pub mod code {
     pub const FAILED_NUDGE_BREAKER: &str = "failed:nudge_breaker";
     pub const FAILED_NUDGE_DELIVERY_FAILED: &str = "failed:nudge_delivery_failed";
     pub const FAILED_FOREIGN_PR_BINDING: &str = "failed:foreign_pr_binding";
+    pub const FAILED_MERGED_UNSUPPORTED_BASE: &str = "failed:merged_unsupported_base";
     pub const FAILED_BLOCKING_DIALOG: &str = "failed:blocking_dialog";
     pub const FAILED_PROGRESSION_TIMEOUT: &str = "failed:progression_timeout";
     pub const FAILED_NO_DISPOSITION: &str = "failed:no_disposition";
@@ -172,6 +173,12 @@ fn classify_failed(
             || (text.contains("Check which work item really owns") && text.contains("boss task update --pr-url"))
         {
             return EndReason::new(code::FAILED_FOREIGN_PR_BINDING, "Failed: foreign PR binding");
+        }
+        if text.contains("has merged into a branch other than the repository default") {
+            return EndReason::new(
+                code::FAILED_MERGED_UNSUPPORTED_BASE,
+                "Failed: merged into unsupported base",
+            );
         }
         if text.contains("BlockingDialogOnScreen") || text.contains("blocking dialog") {
             return EndReason::new(code::FAILED_BLOCKING_DIALOG, "Failed: blocking dialog");
@@ -534,6 +541,21 @@ mod tests {
             false,
         );
         assert_eq!(r.value, code::FAILED_FOREIGN_PR_BINDING);
+    }
+
+    #[test]
+    fn failed_merged_unsupported_base() {
+        let r = end_reason(
+            "failed",
+            Some("delivered"),
+            Some(
+                "https://github.com/org/repo/pull/1: PR targets `feature/parent`. The PR has merged into a branch other than the repository default, so it cannot be retargeted and is not a deliverable.",
+            ),
+            None,
+            true,
+            false,
+        );
+        assert_eq!(r.value, code::FAILED_MERGED_UNSUPPORTED_BASE);
     }
 
     #[test]

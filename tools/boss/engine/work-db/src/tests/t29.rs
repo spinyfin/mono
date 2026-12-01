@@ -207,6 +207,84 @@ fn merged_unsupported_base_attention_does_not_refile_a_resolved_row() {
     assert_eq!(open, 0, "a human-resolved row must not be re-created");
 }
 
+/// Rows are stored per PR URL: a second merged PR gets its own row naming it,
+/// and filing either PR again is a no-op.
+#[test]
+fn merged_unsupported_base_attention_files_one_row_per_pr() {
+    let (db, _product, chore) = chore_fixture("merged-base-per-pr");
+    let a = "https://github.com/foo/bar/pull/8";
+    let b = "https://github.com/foo/bar/pull/9";
+    for pr in [a, b, b, a] {
+        db.file_merged_unsupported_base_attention(&chore, pr, "feature/parent")
+            .unwrap();
+    }
+    let rows: Vec<_> = db
+        .list_attention_items_for_work_item(&chore)
+        .unwrap()
+        .into_iter()
+        .filter(|item| {
+            item.kind == boss_engine_storage_values::attention_kinds::PR_MERGED_UNSUPPORTED_BASE
+                && item.status == "open"
+        })
+        .collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().any(|r| r.body_markdown.starts_with(&format!("{a}:"))));
+    assert!(rows.iter().any(|r| r.body_markdown.starts_with(&format!("{b}:"))));
+}
+
+/// The legacy resolver clears only the `Cannot bind ...` rows the sweeps filed
+/// themselves; late recovery's row and execution-scoped rows survive.
+#[test]
+fn resolve_legacy_pr_base_refused_only_clears_cannot_bind_rows() {
+    use boss_engine_storage_values::attention_kinds::PR_BASE_REFUSED;
+    let (db, _product, chore) = chore_fixture("legacy-base-refused");
+    db.upsert_work_item_attention(&chore, PR_BASE_REFUSED, "t", "https://x/pull/1: PR targets `feature`")
+        .unwrap();
+    assert_eq!(db.resolve_legacy_pr_base_refused_attention(&chore).unwrap(), 0);
+    assert!(open_item_of_kind(&db, &chore, PR_BASE_REFUSED).is_some());
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_attention_items SET body_markdown = 'Cannot bind https://x/pull/1: stale' WHERE work_item_id = ?1",
+            [&chore],
+        )
+        .unwrap();
+    assert_eq!(db.resolve_legacy_pr_base_refused_attention(&chore).unwrap(), 1);
+    assert!(open_item_of_kind(&db, &chore, PR_BASE_REFUSED).is_none());
+}
+
+/// Upgrade test: legacy unclearable rows are resolved, others are untouched.
+#[test]
+fn unclearable_pr_base_attention_migration_resolves_legacy_rows() {
+    use boss_engine_storage_values::attention_kinds::{ATTENTION_KIND_PR_BINDING_REPAIR, PR_BASE_REFUSED};
+    let (_dir, path) = disk_db_path("legacy-migration");
+    let db = WorkDb::open(path.clone()).unwrap();
+    let product = create_test_product_named(&db, "legacy-migration").id;
+    let chore = create_test_chore(&db, product.clone(), "Do the thing").id;
+    let sibling = create_test_chore(&db, product, "Sibling").id;
+    db.upsert_work_item_attention(&chore, PR_BASE_REFUSED, "t", "Cannot bind https://x/pull/1: stale")
+        .unwrap();
+    db.upsert_work_item_attention(&chore, ATTENTION_KIND_PR_BINDING_REPAIR, "t", "legacy")
+        .unwrap();
+    db.upsert_work_item_attention(&sibling, PR_BASE_REFUSED, "t", "https://x/pull/2: PR targets `feature`")
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "DELETE FROM schema_migrations WHERE id = '20261201_0200_resolve_unclearable_pr_base_attention'",
+            [],
+        )
+        .unwrap();
+    drop(db);
+    let db = WorkDb::open(path).unwrap();
+    assert!(open_item_of_kind(&db, &chore, PR_BASE_REFUSED).is_none());
+    assert!(open_item_of_kind(&db, &chore, ATTENTION_KIND_PR_BINDING_REPAIR).is_none());
+    assert!(
+        open_item_of_kind(&db, &sibling, PR_BASE_REFUSED).is_some(),
+        "a late-recovery row must survive the migration"
+    );
+}
+
 // ── resolve_worker_signal_attentions_for_execution ─────────────────────────
 
 /// A probe acks both worker-signal markers at once and reports how many it

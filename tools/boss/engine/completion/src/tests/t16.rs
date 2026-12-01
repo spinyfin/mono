@@ -1452,13 +1452,20 @@ async fn existing_merged_refusal_row_still_fails_a_live_execution() {
     }
 }
 
-/// Late recovery skips its GitHub probe for a recorded refusal on a
-/// non-live execution, and still fails a live one without re-probing.
+/// Late recovery candidates are always terminal executions: a recorded
+/// refusal for the PR skips the GitHub probe and leaves the execution as it was.
 #[tokio::test]
-async fn late_recovery_recorded_refusal_fails_a_live_execution_without_reprobe() {
+async fn late_recovery_recorded_refusal_skips_the_reprobe() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _, work_item_id, execution_id) = followup_fixture(workspace.path());
     db.file_merged_unsupported_base_attention(&work_item_id, OWN_PR, "feature/parent")
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'abandoned' WHERE id = ?1",
+            rusqlite::params![execution_id],
+        )
         .unwrap();
     let checker = Arc::new(CountingRefusedMergedChecker(std::sync::atomic::AtomicUsize::new(0)));
     let handler = TestHarness::new(
@@ -1479,7 +1486,10 @@ async fn late_recovery_recorded_refusal_fails_a_live_execution_without_reprobe()
         StopOutcome::MergedUnsupportedBaseRefused { .. }
     ));
     assert_eq!(checker.0.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert_eq!(db.get_execution(&execution_id).unwrap().status, ExecutionStatus::Failed);
+    assert_eq!(
+        db.get_execution(&execution_id).unwrap().status,
+        ExecutionStatus::Abandoned
+    );
 }
 
 struct CountingBaseChecker(std::sync::atomic::AtomicUsize);
@@ -1617,6 +1627,66 @@ async fn revision_implementation_skips_the_base_guard() {
     assert_eq!(execution.kind, ExecutionKind::RevisionImplementation);
     assert!(handler.guard_pr_base(&execution, OWN_PR).await.is_none());
     assert!(db.list_attention_items(&execution_id).unwrap().is_empty());
+}
+
+/// The exemptions for an already-bound PR and for a revision must hold on the
+/// merged path too: a merged PR on a non-default base is a normal stacked
+/// delivery there, not a refusal.
+async fn assert_merged_exemption_holds(db: &Arc<WorkDb>, work_item_id: &str, execution_id: &str) {
+    use crate::work::{FakePrStateChecker, PrBaseVerdict, PrOpenState};
+    let handler = TestHarness::new(
+        db.clone(),
+        StubPrDetector::ok_status(PrStatus::Merged { url: OWN_PR.into() }),
+    )
+    .handler
+    .with_pr_state_checker(Arc::new(
+        FakePrStateChecker::always(PrOpenState::Merged).with_base(PrBaseVerdict::Refused("feature base".into())),
+    ));
+    let execution = db.get_execution(execution_id).unwrap();
+    assert!(handler.guard_merged_pr_base(&execution, OWN_PR).await.is_none());
+    let transition = handler
+        .finalize_pr_transition(execution_id, OWN_PR.into(), WorkerPrCompletionTarget::Done, "test")
+        .await;
+    assert!(
+        !matches!(transition, StopOutcome::MergedUnsupportedBaseRefused { .. }),
+        "{transition:?}"
+    );
+    let delivery = handler
+        .finalize_declared_delivery(&db.get_execution(execution_id).unwrap())
+        .await;
+    assert!(
+        !matches!(delivery, StopOutcome::MergedUnsupportedBaseRefused { .. }),
+        "{delivery:?}"
+    );
+    assert_ne!(db.get_execution(execution_id).unwrap().status, ExecutionStatus::Failed);
+    assert!(
+        db.list_attention_items_for_work_item(work_item_id)
+            .unwrap()
+            .iter()
+            .all(|item| item.kind != boss_engine_storage_values::attention_kinds::PR_MERGED_UNSUPPORTED_BASE)
+    );
+}
+
+#[tokio::test]
+async fn already_bound_pr_skips_the_merged_base_guard() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, chore_id, execution_id) = followup_fixture(workspace.path());
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = ?2 WHERE id = ?1",
+            rusqlite::params![chore_id, OWN_PR],
+        )
+        .unwrap();
+    assert_merged_exemption_holds(&db, &chore_id, &execution_id).await;
+}
+
+#[tokio::test]
+async fn revision_implementation_skips_the_merged_base_guard() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _product_id, revision_id, execution_id) =
+        revision_fixture(workspace.path(), OWN_PR, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    assert_merged_exemption_holds(&db, &revision_id, &execution_id).await;
 }
 
 /// A merged PR on a non-default base cannot be retargeted, so declared

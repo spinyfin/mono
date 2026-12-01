@@ -753,10 +753,7 @@ async fn bind_and_record(
         }
         Ok(crate::work::PrBaseVerdict::Refused(reason)) => {
             tracing::warn!(%reason, pr_url, merged, "abandoned PR base refused; leaving binding untouched");
-            if let Err(err) = work_db.resolve_external_tracker_attention(
-                &candidate.work_item_id,
-                boss_engine_storage_values::attention_kinds::PR_BASE_REFUSED,
-            ) {
+            if let Err(err) = work_db.resolve_legacy_pr_base_refused_attention(&candidate.work_item_id) {
                 tracing::warn!(?err, "could not clear recovered PR base refusal");
             }
             outcome.base_refused += 1;
@@ -1260,6 +1257,50 @@ mod tests {
             Ok(crate::work::PrBaseVerdict::Refused(
                 "PR targets `feature/parent`".to_owned(),
             ))
+        }
+    }
+
+    /// Late PR recovery owns the `{url}: {reason}` `pr_base_refused` row for an
+    /// open refused PR. The sweep must leave that row alone on every pass, so the
+    /// two paths never resolve and re-file each other's row.
+    #[tokio::test]
+    async fn sweep_leaves_late_recovery_base_refusal_row_untouched() {
+        use crate::work::{FakePrStateChecker, PrBaseVerdict, PrOpenState};
+        let (_dir, db) = open_db();
+        let (chore_id, _exec_id) = make_candidate_chore(&db, "late-owned-refusal");
+        let url = "https://github.com/foo/bar/pull/12";
+        let late_id = db
+            .upsert_work_item_attention(
+                &chore_id,
+                boss_engine_storage_values::attention_kinds::PR_BASE_REFUSED,
+                "PR must target the default branch",
+                &format!("{url}: feature base"),
+            )
+            .unwrap();
+        let creator = QueuePrAutoCreator::new(vec![]);
+        let sink = NoopDispatchEventSink;
+        let mut failures = HashMap::new();
+        for _ in 0..3 {
+            run_one_pass(
+                &db,
+                &FixedPrDetector(PrStatus::Fresh { url: url.into() }),
+                &creator,
+                Arc::new(
+                    FakePrStateChecker::always(PrOpenState::Open)
+                        .with_base(PrBaseVerdict::Refused("feature base".into())),
+                ),
+                &sink,
+                &mut failures,
+            )
+            .await;
+            let items = db.list_attention_items_for_work_item(&chore_id).unwrap();
+            let refused: Vec<_> = items
+                .iter()
+                .filter(|a| a.kind == boss_engine_storage_values::attention_kinds::PR_BASE_REFUSED)
+                .collect();
+            assert_eq!(refused.len(), 1, "no new pr_base_refused rows: {items:?}");
+            assert_eq!(refused[0].id, late_id);
+            assert_eq!(refused[0].status, "open");
         }
     }
 
