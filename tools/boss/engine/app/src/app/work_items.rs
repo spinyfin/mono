@@ -203,6 +203,28 @@ pub(super) async fn handle_operator_question(ctx: Dispatch, req: FrontendRequest
                     }
                 });
             }
+            // A bound `stop-worker` cancelled the execution in the answer's
+            // transaction; the pane and workspace lease are released here, keyed
+            // by run id (the slot registry's key) and then by execution id.
+            if !outcome.stopped_execution_ids.is_empty() {
+                let handler = server_state.completion_handler.clone();
+                let stopped: Vec<(String, Vec<String>)> = outcome
+                    .stopped_execution_ids
+                    .iter()
+                    .map(|execution_id| {
+                        let runs = work_db.active_run_ids_for_execution(execution_id).unwrap_or_default();
+                        (execution_id.clone(), runs)
+                    })
+                    .collect();
+                boss_task_scope::spawn(async move {
+                    for (execution_id, run_ids) in stopped {
+                        for run_id in run_ids {
+                            handler.force_release(&run_id).await;
+                        }
+                        handler.force_release(&execution_id).await;
+                    }
+                });
+            }
             let product_id = item.product_id().to_string();
             // A Yes on a prerequisite proposal also created (or linked) a
             // task; the board must refresh that card too.

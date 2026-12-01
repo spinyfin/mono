@@ -69,6 +69,10 @@
   question card to the card clearing, in the app and the engine, and which
   reads an answer does and does not wait for):
   [`tools/boss/docs/operator-answer-latency.md`](operator-answer-latency.md)
+- Owner answers (how an answer to a progression question is carried out by
+  the engine, which board changes an answer can carry, and what such a
+  question may not ask the owner to do):
+  [`tools/boss/docs/owner-answers.md`](owner-answers.md)
 - Dispatch focus mode (`bossctl dispatch focus`: restrict automatic
   dispatch to chosen projects/products; scope rules, precedence against the
   pause and force-launch, the `focus_mode` hold reason):

@@ -17,6 +17,11 @@ pub struct OperatorAnswerOutcome {
     /// the conflict revision it replaced), so the RPC layer can invalidate them.
     #[builder(default)]
     pub touched_work_item_ids: Vec<String>,
+    /// Executions the answer cancelled while a worker was on them. The RPC layer
+    /// releases each one's pane and workspace lease after the answer commits,
+    /// the same teardown `bossctl agents stop` runs.
+    #[builder(default)]
+    pub stopped_execution_ids: Vec<String>,
     /// The task whose ready execution the answer wants dispatched immediately,
     /// like `bossctl agents launch`: through the global dispatch pause and
     /// focus mode. Set when the answer creates work (an architectural-mismatch

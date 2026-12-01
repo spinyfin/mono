@@ -118,6 +118,16 @@ pub(crate) mod abandon_cause {
         "finish_execution_run",
         "run finished and the caller marked the execution abandoned",
     );
+    pub(crate) const OWNER_ANSWER_ARCHIVED_REVISION: AbandonCause<'static> = AbandonCause::engine(
+        "owner_answer_archived_revision",
+        "apply_bound_in_tx",
+        "the owner's answer archived the revision; its not-yet-live executions withdrawn before it was archived",
+    );
+    pub(crate) const OWNER_ANSWER_DROPPED_DEPENDENCY: AbandonCause<'static> = AbandonCause::engine(
+        "owner_answer_dropped_dependency",
+        "drop_dependency_by_owner_decision",
+        "the owner chose to stop waiting on this revision; its not-yet-live executions withdrawn and the revision queued behind the work that no longer waits on it",
+    );
 }
 
 /// The task-field changes `boss task show` reports from the ledger: the two

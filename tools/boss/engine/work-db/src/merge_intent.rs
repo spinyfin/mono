@@ -344,7 +344,7 @@ fn end_by_id(conn: &Connection, intent_id: &str, end: &MergeIntentEnd) -> Result
     )? > 0)
 }
 
-fn query_active(conn: &Connection, work_item_id: &str, pr_url: &str) -> Result<Option<MergeIntent>> {
+pub(crate) fn query_active(conn: &Connection, work_item_id: &str, pr_url: &str) -> Result<Option<MergeIntent>> {
     query_intent(
         conn,
         &format!("work_item_id = ?1 AND pr_url = ?2 AND status = '{MERGE_INTENT_ACTIVE}'"),
@@ -523,6 +523,41 @@ fn end_owed_ci_fix(conn: &Connection, work_item_id: &str, pr_url: &str, why: Mer
     end_by_id(conn, &intent.id, &why.end(head))
 }
 
+/// [`WorkDb::record_merge_intent`] inside the caller's transaction, for a
+/// change that must stand or fall with other writes (an owner's answer).
+pub(crate) fn record_merge_intent_in_tx(
+    tx: &Connection,
+    work_item_id: &str,
+    pr_url: &str,
+    approved_head_sha: Option<&str>,
+) -> Result<MergeIntent> {
+    let now = now_string();
+    tx.execute(
+        &format!(
+            "UPDATE merge_intents
+             SET status = '{MERGE_INTENT_SUPERSEDED}', reason = '{MERGE_INTENT_REASON_NEW_REQUEST}',
+                 ended_at = ?2, fix_owed_since = NULL
+             WHERE work_item_id = ?1 AND status = '{MERGE_INTENT_ACTIVE}'"
+        ),
+        params![work_item_id, now],
+    )?;
+    tx.execute(
+        "UPDATE merge_intents SET on_card = 0 WHERE work_item_id = ?1 AND on_card = 1",
+        [work_item_id],
+    )?;
+    let id = next_id("mi");
+    tx.execute(
+        &format!(
+            "INSERT INTO merge_intents (id, work_item_id, pr_url, status, approved_head_sha, created_at)
+             VALUES (?1, ?2, ?3, '{MERGE_INTENT_ACTIVE}',
+                     COALESCE(NULLIF(?4, ''), (SELECT NULLIF(pr_head_sha, '') FROM tasks WHERE id = ?2)), ?5)"
+        ),
+        params![id, work_item_id, pr_url, approved_head_sha, now],
+    )?;
+    let intent = query_intent(tx, "id = ?1", [&id])?.context("merge intent vanished after insert")?;
+    Ok(intent)
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Record that a person asked for this item's PR to be merged. A request
@@ -537,30 +572,7 @@ impl WorkDb {
     ) -> Result<MergeIntent> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let now = now_string();
-        tx.execute(
-            &format!(
-                "UPDATE merge_intents
-                 SET status = '{MERGE_INTENT_SUPERSEDED}', reason = '{MERGE_INTENT_REASON_NEW_REQUEST}',
-                     ended_at = ?2, fix_owed_since = NULL
-                 WHERE work_item_id = ?1 AND status = '{MERGE_INTENT_ACTIVE}'"
-            ),
-            params![work_item_id, now],
-        )?;
-        tx.execute(
-            "UPDATE merge_intents SET on_card = 0 WHERE work_item_id = ?1 AND on_card = 1",
-            [work_item_id],
-        )?;
-        let id = next_id("mi");
-        tx.execute(
-            &format!(
-                "INSERT INTO merge_intents (id, work_item_id, pr_url, status, approved_head_sha, created_at)
-                 VALUES (?1, ?2, ?3, '{MERGE_INTENT_ACTIVE}',
-                         COALESCE(NULLIF(?4, ''), (SELECT NULLIF(pr_head_sha, '') FROM tasks WHERE id = ?2)), ?5)"
-            ),
-            params![id, work_item_id, pr_url, approved_head_sha, now],
-        )?;
-        let intent = query_intent(&tx, "id = ?1", [&id])?.context("merge intent vanished after insert")?;
+        let intent = record_merge_intent_in_tx(&tx, work_item_id, pr_url, approved_head_sha)?;
         tx.commit()?;
         Ok(intent)
     }
