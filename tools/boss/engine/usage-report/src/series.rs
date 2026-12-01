@@ -715,6 +715,12 @@ fn bucket_facts<'a>(
     };
 
     for &facts in window_runs {
+        // Event-only coordinator slices carry no tokens; series has no
+        // context figures, so they would only create a tokenless cell that
+        // reads as unmeasured. They still fold into the rows report.
+        if !facts.contributes_token_coverage() {
+            continue;
+        }
         let bucket = bucket_start_epoch_s(facts.rec.run_created_at_epoch_s, width);
         let (group, label) = match group_by {
             Some(dimension) => {
@@ -891,7 +897,7 @@ fn build_coverage(
     let mut notes = Vec::new();
     if window_runs
         .iter()
-        .any(|facts| facts.rec.execution_kind == COORDINATOR_USAGE_KIND)
+        .any(|facts| facts.rec.execution_kind == COORDINATOR_USAGE_KIND && facts.contributes_token_coverage())
     {
         notes.push(UsageSeriesNote {
             code: note::COORDINATOR_HOUR_SLICES.to_owned(),

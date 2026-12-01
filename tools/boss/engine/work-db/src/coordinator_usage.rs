@@ -1592,6 +1592,10 @@ fn finish_context(slice: &mut CoordinatorUsageSlice, compactions_unknown: bool, 
     slice.context_unknown = false;
 }
 
+/// Token cost records for `boss cost window` / `top`. Event-only slices
+/// (a compaction or inbound turn in an hour with no model call) have every
+/// token class NULL and no `usage_unavailable` reason; they belong to usage
+/// rows for context figures, not to token measurement.
 pub(super) fn query_coordinator_cost_records(
     conn: &Connection,
     since_epoch_s: i64,
@@ -1606,6 +1610,13 @@ pub(super) fn query_coordinator_cost_records(
                 launched_model
          FROM coordinator_usage_slices
          WHERE bucket_start_epoch_s >= ?1 AND bucket_start_epoch_s < ?2
+           AND (
+             input_tokens IS NOT NULL
+             OR output_tokens IS NOT NULL
+             OR cache_creation_tokens IS NOT NULL
+             OR cache_read_tokens IS NOT NULL
+             OR usage_unavailable IS NOT NULL
+           )
          ORDER BY bucket_start_epoch_s ASC, id ASC",
     )?;
     let rows = stmt.query_map(params![since_epoch_s, until_epoch_s], map_cost_record)?;
@@ -2129,6 +2140,9 @@ mod tests {
         assert_eq!(quiet.peak_context_tokens, None);
         assert_eq!(quiet.input_tokens, None, "an event adds no tokens");
         assert_eq!(quiet.inbound_turns, Some(1));
+        let cost = db.cost_records_for_window(0, 100_000).unwrap();
+        assert_eq!(cost.len(), 1, "the tokenless event slice is not a cost record");
+        assert_eq!(cost[0].input_tokens, Some(30));
 
         // Re-reading is idempotent: the same facts never double count.
         db.upsert_coordinator_session_usage(&facts_snapshot(

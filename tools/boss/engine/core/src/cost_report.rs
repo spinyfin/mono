@@ -333,11 +333,25 @@ const NO_VALUE_LABEL: &str = "(none)";
 const NO_TASK_NAME: &str = "(no task)";
 const NO_MODEL_GAP_LABEL: &str = "(no model recorded)";
 
+/// A coordinator hour that recorded no tokens and no capture gap: the
+/// production event-only shape (a compaction or inbound turn with no model
+/// call). It is not a token-measurement unit and must not count as an
+/// unmeasured run. Cost records do not carry event counts, so the gap
+/// column is what distinguishes this from an unreadable transcript.
+fn is_event_only_coordinator_record(record: &CostRunRecord) -> bool {
+    record.execution_kind == boss_protocol::COORDINATOR_USAGE_KIND
+        && !run_tokens(record).is_measured()
+        && record.usage_unavailable.is_none()
+}
+
 /// Folds one record into `fold`. `gaps` collects the distinct unpriced model
 /// strings seen across the whole report (not just this bucket) so the caller
 /// can surface them once at the report level. Pricing is attempted only for a
 /// measured run: an unmeasured one has nothing to price and is not a gap.
 fn fold_record(fold: &mut RunFold, record: &CostRunRecord, want_usd: bool, gaps: &mut BTreeSet<String>) {
+    if is_event_only_coordinator_record(record) {
+        return;
+    }
     let tokens = run_tokens(record);
     let usd = if !tokens.is_measured() {
         UsdOutcome::NotRequested
@@ -545,6 +559,9 @@ pub fn build_window_cost_report(
     let mut by_effort_level: BTreeMap<String, RunFold> = BTreeMap::new();
 
     for record in records {
+        if is_event_only_coordinator_record(record) {
+            continue;
+        }
         fold_record(&mut overall, record, want_usd, &mut gaps);
         fold_record(
             by_driver.entry(label_or_none(record.driver.as_deref())).or_default(),
@@ -624,6 +641,9 @@ pub fn build_top_cost_report(
     let mut measured_count = 0u32;
 
     for record in records {
+        if is_event_only_coordinator_record(record) {
+            continue;
+        }
         if run_tokens(record).is_measured() {
             measured_count += 1;
             note_pricing_gap(record, record_usd(record, want_usd), &mut gaps);
@@ -1144,6 +1164,43 @@ mod tests {
         let only_unknown = build_top_cost_report(0, i64::MAX, 10, &[coord_unknown_again()], false, 0);
         assert!(only_unknown.rows.is_empty());
         assert_eq!(only_unknown.unmeasured_coordinator.len(), 1);
+    }
+
+    #[test]
+    fn event_only_coordinator_slices_do_not_count_as_unmeasured() {
+        let worker = measured(record("run_worker", "exec_worker"), 100, 50, 0, 0);
+        let mut coord_measured = measured(record("coord_run_1", "coord_sess_a"), 1_000, 200, 300, 500);
+        coord_measured.execution_kind = boss_protocol::COORDINATOR_USAGE_KIND.to_owned();
+        coord_measured.work_item_id = boss_protocol::COORDINATOR_USAGE_KIND.to_owned();
+        coord_measured.driver = Some("claude".to_owned());
+
+        let mut event_only = record("coord_event", "coord_sess_a");
+        event_only.execution_kind = boss_protocol::COORDINATOR_USAGE_KIND.to_owned();
+        event_only.work_item_id = boss_protocol::COORDINATOR_USAGE_KIND.to_owned();
+        event_only.driver = Some("claude".to_owned());
+
+        let window = build_window_cost_report(
+            0,
+            i64::MAX,
+            &[worker.clone(), coord_measured.clone(), event_only.clone()],
+            false,
+            0,
+        );
+        assert_eq!(window.overall.runs_unmeasured, 0);
+        assert_eq!(window.overall.runs_measured, 2);
+        assert_eq!(window.overall.total_tokens, 150 + 2_000);
+        let coord_bucket = window
+            .by_kind
+            .iter()
+            .find(|b| b.label == boss_protocol::COORDINATOR_USAGE_KIND)
+            .expect("coordinator kind must appear");
+        assert_eq!(coord_bucket.measurement.runs_unmeasured, 0);
+        assert_eq!(coord_bucket.measurement.total_tokens, 2_000);
+
+        let top = build_top_cost_report(0, i64::MAX, 10, &[worker, coord_measured, event_only], false, 0);
+        assert_eq!(top.excluded_unmeasured_count, 0);
+        assert!(top.unmeasured_coordinator.is_empty());
+        assert_eq!(top.rows.len(), 2);
     }
 
     fn caveat_codes(row: &CostTopRow) -> Vec<&str> {

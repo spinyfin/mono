@@ -32,6 +32,15 @@ pub(crate) fn format_epoch(epoch_s: i64, tz: &DisplayTz) -> String {
     }
 }
 
+/// Calendar date of a UTC-midnight epoch, `YYYY-MM-DD`. Coordinator day
+/// rows are keyed on midnight UTC, so the date is independent of `--utc`.
+pub(crate) fn format_utc_day(epoch_s: i64) -> String {
+    boss_engine_utils::iso8601::format_epoch_iso8601(epoch_s)
+        .chars()
+        .take(10)
+        .collect()
+}
+
 /// Format a stored epoch-seconds string for human output. Falls back to the
 /// raw value when it does not parse as an `i64` (legacy non-epoch rows).
 pub(crate) fn format_stored_epoch(raw: &str) -> String {
@@ -50,6 +59,12 @@ mod tests {
         let tz = resolve_display_tz(true);
         assert_eq!(format_epoch(0, &tz), "1970-01-01T00:00:00Z");
         assert_eq!(tz.label, "UTC");
+    }
+
+    #[test]
+    fn format_utc_day_is_the_iso_date() {
+        assert_eq!(format_utc_day(0), "1970-01-01");
+        assert_eq!(format_utc_day(1_790_035_200), "2026-09-22");
     }
 
     #[test]

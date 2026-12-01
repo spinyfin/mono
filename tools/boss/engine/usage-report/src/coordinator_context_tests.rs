@@ -7,6 +7,8 @@ const SESSION_A: &str = "coordinator:a";
 const SESSION_B: &str = "coordinator:b";
 
 /// One coordinator hour slice with the figures a capture would store.
+/// A slice with no rounds is the production event-only shape: every token
+/// class NULL, matching `context_figures_are_summed_per_slice_and_event_slices_stay_tokenless`.
 fn slice(
     id: &str,
     session: &str,
@@ -16,7 +18,10 @@ fn slice(
     compactions: Option<i64>,
     inbound: Option<i64>,
 ) -> UsageRunRecord {
-    let mut record = tokens(run(id, session, session, created), 1_000, 100, 0, 9_000);
+    let mut record = run(id, session, session, created);
+    if rounds.is_some() {
+        record = tokens(record, 1_000, 100, 0, 9_000);
+    }
     record.execution_kind = boss_protocol::COORDINATOR_USAGE_KIND.into();
     record.rounds = rounds;
     record.peak_context_tokens = peak;
@@ -85,6 +90,11 @@ fn a_days_figures_follow_the_worker_definitions() {
     assert_eq!(session_ctx.compactions, Some(2));
     assert_eq!(session_ctx.inbound_turns, Some(7));
     assert_eq!(session_ctx.sessions, 1);
+    assert_eq!(
+        report.coverage.runs_unmeasured, 0,
+        "the event-only slice is not an unmeasured run"
+    );
+    assert_eq!(report.overall.runs_unmeasured, 0);
 }
 
 #[test]
@@ -172,7 +182,76 @@ fn the_window_total_still_equals_the_sum_of_its_parts() {
         coordinator.total_tokens, session_tokens,
         "the new figures add no tokens"
     );
-    assert_eq!(coordinator.total_tokens, 3 * 10_100);
+    assert_eq!(
+        coordinator.total_tokens,
+        2 * 10_100,
+        "the event-only slice adds no tokens"
+    );
+    assert_eq!(
+        coordinator.runs_unmeasured, 0,
+        "a tokenless event slice is not an unmeasured coordinator run"
+    );
+    assert_eq!(report.overall.runs_unmeasured, 0);
+    assert_eq!(report.coverage.runs_unmeasured, 0);
+    assert_eq!(
+        report.coverage.runs_total, 3,
+        "worker plus two token-bearing coordinator slices; the event-only slice is out of coverage"
+    );
+
+    let session_b = coordinator_session(&report, SESSION_B);
+    assert_eq!(session_b.runs.len(), 2, "the event-only slice is still listed");
+    assert_eq!(session_b.runs[1].coverage, boss_protocol::RunCoverage::Unmeasured);
+    assert_eq!(session_b.runs[1].total_tokens, None);
+    assert_eq!(session_b.measurement.runs_total, 1);
+    assert_eq!(session_b.measurement.runs_unmeasured, 0);
+    assert_eq!(session_b.coordinator_days[0].compactions, Some(2));
+}
+
+#[test]
+fn an_event_only_coordinator_slice_does_not_count_as_an_unmeasured_run() {
+    let report = build(
+        &window(),
+        &records(
+            vec![
+                tokens(run("r_worker", "e_worker", "t1", BASE_EPOCH_S), 100, 20, 10, 200),
+                slice(
+                    "a1",
+                    SESSION_A,
+                    BASE_EPOCH_S + 10,
+                    Some(4),
+                    Some(173_801),
+                    Some(1),
+                    Some(2),
+                ),
+                // Production shape: rounds None, every token class NULL.
+                slice("a2", SESSION_A, BASE_EPOCH_S + 7_000, None, None, Some(1), Some(0)),
+            ],
+            vec![task("t1", "t1", 1)],
+        ),
+    );
+
+    assert_eq!(report.overall.runs_unmeasured, 0);
+    assert_eq!(report.coverage.runs_unmeasured, 0);
+    let coordinator = report
+        .coordinator_measurement
+        .as_ref()
+        .expect("coordinator measurement");
+    assert_eq!(coordinator.runs_unmeasured, 0);
+    assert_eq!(coordinator.runs_measured, 1);
+    assert_eq!(coordinator.total_tokens, 10_100);
+    assert_eq!(
+        report
+            .coordinator_context
+            .as_ref()
+            .expect("coordinator context")
+            .compactions,
+        Some(2)
+    );
+    assert_eq!(
+        coordinator_session(&report, SESSION_A).runs[1].coverage,
+        boss_protocol::RunCoverage::Unmeasured,
+        "the slice itself still has no token classes"
+    );
 }
 
 #[test]
