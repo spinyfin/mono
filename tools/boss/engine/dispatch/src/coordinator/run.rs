@@ -816,10 +816,11 @@ impl ExecutionCoordinator {
                         // stays in Doing and dispatches onto the next free
                         // slot exactly like a plain pool-exhaustion wait.
                         if execution.kind != ExecutionKind::PrReview && !is_slot_busy && !blocking_dialog {
-                            match self.work_db.bounce_dispatch_failed_to_backlog(
+                            match self.work_db.bounce_dispatch_failed_to_backlog_for_kind(
                                 &execution.work_item_id,
                                 "pane_spawn_failed",
                                 error_text.as_str(),
+                                Some(execution.kind.clone()),
                             ) {
                                 Ok(true) => {
                                     tracing::info!(

@@ -93,11 +93,9 @@ impl WorkDb {
                 "review batch admission deferred"
             );
             // The new generation is already committed and its reviewers are
-            // dispatchable, so the row must say so now: if the board then
-            // refuses the launch (pool full), the item stays in review with
-            // reviewers queued instead of a todo row with reviewers running.
-            // The trade-off is that a refused launch no longer leaves the item
-            // visibly bounced; the queued reviewers carry the retry instead.
+            // dispatchable, so the row must say so now. A refused launch
+            // (pool full) leaves the item in review with its reviewers
+            // queued; those reviewers carry the retry.
             let conn = self.connect()?;
             restore_review_in(&conn, &id, input.audit_actor.as_deref().unwrap_or("engine"))?;
         }

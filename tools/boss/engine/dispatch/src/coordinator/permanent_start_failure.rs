@@ -138,24 +138,34 @@ impl ExecutionCoordinator {
 
         self.notify_review_guide_pre_start_failure(&execution);
 
-        if execution.kind == ExecutionKind::PrReview
-            && let Err(batch_err) =
-                self.work_db
-                    .fail_review_batch_for_dispatch_failure(&execution.id, attention_kind, error_text)
-        {
-            tracing::warn!(
-                ?batch_err,
-                execution_id = %execution.id,
-                work_item_id = %execution.work_item_id,
-                "failed to mark review batch failed after permanent pre-start dispatch failure",
-            );
-        }
+        let skip_owner_stamp = if execution.kind == ExecutionKind::PrReview {
+            match self
+                .work_db
+                .fail_review_batch_for_dispatch_failure(&execution.id, attention_kind, error_text)
+            {
+                Ok(ReviewBatchDispatchFailure::MemberMarked) => true,
+                Ok(_) => false,
+                Err(batch_err) => {
+                    tracing::warn!(
+                        ?batch_err,
+                        execution_id = %execution.id,
+                        work_item_id = %execution.work_item_id,
+                        "failed to mark review batch failed after permanent pre-start dispatch failure",
+                    );
+                    false
+                }
+            }
+        } else {
+            false
+        };
 
         // Stamp the owning task for cooldown recovery. PR-bound primary
         // items stay in Review; implementation failures move to Backlog.
         // A `progression` run is never the reason its item failed to
         // dispatch: it only reads the item, so its own start failure
-        // must not move or stamp that item.
+        // must not move or stamp that item. A started sibling, supervisor,
+        // or post-merge member stays on the dead-member retry path, so the
+        // root is not stamped here.
         let owner_id = if execution.kind == ExecutionKind::PrReviewGuide {
             self.work_db
                 .pr_review_guide_attempt_for_execution(&execution.id)
@@ -167,15 +177,20 @@ impl ExecutionCoordinator {
         } else {
             Ok(Some(execution.work_item_id.clone()))
         };
-        let bounced_result = if !positioning_refused && execution.kind.holds_cube_lease() {
+        let bounced_result = if skip_owner_stamp {
+            Ok(false)
+        } else if !positioning_refused && execution.kind.holds_cube_lease() {
             owner_id.and_then(|id| match id {
                 // A guide's failure stamps its owner but never moves it.
                 Some(id) if execution.kind == ExecutionKind::PrReviewGuide => self
                     .work_db
                     .stamp_dispatch_failed_preserving_status(&id, attention_kind, error_text),
-                Some(id) => self
-                    .work_db
-                    .bounce_dispatch_failed_to_backlog(&id, attention_kind, error_text),
+                Some(id) => self.work_db.bounce_dispatch_failed_to_backlog_for_kind(
+                    &id,
+                    attention_kind,
+                    error_text,
+                    Some(execution.kind.clone()),
+                ),
                 None => Ok(false),
             })
         } else {

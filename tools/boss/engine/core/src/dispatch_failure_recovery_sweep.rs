@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use boss_protocol::RequestExecutionInput;
+use boss_protocol::{ExecutionKind, RequestExecutionInput};
 
 use crate::coordinator::ExecutionCoordinator;
 use crate::dispatch_events::{DispatchEvent, DispatchEventSink, Outcome, Stage};
@@ -166,7 +166,12 @@ pub async fn run_one_pass_with_pr_checker(
         };
         let churn_cutoff = now_epoch_secs - churn_window_secs;
 
-        let is_pr_review_candidate = work_db.primary_pr_awaits_review(&work_item_id).unwrap_or(false);
+        let latest_kind = work_db
+            .latest_non_progression_execution_kind(&work_item_id)
+            .ok()
+            .flatten();
+        let is_pr_review_candidate = work_db.primary_pr_awaits_review(&work_item_id).unwrap_or(false)
+            && latest_kind.is_none_or(|kind| matches!(kind, ExecutionKind::PrReview | ExecutionKind::PrReviewGuide));
         let recent_count = if is_pr_review_candidate {
             work_db.count_recent_review_dispatch_failures(&work_item_id, churn_cutoff)
         } else {
@@ -325,7 +330,7 @@ mod tests {
     use crate::dispatch_events::RecordingDispatchEventSink;
     use crate::sweep_loop::SweepOutcome;
     use crate::test_support::*;
-    use crate::work::{CreateChoreInput, ExecutionStatus, WorkDb};
+    use crate::work::{CreateChoreInput, CreateExecutionInput, ExecutionStatus, TaskStatus, WorkDb, WorkItemPatch};
 
     // `NoopCube` and `NoopRunner` come from `crate::test_support::*`.
 
@@ -1235,5 +1240,72 @@ mod tests {
             panic!("moved head must admit a fresh review")
         };
         assert_eq!(batch.target_sha, "new-head");
+    }
+
+    /// A PR-bound CI-remediation start failure is stamped without moving to
+    /// Review, and the sweep re-queues that remediation instead of minting a
+    /// review batch.
+    #[tokio::test]
+    async fn pr_bound_ci_remediation_failure_is_requeued_not_reviewed() {
+        let (_dir, db) = open_db();
+        let chore = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(create_product(&db))
+                    .name("ci rem chore")
+                    .build(),
+            )
+            .unwrap();
+        db.update_work_item(
+            &chore.id,
+            WorkItemPatch {
+                status: Some("todo".to_owned()),
+                pr_url: Some("https://github.com/test/repo/pull/77".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ci = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(chore.id.clone())
+                    .kind(ExecutionKind::CiRemediation)
+                    .status(ExecutionStatus::Ready)
+                    .build(),
+            )
+            .unwrap();
+        assert!(
+            db.bounce_dispatch_failed_to_backlog_for_kind(
+                &chore.id,
+                "no_eligible_host",
+                "down",
+                Some(ExecutionKind::CiRemediation),
+            )
+            .unwrap()
+        );
+        make_failure_old(&db, &chore.id, DISPATCH_FAILURE_RECOVERY_MIN_AGE_SECS + 60);
+
+        let db = Arc::new(db);
+        let coordinator = make_coordinator(db.clone(), 1);
+        let sink = Arc::new(RecordingDispatchEventSink::new());
+        let outcome = run_one_pass(db.as_ref(), coordinator, sink.as_ref()).await;
+
+        assert_eq!(outcome.redispatched, 1);
+        assert_eq!(outcome.review_not_admitted, 0);
+        let task = get_task(&db, &chore.id);
+        assert_eq!(task.status, TaskStatus::Todo);
+        assert!(task.dispatch_failed_reason.is_none());
+        assert!(db.review_batches_for_cycle_root(&chore.id).unwrap().is_empty());
+        let executions = db.list_executions(Some(&chore.id)).unwrap();
+        assert!(
+            executions
+                .iter()
+                .any(|execution| execution.id == ci.id && execution.kind == ExecutionKind::CiRemediation)
+        );
+        assert!(
+            !executions
+                .iter()
+                .any(|execution| execution.kind == ExecutionKind::PrReview)
+        );
     }
 }

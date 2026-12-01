@@ -1052,22 +1052,10 @@ impl WorkDb {
 
     /// Whether a selected guide still needs admission after a pre-start failure.
     pub fn dispatch_failed_review_guide_is_owed(&self, root_id: &str) -> Result<bool> {
-        Ok(self.connect()?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pr_review_guide_attempts a
-             JOIN pr_review_guide_source_series s ON s.id = a.series_id
-             JOIN tasks t ON t.id = s.root_task_id AND t.pr_url = s.canonical_pr_url
-             JOIN pr_review_guide_source_comparisons c ON c.id = a.comparison_id
-             WHERE s.root_task_id = ?1 AND s.selected_comparison_id = a.comparison_id
-               AND a.status = 'failed' AND a.failed_pre_start = 1
-               AND NOT EXISTS (SELECT 1 FROM pr_review_guide_attempts n
-                   WHERE n.series_id = a.series_id AND n.request_epoch > a.request_epoch)
-               AND NOT EXISTS (
-                   SELECT 1 FROM pr_review_guide_versions v
-                   JOIN pr_review_guide_source_comparisons p ON p.id = v.comparison_id
-                   WHERE v.series_id = s.id AND p.head_sha = c.head_sha))",
-            [root_id],
-            |row| row.get(0),
-        )?)
+        let owed = super::review_recovery_eligibility::owed_pre_start_failed_guide_sql("?1", "");
+        Ok(self
+            .connect()?
+            .query_row(&format!("SELECT {owed}"), [root_id], |row| row.get(0))?)
     }
 
     /// Same-build recovery after the dispatch sweep's cooldown and churn gates.
