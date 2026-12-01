@@ -69,7 +69,7 @@ fn batches_sql() -> String {
                 EXISTS (SELECT 1 FROM work_executions x
                          WHERE x.work_item_id = t.id
                            AND x.pr_head_before IS NOT NULL AND x.pr_head_after IS NOT NULL
-                           AND x.pr_head_before <> x.pr_head_after), b.pr_url
+                           AND x.pr_head_before <> x.pr_head_after), b.pr_url, b.single_reviewer
            FROM pr_review_batches b
            LEFT JOIN pr_review_verdicts v ON v.batch_id = b.id
            LEFT JOIN tasks t ON t.id = v.revision_task_id
@@ -117,6 +117,7 @@ pub(crate) fn review_yield_batches_in(
         let evidence_urls: String = row.get(10)?;
         let evidence_urls: Vec<String> = serde_json::from_str(&evidence_urls)?;
         let reviewed_pr_url: String = row.get(12)?;
+        let single_reviewer: bool = row.get(13)?;
         let remediation_pr = if task_kind.as_deref() == Some(TaskKind::Revision.as_str()) {
             Some(reviewed_pr_url.as_str())
         } else {
@@ -159,6 +160,7 @@ pub(crate) fn review_yield_batches_in(
                 .round(u32::try_from(prior_verdicts).unwrap_or(0).saturating_add(1))
                 .maybe_classification(classification)
                 .maybe_verdict(verdict)
+                .single_reviewer(single_reviewer)
                 .build(),
         );
     }
@@ -180,12 +182,13 @@ pub(crate) fn review_yield_batches_in(
         // report. Either is unreadable when its payload is missing or does not
         // parse, which the builder counts rather than reading as no findings.
         let findings = match (status, payload.as_deref()) {
-            (ReviewBatchMemberStatus::Reported, Some(payload)) => match role {
-                ReviewBatchMemberRole::Supervisor | ReviewBatchMemberRole::PostMergeReviewer => {
+            (ReviewBatchMemberStatus::Reported, Some(payload)) => {
+                if batches[position].submits_verdict(role) {
                     findings_from_verdict_payload(payload)
+                } else {
+                    findings_from_report_payload(payload)
                 }
-                _ => findings_from_report_payload(payload),
-            },
+            }
             _ => None,
         };
         batches[position].members.push(YieldMember {
@@ -277,6 +280,13 @@ mod tests {
                                                idempotency_key, state, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?1, 'applied', '1')",
                 params![id, execution, self.root, kind, payload],
+            );
+        }
+
+        fn single_reviewer(&self, batch: &str) {
+            self.sql(
+                "UPDATE pr_review_batches SET single_reviewer = 1 WHERE id = ?1",
+                [batch],
             );
         }
 
@@ -428,6 +438,82 @@ mod tests {
 
         let grok = by_role(ReviewBatchMemberRole::GrokReviewer);
         assert!(grok.findings.is_none() && grok.experiment_arms.is_none());
+    }
+
+    /// A single-reviewer batch has no supervisor: the lone Claude reviewer
+    /// submits the verdict, which is the batch's deciding member.
+    fn single_reviewer_report(verdict: &str) -> ReviewYieldReport {
+        let f = Fixture::new();
+        f.execution("exec_claude", &f.root, Some(r#"{"exp":"treatment"}"#));
+        f.proposal("p_claude", "exec_claude", "review_verdict", verdict);
+        f.task("rev", "revision", "done", None);
+        f.batch("b1", "pre_merge", 1_000, &classification(10));
+        f.single_reviewer("b1");
+        f.member(
+            "m_claude",
+            "b1",
+            "claude_reviewer",
+            "reported",
+            Some("exec_claude"),
+            Some("p_claude"),
+        );
+        f.verdict("v1", "exec_claude", "b1", "completed_with_findings", true, Some("rev"));
+
+        let batches = f.batches(0, 2_000);
+        assert!(batches[0].single_reviewer);
+        assert_eq!(
+            batches[0].members[0].findings.as_ref().map(Vec::len),
+            Some(1),
+            "the solo reviewer's findings are read from its verdict"
+        );
+        let request = ReviewYieldRequest {
+            since_epoch_s: 0,
+            until_epoch_s: 2_000,
+            experiment: Some("exp".to_owned()),
+        };
+        f.db.review_yield_report(&request, 5_000).unwrap()
+    }
+
+    #[test]
+    fn a_single_reviewer_batch_is_decided_by_its_sole_reviewers_verdict() {
+        let report = single_reviewer_report(
+            r#"{"batch_id":"b","verdict":{"findings":[
+                {"severity":"high","category":"correctness","sources":["claude-1"]}]}}"#,
+        );
+        assert!(
+            report.notes.iter().all(|n| !n.contains("could not be read")),
+            "{:?}",
+            report.notes
+        );
+        let arm = &report.arms[0];
+        assert_eq!(arm.arm, Some(boss_protocol::ReviewYieldArm::Treatment));
+        let round1 = &arm.phases[0];
+        let claude = &round1.roles[0];
+        assert_eq!((claude.findings, claude.unreadable_reports), (1, 0));
+        assert_eq!(
+            claude.revisions.minted, 1,
+            "remediation is attributed to the deciding reviewer"
+        );
+        assert_eq!(round1.decisions.revisions.minted, 1);
+        assert_eq!(round1.decisions.remediations_without_source_attribution, 0);
+        assert_eq!(round1.decisions.passed_on_always_on_category_only, 0);
+    }
+
+    #[test]
+    fn a_single_reviewer_verdict_passing_only_on_an_always_on_category_is_attributed() {
+        let report = single_reviewer_report(
+            r#"{"batch_id":"b","verdict":{"findings":[
+                {"severity":"low","category":"regression","sources":["claude-1"]}]}}"#,
+        );
+        assert!(
+            report.notes.iter().all(|n| !n.contains("could not be read")),
+            "{:?}",
+            report.notes
+        );
+        let round1 = &report.arms[0].phases[0];
+        assert_eq!(round1.decisions.passed_on_always_on_category_only, 1);
+        assert_eq!(round1.roles[0].passing_on_always_on_category_only, 1);
+        assert_eq!(round1.roles[0].revisions.minted, 1);
     }
 
     #[test]
