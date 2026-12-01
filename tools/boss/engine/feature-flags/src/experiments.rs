@@ -137,6 +137,14 @@ pub const BLOCKING_WAITS_EXPERIMENT: &str = "blocking_waits";
 /// Splits [`BLOCKING_WAITS_EXPERIMENT`] between half of families and all.
 pub const BLOCKING_WAITS_AB_SPLIT_FLAG: &str = "blocking_waits_ab_split";
 
+/// Key of the terse worker output experiment: tell Standard workers on every
+/// driver not to narrate between tool calls while preserving deliverables and
+/// required structured outputs. Shares the `worker_prompt` lane with
+/// `batched_search` and `blocking_waits` (registered after both).
+pub const TERSE_WORKER_OUTPUT_EXPERIMENT: &str = "terse_worker_output";
+/// Splits [`TERSE_WORKER_OUTPUT_EXPERIMENT`] between half of families and all.
+pub const TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG: &str = "terse_worker_output_ab_split";
+
 /// A surface on which at most one experiment may be assigned at a time.
 ///
 /// Two experiments that rewrite the same instructions, or reshape the same
@@ -269,6 +277,12 @@ pub const EXPERIMENTS: &[ExperimentSpec] = &[
     },
     ExperimentSpec {
         key: BLOCKING_WAITS_EXPERIMENT,
+        lane: Some(ExperimentLane::WorkerPrompt),
+        requires: &[],
+        splits: true,
+    },
+    ExperimentSpec {
+        key: TERSE_WORKER_OUTPUT_EXPERIMENT,
         lane: Some(ExperimentLane::WorkerPrompt),
         requires: &[],
         splits: true,
@@ -1725,6 +1739,99 @@ mod tests {
             ExperimentState::Held {
                 holder: REVISION_GATE_BAR_EXPERIMENT
             }
+        );
+    }
+
+    #[test]
+    fn terse_worker_output_shares_the_worker_prompt_lane_behind_batched_search() {
+        let position = |key: &str| EXPERIMENTS.iter().position(|spec| spec.key == key).unwrap();
+        assert!(position(BATCHED_SEARCH_EXPERIMENT) < position(BLOCKING_WAITS_EXPERIMENT));
+        assert!(position(BLOCKING_WAITS_EXPERIMENT) < position(TERSE_WORKER_OUTPUT_EXPERIMENT));
+        let spec = EXPERIMENTS
+            .iter()
+            .find(|spec| spec.key == TERSE_WORKER_OUTPUT_EXPERIMENT)
+            .expect("terse_worker_output is registered");
+        assert_eq!(spec.lane, Some(ExperimentLane::WorkerPrompt));
+        assert!(spec.requires.is_empty());
+        assert!(spec.splits);
+        assert_eq!(ab_split_flag_name(spec.key), TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG);
+
+        let (_tmp, store) = store();
+        assert_eq!(
+            store.experiment_state(TERSE_WORKER_OUTPUT_EXPERIMENT),
+            ExperimentState::Off
+        );
+
+        // Switching both worker_prompt experiments on holds terse_worker_output behind batched_search.
+        store.set(BATCHED_SEARCH_EXPERIMENT, true).unwrap();
+        store.set(TERSE_WORKER_OUTPUT_EXPERIMENT, true).unwrap();
+        assert_eq!(
+            store.experiment_state(BATCHED_SEARCH_EXPERIMENT),
+            ExperimentState::Split
+        );
+        assert_eq!(
+            store.experiment_state(TERSE_WORKER_OUTPUT_EXPERIMENT),
+            ExperimentState::Held {
+                holder: BATCHED_SEARCH_EXPERIMENT,
+            }
+        );
+        let held_arms = store.resolve_experiment_arms(|_| 10);
+        assert!(held_arms.is_treated(BATCHED_SEARCH_EXPERIMENT));
+        assert_eq!(held_arms.get(TERSE_WORKER_OUTPUT_EXPERIMENT), None);
+
+        // blocking_waits is registered after batched_search and before terse_worker_output,
+        // so it holds terse when batched_search is off.
+        store.set(BATCHED_SEARCH_EXPERIMENT, false).unwrap();
+        store.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
+        assert_eq!(
+            store.experiment_state(TERSE_WORKER_OUTPUT_EXPERIMENT),
+            ExperimentState::Held {
+                holder: BLOCKING_WAITS_EXPERIMENT,
+            }
+        );
+        store.set(BLOCKING_WAITS_EXPERIMENT, false).unwrap();
+
+        // Turning batched_search off lets terse_worker_output run its 50/50 split.
+        assert_eq!(
+            store.experiment_state(TERSE_WORKER_OUTPUT_EXPERIMENT),
+            ExperimentState::Split
+        );
+        assert_eq!(
+            store
+                .resolve_experiment_arms(|_| 10)
+                .get(TERSE_WORKER_OUTPUT_EXPERIMENT),
+            Some(ExperimentArm::Treatment)
+        );
+        assert_eq!(
+            store
+                .resolve_experiment_arms(|_| 90)
+                .get(TERSE_WORKER_OUTPUT_EXPERIMENT),
+            Some(ExperimentArm::Control)
+        );
+
+        // Turning the split off treats every family.
+        store.set(TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG, false).unwrap();
+        assert_eq!(
+            store.experiment_state(TERSE_WORKER_OUTPUT_EXPERIMENT),
+            ExperimentState::All
+        );
+        assert!(
+            store
+                .resolve_experiment_arms(|_| 90)
+                .is_treated(TERSE_WORKER_OUTPUT_EXPERIMENT)
+        );
+
+        // Turning the master switch or experiment flag off stops it.
+        store.set(TOKEN_EXPERIMENTS_FLAG, false).unwrap();
+        assert_eq!(
+            store.experiment_state(TERSE_WORKER_OUTPUT_EXPERIMENT),
+            ExperimentState::Off
+        );
+        store.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
+        store.set(TERSE_WORKER_OUTPUT_EXPERIMENT, false).unwrap();
+        assert_eq!(
+            store.experiment_state(TERSE_WORKER_OUTPUT_EXPERIMENT),
+            ExperimentState::Off
         );
     }
 }

@@ -14,7 +14,7 @@ Every figure below comes from `boss cost experiment <key>`. Its definitions are 
 
 - **The unit is the PR family** (a task with all its revisions, reviews and guides). A family is in the arm its first launch that recorded the key drew. Mixed, stopped, not-enrolled and not-recorded families are left out of both arms.
 - **Deltas are treatment minus control,** printed only once both arms have at least 15 families. Below that the command says "Not comparable" and this register says so too.
-- **Tokens per merged family** averages only merged families whose every run was measured. The command prints how many merged families it left out. Post-merge reviews are not in it.
+- **Tokens per merged family** averages only merged families whose every run was measured. The command prints how many merged families it left out. Post-merge reviews are not in it. **Output tokens** and **cache-read tokens per merged family** are the same mean for those token classes; a missing class is left out, never priced as zero.
 - **Merged-only metrics** (time to merge, tokens per merged family, revisions per merged PR) are not separately gated, so read them alongside the merged count. Merge rate also counts families still open, so an arm with more recent families looks worse on it.
 - **Rate guardrails are read once each arm has 40 families** (design section 9, "Rules that apply to all of them"). Before that only a hard failure stops an experiment.
 
@@ -32,6 +32,7 @@ Every figure below comes from `boss cost experiment <key>`. Its definitions are 
 | `post_merge_review_slim`   | `off`                           | None                                                                                      | Never enabled; its guardrail report has not landed.                                                                         |
 | `revision_gate_bar`        | Not in the running build        | None                                                                                      | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                    |
 | `min_review_changed_lines` | Not in the running build        | None                                                                                      | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                    |
+| `terse_worker_output`      | Not in the running build        | None                                                                                      | Registered; ships inert in the `worker_prompt` lane, held behind `batched_search` and `blocking_waits`.                     |
 | Others                     | Open PR or proposed             | None                                                                                      | See [Not yet registered](#not-yet-registered).                                                                              |
 
 ## Registered experiments
@@ -205,6 +206,14 @@ The guardrail source the experiments reference names, `boss cost review-yield`, 
 - **Outcome so far:** none.
 - **Decision:** none.
 
+### `terse_worker_output`
+
+- **Lane:** `worker_prompt` (registered after `batched_search` and `blocking_waits`, so it is held while either earlier experiment in the lane is on).
+- **What it is:** treated Standard workers on every driver are told not to narrate, announce next steps, or recap between tool calls, while keeping PR descriptions, commit messages, requested documents, required structured markers, and answers to questions. See [`token-experiments.md`](token-experiments.md#terse_worker_output).
+- **Status:** registered, ships inert (`off`). Not yet in a released build. Turn it on only with `batched_search` and `blocking_waits` off, or the lane hold records nothing for it.
+- **Outcome so far:** none. Judge it on output tokens and cache-read tokens per merged family per arm in `boss cost experiment terse_worker_output` and the Token Usage window's Experiments tab.
+- **Decision:** none.
+
 ## Not yet registered
 
 ### Open pull requests
@@ -215,10 +224,6 @@ The guardrail source the experiments reference names, `boss cost review-yield`, 
 | `ranged_reads`            | R7 step 1    | The tool guard refuses whole-file reads of files over 350 lines.                 | mono#4018    |
 | `ci_watch_guard`          | R4 step 2    | The tool guard refuses CI watch commands for Claude workers.                     | mono#4018    |
 | `review_guide_when_ready` | R6           | One review guide when the PR is ready or first opened, at `small` effort.        | mono#3951    |
-
-### Proposed
-
-- **`terse_worker_output`:** workers write terser output. Newly proposed; no registry entry or pull request yet.
 
 ### Designed, not started
 

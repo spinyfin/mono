@@ -260,6 +260,14 @@ fn compute_deltas(treatment: &FamilyOutcomeMetrics, control: &FamilyOutcomeMetri
             treatment.tokens_per_merged_family,
             control.tokens_per_merged_family,
         ))
+        .maybe_output_tokens_per_merged_family(delta(
+            treatment.output_tokens_per_merged_family,
+            control.output_tokens_per_merged_family,
+        ))
+        .maybe_cache_read_tokens_per_merged_family(delta(
+            treatment.cache_read_tokens_per_merged_family,
+            control.cache_read_tokens_per_merged_family,
+        ))
         .build()
 }
 
@@ -345,6 +353,8 @@ pub(super) fn metrics(cohort: &[&FamilyOutcomeRecord]) -> FamilyOutcomeMetrics {
     let mut cost = RunFold::default();
     let mut gaps = BTreeSet::new();
     let (mut measured_tokens, mut measured_families) = (0u64, 0u64);
+    let (mut measured_output_tokens, mut measured_output_families) = (0u64, 0u64);
+    let (mut measured_cache_read_tokens, mut measured_cache_read_families) = (0u64, 0u64);
     for family in &merged {
         let mut one = RunFold::default();
         for run in &family.runs {
@@ -357,6 +367,14 @@ pub(super) fn metrics(cohort: &[&FamilyOutcomeRecord]) -> FamilyOutcomeMetrics {
         if !family.runs.is_empty() && one.runs_unmeasured == 0 {
             measured_tokens += one.total_tokens as u64;
             measured_families += 1;
+            if let Some(output) = one.output_tokens.and_then(|v| u64::try_from(v).ok()) {
+                measured_output_tokens += output;
+                measured_output_families += 1;
+            }
+            if let Some(cache_read) = one.cache_read_tokens.and_then(|v| u64::try_from(v).ok()) {
+                measured_cache_read_tokens += cache_read;
+                measured_cache_read_families += 1;
+            }
         }
     }
     FamilyOutcomeMetrics::builder()
@@ -383,6 +401,10 @@ pub(super) fn metrics(cohort: &[&FamilyOutcomeRecord]) -> FamilyOutcomeMetrics {
         .maybe_post_merge_followups_per_merged_pr(ratio(followups, merged_families))
         .maybe_tokens_per_merged_family(ratio(measured_tokens, measured_families))
         .merged_families_tokens_unmeasured(merged_families - measured_families)
+        .maybe_output_tokens_per_merged_family(ratio(measured_output_tokens, measured_output_families))
+        .merged_families_output_tokens_unmeasured(merged_families - measured_output_families)
+        .maybe_cache_read_tokens_per_merged_family(ratio(measured_cache_read_tokens, measured_cache_read_families))
+        .merged_families_cache_read_tokens_unmeasured(merged_families - measured_cache_read_families)
         .build()
 }
 
@@ -410,7 +432,7 @@ fn notes(experiment: Option<&str>, windowed: bool) -> Vec<String> {
         "Per-driver rows group families by the driver of the family's first launched execution; later executions in the family may have run on another driver.".into(),
         "First-attempt CI is the first terminal CI result on the first head published after the family's first launch. Unobserved families are left out of the rate, with the denominator shown. CI-fix loops count launched CI-fix revisions and `ci_remediation` executions per family, merged or not.".into(),
         "Revisions per family, review batches and review findings are over every family, merged or not. Revisions per merged PR, post-merge follow-ups and median time to merge (first launch to merge) are over merged families only.".into(),
-        "Tokens per merged family average only merged families whose every run, up to the merge, was measured, with the excluded count reported; unmeasured runs are never priced as zero. Post-merge reviews run after the merge and are not in this figure: read them with `boss cost rows`.".into(),
+        "Tokens, output tokens and cache-read tokens per merged family average only merged families whose every run, up to the merge, recorded that figure, with excluded counts reported; missing classes and unmeasured runs are never priced as zero. Post-merge reviews run after the merge and are not in these figures: read them with `boss cost rows`.".into(),
     ]);
     notes
 }
@@ -954,5 +976,62 @@ mod tests {
         assert_eq!(control.merged_families, 0);
         assert_eq!(control.merged_families_tokens_unmeasured, 0);
         assert_eq!(control.tokens_per_merged_family, None);
+        assert_eq!(control.output_tokens_per_merged_family, None);
+        assert_eq!(control.cache_read_tokens_per_merged_family, None);
+    }
+
+    #[test]
+    fn output_and_cache_read_per_merged_family_average_measured_classes_and_emit_deltas() {
+        let full_run = |input: i64, output: Option<i64>, cache_read: Option<i64>| {
+            CostRunRecord::builder()
+                .run_id("run")
+                .execution_id("execution")
+                .work_item_id("item")
+                .execution_kind("task_implementation")
+                .execution_status("completed")
+                .run_status("completed")
+                .created_at_epoch_s(1)
+                .model("model")
+                .input_tokens(input)
+                .maybe_output_tokens(output)
+                .maybe_cache_read_tokens(cache_read)
+                .build()
+        };
+
+        let min = MIN_COMPARABLE_FAMILIES_PER_ARM as usize;
+        let mut records = Vec::new();
+        for i in 0..min {
+            let mut treated = family(&[arm_val("treatment")]);
+            // One family lacks output_tokens on its second run; one lacks cache_read_tokens.
+            // Neither may be coerced to zero.
+            treated.runs = match i {
+                0 => vec![full_run(100, Some(200), Some(1_000)), full_run(50, None, Some(2_000))],
+                1 => vec![full_run(100, Some(300), None)],
+                _ => vec![full_run(100, Some(300), Some(3_000))],
+            };
+            records.push(treated);
+
+            let mut control = family(&[arm_val("control")]);
+            control.runs = vec![full_run(100, Some(500), Some(5_000))];
+            records.push(control);
+        }
+
+        let outcomes = build_experiment_outcomes(Some("terse_worker_output"), &records);
+        assert!(outcomes.comparable);
+        let treatment = &arm(&outcomes, "treatment").outcomes;
+        assert_eq!(treatment.output_tokens_per_merged_family, Some(300.0));
+        assert_eq!(treatment.merged_families_output_tokens_unmeasured, 1);
+        assert_eq!(treatment.cache_read_tokens_per_merged_family, Some(3_000.0));
+        assert_eq!(treatment.merged_families_cache_read_tokens_unmeasured, 1);
+
+        let control = &arm(&outcomes, "control").outcomes;
+        assert_eq!(control.output_tokens_per_merged_family, Some(500.0));
+        assert_eq!(control.merged_families_output_tokens_unmeasured, 0);
+        assert_eq!(control.cache_read_tokens_per_merged_family, Some(5_000.0));
+        assert_eq!(control.merged_families_cache_read_tokens_unmeasured, 0);
+
+        let deltas = outcomes.deltas.expect("deltas emitted when comparable");
+        assert_eq!(deltas.output_tokens_per_merged_family, Some(-200.0));
+        assert_eq!(deltas.cache_read_tokens_per_merged_family, Some(-2_000.0));
     }
 }

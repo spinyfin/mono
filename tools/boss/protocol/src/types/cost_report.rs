@@ -448,6 +448,26 @@ pub struct FamilyOutcomeMetrics {
     #[serde(default)]
     #[builder(default)]
     pub merged_families_tokens_unmeasured: u64,
+    /// Mean output tokens over merged families whose every run was measured
+    /// and reported `output_tokens`; `None` when none did (NULL is never zero).
+    #[serde(default)]
+    pub output_tokens_per_merged_family: Option<f64>,
+    /// Merged families left out of `output_tokens_per_merged_family` because
+    /// at least one of their runs was unmeasured or lacked `output_tokens`.
+    #[serde(default)]
+    #[builder(default)]
+    pub merged_families_output_tokens_unmeasured: u64,
+    /// Mean cache-read tokens over merged families whose every run was
+    /// measured and reported `cache_read_tokens`; `None` when none did (NULL
+    /// is never zero).
+    #[serde(default)]
+    pub cache_read_tokens_per_merged_family: Option<f64>,
+    /// Merged families left out of `cache_read_tokens_per_merged_family`
+    /// because at least one of their runs was unmeasured or lacked
+    /// `cache_read_tokens`.
+    #[serde(default)]
+    #[builder(default)]
+    pub merged_families_cache_read_tokens_unmeasured: u64,
 }
 
 /// Treatment-minus-control deltas for each metric on [`FamilyOutcomeMetrics`].
@@ -484,6 +504,10 @@ pub struct ExperimentOutcomeDeltas {
     pub post_merge_followups_per_merged_pr: Option<f64>,
     #[serde(default)]
     pub tokens_per_merged_family: Option<f64>,
+    #[serde(default)]
+    pub output_tokens_per_merged_family: Option<f64>,
+    #[serde(default)]
+    pub cache_read_tokens_per_merged_family: Option<f64>,
 }
 
 /// [`FamilyOutcomeMetrics`] for the families whose first launched execution
@@ -683,6 +707,8 @@ mod experiment_outcomes_wire_tests {
                     .review_findings_per_pr(-1.0)
                     .post_merge_followups_per_merged_pr(-0.1)
                     .tokens_per_merged_family(-5000.0)
+                    .output_tokens_per_merged_family(-1200.0)
+                    .cache_read_tokens_per_merged_family(-3500.0)
                     .build(),
             )
             .build();
@@ -691,6 +717,8 @@ mod experiment_outcomes_wire_tests {
         assert_eq!(json["since_epoch_s"], 100);
         assert_eq!(json["until_epoch_s"], 500);
         assert_eq!(json["deltas"]["merge_rate"], 0.1);
+        assert_eq!(json["deltas"]["output_tokens_per_merged_family"], -1200.0);
+        assert_eq!(json["deltas"]["cache_read_tokens_per_merged_family"], -3500.0);
         assert_eq!(serde_json::from_value::<ExperimentOutcomes>(json).unwrap(), comparable);
     }
 }

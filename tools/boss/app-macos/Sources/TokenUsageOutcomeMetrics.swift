@@ -44,6 +44,8 @@ enum OutcomeDeltaTone: Equatable, Sendable {
 /// single place a new metric must declare whether lower or higher is better.
 enum FamilyOutcomeMetric: String, CaseIterable, Equatable, Sendable {
     case tokensPerFinishedFamily = "outcome-tokens-per-family"
+    case outputTokensPerFinishedFamily = "outcome-output-tokens-per-family"
+    case cacheReadTokensPerFinishedFamily = "outcome-cache-read-tokens-per-family"
     case mergeRate = "outcome-merge-rate"
     case revisionsPerFamily = "outcome-revisions-per-family"
     case revisionsPerMergedPr = "outcome-revisions-per-merged"
@@ -59,6 +61,8 @@ enum FamilyOutcomeMetric: String, CaseIterable, Equatable, Sendable {
     var title: String {
         switch self {
         case .tokensPerFinishedFamily: return "Tokens per finished family"
+        case .outputTokensPerFinishedFamily: return "Output tokens per finished family"
+        case .cacheReadTokensPerFinishedFamily: return "Cache-read tokens per finished family"
         case .mergeRate: return "Merge rate"
         case .revisionsPerFamily: return "Revisions per family"
         case .revisionsPerMergedPr: return "Revisions per merged PR"
@@ -75,6 +79,10 @@ enum FamilyOutcomeMetric: String, CaseIterable, Equatable, Sendable {
         switch self {
         case .tokensPerFinishedFamily:
             return "Mean tokens over fully measured merged families (revisions included)"
+        case .outputTokensPerFinishedFamily:
+            return "Mean output tokens over merged families whose every run recorded output tokens"
+        case .cacheReadTokensPerFinishedFamily:
+            return "Mean cache-read tokens over merged families whose every run recorded cache reads"
         case .revisionsPerFamily:
             return "Mean revisions across all families (open and merged)"
         case .medianTimeToMerge:
@@ -89,9 +97,9 @@ enum FamilyOutcomeMetric: String, CaseIterable, Equatable, Sendable {
         switch self {
         case .mergeRate, .firstAttemptCiPassRate:
             return .higher
-        case .tokensPerFinishedFamily, .revisionsPerFamily, .revisionsPerMergedPr,
-             .reviewFindingsPerPr, .reviewBatchesPerPr, .ciFixLoopsPerFamily,
-             .medianTimeToMerge, .postMergeFollowupsPerMergedPr:
+        case .tokensPerFinishedFamily, .outputTokensPerFinishedFamily, .cacheReadTokensPerFinishedFamily,
+             .revisionsPerFamily, .revisionsPerMergedPr, .reviewFindingsPerPr, .reviewBatchesPerPr,
+             .ciFixLoopsPerFamily, .medianTimeToMerge, .postMergeFollowupsPerMergedPr:
             return .lower
         }
     }
@@ -105,6 +113,18 @@ enum FamilyOutcomeMetric: String, CaseIterable, Equatable, Sendable {
             return TokenUsageFormatter.tokensPerFamily(
                 metrics?.tokensPerMergedFamily,
                 unmeasuredMerged: metrics?.mergedFamiliesTokensUnmeasured ?? 0,
+                unknownReason: reasons.noMerged
+            )
+        case .outputTokensPerFinishedFamily:
+            return TokenUsageFormatter.tokensPerFamily(
+                metrics?.outputTokensPerMergedFamily,
+                unmeasuredMerged: metrics?.mergedFamiliesOutputTokensUnmeasured ?? 0,
+                unknownReason: reasons.noMerged
+            )
+        case .cacheReadTokensPerFinishedFamily:
+            return TokenUsageFormatter.tokensPerFamily(
+                metrics?.cacheReadTokensPerMergedFamily,
+                unmeasuredMerged: metrics?.mergedFamiliesCacheReadTokensUnmeasured ?? 0,
                 unknownReason: reasons.noMerged
             )
         case .mergeRate:
@@ -169,6 +189,10 @@ enum FamilyOutcomeMetric: String, CaseIterable, Equatable, Sendable {
         switch self {
         case .tokensPerFinishedFamily:
             return TokenUsageFormatter.signedTokenDelta(deltas?.tokensPerMergedFamily)
+        case .outputTokensPerFinishedFamily:
+            return TokenUsageFormatter.signedTokenDelta(deltas?.outputTokensPerMergedFamily)
+        case .cacheReadTokensPerFinishedFamily:
+            return TokenUsageFormatter.signedTokenDelta(deltas?.cacheReadTokensPerMergedFamily)
         case .mergeRate:
             return TokenUsageFormatter.signedPercentagePointDelta(deltas?.mergeRate)
         case .revisionsPerFamily:

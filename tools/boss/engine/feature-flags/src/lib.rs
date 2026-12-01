@@ -62,9 +62,9 @@ pub use experiments::{
     MIN_REVIEW_CHANGED_LINES_TREATMENT, POST_MERGE_REVIEW_SLIM_AB_SPLIT_FLAG, POST_MERGE_REVIEW_SLIM_EXPERIMENT,
     REVIEW_GUIDE_WHEN_READY_AB_SPLIT_FLAG, REVIEW_GUIDE_WHEN_READY_EXPERIMENT, REVISION_GATE_BAR_AB_SPLIT_FLAG,
     REVISION_GATE_BAR_EXPERIMENT, SUPERVISOR_STANDARD_TIER_AB_SPLIT_FLAG, SUPERVISOR_STANDARD_TIER_EXPERIMENT,
-    TOKEN_EXPERIMENTS_FLAG, TREATMENT_BUCKET_LIMIT, WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, WORKER_AUTOCOMPACT_EXPERIMENT,
-    ab_split_flag_name, assign_arm, experiment_state, is_valid_key, list_experiments, resolve_arms,
-    resolve_coordinator_arms,
+    TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG, TERSE_WORKER_OUTPUT_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG, TREATMENT_BUCKET_LIMIT,
+    WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, WORKER_AUTOCOMPACT_EXPERIMENT, ab_split_flag_name, assign_arm, experiment_state,
+    is_valid_key, list_experiments, resolve_arms, resolve_coordinator_arms,
 };
 
 /// One feature flag entry in the registry. The registry is the
@@ -538,6 +538,33 @@ pub const REGISTRY: &[FeatureFlagSpec] = &[
              one arm. On: half of families are treated and the rest are control. Off: every family is treated. Has \
              no effect while `batched_search` is off. DEFAULT ON, so switching `batched_search` on starts the \
              split; turn this off to treat every family.",
+        category: EXPERIMENT_FLAG_CATEGORY,
+        default_enabled: true,
+        capability_id: None,
+    },
+    FeatureFlagSpec {
+        name: TERSE_WORKER_OUTPUT_EXPERIMENT,
+        description: "Experiment `terse_worker_output` (lane `worker_prompt`, held behind `batched_search` and \
+             `blocking_waits`). Treated Standard workers on every driver are told not to narrate, announce next \
+             steps, or recap between tool calls while preserving PR titles/bodies, commit messages, requested \
+             documents, required structured markers, and answers to questions or probes. Which PR families are \
+             treated is decided by `terse_worker_output_ab_split`, and every launch records its family's arm in the \
+             execution's launch record so the arms can be compared in `boss cost experiment` and the Token Usage \
+             window. Has no effect while `token_experiments` is off, and is held back while an earlier-registered \
+             experiment in the `worker_prompt` lane (`batched_search` or `blocking_waits`) is on. DEFAULT OFF: ships \
+             inert. Kill switch: set false and the next launch gets today's prompt; a worker already running keeps \
+             the one it started with.",
+        category: EXPERIMENT_FLAG_CATEGORY,
+        default_enabled: false,
+        capability_id: None,
+    },
+    FeatureFlagSpec {
+        name: TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG,
+        description: "Run `terse_worker_output` as an A/B experiment on half of PR families, chosen by a stable hash \
+             of the PR family and the experiment key. A work item and all of its revisions, reviews and guides share \
+             one arm. On: half of families are treated and the rest are control. Off: every family is treated. Has \
+             no effect while `terse_worker_output` is off. DEFAULT ON, so switching `terse_worker_output` on starts \
+             the split; turn this off to treat every family.",
         category: EXPERIMENT_FLAG_CATEGORY,
         default_enabled: true,
         capability_id: None,
