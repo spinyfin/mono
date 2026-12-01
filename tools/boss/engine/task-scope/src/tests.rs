@@ -191,3 +191,53 @@ async fn blocking_read_handlers_cancel_their_timers_and_inherit_child_ownership(
     assert_eq!(handle.unwrap().await.unwrap(), None);
     assert!(dropped.load(Ordering::SeqCst));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_returns_at_deadline_when_a_task_blocks_inside_a_poll() {
+    let (started, ready) = oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    run(async {
+        spawn(async move {
+            started.send(()).unwrap();
+            // Synchronous block inside one poll: abort() cannot interrupt it.
+            let _ = released.recv();
+        });
+        ready.await.unwrap();
+        let shared = CURRENT.with(Arc::clone);
+        let begun = std::time::Instant::now();
+        shared.shutdown(Duration::from_millis(100)).await;
+        assert!(
+            begun.elapsed() < Duration::from_secs(4),
+            "shutdown must give up at its deadline"
+        );
+        assert_eq!(
+            shared.state.lock().unwrap().tasks.len(),
+            1,
+            "stuck task is still registered"
+        );
+        release.send(()).unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn consecutive_shutdowns_with_a_stuck_task_pay_one_timeout() {
+    let shared = Shared::default();
+    // A registration that never completes, as a task wedged in synchronous work would be.
+    shared.state.lock().unwrap().tasks.insert(
+        0,
+        Entry {
+            abort: None,
+            spawned_at: Location::caller(),
+        },
+    );
+    let started = tokio::time::Instant::now();
+    shared.shutdown(DRAIN_TIMEOUT).await;
+    assert_eq!(started.elapsed(), DRAIN_TIMEOUT);
+    shared.shutdown(DRAIN_TIMEOUT).await;
+    assert_eq!(
+        started.elapsed(),
+        DRAIN_TIMEOUT,
+        "second shutdown must return immediately"
+    );
+}

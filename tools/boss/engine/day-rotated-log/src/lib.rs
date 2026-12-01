@@ -51,7 +51,17 @@ where
     fn with_clock(dir: impl Into<PathBuf>, file_prefix: &'static str, clock: fn() -> u128) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         if tokio::runtime::Handle::try_current().is_ok() {
-            boss_task_scope::spawn(writer_task(dir.into(), file_prefix, rx, clock));
+            let writer = Writer {
+                rx,
+                sink: Sink {
+                    dir: dir.into(),
+                    file_prefix,
+                    clock,
+                    current_date: String::new(),
+                    file: None,
+                },
+            };
+            boss_task_scope::spawn(writer.run());
         }
         Self { tx }
     }
@@ -63,42 +73,56 @@ where
     }
 }
 
-async fn writer_task<T>(
+/// Owns the file handle and the receiver. Cancelling the writer task (engine
+/// scope shutdown) drops this value, and its `Drop` writes every record still
+/// queued so records emitted just before shutdown are not lost.
+struct Writer<T: Serialize + TimestampedRecord> {
+    rx: mpsc::UnboundedReceiver<T>,
+    sink: Sink,
+}
+
+struct Sink {
     dir: PathBuf,
     file_prefix: &'static str,
-    mut rx: mpsc::UnboundedReceiver<T>,
     clock: fn() -> u128,
-) where
-    T: Serialize + TimestampedRecord,
-{
-    use std::io::Write;
+    current_date: String,
+    file: Option<std::fs::File>,
+}
 
-    let mut current_date = String::new();
-    let mut file: Option<std::fs::File> = None;
+impl<T: Serialize + TimestampedRecord> Writer<T> {
+    async fn run(mut self) {
+        while let Some(rec) = self.rx.recv().await {
+            self.sink.write(rec);
+        }
+    }
+}
 
-    while let Some(rec) = rx.recv().await {
+impl Sink {
+    fn write<T: Serialize + TimestampedRecord>(&mut self, rec: T) {
+        use std::io::Write;
+
         let date_str = epoch_ms_to_date(rec.ts_epoch_ms());
 
-        if date_str != current_date {
+        if date_str != self.current_date {
             // Date rolled over: close the old file and prune old logs.
-            file = None;
-            prune_old_files_at(&dir, file_prefix, RETAIN_DAYS, clock());
+            self.file = None;
+            prune_old_files_at(&self.dir, self.file_prefix, RETAIN_DAYS, (self.clock)());
         }
 
-        if file.is_none() {
-            if let Err(err) = std::fs::create_dir_all(&dir) {
+        if self.file.is_none() {
+            if let Err(err) = std::fs::create_dir_all(&self.dir) {
                 tracing::warn!(
                     ?err,
-                    prefix = file_prefix,
+                    prefix = self.file_prefix,
                     "day_rotated_log: failed to create log dir; dropping entry"
                 );
-                continue;
+                return;
             }
-            let path = dir.join(format!("{file_prefix}{date_str}.jsonl"));
+            let path = self.dir.join(format!("{}{date_str}.jsonl", self.file_prefix));
             match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
                 Ok(f) => {
-                    file = Some(f);
-                    current_date = date_str;
+                    self.file = Some(f);
+                    self.current_date = date_str;
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -106,12 +130,12 @@ async fn writer_task<T>(
                         path = %path.display(),
                         "day_rotated_log: failed to open log file; dropping entry"
                     );
-                    continue;
+                    return;
                 }
             }
         }
 
-        let Some(ref mut f) = file else { continue };
+        let Some(ref mut f) = self.file else { return };
         match serde_json::to_vec(&rec) {
             Ok(mut bytes) => {
                 bytes.push(b'\n');
@@ -122,6 +146,14 @@ async fn writer_task<T>(
             Err(err) => {
                 tracing::warn!(?err, "day_rotated_log: serialization failed; dropping entry");
             }
+        }
+    }
+}
+
+impl<T: Serialize + TimestampedRecord> Drop for Writer<T> {
+    fn drop(&mut self) {
+        while let Ok(rec) = self.rx.try_recv() {
+            self.sink.write(rec);
         }
     }
 }
@@ -353,6 +385,30 @@ mod tests {
         assert!(
             !stale.exists(),
             "stale pre-seeded file should be pruned when the rollover fires"
+        );
+    }
+
+    #[tokio::test]
+    async fn scope_shutdown_flushes_records_queued_before_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        boss_task_scope::run(async {
+            let logger = DayRotatedLogger::with_clock(dir.path(), "test-", fixed_now_ms);
+            for msg in ["one", "two", "three"] {
+                logger.emit(TestRec {
+                    ts_epoch_ms: NOW_MS,
+                    msg,
+                });
+            }
+            // Cancel the writer before it has had a chance to run.
+            boss_task_scope::shutdown().await;
+        })
+        .await;
+        let path = dir.path().join(format!("test-{}.jsonl", epoch_ms_to_date(NOW_MS)));
+        let contents = std::fs::read_to_string(path).unwrap();
+        assert_eq!(
+            contents.lines().count(),
+            3,
+            "queued records must reach disk: {contents}"
         );
     }
 }
