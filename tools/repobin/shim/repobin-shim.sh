@@ -588,7 +588,7 @@ compute_shim_key() {
   rc_lines="$(collect_effective_bazelrc_lines)"
 
   {
-    printf 'shim-v3\nos=%s\n' "$(uname -sm 2>/dev/null || echo unknown)"
+    printf 'shim-v4\nos=%s\n' "$(uname -sm 2>/dev/null || echo unknown)"
     if [[ "$(uname -s 2>/dev/null || true)" == "Darwin" && -L /var/db/xcode_select_link ]] && command -v perl >/dev/null 2>&1; then
       local xcode_link=""
       xcode_link="$(perl -e 'print readlink("/var/db/xcode_select_link") // ""')"
@@ -606,7 +606,9 @@ compute_shim_key() {
     fi
     printf 'extra_isolated=%s\n' "${extra_isolated_build_flags[*]+"${extra_isolated_build_flags[*]}"}"
     printf 'ci_startup=%s\n' "${CI_BAZEL_STARTUP_FLAGS:-}"
-    printf 'bazel_flags=%s\n' "${REPOBIN_BAZEL_FLAGS:-}"
+    if [[ ${#build_flags[@]} -gt 0 ]]; then
+      printf 'build_flag=%s\n' "${build_flags[@]}"
+    fi
     printf 'dev_dir=%s\nsdkroot=%s\n' "${DEVELOPER_DIR:-}" "${SDKROOT:-}"
     printf '%s\n' "$rc_lines"
 

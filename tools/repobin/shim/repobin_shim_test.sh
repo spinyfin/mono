@@ -390,6 +390,23 @@ run_in "$cached_ws_b" env REPOBIN_CACHE_DIR="$shared_cache" bin/checkleft run
 [[ -f "$bazel_log" ]] || fail "source edit did not trigger a bazel rebuild"
 pass "repobin source edit invalidates shim cache and rebuilds"
 
+# 16b. Step build flags participate in the bootstrap cache identity. Start from
+# the warm, cache-eligible workspace above, then change only the step flags.
+for step_flags in "--compilation_mode=fastbuild --config=ci-strip" "--compilation_mode=opt --config=ci-strip" "--compilation_mode=opt --config=ci-strip --define=feature=on"; do
+  rm -f "$bazel_log" "$repobin_log"
+  run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$shared_cache" REPOBIN_BAZEL_BUILD_FLAGS="$step_flags" bin/checkleft run
+  [[ $rc -eq 0 ]] || fail "step-flags cache miss failed ($rc): $(cat "$tmp/stderr")"
+  [[ -f "$bazel_log" ]] || fail "changed step build flags reused a stale bootstrap"
+  grep -q -- "$step_flags" "$bazel_log" \
+    || fail "bootstrap did not receive step build flags: $(cat "$bazel_log")"
+
+  rm -f "$bazel_log" "$repobin_log"
+  run_in "$cached_ws_a" env PATH="$decoy_dir:$nobazel_dir" REPOBIN_CACHE_DIR="$shared_cache" REPOBIN_BAZEL_BUILD_FLAGS="$step_flags" bin/checkleft run
+  [[ $rc -eq 0 ]] || fail "identical step-flags warm hit failed ($rc): $(cat "$tmp/stderr")"
+  [[ ! -e "$bazel_log" ]] || fail "identical step build flags unexpectedly invoked bazel"
+done
+pass "step build flag changes rebuild bootstrap; identical values hit cache"
+
 # 17. Concurrent workspaces on a cold shim cache share a single bazel build.
 slow_dir="$tmp/slow-fakebin"
 slow_build_count="$tmp/slow-build-count"
