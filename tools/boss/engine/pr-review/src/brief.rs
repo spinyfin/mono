@@ -468,7 +468,7 @@ fn render_rejected_findings(findings: &[RejectedFindingContext]) -> String {
              worker recorded why each is wrong, and the engine kept the record). **Do NOT raise any of \
              them again** — the same finding, or the same concern worded differently — unless you can \
              give NEW evidence that the worker's evidence is wrong or no longer holds (a `file:line` \
-             that contradicts it, a failing command, a test). If you do, start the finding's detail \
+             that contradicts it, a failing command, a test). If you do, start the leaf finding's `problem` field \
              with a labelled line exactly like this:\n\n\
              New evidence:\n\
              <file:line, failing command, or test; say what is new>\n\n\

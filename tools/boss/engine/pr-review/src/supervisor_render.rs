@@ -267,6 +267,8 @@ pub fn render_supervisor_initial_prompt(
          }}\n\
          ```\n\
          \n\
+         When a leaf's `problem` begins with a `New evidence:` block, copy that block verbatim to the start of the consolidated `detail` for that finding.\n\
+         Preserve the label and evidence body when merging findings.\n\
          `findings` may be empty only if every leaf finding was rejected (or every leaf report was\n\
          clean). `rejected` may be empty when every leaf finding was merged into a consolidated\n\
          finding. `contradictions` may be empty when nothing conflicted. Omit `location` when it\n\
@@ -380,6 +382,8 @@ mod tests {
             &reports,
             "org/repo",
         );
+        assert!(prompt.contains("copy that block verbatim to the start of the consolidated `detail`"));
+        assert!(prompt.contains("When a leaf's `problem` begins with a `New evidence:` block"));
         assert!(prompt.contains("### claude reviewer"));
         assert!(prompt.contains("### codex reviewer"));
         assert!(prompt.contains("\"$BOSS_BIN\" propose review-verdict --batch-id rvb_1 --verdict-file"));

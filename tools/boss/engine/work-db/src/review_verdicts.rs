@@ -279,6 +279,9 @@ pub struct ReviewVerdict {
     pub gate_outcome: String,
     pub revision_task_id: Option<String>,
     pub created_at: String,
+    /// Finding ids withheld from remediation because a prior rejection still stands.
+    #[builder(default)]
+    pub held_back_finding_ids: Vec<String>,
 }
 
 fn map_review_verdict(row: &rusqlite::Row) -> rusqlite::Result<ReviewVerdict> {
@@ -292,6 +295,8 @@ fn map_review_verdict(row: &rusqlite::Row) -> rusqlite::Result<ReviewVerdict> {
         gate_outcome: row.get(6)?,
         revision_task_id: row.get(7)?,
         created_at: row.get(8)?,
+        held_back_finding_ids: serde_json::from_str(&row.get::<_, String>(9)?)
+            .map_err(|err| rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::new(err)))?,
     })
 }
 
@@ -312,7 +317,7 @@ fn latest_review_verdict_in(conn: &rusqlite::Connection, work_item_id: &str) -> 
         .join(", ");
     let sql = format!(
         "SELECT id, execution_id, work_item_id, head_sha, findings_count,
-                revision_warranted, gate_outcome, revision_task_id, created_at
+                revision_warranted, gate_outcome, revision_task_id, created_at, held_back_finding_ids_json
          FROM pr_review_verdicts
          WHERE work_item_id = ?1
            AND gate_outcome NOT IN ({placeholders})
@@ -518,7 +523,7 @@ impl WorkDb {
         let conn = self.connect()?;
         conn.query_row(
             "SELECT id, execution_id, work_item_id, head_sha, findings_count,
-                    revision_warranted, gate_outcome, revision_task_id, created_at
+                    revision_warranted, gate_outcome, revision_task_id, created_at, held_back_finding_ids_json
              FROM pr_review_verdicts
              WHERE execution_id = ?1",
             params![execution_id],
@@ -538,7 +543,7 @@ impl WorkDb {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
             "SELECT id, execution_id, work_item_id, head_sha, findings_count,
-                    revision_warranted, gate_outcome, revision_task_id, created_at
+                    revision_warranted, gate_outcome, revision_task_id, created_at, held_back_finding_ids_json
              FROM pr_review_verdicts
              WHERE work_item_id = ?1
              ORDER BY created_at DESC, id DESC",

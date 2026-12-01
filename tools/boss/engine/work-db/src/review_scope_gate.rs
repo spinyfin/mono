@@ -231,24 +231,26 @@ pub(crate) struct HeldBackRejection {
 pub(crate) fn detail_states_new_evidence(detail: &str) -> bool {
     let mut waiting_for_body = false;
     for raw in detail.lines() {
-        let line = raw.trim();
+        let line = raw.replace("**", "").replace("__", "");
+        let line = line.trim();
         if waiting_for_body {
             if line.is_empty() {
                 continue;
             }
             return evidence_body_is_positive(line);
         }
-        let Some((label, rest)) = line.split_once(':') else {
+        let normalized = line.to_ascii_lowercase();
+        let Some(start) = normalized.find("new evidence:") else {
             continue;
         };
-        let label_norm = label.trim().to_ascii_lowercase();
-        if label_norm == "no new evidence" {
+        let prefix = normalized[..start].trim_end();
+        if prefix.split_whitespace().next_back() == Some("no") {
             return false;
         }
-        if label_norm != "new evidence" {
+        if prefix.ends_with(|c: char| c.is_alphanumeric()) && !normalized[..start].ends_with(char::is_whitespace) {
             continue;
         }
-        let rest = rest.trim();
+        let rest = line[start + "new evidence:".len()..].trim();
         if rest.is_empty() {
             waiting_for_body = true;
             continue;
@@ -259,23 +261,17 @@ pub(crate) fn detail_states_new_evidence(detail: &str) -> bool {
 }
 
 fn evidence_body_is_positive(body: &str) -> bool {
-    let body = body.trim().to_ascii_lowercase();
-    if body.is_empty()
-        || matches!(body.as_str(), "none" | "n/a" | "na" | "no" | "nil" | "not applicable")
-        || body.starts_with("no ")
-        || body.starts_with("none ")
-        || body.starts_with("not ")
-    {
-        return false;
-    }
-    true
+    let body = body.trim().trim_end_matches(['.', ';', '!']).to_ascii_lowercase();
+    !body.is_empty() && !matches!(body.as_str(), "none" | "n/a" | "no new evidence")
 }
 
-fn may_silence_standing_rejection(prior: &StandingRejection) -> bool {
-    match prior.severity.as_str() {
-        "critical" | "high" => prior.owner_answer.as_deref() == Some(ANSWER_CONFIRMED),
-        _ => true,
-    }
+fn may_silence_standing_rejection(prior: &StandingRejection, finding: &ConsolidatedFinding) -> bool {
+    let high_prior = matches!(prior.severity.as_str(), "critical" | "high");
+    let high_reraise = matches!(
+        finding.severity,
+        boss_pr_review::ReviewFindingSeverity::Critical | boss_pr_review::ReviewFindingSeverity::High
+    );
+    !(high_prior || high_reraise) || prior.owner_answer.as_deref() == Some(ANSWER_CONFIRMED)
 }
 
 /// Standing (non-overturned) rejections on `cycle_root_id` and its revision
@@ -301,10 +297,9 @@ pub(crate) fn standing_rejections_for_cycle(conn: &Connection, cycle_root_id: &s
         "SELECT work_item_id, finding_id, disposition, evidence, severity, owner_answer
          FROM pr_review_finding_dispositions
          WHERE work_item_id IN (SELECT value FROM json_each(?1))
-           AND (owner_answer IS NULL OR owner_answer != ?2)
          ORDER BY created_at, id",
     )?;
-    let rows = stmt.query_map(params![ids_json, ANSWER_OVERTURNED], |row| {
+    let rows = stmt.query_map(params![ids_json], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
@@ -314,7 +309,7 @@ pub(crate) fn standing_rejections_for_cycle(conn: &Connection, cycle_root_id: &s
             row.get::<_, Option<String>>(5)?,
         ))
     })?;
-    let mut standing = Vec::new();
+    let mut latest = HashMap::new();
     for row in rows {
         let (work_item_id, finding_id, disposition, evidence, severity, owner_answer) = row?;
         let Some(finding) = parsed_by_task
@@ -323,7 +318,7 @@ pub(crate) fn standing_rejections_for_cycle(conn: &Connection, cycle_root_id: &s
         else {
             continue;
         };
-        standing.push(StandingRejection {
+        let rejection = StandingRejection {
             finding_id,
             title: finding.title.clone(),
             file: finding.file.clone(),
@@ -331,9 +326,13 @@ pub(crate) fn standing_rejections_for_cycle(conn: &Connection, cycle_root_id: &s
             disposition,
             severity,
             owner_answer,
-        });
+        };
+        latest.insert(rejection.key(), rejection);
     }
-    Ok(standing)
+    Ok(latest
+        .into_values()
+        .filter(|row| row.owner_answer.as_deref() != Some(ANSWER_OVERTURNED))
+        .collect())
 }
 
 /// Hold back ordinary findings whose `(file, title)` identity matches a
@@ -359,7 +358,7 @@ pub(crate) fn hold_back_standing_rejections(
                     silenced: false,
                 });
             }
-            Some(prior) if may_silence_standing_rejection(prior) => {
+            Some(prior) if may_silence_standing_rejection(prior, finding) => {
                 held.push(HeldBackRejection {
                     prior: (*prior).clone(),
                     finding_id: finding.id.clone(),
@@ -1349,6 +1348,48 @@ mod tests {
         assert_eq!(held.len(), 1);
         assert!(!held[0].silenced);
         assert!(!held[0].included_with_new_evidence);
+    }
+
+    #[test]
+    fn evidence_label_accepts_markdown_and_negative_facts() {
+        for detail in [
+            "**New evidence:** src/lib.rs:12 now panics.",
+            "- New evidence: src/lib.rs:12 now panics.",
+            "> __New evidence:__ src/lib.rs:12 now panics.",
+            "The implementation changed. New evidence: src/lib.rs:12 now panics.",
+            "New evidence: No bounds check remains at src/lib.rs:12; an empty input panics at line 18.",
+            "New evidence: Not all callers check the index.",
+            "New evidence: None of the callers check the index.",
+        ] {
+            assert!(detail_states_new_evidence(detail), "{detail}");
+        }
+        for detail in [
+            "New evidence: none",
+            "New evidence: n/a",
+            "New evidence: no new evidence.",
+            "**No new evidence:** same issue.",
+            "no new evidence; the same issue remains",
+        ] {
+            assert!(!detail_states_new_evidence(detail), "{detail}");
+        }
+    }
+
+    #[test]
+    fn unconfirmed_medium_rejection_does_not_silence_critical_reraise() {
+        let prior = StandingRejection {
+            finding_id: "C1".into(),
+            title: "Unchecked index".into(),
+            file: "src/lib.rs".into(),
+            evidence: "bounds checked".into(),
+            disposition: "rejected_premise".into(),
+            severity: "medium".into(),
+            owner_answer: None,
+        };
+        let mut repeat = finding("C9", "src/lib.rs", "Unchecked index", false, None);
+        repeat.severity = ReviewFindingSeverity::Critical;
+        let (ordinary, held) = hold_back_standing_rejections(&[repeat], &[prior]);
+        assert_eq!(ordinary.len(), 1);
+        assert!(!held[0].silenced);
     }
 
     #[test]

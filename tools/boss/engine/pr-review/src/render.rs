@@ -968,7 +968,7 @@ pub fn render_batch_reviewer_initial_prompt(
                \"file\": \"path/to/file.rs\",\n\
                \"location\": \"fn foo, ~L42\",\n\
                \"title\": \"<short scannable title>\",\n\
-               \"problem\": \"<concrete defect>\",\n\
+               \"problem\": \"<concrete defect; for a re-raise, start problem with New evidence: and its evidence block>\",\n\
                \"impact\": \"<why the defect matters>\",\n\
                \"suggested_fix\": \"<specific repair>\",\n\
                \"static_evidence\": \"<file and code-path evidence>\",\n\
