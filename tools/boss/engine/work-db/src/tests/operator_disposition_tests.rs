@@ -522,6 +522,83 @@ fn engine_cancels_a_stale_waiting_execution_when_the_card_will_not_autostart() {
     );
 }
 
+/// A parked autostart card that still holds a leftover wait must keep that
+/// wait when its prerequisite finishes. Parking owns the occupancy; the
+/// leftover-wait sweep must not cancel it, and un-park plus the stuck-wait
+/// sweep must promote a worker.
+#[test]
+fn engine_keeps_a_parked_items_leftover_wait_until_unpark() {
+    let db = open();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id.clone(), "Parked follow-up");
+    let prereq = create_test_chore(&db, product.id.clone(), "Finished wait");
+    crate::work_dependencies::insert_edge(
+        &db.connect().unwrap(),
+        &chore.id,
+        &prereq.id,
+        crate::work_dependencies::RELATION_BLOCKS,
+        "1",
+    )
+    .unwrap();
+    db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(chore.id.clone())
+            .kind(ExecutionKind::ChoreImplementation)
+            .status(ExecutionStatus::WaitingDependency)
+            .build(),
+    )
+    .unwrap();
+    db.park_work_item_as_actor(&chore.id, true, Some("not now"), "human")
+        .unwrap();
+    // Direct park cancels never-started occupancy; re-plant the leftover wait
+    // so the sweep sees the parked row in the same state a leftover
+    // `waiting_dependency` occupancy would have when the prerequisite finishes.
+    let waiting = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::WaitingDependency)
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&prereq.id])
+        .unwrap();
+
+    db.promote_todo_autostart_stuck_executions().unwrap();
+
+    assert!(
+        db.is_parked(&chore.id).unwrap(),
+        "the card stays parked through the sweep"
+    );
+    let executions = db.list_executions(Some(&chore.id)).unwrap();
+    let leftover = executions.iter().find(|execution| execution.id == waiting.id).unwrap();
+    assert_eq!(
+        leftover.status,
+        ExecutionStatus::WaitingDependency,
+        "leftover wait on a parked card must not be cancelled"
+    );
+    assert!(
+        !executions
+            .iter()
+            .any(|execution| execution.status == ExecutionStatus::Ready),
+        "a parked card must not mint a ready worker"
+    );
+
+    db.park_work_item_as_actor(&chore.id, false, None, "human").unwrap();
+    db.promote_todo_autostart_stuck_executions().unwrap();
+
+    let executions = db.list_executions(Some(&chore.id)).unwrap();
+    assert!(
+        executions
+            .iter()
+            .any(|execution| execution.status == ExecutionStatus::Ready),
+        "un-park plus the stuck-wait sweep must promote a worker"
+    );
+}
+
 struct Asked {
     product: String,
     chore: String,

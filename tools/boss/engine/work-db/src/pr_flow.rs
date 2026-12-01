@@ -28,11 +28,10 @@ pub const DELETION_SIGNOFF_BLOCKED_REASON: &str = "deletion_signoff";
 
 pub use boss_protocol::WorkerFailureBasis;
 
-/// Park a work item for a worker failure (or, when `question` is set, for an
-/// awaiting-operator-answer hold) using the same status-audit writes as
-/// runtime `record_worker_failure_or_question`. Spawn-time dialog refusals
-/// go through `finish_execution_run` so this write shares that transaction
-/// instead of terminalizing the execution first.
+/// Park a work item for a worker failure, or an awaiting-operator-answer hold
+/// when `question` is set, using the same status-audit writes as runtime
+/// `record_worker_failure_or_question`. Spawn-time dialog refusals share this
+/// write via `finish_execution_run` instead of terminalizing first.
 pub(crate) fn park_task_for_worker_failure_basis(
     tx: &rusqlite::Transaction<'_>,
     work_item_id: &str,
@@ -2956,7 +2955,6 @@ pub use crate::operator_answer_outcome::OperatorAnswerOutcome;
 pub(super) use crate::proposals::{
     authorization_block, choice_block, declined_block, file_count_bypass_authorization_block,
 };
-
 #[cfg(test)]
 #[path = "pr_flow_tests.rs"]
 mod tests;
