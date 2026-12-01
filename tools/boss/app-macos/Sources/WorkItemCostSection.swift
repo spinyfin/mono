@@ -70,7 +70,11 @@ struct WorkItemCostSection: View {
             .disabled(!model.isConnected)
             .help(model.isConnected ? "Refresh cost" : "Waiting for engine connection")
             Button("Open in Token Usage") {
-                model.requestTokenUsageFocus(workItemId: workItemId)
+                model.requestTokenUsageFocus(
+                    workItemId: workItemId,
+                    firstRunCreatedAtEpochS: state.report?.firstRunCreatedAtEpochS,
+                    lastRunCreatedAtEpochS: state.report?.lastRunCreatedAtEpochS
+                )
                 openWindow(id: "token-usage")
             }
             .buttonStyle(.link)

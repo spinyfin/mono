@@ -184,6 +184,7 @@ struct CallStats: Codable, Equatable, Hashable, Sendable {
 struct CostMeasurement: Codable, Equatable, Hashable, Sendable {
     var usageUnavailable: [String]
     var tokensPartial: Bool
+    var containsGross: Bool
     var agentActiveMs: Int64
     var cacheCreationTokens: Int64?
     var cacheReadTokens: Int64?
@@ -196,6 +197,59 @@ struct CostMeasurement: Codable, Equatable, Hashable, Sendable {
     var runsZero: UInt32
     var totalTokens: Int64
     var estimatedUsd: Double?
+
+    init(
+        usageUnavailable: [String],
+        tokensPartial: Bool,
+        containsGross: Bool = false,
+        agentActiveMs: Int64,
+        cacheCreationTokens: Int64?,
+        cacheReadTokens: Int64?,
+        estimatedUsdPartial: Bool,
+        inputTokens: Int64?,
+        outputTokens: Int64?,
+        runsMeasured: UInt32,
+        runsTotal: UInt32,
+        runsUnmeasured: UInt32,
+        runsZero: UInt32,
+        totalTokens: Int64,
+        estimatedUsd: Double?
+    ) {
+        self.usageUnavailable = usageUnavailable
+        self.tokensPartial = tokensPartial
+        self.containsGross = containsGross
+        self.agentActiveMs = agentActiveMs
+        self.cacheCreationTokens = cacheCreationTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.estimatedUsdPartial = estimatedUsdPartial
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.runsMeasured = runsMeasured
+        self.runsTotal = runsTotal
+        self.runsUnmeasured = runsUnmeasured
+        self.runsZero = runsZero
+        self.totalTokens = totalTokens
+        self.estimatedUsd = estimatedUsd
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        usageUnavailable = try c.decodeIfPresent([String].self, forKey: .usageUnavailable) ?? []
+        tokensPartial = try c.decodeIfPresent(Bool.self, forKey: .tokensPartial) ?? false
+        containsGross = try c.decodeIfPresent(Bool.self, forKey: .containsGross) ?? false
+        agentActiveMs = try c.decode(Int64.self, forKey: .agentActiveMs)
+        cacheCreationTokens = try c.decodeIfPresent(Int64.self, forKey: .cacheCreationTokens)
+        cacheReadTokens = try c.decodeIfPresent(Int64.self, forKey: .cacheReadTokens)
+        estimatedUsdPartial = try c.decodeIfPresent(Bool.self, forKey: .estimatedUsdPartial) ?? false
+        inputTokens = try c.decodeIfPresent(Int64.self, forKey: .inputTokens)
+        outputTokens = try c.decodeIfPresent(Int64.self, forKey: .outputTokens)
+        runsMeasured = try c.decode(UInt32.self, forKey: .runsMeasured)
+        runsTotal = try c.decode(UInt32.self, forKey: .runsTotal)
+        runsUnmeasured = try c.decode(UInt32.self, forKey: .runsUnmeasured)
+        runsZero = try c.decode(UInt32.self, forKey: .runsZero)
+        totalTokens = try c.decode(Int64.self, forKey: .totalTokens)
+        estimatedUsd = try c.decodeIfPresent(Double.self, forKey: .estimatedUsd)
+    }
 
     static let empty = CostMeasurement(
         usageUnavailable: [],

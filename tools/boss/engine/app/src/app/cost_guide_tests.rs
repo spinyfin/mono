@@ -176,6 +176,20 @@ async fn the_top_report_ranks_review_guide_runs_against_their_owning_task() {
         }],
         "the excluded run is still identifiable as a review guide"
     );
+    let impl_row = report.rows.iter().find(|row| row.run_id == "r_impl").unwrap();
+    assert_eq!(impl_row.input_convention, boss_protocol::InputConvention::Net);
+    assert!(
+        impl_row.caveats.iter().any(|c| c.code == "subagents_excluded"),
+        "a Claude ranked run must carry subagents_excluded, got {:?}",
+        impl_row.caveats
+    );
+    let guide_row = report.rows.iter().find(|row| row.run_id == "r_guide").unwrap();
+    assert_eq!(guide_row.input_convention, boss_protocol::InputConvention::Gross);
+    assert!(
+        guide_row.caveats.iter().any(|c| c.code == "gross_input"),
+        "a Codex ranked run must carry gross_input, got {:?}",
+        guide_row.caveats
+    );
 }
 
 #[tokio::test]
@@ -216,6 +230,13 @@ async fn a_tasks_cost_report_includes_the_review_guides_generated_for_its_pr() {
     );
     assert_eq!(report.overall.total_tokens, 18 + 650);
     assert_eq!((report.overall.runs_total, report.overall.runs_unmeasured), (3, 1));
+    assert!(
+        report.overall.contains_gross,
+        "the item includes a Codex guide run, so the total is gross"
+    );
+    assert_eq!(report.first_run_created_at_epoch_s, Some(2000));
+    assert_eq!(report.last_run_created_at_epoch_s, Some(2700));
+    assert_eq!(report.revisions_included, 0);
 }
 
 #[tokio::test]
@@ -310,4 +331,117 @@ async fn the_usage_series_counts_review_guide_runs_and_charges_them_to_the_compl
         18 + 650,
         "the completed task's cost includes its guides and not the answer agent"
     );
+}
+
+#[tokio::test]
+async fn a_ranked_run_with_a_null_launch_tuple_carries_the_resolved_driver() {
+    let (state, _dir) = seeded_state();
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute_batch(
+            "
+            INSERT INTO work_executions
+                (id, work_item_id, kind, status, repo_remote_url, created_at, finished_at, driver, model,
+                 effort_level, owner_task_id)
+              VALUES ('e_guide_unresolved', 'prgc_1', 'pr_review_guide', 'completed', 'u', '2550', '2580',
+                      NULL, 'gpt-6-astra', 'high', 'task_owner');
+            INSERT INTO work_runs
+                (id, execution_id, agent_id, status, created_at, model, input_tokens, output_tokens,
+                 cache_creation_tokens, cache_read_tokens)
+              VALUES ('r_guide_unresolved', 'e_guide_unresolved', 'w', 'completed', '2550', 'gpt-6-astra',
+                      300, 40, 0, 100);
+            ",
+        )
+        .unwrap();
+
+    let payload = reply(
+        &state,
+        handle_get_top_cost_consumers,
+        FrontendRequest::GetTopCostConsumers {
+            since_epoch_s: SINCE,
+            until_epoch_s: UNTIL,
+            limit: 10,
+            estimate_usd: false,
+        },
+    )
+    .await;
+    let FrontendEvent::TopCostConsumers { report } = payload else {
+        panic!("expected TopCostConsumers, got {payload:?}");
+    };
+    let unresolved = report
+        .rows
+        .iter()
+        .find(|row| row.run_id == "r_guide_unresolved")
+        .unwrap_or_else(|| panic!("expected r_guide_unresolved in {:?}", report.rows));
+    assert_eq!(
+        unresolved.driver.as_deref(),
+        Some("codex"),
+        "a NULL launch tuple on a review guide resolves to the same slug the Breakdown shows"
+    );
+    assert_eq!(unresolved.input_convention, boss_protocol::InputConvention::Gross);
+    assert!(
+        unresolved.caveats.iter().any(|c| c.code == "gross_input"),
+        "resolved Codex must still carry gross_input, got {:?}",
+        unresolved.caveats
+    );
+}
+
+#[tokio::test]
+async fn a_work_item_cost_report_folds_in_revision_runs_only_when_asked() {
+    let (state, _dir) = test_server_state();
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute_batch(
+            "
+            INSERT INTO products (id, name, slug, status, created_at, updated_at)
+              VALUES ('p', 'P', 'p', 'active', '1', '1');
+            INSERT INTO tasks (id, product_id, kind, name, status, created_at, updated_at, parent_task_id)
+              VALUES ('task_root', 'p', 'chore', 'Root item', 'done', '1', '1', NULL),
+                     ('task_rev', 'p', 'revision', 'Revision of root', 'done', '2', '2', 'task_root');
+            INSERT INTO work_executions
+                (id, work_item_id, kind, status, repo_remote_url, created_at, finished_at, driver, model,
+                 effort_level)
+              VALUES ('e_root', 'task_root', 'chore_implementation', 'completed', 'u', '2000', '2400', 'claude',
+                      'opus', 'medium'),
+                     ('e_rev', 'task_rev', 'revision_implementation', 'completed', 'u', '3000', '3400', 'claude',
+                      'opus', 'medium');
+            INSERT INTO work_runs
+                (id, execution_id, agent_id, status, created_at, model, input_tokens, output_tokens,
+                 cache_creation_tokens, cache_read_tokens)
+              VALUES ('r_root', 'e_root', 'w', 'completed', '2000', 'claude-opus-5-5', 10, 5, 0, 0),
+                     ('r_rev', 'e_rev', 'w', 'completed', '3000', 'claude-opus-5-5', 40, 10, 0, 0);
+            ",
+        )
+        .unwrap();
+
+    let ask = |include_revisions: bool| FrontendRequest::GetWorkItemCostReport {
+        work_item_id: "task_root".into(),
+        estimate_usd: false,
+        include_revisions,
+    };
+
+    let payload = reply(&state, handle_get_work_item_cost_report, ask(true)).await;
+    let FrontendEvent::WorkItemCostReport { report } = payload else {
+        panic!("expected WorkItemCostReport, got {payload:?}");
+    };
+    assert_eq!(
+        report.overall.runs_total, 2,
+        "the revision's run is folded into the total"
+    );
+    assert_eq!(report.overall.total_tokens, 15 + 50);
+    assert_eq!(report.revisions_included, 1);
+    assert_eq!(report.first_run_created_at_epoch_s, Some(2000));
+    assert_eq!(report.last_run_created_at_epoch_s, Some(3000));
+
+    let payload = reply(&state, handle_get_work_item_cost_report, ask(false)).await;
+    let FrontendEvent::WorkItemCostReport { report } = payload else {
+        panic!("expected WorkItemCostReport, got {payload:?}");
+    };
+    assert_eq!(report.overall.runs_total, 1);
+    assert_eq!(report.overall.total_tokens, 15);
+    assert_eq!(report.revisions_included, 0);
 }

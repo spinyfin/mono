@@ -372,6 +372,56 @@ fn fill_resolved_drivers_with_cache<'a>(
     }
 }
 
+/// Fill NULL launch-tuple drivers on cost records from the same chain the
+/// usage rows request uses. Coordinator sessions are skipped. Callers pass
+/// only the rows they will rank so a window report does not pay.
+fn fill_resolved_cost_drivers(db: &WorkDb, records: &mut [CostRunRecord]) {
+    if records.is_empty() {
+        return;
+    }
+    let mut recorded: Vec<RecordedDriver> = records
+        .iter()
+        .map(
+            |record| match record.driver.as_deref().filter(|slug| !slug.is_empty()) {
+                Some(slug) => RecordedDriver::LaunchTuple(slug.to_owned()),
+                None => RecordedDriver::Unknown,
+            },
+        )
+        .collect();
+    let mut resolved = HashMap::new();
+    fill_resolved_drivers_with_cache(
+        db,
+        records
+            .iter()
+            .map(|record| record.execution_id.as_str())
+            .zip(recorded.iter_mut()),
+        &mut resolved,
+    );
+    for (record, driver) in records.iter_mut().zip(recorded) {
+        if record.driver.as_deref().filter(|slug| !slug.is_empty()).is_none() {
+            record.driver = driver.slug().map(str::to_owned);
+        }
+    }
+}
+
+fn cost_records_for_task_ids(conn: &Connection, task_ids: &[impl AsRef<str>]) -> Result<Vec<CostRunRecord>> {
+    let source = cost_record_source();
+    let owned = execution_owned_by_any_sql("?1");
+    let sql = format!(
+        "SELECT {COST_RECORD_COLUMNS}
+         FROM {source}
+         WHERE {owned}
+         ORDER BY wr.created_at ASC, wr.id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([query_ensure::id_array(task_ids)], map_cost_run_record)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 /// Execution columns of [`UsageExecutionRecord`] in field order of
 /// [`map_usage_execution_record`].
 static USAGE_EXECUTION_COLUMNS: LazyLock<String> = LazyLock::new(|| {
@@ -585,21 +635,11 @@ impl WorkDb {
     /// oldest first: the runs of its own executions and of the review guides
     /// generated for its PR. Backs `boss cost task <id>`.
     pub fn cost_records_for_work_item(&self, work_item_id: &str) -> Result<Vec<CostRunRecord>> {
-        let conn = self.connect()?;
-        let source = cost_record_source();
-        let owned = execution_owned_by_any_sql("?1");
-        let sql = format!(
-            "SELECT {COST_RECORD_COLUMNS}
-             FROM {source}
-             WHERE {owned}
-             ORDER BY wr.created_at ASC, wr.id ASC"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([query_ensure::id_array(&[work_item_id])], map_cost_run_record)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
+        let mut out = {
+            let conn = self.connect()?;
+            cost_records_for_task_ids(&conn, &[work_item_id])?
+        };
+        self.resolve_cost_record_drivers(&mut out);
         Ok(out)
     }
 
@@ -612,28 +652,26 @@ impl WorkDb {
     /// does not un-spend its tokens, and a descendant reachable only through
     /// a tombstone still belongs to the lifetime total.
     pub fn cost_records_for_work_item_with_revisions(&self, work_item_id: &str) -> Result<(Vec<CostRunRecord>, u32)> {
-        let conn = self.connect()?;
-        let mut task_ids = vec![work_item_id.to_owned()];
-        task_ids.extend(chain_helpers::collect_chain_revision_ids_including_deleted(
-            &conn,
-            work_item_id,
-        )?);
-        let revisions = u32::try_from(task_ids.len() - 1).unwrap_or(u32::MAX);
-        let source = cost_record_source();
-        let owned = execution_owned_by_any_sql("?1");
-        let sql = format!(
-            "SELECT {COST_RECORD_COLUMNS}
-             FROM {source}
-             WHERE {owned}
-             ORDER BY wr.created_at ASC, wr.id ASC"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([query_ensure::id_array(&task_ids)], map_cost_run_record)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
+        let (mut out, revisions) = {
+            let conn = self.connect()?;
+            let mut task_ids = vec![work_item_id.to_owned()];
+            task_ids.extend(chain_helpers::collect_chain_revision_ids_including_deleted(
+                &conn,
+                work_item_id,
+            )?);
+            let revisions = u32::try_from(task_ids.len() - 1).unwrap_or(u32::MAX);
+            let out = cost_records_for_task_ids(&conn, &task_ids)?;
+            (out, revisions)
+        };
+        self.resolve_cost_record_drivers(&mut out);
         Ok((out, revisions))
+    }
+
+    /// Fill NULL launch-tuple drivers on `records` from the same chain the
+    /// usage rows request uses. Coordinator sessions are skipped. Pass only
+    /// the rows that will be ranked so a window report does not pay.
+    pub fn resolve_cost_record_drivers(&self, records: &mut [CostRunRecord]) {
+        fill_resolved_cost_drivers(self, records);
     }
 
     /// Every `work_runs` row created in `[since_epoch_s, until_epoch_s)`

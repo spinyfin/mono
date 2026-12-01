@@ -36,6 +36,8 @@ struct CostTopRow: Codable, Equatable, Hashable, Sendable, Identifiable {
     var totalTokens: Int64
     var effortLevel: String?
     var driver: String?
+    var caveats: [UsageCaveat]
+    var inputConvention: InputConvention
     var estimatedUsd: Double?
     var unsplitCacheWrite: Bool
     var model: String?
@@ -60,6 +62,8 @@ struct CostTopRow: Codable, Equatable, Hashable, Sendable, Identifiable {
         totalTokens: Int64,
         effortLevel: String? = nil,
         driver: String? = nil,
+        caveats: [UsageCaveat] = [],
+        inputConvention: InputConvention = .unknown,
         estimatedUsd: Double? = nil,
         unsplitCacheWrite: Bool = false,
         model: String? = nil,
@@ -81,6 +85,8 @@ struct CostTopRow: Codable, Equatable, Hashable, Sendable, Identifiable {
         self.totalTokens = totalTokens
         self.effortLevel = effortLevel
         self.driver = driver
+        self.caveats = caveats
+        self.inputConvention = inputConvention
         self.estimatedUsd = estimatedUsd
         self.unsplitCacheWrite = unsplitCacheWrite
         self.model = model
@@ -107,6 +113,8 @@ struct CostTopRow: Codable, Equatable, Hashable, Sendable, Identifiable {
         totalTokens = try c.decode(Int64.self, forKey: .totalTokens)
         effortLevel = try c.decodeIfPresent(String.self, forKey: .effortLevel)
         driver = try c.decodeIfPresent(String.self, forKey: .driver)
+        caveats = try c.decodeIfPresent([UsageCaveat].self, forKey: .caveats) ?? []
+        inputConvention = try c.decodeIfPresent(InputConvention.self, forKey: .inputConvention) ?? .unknown
         estimatedUsd = try c.decodeIfPresent(Double.self, forKey: .estimatedUsd)
         unsplitCacheWrite = try c.decodeIfPresent(Bool.self, forKey: .unsplitCacheWrite) ?? false
         model = try c.decodeIfPresent(String.self, forKey: .model)
@@ -167,6 +175,10 @@ struct TaskCostReport: Codable, Equatable, Hashable, Sendable {
     /// Revision tasks folded into `overall`; zero when the request did not ask
     /// for revisions or the item has none.
     var revisionsIncluded: UInt32
+    /// Inclusive created_at of the oldest run in this report.
+    var firstRunCreatedAtEpochS: Int64?
+    /// Inclusive created_at of the newest run in this report.
+    var lastRunCreatedAtEpochS: Int64?
 
     init(
         workItemId: String,
@@ -176,7 +188,9 @@ struct TaskCostReport: Codable, Equatable, Hashable, Sendable {
         name: String,
         overall: CostMeasurement,
         pricingGaps: [String] = [],
-        revisionsIncluded: UInt32 = 0
+        revisionsIncluded: UInt32 = 0,
+        firstRunCreatedAtEpochS: Int64? = nil,
+        lastRunCreatedAtEpochS: Int64? = nil
     ) {
         self.workItemId = workItemId
         self.shortId = shortId
@@ -186,6 +200,8 @@ struct TaskCostReport: Codable, Equatable, Hashable, Sendable {
         self.overall = overall
         self.pricingGaps = pricingGaps
         self.revisionsIncluded = revisionsIncluded
+        self.firstRunCreatedAtEpochS = firstRunCreatedAtEpochS
+        self.lastRunCreatedAtEpochS = lastRunCreatedAtEpochS
     }
 
     init(from decoder: Decoder) throws {
@@ -198,6 +214,8 @@ struct TaskCostReport: Codable, Equatable, Hashable, Sendable {
         overall = try c.decode(CostMeasurement.self, forKey: .overall)
         pricingGaps = try c.decodeIfPresent([String].self, forKey: .pricingGaps) ?? []
         revisionsIncluded = try c.decodeIfPresent(UInt32.self, forKey: .revisionsIncluded) ?? 0
+        firstRunCreatedAtEpochS = try c.decodeIfPresent(Int64.self, forKey: .firstRunCreatedAtEpochS)
+        lastRunCreatedAtEpochS = try c.decodeIfPresent(Int64.self, forKey: .lastRunCreatedAtEpochS)
     }
 
     static func parse(_ value: Any) -> TaskCostReport? {
@@ -225,6 +243,8 @@ typealias WorkItemCostSessionState = UsageRequestState<TaskCostReport>
 struct TokenUsageFocusRequest: Equatable, Sendable {
     var workItemId: String
     var token: UUID = UUID()
+    var firstRunCreatedAtEpochS: Int64? = nil
+    var lastRunCreatedAtEpochS: Int64? = nil
 }
 
 /// Whether a pending "Open in Token Usage" jump should select, wait, drop, or
@@ -244,13 +264,32 @@ enum TokenUsageFocusOutcome: Equatable, Sendable {
 }
 
 enum TokenUsageFocus {
-    /// The jump asks for unscoped all-history rows: no grouping, no filters,
-    /// no experiment, window starting at epoch 0.
-    static func queryMatchesJump(_ query: TokenUsageQuery) -> Bool {
-        query.sinceEpochS == 0
-            && query.filters.isEmpty
-            && query.groupBy.isEmpty
-            && query.experiment == nil
+    /// Half-open `[since, until)` covering every run in the work-item cost
+    /// report. `nil` when the report has no runs, in which case the jump keeps
+    /// all-history.
+    static func jumpBounds(from request: TokenUsageFocusRequest) -> (since: Int64, until: Int64)? {
+        guard let first = request.firstRunCreatedAtEpochS, let last = request.lastRunCreatedAtEpochS else {
+            return nil
+        }
+        let start = min(first, last)
+        let inclusiveEnd = max(first, last)
+        // Exclusive until: include the newest run without overflowing Int64.max.
+        let until = inclusiveEnd == Int64.max ? inclusiveEnd : inclusiveEnd + 1
+        return (start, until)
+    }
+
+    /// The jump's own query: no grouping, no filters, no experiment, revisions
+    /// rolled up, and either the item's run span or unscoped all-history.
+    static func queryMatchesJump(_ query: TokenUsageQuery, request: TokenUsageFocusRequest) -> Bool {
+        guard query.filters.isEmpty,
+              query.groupBy.isEmpty,
+              query.experiment == nil,
+              query.rollUpRevisions
+        else { return false }
+        if let bounds = jumpBounds(from: request) {
+            return query.sinceEpochS == bounds.since && query.untilEpochS == bounds.until
+        }
+        return query.sinceEpochS == 0
     }
 
     /// `matchesIntendedQuery` is true only for the unscoped all-history report

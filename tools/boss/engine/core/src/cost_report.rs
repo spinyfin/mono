@@ -15,11 +15,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use boss_protocol::{
-    CostBucket, CostTopRow, CostUnmeasuredCoordinatorRow, DRIVER_SLUG_AGY, DRIVER_SLUG_GROK, ExecutionCostRow,
-    TaskCostReport, TopCostReport, WindowCostReport,
+    COORDINATOR_USAGE_KIND, CostBucket, CostTopRow, CostUnmeasuredCoordinatorRow, DRIVER_SLUG_AGY, DRIVER_SLUG_CLAUDE,
+    DRIVER_SLUG_GROK, ExecutionCostRow, InputConvention, TaskCostReport, TopCostReport, UsageCaveat, WindowCostReport,
 };
 
-use boss_usage_report::{RunFold, RunSample, RunTokens, UsdOutcome, cause};
+use boss_usage_report::{RunFold, RunSample, RunTokens, UsdOutcome, cause, caveat, input_convention};
 
 use crate::cost_pricing;
 
@@ -401,6 +401,70 @@ fn run_tokens(record: &CostRunRecord) -> RunTokens {
     }
 }
 
+fn record_driver_slug(record: &CostRunRecord) -> Option<&str> {
+    record.driver.as_deref().filter(|slug| !slug.is_empty())
+}
+
+fn record_contains_gross(record: &CostRunRecord) -> bool {
+    run_tokens(record).is_measured() && input_convention(record_driver_slug(record)) == InputConvention::Gross
+}
+
+fn cost_run_caveats(record: &CostRunRecord, has_estimate: bool, unsplit_cache_write: bool) -> Vec<UsageCaveat> {
+    let driver = record_driver_slug(record);
+    let convention = input_convention(driver);
+    let tokens = run_tokens(record);
+    let measured = tokens.is_measured();
+    let mut out = Vec::new();
+    let push = |out: &mut Vec<UsageCaveat>, code: &'static str, detail: Option<String>| {
+        out.push(UsageCaveat {
+            code: code.to_owned(),
+            detail,
+        });
+    };
+    if driver.is_none() {
+        push(&mut out, caveat::DRIVER_NOT_RECORDED, None);
+    }
+    if measured && convention == InputConvention::Gross {
+        push(&mut out, caveat::GROSS_INPUT, None);
+    }
+    if measured && driver == Some(DRIVER_SLUG_CLAUDE) && record.execution_kind != COORDINATOR_USAGE_KIND {
+        push(&mut out, caveat::SUBAGENTS_EXCLUDED, None);
+    }
+    if record.model.as_deref() == Some(crate::run_cost::SYNTHETIC_MODEL) {
+        push(&mut out, caveat::SYNTHETIC_MODEL, None);
+    }
+    if measured && tokens.classes().iter().any(|(_, value)| value.is_none()) {
+        push(&mut out, caveat::TOKENS_PARTIAL, None);
+    }
+    if has_estimate {
+        push(&mut out, caveat::ESTIMATE_ONLY, None);
+        if unsplit_cache_write {
+            push(&mut out, caveat::UNSPLIT_CACHE_WRITE, None);
+        }
+    }
+    out
+}
+
+/// Indices of measured records that would occupy the top `limit` ranking rows,
+/// in ranking order. The top-consumers handler resolves NULL launch tuples only
+/// on this slice so a window report does not pay a per-execution lookup.
+pub fn top_measured_indices(records: &[CostRunRecord], limit: u32) -> Vec<usize> {
+    let mut idxs: Vec<usize> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| run_tokens(record).is_measured())
+        .map(|(i, _)| i)
+        .collect();
+    idxs.sort_by(|&a, &b| {
+        run_tokens(&records[b])
+            .known_total()
+            .cmp(&run_tokens(&records[a]).known_total())
+            .then_with(|| records[a].run_id.cmp(&records[b].run_id))
+    });
+    idxs.truncate(limit as usize);
+    idxs
+}
+
 fn label_or_none(value: Option<&str>) -> String {
     value.map(str::to_owned).unwrap_or_else(|| NO_VALUE_LABEL.to_owned())
 }
@@ -441,15 +505,19 @@ pub fn build_task_cost_report(
         status: String,
         models: BTreeSet<String>,
         acc: RunFold,
+        contains_gross: bool,
     }
 
     let mut overall = RunFold::default();
+    let mut overall_contains_gross = false;
     let mut gaps: BTreeSet<String> = BTreeSet::new();
     let mut exec_order: Vec<String> = Vec::new();
     let mut exec_map: HashMap<String, ExecutionAcc> = HashMap::new();
 
     for record in records {
         fold_record(&mut overall, record, want_usd, &mut gaps);
+        let gross = record_contains_gross(record);
+        overall_contains_gross |= gross;
         let entry = exec_map.entry(record.execution_id.clone()).or_insert_with(|| {
             exec_order.push(record.execution_id.clone());
             ExecutionAcc {
@@ -457,9 +525,11 @@ pub fn build_task_cost_report(
                 status: record.execution_status.clone(),
                 models: BTreeSet::new(),
                 acc: RunFold::default(),
+                contains_gross: false,
             }
         });
         fold_record(&mut entry.acc, record, want_usd, &mut gaps);
+        entry.contains_gross |= gross;
         if let Some(model) = &record.model {
             entry.models.insert(model.clone());
         }
@@ -469,15 +539,22 @@ pub fn build_task_cost_report(
         .into_iter()
         .map(|execution_id| {
             let entry = exec_map.remove(&execution_id).expect("execution present after fold");
+            let mut measurement = entry.acc.finish();
+            measurement.contains_gross = entry.contains_gross;
             ExecutionCostRow {
                 execution_id,
                 kind: entry.kind,
                 models: entry.models.into_iter().collect(),
                 status: entry.status,
-                measurement: entry.acc.finish(),
+                measurement,
             }
         })
         .collect();
+
+    let mut overall = overall.finish();
+    overall.contains_gross = overall_contains_gross;
+    let first_run_created_at_epoch_s = records.iter().map(|record| record.created_at_epoch_s).min();
+    let last_run_created_at_epoch_s = records.iter().map(|record| record.created_at_epoch_s).max();
 
     TaskCostReport::builder()
         .work_item_id(work_item_id)
@@ -485,8 +562,10 @@ pub fn build_task_cost_report(
         .by_execution(by_execution)
         .generated_at_epoch_s(generated_at_epoch_s)
         .name(name)
-        .overall(overall.finish())
+        .overall(overall)
         .pricing_gaps(gaps.into_iter().collect())
+        .maybe_first_run_created_at_epoch_s(first_run_created_at_epoch_s)
+        .maybe_last_run_created_at_epoch_s(last_run_created_at_epoch_s)
         .build()
 }
 
@@ -646,6 +725,8 @@ pub fn build_top_cost_report(
                 )
                 .maybe_effort_level(record.effort_level.clone())
                 .maybe_driver(record.driver.clone())
+                .caveats(cost_run_caveats(record, estimated_usd.is_some(), unsplit_cache_write))
+                .input_convention(input_convention(record_driver_slug(record)))
                 .maybe_estimated_usd(estimated_usd)
                 .unsplit_cache_write(unsplit_cache_write)
                 .maybe_model(record.model.clone())
@@ -1101,5 +1182,80 @@ mod tests {
         let only_unknown = build_top_cost_report(0, i64::MAX, 10, &[coord_unknown_again()], false, 0);
         assert!(only_unknown.rows.is_empty());
         assert_eq!(only_unknown.unmeasured_coordinator.len(), 1);
+    }
+
+    fn caveat_codes(row: &CostTopRow) -> Vec<&str> {
+        row.caveats.iter().map(|c| c.code.as_str()).collect()
+    }
+
+    #[test]
+    fn top_rows_carry_classifier_caveats_and_input_convention() {
+        let mut claude = measured(record("run_claude", "exec_claude"), 10, 0, 0, 0);
+        claude.driver = Some(DRIVER_SLUG_CLAUDE.to_owned());
+        let mut codex = measured(record("run_codex", "exec_codex"), 100, 0, 0, 0);
+        codex.driver = Some("codex".to_owned());
+        let mut synthetic = measured(record("run_synth", "exec_synth"), 5, 0, 0, 0);
+        synthetic.driver = Some(DRIVER_SLUG_CLAUDE.to_owned());
+        synthetic.model = Some(crate::run_cost::SYNTHETIC_MODEL.to_owned());
+        let mut unresolved = measured(record("run_unknown", "exec_unknown"), 1, 0, 0, 0);
+        unresolved.driver = None;
+
+        let top = build_top_cost_report(0, i64::MAX, 10, &[claude, codex, synthetic, unresolved], false, 0);
+        let by_id = |id: &str| top.rows.iter().find(|r| r.run_id == id).unwrap();
+
+        assert_eq!(by_id("run_claude").input_convention, InputConvention::Net);
+        assert_eq!(caveat_codes(by_id("run_claude")), ["subagents_excluded"]);
+
+        assert_eq!(by_id("run_codex").input_convention, InputConvention::Gross);
+        assert_eq!(caveat_codes(by_id("run_codex")), ["gross_input"]);
+
+        assert!(caveat_codes(by_id("run_synth")).contains(&"synthetic_model"));
+        assert!(caveat_codes(by_id("run_synth")).contains(&"subagents_excluded"));
+
+        assert_eq!(by_id("run_unknown").input_convention, InputConvention::Unknown);
+        assert_eq!(caveat_codes(by_id("run_unknown")), ["driver_not_recorded"]);
+    }
+
+    #[test]
+    fn task_report_marks_gross_totals_and_echoes_the_run_span() {
+        let mut early = measured(record("run_early", "exec_claude"), 10, 0, 0, 0);
+        early.driver = Some(DRIVER_SLUG_CLAUDE.to_owned());
+        early.created_at_epoch_s = 1_000;
+        let mut late = measured(record("run_late", "exec_codex"), 20, 0, 0, 0);
+        late.driver = Some("codex".to_owned());
+        late.created_at_epoch_s = 5_000;
+        late.execution_id = "exec_codex".to_owned();
+
+        let report = build_task_cost_report("task_1", None, "t", &[early, late], false, 0);
+        assert!(report.overall.contains_gross);
+        assert_eq!(report.first_run_created_at_epoch_s, Some(1_000));
+        assert_eq!(report.last_run_created_at_epoch_s, Some(5_000));
+        let claude_exec = report
+            .by_execution
+            .iter()
+            .find(|row| row.execution_id == "exec_claude")
+            .unwrap();
+        assert!(!claude_exec.measurement.contains_gross);
+        let codex_exec = report
+            .by_execution
+            .iter()
+            .find(|row| row.execution_id == "exec_codex")
+            .unwrap();
+        assert!(codex_exec.measurement.contains_gross);
+    }
+
+    #[test]
+    fn top_measured_indices_take_the_highest_token_runs_up_to_limit() {
+        let records = vec![
+            measured(record("run_small", "exec_1"), 10, 0, 0, 0),
+            record("run_unmeasured", "exec_1"),
+            measured(record("run_big", "exec_1"), 1_000, 0, 0, 0),
+            measured(record("run_mid", "exec_1"), 500, 0, 0, 0),
+        ];
+        let idxs = top_measured_indices(&records, 2);
+        assert_eq!(
+            idxs.iter().map(|&i| records[i].run_id.as_str()).collect::<Vec<_>>(),
+            ["run_big", "run_mid"]
+        );
     }
 }

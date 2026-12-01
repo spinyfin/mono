@@ -211,11 +211,12 @@ impl SpendClass {
 
 /// Whether a driver's reported `input` already excludes cache reads (`net`)
 /// or contains them (`gross`). Totals that mix conventions are not comparable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputConvention {
     Net,
     Gross,
+    #[default]
     Unknown,
 }
 

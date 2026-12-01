@@ -164,8 +164,16 @@ extension ChatViewModel {
 
     /// Ask the Token Usage window to show one work item's runs. The caller
     /// opens the window; the window applies and clears the request.
-    func requestTokenUsageFocus(workItemId: String) {
-        tokenUsageFocus = TokenUsageFocusRequest(workItemId: workItemId)
+    func requestTokenUsageFocus(
+        workItemId: String,
+        firstRunCreatedAtEpochS: Int64? = nil,
+        lastRunCreatedAtEpochS: Int64? = nil
+    ) {
+        tokenUsageFocus = TokenUsageFocusRequest(
+            workItemId: workItemId,
+            firstRunCreatedAtEpochS: firstRunCreatedAtEpochS,
+            lastRunCreatedAtEpochS: lastRunCreatedAtEpochS
+        )
     }
 
     func receiveTokenUsageSeries(_ report: TokenUsageSeriesReport, requestId: String?) {

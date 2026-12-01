@@ -121,7 +121,7 @@ struct TokenUsageWindow: View {
     @State private var captureEstimateUsd: Bool
     /// A work item the window was asked to show (from a work-item cost
     /// section), held until the breakdown that contains it arrives.
-    @State private var pendingFocusWorkItemId: String?
+    @State private var pendingFocus: TokenUsageFocusRequest?
     /// Query last sent for rows, and the generation that sent it, so a jump
     /// settles only against the reply for that query — never a leftover
     /// filtered all-history tree.
@@ -1333,16 +1333,23 @@ struct TokenUsageWindow: View {
         }
     }
 
-    /// Take a request from a work-item cost section: show the Breakdown over all
-    /// history with no grouping or filters, so the item's runs are in the tree,
-    /// then select the item once that tree arrives.
+    /// Take a request from a work-item cost section: show the Breakdown over the
+    /// item's run span (or all history when the report has no runs) with no
+    /// grouping or filters and revisions rolled up, then select the item once
+    /// that tree arrives.
     private func applyFocusRequest() {
         guard let request = chatModel.tokenUsageFocus else { return }
         chatModel.tokenUsageFocus = nil
-        pendingFocusWorkItemId = request.workItemId
+        pendingFocus = request
         focusMissedBecauseTruncated = false
         tab = .breakdown
-        range = .all
+        if let bounds = TokenUsageFocus.jumpBounds(from: request) {
+            range = .custom
+            customSince = Date(timeIntervalSince1970: TimeInterval(bounds.since))
+            customUntil = Date(timeIntervalSince1970: TimeInterval(bounds.until))
+        } else {
+            range = .all
+        }
         groupPrimary = nil
         groupSecondary = nil
         selectedExperiment = nil
@@ -1354,16 +1361,16 @@ struct TokenUsageWindow: View {
     }
 
     /// Select the pending item only once a report for the jump's own query
-    /// has been accepted and its tree rebuilt. A leftover all-history report
-    /// (filtered, grouped, or from before this window issued a query) is
+    /// has been accepted and its tree rebuilt. A leftover report (filtered,
+    /// grouped, roll-up off, or from before this window issued a query) is
     /// ignored. Absence in a truncated matching report is not treated as
     /// "the item has no runs".
     private func applyPendingFocus(_ report: TokenUsageRowsReport?) {
-        guard let pending = pendingFocusWorkItemId else { return }
+        guard let pending = pendingFocus else { return }
         let matchesIntendedQuery = lastAcceptedRowsGeneration == lastIssuedRowsGeneration
-            && lastIssuedRowsQuery.map(TokenUsageFocus.queryMatchesJump) == true
-            && TokenUsageFocus.queryMatchesJump(makeQuery())
-        let itemPresent = TokenUsageTree.workItemNode(workItemId: pending, in: roots) != nil
+            && lastIssuedRowsQuery.map { TokenUsageFocus.queryMatchesJump($0, request: pending) } == true
+            && TokenUsageFocus.queryMatchesJump(makeQuery(), request: pending)
+        let itemPresent = TokenUsageTree.workItemNode(workItemId: pending.workItemId, in: roots) != nil
         switch TokenUsageFocus.outcome(
             itemPresent: itemPresent,
             report: report,
@@ -1372,16 +1379,16 @@ struct TokenUsageWindow: View {
         case .wait:
             return
         case .select:
-            if let node = TokenUsageTree.workItemNode(workItemId: pending, in: roots) {
+            if let node = TokenUsageTree.workItemNode(workItemId: pending.workItemId, in: roots) {
                 selection = [node.id]
             }
-            pendingFocusWorkItemId = nil
+            pendingFocus = nil
             focusMissedBecauseTruncated = false
         case .drop:
-            pendingFocusWorkItemId = nil
+            pendingFocus = nil
             focusMissedBecauseTruncated = false
         case .truncated:
-            pendingFocusWorkItemId = nil
+            pendingFocus = nil
             focusMissedBecauseTruncated = true
         }
     }

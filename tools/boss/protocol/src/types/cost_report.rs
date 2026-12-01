@@ -27,6 +27,10 @@ fn is_zero_u32(value: &u32) -> bool {
     *value == 0
 }
 
+fn is_unknown_input_convention(value: &crate::InputConvention) -> bool {
+    *value == crate::InputConvention::Unknown
+}
+
 /// Aggregate token/cost figures for a set of `work_runs` rows. Shared
 /// shape used at every granularity — a single bucket, a task's
 /// overall total, a report's grand total.
@@ -53,6 +57,12 @@ pub struct CostMeasurement {
     #[serde(default)]
     #[builder(default)]
     pub tokens_partial: bool,
+    /// `true` when at least one measured run folded into this total used a
+    /// gross-input driver (Codex). A client should label the figure `gross`;
+    /// mixed gross and net totals are not comparable.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[builder(default)]
+    pub contains_gross: bool,
     pub agent_active_ms: i64,
     pub cache_creation_tokens: Option<i64>,
     pub cache_read_tokens: Option<i64>,
@@ -141,6 +151,15 @@ pub struct TaskCostReport {
     #[serde(default)]
     #[builder(default)]
     pub revisions_included: u32,
+    /// Inclusive `created_at` of the oldest run in this report. A client uses
+    /// this with [`Self::last_run_created_at_epoch_s`] to open Token Usage on a
+    /// range that contains the item, instead of unfiltered all-history (which
+    /// keeps only the newest 5,000 runs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_run_created_at_epoch_s: Option<i64>,
+    /// Inclusive `created_at` of the newest run in this report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_created_at_epoch_s: Option<i64>,
 }
 
 /// Output shape for `boss cost window` — cost recorded in
@@ -198,9 +217,22 @@ pub struct CostTopRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort_level: Option<String>,
     /// Driver slug the run's execution launched under (or resolved to when the
-    /// launch tuple was empty); `None` when it was never recorded.
+    /// launch tuple was empty); `None` when it was never recorded and could not
+    /// be resolved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver: Option<String>,
+    /// Per-run caveats from the same classifier the usage rows report uses
+    /// (`gross_input`, `subagents_excluded`, `synthetic_model`,
+    /// `driver_not_recorded`, plus `tokens_partial` / `unsplit_cache_write`
+    /// when they apply). Empty when none apply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub caveats: Vec<crate::UsageCaveat>,
+    /// How this run's driver reports `input`. `unknown` when the driver was
+    /// not recorded and could not be resolved.
+    #[serde(default, skip_serializing_if = "is_unknown_input_convention")]
+    #[builder(default)]
+    pub input_convention: crate::InputConvention,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_usd: Option<f64>,
     /// `true` when `estimated_usd` priced non-zero cache-write tokens at the
@@ -702,6 +734,9 @@ mod work_item_cost_wire_tests {
         }))
         .unwrap();
         assert_eq!(report.revisions_included, 0);
+        assert!(!report.overall.contains_gross);
+        assert!(report.first_run_created_at_epoch_s.is_none());
+        assert!(report.last_run_created_at_epoch_s.is_none());
 
         let row = CostTopRow::builder()
             .execution_id("e")
@@ -717,6 +752,14 @@ mod work_item_cost_wire_tests {
             json.get("driver").is_none(),
             "an unrecorded driver is omitted, not null"
         );
+        assert!(
+            json.get("caveats").is_none(),
+            "no caveats are omitted, not an empty list"
+        );
+        assert!(
+            json.get("input_convention").is_none(),
+            "unknown convention is omitted, not serialized"
+        );
         let with_driver = CostTopRow::builder()
             .execution_id("e")
             .run_id("r")
@@ -726,7 +769,15 @@ mod work_item_cost_wire_tests {
             .status("completed")
             .total_tokens(1)
             .driver("codex")
+            .input_convention(crate::InputConvention::Gross)
+            .caveats(vec![crate::UsageCaveat {
+                code: "gross_input".into(),
+                detail: None,
+            }])
             .build();
-        assert_eq!(serde_json::to_value(&with_driver).unwrap()["driver"], "codex");
+        let with_driver_json = serde_json::to_value(&with_driver).unwrap();
+        assert_eq!(with_driver_json["driver"], "codex");
+        assert_eq!(with_driver_json["input_convention"], "gross");
+        assert_eq!(with_driver_json["caveats"][0]["code"], "gross_input");
     }
 }

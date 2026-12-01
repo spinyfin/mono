@@ -217,10 +217,20 @@ pub(super) async fn handle_get_top_cost_consumers(ctx: Dispatch, req: FrontendRe
     };
     server_state.spawn_coordinator_usage_refresh();
     {
-        let records = match work_db.cost_records_for_window(since_epoch_s, until_epoch_s) {
+        let mut records = match work_db.cost_records_for_window(since_epoch_s, until_epoch_s) {
             Ok(records) => records,
             Err(err) => return send_work_error(&sink, &request_id, &err),
         };
+        // Resolve NULL launch tuples only on the rows that will rank, so the
+        // window report does not pay a per-execution lookup.
+        let ranking = boss_engine_runtime::cost_report::top_measured_indices(&records, limit);
+        if !ranking.is_empty() {
+            let mut ranking_records: Vec<_> = ranking.iter().map(|&i| records[i].clone()).collect();
+            work_db.resolve_cost_record_drivers(&mut ranking_records);
+            for (index, resolved) in ranking.into_iter().zip(ranking_records) {
+                records[index].driver = resolved.driver;
+            }
+        }
         let generated_at_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
         let report = boss_engine_runtime::cost_report::build_top_cost_report(
             since_epoch_s,
