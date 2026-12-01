@@ -82,6 +82,7 @@ pub(super) fn for_execution(
             {
                 format!("Unexpected state — {label}")
             }
+            Some(label) if wait.complete_caption => label.to_owned(),
             Some(label) => format!("Queued — {label}"),
         };
         if execution.status == ExecutionStatus::Ready

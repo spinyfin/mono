@@ -8,6 +8,8 @@ import UpdateCore
 /// --capture-to. Fixtures use the isolated socket and defaults only.
 /// Add --capture-review-footer=with-revision (or without-revision) with
 /// --capture-reveal-state=in_review to capture a single default-width Review card.
+/// `--capture-reveal-state=review-wait-caption` paints a Review card whose
+/// engine caption names a focus-held AI review.
 ///
 /// Scroll-stability knobs, for checking that a revealed card stays in view
 /// while the board changes under it (all optional):
@@ -173,7 +175,8 @@ enum BossRevealCapture {
                     : variableHeights && index % 3 == 0
                         ? "Other card \(index) with a much longer name that wraps onto several lines so that card heights in this column vary a lot between rows"
                         : "Other card \(index)",
-                description: "Reveal viewport fixture", status: state == "missing" ? "todo" : state,
+                description: "Reveal viewport fixture",
+                status: state == "missing" || state == "review-wait-caption" ? "todo" : state,
                 priority: "medium", ordinal: index,
                 prURL: index == targetIndex ? "https://github.com/spinyfin/mono/pull/3065" : nil,
                 deletedAt: nil, createdAt: now, updatedAt: now
@@ -188,6 +191,23 @@ enum BossRevealCapture {
         }
         if state == "missing" { rows.removeAll { $0.id == targetID } }
         var runtimes: [WorkTaskRuntime] = []
+        if state == "review-wait-caption" {
+            rows = [rows[targetIndex]]
+            rows[0].status = "in_review"
+            rows[0].name = "AI review held by focus"
+            rows[0].prURL = "https://github.com/spinyfin/mono/pull/3065"
+            rows[0].ciRequiredState = "in_progress"
+            rows[0].reviewSection = .pending
+            rows[0].reviewSectionReported = true
+            let caption = "Waiting on focus — AI review held while focus is on Other Project"
+            runtimes = [WorkTaskRuntime(
+                workItemID: rows[0].id, executionStatus: "ready", runStatus: nil,
+                executionID: "capture-review", dispatchRetryAt: nil,
+                dispatchWaitReason: "focus_mode", dispatchWaitSince: nil,
+                dispatchWaitLabel: caption
+            )]
+            runtimes[0].queuedDisplay = QueuedDisplay(["text": caption])
+        }
         if state == "queued" || state == "queued-restart" {
             rows = Array(rows.suffix(2))
             rows[0].status = "active"

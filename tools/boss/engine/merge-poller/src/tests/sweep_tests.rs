@@ -1958,6 +1958,36 @@ fn ci_detail_json_none_for_non_failing_variants() {
 }
 
 #[test]
+fn poll_ci_detail_serializes_in_flight_check_names() {
+    let json = poll_ci_detail(&OpenPrCiStatus::InFlight, &["bazel-build-test".into(), "lint".into()])
+        .expect("named in-flight checks → Some");
+    let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+    assert_eq!(
+        parsed,
+        serde_json::json!([{ "name": "bazel-build-test" }, { "name": "lint" }]),
+    );
+}
+
+#[test]
+fn poll_ci_detail_in_flight_empty_names_is_none() {
+    assert_eq!(poll_ci_detail(&OpenPrCiStatus::InFlight, &[]), None);
+    assert_eq!(poll_ci_detail(&OpenPrCiStatus::InFlight, &["  ".into()]), None);
+}
+
+#[test]
+fn poll_ci_detail_failing_ignores_outstanding_names() {
+    let ci = OpenPrCiStatus::Failing {
+        failures: vec![failure("ci/test", "FAILURE")],
+    };
+    let json = poll_ci_detail(&ci, &["still-running".into()]).expect("failing list wins");
+    let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+    assert_eq!(
+        parsed,
+        serde_json::json!([{ "name": "ci/test", "conclusion": "FAILURE" }]),
+    );
+}
+
+#[test]
 fn review_detail_json_none_when_empty() {
     assert_eq!(review_detail_json(&[]), None);
 }

@@ -1180,7 +1180,9 @@ pub(crate) fn parse_probe_json(url: &str, body: &str, combined_state: Option<&st
     let (review_signal_leaves, ci_leaves): (Vec<serde_json::Value>, Vec<serde_json::Value>) = rollup
         .into_iter()
         .partition(|leaf| leaf_matches_check_name(leaf, review_signal_names));
-    let ci = classify_ci(&ci_leaves, combined_state);
+    let classified = classify_ci_full(&ci_leaves, combined_state);
+    let ci = classified.status;
+    let outstanding_required_checks = classified.outstanding_names;
     // Read from the same post-partition leaf set `classify_ci` sees, so the
     // two readers of the Trunk leaf can never disagree about which leaves
     // were in scope. (The partition above only ever moves per-org review
@@ -1268,5 +1270,6 @@ pub(crate) fn parse_probe_json(url: &str, body: &str, combined_state: Option<&st
         trunk_queue_check_failure,
         merge_commit_oid,
         updated_at,
+        outstanding_required_checks,
     })
 }

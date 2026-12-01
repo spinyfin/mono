@@ -12,16 +12,16 @@ use boss_metrics::population_timing::{PopulationTrace, segment};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-/// The status of each id's latest execution, as
-/// `query_latest_execution_for_work_item` chooses it.
-fn latest_execution_statuses(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, ExecutionStatus>> {
-    let mut statuses = HashMap::new();
+/// Each id's latest execution, as `query_latest_execution_for_work_item`
+/// chooses it (skips progression; does not prefer a live sibling).
+fn latest_executions(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, WorkExecution>> {
+    let mut executions = HashMap::new();
     for id in ids {
         if let Some(execution) = query_latest_execution_for_work_item(conn, id)? {
-            statuses.insert((*id).to_owned(), execution.status);
+            executions.insert((*id).to_owned(), execution);
         }
     }
-    Ok(statuses)
+    Ok(executions)
 }
 
 /// Every task row of the database, on the board or not.
@@ -44,13 +44,16 @@ fn all_tasks(conn: &Connection) -> Vec<Task> {
 fn classify_all(conn: &Connection) -> BTreeMap<String, String> {
     let tasks = all_tasks(conn);
     let ids: Vec<&str> = tasks.iter().map(|task| task.id.as_str()).collect();
-    let latest = latest_execution_statuses(conn, &ids).unwrap();
+    let latest = latest_executions(conn, &ids).unwrap();
     let candidates: Vec<Candidate<'_>> = tasks
         .iter()
-        .map(|task| Candidate {
-            task,
-            latest: latest.get(&task.id),
-            execution_id: None,
+        .map(|task| {
+            let execution = latest.get(&task.id);
+            Candidate {
+                task,
+                latest: execution.map(|execution| &execution.status),
+                execution_id: execution.map(|execution| execution.id.as_str()),
+            }
         })
         .collect();
     let (classified, _) = unscheduled_wait::classify(conn, &candidates, None).unwrap();
@@ -60,10 +63,11 @@ fn classify_all(conn: &Connection) -> BTreeMap<String, String> {
             let reason = match classified.get(&task.id) {
                 Some(wait) => {
                     let reason = wait.reason.clone().expect("a classified item carries a reason");
+                    let phrase = boss_engine_storage_values::dispatch_wait::dispatch_wait_phrase(&reason);
+                    let label = wait.label.as_deref().expect("a classified item carries a phrase");
                     assert_eq!(
-                        wait.label.as_deref(),
-                        Some(boss_engine_storage_values::dispatch_wait::dispatch_wait_phrase(&reason).as_str()),
-                        "{} carries the phrase of its reason",
+                        label, phrase,
+                        "{} carries the phrase of its reason, got {label}",
                         task.id
                     );
                     reason
@@ -158,7 +162,7 @@ const VARIANT_REASONS: &[(&str, &str)] = &[
     ("task_ws04108", "review_reservation"),
     ("task_ws04118", "review_reservation"),
     ("task_ws04126", "review_batch"),
-    ("task_ws04127", "(none)"),
+    ("task_ws04127", "review_batch"),
     ("task_ws04140", "human_driven"),
     ("task_ws04147", "unclassified"),
     ("task_ws04150", "human_review"),
@@ -205,7 +209,7 @@ fn every_item_keeps_the_reason_the_per_item_rules_gave_it() {
     // Whatever the pause, only the items the orphan sweep would redispatch
     // change: eleven of them, one of which is critical main-pool work.
     let unpaused = BTreeMap::from([
-        ("(none)", 6997),
+        ("(none)", 6996),
         ("awaiting_merge", 52),
         ("awaiting_parent_pr", 3),
         ("awaiting_redispatch", 11),
@@ -219,7 +223,7 @@ fn every_item_keeps_the_reason_the_per_item_rules_gave_it() {
         ("pr_open", 11),
         ("recovery_attention", 14),
         ("repo_unresolved", 1),
-        ("review_batch", 9),
+        ("review_batch", 10),
         ("review_complete", 26),
         ("review_reservation", 2),
         ("revision_pending", 2),
@@ -278,13 +282,16 @@ fn every_item_keeps_the_reason_the_per_item_rules_gave_it() {
 /// Statements one classification of `tasks` runs, by branch.
 fn classify_cost(conn: &Connection, tasks: &[&Task]) -> unscheduled_wait::ClassifyCost {
     let ids: Vec<&str> = tasks.iter().map(|task| task.id.as_str()).collect();
-    let latest = latest_execution_statuses(conn, &ids).unwrap();
+    let latest = latest_executions(conn, &ids).unwrap();
     let candidates: Vec<Candidate<'_>> = tasks
         .iter()
-        .map(|task| Candidate {
-            task,
-            latest: latest.get(&task.id),
-            execution_id: None,
+        .map(|task| {
+            let execution = latest.get(&task.id);
+            Candidate {
+                task,
+                latest: execution.map(|execution| &execution.status),
+                execution_id: execution.map(|execution| execution.id.as_str()),
+            }
         })
         .collect();
     let counter = StatementCounter::install(conn);
@@ -324,7 +331,7 @@ fn classification_statements_do_not_grow_with_the_cards_classified() {
     for (branch, whole, half, cards, bound) in [
         ("queued", whole.queued, half.queued, 87, 5),
         ("idle active", whole.idle_active, half.idle_active, 60, 9),
-        ("review", whole.review, half.review, 130, 9),
+        ("review", whole.review, half.review, 130, 11),
     ] {
         assert_eq!(
             whole.cards, cards,
@@ -390,13 +397,16 @@ fn pause_exemptions_are_read_for_the_whole_set() {
     assert_eq!(whole_cost.idle_active.statements, 9 + 2 + 2);
     let reasons = |tasks: &[&Task]| -> BTreeMap<String, String> {
         let ids: Vec<&str> = tasks.iter().map(|task| task.id.as_str()).collect();
-        let latest = latest_execution_statuses(&conn, &ids).unwrap();
+        let latest = latest_executions(&conn, &ids).unwrap();
         let candidates: Vec<Candidate<'_>> = tasks
             .iter()
-            .map(|task| Candidate {
-                task,
-                latest: latest.get(&task.id),
-                execution_id: None,
+            .map(|task| {
+                let execution = latest.get(&task.id);
+                Candidate {
+                    task,
+                    latest: execution.map(|execution| &execution.status),
+                    execution_id: execution.map(|execution| execution.id.as_str()),
+                }
             })
             .collect();
         let (classified, _) = unscheduled_wait::classify(&conn, &candidates, None).unwrap();
@@ -581,6 +591,11 @@ fn assert_seeking_plans(conn: &Connection, by_primary_key: &str, statistics: boo
             unscheduled_wait::family_work_sql(),
             vec!["SCAN t", "SCAN e"],
         ),
+        (
+            "live family reviews",
+            unscheduled_wait::live_family_reviews_sql(),
+            vec!["SCAN t", "SCAN e"],
+        ),
     ] {
         let plan = plan_of(conn, &sql);
         println!(
@@ -599,12 +614,17 @@ fn assert_seeking_plans(conn: &Connection, by_primary_key: &str, statistics: boo
             "{name} (statistics={statistics}): tasks must be sought by primary key: {plan:#?}"
         );
     }
-    let plan = plan_of(conn, &unscheduled_wait::family_work_sql());
-    assert!(
-        plan.iter()
-            .any(|step| step.starts_with("SEARCH e USING") && step.contains("(work_item_id=?")),
-        "family work (statistics={statistics}): review runs must be sought by item: {plan:#?}"
-    );
+    for sql in [
+        unscheduled_wait::family_work_sql(),
+        unscheduled_wait::live_family_reviews_sql(),
+    ] {
+        let plan = plan_of(conn, &sql);
+        assert!(
+            plan.iter()
+                .any(|step| step.starts_with("SEARCH e USING") && step.contains("(work_item_id=?")),
+            "family review executions (statistics={statistics}): review runs must be sought by item: {plan:#?}"
+        );
+    }
 }
 
 fn percentile(values: &mut [f64], p: usize) -> f64 {
@@ -708,19 +728,19 @@ fn board_and_heartbeat_statements_on_the_seeded_board() {
             percentile(&mut annotation_ms, 50),
         );
         if product == PRODUCT {
-            // 277 cards with nothing pending are named with 24 statements
-            // (one is the positioning-hold lookup, one the live review-due
-            // read that the board review cache cannot version); one card at a
-            // time they took 1,717.
+            // 277 cards with nothing pending are named with 27 statements
+            // (positioning-hold lookup, latest-kind read, live review-due
+            // read, live family reviews, owner CI); one card at a time they
+            // took 1,717.
             assert_eq!(annotated, 277, "cards named on the seeded board");
-            assert_eq!(annotation_statements, 24, "statements to name {annotated} cards");
+            assert_eq!(annotation_statements, 27, "statements to name {annotated} cards");
             // The epoch read, three point queries plus the queued-display
             // predecessor lookup for each of the 60 cards waiting on a
-            // dependency (never cached), and the annotation: 265 statements.
-            assert_eq!(statements, 1 + 240 + 24);
+            // dependency (never cached), and the annotation.
+            assert_eq!(statements, 1 + 240 + 27);
         } else {
-            // 30 cards, 11 statements; one card at a time it was 141.
-            assert_eq!((annotated, annotation_statements, statements), (30, 10, 11));
+            // 30 cards, 14 statements; one card at a time it was 141.
+            assert_eq!((annotated, annotation_statements, statements), (30, 13, 14));
         }
     }
 
@@ -743,12 +763,12 @@ fn board_and_heartbeat_statements_on_the_seeded_board() {
     );
     assert_eq!(unexplained, 11, "the seed's unclassified queued cards");
     // 88 pending executions are projected one by one. The 239 items with
-    // nothing pending are read with one statement and named with 24
-    // (the extras are the positioning-hold lookup and the live review-due
-    // read), where one item at a
-    // time the whole pass ran 2,606 statements.
+    // nothing pending are read with one statement and named with 27
+    // (positioning-hold lookup, latest-kind read, live review-due read, live
+    // family reviews, owner CI), where one item at a time the whole pass ran
+    // 2,606 statements.
     assert_eq!((cost.pending_executions, cost.unscheduled_items), (88, 239));
-    assert_eq!(cost.classified.statements(), 24, "{:?}", cost.classified);
+    assert_eq!(cost.classified.statements(), 27, "{:?}", cost.classified);
     assert!(cost.statements <= 300, "{} statements", cost.statements);
 }
 
@@ -876,12 +896,13 @@ fn board_runtime_and_queued_display_do_not_rescan_the_dependency_graph() {
     let queued_steps = steps.load(std::sync::atomic::Ordering::Relaxed);
     // Baseline: the same harness with gating done the pre-membership way (a
     // kind lookup plus the item's own `blocks` rows, no stored membership
-    // read), measured on the current board code: 5,083,015 / 41,237 steps.
-    // The stored-membership read adds about 0.03% to the board. Both
+    // read), then re-measured after live family reviews started matching the
+    // current PR head (batch membership at `pr_head_sha`, plus a legacy
+    // `pr_head_before` fallback): 5,397,343 / 42,437 steps. Both
     // measurements use the one-step progress interval above. Allow 5% for
     // membership reads; re-measure the baseline when other board work changes.
-    const BASELINE_BOARD_STEPS: usize = 5_083_015;
-    const BASELINE_QUEUED_STEPS: usize = 41_237;
+    const BASELINE_BOARD_STEPS: usize = 5_397_343;
+    const BASELINE_QUEUED_STEPS: usize = 42_437;
     println!("cycle-hot-path board_steps={board_steps} queued_steps={queued_steps}");
     assert!(
         board_steps <= BASELINE_BOARD_STEPS * 105 / 100,

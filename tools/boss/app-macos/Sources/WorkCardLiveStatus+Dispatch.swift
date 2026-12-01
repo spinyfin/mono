@@ -7,10 +7,12 @@ extension WorkCardLiveStatus {
 
     static func isQueued(task: WorkTask, runtime: WorkTaskRuntime?) -> Bool {
         if task.humanDriven && task.status == "active" { return false }
-        if ["running", "waiting_human"].contains(runtime?.executionStatus ?? "") {
-            return false
-        }
         let hasWait = !(runtime?.dispatchWaitReason?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        if ["running", "waiting_human"].contains(runtime?.executionStatus ?? "") {
+            // A Review-lane card still names the current head's blockers
+            // while a reviewer is attached; the engine owns that caption.
+            return task.status == "in_review" && hasWait
+        }
         return isPendingExecution(runtime) || (task.status == "todo" && task.autostart)
             || (["active", "in_review"].contains(task.status) && hasWait)
     }
@@ -20,7 +22,7 @@ extension WorkCardLiveStatus {
     /// of its own; it formats the two deadlines the engine sends and renders
     /// the engine's phrase for everything else.
     static func queuedLabel(runtime: WorkTaskRuntime?, now: Date, lead: String = "Queued") -> String {
-        if let display = runtime?.queuedDisplay, lead == queuedLead {
+        if let display = runtime?.queuedDisplay {
             return display.text
         }
         let status = queuedStatus(runtime: runtime, now: now)
