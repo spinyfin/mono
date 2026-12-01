@@ -29,11 +29,8 @@ fn resolve_work_item_scope(conn: &Connection, filter: &FindingDispositionFilter)
     Ok(Some(ids))
 }
 
-fn single_work_item_id(scope: Option<&[String]>) -> Option<&str> {
-    match scope {
-        Some([only]) => Some(only.as_str()),
-        _ => None,
-    }
+fn scope_json(scope: Option<&[String]>) -> Option<String> {
+    scope.map(id_array)
 }
 
 fn rows_matching(
@@ -41,7 +38,7 @@ fn rows_matching(
     filter: &FindingDispositionFilter,
     scope: Option<&[String]>,
 ) -> Result<Vec<FindingDispositionRow>> {
-    let single_id = single_work_item_id(scope);
+    let scope_ids = scope_json(scope);
     let mut stmt = conn.prepare(
         "SELECT d.id, d.work_item_id, t.short_id, t.name, t.product_id, d.pr_url, d.review_round,
                 d.finding_id, d.severity, d.reviewer_sources_json, d.disposition, d.evidence,
@@ -49,7 +46,7 @@ fn rows_matching(
                 d.owner_answered_at, d.created_at
          FROM pr_review_finding_dispositions d JOIN tasks t ON t.id = d.work_item_id
          WHERE t.deleted_at IS NULL
-           AND (?1 IS NULL OR d.work_item_id = ?1)
+           AND (?1 IS NULL OR d.work_item_id IN (SELECT value FROM json_each(?1)))
            AND (?2 IS NULL OR t.product_id = ?2)
            AND (?3 IS NULL OR CAST(t.created_at AS INTEGER) >= ?3)
            AND (?4 IS NULL OR CAST(t.created_at AS INTEGER) < ?4)
@@ -58,7 +55,7 @@ fn rows_matching(
     )?;
     let rows = stmt.query_map(
         params![
-            single_id,
+            scope_ids,
             filter.product_id,
             filter.since_epoch_secs,
             filter.until_epoch_secs,
@@ -90,11 +87,6 @@ fn rows_matching(
         },
     )?;
     let mut rows: Vec<FindingDispositionRow> = rows.collect::<rusqlite::Result<_>>()?;
-    if let Some(ids) = scope
-        && single_id.is_none()
-    {
-        rows.retain(|row| ids.iter().any(|id| id == &row.work_item_id));
-    }
     if let Some(source) = &filter.source {
         rows.retain(|row| row.reviewer_sources.contains(source));
     }
@@ -116,18 +108,18 @@ fn findings_sent(
     filter: &FindingDispositionFilter,
     scope: Option<&[String]>,
 ) -> Result<FindingsSent> {
-    let single_id = single_work_item_id(scope);
+    let scope_ids = scope_json(scope);
     let mut stmt = conn.prepare(
         "SELECT id, product_id, description FROM tasks
          WHERE kind = 'revision' AND created_via LIKE 'pr_review:%' AND deleted_at IS NULL
-           AND (?1 IS NULL OR id = ?1)
+           AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1)))
            AND (?2 IS NULL OR product_id = ?2)
            AND (?3 IS NULL OR CAST(created_at AS INTEGER) >= ?3)
            AND (?4 IS NULL OR CAST(created_at AS INTEGER) < ?4)",
     )?;
     let revisions = stmt.query_map(
         params![
-            single_id,
+            scope_ids,
             filter.product_id,
             filter.since_epoch_secs,
             filter.until_epoch_secs
@@ -147,13 +139,7 @@ fn findings_sent(
         total: 0,
     };
     for revision in revisions {
-        let (task_id, product_id, description) = revision?;
-        if let Some(ids) = scope
-            && single_id.is_none()
-            && !ids.iter().any(|id| id == &task_id)
-        {
-            continue;
-        }
+        let (_task_id, product_id, description) = revision?;
         for finding in parse_revision_findings(&description) {
             let severity = finding.severity.as_str();
             if filter.severity.as_deref().is_some_and(|wanted| wanted != severity)
@@ -278,22 +264,31 @@ impl WorkDb {
     pub fn finding_disposition_report(&self, filter: &FindingDispositionFilter) -> Result<FindingDispositionReport> {
         let conn = self.connect()?;
         let scope = resolve_work_item_scope(&conn, filter)?;
-        let rows = rows_matching(&conn, filter, scope.as_deref())?;
+        let unfiltered = rows_matching(&conn, filter, scope.as_deref())?;
         let sent = findings_sent(&conn, filter, scope.as_deref())?;
-        let effective: Vec<_> = canonical_effective_rows(&rows)
-            .into_iter()
-            .filter(|row| {
-                filter
-                    .disposition
-                    .as_ref()
-                    .is_none_or(|value| &row.disposition == value)
-            })
-            .collect();
-        let rejected_total = i64::try_from(effective.len())?;
-        let by_product = count_rejections(&effective, |row| std::iter::once(row.product_id.clone()));
-        let by_severity = count_rejections(&effective, |row| std::iter::once(row.severity.clone()));
-        let by_disposition = count_rejections(&effective, |row| std::iter::once(row.disposition.clone()));
-        let by_source = count_rejections(&effective, |row| row.reviewer_sources.iter().cloned());
+        let matches_disposition = |row: &FindingDispositionRow| {
+            filter
+                .disposition
+                .as_ref()
+                .is_none_or(|value| &row.disposition == value)
+        };
+        // Canonicalize first so a later amendment is the counted disposition;
+        // then apply the disposition filter to those effective rows and to the
+        // history shown in `rows`. Confirmation stats follow the same filter.
+        let (rejected_total, by_product, by_severity, by_disposition, by_source) = {
+            let effective: Vec<_> = canonical_effective_rows(&unfiltered)
+                .into_iter()
+                .filter(|row| matches_disposition(row))
+                .collect();
+            (
+                i64::try_from(effective.len())?,
+                count_rejections(&effective, |row| std::iter::once(row.product_id.clone())),
+                count_rejections(&effective, |row| std::iter::once(row.severity.clone())),
+                count_rejections(&effective, |row| std::iter::once(row.disposition.clone())),
+                count_rejections(&effective, |row| row.reviewer_sources.iter().cloned()),
+            )
+        };
+        let rows: Vec<_> = unfiltered.into_iter().filter(matches_disposition).collect();
         let stats = FindingDispositionStats {
             findings_total: sent.total,
             rejected_total,
@@ -304,15 +299,6 @@ impl WorkDb {
             by_source: groups(Some(&sent.by_source), &by_source),
             confirmations: confirmation_stats(&rows),
         };
-        let rows = rows
-            .into_iter()
-            .filter(|row| {
-                filter
-                    .disposition
-                    .as_ref()
-                    .is_none_or(|value| &row.disposition == value)
-            })
-            .collect();
         Ok(FindingDispositionReport {
             filter: filter.clone(),
             rows,
@@ -503,6 +489,69 @@ mod tests {
             ..Default::default()
         });
         assert!(other_item.rows.is_empty());
+    }
+
+    #[test]
+    fn confirmation_stats_respect_disposition_filter() {
+        let (db, revision_id, execution_id, _) = fixture_with_revision("confirm-filter");
+        reject(
+            &db,
+            &revision_id,
+            &execution_id,
+            "f_1",
+            FindingDisposition::RejectedPremise,
+        );
+        reject(
+            &db,
+            &revision_id,
+            &execution_id,
+            "f_2",
+            FindingDisposition::NotReproducible,
+        );
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE pr_review_finding_dispositions
+                 SET confirmation_question_id = 'oq_premise', owner_answer = ?1, owner_answered_at = '1700000000'
+                 WHERE finding_id = 'f_1'",
+                [ANSWER_CONFIRMED],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE pr_review_finding_dispositions
+                 SET confirmation_question_id = 'oq_not_repro', owner_answer = ?1, owner_answered_at = '1700000001'
+                 WHERE finding_id = 'f_2'",
+                [ANSWER_OVERTURNED],
+            )
+            .unwrap();
+        }
+
+        let all = db
+            .finding_disposition_report(&FindingDispositionFilter::default())
+            .unwrap()
+            .stats
+            .confirmations;
+        assert_eq!((all.raised, all.confirmed, all.overturned), (2, 1, 1));
+
+        let filtered = db
+            .finding_disposition_report(&FindingDispositionFilter {
+                disposition: Some("not_reproducible".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .stats
+            .confirmations;
+        assert_eq!(
+            (
+                filtered.raised,
+                filtered.confirmed,
+                filtered.overturned,
+                filtered.pending
+            ),
+            (1, 0, 1, 0),
+            "decision stats must follow the disposition filter"
+        );
+        assert_eq!(filtered.overturn_rate, Some(1.0));
     }
 
     #[test]

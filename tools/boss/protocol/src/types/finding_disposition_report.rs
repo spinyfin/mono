@@ -87,7 +87,7 @@ pub struct FindingRejectionGroup {
 /// The decisions raised for the repo owner to confirm or overturn rejections.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct FindingConfirmationStats {
-    /// Work items for which a decision was raised.
+    /// Decisions raised (distinct linked operator questions).
     pub raised: i64,
     pub confirmed: i64,
     pub overturned: i64,

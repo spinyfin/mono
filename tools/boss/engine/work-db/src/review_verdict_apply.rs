@@ -161,15 +161,17 @@ impl WorkDb {
             let conn = self.connect()?;
             crate::review_scope_gate::suppressed_keys_for_cycle(&conn, &batch.cycle_root_id, Some(&proposal.id))?
         };
+        let standing_rejections = {
+            let conn = self.connect()?;
+            crate::review_scope_gate::standing_rejections_for_cycle(&conn, &batch.cycle_root_id)?
+        };
         let partitioned = crate::review_scope_gate::partition_findings(&verdict.findings, &suppressed_keys);
+        let (ordinary, previously_rejected) =
+            crate::review_scope_gate::hold_back_standing_rejections(&partitioned.ordinary, &standing_rejections);
         let mut ordinary_verdict = verdict.clone();
-        ordinary_verdict.findings = partitioned.ordinary.clone();
+        ordinary_verdict.findings = ordinary.clone();
         let mut remaining_verdict = verdict.clone();
-        remaining_verdict.findings = partitioned
-            .ordinary
-            .into_iter()
-            .chain(partitioned.scoped.iter().cloned())
-            .collect();
+        remaining_verdict.findings = ordinary.into_iter().chain(partitioned.scoped.iter().cloned()).collect();
         let review_result = ordinary_verdict.to_review_result();
         let remaining_result = remaining_verdict.to_review_result();
         // The engine gate is authoritative: the supervisor's
@@ -299,15 +301,20 @@ impl WorkDb {
         // kanban; description carrying the origin-PR link so the resulting
         // PR states its provenance), which the ordinary pre-merge rendering
         // does not. `PreMerge`/legacy title and instructions are unchanged.
+        let previously_rejected_section =
+            crate::review_scope_gate::render_previously_rejected_section(&previously_rejected);
         let (title, instructions) = if batch.phase == boss_protocol::ReviewBatchPhase::PostMerge {
             let title = boss_pr_review::render_post_merge_followup_title(origin, review_result.findings.len());
             let mut instructions = boss_pr_review::render_post_merge_followup_provenance(&batch.pr_url);
             instructions.push_str(&boss_pr_review::render_revision_instructions(&review_result, origin));
+            instructions.push_str(&previously_rejected_section);
             (title, instructions)
         } else {
+            let mut instructions = boss_pr_review::render_revision_instructions(&review_result, origin);
+            instructions.push_str(&previously_rejected_section);
             (
                 boss_pr_review::render_revision_title(origin, review_result.findings.len()),
-                boss_pr_review::render_revision_instructions(&review_result, origin),
+                instructions,
             )
         };
 

@@ -2713,3 +2713,98 @@ fn applying_the_same_below_bar_verdict_twice_posts_one_comment() {
     }
     assert_eq!(comments.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn re_raised_rejected_finding_is_held_back_without_new_evidence() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let cycle_root = create_test_chore_manual(&db, product.id, "review target");
+    bind_open_pr(&db, &cycle_root.id);
+
+    let (_batch, proposal_id) = stage_findings_verdict(&db, &cycle_root.id, "head-sha");
+    let first = apply_verdict(
+        &db,
+        &proposal_id,
+        &FakePrStateChecker::always(PrOpenState::Open).with_head_sha("head-sha"),
+    )
+    .unwrap()
+    .expect("first round mints a revision");
+    let first_revision = read_task(&db, &first);
+    assert!(
+        first_revision.description.contains("Unchecked index"),
+        "{}",
+        first_revision.description
+    );
+
+    raw(&db)
+        .execute(
+            "INSERT INTO pr_review_finding_dispositions
+                 (id, proposal_id, work_item_id, pr_url, review_round, finding_id, severity,
+                  reviewer_sources_json, disposition, evidence, triggered_confirmation,
+                  created_at, updated_at)
+             VALUES ('fdp_standing', 'wp_standing', ?1, ?2, 1, 'C1', 'high', '[]',
+                     'rejected_premise', 'src/lib.rs:12 already bounds the index', 0, '1', '1')",
+            rusqlite::params![first, PR_URL],
+        )
+        .unwrap();
+
+    let supervisor = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(cycle_root.id.clone())
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    let claude = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(cycle_root.id.clone())
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Completed)
+                .build(),
+        )
+        .unwrap();
+    let (batch, _) = db
+        .create_review_batch(
+            batch_input(cycle_root.id.clone(), "head-sha-2"),
+            &[
+                member(
+                    ReviewBatchMemberRole::ClaudeReviewer,
+                    Some(claude.id),
+                    ReviewBatchMemberStatus::Reported,
+                ),
+                member(
+                    ReviewBatchMemberRole::Supervisor,
+                    Some(supervisor.id.clone()),
+                    ReviewBatchMemberStatus::Pending,
+                ),
+            ],
+        )
+        .unwrap();
+    force_batch_supervising(&db, &batch.id);
+    let second_proposal = db
+        .submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id: &supervisor.id,
+            work_item_id: &cycle_root.id,
+            kind: ProposalKind::ReviewVerdict,
+            payload_json: &findings_verdict_payload(&batch.id, "head-sha-2"),
+            idempotency_key: "verdict-reraise",
+        })
+        .unwrap()
+        .unwrap()
+        .proposal
+        .id;
+
+    let second = apply_verdict(
+        &db,
+        &second_proposal,
+        &FakePrStateChecker::always(PrOpenState::Open).with_head_sha("head-sha-2"),
+    )
+    .unwrap();
+    assert!(
+        second.is_none(),
+        "a re-raised rejected finding without new evidence must not mint another revision"
+    );
+}
