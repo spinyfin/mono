@@ -745,6 +745,22 @@ pub(super) fn reclaim_quarantined_workspace(
     Ok(reclaimed)
 }
 
+/// Operator-facing reason when retention refuses to recycle a workspace
+/// because occupancy could not be cleared. `WorkspaceBusy` /
+/// `WorkspaceUnverified` Display text talks about removing a directory;
+/// retention leaves the workspace in place, so the mapped text must not.
+fn retention_refusal_reason(error: &crate::app::errors::CubeError) -> String {
+    match error {
+        crate::app::errors::CubeError::WorkspaceBusy { processes, .. } => {
+            format!("occupants survived SIGKILL: {processes}")
+        }
+        crate::app::errors::CubeError::WorkspaceUnverified { error, .. } => {
+            format!("could not verify: {error}")
+        }
+        other => other.to_string(),
+    }
+}
+
 /// During pool GC, reclaim any non-leased free workspace that has been
 /// continuously `dirty`, `conflicted` or `quarantined` for longer than
 /// `max_age_secs` — the retention TTL. Returns the number of workspaces
@@ -868,15 +884,7 @@ pub(super) fn gc_aged_unhealthy_workspaces(
         match reaped {
             Ok(sweep) => audit_sweep(database_path, &record.repo, &record.workspace_id, "retention", &sweep),
             Err(error) => {
-                let reason = match &error {
-                    crate::app::errors::CubeError::WorkspaceBusy { processes, .. } => {
-                        format!("occupants survived SIGKILL: {processes}")
-                    }
-                    crate::app::errors::CubeError::WorkspaceUnverified { error, .. } => {
-                        format!("could not verify: {error}")
-                    }
-                    other => other.to_string(),
-                };
+                let reason = retention_refusal_reason(&error);
                 eprintln!(
                     "cube: retention: {}: leaving retained, processes not cleared: {reason}",
                     record.workspace_id,
@@ -1133,5 +1141,38 @@ impl Drop for RetentionReservation<'_> {
         ) {
             eprintln!("cube: retention: failed to release reservation: {error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod retention_refusal_reason_tests {
+    use super::retention_refusal_reason;
+    use crate::app::errors::CubeError;
+    use std::path::PathBuf;
+
+    #[test]
+    fn busy_lists_pids_and_does_not_say_remove() {
+        let reason = retention_refusal_reason(&CubeError::WorkspaceBusy {
+            path: PathBuf::from("/tmp/ws"),
+            processes: "1234 (sleep)".into(),
+        });
+        assert!(
+            reason.contains("1234 (sleep)") && reason.contains("occupants survived SIGKILL"),
+            "{reason}"
+        );
+        assert!(!reason.contains("remove"), "{reason}");
+    }
+
+    #[test]
+    fn unverified_lists_the_error_and_does_not_say_remove() {
+        let reason = retention_refusal_reason(&CubeError::WorkspaceUnverified {
+            path: PathBuf::from("/tmp/ws"),
+            error: "lsof failed".into(),
+        });
+        assert!(
+            reason.contains("lsof failed") && reason.contains("could not verify"),
+            "{reason}"
+        );
+        assert!(!reason.contains("remove"), "{reason}");
     }
 }
