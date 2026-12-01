@@ -774,7 +774,7 @@ check_release_failure() {
 
 check_release_failure "notarization comes back Invalid" \
   FAKE_NOTARY_STATUS "Invalid" \
-  "notarization did not succeed (notarytool exit 0, status 'Invalid'). Nothing was stapled and no zip was written."
+  "notarization did not succeed (notarytool exit 0, status 'Invalid'). Nothing was stapled."
 # The notary log is fetched so the reason is in the build log.
 expect_log "xcrun notarytool log 2efe2717-52ef-43a5-96dc-0797e4ca1041"
 expect_out "fake notary issue: The signature of the binary is invalid."
@@ -815,6 +815,18 @@ run_signer notarize "${case_dir}/Boss.app" "${case_dir}/notarized/Boss.zip"
 expect_rc 1
 expect_out "codesign --verify --deep --strict rejected the app extracted from the release zip."
 expect_no_zip "${case_dir}/notarized/Boss.zip"
+
+begin "notarize-file: a pkg is notarized and stapled with the shared credentials"
+printf 'pkg' >"${case_dir}/Boss.pkg"
+run_signer notarize-file "${case_dir}/Boss.pkg"
+expect_rc 0
+expect_log "xcrun notarytool submit ${case_dir}/Boss.pkg"
+expect_log "xcrun stapler staple ${case_dir}/Boss.pkg"
+
+begin "notarize-file: a missing file is refused"
+run_signer notarize-file "${case_dir}/absent.pkg"
+expect_rc 1
+expect_out "no such file"
 
 if [[ "${failures}" -ne 0 ]]; then
   echo "FAIL: ${failures} check(s) failed across ${case_count} cases" >&2

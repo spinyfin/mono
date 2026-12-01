@@ -124,6 +124,10 @@ The `boss-release` step runs on the macOS queue (`BUILDKITE_MACOS_QUEUE`, defaul
 
 **Status when this was written (December 2026):** no Developer ID Application certificate was found for the repo owner's Apple Developer team. None is installed where the release step could use it, and the team's existing signing set-up is for an iOS app distributed through App Store Connect, with certificates Apple manages in the cloud; those are Apple Distribution / Apple Development certificates and cannot sign an app distributed outside the App Store. A Developer ID Application certificate therefore has to be created once, on the release agent. It can come from the same team, and should, so there is one team id to keep stable. If the team already has one somewhere else, create another on the agent rather than moving that private key: a team can hold several, and they all give the same designated requirement.
 
+### What the Flunge pipeline was found to use
+
+The team's existing signing set-up belongs to `brianduff/flunge` (a private repository), inspected at commit `ec8dfe5743f4` of its default branch. The files that matter are `docs/references/buildkite-ios-signing-runbook.md`, `.buildkite/release-ios-testflight.pipeline.yml` and `.buildkite/scripts/release_ios_testflight.sh`. They show an iOS app archived by `xcodebuild` with `-allowProvisioningUpdates` (Xcode cloud signing), authenticated with the `APP_STORE_CONNECT_*` Buildkite secrets, on hosts that hold an "Apple Distribution" identity. There is no Developer ID Application certificate or Mac-app notarization anywhere in it, so nothing there can be reused to sign Boss. The Apple team is the one Boss should use; its team id is deliberately not written in this repository and is supplied as `BOSS_DEVELOPER_TEAM_ID`. Only the non-secret files were read; no secret value was accessed.
+
 ### 1. Create the Developer ID Application certificate
 
 Only the team's **Account Holder** can create Developer ID certificates. Create the key on the release agent so the private key never has to be moved:
@@ -158,7 +162,7 @@ Do not use the **Developer ID Installer** certificate here (it signs `.pkg` file
 
 The login keychain is unlocked only while that user has a login session. If the Buildkite agent runs without one (a LaunchDaemon, or over SSH), keep the identity in a dedicated keychain instead, add it to the user's keychain search list (`security list-keychains -d user -s <that keychain> login.keychain-db`), and set `BOSS_CODESIGN_KEYCHAIN` to its path and `BOSS_CODESIGN_KEYCHAIN_PASSWORD` to its password. The signer unlocks it before signing.
 
-A second release agent needs the identity too. Apple lets a team hold more than one Developer ID Application certificate, and the designated requirement names the team rather than a certificate, so the simplest way is to repeat step 1 on that agent and give it a certificate of its own.
+A second release agent needs the identity too. Apple lets a team hold more than one Developer ID Application certificate, and the designated requirement names the team rather than a certificate, so the simplest way is to repeat step 1 on that agent and give it a certificate of its own. Keep `BOSS_DEVELOPER_ID_APPLICATION` as the certificate's name: the name is the same on every agent, but a SHA-1 hash in a shared secret matches one agent's certificate only, so the release would go red whenever another agent picked it up.
 
 ### 3. Notary credentials
 
@@ -263,7 +267,7 @@ A Developer ID Application certificate is valid for five years. Releases signed 
 Replacing the certificate with another one **from the same team** changes nothing users can see: the designated requirement names the team, not the certificate, so privacy grants persist and the in-app updater's team check passes.
 
 1. Create and install the new certificate as in "One-time setup", steps 1 and 2.
-2. While both certificates are in the keychain their names are identical, and the signer refuses an ambiguous name. Set `BOSS_DEVELOPER_ID_APPLICATION` to the new certificate's SHA-1 hash (shown by `security find-identity -v -p codesigning`), or remove the old certificate first.
+2. While both certificates are in the keychain their names are identical, and the signer refuses an ambiguous name. With a single release agent, set `BOSS_DEVELOPER_ID_APPLICATION` to the new certificate's SHA-1 hash (shown by `security find-identity -v -p codesigning`), or remove the old certificate first. With more than one agent, do not put a hash in the shared secret (it matches one agent's certificate only): remove the old certificate on each agent as it gets the new one and keep the name-based setting, or set the hash per agent through that agent's own environment.
 3. Run `tools/boss/installer/sign-boss-app.sh preflight --notary` on the agent.
 4. Cut a release and check it as in "Verifying a release". Its designated requirement must equal the previous release's.
 5. Delete the old certificate and its private key from the agent's keychain. If `BOSS_DEVELOPER_ID_APPLICATION` was a hash, it can go back to the name.

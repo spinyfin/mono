@@ -571,20 +571,13 @@ zip_app() {
   ditto -c -k --norsrc --noextattr --noqtn --keepParent "$1" "$2"
 }
 
-notarize_app() {
-  local app="$1" out_zip="$2"
-  load_notary_settings
-  prepare_notary_args
-  [[ -d "${app}" ]] || die "not an app bundle directory: ${app}"
-
-  local submit_dir="${WORK}/notary-submit"
-  mkdir -p "${submit_dir}"
-  local submit_zip="${submit_dir}/${app##*/}.zip"
-  zip_app "${app}" "${submit_zip}"
-
+# Submit one artifact (a zip, pkg or dmg) and wait for the verdict. Dies, after
+# printing Apple's log, unless the submission is Accepted.
+submit_to_notary() {
+  local artifact="$1"
   log "submitting to Apple's notary service (waits up to ${BOSS_NOTARY_TIMEOUT:-30m})"
   local result rc=0
-  result="$(xcrun notarytool submit "${submit_zip}" "${NOTARY_ARGS[@]}" \
+  result="$(xcrun notarytool submit "${artifact}" "${NOTARY_ARGS[@]}" \
     --wait --timeout "${BOSS_NOTARY_TIMEOUT:-30m}" --output-format json \
     2>"${WORK}/notary-submit.err")" || rc=$?
   local status="" submission=""
@@ -602,8 +595,22 @@ notarize_app() {
     if [[ -n "${submission}" ]]; then
       xcrun notarytool log "${submission}" "${NOTARY_ARGS[@]}" >&2 || true
     fi
-    die "notarization did not succeed (notarytool exit ${rc}, status '${status:-unknown}'). Nothing was stapled and no zip was written."
+    die "notarization did not succeed (notarytool exit ${rc}, status '${status:-unknown}'). Nothing was stapled."
   fi
+}
+
+notarize_app() {
+  local app="$1" out_zip="$2"
+  load_notary_settings
+  prepare_notary_args
+  [[ -d "${app}" ]] || die "not an app bundle directory: ${app}"
+
+  local submit_dir="${WORK}/notary-submit"
+  mkdir -p "${submit_dir}"
+  local submit_zip="${submit_dir}/${app##*/}.zip"
+  zip_app "${app}" "${submit_zip}"
+
+  submit_to_notary "${submit_zip}"
 
   xcrun stapler staple "${app}" || die "could not staple the notarization ticket to ${app}."
 
@@ -680,6 +687,20 @@ cmd_notarize() {
   notarize_app "${1%/}" "$2"
 }
 
+# Notarize and staple a signed installer .pkg (or dmg). release.sh uses this so
+# the .pkg and the zip share one credential loader.
+cmd_notarize_file() {
+  [[ $# -eq 1 ]] || usage
+  local artifact="$1"
+  [[ -f "${artifact}" ]] || die "no such file: ${artifact}"
+  load_notary_settings
+  prepare_notary_args
+  submit_to_notary "${artifact}"
+  xcrun stapler staple "${artifact}" || die "could not staple the notarization ticket to ${artifact}."
+  xcrun stapler validate "${artifact}" || die "${artifact} has no valid stapled notarization ticket."
+  log "notarized and stapled: ${artifact}"
+}
+
 cmd_release_zip() {
   [[ $# -eq 2 ]] || usage
   local in_zip="$1" out_zip="$2"
@@ -706,6 +727,7 @@ main() {
     plan) cmd_plan "$@" ;;
     sign) cmd_sign "$@" ;;
     notarize) cmd_notarize "$@" ;;
+    notarize-file) cmd_notarize_file "$@" ;;
     release-zip) cmd_release_zip "$@" ;;
     *) usage ;;
   esac

@@ -339,12 +339,16 @@ fake_xcrun() {
         echo "CloudKit query for ${app} failed" >&2
         exit "${FAKE_STAPLE_RC}"
       fi
-      : >"${app}/Contents/fake-notarization-ticket"
+      if [[ -d "${app}" ]]; then
+        : >"${app}/Contents/fake-notarization-ticket"
+      else
+        : >"${app}.fake-notarization-ticket"
+      fi
       echo "The staple and validate action worked!"
       ;;
     "stapler validate")
       local app="${1:?}"
-      if [[ ! -f "${app}/Contents/fake-notarization-ticket" ]]; then
+      if [[ ! -f "${app}/Contents/fake-notarization-ticket" && ! -f "${app}.fake-notarization-ticket" ]]; then
         echo "${app} does not have a ticket stapled to it." >&2
         exit 65
       fi

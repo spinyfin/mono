@@ -23,13 +23,13 @@
 #                                  auto-detected from the keychain when unset.
 #   BOSS_CODESIGN_KEYCHAIN         optional: see tools/boss/docs/boss-app-signing.md.
 #
-# Notarization env vars (required unless --skip-notary):
+# Notarization env vars (required unless --skip-notary), read by
+# sign-boss-app.sh so the .pkg and the release zip use one credential setup:
 #   AC_KEYCHAIN_PROFILE            keychain profile name stored via:
 #                                  xcrun notarytool store-credentials <profile>
 #   OR all three of:
-#   AC_USERNAME                    Apple ID email
-#   AC_PASSWORD                    app-specific password
-#   AC_TEAM_ID                     10-character team ID
+#   APP_STORE_CONNECT_KEY_ID, APP_STORE_CONNECT_ISSUER_ID,
+#   APP_STORE_CONNECT_PRIVATE_KEY  an App Store Connect API key (.p8 contents)
 #
 # TODO(@brian,2026-09-01): (task_18af2b6ce51452e0_1c) Replace env-var credential
 # reads with Boss-managed Keychain storage once the notary-credentials chore lands.
@@ -46,8 +46,8 @@
 #      also uses, so the .pkg and the release zip carry the same signature and
 #      the same designated requirement.
 #   4. pkgbuild → productbuild → productsign with Developer ID Installer
-#   5. xcrun notarytool submit --wait (unless --skip-notary)
-#   6. xcrun stapler staple (unless --skip-notary)
+#   5-6. sign-boss-app.sh notarize-file: notarytool submit --wait, then
+#      stapler staple (unless --skip-notary)
 
 set -euo pipefail
 
@@ -139,7 +139,11 @@ fi
 # so the signer insists on a Developer ID Application certificate of exactly
 # BOSS_DEVELOPER_TEAM_ID and stops here, before anything is staged, when it
 # cannot use one. This runs in dry-run mode too: it signs nothing that ships.
-"$SIGN_TOOL" preflight
+if $SKIP_NOTARY; then
+  "$SIGN_TOOL" preflight
+else
+  "$SIGN_TOOL" preflight --notary
+fi
 
 INSTALLER_IDENTITY="${BOSS_DEVELOPER_ID_INSTALLER:-}"
 
@@ -246,25 +250,10 @@ if $SKIP_NOTARY; then
     cp "$SIGNED_PKG" "$OUTPUT_PKG"
   fi
 else
-  # TODO(@brian,2026-09-01): (task_18af2b6ce51452e0_1c) Replace env-var credential
-  # reads with a Keychain profile managed by `boss release-credentials store`.  Once that
-  # chore lands, prefer reading the profile name from
-  # ~/Library/Application Support/Boss/release-config.toml and fall back to
-  # AC_KEYCHAIN_PROFILE for CI / script overrides.
-  NOTARY_ARGS=()
-  if [[ -n "${AC_KEYCHAIN_PROFILE:-}" ]]; then
-    NOTARY_ARGS+=(--keychain-profile "$AC_KEYCHAIN_PROFILE")
-  elif [[ -n "${AC_USERNAME:-}" && -n "${AC_PASSWORD:-}" && -n "${AC_TEAM_ID:-}" ]]; then
-    NOTARY_ARGS+=(--apple-id "$AC_USERNAME" --password "$AC_PASSWORD" --team-id "$AC_TEAM_ID")
-  else
-    die "Notarization requires AC_KEYCHAIN_PROFILE, or all of AC_USERNAME + AC_PASSWORD + AC_TEAM_ID."
-  fi
-
-  log "Submitting to Apple notary service (this may take a few minutes)..."
-  run xcrun notarytool submit --wait "${NOTARY_ARGS[@]}" "$SIGNED_PKG"
-
-  log "Stapling notarization ticket..."
-  run xcrun stapler staple "$SIGNED_PKG"
+  # Credentials come from sign-boss-app.sh, the same loader the release zip
+  # uses: AC_KEYCHAIN_PROFILE, or the App Store Connect API key trio.
+  log "Submitting to Apple notary service and stapling (this may take a few minutes)..."
+  run "$SIGN_TOOL" notarize-file "$SIGNED_PKG"
 
   if ! $DRY_RUN; then
     cp "$SIGNED_PKG" "$OUTPUT_PKG"

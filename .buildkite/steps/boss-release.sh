@@ -133,9 +133,12 @@ echo "[boss-release] credentials loaded (APP_ID=[REDACTED])"
 
 # ── signing identity and notary credentials ──────────────────────────────────
 # tools/boss/docs/boss-app-signing.md says what each setting is. A setting
-# with no value is unset rather than exported empty, so sign-boss-app.sh sees
-# an optional setting that is not configured as absent. None of the values is
-# echoed here.
+# with no value is left out, so sign-boss-app.sh sees an optional setting that
+# is not configured as absent. None of the values is echoed here. They are
+# held in a non-exported array and exported only inside the subshell that runs
+# sign-boss-app.sh, so the keychain password and notary key never reach the
+# environment of `bazel build` or the later `release` subcommands.
+SIGNING_SETTINGS=()
 for _name in \
   BOSS_DEVELOPER_ID_APPLICATION BOSS_DEVELOPER_TEAM_ID \
   BOSS_CODESIGN_KEYCHAIN BOSS_CODESIGN_KEYCHAIN_PASSWORD \
@@ -143,13 +146,22 @@ for _name in \
   APP_STORE_CONNECT_KEY_ID APP_STORE_CONNECT_ISSUER_ID \
   APP_STORE_CONNECT_PRIVATE_KEY; do
   _value="$(_read_secret "${_name}")"
+  unset "${_name}"
   if [[ -n "${_value}" ]]; then
-    export "${_name}=${_value}"
-  else
-    unset "${_name}"
+    SIGNING_SETTINGS+=("${_name}=${_value}")
   fi
 done
 unset _name _value
+
+# Run a command with the signing settings exported, in a subshell.
+with_signing_env() {
+  (
+    for _kv in ${SIGNING_SETTINGS[@]+"${SIGNING_SETTINGS[@]}"}; do
+      export "${_kv}"
+    done
+    "$@"
+  )
+}
 
 # This runs before `prepare` on purpose. `prepare` pushes the tag and creates
 # the draft release, and a scheduled run does not resume a draft, so a host
@@ -160,7 +172,7 @@ unset _name _value
 # credentials are accepted. It signs nothing that ships.
 SIGN_TOOL="tools/boss/installer/sign-boss-app.sh"
 log "[boss-release] checking the signing identity and notary credentials"
-"${SIGN_TOOL}" preflight --notary
+with_signing_env "${SIGN_TOOL}" preflight --notary
 
 # prepare: skip/idempotency, next boss-v1.0.N, tag HEAD, draft GitHub Release.
 # Prints the tag on stdout, or nothing when this run is a no-op (exit 0).
@@ -293,7 +305,7 @@ ci_set_exit_trap "rm -rf -- $(printf '%q' "${SIGNED_DIR}")"
 SIGNED_ZIP="${SIGNED_DIR}/Boss.zip"
 
 log "[boss-release] signing and notarizing Boss.app"
-"${SIGN_TOOL}" release-zip "${ZIP_PATH}" "${SIGNED_ZIP}"
+with_signing_env "${SIGN_TOOL}" release-zip "${ZIP_PATH}" "${SIGNED_ZIP}"
 [[ -f "${SIGNED_ZIP}" ]] || die "sign-boss-app.sh reported success but wrote no zip at ${SIGNED_ZIP}"
 
 log "[boss-release] verifying stamped version in the signed Boss.zip"
