@@ -1,17 +1,9 @@
 use super::*;
 
-fn enabled_source_capture_handler(
+fn source_capture_handler(
     db: Arc<WorkDb>,
     collector: crate::review_guide_capture::SourcePacketCollector,
 ) -> WorkerCompletionHandler {
-    let flags_dir = tempfile::tempdir().unwrap();
-    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
-        flags_dir.path().join("feature-flags.toml"),
-    ));
-    flags.load().unwrap();
-    flags
-        .set(crate::review_guide_capture::REVIEW_GUIDE_SOURCE_CAPTURE_FLAG, true)
-        .unwrap();
     WorkerCompletionHandler::new(
         db,
         Arc::new(FixedPrDetector(None)),
@@ -21,7 +13,6 @@ fn enabled_source_capture_handler(
         Arc::new(NoopProbeQueuer),
         crate::completion_adapters::completion_collaborators(),
     )
-    .with_feature_flags(flags)
     .with_source_packet_collector(collector)
 }
 
@@ -32,7 +23,7 @@ async fn open_probe_does_not_recollect_an_unchanged_complete_comparison() {
     let pr = "https://github.com/foo/bar/pull/2";
     let (_pid, chore_id) = make_chore_in_review(&db, "C-source", pr);
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let handler = enabled_source_capture_handler(
+    let handler = source_capture_handler(
         db.clone(),
         counting_source_collector(calls.clone(), source_capture_packet(pr, "base-1", "head-1")),
     );
@@ -74,7 +65,7 @@ async fn open_probe_does_not_recollect_an_unchanged_complete_comparison() {
     assert_eq!(capture.trigger, "poller");
     assert_eq!(capture.packet.head_sha, "head-1");
     let second = source_capture_packet(pr, "base-2", "head-2");
-    let second_handler = enabled_source_capture_handler(db.clone(), counting_source_collector(calls.clone(), second));
+    let second_handler = source_capture_handler(db.clone(), counting_source_collector(calls.clone(), second));
     probe.set_with_base_head(pr, PrLifecycleState::Open(OpenPrStatus::clean()), "base-2", "head-2");
     run_one_pass(
         db.as_ref(),
@@ -130,7 +121,7 @@ async fn open_probe_without_head_ref_oid_persists_nothing() {
     let pr = "https://github.com/foo/bar/pull/3";
     let (_pid, chore_id) = make_chore_in_review(&db, "C-missing-head", pr);
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let handler = enabled_source_capture_handler(
+    let handler = source_capture_handler(
         db.clone(),
         counting_source_collector(calls.clone(), source_capture_packet(pr, "base-1", "head-1")),
     );
@@ -153,34 +144,4 @@ async fn open_probe_without_head_ref_oid_persists_nothing() {
             .unwrap()
             .is_none()
     );
-}
-
-#[tokio::test]
-async fn disabled_source_capture_flag_does_not_allocate_poller_sequences() {
-    let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
-    let pr = "https://github.com/foo/bar/pull/4";
-    let (_pid, _chore_id) = make_chore_in_review(&db, "C-flag-off", pr);
-    let handler = WorkerCompletionHandler::new(
-        db.clone(),
-        Arc::new(FixedPrDetector(None)),
-        Arc::new(NoopCubeClient),
-        Arc::new(RecordingPublisher::default()),
-        Arc::new(NoopPaneReleaser),
-        Arc::new(NoopProbeQueuer),
-        crate::completion_adapters::completion_collaborators(),
-    );
-    let probe = StubProbe::new();
-    probe.set_with_base_head(pr, PrLifecycleState::Open(OpenPrStatus::clean()), "base-1", "head-1");
-    let publisher = Arc::new(RecordingPublisher::default());
-    let _ = run_one_pass(
-        db.as_ref(),
-        probe.as_ref(),
-        publisher.as_ref(),
-        None,
-        Some(&handler),
-        Some(&core_host()),
-    )
-    .await;
-    assert_eq!(db.allocate_pr_review_guide_source_observation_sequence().unwrap(), 1);
 }

@@ -213,7 +213,7 @@ pub async fn reconcile_batch(
         );
         return (outcome, pr_urls.iter().map(|url| (url.clone(), None)).collect());
     }
-    let source_observation_sequences = allocate_source_observation_sequences(work_db, completion_handler, &probe_urls);
+    let source_observation_sequences = allocate_source_observation_sequences(work_db, &probe_urls);
     let probe_results = probe.probe_batch(&probe_urls).await;
 
     let mut seen = std::collections::HashSet::new();

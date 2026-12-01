@@ -517,7 +517,6 @@ mod worker_tier;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use boss_engine_completion::review_guide_capture::REVIEW_GUIDE_SOURCE_CAPTURE_FLAG;
 use boss_engine_runtime::test_support::{
     counting_source_collector, create_test_chore_manual, create_test_product, finish_run_worker_pane_alive,
     source_capture_packet, wait_for_source_capture,
@@ -570,10 +569,6 @@ async fn finalization_armed_observation_captures_on_the_canonical_root() {
         ),
         verifier.clone(),
     );
-    server_state
-        .feature_flags
-        .set(REVIEW_GUIDE_SOURCE_CAPTURE_FLAG, true)
-        .unwrap();
     let (execution_id, chore_id) = spawned_source_capture_worker(&server_state);
     verifier.set_head_ref(&boss_engine_completion::expected_branch_name(
         &execution_id,

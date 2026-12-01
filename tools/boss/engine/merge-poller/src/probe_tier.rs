@@ -356,7 +356,6 @@ pub(crate) fn log_tier_outcome(outcome: &TierOutcome<'_>, memory: &ProbeMemory, 
 /// the rows behind them.
 pub(crate) struct TierRequest<'a> {
     pub(crate) work_db: &'a WorkDb,
-    pub(crate) completion_handler: Option<&'a dyn CompletionRequests>,
     pub(crate) state: &'a crate::PassState,
     pub(crate) inputs: TierInputs<'a>,
     /// Every tracked PR url, deduplicated.
@@ -386,7 +385,6 @@ pub(crate) struct TieredProbe {
 pub(crate) async fn probe_by_tier(probe: &dyn MergeProbe, request: TierRequest<'_>) -> TieredProbe {
     let TierRequest {
         work_db,
-        completion_handler,
         state,
         inputs,
         all_urls,
@@ -404,7 +402,7 @@ pub(crate) async fn probe_by_tier(probe: &dyn MergeProbe, request: TierRequest<'
             boss_engine_utils::epoch_time::now_epoch_secs(),
         )
     };
-    let sequences = crate::pass::allocate_source_observation_sequences(work_db, completion_handler, &plan.full);
+    let sequences = crate::pass::allocate_source_observation_sequences(work_db, &plan.full);
     state.probe_order.lock().unwrap().observation.clear();
     let trace = &state.trace;
     let full_chunks_before = trace.probe_work(ProbeDepth::Full.chunk_work_kind());

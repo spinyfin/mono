@@ -81,9 +81,6 @@ impl Fixture {
                 rusqlite::params![PR_URL, root],
             )
             .unwrap();
-        for flag in ["review_guide_source_capture", "review_guide_generation"] {
-            assert!(!state.feature_flags.is_enabled(flag));
-        }
         Self {
             state,
             _dir: dir,

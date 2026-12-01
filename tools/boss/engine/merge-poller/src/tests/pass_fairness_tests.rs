@@ -532,9 +532,6 @@ impl SlowRecheckHandler {
 
 #[async_trait]
 impl CompletionRequests for SlowRecheckHandler {
-    fn review_guide_source_capture_enabled(&self) -> bool {
-        false
-    }
     fn pending_background_nudge_execution_ids(&self) -> Vec<String> {
         self.pending_nudges.clone()
     }

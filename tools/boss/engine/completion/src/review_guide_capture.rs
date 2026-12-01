@@ -21,17 +21,7 @@ use boss_pr_review_sources::{
 };
 use boss_protocol::{ExecutionKind, ExecutionStatus};
 
-use crate::feature_flags::FeatureFlagsStore;
 use crate::work::{PrReviewGuideSourceCapture, PrSourceCapturePersistOutcome, PrSourceCaptureTrigger, WorkDb};
-
-/// Operator-controlled rollout gate for automatic source capture.
-pub const REVIEW_GUIDE_SOURCE_CAPTURE_FLAG: &str = "review_guide_source_capture";
-
-/// Operator-controlled rollout gate for launching generation jobs from
-/// captured comparisons. Independent of [`REVIEW_GUIDE_SOURCE_CAPTURE_FLAG`]
-/// so capture and generation can be staged separately — generation simply
-/// has nothing to consume while capture alone is enabled.
-pub const REVIEW_GUIDE_GENERATION_FLAG: &str = "review_guide_generation";
 
 type SourcePacketFuture = Pin<Box<dyn Future<Output = Result<SourcePacket>> + Send>>;
 pub type PacketCollectFn = Arc<
@@ -267,16 +257,12 @@ pub struct RevisionCapture {
 
 pub fn reconcile_review_guide_source_for_execution_with_collector(
     work_db: Arc<WorkDb>,
-    feature_flags: Arc<FeatureFlagsStore>,
     execution_id: &str,
     pr_url: &str,
     trigger: PrSourceCaptureTrigger,
     observed: Option<PinnedComparison>,
     collector: SourcePacketCollector,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    if !source_capture_enabled(&feature_flags) {
-        return None;
-    }
     let execution = match work_db.get_execution(execution_id) {
         Ok(execution) => execution,
         Err(error) => {
@@ -310,7 +296,6 @@ pub fn reconcile_review_guide_source_for_execution_with_collector(
     };
     reconcile_review_guide_source_with_collector(
         work_db,
-        feature_flags,
         SourceCaptureRequest::builder()
             .root_task_id(root_task_id)
             .pr_url(pr_url)
@@ -333,13 +318,9 @@ pub fn reconcile_review_guide_source_for_execution_with_collector(
 
 pub fn reconcile_review_guide_source_with_collector(
     work_db: Arc<WorkDb>,
-    feature_flags: Arc<FeatureFlagsStore>,
     request: SourceCaptureRequest,
     collector: SourcePacketCollector,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    if !source_capture_enabled(&feature_flags) {
-        return None;
-    }
     let SourceCaptureRequest {
         root_task_id,
         pr_url,
@@ -590,7 +571,7 @@ pub fn reconcile_review_guide_source_with_collector(
                                     if capture.packet.canonical_pr_url == pr_url
                                         && capture.packet.head_sha == rest_identity.head_sha =>
                                 {
-                                    enqueue_review_guide_generation(&work_db, &feature_flags, &capture);
+                                    enqueue_review_guide_generation(&work_db, &capture);
                                 }
                                 Ok(_) => {}
                                 Err(error) => {
@@ -630,7 +611,6 @@ pub fn reconcile_review_guide_source_with_collector(
                 apply_capture_result(
                     CapturePersistContext {
                         work_db: &work_db,
-                        feature_flags: &feature_flags,
                         root_task_id: &root_task_id,
                         pr_url: &pr_url,
                     },
@@ -646,7 +626,6 @@ pub fn reconcile_review_guide_source_with_collector(
                         apply_capture_result(
                             CapturePersistContext {
                                 work_db: &work_db,
-                                feature_flags: &feature_flags,
                                 root_task_id: &root_task_id,
                                 pr_url: &pr_url,
                             },
@@ -666,8 +645,7 @@ pub fn reconcile_review_guide_source_with_collector(
 }
 
 /// Bridges a freshly stored or upgraded comparison to a durable generation
-/// attempt plus its execution row. Gated independently by
-/// [`REVIEW_GUIDE_GENERATION_FLAG`]. Best-effort: any failure here is logged
+/// attempt plus its execution row. Best-effort: any failure here is logged
 /// and dropped rather than propagated, matching every other outcome in this
 /// reconciler. An explicit retry can recover a missed enqueue;
 /// reconcile recovers only attempts that were durably created.
@@ -676,14 +654,7 @@ pub fn reconcile_review_guide_source_with_collector(
 /// per series. A duplicate observation of the same comparison is a no-op;
 /// a newer comparison cancels the obsolete attempt (and its execution)
 /// before the replacement is created.
-fn enqueue_review_guide_generation(
-    work_db: &WorkDb,
-    feature_flags: &FeatureFlagsStore,
-    capture: &PrReviewGuideSourceCapture,
-) {
-    if !feature_flags.is_enabled(REVIEW_GUIDE_GENERATION_FLAG) {
-        return;
-    }
+fn enqueue_review_guide_generation(work_db: &WorkDb, capture: &PrReviewGuideSourceCapture) {
     match work_db.review_guide_comparison_has_attempt(&capture.comparison_id) {
         Ok(true) => return,
         Ok(false) => {}
@@ -732,7 +703,6 @@ fn enqueue_review_guide_generation(
 
 struct CapturePersistContext<'a> {
     work_db: &'a WorkDb,
-    feature_flags: &'a FeatureFlagsStore,
     root_task_id: &'a str,
     pr_url: &'a str,
 }
@@ -746,7 +716,6 @@ fn apply_capture_result(
 ) {
     let CapturePersistContext {
         work_db,
-        feature_flags,
         root_task_id,
         pr_url,
     } = ctx;
@@ -762,7 +731,7 @@ fn apply_capture_result(
                         complete = capture.complete,
                         "review-guide source capture: stored immutable comparison packet",
                     );
-                    enqueue_review_guide_generation(work_db, feature_flags, &capture);
+                    enqueue_review_guide_generation(work_db, &capture);
                 }
                 Ok(PrSourceCapturePersistOutcome::Existing(capture)) => tracing::debug!(
                     root_task_id,
@@ -888,10 +857,6 @@ impl Drop for InFlightGuard {
                 .remove(&self.key);
         }
     }
-}
-
-fn source_capture_enabled(feature_flags: &FeatureFlagsStore) -> bool {
-    feature_flags.is_enabled(REVIEW_GUIDE_SOURCE_CAPTURE_FLAG)
 }
 
 fn defer_unconfirmed_completion(

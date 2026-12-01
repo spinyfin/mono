@@ -138,8 +138,6 @@ async fn revision_delivery_automatically_regenerates_guide_and_preserves_feedbac
     assert!(matches!(response, FrontendEvent::CommentResult { .. }), "{response:?}");
     assert!(db.live_pr_review_guide_attempts_for_series(&series).unwrap().is_empty());
 
-    state.feature_flags.set("review_guide_source_capture", true).unwrap();
-    state.feature_flags.set("review_guide_generation", true).unwrap();
     // Subscribe before completion can spawn capture. The capture task publishes
     // a root-card invalidation after persisting and enqueuing the fresh guide.
     let updates = make_session_sink();

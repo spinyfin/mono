@@ -101,20 +101,6 @@ pub const COORDINATOR_NATIVE_CHAT_FLAG: &str = "coordinator_native_chat";
 /// there is no other path to introduce a new flag name.
 pub const REGISTRY: &[FeatureFlagSpec] = &[
     FeatureFlagSpec {
-        name: "review_guide_source_capture",
-        description: "Capture immutable, revision-pinned source packets for pull-request review guides at PR creation, completion, and merge-poller observations. DEFAULT OFF — enable only after operators have verified source capture against live GitHub repositories. Disable to stop new collection immediately while retaining already captured diagnostic artifacts.",
-        category: "review",
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: "review_guide_generation",
-        description: "Launch enforced-read-only Astra (codex/gpt-6-astra/high) pr_review_guide executions from captured source comparisons. DEFAULT OFF, and only takes effect once `review_guide_source_capture` is also enabled — generation has nothing to consume otherwise. Disable to stop new guide jobs immediately while retaining already-published versions and comments.",
-        category: "review",
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
         name: "review_batch_fanout",
         description: "Dispatch each eligible pull request to two independent Claude and Codex leaf reviewers, with durable per-role retry state. DEFAULT OFF — retain the established single-reviewer pipeline until the new fan-out path is explicitly enabled.",
         category: "review",
@@ -1118,6 +1104,27 @@ mod tests {
         assert!(!store.is_enabled("detect_pr_cold_fallback"));
         // Stale flag dropped — get on a non-registered name is None.
         assert!(store.get("stale_flag_no_longer_in_registry").is_none());
+    }
+
+    #[test]
+    fn persisted_overrides_for_removed_review_guide_flags_load_quietly() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("feature-flags.toml");
+        std::fs::write(
+            &path,
+            "review_guide_source_capture = true\nreview_guide_generation = false\ndetect_pr_cold_fallback = false\n",
+        )
+        .unwrap();
+        let store = FeatureFlagsStore::new(path.clone());
+        store.load().expect("stale override entries must not fail load");
+        assert!(store.get("review_guide_source_capture").is_none());
+        assert!(store.get("review_guide_generation").is_none());
+        assert!(!store.is_enabled("review_guide_source_capture"));
+        assert!(!store.is_enabled("detect_pr_cold_fallback"));
+        // The next write drops the stale entries from disk.
+        store.set("detect_pr_cold_fallback", true).unwrap();
+        let rewritten = std::fs::read_to_string(&path).unwrap();
+        assert!(!rewritten.contains("review_guide"), "{rewritten}");
     }
 
     #[test]

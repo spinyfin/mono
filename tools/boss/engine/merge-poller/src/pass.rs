@@ -306,36 +306,26 @@ fn remaining_probe_urls<'a>(remaining: impl IntoIterator<Item = &'a PendingMerge
 
 /// Allocate source-capture observation sequences before a batched GitHub
 /// probe starts. A slower, older response can therefore never outrank a
-/// newer probe merely because it arrived later. The disabled rollout pays
-/// no write cost and leaves the existing poller behavior unchanged.
+/// newer probe merely because it arrived later.
 ///
 /// Sequence allocation is deliberately adjacent to the actual GitHub
 /// request rather than the later candidate walk: response timing must not
 /// determine which comparison becomes the desired one.
-pub(crate) fn allocate_source_observation_sequences(
-    work_db: &WorkDb,
-    completion_handler: Option<&dyn CompletionRequests>,
-    probe_urls: &[String],
-) -> HashMap<String, i64> {
-    completion_handler
-        .filter(|handler| handler.review_guide_source_capture_enabled())
-        .map(
-            // One block for the whole batch, in probe order: this runs
-            // ahead of the probe on every pass, so its lock acquisitions
-            // are paid before a single merge can be observed.
-            |_| match work_db.allocate_pr_review_guide_source_observation_sequences(probe_urls.len()) {
-                Ok(sequences) => probe_urls.iter().cloned().zip(sequences).collect(),
-                Err(error) => {
-                    tracing::warn!(
-                        pr_count = probe_urls.len(),
-                        ?error,
-                        "merge poller: could not allocate review-guide source observation sequences",
-                    );
-                    HashMap::new()
-                }
-            },
-        )
-        .unwrap_or_default()
+pub(crate) fn allocate_source_observation_sequences(work_db: &WorkDb, probe_urls: &[String]) -> HashMap<String, i64> {
+    // One block for the whole batch, in probe order: this runs ahead of the
+    // probe on every pass, so its lock acquisitions are paid before a single
+    // merge can be observed.
+    match work_db.allocate_pr_review_guide_source_observation_sequences(probe_urls.len()) {
+        Ok(sequences) => probe_urls.iter().cloned().zip(sequences).collect(),
+        Err(error) => {
+            tracing::warn!(
+                pr_count = probe_urls.len(),
+                ?error,
+                "merge poller: could not allocate review-guide source observation sequences",
+            );
+            HashMap::new()
+        }
+    }
 }
 
 /// Run one full lifecycle sweep over every chore and project_task
@@ -736,7 +726,6 @@ pub async fn run_one_pass_tracked(
         probe,
         crate::probe_tier::TierRequest {
             work_db,
-            completion_handler,
             state,
             inputs: crate::probe_tier::TierInputs::builder()
                 .always_full(always_full)
