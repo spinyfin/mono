@@ -11,10 +11,11 @@
 //! pre-merge batch for that head, so the hold never depends on a later
 //! admission call to name its head.
 //!
-//! - [`WorkerCompletionHandler::delivered_revision_head`] reads the head a
-//!   declared delivery finished at. The Stop boundary has its own reads.
-//!   On either path a delivery whose head cannot be read from any source
-//!   does not complete: it fails with a named diagnostic
+//! - [`WorkerCompletionHandler::delivered_revision_head`] reads the commit
+//!   GitHub confirmed for a declared delivery. The Stop / teardown path uses
+//!   [`WorkerCompletionHandler::revision_produced_commit`] the same way. On
+//!   either path a delivery whose head cannot be read from any source does
+//!   not complete: it fails with a named diagnostic
 //!   ([`WorkerCompletionHandler::fail_delivery_with_unreadable_head`]),
 //!   because a hold with no head is one nothing can release.
 //! - [`settle_revision_hold`] records the head a batch was admitted at as the
@@ -25,36 +26,26 @@ use super::*;
 use crate::work::ReviewHoldSettlement;
 
 impl WorkerCompletionHandler {
-    /// The pull-request head a revision's delivery finished at.
+    /// The commit GitHub confirmed this revision run produced.
     ///
-    /// The direct read is preferred, as at the Stop boundary. `verified_head`
-    /// is the head GitHub reported in the answer that verified the delivery
-    /// mergeable (see `ConflictDeliveryDecision::Proceed`); it stands in when
-    /// the direct read fails or does not answer within
-    /// [`super::run_done_declaration::DECLARED_DELIVERY_NETWORK_BUDGET`], so
-    /// one failed read does not fail a delivery GitHub has just described.
-    /// `None` only when neither source has a head.
-    pub(super) async fn delivered_revision_head(
+    /// A Stop that already recorded the contributed head keeps that commit: a
+    /// later snapshot of the branch is someone else's push, not this run.
+    /// Otherwise the head GitHub reported while verifying this delivery
+    /// mergeable is used. `None` when neither confirmation exists; callers
+    /// may then fall back to a direct read of the current PR head.
+    pub(super) fn revision_produced_commit(
         &self,
-        execution: &crate::work::WorkExecution,
+        execution_id: &str,
         pr_url: &str,
         verified_head: Option<String>,
     ) -> Option<String> {
-        let budget = super::run_done_declaration::DECLARED_DELIVERY_NETWORK_BUDGET;
-        match tokio::time::timeout(budget, self.fetch_pr_head_after(execution, pr_url)).await {
-            Ok(Some(head)) => return Some(head),
-            Ok(None) => {}
-            Err(_) => tracing::warn!(
-                execution_id = %execution.id,
-                pr_url,
-                budget_secs = budget.as_secs(),
-                "revision delivery: the direct read of the pull request's head did not answer in time",
-            ),
+        if let Some(head) = self.already_confirmed_revision_commit(execution_id) {
+            return Some(head);
         }
-        match verified_head {
+        match nonempty_commit(verified_head) {
             Some(head) => {
                 tracing::info!(
-                    execution_id = %execution.id,
+                    execution_id,
                     pr_url,
                     head = %head,
                     "revision delivery: using the head GitHub reported when it verified the delivery mergeable",
@@ -62,6 +53,52 @@ impl WorkerCompletionHandler {
                 Some(head)
             }
             None => None,
+        }
+    }
+
+    fn already_confirmed_revision_commit(&self, execution_id: &str) -> Option<String> {
+        match self.work_db.get_revision_stop_contributed_head(execution_id) {
+            Ok(head) => nonempty_commit(head),
+            Err(err) => {
+                tracing::warn!(
+                    execution_id,
+                    ?err,
+                    "revision delivery: failed to read the already-confirmed contributed head",
+                );
+                None
+            }
+        }
+    }
+
+    /// The pull-request head a revision's declared delivery finished at.
+    ///
+    /// Prefers the commit GitHub already confirmed for this run (the Stop
+    /// stamp, or the head in the mergeability answer) over a later snapshot
+    /// of the branch. A direct read of the current PR head is last resort,
+    /// bounded by [`super::run_done_declaration::DECLARED_DELIVERY_NETWORK_BUDGET`].
+    /// `None` only when no source has a head.
+    pub(super) async fn delivered_revision_head(
+        &self,
+        execution: &crate::work::WorkExecution,
+        pr_url: &str,
+        verified_head: Option<String>,
+    ) -> Option<String> {
+        if let Some(head) = self.revision_produced_commit(&execution.id, pr_url, verified_head) {
+            return Some(head);
+        }
+        let budget = super::run_done_declaration::DECLARED_DELIVERY_NETWORK_BUDGET;
+        match tokio::time::timeout(budget, self.fetch_pr_head_after(execution, pr_url)).await {
+            Ok(Some(head)) => Some(head),
+            Ok(None) => None,
+            Err(_) => {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    pr_url,
+                    budget_secs = budget.as_secs(),
+                    "revision delivery: the direct read of the pull request's head did not answer in time",
+                );
+                None
+            }
         }
     }
 
@@ -119,6 +156,10 @@ impl WorkerCompletionHandler {
         );
         StopOutcome::RunDoneDeclaredWithoutDelivery { detail }
     }
+}
+
+fn nonempty_commit(head: Option<String>) -> Option<String> {
+    head.map(|h| h.trim().to_owned()).filter(|h| !h.is_empty())
 }
 
 /// Settle the review hold of the finished revision `revision_id` against

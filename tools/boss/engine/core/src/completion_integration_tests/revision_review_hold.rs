@@ -393,13 +393,18 @@ async fn a_head_first_read_as_the_run_ended_releases_the_revision_at_its_verdict
 
 /// The PR moved again between the end of the run and the read admission
 /// made. The review that covers the revision's push is the one of the head
-/// the PR has now, so the hold follows that read.
+/// the PR has now, so the hold follows that read. The run itself keeps the
+/// commit GitHub already confirmed for it.
 #[tokio::test]
 async fn a_newer_head_read_after_the_run_ended_is_the_one_the_hold_follows() {
     let scene = Scene::new();
     let later = scene.queue_revision_behind();
+    scene
+        .db
+        .set_revision_stop_contributed_head(&scene.execution_id, PUSHED)
+        .unwrap();
     let handler = scene.handler(16);
-    // The completion reads PUSHED; every read after it sees LATER.
+    // Stop already confirmed PUSHED; every live read after that sees LATER.
     scene.set_head(LATER);
 
     scene.declare_delivered(&handler).await;

@@ -1703,6 +1703,35 @@ impl WorkDb {
     }
 }
 
+/// Copy a revision run's produced commit onto conflict and CI attempts that
+/// already ended without recording one. Does not overwrite a head the attempt
+/// already stored, and does not write onto attempts still pending, running,
+/// or deferred. The poller can retire an attempt before the revision run
+/// records its commit; this fills that hole with the commit GitHub confirmed
+/// for the run, not a later snapshot of the branch.
+pub(crate) fn copy_revision_produced_commit_onto_ended_attempts(
+    conn: &Connection,
+    revision_task_id: &str,
+    produced_commit: Option<&str>,
+) -> Result<()> {
+    let Some(head) = produced_commit.map(str::trim).filter(|h| !h.is_empty()) else {
+        return Ok(());
+    };
+    for table in ["conflict_resolutions", "ci_remediations"] {
+        conn.execute(
+            &format!(
+                "UPDATE {table}
+                    SET head_sha_after = ?2
+                  WHERE revision_task_id = ?1
+                    AND status NOT IN ('pending', 'running', 'deferred')
+                    AND NULLIF(head_sha_after, '') IS NULL"
+            ),
+            params![revision_task_id, head],
+        )?;
+    }
+    Ok(())
+}
+
 /// Shared query behind [`WorkDb::open_ci_fix_revisions_of_ended_attempts`],
 /// [`WorkDb::open_conflict_revisions_of_ended_attempts`], and the ended-attempt
 /// sweep in `signal_retirement`. `table` and `attempt_filter` are compile-time

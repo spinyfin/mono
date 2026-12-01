@@ -11,7 +11,8 @@
 //!   - `record_worker_pr_completion` vs `record_worker_no_op_completion`: the
 //!     PR-produced path binds `pr_url` and advances to `in_review`; the no-op
 //!     path closes to `done` with no `pr_url`. Plus the terminal-execution
-//!     idempotency no-op.
+//!     idempotency no-op. A revision completion also copies its produced
+//!     commit onto conflict and CI attempts that already ended without one.
 //!   - `update_task_pr_poll_state`: the persisted CI/review columns reflect
 //!     the input across a couple of representative state changes (complements
 //!     the return-value-focused assertions in `t14`).
@@ -553,6 +554,244 @@ fn record_worker_pr_completion_noop_when_execution_terminal() {
         repeat.is_none(),
         "a second completion on an already-finalised execution must return None",
     );
+}
+
+const PRODUCED_COMMIT: &str = "produced-commit";
+const ATTEMPT_PR: &str = "https://github.com/spinyfin/mono/pull/4100";
+
+fn flip_to_revision(db: &WorkDb, task_id: &str) {
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET kind = 'revision' WHERE id = ?1", [task_id])
+        .unwrap();
+}
+
+fn plant_conflict_attempt(
+    db: &WorkDb,
+    product_id: &str,
+    work_item_id: &str,
+    revision_task_id: &str,
+    base_sha: &str,
+) -> String {
+    let attempt = db
+        .insert_conflict_resolution(
+            ConflictResolutionInsertInput::builder()
+                .product_id(product_id)
+                .work_item_id(work_item_id)
+                .pr_url(ATTEMPT_PR)
+                .pr_number(4100)
+                .head_branch("feature")
+                .base_branch("main")
+                .base_sha_at_trigger(base_sha)
+                .head_sha_before("head-before")
+                .build(),
+        )
+        .unwrap()
+        .expect("conflict insert");
+    db.set_conflict_resolution_revision_task_id(&attempt.id, revision_task_id)
+        .unwrap();
+    attempt.id
+}
+
+fn plant_ci_attempt(
+    db: &WorkDb,
+    product_id: &str,
+    work_item_id: &str,
+    revision_task_id: &str,
+    head_sha: &str,
+) -> String {
+    let attempt = db
+        .insert_ci_remediation(
+            CiRemediationInsertInput::builder()
+                .product_id(product_id)
+                .work_item_id(work_item_id)
+                .pr_url(ATTEMPT_PR)
+                .pr_number(4100)
+                .head_branch("feature")
+                .head_sha_at_trigger(head_sha)
+                .attempt_kind("fix")
+                .consumes_budget(1)
+                .failed_checks("[]")
+                .failure_kind("pr_branch_ci")
+                .build(),
+        )
+        .unwrap()
+        .expect("ci insert");
+    db.set_ci_remediation_revision_task_id(&attempt.id, revision_task_id)
+        .unwrap();
+    attempt.id
+}
+
+fn conflict_head(db: &WorkDb, attempt_id: &str) -> Option<String> {
+    db.get_conflict_resolution(attempt_id)
+        .unwrap()
+        .expect("conflict row")
+        .head_sha_after
+}
+
+fn ci_head(db: &WorkDb, attempt_id: &str) -> Option<String> {
+    db.get_ci_remediation(attempt_id)
+        .unwrap()
+        .expect("ci row")
+        .head_sha_after
+}
+
+/// Completing a revision copies the commit GitHub confirmed for that run onto
+/// conflict and CI attempts that already ended with no produced commit. Live
+/// and deferred rows, and an attempt that already stored a head, stay as they
+/// were.
+#[test]
+fn revision_pr_completion_copies_produced_commit_onto_ended_attempts() {
+    let db = WorkDb::open(temp_db_path("rwpc-copy-ended")).unwrap();
+    let (product_id, revision_id, exec_id) = make_waiting_human_chore(&db, "rwpc-copy-ended");
+    flip_to_revision(&db, &revision_id);
+
+    // Each conflict attempt sits on its own parent chore so the churn
+    // guard does not pre-abandon later rows.
+    let parent = |label: &str| make_chore_root(&db, &product_id, label);
+    let succeeded_conflict =
+        plant_conflict_attempt(&db, &product_id, &parent("succeeded"), &revision_id, "base-succeeded");
+    db.mark_conflict_resolution_succeeded(&succeeded_conflict, None)
+        .unwrap()
+        .expect("succeed conflict");
+
+    let empty_head_conflict = plant_conflict_attempt(&db, &product_id, &parent("empty"), &revision_id, "base-empty");
+    db.mark_conflict_resolution_failed(&empty_head_conflict, "resolver gave up")
+        .unwrap()
+        .expect("fail conflict");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE conflict_resolutions SET head_sha_after = '' WHERE id = ?1",
+            [&empty_head_conflict],
+        )
+        .unwrap();
+
+    let kept_conflict = plant_conflict_attempt(&db, &product_id, &parent("kept"), &revision_id, "base-kept");
+    db.mark_conflict_resolution_succeeded(&kept_conflict, Some("already-produced"))
+        .unwrap()
+        .expect("succeed with head");
+
+    let running_conflict = plant_conflict_attempt(&db, &product_id, &parent("running"), &revision_id, "base-running");
+    db.mark_conflict_resolution_running(&running_conflict, "lease-1", "ws-1", "worker-1")
+        .unwrap()
+        .expect("running");
+
+    let deferred_conflict =
+        plant_conflict_attempt(&db, &product_id, &parent("deferred"), &revision_id, "base-deferred");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE conflict_resolutions SET status = 'deferred' WHERE id = ?1",
+            [&deferred_conflict],
+        )
+        .unwrap();
+
+    let other_revision =
+        plant_conflict_attempt(&db, &product_id, &parent("other"), "task_other_revision", "base-other");
+    db.mark_conflict_resolution_succeeded(&other_revision, None)
+        .unwrap()
+        .expect("succeed other");
+
+    let succeeded_ci = plant_ci_attempt(&db, &product_id, &revision_id, &revision_id, "ci-succeeded");
+    db.mark_ci_remediation_succeeded(&succeeded_ci, None)
+        .unwrap()
+        .expect("succeed ci");
+
+    let pending_ci = plant_ci_attempt(&db, &product_id, &revision_id, &revision_id, "ci-pending");
+
+    let completion = db
+        .record_worker_pr_completion(
+            &exec_id,
+            ATTEMPT_PR,
+            Some(PRODUCED_COMMIT),
+            None,
+            WorkerPrCompletionTarget::InReview,
+            None,
+        )
+        .unwrap()
+        .expect("live revision completion");
+    assert_eq!(
+        completion.execution.pr_head_after.as_deref(),
+        Some(PRODUCED_COMMIT),
+        "the run records the commit this revision produced",
+    );
+
+    assert_eq!(
+        conflict_head(&db, &succeeded_conflict).as_deref(),
+        Some(PRODUCED_COMMIT),
+        "an ended conflict with no produced commit receives the run's commit",
+    );
+    assert_eq!(
+        conflict_head(&db, &empty_head_conflict).as_deref(),
+        Some(PRODUCED_COMMIT),
+        "an empty produced-commit field is treated as missing",
+    );
+    assert_eq!(
+        ci_head(&db, &succeeded_ci).as_deref(),
+        Some(PRODUCED_COMMIT),
+        "an ended CI attempt with no produced commit receives the run's commit",
+    );
+    assert_eq!(
+        conflict_head(&db, &kept_conflict).as_deref(),
+        Some("already-produced"),
+        "an attempt that already stored a head keeps it",
+    );
+    assert_eq!(
+        conflict_head(&db, &running_conflict),
+        None,
+        "a still-running attempt is not stamped",
+    );
+    assert_eq!(
+        conflict_head(&db, &deferred_conflict),
+        None,
+        "a deferred attempt is not stamped",
+    );
+    assert_eq!(
+        conflict_head(&db, &other_revision),
+        None,
+        "an attempt linked to a different revision is not stamped",
+    );
+    assert_eq!(
+        ci_head(&db, &pending_ci),
+        None,
+        "a still-pending CI attempt is not stamped",
+    );
+}
+
+/// Completing a chore does not copy its forensic PR head onto conflict or CI
+/// attempts, even when those rows happen to name the chore as their revision.
+#[test]
+fn chore_pr_completion_does_not_copy_produced_commit_onto_attempts() {
+    let db = WorkDb::open(temp_db_path("rwpc-chore-no-copy")).unwrap();
+    let (product_id, chore_id, exec_id) = make_waiting_human_chore(&db, "rwpc-chore-no-copy");
+
+    let conflict = plant_conflict_attempt(&db, &product_id, &chore_id, &chore_id, "base-chore");
+    db.mark_conflict_resolution_succeeded(&conflict, None)
+        .unwrap()
+        .expect("succeed conflict");
+    let ci = plant_ci_attempt(&db, &product_id, &chore_id, &chore_id, "ci-chore");
+    db.mark_ci_remediation_succeeded(&ci, None)
+        .unwrap()
+        .expect("succeed ci");
+
+    db.record_worker_pr_completion(
+        &exec_id,
+        ATTEMPT_PR,
+        Some(PRODUCED_COMMIT),
+        None,
+        WorkerPrCompletionTarget::InReview,
+        None,
+    )
+    .unwrap()
+    .expect("live chore completion");
+
+    assert_eq!(
+        conflict_head(&db, &conflict),
+        None,
+        "a chore completion must not stamp conflict attempts",
+    );
+    assert_eq!(ci_head(&db, &ci), None, "a chore completion must not stamp CI attempts",);
 }
 
 // ── update_task_pr_poll_state: persisted-column reflection ──────────────────

@@ -319,14 +319,20 @@ impl WorkerCompletionHandler {
             }
         }
 
-        // Forensic teardown head — captured before any durable reviewer
-        // enqueue or terminalization write. Fail-open: this snapshot is not
-        // consulted by the mid-turn guard, so a transient `gh` failure or an
-        // unparseable URL must not block PR completion engine-wide. When the
-        // direct read fails, the head GitHub reported while verifying a
-        // revision's delivery stands in, so the column is empty only when
-        // neither source had one.
-        let pr_head_after = self.fetch_pr_head_after(&execution, &pr_url).await.or(verified_head);
+        // The commit this run produced, captured before any durable reviewer
+        // enqueue or terminalization write. A revision keeps the commit
+        // GitHub already confirmed for this run (Stop stamp, or the
+        // mergeability answer) rather than a later snapshot of the branch.
+        // Other kinds still snapshot the current PR head; a transient `gh`
+        // failure or an unparseable URL must not block PR completion.
+        let pr_head_after = if execution.kind == ExecutionKind::RevisionImplementation {
+            match self.revision_produced_commit(execution_id, &pr_url, verified_head) {
+                Some(head) => Some(head),
+                None => self.fetch_pr_head_after(&execution, &pr_url).await,
+            }
+        } else {
+            self.fetch_pr_head_after(&execution, &pr_url).await
+        };
 
         // The head of the batch a revision is about to be held for. The hold
         // is released by the review of exactly that head, so it is recorded
@@ -1345,9 +1351,10 @@ impl WorkerCompletionHandler {
         }
     }
 
-    /// Fetch the head that is about to be recorded on a PR-completion
-    /// teardown. Forensic only: parse failures and `gh` errors log at WARN
-    /// and return `None` so terminalization still proceeds.
+    /// Fetch the current PR head. Last resort for a revision whose run has
+    /// no GitHub-confirmed commit yet; forensic snapshot for other kinds.
+    /// Parse failures and `gh` errors log at WARN and return `None` so
+    /// terminalization still proceeds.
     pub(super) async fn fetch_pr_head_after(
         &self,
         execution: &crate::work::WorkExecution,
