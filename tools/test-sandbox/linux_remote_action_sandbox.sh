@@ -64,6 +64,11 @@ unset NL_ACTION_DIRECTORY
 
 umask 022
 
+# Bazel's Linux C++ actions set PWD=/proc/self/cwd. Bubblewrap changes its
+# working directory while constructing the namespace, so resolving that path
+# inside it would select / instead of the action's execution root.
+action_cwd="$(pwd -P)" || die "could not resolve the action's working directory"
+
 net_args=(--unshare-net)
 if [[ "${MONO_TEST_ALLOW_NETWORK:-}" == "1" ]]; then
   net_args=()
@@ -89,5 +94,5 @@ exec "$BWRAP" \
   --tmpfs /home \
   "${tmp_args[@]}" \
   --bind "$action_dir" "$action_dir" \
-  --chdir "$PWD" \
+  --chdir "$action_cwd" \
   -- "$@"
