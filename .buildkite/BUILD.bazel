@@ -5,3 +5,9 @@ filegroup(
     srcs = glob(["pipeline*.yml"]),
     visibility = ["//.buildkite/steps/tests:__pkg__"],
 )
+
+# Applied through the Buildkite pipelines REST API, not pipeline upload.
+filegroup(
+    name = "merge_queue_provider_settings",
+    srcs = ["merge-queue-provider-settings.json"],
+)
