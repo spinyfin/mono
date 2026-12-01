@@ -31,6 +31,7 @@ struct WorkNavigatorHistory: View {
                 WorkDependenciesSection(model: model, taskID: root.id) { row in
                     model.navigateNavigatorDependency(row)
                 }
+                WorkItemCostSection(model: model, workItemId: root.id)
                 executionsList
             }
             .frame(maxWidth: .infinity, alignment: .leading)

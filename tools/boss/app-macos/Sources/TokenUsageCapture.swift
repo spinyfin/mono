@@ -6,9 +6,11 @@ import SwiftUI
 /// Optional `--capture-token-usage-scene=tree|grouped|end-reason|capture-boundary|inspector|
 /// by-arm|arm-then-stage|no-experiments|
 /// over-time|over-time-grouped|over-time-by-kind|over-time-by-arm|over-time-all|over-time-hover|
-/// experiments|experiments-per-driver|experiments-sol`
+/// experiments|experiments-per-driver|experiments-sol|top-runs|work-item-cost`
 /// selects which screenshot to take; default is `tree`. The Over time and
 /// Experiments scenes use a taller window so cards fit without scrolling.
+/// `work-item-cost` captures the work-item cost section alone, for the item
+/// named by `--capture-work-item-id <id>`, with the estimate on.
 @MainActor
 enum TokenUsageCapture {
     private static var window: NSWindow?
@@ -40,6 +42,13 @@ enum TokenUsageCapture {
         return nil
     }
 
+    nonisolated static func parseWorkItemId(from arguments: [String]) -> String? {
+        guard let index = arguments.firstIndex(of: "--capture-work-item-id"), index + 1 < arguments.count else {
+            return nil
+        }
+        return arguments[index + 1]
+    }
+
     static func schedule(to path: String, after delay: TimeInterval) {
         guard BossEnginePaths.isIsolatedInstance else {
             fputs("token-usage capture requires an isolated socket\n", stderr)
@@ -47,6 +56,10 @@ enum TokenUsageCapture {
         }
         model.startIfNeeded()
         let captureScene = Self.scene
+        if captureScene == .workItemCost {
+            scheduleWorkItemCost(to: path, after: delay)
+            return
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             let height: CGFloat
             if captureScene.isOverTime {
@@ -83,6 +96,10 @@ enum TokenUsageCapture {
                         ready = model.experimentUsage.report != nil
                             && model.experimentOutcomes.report?.outcomes.experiment == "batched_search"
                         failure = model.experimentUsage.error ?? model.experimentOutcomes.error
+                    } else if captureScene == .topRuns {
+                        // The Breakdown rows feed the run inspector the ranking opens.
+                        ready = model.topRuns.report != nil && model.tokenUsage.report != nil
+                        failure = model.topRuns.error ?? model.tokenUsage.error
                     } else {
                         ready = model.tokenUsage.report != nil
                         failure = model.tokenUsage.error
@@ -108,6 +125,59 @@ enum TokenUsageCapture {
                     try? await Task.sleep(nanoseconds: 100_000_000)
                 }
                 fputs("token-usage capture did not receive a usage reply\n", stderr)
+                exit(1)
+            }
+        }
+    }
+
+    /// The cost section on its own: a work-item inspector column's worth of
+    /// width, with the estimate toggle on so the USD row is in the shot.
+    private static func scheduleWorkItemCost(to path: String, after delay: TimeInterval) {
+        guard let workItemId = parseWorkItemId(from: CommandLine.arguments) else {
+            fputs("work-item-cost capture requires --capture-work-item-id <id>\n", stderr)
+            exit(1)
+        }
+        // The isolated defaults suite leaves the saved Estimated USD
+        // preference unchanged.
+        BossDefaults.store.set(true, forKey: TokenUsageEstimatePreference.key)
+        model.startIfNeeded()
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            let captureWindow = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 420, height: 640),
+                styleMask: [.titled, .closable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            captureWindow.title = "Work item cost [agent capture]"
+            captureWindow.contentView = NSHostingView(
+                rootView: WorkItemCostSection(model: model, workItemId: workItemId)
+                    .padding(12)
+                    .frame(maxHeight: .infinity, alignment: .top)
+                    .background(Color(nsColor: .windowBackgroundColor))
+                    .environmentObject(model)
+            )
+            window = captureWindow
+            captureWindow.contentView?.layoutSubtreeIfNeeded()
+            Task { @MainActor in
+                for _ in 0..<150 {
+                    if model.workItemCosts[workItemId]?.report != nil {
+                        try? await Task.sleep(nanoseconds: 400_000_000)
+                        do {
+                            try BossWindowCapture.captureWindow(captureWindow, to: path)
+                            NSApp.terminate(nil)
+                            return
+                        } catch {
+                            fputs("work-item-cost capture failed: \(error)\n", stderr)
+                            exit(1)
+                        }
+                    }
+                    if let error = model.workItemCosts[workItemId]?.error {
+                        fputs("work-item-cost capture failed: \(error)\n", stderr)
+                        exit(1)
+                    }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+                fputs("work-item-cost capture did not receive a cost reply\n", stderr)
                 exit(1)
             }
         }

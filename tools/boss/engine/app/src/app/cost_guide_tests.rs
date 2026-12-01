@@ -160,6 +160,11 @@ async fn the_top_report_ranks_review_guide_runs_against_their_owning_task() {
         ]
     );
     assert_eq!(
+        report.rows[0].driver.as_deref(),
+        Some("codex"),
+        "a ranked run carries the driver it launched under"
+    );
+    assert_eq!(
         report.excluded_unmeasured_count, 1,
         "the unmeasured guide run cannot be ranked and is counted as excluded"
     );
@@ -182,6 +187,7 @@ async fn a_tasks_cost_report_includes_the_review_guides_generated_for_its_pr() {
         FrontendRequest::GetWorkItemCostReport {
             work_item_id: "task_owner".into(),
             estimate_usd: false,
+            include_revisions: false,
         },
     )
     .await;

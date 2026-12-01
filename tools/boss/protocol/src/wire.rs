@@ -1077,12 +1077,16 @@ pub enum FrontendRequest {
     /// Cost for one work item, aggregated across every execution and
     /// run it has ever had. Read-only; backs `boss cost task`.
     /// `estimate_usd` requests the optional pricing-table USD estimate
-    /// alongside the token totals. Replies with
-    /// [`FrontendEvent::WorkItemCostReport`].
+    /// alongside the token totals. `include_revisions` widens the report to
+    /// every revision task in the item's chain, so the figure answers "what
+    /// did this item cost, all in"; the default keeps the item's own
+    /// executions only. Replies with [`FrontendEvent::WorkItemCostReport`].
     GetWorkItemCostReport {
         work_item_id: String,
         #[serde(default)]
         estimate_usd: bool,
+        #[serde(default)]
+        include_revisions: bool,
     },
 
     /// Re-read a few cards of one product without assembling its board. The

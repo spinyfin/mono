@@ -1515,6 +1515,20 @@ final class EngineClient: @unchecked Sendable {
             } else {
                 emit(.error(message: "received invalid sol_comparison_report payload", requestId: envelopeRequestId))
             }
+        case "top_cost_consumers":
+            if let reportRaw = payload["report"],
+               let report = TopCostReport.parse(reportRaw) {
+                emit(.topCostConsumers(report: report, requestId: envelopeRequestId))
+            } else {
+                emit(.error(message: "received invalid top_cost_consumers payload", requestId: envelopeRequestId))
+            }
+        case "work_item_cost_report":
+            if let reportRaw = payload["report"],
+               let report = TaskCostReport.parse(reportRaw) {
+                emit(.workItemCostReport(report: report, requestId: envelopeRequestId))
+            } else {
+                emit(.error(message: "received invalid work_item_cost_report payload", requestId: envelopeRequestId))
+            }
         case "attention_items_for_work_item_list":
             let workItemID = payload["work_item_id"] as? String ?? ""
             let raw = payload["items"] as? [[String: Any]] ?? []

@@ -286,7 +286,10 @@ struct WorkCardPopoverView: View {
     }
 
     private var executionsSection: some View {
-        WorkExecutionsList(model: model, taskIDs: [task.id], transcriptTaskID: task.id)
+        VStack(alignment: .leading, spacing: 12) {
+            WorkItemCostSection(model: model, workItemId: task.id)
+            WorkExecutionsList(model: model, taskIDs: [task.id], transcriptTaskID: task.id)
+        }
     }
 
     @ViewBuilder

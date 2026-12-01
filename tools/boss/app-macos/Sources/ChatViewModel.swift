@@ -659,6 +659,14 @@ final class ChatViewModel: ObservableObject {
     @Published var experimentUsage = TokenUsageSessionState()
     @Published var experimentOutcomes = ExperimentOutcomesSessionState()
     @Published var solComparison = SolComparisonSessionState()
+    /// Latest Top runs reply for the Token Usage window's Top runs tab.
+    @Published var topRuns = TopCostSessionState()
+    /// Per-work-item lifetime cost, keyed by work item id, for the cost section
+    /// of the work-item detail views.
+    @Published var workItemCosts: [String: WorkItemCostSessionState] = [:]
+    /// A pending request to show one work item's runs in the Token Usage window.
+    /// The window consumes it (sets it back to nil) when it applies it.
+    @Published var tokenUsageFocus: TokenUsageFocusRequest?
 
     /// Engine feature-flag snapshot, sourced from `list_feature_flags`
     /// on debug-pane open and kept in sync via `feature_flag_set`

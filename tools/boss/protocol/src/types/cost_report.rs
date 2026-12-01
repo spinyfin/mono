@@ -135,6 +135,12 @@ pub struct TaskCostReport {
     /// in the pricing table, present only when a USD estimate was
     /// requested. Empty otherwise.
     pub pricing_gaps: Vec<String>,
+    /// Revision tasks whose executions are folded into `overall` and
+    /// `by_execution`. Always `0` unless the request asked for revisions to be
+    /// included.
+    #[serde(default)]
+    #[builder(default)]
+    pub revisions_included: u32,
 }
 
 /// Output shape for `boss cost window` — cost recorded in
@@ -191,6 +197,10 @@ pub struct CostTopRow {
     pub total_tokens: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort_level: Option<String>,
+    /// Driver slug the run's execution launched under (or resolved to when the
+    /// launch tuple was empty); `None` when it was never recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_usd: Option<f64>,
     /// `true` when `estimated_usd` priced non-zero cache-write tokens at the
@@ -626,5 +636,97 @@ mod experiment_outcomes_wire_tests {
         assert_eq!(json["until_epoch_s"], 500);
         assert_eq!(json["deltas"]["merge_rate"], 0.1);
         assert_eq!(serde_json::from_value::<ExperimentOutcomes>(json).unwrap(), comparable);
+    }
+}
+
+#[cfg(test)]
+mod work_item_cost_wire_tests {
+    use super::*;
+    use crate::FrontendRequest;
+
+    #[test]
+    fn work_item_cost_request_defaults_to_the_items_own_executions() {
+        let req: FrontendRequest =
+            serde_json::from_str(r#"{"type":"get_work_item_cost_report","work_item_id":"task_1"}"#).unwrap();
+        assert!(
+            matches!(
+                req,
+                FrontendRequest::GetWorkItemCostReport {
+                    estimate_usd: false,
+                    include_revisions: false,
+                    ..
+                }
+            ),
+            "unexpected request: {req:?}"
+        );
+
+        let rolled_up: FrontendRequest = serde_json::from_str(
+            r#"{"type":"get_work_item_cost_report","work_item_id":"task_1","estimate_usd":true,"include_revisions":true}"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                rolled_up,
+                FrontendRequest::GetWorkItemCostReport {
+                    estimate_usd: true,
+                    include_revisions: true,
+                    ..
+                }
+            ),
+            "unexpected request: {rolled_up:?}"
+        );
+    }
+
+    #[test]
+    fn task_report_from_an_older_engine_has_no_revisions_and_a_top_row_may_lack_a_driver() {
+        let measurement = serde_json::to_value(
+            CostMeasurement::builder()
+                .agent_active_ms(0)
+                .estimated_usd_partial(false)
+                .runs_measured(0)
+                .runs_total(0)
+                .runs_unmeasured(0)
+                .runs_zero(0)
+                .total_tokens(0)
+                .build(),
+        )
+        .unwrap();
+        let report: TaskCostReport = serde_json::from_value(serde_json::json!({
+            "work_item_id": "task_1",
+            "short_id": null,
+            "by_execution": [],
+            "generated_at_epoch_s": 1,
+            "name": "n",
+            "overall": measurement,
+            "pricing_gaps": [],
+        }))
+        .unwrap();
+        assert_eq!(report.revisions_included, 0);
+
+        let row = CostTopRow::builder()
+            .execution_id("e")
+            .run_id("r")
+            .work_item_id("w")
+            .kind("k")
+            .name("n")
+            .status("completed")
+            .total_tokens(1)
+            .build();
+        let json = serde_json::to_value(&row).unwrap();
+        assert!(
+            json.get("driver").is_none(),
+            "an unrecorded driver is omitted, not null"
+        );
+        let with_driver = CostTopRow::builder()
+            .execution_id("e")
+            .run_id("r")
+            .work_item_id("w")
+            .kind("k")
+            .name("n")
+            .status("completed")
+            .total_tokens(1)
+            .driver("codex")
+            .build();
+        assert_eq!(serde_json::to_value(&with_driver).unwrap()["driver"], "codex");
     }
 }

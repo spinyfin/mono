@@ -471,6 +471,10 @@ extension ChatViewModel {
             receiveExperimentOutcomes(report, requestId: requestId)
         case .solComparisonReport(let report, let requestId):
             receiveSolComparison(report, requestId: requestId)
+        case .topCostConsumers(let report, let requestId):
+            receiveTopCostConsumers(report, requestId: requestId)
+        case .workItemCostReport(let report, let requestId):
+            receiveWorkItemCost(report, requestId: requestId)
         case .projectDesignDocResolved(let output):
             applyResolvedProjectDesignDoc(output)
         case .executionLabelsResolved(let labels):

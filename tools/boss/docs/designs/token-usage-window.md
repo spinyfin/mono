@@ -1,7 +1,7 @@
 # Boss: Token Usage window — the app never adds two token counts together
 
 - **Date:** 2026-10-28
-- **Status:** Design. Both engine requests (`GetTokenUsageRows` and `GetTokenUsageSeries`), the `boss-usage-report` crate, projections, `boss cost rows` / `boss cost series` callers, the seed fixture, the app Token Usage table window, and its Over time tab are implemented.
+- **Status:** Design. Both engine requests (`GetTokenUsageRows` and `GetTokenUsageSeries`), the `boss-usage-report` crate, projections, `boss cost rows` / `boss cost series` callers, the seed fixture, the app Token Usage table window, its Over time tab, its Top runs tab (`GetTopCostConsumers`, which now carries each run's driver), and the work-item cost section (`GetWorkItemCostReport` with `include_revisions`, shown in the Navigator History tab and the card popover, with an "Open in Token Usage" jump) are implemented.
 - **Revised:** 2026-11-23, against `spinyfin/mono` `main` after #3799 (Grok and Antigravity token capture). Grok and Antigravity now record tokens as **net** input, so the earlier statements that Grok records nothing and that Grok input is gross are corrected throughout; `work_runs.usage_unavailable` is the per-run capture status this design reserved; the driver, `usage_unavailable` and projection paths moved (`engine/work-db`, `engine/app`). Where this revision and an older sentence disagree, this revision wins.
 - **Product:** Boss. **Project:** Token Usage window (`proj_18e2c00c59cb8790_22c`, slug `token-usage-window`).
 - **Deliverable:** this document. The task breakdown at the end is the handoff to scheduling.
