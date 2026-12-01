@@ -1,13 +1,17 @@
 # Boss.app code signing and notarization
 
-Every published `Boss.app` is signed with a **Developer ID Application** certificate under the hardened runtime, notarized by Apple, and stapled. This document says why, how the release step does it, what has to be installed on the release agent, how to check a release, and how to rotate the certificate.
+Every published `Boss.app` is signed with a **Developer ID Application** certificate under the hardened runtime, notarized by Apple, and stapled. This document says why, how the release step does it, what the repo owner has to set up once, how to check a release, and how to rotate the certificate.
 
 - Signer: [`tools/boss/installer/sign-boss-app.sh`](../installer/sign-boss-app.sh)
 - Entitlements: [`tools/boss/installer/entitlements/app.entitlements`](../installer/entitlements/app.entitlements)
 - Release step: [`.buildkite/steps/boss-release.sh`](../../../.buildkite/steps/boss-release.sh) — see [`buildkite-release-setup.md`](buildkite-release-setup.md) for the rest of the release
+- Settings loader shared by the steps that sign: [`.buildkite/steps/boss-signing-env.sh`](../../../.buildkite/steps/boss-signing-env.sh)
+- On-demand check of the pool: [`.buildkite/steps/boss-signing-preflight.sh`](../../../.buildkite/steps/boss-signing-preflight.sh)
 - Hand-run `.pkg` driver: [`tools/boss/installer/release.sh`](../installer/release.sh), which signs the app with the same signer
 
-There is no ad-hoc mode, no "skip signing" switch and no identity auto-detection anywhere in this path. A release agent that cannot sign or cannot notarize fails the release step with a message naming what is missing.
+There is no ad-hoc mode, no "skip signing" switch and no identity auto-detection anywhere in this path. A release run that cannot sign or cannot notarize fails the release step with a message naming what is missing.
+
+**Releases run on a pool of Macs.** The `boss-release` step runs on the `macos-arm64` Buildkite queue, and any Mac on that queue can pick a release up; more Macs join it over time. Nothing a release needs is therefore installed on a particular Mac. The signing identity (the certificate and its private key) is kept in the Buildkite secrets as a password-protected `.p12` and imported in each job into a keychain that exists only for that job. Setting up signing, checking it and rotating it are all done in the Buildkite secrets, never machine by machine.
 
 ---
 
@@ -65,7 +69,7 @@ The grant belongs to the app: macOS attributes the processes Boss starts to the 
 
 `sign` works in this order:
 
-1. It resolves `BOSS_DEVELOPER_ID_APPLICATION` to exactly one valid identity. It refuses an identity that is missing, ambiguous, not a Developer ID Application certificate, or not from `BOSS_DEVELOPER_TEAM_ID`. From here on it signs by the certificate's SHA-1 hash.
+1. It imports the identity from the `.p12` when one is given (see "Where the identity comes from" below) and resolves `BOSS_DEVELOPER_ID_APPLICATION` to exactly one valid identity in it. It refuses an identity that is missing, ambiguous, not a Developer ID Application certificate, or not from `BOSS_DEVELOPER_TEAM_ID`. From here on it signs by the certificate's SHA-1 hash.
 2. It finds every Mach-O file in the bundle by its content, not from a list of names, so a newly bundled tool cannot be left unsigned. Each one other than the app's main executable is signed deepest first with `codesign --force --options runtime --timestamp --identifier dev.spinyfin.bossmacapp.<file name>` and no entitlements. A Mach-O inside a nested code bundle (`.framework`, `.xpc`, …) stops the run: Boss ships none today, and one must be signed as a bundle rather than skipped.
 3. It signs the bundle, which signs the main executable and seals the signatures made in step 2, with the same options plus `--entitlements app.entitlements`.
 4. It reads every signature back and requires: not ad-hoc, hardened runtime, a Developer ID Application authority, a secure timestamp, the expected team, the expected identifier, and a designated requirement of the form shown above (a `cdhash` requirement is an error). It prints each `designated => …` line into the release log. Then `codesign --verify --deep --strict` must accept the bundle.
@@ -78,6 +82,24 @@ The grant belongs to the app: macOS attributes the processes Boss starts to the 
 4. only then moves the zip to `<out.zip>`. A caller can never pick up a zip that failed a check.
 
 Both zips are written without extended attributes (`ditto -c -k --norsrc --noextattr --noqtn --keepParent`). macOS tags the files a build agent writes with `com.apple.provenance`, and `ditto` would otherwise store each tag as an AppleDouble `._` entry, which a plain `unzip` turns into a stray file inside the signed bundle. Nothing in the signature needs extended attributes: the Mach-O signatures are embedded, and the bundle's seal and the stapled ticket are ordinary files under `Contents/`.
+
+### Where the identity comes from
+
+When `BOSS_DEVELOPER_ID_P12_BASE64` and `BOSS_DEVELOPER_ID_P12_PASSWORD` are set, which is always the case in the release pipeline, every run of the signer that needs the identity (`preflight`, `sign`, `release-zip`) does this:
+
+1. Makes a private scratch directory (`mktemp -d`, mode `0700`) and, in it, a new keychain with a random 192-bit password that exists only in the signer's memory. The keychain is unlocked and its lock-on-sleep and lock-after-timeout settings are switched off, so a long wait for Apple's notary service cannot lock the key away.
+2. Decodes the `.p12` into that directory with mode `0600`, imports it with `security import … -T /usr/bin/codesign`, and deletes the decoded file straight away. `-T` limits the private key to `codesign`.
+3. Runs `security set-key-partition-list -S apple-tool:,apple:,codesign:` on that keychain. Without it the first signature would stop on a dialog asking whether `codesign` may use the key, and nobody is there to answer one.
+4. Puts the keychain first on the agent user's keychain search list, because `codesign` only finds an identity in a keychain on that list, and resolves `BOSS_DEVELOPER_ID_APPLICATION` **in that keychain alone**. A certificate of the same name that happens to be installed on the Mac is never used.
+5. On exit — success, failure, or the job being cancelled (`SIGHUP`, `SIGINT`, `SIGTERM`) — takes the keychain off the search list again, deletes it, and removes the scratch directory.
+
+Nothing is left on the Mac. A run that is killed outright (`SIGKILL`, power loss) cannot clean up: the keychain file stays in the temp directory, locked behind a password nobody has, and its entry stays on the search list. The next run of the signer on that Mac removes any such entry whose file is gone, and `security list-keychains -d user` shows what is on the list.
+
+The `.p12`, its password and the keychain password are never written to the build log: the output of every command that is given one is discarded, and the one error message that is shown (from `security import`) is shown only if it contains neither password. The two passwords are passed to `security` as arguments, because that is the only way `security import` and `security unlock-keychain` take them without a terminal, so they are visible in the process list of that Mac for the fraction of a second each command runs. The Macs in the pool are single-purpose build machines; treat a login on one of them as access to what its jobs can read.
+
+The release step and the pool check share the Buildkite concurrency group `mono-boss-release`, so two jobs never edit the search list of one Mac at the same moment.
+
+For a run by hand on a Mac that already has the identity installed, leave the two `.p12` settings unset. The signer then looks the identity up in that user's keychains, or in `BOSS_CODESIGN_KEYCHAIN` when that is set. The pipeline never does this.
 
 ## Entitlements
 
@@ -97,20 +119,24 @@ Add an entitlement only together with the code that needs it, and record the rea
 
 ## Settings
 
-The signer reads its configuration from the environment. `boss-release.sh` fills each name from the step's environment first and from the Buildkite secrets store (`buildkite-agent secret get <NAME>`) second, the same way it reads the `BOSS_SHAKE_*` secrets, and passes a setting with no value on as unset. None of the values is echoed.
+The signer reads its configuration from the environment. `boss-release.sh` fills each name from the step's environment first and from the Buildkite secrets store (`buildkite-agent secret get <NAME>`) second, the same way it reads the `BOSS_SHAKE_*` secrets, and passes a setting with no value on as unset. None of the values is echoed, and none is exported to `bazel build` or the `release` tool: only the signer receives them.
 
-| Name                                  | Required                | Meaning                                                                                                                                      |
-| ------------------------------------- | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `BOSS_DEVELOPER_ID_APPLICATION`       | yes                     | The signing identity: the certificate's full name, `Developer ID Application: <name> (<TEAM>)`, or its 40-character SHA-1 hash.              |
-| `BOSS_DEVELOPER_TEAM_ID`              | yes                     | The 10-character Apple team id the identity must belong to. It is the part of the designated requirement that must never change by accident. |
-| `BOSS_CODESIGN_KEYCHAIN`              | no                      | Path of a keychain file that holds the identity, when it is not in the agent user's login keychain.                                          |
-| `BOSS_CODESIGN_KEYCHAIN_PASSWORD`     | no                      | Unlocks `BOSS_CODESIGN_KEYCHAIN` before signing. Needs `BOSS_CODESIGN_KEYCHAIN`.                                                             |
-| `AC_KEYCHAIN_PROFILE`                 | one notary option       | Name of a `notarytool store-credentials` profile in the agent user's keychain.                                                               |
-| `APP_STORE_CONNECT_KEY_ID`            | the other notary option | App Store Connect API key id.                                                                                                                |
-| `APP_STORE_CONNECT_ISSUER_ID`         | with the key id         | The issuer id of that key.                                                                                                                   |
-| `APP_STORE_CONNECT_PRIVATE_KEY`       | with the key id         | The text of the key's `.p8` file. Multi-line, or with literal `\n` in place of newlines.                                                     |
-| `BOSS_NOTARY_TIMEOUT`                 | no (default `30m`)      | How long `notarytool` waits for Apple's verdict. The release step itself is capped at 90 minutes.                                            |
-| `BOSS_CODESIGN_PROBE_TIMEOUT_SECONDS` | no (default `60`)       | How long `preflight` waits for its trial signature before deciding `codesign` is stuck on a keychain prompt.                                 |
+| Name                                  | In the pipeline             | Meaning                                                                                                                                           |
+| ------------------------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `BOSS_DEVELOPER_ID_APPLICATION`       | required                    | The signing identity: the certificate's full name, `Developer ID Application: <name> (<TEAM>)`, or its 40-character SHA-1 hash.                   |
+| `BOSS_DEVELOPER_TEAM_ID`              | required                    | The 10-character Apple team id the identity must belong to. It is the part of the designated requirement that must never change by accident.      |
+| `BOSS_DEVELOPER_ID_P12_BASE64`        | required                    | The identity itself: the exported, password-protected `.p12` (certificate and private key), base64-encoded. Line breaks in the value are ignored. |
+| `BOSS_DEVELOPER_ID_P12_PASSWORD`      | required                    | The password the `.p12` was exported with.                                                                                                        |
+| `APP_STORE_CONNECT_KEY_ID`            | required                    | App Store Connect API key id, for notarization.                                                                                                   |
+| `APP_STORE_CONNECT_ISSUER_ID`         | required                    | The issuer id of that key.                                                                                                                        |
+| `APP_STORE_CONNECT_PRIVATE_KEY`       | required                    | The text of the key's `.p8` file. Multi-line, or with literal `\n` in place of newlines.                                                          |
+| `BOSS_NOTARY_TIMEOUT`                 | optional (default `30m`)    | How long `notarytool` waits for Apple's verdict. The release step itself is capped at 90 minutes.                                                 |
+| `BOSS_CODESIGN_PROBE_TIMEOUT_SECONDS` | optional (default `60`)     | How long `preflight` waits for its trial signature before deciding `codesign` is stuck on a keychain prompt.                                      |
+| `BOSS_CODESIGN_KEYCHAIN`              | **refused**; hand runs only | Path of a keychain file on this Mac that already holds the identity. Cannot be combined with the `.p12` settings.                                 |
+| `BOSS_CODESIGN_KEYCHAIN_PASSWORD`     | **refused**; hand runs only | Unlocks `BOSS_CODESIGN_KEYCHAIN` before signing.                                                                                                  |
+| `AC_KEYCHAIN_PROFILE`                 | **refused**; hand runs only | Name of a `notarytool store-credentials` profile in this user's keychain, as an alternative to the three `APP_STORE_CONNECT_*` settings.          |
+
+The last three name something installed on one Mac. The signer still accepts them when it is run by hand, but the pipeline steps stop with an error if any of them is set, in the environment or in the secrets: a release that honoured one would pass on the Mac that has that keychain and fail on the next. The pipeline steps also stop, before the signer is even started, when either `.p12` secret is missing, rather than letting the signer look for a certificate installed on whichever Mac the job landed on.
 
 The two timeouts are read from the environment only; the release step does not look them up in the secrets store.
 
@@ -118,26 +144,25 @@ The team id is not a secret (it is readable from any signed copy of the app), bu
 
 ---
 
-## One-time setup on the release agent
+## One-time setup
 
-The `boss-release` step runs on the macOS queue (`BUILDKITE_MACOS_QUEUE`, default `macos-arm64`). Everything below has to be true for the user the Buildkite agent runs as, on every agent of that queue that can pick the step up.
+All of this is done once by the repo owner, from any Mac, and ends up in the Buildkite secrets. Nothing is installed on, or done to, the Macs in the release pool, and a Mac added to the `macos-arm64` queue later needs nothing.
 
-**Status when this was written (November 2026):** no Developer ID Application certificate was found for the repo owner's Apple Developer team. None is installed where the release step could use it, and the team's existing signing set-up is for an iOS app distributed through App Store Connect, with certificates Apple manages in the cloud; those are Apple Distribution / Apple Development certificates and cannot sign an app distributed outside the App Store. A Developer ID Application certificate therefore has to be created once, on the release agent. It can come from the same team, and should, so there is one team id to keep stable. If the team already has one somewhere else, create another on the agent rather than moving that private key: a team can hold several, and they all give the same designated requirement.
+**Status when this was written (November 2026):** no Developer ID Application certificate was found for the repo owner's Apple Developer team. The team's existing signing set-up is for an iOS app distributed through App Store Connect, with certificates Apple manages in the cloud; those are Apple Distribution / Apple Development certificates and cannot sign an app distributed outside the App Store. A Developer ID Application certificate therefore has to be created once. It can come from the same team, and should, so there is one team id to keep stable.
 
 ### What the Flunge pipeline was found to use
 
 The team's existing signing set-up belongs to `brianduff/flunge` (a private repository), inspected at commit `ec8dfe5743f4` of its default branch. The files that matter are `docs/references/buildkite-ios-signing-runbook.md`, `.buildkite/release-ios-testflight.pipeline.yml` and `.buildkite/scripts/release_ios_testflight.sh`. They show an iOS app archived by `xcodebuild` with `-allowProvisioningUpdates` (Xcode cloud signing), authenticated with the `APP_STORE_CONNECT_*` Buildkite secrets, on hosts that hold an "Apple Distribution" identity. There is no Developer ID Application certificate or Mac-app notarization anywhere in it, so nothing there can be reused to sign Boss. The Apple team is the one Boss should use; its team id is deliberately not written in this repository and is supplied as `BOSS_DEVELOPER_TEAM_ID`. Only the non-secret files were read; no secret value was accessed.
 
-### 1. Create the Developer ID Application certificate
+### 1. Create the Developer ID Application certificate, once, on any Mac
 
-Only the team's **Account Holder** can create Developer ID certificates. Create the key on the release agent so the private key never has to be moved:
+Only the team's **Account Holder** can create Developer ID certificates. Use any Mac you are logged in to; your own is fine. It does not have to be a release Mac.
 
-1. Log in to the release agent as the user the Buildkite agent runs as.
-2. Open **Keychain Access → Certificate Assistant → Request a Certificate From a Certificate Authority…**, fill in an email address and a name, and choose **Saved to disk**. This creates the key pair in that user's login keychain and writes a `.certSigningRequest` file. The request file holds no secret.
-3. As the Account Holder, go to **developer.apple.com → Account → Certificates, IDs & Profiles → Certificates → +**, choose **Developer ID Application** (under Software), keep the default **G2 Sub-CA** profile type, upload the request file and download the `.cer`.
-4. On the release agent, open the `.cer` (or `security import developerID_application.cer -k ~/Library/Keychains/login.keychain-db`). The `.cer` is the public certificate.
-
-Xcode does the same in one step on a Mac where it is signed in as the Account Holder: **Xcode → Settings → Accounts → the team → Manage Certificates… → + → Developer ID Application**.
+- **With Xcode**, signed in as the Account Holder: **Xcode → Settings → Accounts → the team → Manage Certificates… → + → Developer ID Application**. This creates the key and the certificate in your login keychain in one step.
+- **Or with Keychain Access:**
+  1. **Keychain Access → Certificate Assistant → Request a Certificate From a Certificate Authority…**, fill in an email address and a name, and choose **Saved to disk**. This creates the key pair in your login keychain and writes a `.certSigningRequest` file, which holds no secret.
+  2. As the Account Holder, go to **developer.apple.com → Account → Certificates, IDs & Profiles → Certificates → +**, choose **Developer ID Application** (under Software), keep the default **G2 Sub-CA** profile type, upload the request file and download the `.cer`.
+  3. Open the `.cer` so it joins its key in your login keychain.
 
 Then check:
 
@@ -145,52 +170,101 @@ Then check:
 security find-identity -v -p codesigning
 ```
 
-It must list one `"Developer ID Application: <name> (<TEAM>)"` line. If the certificate is in the keychain but not listed as valid, install Apple's **Developer ID - G2** intermediate certificate from <https://www.apple.com/certificateauthority/>.
+It must list one `"Developer ID Application: <name> (<TEAM>)"` line. That quoted name is the value of `BOSS_DEVELOPER_ID_APPLICATION`, and the ten characters in the brackets are `BOSS_DEVELOPER_TEAM_ID`. If the certificate is in the keychain but not listed as valid, install Apple's **Developer ID - G2** intermediate certificate from <https://www.apple.com/certificateauthority/>.
 
 Do not use the **Developer ID Installer** certificate here (it signs `.pkg` files; only the hand-run `release.sh` needs one), and do not use an Apple Distribution or Apple Development certificate: the signer refuses all three.
 
-### 2. Let the agent use the key without a person present
+### 2. Export the identity as a password-protected `.p12`
 
-`codesign` asks for permission the first time it uses a key. On an agent nobody sees that dialog, and the job would hang.
+Pick a long random password for the export; it is only ever typed here and pasted into one Buildkite secret.
 
-- In a desktop session on the agent, run `tools/boss/installer/sign-boss-app.sh preflight` once (with the two required settings exported) and answer the dialog with **Always Allow**; or
-- authorise the Apple tools for the key from a terminal. Leaving `-k` off makes it ask for the keychain password rather than taking it on the command line:
+- **Keychain Access:** in the **login** keychain, category **My Certificates**, select the `Developer ID Application: …` entry (it must show its private key underneath when expanded), then **File → Export Items…**, file format **Personal Information Exchange (.p12)**, and enter the export password when asked.
+- **Or from a terminal** (it asks for the export password, and macOS asks to allow the export). This exports every identity in that keychain, not just this one. The signer picks the right one by name, but the others' private keys would travel with it, so prefer Keychain Access unless the Developer ID Application identity is the only identity there:
 
   ```sh
-  security set-key-partition-list -S apple-tool:,apple:,codesign: -s ~/Library/Keychains/login.keychain-db
+  security export -k ~/Library/Keychains/login.keychain-db -t identities -f pkcs12 -o ~/boss-developer-id.p12
   ```
 
-The login keychain is unlocked only while that user has a login session. If the Buildkite agent runs without one (a LaunchDaemon, or over SSH), keep the identity in a dedicated keychain instead, add it to the user's keychain search list (`security list-keychains -d user -s <that keychain> login.keychain-db`), and set `BOSS_CODESIGN_KEYCHAIN` to its path and `BOSS_CODESIGN_KEYCHAIN_PASSWORD` to its password. The signer unlocks it before signing.
+The `.p12` holds the private key. Keep it in your home directory only for the next step, and do not put it in a repository, a shared folder or a chat.
 
-A second release agent needs the identity too. Apple lets a team hold more than one Developer ID Application certificate, and the designated requirement names the team rather than a certificate, so the simplest way is to repeat step 1 on that agent and give it a certificate of its own. Keep `BOSS_DEVELOPER_ID_APPLICATION` as the certificate's name: the name is the same on every agent, but a SHA-1 hash in a shared secret matches one agent's certificate only, so the release would go red whenever another agent picked it up.
+### 3. Store the identity as two Buildkite secrets
 
-### 3. Notary credentials
+The secret names must be exactly these. Find the cluster id with `bk cluster list`; the secrets must be readable by the `mono` pipeline, scoped the same way as the `BOSS_SHAKE_*` secrets in [`buildkite-shake-secrets-setup.md`](buildkite-shake-secrets-setup.md).
 
-Either of:
+```sh
+# The identity: the .p12, base64-encoded on one line.
+bk secret create --cluster-id <cluster-id> --key BOSS_DEVELOPER_ID_P12_BASE64 \
+  --value "$(base64 -i ~/boss-developer-id.p12 | tr -d '\n')"
 
-- **An App Store Connect API key** (`APP_STORE_CONNECT_KEY_ID`, `APP_STORE_CONNECT_ISSUER_ID`, `APP_STORE_CONNECT_PRIVATE_KEY`). These are the names the team's iOS pipeline already uses for its App Store Connect key, so if those Buildkite secrets are visible to the `mono` pipeline nothing new has to be created, provided the key's role allows notarization (Apple documents the Developer role or higher). Otherwise create a team key at **App Store Connect → Users and Access → Integrations → App Store Connect API** and store the three values as Buildkite secrets.
-- **A keychain profile** (`AC_KEYCHAIN_PROFILE`). On the agent, as the agent user, run `xcrun notarytool store-credentials <profile name>` and answer its questions, then set `AC_KEYCHAIN_PROFILE` to the profile name.
+# Its password: leave --value off and bk asks for it without echoing it.
+bk secret create --cluster-id <cluster-id> --key BOSS_DEVELOPER_ID_P12_PASSWORD
+```
 
-### 4. Provide the settings
+Or in the Buildkite UI: **Organization Settings → Secrets → New Secret**, once for each name. For `BOSS_DEVELOPER_ID_P12_BASE64`, copy the value with `base64 -i ~/boss-developer-id.p12 | pbcopy` and paste it; clear the clipboard afterwards.
 
-Set `BOSS_DEVELOPER_ID_APPLICATION` and `BOSS_DEVELOPER_TEAM_ID` (and whichever optional ones apply) either as Buildkite secrets of exactly those names, scoped like the `BOSS_SHAKE_*` secrets in [`buildkite-shake-secrets-setup.md`](buildkite-shake-secrets-setup.md), or in the agent's environment.
+Then delete the export:
 
-### 5. Check it
+```sh
+rm ~/boss-developer-id.p12
+```
 
-On the release agent, as the agent user, from a checkout of this repository and with the settings exported:
+The identity stays in your login keychain, which is what you would export from again if the secret were ever lost. If you would rather the key lived only in Buildkite, delete the identity from your keychain as well; a lost secret then means creating a new certificate, which is harmless (see "Rotating the certificate").
+
+### 4. Store the identity's name, the team id and the notary credentials
+
+Five more Buildkite secrets, created the same way:
+
+| Secret                          | Value                                                                            |
+| ------------------------------- | -------------------------------------------------------------------------------- |
+| `BOSS_DEVELOPER_ID_APPLICATION` | The certificate's name from step 1, `Developer ID Application: <name> (<TEAM>)`. |
+| `BOSS_DEVELOPER_TEAM_ID`        | The ten-character team id.                                                       |
+| `APP_STORE_CONNECT_KEY_ID`      | App Store Connect API key id.                                                    |
+| `APP_STORE_CONNECT_ISSUER_ID`   | The issuer id shown above the key list.                                          |
+| `APP_STORE_CONNECT_PRIVATE_KEY` | The whole text of the key's `.p8` file, including the `BEGIN` and `END` lines.   |
+
+```sh
+bk secret create --cluster-id <cluster-id> --key BOSS_DEVELOPER_ID_APPLICATION --value "Developer ID Application: <name> (<TEAM>)"
+bk secret create --cluster-id <cluster-id> --key BOSS_DEVELOPER_TEAM_ID --value "<TEAM>"
+bk secret create --cluster-id <cluster-id> --key APP_STORE_CONNECT_KEY_ID --value "<key id>"
+bk secret create --cluster-id <cluster-id> --key APP_STORE_CONNECT_ISSUER_ID --value "<issuer id>"
+bk secret create --cluster-id <cluster-id> --key APP_STORE_CONNECT_PRIVATE_KEY --value "$(cat ~/AuthKey_<key id>.p8)"
+```
+
+The three `APP_STORE_CONNECT_*` names are the ones the team's iOS pipeline already uses for its App Store Connect key. If those secrets are already visible to the `mono` pipeline nothing new has to be created, provided the key's role allows notarization (Apple documents the Developer role or higher). Otherwise create a team key at **App Store Connect → Users and Access → Integrations → App Store Connect API**.
+
+Use the certificate's name, not its SHA-1 hash, for `BOSS_DEVELOPER_ID_APPLICATION`: the name stays the same when the certificate is replaced.
+
+Do not create `BOSS_CODESIGN_KEYCHAIN`, `BOSS_CODESIGN_KEYCHAIN_PASSWORD` or `AC_KEYCHAIN_PROFILE` as secrets. The pipeline refuses to run with them (see "Settings").
+
+### 5. Check it from the pool
+
+Start a build that runs only the signing check. It is picked up by whichever Mac in the pool is free, exactly as a release is:
+
+```sh
+bk build create -p mono -b main -e BOSS_SIGNING_PREFLIGHT=1 -m "Boss signing check"
+```
+
+Or in the Buildkite UI: **New Build** on the `mono` pipeline, branch `main`, and `BOSS_SIGNING_PREFLIGHT=1` under **Environment Variables**. A build that carries this variable runs the `:lock: boss-signing-preflight` step and **skips the release step**, so it cannot tag or publish anything; it runs the pipeline's ordinary build-and-test steps as well, which can be cancelled once the check has finished.
+
+A working set-up prints, in that step's log:
+
+```
+[boss-signing-preflight] agent: <which Mac ran it> (Darwin arm64)
+[sign-boss-app] imported the signing identity into a temporary keychain for this run
+[sign-boss-app] signing identity ok: Developer ID Application, team <TEAM>, certificate SHA-1 <hash>
+[sign-boss-app] notary credentials ok (api-key)
+[boss-signing-preflight] ok: this Mac can sign and notarize a Boss release from the Buildkite secrets alone
+```
+
+The check imports the identity from the secrets, resolves it, makes one throwaway signature on a scratch file to prove the key can be used unattended, asks Apple's notary service for the submission history to prove the credentials, and removes the imported identity again. It leaves nothing behind on the Mac.
+
+Because the job uses nothing installed on the Mac that runs it, one green run speaks for the pool, with one exception: macOS has to be able to build the certificate's chain to Apple's **Developer ID - G2** intermediate certificate, which is a public certificate that Macs with Xcode normally have. A Mac without it fails the check with `No usable Developer ID Application signing identity: … this Mac cannot build its chain to Apple's Developer ID intermediate certificate`, and the `agent:` line says which Mac that was. Install the intermediate on it from <https://www.apple.com/certificateauthority/> (it is not a secret); every release run repeats this check before anything is tagged, so such a Mac can fail a release run but never half-publish one.
+
+The same check can be run by hand on any Mac from a checkout of this repository, with the seven settings exported in that shell:
 
 ```sh
 tools/boss/installer/sign-boss-app.sh preflight --notary
 ```
-
-A working set-up prints:
-
-```
-[sign-boss-app] signing identity ok: Developer ID Application, team <TEAM>, certificate SHA-1 <hash>
-[sign-boss-app] notary credentials ok (api-key)
-```
-
-`preflight` resolves the identity, makes one throwaway signature on a scratch file to prove the key can be used unattended, and asks Apple's notary service for the submission history to prove the credentials. It leaves nothing behind.
 
 ---
 
@@ -199,24 +273,29 @@ A working set-up prints:
 In `boss-release.sh`, in order:
 
 1. The cheap "already released" skip and `ci-env.sh`, as before.
-2. Load the shake secrets and the signing settings.
-3. **`sign-boss-app.sh preflight --notary`.** This is before `release prepare` on purpose: `prepare` pushes the tag and creates the draft release, so an agent that could not sign would otherwise strand a tag and a draft on every run.
+2. Load the shake secrets and the signing settings. The step stops here if either `.p12` secret is missing or a setting that names something installed on one Mac is present.
+3. **`sign-boss-app.sh preflight --notary`**, which imports the identity, proves it and the notary credentials, and removes the imported identity again. This is before `release prepare` on purpose: `prepare` pushes the tag and creates the draft release, so a run that could not sign would otherwise strand a tag and a draft every time.
 4. `release prepare`. No tag means nothing to release, and the step ends.
 5. `bazel build` of `//tools/boss/app-macos:Boss`, and the stamped-version check of the zip it produced.
-6. **`sign-boss-app.sh release-zip <built zip> <signed zip>`.**
+6. **`sign-boss-app.sh release-zip <built zip> <signed zip>`**, which imports the identity again for the length of that command.
 7. The stamped-version check again, on the signed zip, which also runs the signed `boss` and `bossctl`.
 8. `release upload` of the **signed** zip, then `release publish`. The zip Bazel built is never uploaded.
 
 ### When it fails
 
-| Where                                                                                                           | What is left behind                      | What to do                                                                                                                                                                                   |
-| --------------------------------------------------------------------------------------------------------------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `preflight`: `No usable Developer ID Application signing identity: …`                                           | Nothing: no tag, no draft, no build.     | The message names the cause (setting not set, no matching certificate, wrong certificate type, wrong team, key not usable). Fix it on the agent per the setup above and re-run.              |
-| `preflight`: `No usable notary credentials …` or `Apple's notary service rejected the configured credentials …` | Nothing.                                 | Fix the notary settings. A failure to reach Apple reads the same way; re-run when the service is reachable.                                                                                  |
-| `release-zip`: a `codesign` or verification error                                                               | The tag and a draft release with no zip. | Fix the cause and retry the job. The draft is resumed; see "Recovering from a partial release" in [`buildkite-release-setup.md`](buildkite-release-setup.md).                                |
-| `release-zip`: `notarization did not succeed …`                                                                 | The tag and a draft release with no zip. | Read Apple's log printed above the error. `Invalid` names the files and the reason. A timeout means Apple had not answered within `BOSS_NOTARY_TIMEOUT`: retry the job, which submits again. |
+| Where                                                                                                           | What is left behind                      | What to do                                                                                                                                                                                                                                             |
+| --------------------------------------------------------------------------------------------------------------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Loading the settings: `missing Buildkite secrets: BOSS_DEVELOPER_ID_P12_…`                                      | Nothing: no tag, no draft, no build.     | Store the secret named in the message ("One-time setup", step 3) and check it is readable by the `mono` pipeline.                                                                                                                                      |
+| Loading the settings: `these settings are set, and each names something installed on a single Mac: …`           | Nothing.                                 | Delete the named secrets or pipeline environment variables. They are for runs by hand.                                                                                                                                                                 |
+| `preflight`: `No usable Developer ID Application signing identity: …`                                           | Nothing.                                 | The message names the cause: a setting not set, a value that is not base64, a `.p12` that cannot be imported or a wrong password, a `.p12` without the private key, no matching certificate in it, wrong certificate type, wrong team. Fix the secret. |
+| `preflight`: `… this Mac cannot build its chain to Apple's Developer ID intermediate certificate`               | Nothing.                                 | If the name is right and the certificate has not expired or been revoked, the Mac that ran the job lacks Apple's Developer ID - G2 intermediate. Install it on that Mac; see "One-time setup", step 5.                                                 |
+| `preflight`: `No usable notary credentials …` or `Apple's notary service rejected the configured credentials …` | Nothing.                                 | Fix the notary secrets. A failure to reach Apple reads the same way; re-run when the service is reachable.                                                                                                                                             |
+| `release-zip`: a `codesign` or verification error                                                               | The tag and a draft release with no zip. | Fix the cause and retry the job. The draft is resumed; see "Recovering from a partial release" in [`buildkite-release-setup.md`](buildkite-release-setup.md).                                                                                          |
+| `release-zip`: `notarization did not succeed …`                                                                 | The tag and a draft release with no zip. | Read Apple's log printed above the error. `Invalid` names the files and the reason. A timeout means Apple had not answered within `BOSS_NOTARY_TIMEOUT`: retry the job, which submits again.                                                           |
 
-Because `preflight` runs on every release run that gets past the already-released skip, a certificate that has expired or a key that has been removed is reported by the next hourly run, including one that would have had nothing to release.
+In every row the imported identity has already been removed from the Mac by the time the job ends.
+
+Because `preflight` runs on every release run that gets past the already-released skip, a certificate that has expired or a secret that has been removed is reported by the next hourly run, including one that would have had nothing to release.
 
 ---
 
@@ -266,17 +345,20 @@ A Developer ID Application certificate is valid for five years. Releases signed 
 
 Replacing the certificate with another one **from the same team** changes nothing users can see: the designated requirement names the team, not the certificate, so privacy grants persist and the in-app updater's team check passes.
 
-1. Create and install the new certificate as in "One-time setup", steps 1 and 2.
-2. While both certificates are in the keychain their names are identical, and the signer refuses an ambiguous name. With a single release agent, set `BOSS_DEVELOPER_ID_APPLICATION` to the new certificate's SHA-1 hash (shown by `security find-identity -v -p codesigning`), or remove the old certificate first. With more than one agent, do not put a hash in the shared secret (it matches one agent's certificate only): remove the old certificate on each agent as it gets the new one and keep the name-based setting, or set the hash per agent through that agent's own environment.
-3. Run `tools/boss/installer/sign-boss-app.sh preflight --notary` on the agent.
+1. Create the new certificate and export it as in "One-time setup", steps 1 and 2. While the old and the new certificate are both in your keychain their names are identical, so export from Keychain Access, selecting the new one by its expiry date.
+2. Replace the two identity secrets, `BOSS_DEVELOPER_ID_P12_BASE64` and `BOSS_DEVELOPER_ID_P12_PASSWORD`, with the new export and its password, and delete the export file. In the Buildkite UI, edit each secret's value; or with `bk`, find each secret's id with `bk secret list --cluster-id <cluster-id>` and run `bk secret update --cluster-id <cluster-id> --secret-id <id>`. `BOSS_DEVELOPER_ID_APPLICATION` does not change if it holds the certificate's name.
+3. Run the pool check: `bk build create -p mono -b main -e BOSS_SIGNING_PREFLIGHT=1`.
 4. Cut a release and check it as in "Verifying a release". Its designated requirement must equal the previous release's.
-5. Delete the old certificate and its private key from the agent's keychain. If `BOSS_DEVELOPER_ID_APPLICATION` was a hash, it can go back to the name.
+
+There is nothing to do on any Mac in the pool: none of them holds the old certificate, and each job imports whatever the secrets hold at that moment. Replace both secrets close together, because a release that starts between the two changes fails its identity check (harmlessly, before anything is tagged) with a wrong-password message.
 
 Do not revoke the old certificate in the developer portal unless its private key may have leaked: Gatekeeper stops accepting software signed with a revoked Developer ID certificate. If a key has leaked, revoke it, rotate as above and publish a new release straight away.
 
 **Changing team is different.** A certificate from another team changes the designated requirement, which resets every privacy grant and makes installed copies refuse the update, exactly like the first signed release. The signer refuses a certificate that is not from `BOSS_DEVELOPER_TEAM_ID` for that reason; changing that setting is the deliberate act.
 
-**Notary credentials** rotate independently: replace the secret values (or re-run `notarytool store-credentials`) and run `preflight --notary`. They do not affect the signature.
+**Notary credentials** rotate independently: replace the three `APP_STORE_CONNECT_*` secret values and run the pool check. They do not affect the signature.
+
+**The export password** can be changed on its own by exporting the same identity again with a new password and replacing both identity secrets.
 
 ---
 
@@ -284,9 +366,9 @@ Do not revoke the old certificate in the developer portal unless its private key
 
 None of these needs a certificate, a keychain or the network; they run stand-ins for the Apple tools, so they prove the signer's and the step's own logic, not Apple's.
 
-- `//tools/boss/installer:sign_boss_app_test` runs the real signer against stand-in `codesign`, `security`, `xcrun`, `spctl` and `ditto`: every refusal (identity not set, ad-hoc requested, no match, ambiguous, wrong certificate type, wrong team, key that hangs or fails, missing or rejected notary credentials), the signing order and options, the rejection of each kind of bad signature, that two builds with different contents get the same designated requirements, that a failed notarization writes no zip, and that no secret value reaches the output.
+- `//tools/boss/installer:sign_boss_app_test` runs the real signer against stand-in `codesign`, `security`, `xcrun`, `spctl` and `ditto`: every refusal (identity not set, ad-hoc requested, no match, ambiguous, wrong certificate type, wrong team, key that hangs or fails, missing or rejected notary credentials), the signing order and options, the rejection of each kind of bad signature, that two builds with different contents get the same designated requirements, that a failed notarization writes no zip, and that no secret value reaches the output. For the imported identity it starts from a machine with **no identity installed** and a stand-in `security` that models keychains, their passwords, per-key access and the search list: the signer imports from the two settings and signs; a `.p12` that is missing its password, not base64, not a `.p12`, protected by another password, without its private key, or holding a different certificate fails before anything is signed; and after every run in the whole test — success, failure at any stage, or a cancelled job — no keychain, no search-list entry and no decoded `.p12` is left, and neither password nor the `.p12` appears in the output.
 - `//tools/boss/installer:sign_boss_app_plan_test` runs `plan` against the real staged `Boss.app`, so a change to the bundle that the signer cannot handle fails in CI and not in a release.
-- `//.buildkite/steps/tests:boss_release_signing_flow_test` runs the real release step against stand-ins: the identity is checked before `prepare`, the signed zip is the one uploaded, and any signer failure stops the step before upload and publish.
+- `//.buildkite/steps/tests:boss_release_signing_flow_test` runs the real release step against stand-ins: the identity is checked before `prepare`, the signed zip is the one uploaded, and any signer failure stops the step before upload and publish. It also shows that the two `.p12` secrets reach the signer and nothing else, that the step stops before `prepare` when either is missing or cannot be imported, that a setting naming something installed on one Mac is refused, and that the pool check runs the identity check and nothing else.
 
 What only a real release can show — that Apple accepts the bundle for notarization with these entitlements, and what `spctl` says about it — is checked by the signer itself on every release, and a failure there fails the release.
 

@@ -2,6 +2,8 @@
 #
 # Stand-ins for the Apple command line tools sign-boss-app.sh drives:
 # codesign, security, xcrun (notarytool, stapler), spctl, ditto and plutil.
+# It also stands in for base64, which the signer takes from the system and the
+# test sandbox does not provide; that one does the real encoding and decoding.
 #
 # A test copies this one file into a directory on PATH once per tool name; it
 # behaves as the tool it was invoked as. The real tools are not available in
@@ -13,9 +15,25 @@
 # thing that was signed (and inside a signed bundle), so they follow a copy
 # the way a real signature does.
 #
+# Keychains. ${FAKE_STATE}/identities is what `security find-identity` lists
+# for the user's own keychains: the identities installed on the machine.
+# ${FAKE_STATE}/search-list is the user keychain search list, one path per
+# line. A keychain made with `security create-keychain` is a text file at the
+# path it was given, holding its password, whether it is unlocked, the
+# identities imported into it and who may use their keys; codesign will only
+# sign from one that is unlocked, on the search list, and whose key codesign
+# is allowed to use without asking. A fake .p12 is a text file: a first line
+# "fake-p12 <password>", then one "<sha-1> <name>" line per identity.
+#
 # Knobs (environment):
 #   FAKE_FIND_IDENTITY_RC      exit code of `security find-identity`
-#   FAKE_UNLOCK_RC             exit code of `security unlock-keychain`
+#   FAKE_UNLOCK_RC             exit code of `security unlock-keychain` for a
+#                              keychain this tool did not create
+#   FAKE_CREATE_KEYCHAIN_RC    exit code of `security create-keychain`
+#   FAKE_PARTITION_LIST_RC     exit code of `security set-key-partition-list`
+#   FAKE_LIST_KEYCHAINS_RC     exit code of `security list-keychains`
+#   FAKE_PRIVATE_VAR           non-empty: the search list reports every path
+#                              under /private, as macOS does for /var
 #   FAKE_CODESIGN_HANG         non-empty: signing never returns
 #   FAKE_CODESIGN_FAIL_MATCH   signing fails for targets ending in this
 #   FAKE_CODESIGN_VERIFY_RC    exit code of `codesign --verify`
@@ -94,8 +112,40 @@ knob_applies() {
   [[ "${target}" == *"${FAKE_KNOB_MATCH:-}" ]]
 }
 
+# Whether <path> is a keychain `security create-keychain` made.
+created_keychain() {
+  [[ -n "$1" && -f "$1" && -f "${state}/created-keychains" ]] &&
+    grep -qxF -- "$1" "${state}/created-keychains"
+}
+
+keychain_has() {
+  grep -qxF -- "$2" "$1"
+}
+
+keychain_password_is() {
+  keychain_has "$1" "password $2"
+}
+
+# The identities in a created keychain, in `security find-identity` form.
+keychain_identities() {
+  local keychain="$1" count=0 line
+  while IFS= read -r line; do
+    if [[ "${line}" == "identity "* ]]; then
+      line="${line#identity }"
+      count=$((count + 1))
+      printf '  %d) %s "%s"\n' "${count}" "${line%% *}" "${line#* }"
+    fi
+  done <"${keychain}"
+  printf '     %d valid identities found\n' "${count}"
+}
+
+on_search_list() {
+  [[ -f "${state}/search-list" ]] || return 1
+  grep -qxF -- "$1" "${state}/search-list" || grep -qxF -- "/private$1" "${state}/search-list"
+}
+
 fake_codesign() {
-  local mode="" identity="" identifier="" options="" timestamp="absent" entitlements="" target=""
+  local mode="" identity="" identifier="" options="" timestamp="absent" entitlements="" target="" keychain=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       -s)
@@ -115,7 +165,10 @@ fake_codesign() {
         entitlements="$2"
         shift
         ;;
-      --keychain) shift ;;
+      --keychain)
+        keychain="$2"
+        shift
+        ;;
       --timestamp) timestamp="secure" ;;
       --timestamp=none) timestamp="none" ;;
       --verify) mode="verify" ;;
@@ -142,7 +195,20 @@ fake_codesign() {
         echo "${target}: errSecInternalComponent" >&2
         exit 1
       fi
-      local name="" line
+      local name="" line identities="${state}/identities"
+      if created_keychain "${keychain}"; then
+        # A key in a keychain that is locked, off the search list, or not
+        # authorized for codesign cannot be used by an unattended job.
+        if ! keychain_has "${keychain}" "unlocked" ||
+          ! keychain_has "${keychain}" "trusted-app /usr/bin/codesign" ||
+          ! grep -q '^partition .*codesign:' "${keychain}" ||
+          ! on_search_list "${keychain}"; then
+          echo "${target}: errSecInternalComponent" >&2
+          exit 1
+        fi
+        identities="${state}/keychain-identities.$$"
+        keychain_identities "${keychain}" >"${identities}"
+      fi
       if [[ "${identity}" != "-" ]]; then
         while IFS= read -r line; do
           if [[ "${line}" == *" ${identity} \""* || "${line}" == *"\"${identity}\""* ]]; then
@@ -150,7 +216,10 @@ fake_codesign() {
             name="${name%\"*}"
             break
           fi
-        done <"${state}/identities"
+        done <"${identities}"
+        if [[ "${identities}" != "${state}/identities" ]]; then
+          rm -f "${identities}"
+        fi
         if [[ -z "${name}" ]]; then
           echo "${identity}: no identity found" >&2
           exit 1
@@ -276,14 +345,198 @@ fake_codesign() {
   esac
 }
 
+# Print the search list the way `security list-keychains` does.
+print_search_list() {
+  local line
+  [[ -f "${state}/search-list" ]] || return 0
+  while IFS= read -r line; do
+    printf '    "%s"\n' "${line}"
+  done <"${state}/search-list"
+}
+
 fake_security() {
-  case "${1:-}" in
+  local action="${1:-}"
+  shift || true
+  # The keychain a subcommand works on is its last argument.
+  local last=""
+  if [[ $# -gt 0 ]]; then
+    last="${!#}"
+  fi
+  case "${action}" in
     find-identity)
-      cat "${state}/identities"
+      if created_keychain "${last}"; then
+        keychain_identities "${last}"
+      else
+        cat "${state}/identities"
+      fi
       exit "${FAKE_FIND_IDENTITY_RC:-0}"
       ;;
     unlock-keychain)
+      if created_keychain "${last}"; then
+        if [[ "${1:-}" != "-p" ]] || ! keychain_password_is "${last}" "${2:-}"; then
+          echo "security: SecKeychainUnlock ${last}: The user name or passphrase you entered is not correct." >&2
+          exit 51
+        fi
+        echo "unlocked" >>"${last}"
+        exit 0
+      fi
       exit "${FAKE_UNLOCK_RC:-0}"
+      ;;
+    create-keychain)
+      if [[ "${FAKE_CREATE_KEYCHAIN_RC:-0}" -ne 0 ]]; then
+        echo "security: SecKeychainCreate ${last}: UNIX[Permission denied]" >&2
+        exit "${FAKE_CREATE_KEYCHAIN_RC}"
+      fi
+      if [[ "${1:-}" != "-p" || -z "${2:-}" || -e "${last}" ]]; then
+        echo "fake security: create-keychain needs -p <password> and a new path" >&2
+        exit 2
+      fi
+      printf '%s\n' "password $2" >"${last}"
+      printf '%s\n' "${last}" >>"${state}/created-keychains"
+      ;;
+    set-keychain-settings)
+      created_keychain "${last}" || exit 50
+      # Everything before the keychain: -l, -u or -t <seconds> would make it
+      # lock by itself.
+      local settings="" arg
+      for arg in "$@"; do
+        if [[ "${arg}" != "${last}" ]]; then
+          settings="${settings} ${arg}"
+        fi
+      done
+      printf '%s\n' "settings${settings}" >>"${last}"
+      ;;
+    import)
+      local p12="${1:-}" keychain="" password="" trusted="" format=""
+      shift || true
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          -k)
+            keychain="$2"
+            shift
+            ;;
+          -P)
+            password="$2"
+            shift
+            ;;
+          -T)
+            trusted="$2"
+            shift
+            ;;
+          -f)
+            format="$2"
+            shift
+            ;;
+          *)
+            echo "fake security: unsupported import option $1" >&2
+            exit 2
+            ;;
+        esac
+        shift
+      done
+      if ! created_keychain "${keychain}" || [[ ! -f "${p12}" ]]; then
+        echo "fake security: import needs a .p12 file and -k <created keychain>" >&2
+        exit 2
+      fi
+      # Record how the .p12 was held on disk, so a test can check it was
+      # private and did not outlive the run.
+      printf '%s\n' "${p12}" >"${state}/seen-p12-path"
+      if [[ -n "$(find "${p12}" -maxdepth 0 -type f -perm 600)" &&
+        -n "$(find "$(dirname "${p12}")" -maxdepth 0 -type d -perm 700)" ]]; then
+        echo "private" >"${state}/seen-p12-mode"
+      else
+        echo "exposed" >"${state}/seen-p12-mode"
+      fi
+      local header=""
+      IFS= read -r header <"${p12}" || true
+      if [[ "${format}" != "pkcs12" || "${header}" != "fake-p12 "* ]]; then
+        echo "security: SecKeychainItemImport: Unknown format in import." >&2
+        exit 1
+      fi
+      if [[ "${header}" != "fake-p12 ${password}" ]]; then
+        echo "security: SecKeychainItemImport: MAC verification failed during PKCS12 import (wrong password?)" >&2
+        exit 1
+      fi
+      local line imported=0
+      while IFS= read -r line; do
+        if [[ "${line}" != "fake-p12 "* && -n "${line}" ]]; then
+          printf '%s\n' "identity ${line}" >>"${keychain}"
+          imported=$((imported + 1))
+        fi
+      done <"${p12}"
+      if [[ -n "${trusted}" ]]; then
+        printf '%s\n' "trusted-app ${trusted}" >>"${keychain}"
+      fi
+      echo "${imported} identity imported."
+      ;;
+    set-key-partition-list)
+      if [[ "${FAKE_PARTITION_LIST_RC:-0}" -ne 0 ]]; then
+        echo "security: SecItemCopyMatching: The specified item could not be found in the keychain." >&2
+        exit "${FAKE_PARTITION_LIST_RC}"
+      fi
+      local partitions="" password=""
+      while [[ $# -gt 1 ]]; do
+        case "$1" in
+          -S)
+            partitions="$2"
+            shift
+            ;;
+          -k)
+            password="$2"
+            shift
+            ;;
+          -s) ;;
+          *)
+            echo "fake security: unsupported set-key-partition-list option $1" >&2
+            exit 2
+            ;;
+        esac
+        shift
+      done
+      if ! created_keychain "${last}" || ! keychain_password_is "${last}" "${password}"; then
+        echo "security: SecKeychainItemSetAccessWithPassword: The user name or passphrase you entered is not correct." >&2
+        exit 1
+      fi
+      printf '%s\n' "partition ${partitions}" >>"${last}"
+      # The real tool prints the key's attributes here.
+      echo "keychain: \"${last}\""
+      ;;
+    list-keychains)
+      if [[ "${FAKE_LIST_KEYCHAINS_RC:-0}" -ne 0 ]]; then
+        exit "${FAKE_LIST_KEYCHAINS_RC}"
+      fi
+      if [[ "${1:-} ${2:-}" != "-d user" ]]; then
+        echo "fake security: list-keychains is only supported with -d user" >&2
+        exit 2
+      fi
+      shift 2
+      if [[ $# -eq 0 ]]; then
+        print_search_list
+        exit 0
+      fi
+      if [[ "$1" != "-s" ]]; then
+        echo "fake security: unsupported list-keychains option $1" >&2
+        exit 2
+      fi
+      shift
+      : >"${state}/search-list.new"
+      local entry
+      for entry in "$@"; do
+        if [[ -n "${FAKE_PRIVATE_VAR:-}" && "${entry}" != /private/* ]]; then
+          entry="/private${entry}"
+        fi
+        printf '%s\n' "${entry}" >>"${state}/search-list.new"
+      done
+      mv -f "${state}/search-list.new" "${state}/search-list"
+      ;;
+    delete-keychain)
+      created_keychain "${last}" || exit 50
+      rm -f "${last}"
+      printf '%s\n' "${last}" >>"${state}/deleted-keychains"
+      if [[ -f "${state}/search-list" ]]; then
+        grep -vxF -e "${last}" -e "/private${last}" "${state}/search-list" >"${state}/search-list.new" || true
+        mv -f "${state}/search-list.new" "${state}/search-list"
+      fi
       ;;
     *)
       echo "fake security: unsupported invocation" >&2
@@ -448,7 +701,32 @@ fake_plutil() {
   exit 2
 }
 
+# base64 [--decode]: standard input to standard output, like the system tool.
+fake_base64() {
+  local mode="encode"
+  case "${1:-}" in
+    "") ;;
+    --decode | -d | -D) mode="decode" ;;
+    *)
+      echo "fake base64: unsupported invocation" >&2
+      exit 2
+      ;;
+  esac
+  python3 -c '
+import base64, binascii, sys
+data = sys.stdin.buffer.read()
+if sys.argv[1] == "encode":
+    sys.stdout.buffer.write(base64.b64encode(data) + b"\n")
+else:
+    try:
+        sys.stdout.buffer.write(base64.b64decode(data, validate=True))
+    except (binascii.Error, ValueError):
+        sys.exit(1)
+' "${mode}"
+}
+
 case "${tool}" in
+  base64) fake_base64 "$@" ;;
   codesign) fake_codesign "$@" ;;
   security) fake_security "$@" ;;
   xcrun) fake_xcrun "$@" ;;

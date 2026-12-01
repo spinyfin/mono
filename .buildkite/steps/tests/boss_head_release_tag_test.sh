@@ -220,6 +220,7 @@ mkdir -p "$steps_dir"
 cp "${workspace}/.buildkite/steps/boss-release.sh" "$steps_dir/"
 cp "${workspace}/.buildkite/steps/fetch-boss-tags.sh" "$steps_dir/"
 cp "${workspace}/.buildkite/steps/boss-head-release-tag.sh" "$steps_dir/"
+cp "${workspace}/.buildkite/steps/boss-signing-env.sh" "$steps_dir/"
 printf '%s\n' '#!/bin/bash' 'echo prepare-invoked >> "${TRACE_FILE}"' 'exit 0' > "${tmpdir}/fake-release"
 chmod +x "${tmpdir}/fake-release"
 # boss-release.sh checks the signing identity before `prepare`. A stand-in
@@ -237,6 +238,10 @@ printf '%s\n' \
 export BOSS_SHAKE_APP_ID=test
 export BOSS_SHAKE_INSTALLATION_ID=test
 export BOSS_SHAKE_PRIVATE_KEY_PEM=test
+# The step refuses to go on without the signing identity's two secrets; the
+# stand-in signer never reads them.
+export BOSS_DEVELOPER_ID_P12_BASE64=dGVzdA==
+export BOSS_DEVELOPER_ID_P12_PASSWORD=test
 
 run_stub_step() {
   local repo="$1"

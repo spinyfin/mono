@@ -9,6 +9,8 @@ exports_files(
         "bazel-step-flags.sh",
         "boss-head-release-tag.sh",
         "boss-release.sh",
+        "boss-signing-env.sh",
+        "boss-signing-preflight.sh",
         "changelog-release.sh",
         "checkleft-release.sh",
         "checks.sh",

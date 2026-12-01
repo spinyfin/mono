@@ -21,7 +21,14 @@
 #                                  that certificate must belong to.
 #   BOSS_DEVELOPER_ID_INSTALLER    e.g. "Developer ID Installer: Jane Doe (TEAMID)";
 #                                  auto-detected from the keychain when unset.
-#   BOSS_CODESIGN_KEYCHAIN         optional: see tools/boss/docs/boss-app-signing.md.
+#   BOSS_CODESIGN_KEYCHAIN         optional: a keychain file on this Mac that
+#                                  holds the application identity.
+#   BOSS_DEVELOPER_ID_P12_BASE64, BOSS_DEVELOPER_ID_P12_PASSWORD
+#                                  optional: the application identity as a
+#                                  .p12, imported for the run instead of
+#                                  being installed. This is what the release
+#                                  pipeline uses. See
+#                                  tools/boss/docs/boss-app-signing.md.
 #
 # Notarization env vars (required unless --skip-notary), read by
 # sign-boss-app.sh so the .pkg and the release zip use one credential setup:

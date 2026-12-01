@@ -9,9 +9,13 @@
 #
 # The uploaded Boss.app is signed with a Developer ID Application certificate
 # under the hardened runtime, notarized and stapled by
-# tools/boss/installer/sign-boss-app.sh. There is no ad-hoc or unsigned
-# fallback: a host without the signing identity or the notary credentials
-# fails this step before a tag is pushed or a draft release is created.
+# tools/boss/installer/sign-boss-app.sh. This step runs on whichever Mac in
+# the macos-arm64 pool picks it up, so the signing identity is not installed
+# on any of them: it is read from the Buildkite secrets as a password-protected
+# .p12 and imported into a keychain that exists only for the job (see
+# boss-signing-env.sh). There is no ad-hoc or unsigned fallback: a run without
+# the signing identity or the notary credentials fails before a tag is pushed
+# or a draft release is created.
 #
 # Asset name Boss-1.0.N.zip and tag scheme boss-v1.0.N are unchanged.
 #
@@ -100,18 +104,9 @@ echo "[boss-release] agent: $(uname -a)"
 
 # ── read secrets ──────────────────────────────────────────────────────────────
 
-_read_secret() {
-  local name="$1"
-  # Honour a pre-set env var (Pipeline Settings or local override).
-  if [[ -n "${!name:-}" ]]; then
-    printf '%s' "${!name}"
-    return 0
-  fi
-  # Buildkite native secrets store.
-  if command -v buildkite-agent &>/dev/null; then
-    buildkite-agent secret get "$name" 2>/dev/null || true
-  fi
-}
+# _read_secret, load_signing_settings and with_signing_env.
+# shellcheck source=boss-signing-env.sh
+source "$(dirname "${BASH_SOURCE[0]}")/boss-signing-env.sh"
 
 BOSS_SHAKE_APP_ID=$(_read_secret BOSS_SHAKE_APP_ID)
 BOSS_SHAKE_INSTALLATION_ID=$(_read_secret BOSS_SHAKE_INSTALLATION_ID)
@@ -132,44 +127,24 @@ fi
 echo "[boss-release] credentials loaded (APP_ID=[REDACTED])"
 
 # ── signing identity and notary credentials ──────────────────────────────────
-# tools/boss/docs/boss-app-signing.md says what each setting is. A setting
-# with no value is left out, so sign-boss-app.sh sees an optional setting that
-# is not configured as absent. None of the values is echoed here. They are
-# held in a non-exported array and exported only inside the subshell that runs
-# sign-boss-app.sh, so the keychain password and notary key never reach the
-# environment of `bazel build` or the later `release` subcommands.
-SIGNING_SETTINGS=()
-for _name in \
-  BOSS_DEVELOPER_ID_APPLICATION BOSS_DEVELOPER_TEAM_ID \
-  BOSS_CODESIGN_KEYCHAIN BOSS_CODESIGN_KEYCHAIN_PASSWORD \
-  AC_KEYCHAIN_PROFILE \
-  APP_STORE_CONNECT_KEY_ID APP_STORE_CONNECT_ISSUER_ID \
-  APP_STORE_CONNECT_PRIVATE_KEY; do
-  _value="$(_read_secret "${_name}")"
-  unset "${_name}"
-  if [[ -n "${_value}" ]]; then
-    SIGNING_SETTINGS+=("${_name}=${_value}")
-  fi
-done
-unset _name _value
-
-# Run a command with the signing settings exported, in a subshell.
-with_signing_env() {
-  (
-    for _kv in ${SIGNING_SETTINGS[@]+"${SIGNING_SETTINGS[@]}"}; do
-      export "${_kv}"
-    done
-    "$@"
-  )
-}
+# tools/boss/docs/boss-app-signing.md says what each setting is. They come
+# from the Buildkite secrets, never from this Mac: load_signing_settings stops
+# the step here if the identity's .p12 or its password is missing, or if a
+# setting that names something installed on one Mac is present. The values
+# are not exported, so they never reach the environment of `bazel build` or
+# the later `release` subcommands; with_signing_env hands them to
+# sign-boss-app.sh alone.
+load_signing_settings
 
 # This runs before `prepare` on purpose. `prepare` pushes the tag and creates
-# the draft release, and a scheduled run does not resume a draft, so a host
+# the draft release, and a scheduled run does not resume a draft, so a run
 # that cannot sign or cannot reach Apple's notary service has to stop here,
-# with nothing published and nothing to clean up. The check proves the
-# certificate is a Developer ID Application certificate of the configured
-# team, that its private key can be used without a prompt, and that the notary
-# credentials are accepted. It signs nothing that ships.
+# with nothing published and nothing to clean up. The check imports the
+# identity the same way the release does and proves the certificate is a
+# Developer ID Application certificate of the configured team, that its
+# private key can be used without a prompt, and that the notary credentials
+# are accepted. It signs nothing that ships, and the imported identity is
+# removed again when it returns.
 SIGN_TOOL="tools/boss/installer/sign-boss-app.sh"
 log "[boss-release] checking the signing identity and notary credentials"
 with_signing_env "${SIGN_TOOL}" preflight --notary

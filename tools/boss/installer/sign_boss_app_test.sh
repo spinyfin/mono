@@ -13,7 +13,13 @@
 #   - a signature that is not the stable Developer ID form is rejected;
 #   - a release zip only appears once it is notarized, stapled and accepted by
 #     Gatekeeper;
-#   - the notary key and the keychain password never reach the output.
+#   - an identity handed over as a .p12 is imported into a throwaway keychain
+#     that only codesign may use, signs with no certificate installed on the
+#     machine, and leaves no keychain, search-list entry or .p12 behind,
+#     whether the run succeeds, fails or is cancelled;
+#   - a missing or unreadable .p12, or a wrong password, stops the run before
+#     anything is signed;
+#   - the notary key, the .p12 and the passwords never reach the output.
 #
 # No here-documents: the sandbox denies the temp files bash 3.2 backs them
 # with.
@@ -35,7 +41,7 @@ for required in "${signer}" "${fake_tools}" "${entitlements}"; do
 done
 
 mkdir -p "${root}/bin"
-for tool in codesign security xcrun spctl ditto plutil; do
+for tool in codesign security xcrun spctl ditto plutil base64; do
   cp "${fake_tools}" "${root}/bin/${tool}"
   chmod +x "${root}/bin/${tool}"
 done
@@ -48,6 +54,9 @@ readonly GOOD_HASH="1A2B3C4D5E6F7A8B9C0D1A2B3C4D5E6F7A8B9C0D"
 readonly OTHER_HASH="2222222222222222222222222222222222222222"
 readonly KEY_BODY="NOT-A-REAL-KEY-BODY"
 readonly KEYCHAIN_PASSWORD="not-a-real-keychain-password"
+readonly P12_PASSWORD="not-a-real-p12-password"
+# The file name the signer gives the keychain it imports an identity into.
+readonly IMPORT_KEYCHAIN="boss-signing.keychain-db"
 # Assembled from pieces so this file holds nothing shaped like a key.
 readonly PEM_LABEL="PRIVATE KEY"
 readonly PEM_FIRST="-----BEGIN ${PEM_LABEL}-----"
@@ -83,6 +92,28 @@ set_identities() {
   printf '     %d valid identities found\n' "${count}" >>"${FAKE_STATE}/identities"
 }
 
+# fake_p12 <password> "<hash> <name>"...: the base64 text of a stand-in .p12
+# holding those identities, as it would sit in a secret store.
+fake_p12() {
+  local password="$1"
+  shift
+  {
+    printf 'fake-p12 %s\n' "${password}"
+    if [[ $# -gt 0 ]]; then
+      printf '%s\n' "$@"
+    fi
+  } | base64 | tr -d '\n'
+}
+
+# Hand the signer the identity as a .p12, as the release pipeline does, on a
+# machine with no certificate installed.
+use_p12() {
+  set_identities
+  P12_BLOB="$(fake_p12 "${P12_PASSWORD}" "${GOOD_HASH} ${GOOD_NAME}")"
+  export BOSS_DEVELOPER_ID_P12_BASE64="${P12_BLOB}"
+  export BOSS_DEVELOPER_ID_P12_PASSWORD="${P12_PASSWORD}"
+}
+
 # Start a case from a fully working configuration; each case then breaks
 # exactly the one thing it is about.
 begin() {
@@ -99,6 +130,12 @@ begin() {
   unset FAKE_NOTARY_STATUS FAKE_NOTARY_SUBMIT_RC FAKE_STAPLE_RC FAKE_SPCTL
   unset BOSS_CODESIGN_KEYCHAIN BOSS_CODESIGN_KEYCHAIN_PASSWORD BOSS_NOTARY_TIMEOUT
   unset AC_KEYCHAIN_PROFILE
+  unset BOSS_DEVELOPER_ID_P12_BASE64 BOSS_DEVELOPER_ID_P12_PASSWORD
+  unset FAKE_CREATE_KEYCHAIN_RC FAKE_PARTITION_LIST_RC FAKE_LIST_KEYCHAINS_RC FAKE_PRIVATE_VAR
+  P12_BLOB=""
+  # The user's own keychain search list, which every run must leave as it was.
+  printf '%s\n' "${case_dir}/login.keychain-db" >"${case_dir}/state/search-list"
+  cp "${case_dir}/state/search-list" "${case_dir}/search-list.before"
   export FAKE_STATE="${case_dir}/state"
   export TMPDIR="${case_dir}/tmp"
   export BOSS_DEVELOPER_ID_APPLICATION="${GOOD_NAME}"
@@ -116,6 +153,47 @@ begin() {
 run_signer() {
   rc=0
   bash "${signer}" "$@" >"${out}" 2>&1 || rc=$?
+  check_after_run
+}
+
+check_after_run() {
+  if grep -qF -- "${P12_PASSWORD}" "${out}"; then
+    fail "the .p12 password reached the output"
+  fi
+  if [[ -n "${P12_BLOB}" ]]; then
+    if grep -qF -- "${P12_BLOB}" "${out}"; then
+      fail "the .p12 reached the output"
+    fi
+    if grep -qF -- "${P12_BLOB}" "${FAKE_STATE}/log"; then
+      fail "the .p12 was put on a command line"
+    fi
+  fi
+  # An imported identity is gone again: its keychain, the keychain's place on
+  # the search list, and the decoded .p12.
+  local keychain keychain_password
+  if [[ -f "${FAKE_STATE}/created-keychains" ]]; then
+    while IFS= read -r keychain; do
+      if [[ -e "${keychain}" ]]; then
+        fail "the temporary keychain was left behind: ${keychain}"
+      fi
+      if ! grep -qxF -- "${keychain}" "${FAKE_STATE}/deleted-keychains" 2>/dev/null; then
+        fail "the temporary keychain was not deleted with 'security delete-keychain'"
+      fi
+    done <"${FAKE_STATE}/created-keychains"
+    # Its password is a fresh random one each run, never one of the settings.
+    keychain_password="$(awk '$1 == "security" && $2 == "create-keychain" { print $4; exit }' "${FAKE_STATE}/log")"
+    if [[ ! "${keychain_password}" =~ ^[0-9a-f]{48}$ ]]; then
+      fail "the temporary keychain's password is not 24 random bytes"
+    elif grep -qF -- "${keychain_password}" "${out}"; then
+      fail "the temporary keychain's password reached the output"
+    fi
+  fi
+  if [[ "$(cat "${FAKE_STATE}/search-list")" != "$(cat "${case_dir}/search-list.before")" ]]; then
+    fail "the keychain search list was not put back: $(tr '\n' ' ' <"${FAKE_STATE}/search-list")"
+  fi
+  if [[ -f "${FAKE_STATE}/seen-p12-path" && -e "$(cat "${FAKE_STATE}/seen-p12-path")" ]]; then
+    fail "the decoded .p12 was left on disk"
+  fi
   if grep -qF -- "${KEY_BODY}" "${out}"; then
     fail "the notary private key reached the output"
   fi
@@ -426,6 +504,243 @@ export BOSS_CODESIGN_KEYCHAIN_PASSWORD="${KEYCHAIN_PASSWORD}"
 run_signer preflight
 expect_rc 1
 expect_out "BOSS_CODESIGN_KEYCHAIN_PASSWORD is set but BOSS_CODESIGN_KEYCHAIN is not"
+refute_tool codesign
+
+# ── an identity imported for this run ────────────────────────────────────────
+#
+# What the release pipeline does: no certificate is installed on the machine
+# (use_p12 empties the installed identities), so a signature can only come
+# from the imported .p12.
+
+begin "imported identity: preflight signs with nothing installed on the machine"
+use_p12
+run_signer preflight
+expect_rc 0
+expect_out "imported the signing identity into a temporary keychain for this run"
+expect_out "signing identity ok: Developer ID Application, team ${TEAM_ID}, certificate SHA-1 ${GOOD_HASH}"
+expect_order \
+  "security create-keychain -p " \
+  "security set-keychain-settings " \
+  "security unlock-keychain -p " \
+  "security import " \
+  "security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k " \
+  "security list-keychains -d user -s " \
+  "security find-identity -v -p codesigning ${TMPDIR}/" \
+  "codesign --force --timestamp=none --keychain ${TMPDIR}/" \
+  "security delete-keychain "
+# The key is usable by codesign alone, and the keychain never locks itself.
+expect_log "/identity.p12 -k ${TMPDIR}/"
+expect_log "/${IMPORT_KEYCHAIN} -f pkcs12 -P ${P12_PASSWORD} -T /usr/bin/codesign"
+if [[ "$(log_count "-T ")" -ne 1 ]]; then
+  fail "the imported key must be usable by exactly one program"
+fi
+if grep -E '^security set-keychain-settings ' "${FAKE_STATE}/log" | grep -qE ' -[lut]( |$)'; then
+  fail "the temporary keychain was given a lock timeout"
+fi
+# While it was on disk the .p12 was readable by this user alone.
+if [[ "$(cat "${FAKE_STATE}/seen-p12-mode" 2>/dev/null)" != "private" ]]; then
+  fail "the decoded .p12 was not private to this user"
+fi
+# The temporary keychain went in front of the user's own, which stayed listed.
+if ! grep -qE "^security list-keychains -d user -s ${TMPDIR}/[^ ]+/${IMPORT_KEYCHAIN} ${case_dir}/login.keychain-db\$" "${FAKE_STATE}/log"; then
+  fail "the search list was not extended with the temporary keychain first"
+fi
+
+begin "imported identity: an installed certificate of the same name is not used"
+use_p12
+set_identities "${OTHER_HASH} ${GOOD_NAME}"
+run_signer preflight
+expect_rc 0
+expect_out "certificate SHA-1 ${GOOD_HASH}"
+refute_log "-s ${OTHER_HASH} "
+
+begin "imported identity: base64 wrapped the way a secret store may hold it"
+use_p12
+wrapped="${P12_BLOB:0:20}\\n${P12_BLOB:20:20}
+${P12_BLOB:40}
+"
+export BOSS_DEVELOPER_ID_P12_BASE64="${wrapped}"
+run_signer preflight
+expect_rc 0
+expect_out "certificate SHA-1 ${GOOD_HASH}"
+
+begin "imported identity: the search list is restored when macOS reports /private paths"
+use_p12
+export FAKE_PRIVATE_VAR=1
+printf '%s\n' "/private${case_dir}/login.keychain-db" >"${FAKE_STATE}/search-list"
+cp "${FAKE_STATE}/search-list" "${case_dir}/search-list.before"
+run_signer preflight
+expect_rc 0
+
+begin "imported identity: an entry left by a run that was killed is cleared"
+use_p12
+printf '%s\n' "${case_dir}/gone/boss-sign.AbCdEf/${IMPORT_KEYCHAIN}" "${case_dir}/login.keychain-db" >"${FAKE_STATE}/search-list"
+run_signer preflight
+expect_rc 0
+
+begin "imported identity: release-zip signs, notarizes and cleans up"
+use_p12
+make_app "${case_dir}/build"
+make_zip "${case_dir}/build" "${case_dir}/Boss.zip"
+run_signer release-zip "${case_dir}/Boss.zip" "${case_dir}/signed/Boss.zip"
+expect_rc 0
+expect_out "notarized, stapled and accepted by Gatekeeper: ${case_dir}/signed/Boss.zip"
+expect_order \
+  "security import " \
+  "/${IMPORT_KEYCHAIN} -s ${GOOD_HASH} " \
+  "xcrun notarytool submit" \
+  "spctl --assess --type execute -vv" \
+  "security delete-keychain "
+# One import serves the whole run.
+if [[ "$(log_count "security create-keychain ")" -ne 1 || "$(log_count "security import ")" -ne 1 ]]; then
+  fail "the identity must be imported exactly once per run"
+fi
+# Every signature that ships came from the imported keychain.
+if grep -E '^codesign .*--options runtime' "${FAKE_STATE}/log" | grep -qvF -- "--keychain ${TMPDIR}/"; then
+  fail "a signature was made without naming the temporary keychain"
+fi
+if [[ ! -f "${case_dir}/signed/Boss.zip" ]]; then
+  fail "no release zip was written"
+else
+  mkdir -p "${case_dir}/shipped"
+  ditto -x -k "${case_dir}/signed/Boss.zip" "${case_dir}/shipped"
+  if ! grep -qxF "identity=${GOOD_HASH}" "${case_dir}/shipped/Boss.app/Contents/_CodeSignature/fakesig"; then
+    fail "the app in the release zip is not signed by the imported identity"
+  fi
+fi
+
+begin "imported identity: cleaned up when notarization fails"
+use_p12
+make_app "${case_dir}/build"
+make_zip "${case_dir}/build" "${case_dir}/Boss.zip"
+export FAKE_NOTARY_STATUS="Invalid"
+run_signer release-zip "${case_dir}/Boss.zip" "${case_dir}/signed/Boss.zip"
+expect_rc 1
+expect_out "notarization did not succeed"
+expect_log "security delete-keychain "
+expect_no_zip "${case_dir}/signed/Boss.zip"
+
+begin "imported identity: cleaned up when a signature fails"
+use_p12
+make_app "${case_dir}"
+export FAKE_CODESIGN_FAIL_MATCH="/Resources/bin/engine"
+run_signer sign "${case_dir}/Boss.app"
+expect_rc 1
+expect_log "security delete-keychain "
+
+begin "imported identity: cleaned up when the job is cancelled"
+use_p12
+export FAKE_CODESIGN_HANG=1
+export BOSS_CODESIGN_PROBE_TIMEOUT_SECONDS=5
+bash "${signer}" preflight >"${out}" 2>&1 &
+signer_pid=$!
+waited=0
+until grep -q '/signing-probe$' "${FAKE_STATE}/log" || [[ "${waited}" -ge 300 ]]; do
+  sleep 0.1
+  waited=$((waited + 1))
+done
+kill -TERM "${signer_pid}"
+rc=0
+wait "${signer_pid}" || rc=$?
+check_after_run
+expect_rc 143
+expect_log "security import "
+expect_log "security delete-keychain "
+
+begin "imported identity: .p12 without its password"
+use_p12
+unset BOSS_DEVELOPER_ID_P12_PASSWORD
+run_signer preflight
+expect_identity_failure "BOSS_DEVELOPER_ID_P12_BASE64 is set but BOSS_DEVELOPER_ID_P12_PASSWORD is not."
+refute_tool security
+refute_tool codesign
+
+begin "imported identity: password without the .p12"
+use_p12
+unset BOSS_DEVELOPER_ID_P12_BASE64
+run_signer preflight
+expect_identity_failure "BOSS_DEVELOPER_ID_P12_PASSWORD is set but BOSS_DEVELOPER_ID_P12_BASE64 is not, so there is no identity to import."
+refute_tool security
+refute_tool codesign
+
+begin "imported identity: .p12 setting is not base64"
+use_p12
+P12_BLOB="this is not base64 at all!"
+export BOSS_DEVELOPER_ID_P12_BASE64="${P12_BLOB}"
+run_signer preflight
+expect_identity_failure "BOSS_DEVELOPER_ID_P12_BASE64 is not base64 text."
+refute_tool security
+refute_tool codesign
+
+begin "imported identity: the secret holds something that is not a .p12"
+use_p12
+P12_BLOB="$(printf 'just some text\n' | base64 | tr -d '\n')"
+export BOSS_DEVELOPER_ID_P12_BASE64="${P12_BLOB}"
+run_signer preflight
+expect_identity_failure "the .p12 in BOSS_DEVELOPER_ID_P12_BASE64 could not be imported (security import exit 1)."
+expect_out "Unknown format in import."
+refute_tool codesign
+
+begin "imported identity: wrong .p12 password"
+use_p12
+P12_BLOB="$(fake_p12 "some-other-password" "${GOOD_HASH} ${GOOD_NAME}")"
+export BOSS_DEVELOPER_ID_P12_BASE64="${P12_BLOB}"
+run_signer preflight
+expect_identity_failure "the .p12 in BOSS_DEVELOPER_ID_P12_BASE64 could not be imported (security import exit 1)."
+expect_out "BOSS_DEVELOPER_ID_P12_PASSWORD is not its password"
+expect_out "MAC verification failed during PKCS12 import (wrong password?)"
+refute_tool codesign
+
+begin "imported identity: wrong password, release-zip signs nothing and writes no zip"
+use_p12
+P12_BLOB="$(fake_p12 "some-other-password" "${GOOD_HASH} ${GOOD_NAME}")"
+export BOSS_DEVELOPER_ID_P12_BASE64="${P12_BLOB}"
+make_app "${case_dir}/build"
+make_zip "${case_dir}/build" "${case_dir}/Boss.zip"
+run_signer release-zip "${case_dir}/Boss.zip" "${case_dir}/signed/Boss.zip"
+expect_identity_failure "the .p12 in BOSS_DEVELOPER_ID_P12_BASE64 could not be imported"
+refute_tool codesign
+expect_no_zip "${case_dir}/signed/Boss.zip"
+
+begin "imported identity: the .p12 holds a different certificate"
+use_p12
+P12_BLOB="$(fake_p12 "${P12_PASSWORD}" "${OTHER_HASH} Apple Distribution: Example Org (${TEAM_ID})")"
+export BOSS_DEVELOPER_ID_P12_BASE64="${P12_BLOB}"
+run_signer preflight
+expect_identity_failure "BOSS_DEVELOPER_ID_APPLICATION is '${GOOD_NAME}', but no valid code-signing identity in the .p12 imported from BOSS_DEVELOPER_ID_P12_BASE64 matches it (it holds 1 valid identities)."
+refute_tool codesign
+
+begin "imported identity: the .p12 holds a certificate without its private key"
+use_p12
+export FAKE_PARTITION_LIST_RC=1
+run_signer preflight
+expect_identity_failure "the identity was imported, but codesign could not be authorized to use its private key"
+refute_tool codesign
+
+begin "imported identity: the temporary keychain cannot be created"
+use_p12
+export FAKE_CREATE_KEYCHAIN_RC=1
+run_signer preflight
+expect_identity_failure "could not create a temporary keychain to import the identity into."
+refute_log "security import "
+refute_tool codesign
+
+begin "imported identity: the search list cannot be read"
+use_p12
+export FAKE_LIST_KEYCHAINS_RC=1
+run_signer preflight
+expect_identity_failure "could not add the temporary keychain to this user's keychain search list"
+refute_tool codesign
+
+begin "imported identity: a .p12 together with an installed keychain is refused"
+use_p12
+keychain="${case_dir}/release.keychain-db"
+: >"${keychain}"
+export BOSS_CODESIGN_KEYCHAIN="${keychain}"
+run_signer preflight
+expect_rc 1
+expect_out "BOSS_DEVELOPER_ID_P12_BASE64 and BOSS_CODESIGN_KEYCHAIN are both set."
+refute_tool security
 refute_tool codesign
 
 # ── notary credentials ───────────────────────────────────────────────────────

@@ -40,9 +40,21 @@
 #                                  designated requirement pins, so it is
 #                                  stated explicitly rather than inferred.
 #
+# Where the identity (certificate and private key) comes from, one of:
+#   BOSS_DEVELOPER_ID_P12_BASE64     The identity as a base64-encoded,
+#   BOSS_DEVELOPER_ID_P12_PASSWORD   password-protected .p12, and its password.
+#                                    Imported into a throwaway keychain that
+#                                    exists only while this script runs, so
+#                                    nothing has to be installed on the Mac.
+#                                    This is what the release pipeline uses:
+#                                    any Mac in the pool can sign.
+#   BOSS_CODESIGN_KEYCHAIN           A keychain file on this Mac that already
+#   BOSS_CODESIGN_KEYCHAIN_PASSWORD  holds the identity, and optionally the
+#                                    password that unlocks it. For hand runs.
+#   (neither)                        The identity is looked up in this user's
+#                                    keychain search list. For hand runs.
+#
 # Optional environment:
-#   BOSS_CODESIGN_KEYCHAIN           Keychain file that holds the identity.
-#   BOSS_CODESIGN_KEYCHAIN_PASSWORD  Unlocks BOSS_CODESIGN_KEYCHAIN first.
 #   BOSS_CODESIGN_PROBE_TIMEOUT_SECONDS  Preflight trial-signature deadline
 #                                        (default 60).
 #   BOSS_NOTARY_TIMEOUT              `notarytool --timeout` (default 30m).
@@ -62,13 +74,18 @@
 # hermetic test sandbox can run it against stub tools.
 
 set -euo pipefail
-# This script handles a keychain password and a notary private key: never
-# trace it, even when the caller runs under `bash -x`.
+# This script handles a signing identity, keychain passwords and a notary
+# private key: never trace it, even when the caller runs under `bash -x`.
 set +x
 
 readonly BUNDLE_ID="dev.spinyfin.bossmacapp"
 readonly SIGNING_DOC="tools/boss/docs/boss-app-signing.md"
 readonly DEVELOPER_ID_PREFIX="Developer ID Application: "
+# The throwaway keychain an imported identity lives in: this file name inside
+# the scratch directory. The pair is how a search-list entry is recognised as
+# this script's own.
+readonly SCRATCH_PREFIX="boss-sign."
+readonly IMPORT_KEYCHAIN_NAME="boss-signing.keychain-db"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_DIR
@@ -81,6 +98,8 @@ IDENTITY_NAME=""
 TEAM=""
 KEYCHAIN=""
 KEYCHAIN_ARGS=()
+IMPORTED_KEYCHAIN=""
+SEARCH_LIST_EDITED=false
 NOTARY_MODE=""
 NOTARY_ARGS=()
 APP_EXECUTABLE=""
@@ -102,7 +121,8 @@ die_identity() {
     "ERROR: [sign-boss-app] Boss is signed with a Developer ID Application certificate so macOS" \
     "ERROR: [sign-boss-app] privacy grants (Developer Tools and others) survive updates. There is no" \
     "ERROR: [sign-boss-app] ad-hoc or unsigned fallback, so nothing was signed and this run stops here." \
-    "ERROR: [sign-boss-app] Install the certificate where this user can use it, then set" \
+    "ERROR: [sign-boss-app] Provide the identity as BOSS_DEVELOPER_ID_P12_BASE64 with BOSS_DEVELOPER_ID_P12_PASSWORD" \
+    "ERROR: [sign-boss-app] (or, for a hand run, install it where this user can use it), and set" \
     "ERROR: [sign-boss-app] BOSS_DEVELOPER_ID_APPLICATION and BOSS_DEVELOPER_TEAM_ID. See ${SIGNING_DOC}." >&2
   exit 1
 }
@@ -119,18 +139,26 @@ usage() {
 }
 
 cleanup() {
+  # The imported identity goes first, so it is gone even if removing the
+  # scratch tree fails.
+  remove_imported_keychain
   if [[ -n "${WORK}" && -d "${WORK}" ]]; then
     rm -rf -- "${WORK}"
   fi
 }
 trap cleanup EXIT
+# bash skips the EXIT handler when a signal kills it, and a cancelled Buildkite
+# job is a SIGTERM. Turn the signals into an exit so the handler still runs.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # A private scratch directory, removed on exit. Holds the trial-signature
-# file, the notary key file and the staging tree; nothing in it outlives the
-# process.
+# file, the notary key file, an imported identity's keychain and the staging
+# tree; nothing in it outlives the process.
 make_work() {
   if [[ -z "${WORK}" ]]; then
-    WORK="$(mktemp -d "${TMPDIR:-/tmp}/boss-sign.XXXXXX")"
+    WORK="$(mktemp -d "${TMPDIR:-/tmp}/${SCRATCH_PREFIX}XXXXXX")"
     chmod 700 "${WORK}"
   fi
 }
@@ -209,6 +237,16 @@ load_identity_settings() {
   if [[ -n "${BOSS_CODESIGN_KEYCHAIN_PASSWORD:-}" && -z "${KEYCHAIN}" ]]; then
     die "BOSS_CODESIGN_KEYCHAIN_PASSWORD is set but BOSS_CODESIGN_KEYCHAIN is not; name the keychain it unlocks."
   fi
+  local p12="${BOSS_DEVELOPER_ID_P12_BASE64:-}" p12_password="${BOSS_DEVELOPER_ID_P12_PASSWORD:-}"
+  if [[ -n "${p12}" && -z "${p12_password}" ]]; then
+    die_identity "BOSS_DEVELOPER_ID_P12_BASE64 is set but BOSS_DEVELOPER_ID_P12_PASSWORD is not. The .p12 must be password-protected and both are needed to import it."
+  fi
+  if [[ -z "${p12}" && -n "${p12_password}" ]]; then
+    die_identity "BOSS_DEVELOPER_ID_P12_PASSWORD is set but BOSS_DEVELOPER_ID_P12_BASE64 is not, so there is no identity to import."
+  fi
+  if [[ -n "${p12}" && -n "${KEYCHAIN}" ]]; then
+    die "BOSS_DEVELOPER_ID_P12_BASE64 and BOSS_CODESIGN_KEYCHAIN are both set. Set one: the .p12 to import the identity for this run, or the keychain that already holds it."
+  fi
   KEYCHAIN_ARGS=()
   if [[ -n "${KEYCHAIN}" ]]; then
     if [[ ! -f "${KEYCHAIN}" ]]; then
@@ -228,6 +266,172 @@ unlock_keychain_if_configured() {
   fi
 }
 
+# ── an identity imported for this run ────────────────────────────────────────
+#
+# The release pipeline runs on a pool of Macs, so it cannot rely on a
+# certificate installed on one of them. It hands the identity over as a
+# password-protected .p12 (BOSS_DEVELOPER_ID_P12_BASE64 and
+# BOSS_DEVELOPER_ID_P12_PASSWORD); the functions below import it into a keychain
+# that lives in the scratch directory and is deleted when this script exits,
+# however it exits.
+
+# Print the user keychain search list, one path per line.
+read_search_list() {
+  local listing line
+  listing="$(security list-keychains -d user 2>/dev/null)" || return 1
+  while IFS= read -r line; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    line="${line#\"}"
+    line="${line%\"}"
+    if [[ -n "${line}" ]]; then
+      printf '%s\n' "${line}"
+    fi
+  done < <(printf '%s\n' "${listing}")
+}
+
+# write_search_list <keychain to put first, or "">: rewrite the user search
+# list from what it holds now, leaving out this run's keychain and any
+# keychain of an earlier run of this script whose file is gone (a run that was
+# killed outright cannot clean up after itself). Entries are compared by their
+# last two path components because macOS reports /var as /private/var.
+write_search_list() {
+  local first="$1" listing entry
+  listing="$(read_search_list)" || return 1
+  local kept=()
+  while IFS= read -r entry; do
+    [[ -n "${entry}" ]] || continue
+    if [[ "${entry}" == */"${WORK##*/}/${IMPORT_KEYCHAIN_NAME}" ]]; then
+      continue
+    fi
+    if [[ "${entry}" == */"${SCRATCH_PREFIX}"*/"${IMPORT_KEYCHAIN_NAME}" && ! -e "${entry}" ]]; then
+      continue
+    fi
+    kept+=("${entry}")
+  done < <(printf '%s\n' "${listing}")
+  # A list that reads back with no keychain of the user's own is never
+  # rewritten: something is wrong with the listing, and writing it out would
+  # drop the login keychain from the search list.
+  if [[ "${#kept[@]}" -eq 0 ]]; then
+    return 1
+  fi
+  if [[ -n "${first}" ]]; then
+    security list-keychains -d user -s "${first}" "${kept[@]}" >/dev/null 2>&1
+  else
+    security list-keychains -d user -s "${kept[@]}" >/dev/null 2>&1
+  fi
+}
+
+# Undo import_identity. Runs from the EXIT handler, so it must not fail the
+# script and must cope with an import that stopped half way.
+remove_imported_keychain() {
+  if [[ -z "${IMPORTED_KEYCHAIN}" ]]; then
+    return 0
+  fi
+  if "${SEARCH_LIST_EDITED}"; then
+    write_search_list "" ||
+      printf '%s\n' "WARNING: [sign-boss-app] could not take the temporary signing keychain off the keychain search list; check 'security list-keychains -d user' on this Mac." >&2
+    SEARCH_LIST_EDITED=false
+  fi
+  if [[ -e "${IMPORTED_KEYCHAIN}" ]]; then
+    security delete-keychain "${IMPORTED_KEYCHAIN}" >/dev/null 2>&1 || true
+    rm -f -- "${IMPORTED_KEYCHAIN}"
+  fi
+  rm -f -- "${WORK}/identity.p12"
+  IMPORTED_KEYCHAIN=""
+}
+
+# Import the .p12 into a throwaway keychain and point KEYCHAIN at it. The
+# .p12, its password and the keychain password are never echoed: the output of
+# every command that is given one is discarded or checked before it is shown.
+import_identity() {
+  if [[ -z "${BOSS_DEVELOPER_ID_P12_BASE64:-}" ]]; then
+    return 0
+  fi
+  if [[ -n "${IMPORTED_KEYCHAIN}" ]]; then
+    KEYCHAIN="${IMPORTED_KEYCHAIN}"
+    KEYCHAIN_ARGS=(--keychain "${KEYCHAIN}")
+    return 0
+  fi
+  require_tools base64 od tr
+  make_work
+
+  # A secret store may hold the base64 text wrapped, or with literal "\n".
+  local material="${BOSS_DEVELOPER_ID_P12_BASE64}"
+  material="${material//\\n/}"
+  material="${material//[[:space:]]/}"
+  local base64_re='^[A-Za-z0-9+/]+={0,2}$'
+  if [[ ! "${material}" =~ ${base64_re} ]]; then
+    die_identity "BOSS_DEVELOPER_ID_P12_BASE64 is not base64 text. It must be the base64 encoding of the exported .p12 file."
+  fi
+
+  local keychain="${WORK}/${IMPORT_KEYCHAIN_NAME}"
+  local p12_file="${WORK}/identity.p12"
+  local keychain_password
+  keychain_password="$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')"
+  if [[ "${#keychain_password}" -ne 48 ]]; then
+    die "could not generate a random password for the temporary signing keychain."
+  fi
+
+  # Set before anything is created, so the EXIT handler removes whatever the
+  # steps below get as far as creating.
+  IMPORTED_KEYCHAIN="${keychain}"
+
+  local decoded=true
+  (
+    umask 077
+    printf '%s' "${material}" | base64 --decode >"${p12_file}" 2>/dev/null
+  ) || decoded=false
+  if ! "${decoded}" || [[ ! -s "${p12_file}" ]]; then
+    die_identity "BOSS_DEVELOPER_ID_P12_BASE64 could not be decoded as base64."
+  fi
+
+  if ! security create-keychain -p "${keychain_password}" "${keychain}" >/dev/null 2>&1; then
+    die_identity "could not create a temporary keychain to import the identity into."
+  fi
+  # No -l, -u or -t: the keychain does not lock on sleep or after a timeout, so
+  # a long notarization wait cannot lock the key away from codesign.
+  if ! security set-keychain-settings "${keychain}" >/dev/null 2>&1 ||
+    ! security unlock-keychain -p "${keychain_password}" "${keychain}" >/dev/null 2>&1; then
+    die_identity "could not unlock the temporary keychain the identity is imported into."
+  fi
+
+  # -T limits the private key to codesign; nothing else on this Mac may use
+  # it without a prompt, and nobody is there to answer one.
+  local import_err="${WORK}/import.err" import_rc=0
+  security import "${p12_file}" -k "${keychain}" -f pkcs12 \
+    -P "${BOSS_DEVELOPER_ID_P12_PASSWORD}" -T /usr/bin/codesign \
+    >/dev/null 2>"${import_err}" || import_rc=$?
+  rm -f -- "${p12_file}"
+  if [[ "${import_rc}" -ne 0 ]]; then
+    local reason
+    reason="$(cat "${import_err}")"
+    if [[ "${reason}" != *"${BOSS_DEVELOPER_ID_P12_PASSWORD}"* && "${reason}" != *"${keychain_password}"* ]]; then
+      printf '%s\n' "${reason}" >&2
+    fi
+    die_identity "the .p12 in BOSS_DEVELOPER_ID_P12_BASE64 could not be imported (security import exit ${import_rc}). The file is not a .p12 that macOS can read, or BOSS_DEVELOPER_ID_P12_PASSWORD is not its password."
+  fi
+
+  # Without this, the first signature stops on a dialog asking whether
+  # codesign may use the key.
+  if ! security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
+    -k "${keychain_password}" "${keychain}" >/dev/null 2>&1; then
+    die_identity "the identity was imported, but codesign could not be authorized to use its private key (security set-key-partition-list failed). Does the .p12 hold the private key as well as the certificate?"
+  fi
+
+  # codesign finds an identity only in a keychain on the search list, even
+  # when it is told which keychain to use. The entry is taken off again on
+  # exit.
+  SEARCH_LIST_EDITED=true
+  if ! write_search_list "${keychain}"; then
+    die_identity "could not add the temporary keychain to this user's keychain search list ('security list-keychains -d user' failed or listed nothing)."
+  fi
+
+  KEYCHAIN="${keychain}"
+  KEYCHAIN_ARGS=(--keychain "${KEYCHAIN}")
+  log "imported the signing identity into a temporary keychain for this run"
+}
+
 # Resolve BOSS_DEVELOPER_ID_APPLICATION to exactly one valid identity and set
 # IDENTITY_HASH / IDENTITY_NAME. Everything is signed by hash afterwards, so
 # two certificates with the same name can never be confused.
@@ -235,6 +439,7 @@ resolve_identity() {
   require_tools codesign security
   load_identity_settings
   unlock_keychain_if_configured
+  import_identity
 
   local listing rc=0
   listing="$(security find-identity -v -p codesigning ${KEYCHAIN:+"${KEYCHAIN}"} 2>&1)" || rc=$?
@@ -273,8 +478,13 @@ resolve_identity() {
   done < <(printf '%s\n' "${listing}")
 
   local where="the keychain search list"
-  if [[ -n "${KEYCHAIN}" ]]; then
+  if [[ -n "${IMPORTED_KEYCHAIN}" ]]; then
+    where="the .p12 imported from BOSS_DEVELOPER_ID_P12_BASE64"
+  elif [[ -n "${KEYCHAIN}" ]]; then
     where="${KEYCHAIN}"
+  fi
+  if [[ "${matches}" -eq 0 && -n "${IMPORTED_KEYCHAIN}" ]]; then
+    die_identity "BOSS_DEVELOPER_ID_APPLICATION is '${IDENTITY}', but no valid code-signing identity in ${where} matches it (it holds ${visible} valid identities). If the name is right, the certificate has expired or been revoked, or this Mac cannot build its chain to Apple's Developer ID intermediate certificate."
   fi
   if [[ "${matches}" -eq 0 ]]; then
     die_identity "BOSS_DEVELOPER_ID_APPLICATION is '${IDENTITY}', but no valid code-signing identity in ${where} matches it (${visible} valid identities are visible to this user)."

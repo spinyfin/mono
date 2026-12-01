@@ -9,7 +9,13 @@
 #   - the signing identity is checked before `release prepare`, so a host that
 #     cannot sign creates no tag and no draft release;
 #   - what is uploaded is the zip the signer wrote, never the zip bazel built;
-#   - any failure of the signer stops the step before upload and publish.
+#   - any failure of the signer stops the step before upload and publish;
+#   - the identity comes from the Buildkite secrets as a .p12 and its password,
+#     so the step behaves the same on every Mac in the pool: without them it
+#     stops before `release prepare`, and a setting that names something
+#     installed on one Mac is refused rather than used;
+#   - boss-signing-preflight.sh, the on-demand pool check, runs the same
+#     identity check and never tags, builds or publishes.
 #
 # tools/boss/installer:sign_boss_app_test covers the signer itself.
 #
@@ -32,9 +38,13 @@ fail() {
 tmpdir="$(mktemp -d "${TEST_TMPDIR:-/tmp}/boss-release-signing.XXXXXX")"
 trap 'rm -rf "$tmpdir"' EXIT
 
-readonly SETTING_NAMES="BOSS_DEVELOPER_ID_APPLICATION BOSS_DEVELOPER_TEAM_ID BOSS_CODESIGN_KEYCHAIN BOSS_CODESIGN_KEYCHAIN_PASSWORD AC_KEYCHAIN_PROFILE APP_STORE_CONNECT_KEY_ID APP_STORE_CONNECT_ISSUER_ID APP_STORE_CONNECT_PRIVATE_KEY"
+readonly SETTING_NAMES="BOSS_DEVELOPER_ID_APPLICATION BOSS_DEVELOPER_TEAM_ID BOSS_DEVELOPER_ID_P12_BASE64 BOSS_DEVELOPER_ID_P12_PASSWORD BOSS_CODESIGN_KEYCHAIN BOSS_CODESIGN_KEYCHAIN_PASSWORD AC_KEYCHAIN_PROFILE APP_STORE_CONNECT_KEY_ID APP_STORE_CONNECT_ISSUER_ID APP_STORE_CONNECT_PRIVATE_KEY"
 readonly STORE_SECRET="not-a-real-notary-key"
 readonly ENV_SECRET="not-a-real-keychain-password"
+# Stand-ins for the exported identity and its password. The signer is a
+# stand-in too, so the .p12 only has to be recognisable, not importable.
+readonly P12_SECRET="bm90LWEtcmVhbC1wMTI="
+readonly P12_PASSWORD_SECRET="not-a-real-p12-password"
 
 # ---------------------------------------------------------------------------
 # The step invokes the signer by a path relative to the checkout. That path
@@ -222,6 +232,8 @@ mkdir -p "$steps_dir"
 cp "$step_sh" "$steps_dir/"
 cp "${workspace}/.buildkite/steps/fetch-boss-tags.sh" "$steps_dir/"
 cp "${workspace}/.buildkite/steps/boss-head-release-tag.sh" "$steps_dir/"
+cp "${workspace}/.buildkite/steps/boss-signing-env.sh" "$steps_dir/"
+cp "${workspace}/.buildkite/steps/boss-signing-preflight.sh" "$steps_dir/"
 # ci-env.sh installs the tools the step uses from the checkout and provides
 # the step-level exit handler the step registers its scratch cleanup with.
 printf '%s\n' \
@@ -248,7 +260,8 @@ export BOSS_SHAKE_APP_ID=test
 export BOSS_SHAKE_INSTALLATION_ID=test
 export BOSS_SHAKE_PRIVATE_KEY_PEM=test
 
-# begin <name>: a fresh case with every knob and signing setting cleared.
+# begin <name>: a fresh case with every knob and signing setting cleared, and
+# the identity where the pipeline keeps it: in the Buildkite secrets store.
 begin() {
   case_name="$1"
   unset STUB_PREFLIGHT_RC STUB_RELEASE_ZIP_RC STUB_SIGNER_WRITES_NO_ZIP \
@@ -259,17 +272,21 @@ begin() {
   done
   rm -rf "$STUB_SECRET_STORE" "$step_tmp"
   mkdir -p "$STUB_SECRET_STORE" "$step_tmp"
+  printf '%s' "$P12_SECRET" > "${STUB_SECRET_STORE}/BOSS_DEVELOPER_ID_P12_BASE64"
+  printf '%s' "$P12_PASSWORD_SECRET" > "${STUB_SECRET_STORE}/BOSS_DEVELOPER_ID_P12_PASSWORD"
   : > "$TRACE_FILE"
   : > "$OUTPUT_FILE"
 }
 
-# run_step: runs the real boss-release.sh in the fixture checkout.
+# run_step [script]: runs the real boss-release.sh (or another step script) in
+# the fixture checkout.
 run_step() {
+  local script="${1:-boss-release.sh}"
   step_rc=0
   (
     cd "$repo"
     export TMPDIR="$step_tmp"
-    BUILDKITE_SOURCE=ui bash "${steps_dir}/boss-release.sh"
+    BUILDKITE_SOURCE=ui bash "${steps_dir}/${script}"
   ) >"$OUTPUT_FILE" 2>&1 || step_rc=$?
   # Whatever happened, the step leaves nothing behind in its temp directory:
   # the signed zip and the trees it unpacked to check are scratch.
@@ -277,7 +294,7 @@ run_step() {
     fail "the step left files in its temp directory: $(find "$step_tmp" -mindepth 1 | head -5)"
   fi
   # No setting value is echoed by the step itself.
-  if grep -qF -e "$STORE_SECRET" -e "$ENV_SECRET" "$OUTPUT_FILE"; then
+  if grep -qF -e "$STORE_SECRET" -e "$ENV_SECRET" -e "$P12_SECRET" -e "$P12_PASSWORD_SECRET" "$OUTPUT_FILE"; then
     fail "the step printed a secret value"
   fi
 }
@@ -438,8 +455,8 @@ fi
 
 begin "settings reach the signer"
 export BOSS_DEVELOPER_ID_APPLICATION="Developer ID Application: Example Org (ABCDE12345)"
-export BOSS_CODESIGN_KEYCHAIN_PASSWORD="$ENV_SECRET"
-export BOSS_CODESIGN_KEYCHAIN=""
+export APP_STORE_CONNECT_KEY_ID="$ENV_SECRET"
+export APP_STORE_CONNECT_ISSUER_ID=""
 printf '%s' "ABCDE12345" > "${STUB_SECRET_STORE}/BOSS_DEVELOPER_TEAM_ID"
 printf '%s' "$STORE_SECRET" > "${STUB_SECRET_STORE}/APP_STORE_CONNECT_PRIVATE_KEY"
 run_step
@@ -448,16 +465,139 @@ if [[ "$step_rc" -ne 0 ]]; then
 fi
 for subcommand in preflight release-zip; do
   expect_trace "sign-env ${subcommand} BOSS_DEVELOPER_ID_APPLICATION=Developer ID Application: Example Org (ABCDE12345)"
-  expect_trace "sign-env ${subcommand} BOSS_CODESIGN_KEYCHAIN_PASSWORD=${ENV_SECRET}"
+  expect_trace "sign-env ${subcommand} APP_STORE_CONNECT_KEY_ID=${ENV_SECRET}"
   expect_trace "sign-env ${subcommand} BOSS_DEVELOPER_TEAM_ID=ABCDE12345"
   expect_trace "sign-env ${subcommand} APP_STORE_CONNECT_PRIVATE_KEY=${STORE_SECRET}"
-  refute_trace "sign-env ${subcommand} BOSS_CODESIGN_KEYCHAIN="
-  refute_trace "sign-env ${subcommand} AC_KEYCHAIN_PROFILE="
-  refute_trace "sign-env ${subcommand} APP_STORE_CONNECT_KEY_ID="
+  # The identity itself: both halves, from the secrets store, to both calls.
+  expect_trace "sign-env ${subcommand} BOSS_DEVELOPER_ID_P12_BASE64=${P12_SECRET}"
+  expect_trace "sign-env ${subcommand} BOSS_DEVELOPER_ID_P12_PASSWORD=${P12_PASSWORD_SECRET}"
   refute_trace "sign-env ${subcommand} APP_STORE_CONNECT_ISSUER_ID="
+  # Nothing that would point the signer at this particular Mac.
+  refute_trace "sign-env ${subcommand} BOSS_CODESIGN_KEYCHAIN="
+  refute_trace "sign-env ${subcommand} BOSS_CODESIGN_KEYCHAIN_PASSWORD="
+  refute_trace "sign-env ${subcommand} AC_KEYCHAIN_PROFILE="
 done
 # Signing secrets must not reach bazel or bin/release.
 refute_trace "leak "
+
+# ---------------------------------------------------------------------------
+# 6. The identity is not in the secrets: the step stops before the signer is
+#    even asked, so a Mac that happens to have a certificate installed cannot
+#    make the release pass there and fail on the next Mac.
+# ---------------------------------------------------------------------------
+
+# expect_stopped_before_signing <text the output must contain>...
+expect_stopped_before_signing() {
+  local text
+  expect_failed
+  refute_trace "sign "
+  refute_trace "release prepare"
+  refute_trace "bazel"
+  expect_nothing_published
+  for text in "$@"; do
+    if ! grep -qF -- "$text" "$OUTPUT_FILE"; then
+      fail "the build log should say '${text}': $(cat "$OUTPUT_FILE")"
+    fi
+  done
+}
+
+begin "identity secrets missing"
+rm -f "${STUB_SECRET_STORE}/BOSS_DEVELOPER_ID_P12_BASE64" "${STUB_SECRET_STORE}/BOSS_DEVELOPER_ID_P12_PASSWORD"
+run_step
+expect_stopped_before_signing \
+  "missing Buildkite secrets: BOSS_DEVELOPER_ID_P12_BASE64 BOSS_DEVELOPER_ID_P12_PASSWORD" \
+  "tools/boss/docs/boss-app-signing.md" \
+  "There is no ad-hoc or unsigned fallback." \
+  "Nothing was signed, tagged or published."
+
+begin "identity present, its password missing"
+rm -f "${STUB_SECRET_STORE}/BOSS_DEVELOPER_ID_P12_PASSWORD"
+run_step
+expect_stopped_before_signing "missing Buildkite secrets: BOSS_DEVELOPER_ID_P12_PASSWORD"
+
+begin "password present, identity missing"
+rm -f "${STUB_SECRET_STORE}/BOSS_DEVELOPER_ID_P12_BASE64"
+run_step
+expect_stopped_before_signing "missing Buildkite secrets: BOSS_DEVELOPER_ID_P12_BASE64"
+
+# ---------------------------------------------------------------------------
+# 7. A setting that names something installed on one Mac is refused, whether
+#    it arrives in the environment or from the secrets store, and its value is
+#    not printed.
+# ---------------------------------------------------------------------------
+
+begin "a keychain on one Mac is refused"
+export BOSS_CODESIGN_KEYCHAIN="/Users/agent/Library/Keychains/release.keychain-db"
+export BOSS_CODESIGN_KEYCHAIN_PASSWORD="$ENV_SECRET"
+run_step
+expect_stopped_before_signing \
+  "each names something installed on a single Mac: BOSS_CODESIGN_KEYCHAIN BOSS_CODESIGN_KEYCHAIN_PASSWORD" \
+  "Nothing was signed, tagged or published."
+if grep -qF "release.keychain-db" "$OUTPUT_FILE"; then
+  fail "the refused setting's value was printed"
+fi
+
+begin "a notarytool keychain profile on one Mac is refused"
+printf '%s' "boss-notary" > "${STUB_SECRET_STORE}/AC_KEYCHAIN_PROFILE"
+run_step
+expect_stopped_before_signing "each names something installed on a single Mac: AC_KEYCHAIN_PROFILE"
+
+# ---------------------------------------------------------------------------
+# 8. A .p12 the signer cannot import (wrong password, not a .p12): the signer
+#    says so in its identity check and the step stops before `prepare`.
+#    sign_boss_app_test pins that the real signer fails that check.
+# ---------------------------------------------------------------------------
+
+begin "identity cannot be imported"
+export STUB_PREFLIGHT_RC=1
+run_step
+expect_failed
+expect_trace "sign-env preflight BOSS_DEVELOPER_ID_P12_BASE64=${P12_SECRET}"
+refute_trace "release prepare"
+refute_trace "bazel"
+refute_trace "sign release-zip"
+expect_nothing_published
+
+# ---------------------------------------------------------------------------
+# 9. boss-signing-preflight.sh, the on-demand pool check: the same identity
+#    check with the same settings, and nothing else.
+# ---------------------------------------------------------------------------
+
+mkdir -p "${repo}/tools/boss/installer"
+cp "${tmpdir}/fake-sign" "${repo}/tools/boss/installer/sign-boss-app.sh"
+
+begin "pool check"
+printf '%s' "ABCDE12345" > "${STUB_SECRET_STORE}/BOSS_DEVELOPER_TEAM_ID"
+run_step boss-signing-preflight.sh
+if [[ "$step_rc" -ne 0 ]]; then
+  fail "the pool check should succeed, exited ${step_rc}: $(cat "$OUTPUT_FILE")"
+fi
+expect_trace "sign preflight --notary"
+expect_trace "sign-env preflight BOSS_DEVELOPER_ID_P12_BASE64=${P12_SECRET}"
+expect_trace "sign-env preflight BOSS_DEVELOPER_ID_P12_PASSWORD=${P12_PASSWORD_SECRET}"
+expect_trace "sign-env preflight BOSS_DEVELOPER_TEAM_ID=ABCDE12345"
+if [[ "$(grep -c '^sign ' "$TRACE_FILE")" -ne 1 ]]; then
+  fail "the pool check should call the signer exactly once: $(tr '\n' '|' < "$TRACE_FILE")"
+fi
+refute_trace "ci-env"
+refute_trace "release "
+refute_trace "bazel"
+if ! grep -qF "can sign and notarize a Boss release from the Buildkite secrets alone" "$OUTPUT_FILE"; then
+  fail "the pool check should say it passed: $(cat "$OUTPUT_FILE")"
+fi
+
+begin "pool check: identity secrets missing"
+rm -f "${STUB_SECRET_STORE}/BOSS_DEVELOPER_ID_P12_BASE64"
+run_step boss-signing-preflight.sh
+expect_stopped_before_signing "missing Buildkite secrets: BOSS_DEVELOPER_ID_P12_BASE64"
+
+begin "pool check: the signer's verdict is the step's verdict"
+export STUB_PREFLIGHT_RC=1
+run_step boss-signing-preflight.sh
+expect_failed
+if grep -qF "can sign and notarize" "$OUTPUT_FILE"; then
+  fail "the pool check reported success although the signer failed"
+fi
 
 if ((failures > 0)); then
   echo "${failures} failure(s)" >&2

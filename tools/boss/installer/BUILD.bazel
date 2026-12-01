@@ -81,13 +81,15 @@ exports_files(
 
 # Drives sign-boss-app.sh against stand-ins for codesign, security, notarytool,
 # stapler, spctl and ditto: a missing or unusable identity fails loudly with
-# nothing signed, every Mach-O is signed inside-out with the one identity, a
+# nothing signed, an identity given as a .p12 is imported for the run and
+# leaves no keychain, search-list entry or file behind however the run ends,
+# every Mach-O is signed inside-out with the one identity, a
 # signature that is not the stable Developer ID form is rejected, and a zip
 # only appears once it is notarized, stapled and accepted.
 sh_test(
     name = "sign_boss_app_test",
-    # About seventy runs of the signer, each starting dozens of short-lived
-    # stand-in tool processes inside the test sandbox: 30-45 s observed, too
+    # About ninety runs of the signer, each starting dozens of short-lived
+    # stand-in tool processes inside the test sandbox: 45-55 s observed, too
     # close to the 60 s limit of a small test.
     size = "medium",
     srcs = ["sign_boss_app_test.sh"],
