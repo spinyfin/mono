@@ -27,6 +27,15 @@ if __name__ == "__main__":
     for age, expected in ((10, 0), (60, 0), (61, 1)):
         preview(stall, {"nativelink_volume_seconds_since_response": f"vector({age})"},
                 expected, f"response age {age}s")
+    persistent = rules["nl-mac-volume-persistent-error"]
+    for name, age, error, expected in (
+        ("quick failure, recent success", 100, 1, 0),
+        ("quick failure for over 15 minutes", 901, 1, 1),
+        ("old success age but no error", 901, 0, 0),
+    ):
+        preview(persistent, {"nativelink_volume_seconds_since_success": f"vector({age})",
+                             "nativelink_volume_probe_error": f"vector({error})"},
+                expected, name)
     monitor = rules["nl-mac-volume-monitor-missing"]
     for name, up, timestamp, expected in (
         ("healthy", "vector(1)", "vector(time())", 0),

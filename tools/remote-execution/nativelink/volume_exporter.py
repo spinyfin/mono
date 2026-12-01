@@ -77,11 +77,16 @@ class Monitor:
             self.wake.set()
             fresh = self.condition.wait_for(lambda: self.generation >= target, timeout=5)
             rows = list(self.rows)
-            # Only a timeout (or a probe loop that stopped answering) is a
-            # stall; a quick failure such as a missing cache directory is not.
-            stalled = not fresh or not rows or any(r["kind"] == "timeout" for r in rows)
+            # Only a timed-out probe is a stall; a quick failure such as a
+            # missing cache directory is not. A snapshot that is not fresh, is
+            # empty, or contains a probe that could not be launched means the
+            # volumes were not actually checked: "unavailable", not "stalled".
+            stalled = any(r["kind"] == "timeout" for r in rows)
+            unavailable = (not fresh or not rows
+                           or any(r["kind"] == "unavailable" for r in rows))
             return dict(host=self.host, ok=fresh and bool(rows) and all(r["up"] for r in rows),
-                        stalled=stalled, paths=rows, tcc_log=self.tcc_log, fresh=fresh)
+                        stalled=stalled, unavailable=unavailable, paths=rows,
+                        tcc_log=self.tcc_log, fresh=fresh)
 
     def metrics(self):
         with self.condition:

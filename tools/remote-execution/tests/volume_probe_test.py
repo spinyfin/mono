@@ -20,6 +20,9 @@ from volume_exporter import Monitor, is_loopback, start
 from volume_probe import metric_labels
 from volume_agent_hook import check
 
+sys.path.insert(0, str(ROOT / "grafana"))
+import alert_preview
+
 spec = importlib.util.spec_from_file_location("installer", ROOT / "nativelink/install-volume-probe.py")
 installer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
@@ -124,12 +127,15 @@ class VolumeTests(unittest.TestCase):
         self.assertIn("nativelink_volume_seconds_since_response", alerts)
         self.assertIn("nativelink_volume_last_check_timestamp_seconds", alerts)
         self.assertIn('up{job="nativelink-volume"}', alerts)
-        self.assertEqual(alerts.count("noDataState: Alerting"), 2)
-        self.assertEqual(alerts.count("execErrState: Alerting"), 2)
+        self.assertIn("nativelink_volume_probe_error", alerts)
+        self.assertEqual(alerts.count("noDataState: Alerting"), 3)
+        self.assertEqual(alerts.count("execErrState: Alerting"), 3)
         dashboard = json.loads((ROOT / "grafana/dashboards/nativelink-workers.json").read_text())
         panel = next(p for p in dashboard["panels"] if p["id"] == 60)
         self.assertEqual(panel["repeat"], "volume_host")
         self.assertIn("nativelink_volume_seconds_since_response", panel["targets"][0]["expr"])
+        errors = next(p for p in dashboard["panels"] if p["id"] == 61)
+        self.assertIn("nativelink_volume_probe_error", errors["targets"][0]["expr"])
 
     def test_stall_captures_tcc_on_internal_path(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -207,6 +213,78 @@ class VolumeTests(unittest.TestCase):
             self.assertFalse(result["ok"])
             self.assertFalse(result["stalled"])
             self.assertIn('nativelink_volume_probe_error{host=', monitor.metrics())
+
+    def test_launch_failure_is_unavailable_and_fails_job_without_disabling(self):
+        with tempfile.TemporaryDirectory() as temp:
+            monitor = Monitor(dict(paths=["/volume"], log_dir=temp))
+            with mock.patch("volume_probe.subprocess.Popen", side_effect=OSError("EMFILE")):
+                sweep(monitor.probes)
+            self.assertEqual(monitor.probes[0].kind, "unavailable")
+            monitor.rows = [p.status() for p in monitor.probes]
+            monitor.generation = 1
+            monitor.condition.wait_for = lambda *_a, **_k: True
+            result = monitor.check()
+            self.assertFalse(result["stalled"])
+            self.assertTrue(result["unavailable"])
+            response = mock.MagicMock()
+            response.__enter__.return_value.read.return_value = json.dumps(result).encode()
+            with mock.patch("volume_agent_hook.urllib.request.urlopen", return_value=response), \
+                    mock.patch("volume_agent_hook.sweep") as run:
+                self.assertEqual(check(dict(port=19111, paths=["/volume"],
+                                           agent_labels=["a"], agent_binary="x")), 1)
+                run.assert_not_called()
+
+    def test_monitor_that_never_ran_fails_job_without_disabling_agents(self):
+        with tempfile.TemporaryDirectory() as temp:
+            monitor = Monitor(dict(paths=["/volume"], log_dir=temp))
+            monitor.condition.wait_for = lambda *_a, **_k: False  # no fresh sweep
+            result = monitor.check()
+            self.assertFalse(result["stalled"])
+            self.assertTrue(result["unavailable"])
+            self.assertFalse(result["fresh"])
+            response = mock.MagicMock()
+            response.__enter__.return_value.read.return_value = json.dumps(result).encode()
+            with mock.patch("volume_agent_hook.urllib.request.urlopen", return_value=response), \
+                    mock.patch("volume_agent_hook.sweep") as run:
+                self.assertEqual(check(dict(port=19111, paths=["/volume"],
+                                           agent_labels=["a"], agent_binary="x")), 1)
+                run.assert_not_called()
+
+    def test_unconfirmed_stall_logs_distinct_message_and_keeps_agents(self):
+        with mock.patch("volume_agent_hook.urllib.request.urlopen", side_effect=[
+                self.stalled_response(), OSError("second check refused")]), \
+                mock.patch("volume_agent_hook.sweep") as run, \
+                mock.patch("sys.stderr") as err:
+            self.assertEqual(check(dict(port=19111, paths=["/fake-volume"],
+                                       agent_labels=["a"], agent_binary="x")), 1)
+            run.assert_not_called()
+            written = "".join(c.args[0] for c in err.write.call_args_list if c.args)
+            self.assertIn("VOLUME STALL UNCONFIRMED", written)
+            self.assertNotIn("recovered", written)
+
+    def test_alert_preview_evaluate_reads_condition_and_checks_outputs(self):
+        rule = dict(condition="C", data=[dict(model=dict(expr="original"))])
+
+        def reply(frames, status=200):
+            body = dict(results=dict(C=dict(status=status, frames=frames)))
+            response = mock.MagicMock()
+            response.read.return_value = json.dumps(body).encode()
+            response.__enter__.return_value = response
+            return response
+
+        frames = [dict(data=dict(values=[[1], [1]]))]
+        with mock.patch("alert_preview.urllib.request.urlopen",
+                        return_value=reply(frames)) as opened:
+            alert_preview.evaluate("http://grafana", rule, "vector(5)", 1)
+        request = opened.call_args.args[0]
+        self.assertEqual(request.full_url, "http://grafana/api/v1/eval")
+        sent = json.loads(request.data)
+        self.assertEqual(sent["condition"], "C")
+        self.assertEqual(sent["data"][0]["model"]["expr"], "vector(5)")
+        self.assertEqual(rule["data"][0]["model"]["expr"], "original")
+        with mock.patch("alert_preview.urllib.request.urlopen", return_value=reply(frames)):
+            with self.assertRaises(AssertionError):
+                alert_preview.evaluate("http://grafana", rule, "vector(5)", 0)
 
     def test_label_values_use_exposition_escapes(self):
         self.assertEqual(metric_labels(path='/Vol/ü"x\\y\tz\n'),

@@ -18,8 +18,10 @@ class Probe:
         self.created = time.time()
         self.up = False
         # "ok" (exit 0), "error" (the stat answered with a failure, such as a
-        # missing directory) or "timeout" (no answer in time, or a child that
-        # is still blocked). Only a timeout means the volume itself is stalled.
+        # missing directory), "timeout" (no answer in time, or a child that
+        # is still blocked) or "unavailable" (the probe could not be launched,
+        # so nothing was checked). Only a timeout means the volume itself is
+        # stalled; "unavailable" means the volume was not checked at all.
         self.kind = "none"
         self.last_response = 0
         self.duration = 0
@@ -43,7 +45,7 @@ class Probe:
             )
         except OSError:
             self.up = False
-            self.kind = "error"
+            self.kind = "unavailable"
             self.pending = False
 
     def poll(self):
