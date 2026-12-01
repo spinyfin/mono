@@ -50,7 +50,8 @@ FILES = {
         'test --run_under=//tools/test-sandbox:hermetic_test_wrapper  # see //not/a:target',
         'import %workspace%/.ci.bazelrc',
     ]),
-    '.ci.bazelrc': 'build:ci --color=yes\n',
+    '.ci.bazelrc': 'build:ci --color=yes\ntry-import %workspace%/tools/ci/remote.rc\n',
+    'tools/ci/remote.rc': 'build --remote_timeout=60\n',
     'BUILD.bazel': '',
     'CHECKS.yaml': '',
     'Cargo.lock': '',
@@ -268,6 +269,7 @@ class DecisionTest(unittest.TestCase):
             ('.bazelrc', 'Bazel rc file'),
             ('.ci.bazelrc', 'Bazel rc file'),
             ('.ci.darwin.startup.bazelrc', 'Bazel rc file'),
+            ('.bazelrc.user', 'Bazel rc file'),
             ('.bazelversion', 'Bazel workspace configuration'),
             ('.bazelignore', 'Bazel workspace configuration'),
             ('.buildkite/pipeline.yml', 'CI configuration'),
@@ -329,6 +331,15 @@ class DecisionTest(unittest.TestCase):
         self.assertEqual(decision.rc_targets(workspace),
                          {'//tools/test-sandbox:hermetic_test_wrapper': '.bazelrc'})
         self.assert_runs([('M', 'tools/test-sandbox/hermetic_test_wrapper.sh')], 'is an input')
+
+    def test_imported_rc_file_runs_and_its_targets_are_inputs(self):
+        self.assert_runs([('M', 'tools/ci/remote.rc')], 'is named by .ci.bazelrc')
+        # A label passed to a flag in an imported file is a root of the walk.
+        self.write('tools/ci/remote.rc', 'test --run_under=//tools/test-sandbox:hermetic_test_wrapper\n')
+        self.write('.bazelrc', 'import %workspace%/.ci.bazelrc\n')
+        workspace = decision.Workspace(str(self.root))
+        self.assertEqual(decision.rc_targets(workspace),
+                         {'//tools/test-sandbox:hermetic_test_wrapper': 'tools/ci/remote.rc'})
 
     def test_rc_target_that_does_not_exist_cannot_be_decided(self):
         self.write('.bazelrc', 'test --run_under=//tools/gone:wrapper\n')
