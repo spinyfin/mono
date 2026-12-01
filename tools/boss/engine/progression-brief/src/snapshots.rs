@@ -1230,6 +1230,7 @@ fn an_answered_question_is_rendered_with_its_answer_and_a_directive_to_act_on_it
 
     assert!(
         text.contains("This run exists to act on that answer")
+            && text.contains("Do not ask the same question again")
             && text.contains("An unbound answer grants no additional authority"),
         "{text}"
     );

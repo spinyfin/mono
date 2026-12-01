@@ -86,9 +86,9 @@ The same two functions (`owner_handoff_wording`, `owner_voiced_label` in `boss_p
 
 ### What happens when the board moved since the question was asked
 
-The change is resolved again inside the answer's transaction. A deleted target is refused for start, stop-worker, priority, or merge; start and priority also refuse terminal items, and merge requires an in-review item with a pull request. Other refusals include a worker now on a revision to be closed, a start-path refusal, a target outside the run's neighbourhood, or a non-owner answerer. On refusal, nothing is changed and the question stays open.
+The change is resolved again inside the answer's transaction. A deleted target is refused for start, stop-worker, priority, or merge, and a deleted or closed dependent for undepend; start and priority also refuse terminal items, and merge requires an in-review item with a pull request. Other refusals include a worker now on a revision to be closed, a start-path refusal, a target outside the run's neighbourhood, or a non-owner answerer. On refusal, nothing is changed and the question stays open.
 
-A deleted or terminal revision to be archived, an already-standing merge request, or an unchanged priority instead records the answer with “nothing was left to change”. If the priority has changed since the question was asked, the chosen priority overwrites it.
+A deleted or terminal revision to be archived, an already-standing merge request, an unchanged priority, a dependency already removed, a start whose item already has a queued or running run, or a stop-worker with no live worker instead records the answer with “nothing was left to change”. If the priority has changed since the question was asked, the chosen priority overwrites it.
 
 ## Where the code is
 
