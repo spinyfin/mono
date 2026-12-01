@@ -1,0 +1,40 @@
+#!/bin/bash
+# bazel-startup-flags.sh -- the bazel startup options every CI invocation uses.
+#
+# Sourced by ci-env.sh, by mac-app-build-decide.sh (which runs bazel without
+# the rest of ci-env.sh) and by their tests; defines functions only, no side
+# effects.
+#
+# Why one place: Bazel starts a new server, and leaves the old one running for
+# its whole idle time, whenever the startup options differ from those of the
+# server already running for the same output base. A step that built its own
+# list would leave two servers on the agent, and would discard the first
+# one's loaded packages.
+
+# Idle time after which a CI bazel server exits: 30 minutes, for every pipeline
+# and OS, so idle servers on shared CI hosts (e.g. 16 GB Macs) release their
+# memory. Local builds default to 2 hours via `startup --max_idle_secs=7200` in
+# the root .bazelrc. CI passes the flag on the command line so it overrides
+# that local default; startup options can't be selected via --config.
+CI_BAZEL_MAX_IDLE_SECS=1800
+
+# ci_bazel_startup_rc <os_type>
+#
+# Prints the path, relative to the repository root, of the startup rc file for
+# <os_type> (`uname -s` in lower case). The file may not exist.
+ci_bazel_startup_rc() {
+  printf '.ci.%s.startup.bazelrc\n' "$1"
+}
+
+# ci_bazel_startup_flags <os_type>
+#
+# Prints the startup options as one space-separated line: the idle time and,
+# when the OS has a startup rc file in the current directory, that file.
+ci_bazel_startup_flags() {
+  local rc flags="--max_idle_secs=${CI_BAZEL_MAX_IDLE_SECS}"
+  rc="$(ci_bazel_startup_rc "$1")"
+  if [[ -f "$rc" ]]; then
+    flags="$flags --bazelrc=$rc"
+  fi
+  printf '%s\n' "$flags"
+}

@@ -1,0 +1,33 @@
+# Uploaded by .buildkite/steps/mac-app-build-decide.sh in place of the
+# mac-app-build step, into a build whose changes are not inputs of the macOS
+# app or the installer (see "Deciding whether mac-app-build runs" in
+# README.md).
+#
+# The step builds nothing and needs no Mac. It exists because
+# `buildkite/mono/mac-app-build` is a required check that branch protection
+# accepts from Buildkite alone: a step that reports this context and passes is
+# what resolves the check to success. Buildkite writes the status's
+# description itself ("Passed in N seconds"), so the reason is in the label,
+# which is what the status links to. The key is the one
+# pipeline-mac-app-build.yml uses (see there for why it is not
+# `mac-app-build`): a build gets one of the two files, never both.
+
+steps:
+  - label: ":apple: mac-app-build (skipped: no macOS app/installer targets affected)"
+    key: "mac-app-build-branch"
+    command: "echo 'mac-app-build skipped: no macOS app/installer targets affected. The mac-app-build-decide step of this build lists the changed files it compared with the dependency graph.'"
+    # Retry infrastructure interruptions once, as the real step does.
+    retry:
+      automatic:
+        - exit_status: -1 # agent lost
+          limit: 1
+        - exit_status: 143 # job killed / SIGTERM
+          limit: 1
+        - signal_reason: agent_stop
+          limit: 1
+    timeout_in_minutes: 5
+    agents:
+      queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"
+    notify:
+      - github_commit_status:
+          context: "buildkite/mono/mac-app-build"
