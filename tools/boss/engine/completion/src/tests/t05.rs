@@ -521,6 +521,100 @@ async fn fatal_stop_prose_about_quota_does_not_make_a_non_quota_failure_quota() 
     assert!(detail.contains("invalid_argument"), "{detail}");
 }
 
+fn agy_error_row(step: u32, error: &str) -> serde_json::Value {
+    json!({"step_index": step, "source": "MODEL", "type": "ERROR_MESSAGE", "status": "ERROR", "error": error})
+}
+
+async fn agy_fatal_fixture(transcript: &[serde_json::Value], log: Option<&str>) -> (String, String, Vec<String>) {
+    let workspace = tempdir().unwrap();
+    let homes = tempdir().unwrap();
+    let _env = AgyHomesEnv::set(homes.path());
+    let (_dir, db, _product_id, _chore_id, exec_id) = fixture(workspace.path());
+    db.record_execution_launch_config(&exec_id, "agy", "gemini-3.8-flash", None)
+        .unwrap();
+    write_run_transcript(&db, workspace.path(), &exec_id, transcript);
+    if let Some(log) = log {
+        write_agy_log(homes.path(), &exec_id, log);
+    }
+    let (detail, error_text) = fatal_detail(&db, &exec_id).await;
+    let bodies = db
+        .list_attention_items(&exec_id)
+        .unwrap()
+        .into_iter()
+        .map(|item| item.body_markdown)
+        .collect();
+    (detail, error_text, bodies)
+}
+
+#[tokio::test]
+async fn fatal_agy_log_continuation_retry_after_reaches_the_classifier() {
+    let (detail, _, bodies) = agy_fatal_fixture(
+        &[agy_prose_row(1, "Working.")],
+        Some(
+            "E1130 20:29:08.193734 errorreport.go:282] agent executor error: rate_limit exceeded\n  Retry-After: 3600\n",
+        ),
+    )
+    .await;
+    assert!(detail.contains("agy quota exhausted"), "{detail}");
+    assert!(detail.contains("resets at"), "{detail}");
+    assert!(bodies.iter().any(|b| b.contains("resets at")), "{bodies:?}");
+}
+
+#[tokio::test]
+async fn fatal_quoted_json_credentials_are_not_stored() {
+    let (detail, error_text, bodies) = agy_fatal_fixture(
+        &[
+            agy_prose_row(1, "Starting."),
+            agy_error_row(
+                2,
+                r#"invalid_grant {"refresh_token":"abcdef12345","api_key":"qwertyuiop"}"#,
+            ),
+        ],
+        None,
+    )
+    .await;
+    for leaked in ["abcdef12345", "qwertyuiop"] {
+        assert!(!detail.contains(leaked), "{detail}");
+        assert!(!error_text.contains(leaked), "{error_text}");
+        assert!(bodies.iter().all(|b| !b.contains(leaked)), "{bodies:?}");
+    }
+    assert!(detail.contains("invalid_grant"), "{detail}");
+}
+
+#[tokio::test]
+async fn fatal_transcript_quota_error_beats_older_short_log_throttle() {
+    let (detail, _, _) = agy_fatal_fixture(
+        &[
+            agy_prose_row(1, "Starting."),
+            agy_error_row(2, "QUOTA_EXHAUSTED: You have exhausted your quota on this model."),
+        ],
+        Some(
+            "E1130 20:29:08.193734 errorreport.go:282] agent executor error: Quota exceeded for metric per minute. RetryDelay: 8s\n",
+        ),
+    )
+    .await;
+    assert!(detail.contains("agy quota exhausted"), "{detail}");
+    assert!(detail.contains("exhausted your quota"), "{detail}");
+}
+
+#[tokio::test]
+async fn fatal_transcript_non_quota_error_beats_older_log_quota_line() {
+    let (detail, error_text, _) = agy_fatal_fixture(
+        &[
+            agy_prose_row(1, "Starting."),
+            agy_error_row(2, "invalid_argument: bad request"),
+        ],
+        Some("E1130 20:29:08.193734 errorreport.go:282] agent executor error: quota reached. Resets in 3h\n"),
+    )
+    .await;
+    assert!(!detail.contains("quota exhausted"), "{detail}");
+    assert!(detail.contains("invalid_argument"), "{detail}");
+    assert!(
+        error_text.starts_with("driver reported terminal error: "),
+        "{error_text}"
+    );
+}
+
 #[tokio::test]
 async fn fatal_codex_usage_limit_stop_is_recorded_as_codex_quota_exhausted() {
     let workspace = tempdir().unwrap();

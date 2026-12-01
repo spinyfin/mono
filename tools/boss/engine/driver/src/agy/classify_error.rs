@@ -136,6 +136,15 @@ mod tests {
     use crate::{AgentDriver, WorkerErrorClass, agy::AgyDriver};
 
     #[test]
+    fn pretty_printed_rpc_body_is_quota_with_reset() {
+        let body = "{\n  \"error\": {\n    \"status\": \"RESOURCE_EXHAUSTED\",\n    \"reason\": \"QUOTA_EXHAUSTED\",\n    \"quotaResetDelay\": \"52h32m50s\"\n  }\n}";
+        let signal = AgyDriver::default().extract_provider_limit(body, 0).expect("signal");
+        assert_eq!(signal.kind, crate::ProviderLimitKind::QuotaExhausted);
+        assert_eq!(signal.reset_epoch_s, Some(52 * 3600 + 32 * 60 + 50));
+        assert_eq!(signal.worker_error_class(0), WorkerErrorClass::QuotaExhausted);
+    }
+
+    #[test]
     fn final_exhaustion_after_an_earlier_throttle_is_quota() {
         let log = "errorreport.go:1 agent executor error: Quota exceeded for metric per minute. RetryDelay: 8s\n\
                    errorreport.go:2 agent executor error: QUOTA_EXHAUSTED: You have exhausted your quota on this model.";

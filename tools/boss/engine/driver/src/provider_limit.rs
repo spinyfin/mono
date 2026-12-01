@@ -120,29 +120,57 @@ pub fn last_error_lines_from_file(path: &Path) -> Option<String> {
     } else {
         lossy.as_ref()
     };
-    let kept: Vec<String> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(redact_text)
+    let records: Vec<Vec<String>> = split_records(text)
+        .into_iter()
+        .map(|record| {
+            record
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(redact_text)
+                .collect::<Vec<String>>()
+        })
+        .filter(|lines| !lines.is_empty())
         .collect();
-    if kept.is_empty() {
+    if records.is_empty() {
         return None;
     }
-    let error_report: Vec<&String> = kept
-        .iter()
-        .filter(|line| {
-            let lower = line.to_ascii_lowercase();
-            lower.contains("errorreport.go") || lower.contains("agent executor error")
-        })
-        .collect();
-    let chosen: Vec<&String> = if error_report.is_empty() {
-        kept.iter().collect()
-    } else {
-        error_report
+    let is_report = |lines: &Vec<String>| {
+        let lower = lines[0].to_ascii_lowercase();
+        lower.contains("errorreport.go") || lower.contains("agent executor error")
     };
-    let start = chosen.len().saturating_sub(LAST_ERROR_MAX_LINES);
-    Some(tail_lines_within_bytes(&chosen[start..], LAST_ERROR_MAX_BYTES))
+    let chosen: Vec<&Vec<String>> = if records.iter().any(is_report) {
+        records.iter().filter(|r| is_report(r)).collect()
+    } else {
+        records.iter().collect()
+    };
+    // Keep whole records, newest first, within the line and byte bounds.
+    let mut picked: Vec<&Vec<String>> = Vec::new();
+    let (mut lines_used, mut bytes_used) = (0usize, 0usize);
+    for record in chosen.iter().rev() {
+        let bytes = record.iter().map(|l| l.len() + 1).sum::<usize>();
+        if lines_used + record.len() > LAST_ERROR_MAX_LINES
+            || bytes_used + bytes > LAST_ERROR_MAX_BYTES + usize::from(!picked.is_empty())
+        {
+            if picked.is_empty() {
+                // A single oversized newest record: keep its newest lines.
+                let all: Vec<&String> = record.iter().collect();
+                let start = all.len().saturating_sub(LAST_ERROR_MAX_LINES);
+                return Some(tail_lines_within_bytes(&all[start..], LAST_ERROR_MAX_BYTES));
+            }
+            break;
+        }
+        lines_used += record.len();
+        bytes_used += bytes;
+        picked.push(record);
+    }
+    picked.reverse();
+    let joined = picked
+        .iter()
+        .flat_map(|r| r.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(clip_to_bytes(&joined, LAST_ERROR_MAX_BYTES))
 }
 
 /// Join as many of the newest `lines` as fit in `max_bytes`, in
@@ -179,25 +207,20 @@ pub fn contains_any(lower: &str, markers: &[&str]) -> bool {
     markers.iter().any(|marker| lower.contains(marker))
 }
 
-/// The latest line that names the provider failure, redacted. Falls back to
-/// the redacted whole text only after redaction, never the raw input.
+/// The headline of the current error record, redacted: the first line of
+/// the latest record that names a failure. Falls back to the redacted whole
+/// text only after redaction, never the raw input.
 fn preferred_provider_message(text: &str) -> String {
-    let chosen = latest_relevant_line(text).unwrap_or_else(|| text.trim());
+    let record = latest_error_record(text);
+    let chosen = record
+        .lines()
+        .map(str::trim)
+        .find(|line| has_failure_marker(&line.to_ascii_lowercase()))
+        .unwrap_or_else(|| record.trim());
     redact_text(chosen)
 }
 
-fn latest_relevant_line(text: &str) -> Option<&str> {
-    text.lines()
-        .map(str::trim)
-        .rev()
-        .find(|line| is_error_record_start(line))
-}
-
-fn is_error_record_start(line: &str) -> bool {
-    if line.is_empty() {
-        return false;
-    }
-    let lower = line.to_ascii_lowercase();
+fn has_failure_marker(lower: &str) -> bool {
     lower.contains("errorreport.go")
         || lower.contains("agent executor error")
         || lower.contains("resource_exhausted")
@@ -205,23 +228,86 @@ fn is_error_record_start(line: &str) -> bool {
         || lower.contains("usage limit")
         || lower.contains("rate_limit")
         || lower.contains("rate limit")
+        || lower.contains("too many requests")
+        || has_status_token(lower, "429")
 }
 
-/// The current (latest) error record in `text`: the latest line that names a
-/// provider failure plus the continuation lines after it (such as
-/// `Retry-After: 3600` or `resets Aug 25 at 7pm`). Earlier records are never
-/// included, so kind, message and reset are all derived from one record.
-/// Falls back to the whole trimmed text when no line names a failure.
-pub fn latest_error_record(text: &str) -> &str {
+/// glog prefix: `E0101 ` / `W0101 ` / `I0101 ` / `F0101 `.
+fn has_glog_prefix(line: &str) -> bool {
+    let b = line.as_bytes();
+    b.len() > 5 && matches!(b[0], b'E' | b'W' | b'I' | b'F') && b[1..5].iter().all(u8::is_ascii_digit) && b[5] == b' '
+}
+
+/// A reset-only or retry-only clause that belongs to the preceding record.
+fn is_reset_or_retry_clause(lower: &str) -> bool {
+    [
+        "retry-after",
+        "retry after",
+        "retry in",
+        "retrydelay",
+        "retry_delay",
+        "reset",
+        "your quota resets",
+        "your limit resets",
+        "quota resets",
+        "quota will reset",
+        "try again",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+/// Whether `raw` begins a new error record. Structure decides, not
+/// keywords: a glog prefix, an error-report or executor-error line, or an
+/// unindented headline that names a failure. Indented lines, JSON lines and
+/// reset/retry clauses are continuations of the record above.
+fn is_record_start(raw: &str) -> bool {
+    let line = raw.trim();
+    if line.is_empty() {
+        return false;
+    }
+    let lower = line.to_ascii_lowercase();
+    if has_glog_prefix(line) || lower.contains("errorreport.go") || lower.contains("agent executor error") {
+        return true;
+    }
+    if raw.starts_with([' ', '\t']) || line.starts_with(['"', '{', '}', '[', ']']) || is_reset_or_retry_clause(&lower) {
+        return false;
+    }
+    has_failure_marker(&lower)
+}
+
+/// Split `text` into records: leading continuation-only text (if any), then
+/// one record per structural start line plus its continuation lines.
+fn split_records(text: &str) -> Vec<&str> {
+    let mut starts = vec![0usize];
     let mut offset = 0usize;
-    let mut start = None;
     for raw in text.split_inclusive('\n') {
-        if is_error_record_start(raw.trim()) {
-            start = Some(offset);
+        if offset > 0 && is_record_start(raw) {
+            starts.push(offset);
         }
         offset += raw.len();
     }
-    text[start.unwrap_or(0)..].trim()
+    starts.push(text.len());
+    starts
+        .windows(2)
+        .map(|w| &text[w[0]..w[1]])
+        .filter(|r| !r.trim().is_empty())
+        .collect()
+}
+
+/// The current (latest) error record in `text`: the latest structural record
+/// that names a provider failure, including its continuation lines (such as
+/// `Retry-After: 3600`, `resets Aug 25 at 7pm` or the rest of a pretty-printed
+/// RPC body). Earlier records are never included, so kind, message and reset
+/// are all derived from one record. Falls back to the whole trimmed text when
+/// no record names a failure.
+pub fn latest_error_record(text: &str) -> &str {
+    split_records(text)
+        .into_iter()
+        .rev()
+        .find(|record| has_failure_marker(&record.to_ascii_lowercase()))
+        .unwrap_or(text)
+        .trim()
 }
 
 /// Redact credentials and account identifiers from driver diagnostic text.
@@ -310,12 +396,45 @@ mod tests {
             0,
         );
         assert_eq!(relative.reset_epoch_s, Some(3 * 3600));
+        assert_eq!(relative.worker_error_class(0), WorkerErrorClass::QuotaExhausted);
         let absolute = signal_from_text(
             ProviderLimitKind::QuotaExhausted,
             "Usage limit reached\nresets Aug 25 at 7pm (America/Chicago)",
+            NOW_2026,
+        );
+        // 2026-08-25 19:00 CDT (UTC-5) = 2026-08-26 00:00 UTC.
+        assert_eq!(absolute.reset_epoch_s, Some(1_787_702_400), "{absolute:?}");
+        assert_eq!(absolute.worker_error_class(NOW_2026), WorkerErrorClass::QuotaExhausted);
+    }
+
+    /// 2026-01-01T00:00:00Z.
+    const NOW_2026: i64 = 1_767_225_600;
+
+    #[test]
+    fn headline_with_quota_continuation_keeps_headline_and_reset() {
+        let signal = signal_from_text(
+            ProviderLimitKind::QuotaExhausted,
+            "Usage limit reached\nYour quota resets in 3h",
             0,
         );
-        assert!(absolute.reset_epoch_s.is_some(), "{absolute:?}");
+        assert_eq!(signal.provider_message, "Usage limit reached");
+        assert_eq!(signal.reset_epoch_s, Some(3 * 3600));
+    }
+
+    #[test]
+    fn log_tail_keeps_continuation_lines_of_error_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agy.log");
+        std::fs::write(
+            &path,
+            "I0101 12:00:00 starting\nE0101 12:00:01 errorreport.go:9 agent executor error: rate_limit exceeded\n  Retry-After: 3600\n",
+        )
+        .unwrap();
+        let tail = last_error_lines_from_file(&path).unwrap();
+        assert!(tail.contains("Retry-After: 3600"), "{tail}");
+        assert!(!tail.contains("starting"), "{tail}");
+        let signal = signal_from_text(ProviderLimitKind::RateLimit, &tail, 0);
+        assert_eq!(signal.retry_after_secs, Some(3600));
     }
 
     #[test]

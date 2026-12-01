@@ -317,13 +317,13 @@ fn secret_patterns() -> &'static [Regex] {
             r"(?i)Bearer\s+[A-Za-z0-9._\-]{16,}",
             // Generic key/value pairs that say "password=foo" or
             // "token: bar" — match the value, not the label.
-            r"(?i)\b(password|passwd|pwd|api[_\-]?key|secret|token)\s*[:=]\s*[^\s,;]{6,}",
+            r#"(?i)\b(password|passwd|pwd|api[_\-]?key|secret|token)["']?\s*[:=]\s*["']?[^\s,;"']{6,}"#,
             // Compound credential names (`refresh_token=...`,
             // `id_token: ...`, `session_cookie=...`) that the label list
             // above misses because `_` is a word character.
-            r"(?i)\b[a-z0-9_\-]*(password|passwd|secret|token|api[_\-]?key|cookie)\s*[:=]\s*[^\s,;]{4,}",
+            r#"(?i)\b[a-z0-9_\-]*(password|passwd|secret|token|api[_\-]?key|cookie)["']?\s*[:=]\s*["']?[^\s,;"']{4,}"#,
             // Whole authorization header values (any scheme).
-            r"(?i)\bauthorization\s*[:=]\s*[^\r\n]+",
+            r#"(?i)\bauthorization["']?\s*[:=]\s*[^\r\n]+"#,
             // E-mail addresses and similar account identifiers.
             r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}",
             // AWS-shaped key/value pairs without the prefixes above.
@@ -432,6 +432,17 @@ mod tests {
         }
         assert!(!redact_text("refresh_token=abcdef123").contains("abcdef123"));
         assert!(!redact_text("session_cookie=abcdef123").contains("abcdef123"));
+    }
+
+    #[test]
+    fn quoted_json_credential_keys_are_redacted() {
+        let out = redact_text(r#"invalid_grant {"refresh_token":"abcdef12345","api_key":"qwertyuiop"}"#);
+        assert!(!out.contains("abcdef12345"), "{out}");
+        assert!(!out.contains("qwertyuiop"), "{out}");
+        let out = redact_text(r#"{"authorization": "Basic dXNlcjpwYXNz"}"#);
+        assert!(!out.contains("dXNlcjpwYXNz"), "{out}");
+        let kept = r#"{"max_tokens": 8192, "input_tokens": 12345}"#;
+        assert_eq!(redact_text(kept), kept);
     }
 
     #[test]

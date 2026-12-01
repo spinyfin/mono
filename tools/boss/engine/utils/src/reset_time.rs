@@ -82,6 +82,7 @@ pub fn parse_retry_after_secs(text: &str) -> Option<u64> {
             "retry-after",
             "retry after",
             "retrydelay",
+            "quotaresetdelay",
             "retry delay",
             "retry in",
             "resets in",
@@ -130,7 +131,8 @@ fn scan_prefixed_duration(text: &str, prefixes: &[&str], allow_bare_seconds: boo
         let mut search_from = 0;
         while let Some(pos) = lower[search_from..].find(prefix) {
             let abs = search_from + pos + prefix.len();
-            let rest = text[abs..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ':' || c == '=');
+            let rest =
+                text[abs..].trim_start_matches(|c: char| c.is_ascii_whitespace() || matches!(c, ':' | '=' | '"'));
             if let Some(secs) = parse_leading_duration(rest, allow_bare_seconds) {
                 return Some(secs);
             }

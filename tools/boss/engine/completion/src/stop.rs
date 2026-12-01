@@ -1849,20 +1849,45 @@ must not be asked to open one",
             .map(|text| text.trim())
             .find(|text| !text.is_empty())
             .map(crate::driver::redact_diagnostic);
-        if let Some(text) = driver.as_ref().and_then(|d| d.last_error_lines(execution_id)) {
-            error_parts.push(text);
-        }
-        let mut deduped: Vec<String> = Vec::new();
-        for part in error_parts {
-            let part = crate::driver::redact_diagnostic(part.trim());
-            if !part.is_empty() && !deduped.contains(&part) {
+        let redact_dedupe = |parts: Vec<String>| -> Vec<String> {
+            let mut deduped: Vec<String> = Vec::new();
+            for part in parts {
+                let part = crate::driver::redact_diagnostic(part.trim());
+                if !part.is_empty() && !deduped.contains(&part) {
+                    deduped.push(part);
+                }
+            }
+            deduped
+        };
+        let transcript_parts = redact_dedupe(error_parts);
+        let log_parts = redact_dedupe(
+            driver
+                .as_ref()
+                .and_then(|d| d.last_error_lines(execution_id))
+                .into_iter()
+                .collect(),
+        );
+        // The transcript's terminal error is the current error when it exists;
+        // the driver log is consulted only when the transcript has none. The
+        // signal is derived from that one source so concatenation order never
+        // decides which record is "latest". Both sources still appear in the
+        // stored diagnostic text.
+        let signal_source = if transcript_parts.is_empty() {
+            &log_parts
+        } else {
+            &transcript_parts
+        };
+        let signal_text = (!signal_source.is_empty()).then(|| signal_source.join("\n"));
+        let mut deduped = transcript_parts;
+        for part in log_parts {
+            if !deduped.contains(&part) {
                 deduped.push(part);
             }
         }
         let driver_error = (!deduped.is_empty()).then(|| deduped.join("\n"));
 
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
-        let signal = driver_error
+        let signal = signal_text
             .as_deref()
             .and_then(|text| driver.as_ref().and_then(|d| d.extract_provider_limit(text, now)));
         let driver_name = driver.as_ref().map(|d| d.descriptor().name.to_owned());
