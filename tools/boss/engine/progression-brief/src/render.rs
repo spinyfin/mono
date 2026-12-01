@@ -438,8 +438,9 @@ enum Sibling {
     Unobserved,
 }
 
-/// The merge poller stores detail only while required checks fail, so a green
-/// sibling has `state = success` and no detail: that is evidence, not a gap.
+/// The merge poller stores detail while required checks fail (with a
+/// conclusion) or are still in flight (names only), so a green sibling has
+/// `state = success` and no detail: that is evidence, not a gap.
 fn sibling_outcome(snap: &ProductPrCiSnapshot, check: &str) -> Sibling {
     match snap.ci_required_state.as_deref() {
         Some("success") => Sibling::NotFailing,
@@ -455,9 +456,10 @@ fn sibling_outcome(snap: &ProductPrCiSnapshot, check: &str) -> Sibling {
 }
 
 /// Names of the checks in a stored `ci_required_detail`. The merge poller
-/// stores only failing required checks, with GitHub's uppercase conclusion
-/// (`FAILURE`, `TIMED_OUT`, `ERROR`, `STARTUP_FAILURE`, …), so a check counts as
-/// failing when its conclusion is in the shared failure set.
+/// stores failing required checks with GitHub's uppercase conclusion
+/// (`FAILURE`, `TIMED_OUT`, `ERROR`, `STARTUP_FAILURE`, …) and in-flight
+/// checks as bare names with no conclusion, so a check counts as failing only
+/// when its conclusion is in the shared failure set.
 fn failing_check_names(detail: Option<&str>) -> Vec<String> {
     let Some(detail) = detail else {
         return Vec::new();

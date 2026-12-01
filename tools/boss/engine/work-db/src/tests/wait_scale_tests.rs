@@ -330,7 +330,7 @@ fn classification_statements_do_not_grow_with_the_cards_classified() {
     println!("wait-scale classify half={half:?}");
     for (branch, whole, half, cards, bound) in [
         ("queued", whole.queued, half.queued, 87, 5),
-        ("idle active", whole.idle_active, half.idle_active, 60, 9),
+        ("idle active", whole.idle_active, half.idle_active, 60, 11),
         ("review", whole.review, half.review, 130, 11),
     ] {
         assert_eq!(
@@ -392,9 +392,9 @@ fn pause_exemptions_are_read_for_the_whole_set() {
         whole_cost.idle_active.statements, half_cost.idle_active.statements,
         "idle active: statements must not grow with the cards under a pause"
     );
-    // The unpaused 9 (which already read `dispatch_paused`), plus the pause's
+    // The unpaused 11 (which already read `dispatch_paused`), plus the pause's
     // origin and scope reads and the two set reads.
-    assert_eq!(whole_cost.idle_active.statements, 9 + 2 + 2);
+    assert_eq!(whole_cost.idle_active.statements, 11 + 2 + 2);
     let reasons = |tasks: &[&Task]| -> BTreeMap<String, String> {
         let ids: Vec<&str> = tasks.iter().map(|task| task.id.as_str()).collect();
         let latest = latest_executions(&conn, &ids).unwrap();
@@ -728,19 +728,20 @@ fn board_and_heartbeat_statements_on_the_seeded_board() {
             percentile(&mut annotation_ms, 50),
         );
         if product == PRODUCT {
-            // 277 cards with nothing pending are named with 27 statements
-            // (positioning-hold lookup, latest-kind read, live review-due
-            // read, live family reviews, owner CI); one card at a time they
+            // 277 cards with nothing pending are named with 28 statements
+            // (positioning-hold lookup, live review-due read, live family
+            // reviews, owner CI, and the focus-held review lookup for cards
+            // awaiting review); one card at a time they
             // took 1,717.
             assert_eq!(annotated, 277, "cards named on the seeded board");
-            assert_eq!(annotation_statements, 27, "statements to name {annotated} cards");
+            assert_eq!(annotation_statements, 28, "statements to name {annotated} cards");
             // The epoch read, three point queries plus the queued-display
             // predecessor lookup for each of the 60 cards waiting on a
             // dependency (never cached), and the annotation.
-            assert_eq!(statements, 1 + 240 + 27);
+            assert_eq!(statements, 1 + 240 + 28);
         } else {
-            // 30 cards, 14 statements; one card at a time it was 141.
-            assert_eq!((annotated, annotation_statements, statements), (30, 13, 14));
+            // 30 cards, 13 statements; one card at a time it was 141.
+            assert_eq!((annotated, annotation_statements, statements), (30, 12, 13));
         }
     }
 
@@ -763,12 +764,12 @@ fn board_and_heartbeat_statements_on_the_seeded_board() {
     );
     assert_eq!(unexplained, 11, "the seed's unclassified queued cards");
     // 88 pending executions are projected one by one. The 239 items with
-    // nothing pending are read with one statement and named with 27
-    // (positioning-hold lookup, latest-kind read, live review-due read, live
-    // family reviews, owner CI), where one item at a time the whole pass ran
+    // nothing pending are read with one statement and named with 28
+    // (positioning-hold lookup, live review-due read, live family reviews,
+    // owner CI, focus-held review lookup), where one item at a time the whole pass ran
     // 2,606 statements.
     assert_eq!((cost.pending_executions, cost.unscheduled_items), (88, 239));
-    assert_eq!(cost.classified.statements(), 27, "{:?}", cost.classified);
+    assert_eq!(cost.classified.statements(), 28, "{:?}", cost.classified);
     assert!(cost.statements <= 300, "{} statements", cost.statements);
 }
 
