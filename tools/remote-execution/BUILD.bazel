@@ -15,8 +15,11 @@ sh_test(
     size = "small",
     srcs = ["tests/volume_probe_test.sh"],
     data = [
+        "grafana/alert_preview.py",
         "grafana/alerting/nativelink-volumes.yaml",
         "grafana/dashboards/nativelink-workers.json",
+        "grafana/preview-alerts.py",
+        "grafana/preview-volume-alerts.py",
         "nativelink/install-volume-probe.py",
         "nativelink/volume-scrape-config.py",
         "nativelink/volume_agent_hook.py",
@@ -74,6 +77,7 @@ sh_test(
     data = [
         "README.md",
         "dev-remote-workspace-status.sh",
+        "grafana/alert_preview.py",
         "grafana/alerting/nativelink-hub.yaml",
         "grafana/dashboards/buildkite-pipelines.json",
         "grafana/dashboards/nativelink-overview.json",

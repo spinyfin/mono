@@ -2888,7 +2888,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "nativelink_volume_seconds_since_success{host=~\"$volume_host\"}",
+          "expr": "nativelink_volume_seconds_since_response{host=~\"$volume_host\"}",
           "legendFormat": "{{path}}"
         }
       ],

@@ -3,17 +3,21 @@
 import importlib.util
 import json
 import os
+import socket
 import sys
 import tempfile
 import time
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "nativelink"))
 from volume_probe import Probe, sweep
-from volume_exporter import Monitor
+from volume_exporter import Monitor, is_loopback, start
+from volume_probe import metric_labels
 from volume_agent_hook import check
 
 spec = importlib.util.spec_from_file_location("installer", ROOT / "nativelink/install-volume-probe.py")
@@ -117,7 +121,7 @@ class VolumeTests(unittest.TestCase):
 
     def test_alerts_and_dashboard_cover_stalls_and_missing_monitor(self):
         alerts = (ROOT / "grafana/alerting/nativelink-volumes.yaml").read_text()
-        self.assertIn("nativelink_volume_seconds_since_success", alerts)
+        self.assertIn("nativelink_volume_seconds_since_response", alerts)
         self.assertIn("nativelink_volume_last_check_timestamp_seconds", alerts)
         self.assertIn('up{job="nativelink-volume"}', alerts)
         self.assertEqual(alerts.count("noDataState: Alerting"), 2)
@@ -125,7 +129,7 @@ class VolumeTests(unittest.TestCase):
         dashboard = json.loads((ROOT / "grafana/dashboards/nativelink-workers.json").read_text())
         panel = next(p for p in dashboard["panels"] if p["id"] == 60)
         self.assertEqual(panel["repeat"], "volume_host")
-        self.assertIn("nativelink_volume_seconds_since_success", panel["targets"][0]["expr"])
+        self.assertIn("nativelink_volume_seconds_since_response", panel["targets"][0]["expr"])
 
     def test_stall_captures_tcc_on_internal_path(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -137,13 +141,18 @@ class VolumeTests(unittest.TestCase):
                 self.assertTrue(command[-1].startswith(temp))
                 self.assertEqual(probe.call_args.kwargs["timeout"], 10)
 
-    def test_test_job_fails_fast_and_disconnects(self):
-        config = dict(port=19111, paths=["/fake-volume"],
-                      agent_labels=["test-agent"], agent_binary="fake-agent")
+    def stalled_response(self, stalled=True):
         response = mock.MagicMock()
         response.__enter__.return_value.read.return_value = json.dumps({
-            "ok": False, "paths": ["/fake-volume"], "tcc_log": "/internal/tcc.log"}).encode()
-        with mock.patch("volume_agent_hook.urllib.request.urlopen", return_value=response), \
+            "ok": not stalled, "stalled": stalled, "paths": ["/fake-volume"],
+            "tcc_log": "/internal/tcc.log"}).encode()
+        return response
+
+    def test_sustained_stall_fails_fast_and_disconnects(self):
+        config = dict(port=19111, paths=["/fake-volume"],
+                      agent_labels=["test-agent"], agent_binary="fake-agent")
+        with mock.patch("volume_agent_hook.urllib.request.urlopen",
+                        return_value=self.stalled_response()), \
                 mock.patch("volume_agent_hook.sweep") as run:
             start = time.monotonic()
             self.assertEqual(check(config), 1)
@@ -152,12 +161,117 @@ class VolumeTests(unittest.TestCase):
             self.assertEqual(disable.command[:2], ["/bin/launchctl", "disable"])
             self.assertEqual(run.call_args_list[1].args[0][0].command, ["fake-agent", "stop"])
 
-    def test_unavailable_monitor_fails_closed(self):
+    def test_transient_stall_fails_job_without_disabling_agents(self):
+        config = dict(port=19111, paths=["/fake-volume"],
+                      agent_labels=["test-agent"], agent_binary="fake-agent")
+        with mock.patch("volume_agent_hook.urllib.request.urlopen", side_effect=[
+                self.stalled_response(), self.stalled_response(False)]), \
+                mock.patch("volume_agent_hook.sweep") as run:
+            self.assertEqual(check(config), 1)
+            run.assert_not_called()
+
+    def test_quick_error_does_not_fail_or_disable(self):
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps({
+            "ok": False, "stalled": False, "paths": ["/cache"]}).encode()
+        with mock.patch("volume_agent_hook.urllib.request.urlopen", return_value=response), \
+                mock.patch("volume_agent_hook.sweep") as run:
+            self.assertEqual(check(dict(port=19111, paths=["/cache"],
+                                       agent_labels=["a"], agent_binary="x")), 0)
+            run.assert_not_called()
+
+    def test_unavailable_monitor_fails_job_without_disabling_agents(self):
         with mock.patch("volume_agent_hook.urllib.request.urlopen", side_effect=OSError("down")), \
                 mock.patch("volume_agent_hook.sweep") as run:
             self.assertEqual(check(dict(port=19111, paths=["/volume"],
-                                       agent_labels=[], agent_binary="fake-agent")), 1)
-            self.assertEqual(run.call_args_list[-1].args[0][0].command, ["fake-agent", "stop"])
+                                       agent_labels=["a"], agent_binary="fake-agent")), 1)
+            run.assert_not_called()
+
+    def test_probe_kinds_distinguish_error_from_timeout(self):
+        failing = Probe("missing", command=["/usr/bin/false"])
+        hanging = Probe("blocked", timeout=0.1, command=["/bin/sleep", "120"])
+        sweep([failing, hanging])
+        self.assertEqual((failing.kind, hanging.kind), ("error", "timeout"))
+        self.assertGreater(failing.last_response, 0)
+        self.assertEqual(hanging.last_response, 0)
+
+    def test_quick_failure_is_not_a_stall(self):
+        with tempfile.TemporaryDirectory() as temp:
+            monitor = Monitor(dict(paths=["/missing"], log_dir=temp))
+            monitor.probes[0].command = ["/usr/bin/false"]
+            sweep(monitor.probes)
+            monitor.rows = [p.status() for p in monitor.probes]
+            monitor.generation = 1
+            monitor.condition.wait_for = lambda *_a, **_k: True
+            result = monitor.check()
+            self.assertFalse(result["ok"])
+            self.assertFalse(result["stalled"])
+            self.assertIn('nativelink_volume_probe_error{host=', monitor.metrics())
+
+    def test_label_values_use_exposition_escapes(self):
+        self.assertEqual(metric_labels(path='/Vol/ü"x\\y\tz\n'),
+                         'path="/Vol/ü\\"x\\\\y\tz\\n"')
+
+    def fixture(self, temp, **overrides):
+        with socket.socket() as probe_socket:
+            probe_socket.bind(("127.0.0.1", 0))
+            port = probe_socket.getsockname()[1]
+        config = dict(port=port, paths=[], log_dir=temp, agent_labels=[],
+                      listen_address="127.0.0.1", agent_binary="/usr/bin/true")
+        config.update(overrides)
+        return config
+
+    def post(self, config, path="/check"):
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{config['port']}{path}", data=b"", method="POST")
+        return urllib.request.urlopen(request, timeout=10)
+
+    def test_exporter_check_handshake_against_hanging_probe(self):
+        with tempfile.TemporaryDirectory() as temp:
+            config = self.fixture(temp)
+            monitor, loopback = start(config, "/simulated-stalled-volume")
+            threading_serve = __import__("threading").Thread(
+                target=loopback.serve_forever, daemon=True)
+            threading_serve.start()
+            try:
+                began = time.monotonic()
+                with self.post(config) as response:
+                    result = json.load(response)
+                self.assertLess(time.monotonic() - began, 7)
+                self.assertFalse(result["ok"])
+                self.assertTrue(result["stalled"])
+                self.assertTrue(result["tcc_log"].startswith(temp))
+                with self.assertRaises(urllib.error.HTTPError) as other:
+                    self.post(config, "/other")
+                self.assertEqual(other.exception.code, 403)
+                with self.assertRaises(urllib.error.HTTPError) as get:
+                    urllib.request.urlopen(
+                        f"http://127.0.0.1:{config['port']}/check", timeout=5)
+                self.assertEqual(get.exception.code, 404)
+                # The real hook, with a stub agent and no labels, rejects the job.
+                self.assertEqual(check(dict(config, paths=["/simulated-stalled-volume"])), 1)
+            finally:
+                loopback.shutdown()
+
+    def test_check_is_loopback_only_and_injection_guarded(self):
+        self.assertTrue(is_loopback("127.0.0.1"))
+        self.assertFalse(is_loopback("100.64.0.9"))
+        with tempfile.TemporaryDirectory() as temp:
+            with self.assertRaises(ValueError):
+                start(self.fixture(temp, agent_labels=["real"]), "/x")
+            with self.assertRaises(ValueError):
+                start(self.fixture(temp, port=9111), "/x")
+
+    def test_loopback_check_survives_failed_tailscale_bind(self):
+        with tempfile.TemporaryDirectory() as temp:
+            config = self.fixture(temp, listen_address="203.0.113.1", paths=["/"])
+            monitor, loopback = start(config)
+            __import__("threading").Thread(target=loopback.serve_forever, daemon=True).start()
+            try:
+                with self.post(config) as response:
+                    self.assertIn("stalled", json.load(response))
+            finally:
+                loopback.shutdown()
 
 
 if __name__ == "__main__":

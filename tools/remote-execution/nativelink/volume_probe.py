@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Bounded filesystem probes; never wait for a killed, kernel-blocked child."""
 
-import json
 import os
 import signal
 import subprocess
@@ -18,6 +17,11 @@ class Probe:
         self.last_success = 0
         self.created = time.time()
         self.up = False
+        # "ok" (exit 0), "error" (the stat answered with a failure, such as a
+        # missing directory) or "timeout" (no answer in time, or a child that
+        # is still blocked). Only a timeout means the volume itself is stalled.
+        self.kind = "none"
+        self.last_response = 0
         self.duration = 0
         self.pending = False
 
@@ -27,6 +31,7 @@ class Probe:
         if self.child is not None:
             if self.child.poll() is None:
                 self.up = False
+                self.kind = "timeout"
                 return
             self.child = None
         self.started = time.monotonic()
@@ -38,6 +43,7 @@ class Probe:
             )
         except OSError:
             self.up = False
+            self.kind = "error"
             self.pending = False
 
     def poll(self):
@@ -47,12 +53,15 @@ class Probe:
         self.duration = time.monotonic() - self.started
         if result is not None:
             self.up = result == 0
+            self.kind = "ok" if self.up else "error"
+            self.last_response = time.time()
             if self.up:
                 self.last_success = time.time()
             self.child = None
             self.pending = False
         elif self.duration >= self.timeout:
             self.up = False
+            self.kind = "timeout"
             self.pending = False
             try:
                 os.killpg(self.child.pid, signal.SIGKILL)
@@ -62,6 +71,7 @@ class Probe:
 
     def status(self):
         return dict(path=self.path, up=self.up, last_success=self.last_success,
+                    kind=self.kind, last_response=self.last_response,
                     observed_since=self.created,
                     duration=self.duration)
 
@@ -75,5 +85,10 @@ def sweep(probes):
         time.sleep(0.01)
 
 
+def escape_label_value(value):
+    # The exposition format escapes only backslash, double quote and newline.
+    return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
 def metric_labels(**labels):
-    return ",".join(f"{key}={json.dumps(str(value))}" for key, value in labels.items())
+    return ",".join(f'{key}="{escape_label_value(value)}"' for key, value in labels.items())

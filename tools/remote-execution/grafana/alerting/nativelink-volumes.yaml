@@ -19,7 +19,7 @@ groups:
             datasourceUid: PBFA97CFB590B2093
             model:
               expr: >-
-                nativelink_volume_seconds_since_success
+                nativelink_volume_seconds_since_response
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200

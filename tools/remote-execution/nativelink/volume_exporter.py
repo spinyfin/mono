@@ -21,6 +21,7 @@ class Monitor:
         self.condition = threading.Condition()
         self.wake = threading.Event()
         self.generation = 0
+        self.sweeping = False
         self.rows = []
         self.last_check = time.time()
         self.capture = None
@@ -44,16 +45,19 @@ class Monitor:
 
     def run(self):
         while True:
+            with self.condition:
+                self.sweeping = True
             sweep(self.probes)
-            stalled = any(not probe.up for probe in self.probes)
+            stalled = any(probe.kind == "timeout" for probe in self.probes)
             if stalled and not self.was_stalled:
                 self.capture_privacy()
-                failed = [p.path for p in self.probes if not p.up]
+                failed = [p.path for p in self.probes if p.kind == "timeout"]
                 print(f"VOLUME STALL host={self.host} paths={failed} TCC={self.tcc_log}", flush=True)
             self.was_stalled = stalled
             with self.condition:
                 self.rows = [probe.status() for probe in self.probes]
                 self.last_check = time.time()
+                self.sweeping = False
                 self.generation += 1
                 self.condition.notify_all()
             # Poll capture deadlines even between filesystem sweeps.
@@ -67,12 +71,17 @@ class Monitor:
 
     def check(self):
         with self.condition:
-            generation = self.generation
+            # A sweep already in flight began before this request, so it does
+            # not count as a fresh observation.
+            target = self.generation + (2 if self.sweeping else 1)
             self.wake.set()
-            fresh = self.condition.wait_for(lambda: self.generation > generation, timeout=5)
-            return dict(host=self.host, ok=fresh and bool(self.rows) and
-                        all(row["up"] for row in self.rows), paths=self.rows,
-                        tcc_log=self.tcc_log, fresh=fresh)
+            fresh = self.condition.wait_for(lambda: self.generation >= target, timeout=5)
+            rows = list(self.rows)
+            # Only a timeout (or a probe loop that stopped answering) is a
+            # stall; a quick failure such as a missing cache directory is not.
+            stalled = not fresh or not rows or any(r["kind"] == "timeout" for r in rows)
+            return dict(host=self.host, ok=fresh and bool(rows) and all(r["up"] for r in rows),
+                        stalled=stalled, paths=rows, tcc_log=self.tcc_log, fresh=fresh)
 
     def metrics(self):
         with self.condition:
@@ -86,6 +95,9 @@ class Monitor:
                 "last_success_timestamp_seconds": row["last_success"],
                 "seconds_since_success": max(0, time.time() -
                     (row["last_success"] or row["observed_since"])),
+                "seconds_since_response": max(0, time.time() -
+                    (row["last_response"] or row["observed_since"])),
+                "probe_error": int(row["kind"] == "error"),
                 "probe_duration_seconds": row["duration"],
             }
             for key, value in values.items():
@@ -93,7 +105,16 @@ class Monitor:
         return "\n".join(lines) + "\n"
 
 
-def serve(config, simulate_stall_path=None):
+def is_loopback(address):
+    return address == "127.0.0.1"
+
+
+def start(config, simulate_stall_path=None):
+    """Start the monitor and loopback server; return (monitor, loopback_server).
+
+    The loopback server answers /check whatever happens to the Tailscale
+    listener, which is bound in the background and retried until it works.
+    """
     monitor = Monitor(config)
     if simulate_stall_path:
         # Explicit fault-injection mode, only for a separate fixture instance.
@@ -109,7 +130,7 @@ def serve(config, simulate_stall_path=None):
             self.reply(monitor.metrics(), "text/plain; version=0.0.4")
 
         def do_POST(self):
-            if self.path != "/check" or self.client_address[0] != "127.0.0.1":
+            if self.path != "/check" or not is_loopback(self.client_address[0]):
                 self.send_error(403)
                 return
             self.reply(json.dumps(monitor.check()), "application/json")
@@ -123,12 +144,27 @@ def serve(config, simulate_stall_path=None):
         def log_message(self, *_args):
             pass
 
-    servers = [http.server.ThreadingHTTPServer((address, config["port"]), Handler)
-               for address in ("127.0.0.1", config["listen_address"])]
+    loopback = http.server.ThreadingHTTPServer(("127.0.0.1", config["port"]), Handler)
     threading.Thread(target=monitor.run, daemon=True).start()
-    for server in servers[:-1]:
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-    servers[-1].serve_forever()
+
+    def serve_tailscale():
+        while True:
+            try:
+                server = http.server.ThreadingHTTPServer(
+                    (config["listen_address"], config["port"]), Handler)
+            except OSError as error:
+                print(f"cannot bind {config['listen_address']}: {error}; retrying", flush=True)
+                time.sleep(5)
+                continue
+            server.serve_forever()
+
+    threading.Thread(target=serve_tailscale, daemon=True).start()
+    return monitor, loopback
+
+
+def serve(config, simulate_stall_path=None):
+    _monitor, loopback = start(config, simulate_stall_path)
+    loopback.serve_forever()
 
 
 if __name__ == "__main__":

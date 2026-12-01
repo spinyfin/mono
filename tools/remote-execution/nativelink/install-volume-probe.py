@@ -60,14 +60,13 @@ def install(args):
     config_path.write_text(json.dumps(dict(paths=paths, log_dir=str(log_dir),
         port=9111, listen_address=args.listen_address, agent_labels=labels,
         agent_binary=args.agent_binary), indent=2) + "\n")
-    previous_hook = ("#!/bin/sh\nexec /usr/bin/python3 " +
+    # Leave a potentially stalled checkout before Python initializes itself.
+    hook = ("#!/bin/sh\nexec /usr/bin/env -C / /usr/bin/python3 " +
             shlex.quote(str(destination / "volume_agent_hook.py")) + " " +
             shlex.quote(str(config_path)) + "\n")
-    # Leave a potentially stalled checkout before Python initializes itself.
-    hook = previous_hook.replace("exec /usr/bin/python3", "exec /usr/bin/env -C / /usr/bin/python3")
     hook_paths = [Path(args.hooks_dir) / name for name in ("pre-checkout", "pre-command")]
     for path in hook_paths:
-        if path.exists() and path.read_text() not in (hook, previous_hook):
+        if path.exists() and path.read_text() != hook:
             raise ValueError(f"Existing {path}: integrate its behavior before installing")
     label = "com.brianduff.nativelink-volume"
     plist_path = home / "Library/LaunchAgents" / f"{label}.plist"

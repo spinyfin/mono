@@ -10,17 +10,40 @@ import urllib.request
 from volume_probe import Probe, sweep
 
 
+def request_check(config):
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{config['port']}/check", data=b"", method="POST")
+    with urllib.request.urlopen(request, timeout=7) as response:
+        return json.load(response)
+
+
 def check(config):
+    """Return 0 to run the job; 1 to fail it, disabling agents only for a sustained stall."""
     try:
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{config['port']}/check", data=b"", method="POST")
-        with urllib.request.urlopen(request, timeout=7) as response:
-            result = json.load(response)
-        if result["ok"]:
-            return 0
-        reason = json.dumps(result)
-    except (OSError, ValueError, KeyError) as error:
-        reason = f"volume probe unavailable: {error}; configured paths={config['paths']}"
+        result = request_check(config)
+    except (OSError, ValueError) as error:
+        # An exporter that is down or restarting is not evidence of a stall:
+        # fail this job, but leave the agents enabled.
+        print(f"VOLUME PROBE UNAVAILABLE: host={socket.gethostname()} {error}; failing "
+              f"this job without disabling agents; configured paths={config['paths']}",
+              file=sys.stderr, flush=True)
+        return 1
+    if not result.get("stalled", not result.get("ok")):
+        if not result.get("ok"):
+            print(f"VOLUME WARNING: host={socket.gethostname()} a path answered with an "
+                  f"error but did not stall: {json.dumps(result)}", file=sys.stderr, flush=True)
+        return 0
+    reason = json.dumps(result)
+    # One slow sweep fails this job; agents are disabled only when a second
+    # fresh sweep also stalls (or the exporter cannot confirm recovery).
+    try:
+        sustained = request_check(config).get("stalled", True)
+    except (OSError, ValueError):
+        sustained = False
+    if not sustained:
+        print(f"VOLUME SLOW: host={socket.gethostname()} {reason}; recovered on a second "
+              "sweep. Failing this job; agents stay enabled.", file=sys.stderr, flush=True)
+        return 1
     print(f"VOLUME STALL: host={socket.gethostname()} {reason}", file=sys.stderr, flush=True)
     print("Failing this job and disconnecting this agent. After resolving the privacy "
           "prompt, re-enable launchd labels listed in volume-health.json; see the "
