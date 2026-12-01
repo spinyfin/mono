@@ -42,6 +42,9 @@ struct Shared {
     /// Flips once per engine lifetime; kept outside the registry mutex so the
     /// per-poll check in `Tracked` does not contend on it.
     closed: AtomicBool,
+    /// Set once a drain has hit its deadline, so later shutdown calls (the
+    /// explicit one and `run`'s own) do not each pay the full timeout again.
+    drain_timed_out: AtomicBool,
     state: Mutex<State>,
     changed: Notify,
 }
@@ -78,7 +81,11 @@ impl Shared {
     /// teardown.
     async fn shutdown(&self, timeout: Duration) {
         self.cancel();
+        if self.drain_timed_out.load(Ordering::Acquire) {
+            return;
+        }
         if tokio::time::timeout(timeout, self.drained()).await.is_err() {
+            self.drain_timed_out.store(true, Ordering::Release);
             let stuck: Vec<String> = self
                 .state
                 .lock()
