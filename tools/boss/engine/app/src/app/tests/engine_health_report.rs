@@ -276,6 +276,16 @@ async fn engine_health_report_flags_dispatch_paused() {
         "body must surface the stored pause reason; got {:?}",
         issue.body,
     );
+    assert!(
+        issue.body.contains("dispatch toggle") && issue.body.contains("dragging it to Doing"),
+        "body must name the in-app actions; got {:?}",
+        issue.body,
+    );
+    assert!(
+        !issue.body.contains("bossctl"),
+        "body must not instruct CLI commands; got {:?}",
+        issue.body,
+    );
 }
 
 /// Pausing automation must surface a warning-severity `automation_paused`
@@ -346,6 +356,16 @@ async fn engine_health_report_flags_automation_paused() {
         issue.title.contains("ago") || issue.title.contains("since "),
         "title must include a human since/ago phrase; got {:?}",
         issue.title,
+    );
+    assert!(
+        issue.body.contains("automation toggle"),
+        "body must name the in-app toggle; got {:?}",
+        issue.body,
+    );
+    assert!(
+        !issue.body.contains("bossctl"),
+        "body must not instruct CLI commands; got {:?}",
+        issue.body,
     );
 }
 
