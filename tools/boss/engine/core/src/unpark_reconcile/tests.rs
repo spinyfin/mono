@@ -182,6 +182,7 @@ impl Fixture {
         flags
             .set("conflict_ladder_mechanical_rebase", ladder.is_some())
             .unwrap();
+        crate::review_guide_capture::pin_review_guide_flags_off(&flags);
         for flag in enabled {
             flags.set(flag, true).unwrap();
         }

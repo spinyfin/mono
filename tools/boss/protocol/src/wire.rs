@@ -21,19 +21,7 @@ pub use topics::*;
 mod envelope;
 pub use envelope::{FrontendEventEnvelope, FrontendRequestEnvelope, TaskListQuery, UnpopulatePreservedTask};
 
-fn default_pool_size() -> i64 {
-    1
-}
-
-/// Serde default for [`FrontendRequest::ProbeRun`]'s `interrupt` field.
-///
-/// `true`, so a payload written before the field existed gets the
-/// interrupting behaviour rather than the old wait-for-a-boundary one. That
-/// direction is deliberate: the boundary-only path is the one that silently
-/// lost probes, so an unspecified request must not opt into it by accident.
-fn default_probe_interrupt() -> bool {
-    true
-}
+mod request_support;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -105,7 +93,7 @@ pub enum FrontendRequest {
     AddHost {
         id: String,
         ssh_target: String,
-        #[serde(default = "default_pool_size")]
+        #[serde(default = "request_support::default_pool_size")]
         pool_size: i64,
         #[serde(default)]
         tags: Vec<String>,
@@ -937,6 +925,16 @@ pub enum FrontendRequest {
     /// version id is unknown).
     GetReviewGuideContent {
         version_id: String,
+    },
+
+    /// Diagnostic inspection of one review-guide generation run: phase
+    /// timestamps and source/prompt/model identities. Keyed by the
+    /// `pr_review_guide` execution id, or by the PR's root task id (latest
+    /// bound guide execution on that root). Replies with
+    /// [`FrontendEvent::ReviewGuideRun`], or [`FrontendEvent::WorkError`]
+    /// when the id is unknown or is not a review-guide run.
+    GetReviewGuideRun {
+        execution_id: String,
     },
 
     /// Series identity and current lifecycle for a PR's review guide, keyed
@@ -2003,7 +2001,7 @@ pub enum FrontendRequest {
         /// possibly a partial edit or an in-flight build — so a probe that
         /// genuinely can wait for a boundary should say so and let the
         /// worker finish.
-        #[serde(default = "default_probe_interrupt")]
+        #[serde(default = "request_support::default_probe_interrupt")]
         interrupt: bool,
     },
 
