@@ -1,0 +1,6 @@
+{
+  "provider_settings": {
+    "build_merge_group_checks_requested": true,
+    "cancel_when_merge_group_destroyed": true
+  }
+}

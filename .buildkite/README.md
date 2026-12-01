@@ -41,6 +41,27 @@ The full design is at [`tools/boss/docs/designs/boss-ci-buildkite-pipeline-mirro
   gce-agent-runbook.md    # Standing up a new Linux CI agent on GCE
 ```
 
+## Merge queue cancellation
+
+The `flunge/mono` pipeline uses Buildkite's [native GitHub merge queue integration](https://buildkite.com/docs/pipelines/tutorials/github-merge-queue). In **Pipeline Settings > GitHub > Merge queue checks**, enable **Build merge queues** and **Cancel builds for destroyed merge groups**. The repository's Buildkite webhook must subscribe to **Merge groups** (`merge_group`) events.
+
+These settings live in Buildkite, outside `pipeline.yml`. The checked-in [`merge-queue-provider-settings.json`](merge-queue-provider-settings.json) is the minimal [pipeline API update](https://buildkite.com/docs/apis/rest-api/pipelines#update-a-pipeline) payload. An administrator with pipeline write access can apply it using `bk` configured for the `flunge` organization:
+
+```sh
+bk api /pipelines/mono --method PATCH --data "$(cat .buildkite/merge-queue-provider-settings.json)"
+bk api /pipelines/mono | jq '.provider.settings | {build_merge_group_checks_requested, cancel_when_merge_group_destroyed}'
+```
+
+Both returned values must be `true`. Committing this file or uploading pipeline YAML alone does not apply the settings. Leave other provider settings and GitHub's merge queue concurrency and group size unchanged.
+
+Both settings were enabled and read back on `flunge/mono` on 2026-12-01; its existing GitHub webhook already subscribed to `merge_group`. The configuration is live independently of this file's deployment.
+
+Buildkite creates native merge queue builds from `merge_group.checks_requested`, ignoring the accompanying push to `gh-readonly-queue/*`. A destroyed-group event cancels the corresponding build on the Buildkite service, so cancellation does not need an available agent or a polling job. Cancellation stops pending jobs as well as running jobs; the latter use the agent's normal cancellation path to stop their Bazel invocation. New groups have their own commits and builds, so the old group's cancellation must not be posted against the replacement commit.
+
+If a failed check caused GitHub to discard the group, keep that failure as the diagnostic: Buildkite distinguishes a build canceled after reporting a failure in its summary. Do not rewrite commit statuses or cancel builds merely because another build failed. Native cancellation is scoped to the destroyed group. Existing ordinary branch builds from before the settings change are not evidence of native merge queue behavior.
+
+To verify an installation, record a real `merge_group.destroyed` delivery's head SHA and timestamp, then the matching Buildkite build's cancellation and job finish timestamps (target: about a minute). Include a scheduled job that never acquired an agent, and separately record a still-live group's matching GitHub ref and uncanceled build. Inspect commit statuses on both SHAs to confirm cancellation did not affect the live group or hide a previously reported failure. Do not remove unrelated pull requests from the queue to manufacture evidence.
+
 ## Pipeline shape
 
 ```
