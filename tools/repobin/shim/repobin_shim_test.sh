@@ -563,39 +563,61 @@ grace_kept="$(find "$grace_cache/shim-repobin" -mindepth 1 -maxdepth 1 -type d |
 [[ "$grace_kept" -eq 4 ]] || fail "grace window must protect recently used entries from eviction, got $grace_kept"
 
 lru_cache="$tmp/lru-shim-cache"
-for rev in 1 2 3; do
-  printf '%s\n' "fn main() { /* lru-rev-$rev */ }" > "$cached_ws_a/tools/repobin/src/main.rs"
-  run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$lru_cache" REPOBIN_SHIM_MAX_CACHE_ENTRIES=3 REPOBIN_SHIM_PRUNE_GRACE_SECS=0 bin/checkleft run
-  [[ $rc -eq 0 ]] || fail "lru rev $rev failed ($rc): $(cat "$tmp/stderr")"
+printf '%s\n' "fn main() { /* lru-rev-1 */ }" > "$cached_ws_a/tools/repobin/src/main.rs"
+run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$lru_cache" REPOBIN_SHIM_MAX_CACHE_ENTRIES=3 REPOBIN_SHIM_PRUNE_GRACE_SECS=0 bin/checkleft run
+[[ $rc -eq 0 ]] || fail "lru rev 1 failed ($rc): $(cat "$tmp/stderr")"
+rev1_dir="$(find "$lru_cache/shim-repobin" -mindepth 1 -maxdepth 1 -type d)"
+[[ -d "$rev1_dir" ]] || fail "expected rev1_dir in $lru_cache/shim-repobin"
+
+printf '%s\n' "fn main() { /* lru-rev-2 */ }" > "$cached_ws_a/tools/repobin/src/main.rs"
+run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$lru_cache" REPOBIN_SHIM_MAX_CACHE_ENTRIES=3 REPOBIN_SHIM_PRUNE_GRACE_SECS=0 bin/checkleft run
+[[ $rc -eq 0 ]] || fail "lru rev 2 failed ($rc): $(cat "$tmp/stderr")"
+rev2_dir=""
+for d in "$lru_cache/shim-repobin"/*; do
+  [[ -d "$d" && "$d" != "$rev1_dir" ]] && rev2_dir="$d"
 done
-# Age all three entries so rev 1 is oldest, then warm-hit rev 1 to refresh its .last-used.
+[[ -d "$rev2_dir" ]] || fail "expected rev2_dir in $lru_cache/shim-repobin"
+
+printf '%s\n' "fn main() { /* lru-rev-3 */ }" > "$cached_ws_a/tools/repobin/src/main.rs"
+run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$lru_cache" REPOBIN_SHIM_MAX_CACHE_ENTRIES=3 REPOBIN_SHIM_PRUNE_GRACE_SECS=0 bin/checkleft run
+[[ $rc -eq 0 ]] || fail "lru rev 3 failed ($rc): $(cat "$tmp/stderr")"
+rev3_dir=""
+for d in "$lru_cache/shim-repobin"/*; do
+  [[ -d "$d" && "$d" != "$rev1_dir" && "$d" != "$rev2_dir" ]] && rev3_dir="$d"
+done
+[[ -d "$rev3_dir" ]] || fail "expected rev3_dir in $lru_cache/shim-repobin"
+
+# Explicitly age rev 1 oldest, rev 2 second-oldest, rev 3 newest (both dir mtime
+# and .last-used), then warm-hit rev 1 so only rev 1's .last-used is refreshed
+# while its directory mtime remains the oldest.
 perl -e '
-  my ($dir) = @ARGV;
-  opendir(my $dh, $dir) or die $!;
-  my @ds = sort grep { !/^\./ && -d "$dir/$_" } readdir($dh);
-  closedir($dh);
-  my $t = time() - 300;
-  for my $d (@ds) {
-    utime($t, $t, "$dir/$d/.last-used", "$dir/$d");
-    $t += 10;
-  }
-' "$lru_cache/shim-repobin"
+  my ($d1, $d2, $d3) = @ARGV;
+  my $now = time();
+  utime($now - 300, $now - 300, "$d1/.last-used", $d1);
+  utime($now - 200, $now - 200, "$d2/.last-used", $d2);
+  utime($now - 100, $now - 100, "$d3/.last-used", $d3);
+' "$rev1_dir" "$rev2_dir" "$rev3_dir"
 printf '%s\n' "fn main() { /* lru-rev-1 */ }" > "$cached_ws_a/tools/repobin/src/main.rs"
 rm -f "$bazel_log"
 run_in "$cached_ws_a" env PATH="$decoy_dir:$nobazel_dir" REPOBIN_CACHE_DIR="$lru_cache" bin/checkleft run
 [[ $rc -eq 0 ]] || fail "lru rev-1 warm hit failed ($rc): $(cat "$tmp/stderr")"
 [[ ! -e "$bazel_log" ]] || fail "lru rev-1 warm hit unexpectedly invoked bazel"
-# Add rev 4 with max=3: rev-1 (recently hit) must survive!
+# Add rev 4 with max=3: rev 1 (recently hit via .last-used) must survive even
+# though its directory mtime is oldest, and rev 2 (now oldest by .last-used)
+# must be the entry evicted.
 printf '%s\n' "fn main() { /* lru-rev-4 */ }" > "$cached_ws_a/tools/repobin/src/main.rs"
 run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$lru_cache" REPOBIN_SHIM_MAX_CACHE_ENTRIES=3 REPOBIN_SHIM_PRUNE_GRACE_SECS=0 bin/checkleft run
 [[ $rc -eq 0 ]] || fail "lru rev-4 failed ($rc): $(cat "$tmp/stderr")"
+[[ -d "$rev1_dir" ]] || fail "rev 1 must survive LRU eviction after warm hit"
+[[ ! -e "$rev2_dir" ]] || fail "rev 2 (oldest remaining by .last-used) must be evicted"
+[[ -d "$rev3_dir" ]] || fail "rev 3 must survive LRU eviction"
 # Confirm rev-1 is still a warm hit without bazel.
 printf '%s\n' "fn main() { /* lru-rev-1 */ }" > "$cached_ws_a/tools/repobin/src/main.rs"
 rm -f "$bazel_log"
 run_in "$cached_ws_a" env PATH="$decoy_dir:$nobazel_dir" REPOBIN_CACHE_DIR="$lru_cache" bin/checkleft run
 [[ $rc -eq 0 ]] || fail "lru rev-1 should have survived eviction ($rc): $(cat "$tmp/stderr")"
-[[ ! -e "$bazel_log" ]] || fail "hot lru rev-1 was evicted instead of cold entry"
-pass "shim cache respects grace window and evicts LRU entries rather than hot ones"
+[[ ! -e "$bazel_log" ]] || fail "hot lru rev-1 was evicted instead of cold rev-2"
+pass "shim cache respects grace window and evicts oldest .last-used entry (rev 2) rather than hot rev 1"
 
 # 24. Inherited --action_env variables in .bazelrc and transitively loaded
 #     extension .bzl files invalidate the shim cache key.
@@ -621,5 +643,82 @@ run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$env_cache" CUSTOM_TOOL_FLAG=beta b
 [[ $rc -eq 0 ]] || fail "transitive bzl edit run failed ($rc): $(cat "$tmp/stderr")"
 [[ -f "$bazel_log" ]] || fail "editing transitively loaded .bzl file did not invalidate shim cache"
 pass "inherited --action_env values and transitive extension .bzl loads invalidate shim cache"
+
+# 25. Without Perl on PATH, the shim skips caching rather than serving a stale
+#     entry when a transitively loaded extension .bzl file changes.
+noperl_dir="$tmp/noperl"
+mkdir -p "$noperl_dir"
+ln -s /usr/bin/* "$noperl_dir/" 2> /dev/null || true
+ln -s /bin/* "$noperl_dir/" 2> /dev/null || true
+rm -f "$noperl_dir/perl" "$noperl_dir/bazel" "$noperl_dir/bazelisk"
+noperl_cache="$tmp/noperl-shim-cache"
+printf '%s\n' 'VER = "10"' > "$cached_ws_a/tools/ext/ver.bzl"
+rm -f "$bazel_log"
+run_in "$cached_ws_a" env PATH="$fake_dir:$decoy_dir:$noperl_dir" REPOBIN_CACHE_DIR="$noperl_cache" CUSTOM_TOOL_FLAG=beta bin/checkleft run
+[[ $rc -eq 0 ]] || fail "no-perl initial run failed ($rc): $(cat "$tmp/stderr")"
+[[ -f "$bazel_log" ]] || fail "no-perl initial run did not invoke bazel"
+if [[ -d "$noperl_cache/shim-repobin" ]] && [[ -n "$(find "$noperl_cache/shim-repobin" -mindepth 1 -maxdepth 1)" ]]; then
+  fail "no-perl run must not publish incomplete-key entries into shim-repobin/"
+fi
+printf '%s\n' 'VER = "11"' > "$cached_ws_a/tools/ext/ver.bzl"
+rm -f "$bazel_log"
+run_in "$cached_ws_a" env PATH="$fake_dir:$decoy_dir:$noperl_dir" REPOBIN_CACHE_DIR="$noperl_cache" CUSTOM_TOOL_FLAG=beta bin/checkleft run
+[[ $rc -eq 0 ]] || fail "no-perl post-edit run failed ($rc): $(cat "$tmp/stderr")"
+[[ -f "$bazel_log" ]] || fail "no-perl run after editing transitive .bzl must not use a stale shim entry"
+pass "without Perl on PATH, shim skips cache so transitive .bzl edits never serve a stale entry"
+
+# 26. Prune re-stats .last-used right before deletion so a concurrent warm hit
+#     that refreshes a victim after timestamp collection spares that entry.
+race_cache="$tmp/prune-race-cache"
+printf '%s\n' "fn main() { /* race-rev-1 */ }" > "$cached_ws_a/tools/repobin/src/main.rs"
+run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$race_cache" REPOBIN_SHIM_MAX_CACHE_ENTRIES=2 REPOBIN_SHIM_PRUNE_GRACE_SECS=0 bin/checkleft run
+[[ $rc -eq 0 ]] || fail "race rev 1 failed ($rc): $(cat "$tmp/stderr")"
+race_rev1_dir="$(find "$race_cache/shim-repobin" -mindepth 1 -maxdepth 1 -type d)"
+
+printf '%s\n' "fn main() { /* race-rev-2 */ }" > "$cached_ws_a/tools/repobin/src/main.rs"
+run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$race_cache" REPOBIN_SHIM_MAX_CACHE_ENTRIES=2 REPOBIN_SHIM_PRUNE_GRACE_SECS=0 bin/checkleft run
+[[ $rc -eq 0 ]] || fail "race rev 2 failed ($rc): $(cat "$tmp/stderr")"
+race_rev2_dir=""
+for d in "$race_cache/shim-repobin"/*; do
+  [[ -d "$d" && "$d" != "$race_rev1_dir" ]] && race_rev2_dir="$d"
+done
+
+# Age rev 1 oldest so it is selected as the victim when rev 3 is inserted.
+perl -e '
+  my ($d1, $d2) = @ARGV;
+  my $now = time();
+  utime($now - 300, $now - 300, "$d1/.last-used", $d1);
+  utime($now - 100, $now - 100, "$d2/.last-used", $d2);
+' "$race_rev1_dir" "$race_rev2_dir"
+
+# Hook runs right between timestamp collection and victim removal, simulating
+# a concurrent warm hit refreshing the chosen victim's .last-used.
+prune_hook="$tmp/prune-refresh-hook.sh"
+hook_log="$tmp/prune-hook.log"
+printf '%s\n' \
+  '#!/bin/sh' \
+  'dir="$1"; shift' \
+  'for v in "$@"; do' \
+  "  echo \"\$v\" >> '$hook_log'" \
+  '  touch "$dir/$v/.last-used"' \
+  'done' \
+  > "$prune_hook"
+chmod +x "$prune_hook"
+rm -f "$hook_log"
+
+printf '%s\n' "fn main() { /* race-rev-3 */ }" > "$cached_ws_a/tools/repobin/src/main.rs"
+run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$race_cache" REPOBIN_SHIM_MAX_CACHE_ENTRIES=2 REPOBIN_SHIM_PRUNE_GRACE_SECS=0 REPOBIN_SHIM_PRUNE_HOOK="$prune_hook" bin/checkleft run
+[[ $rc -eq 0 ]] || fail "race rev 3 failed ($rc): $(cat "$tmp/stderr")"
+[[ -f "$hook_log" ]] || fail "prune hook did not fire for victim"
+grep -qx "$(basename -- "$race_rev1_dir")" "$hook_log" || fail "expected rev 1 to be chosen as victim, got: $(cat "$hook_log")"
+[[ -d "$race_rev1_dir" ]] || fail "victim refreshed between stat and delete must be spared by prune re-stat"
+
+# Confirm rev 1 still serves a warm hit without Bazel.
+printf '%s\n' "fn main() { /* race-rev-1 */ }" > "$cached_ws_a/tools/repobin/src/main.rs"
+rm -f "$bazel_log"
+run_in "$cached_ws_a" env PATH="$decoy_dir:$nobazel_dir" REPOBIN_CACHE_DIR="$race_cache" bin/checkleft run
+[[ $rc -eq 0 ]] || fail "spared rev 1 warm hit failed ($rc): $(cat "$tmp/stderr")"
+[[ ! -e "$bazel_log" ]] || fail "spared rev 1 unexpectedly invoked bazel"
+pass "prune re-stat spares a victim concurrently refreshed between timestamp collection and deletion"
 
 echo "all repobin shim checks passed"

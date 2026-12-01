@@ -36,13 +36,6 @@ struct ManifestFile {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct InPlaceExecutable {
-    path: PathBuf,
-    sha256: String,
-    runfiles_digest: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ManifestEntry {
     env_key: String,
     content_key: String,
@@ -52,11 +45,10 @@ struct ManifestEntry {
     /// list for every witnessed package whose BUILD/BUILD.bazel calls `glob(`.
     #[serde(default)]
     glob_packages: BTreeMap<String, Vec<String>>,
-    /// When present, the target has non-trivial sibling `.runfiles` and runs
-    /// in place from this verified executable path (e.g. inside repobin's
-    /// dedicated output base) instead of being copied to `binaries/`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    in_place_executable: Option<InPlaceExecutable>,
+    /// True when the target has non-trivial runfiles materialized alongside
+    /// `binaries/<content_key>/bin` as `bin.runfiles/` and `bin.runfiles_manifest`.
+    #[serde(default)]
+    has_runfiles: bool,
 }
 
 #[derive(Debug)]
@@ -93,21 +85,13 @@ pub fn lookup_in(cache_root: &Path, repo_root: &Path, target: &str, env_key: &st
             continue;
         }
 
-        let bin = if let Some(in_place) = &entry.in_place_executable {
-            if !is_executable_file(&in_place.path)
-                || file_sha256(&in_place.path).as_deref() != Some(in_place.sha256.as_str())
-                || compute_runfiles_digest(&in_place.path).as_deref() != Some(in_place.runfiles_digest.as_str())
-            {
-                continue;
-            }
-            in_place.path.clone()
-        } else {
-            let bin = binary_path(cache_root, &entry.content_key);
-            if !is_executable_file(&bin) {
-                continue;
-            }
-            bin
-        };
+        let bin = binary_path(cache_root, &entry.content_key);
+        if !is_executable_file(&bin) {
+            continue;
+        }
+        if entry.has_runfiles && !runfiles_dir_for(&bin).is_dir() {
+            continue;
+        }
 
         let globs_match = entry.glob_packages.iter().all(|(pkg_dir, expected_files)| {
             let actual = glob_memo
@@ -162,9 +146,10 @@ pub fn record_in(
 /// evict any cached binary directories no longer referenced by any manifest.
 ///
 /// Targets with non-trivial sibling `.runfiles` trees or `.runfiles_manifest`
-/// entries are recorded as verified in-place manifest entries (checking both
-/// the executable SHA-256 and the runfiles digest on lookup) so warm runs skip
-/// Bazel while keeping their runfiles intact.
+/// entries have their runfiles resolved and materialized into the immutable
+/// `binaries/<content_key>/` directory alongside `bin` so concurrent rebuilds
+/// in the shared Bazel output base can never overwrite a warm hit's binary or
+/// runfiles.
 ///
 /// A short global `locks/cache-index.lock` serializes staging, manifest
 /// read-modify-write, and pruning across repositories without holding the
@@ -191,29 +176,12 @@ fn record_snapshot_in_with_hook<F: FnOnce()>(
         return Ok(None);
     }
 
-    let in_place_executable = if has_non_trivial_runfiles(executable_path) {
-        let Some(exe_sha) = file_sha256(executable_path) else {
-            return Ok(None);
-        };
-        let Some(runfiles_digest) = compute_runfiles_digest(executable_path) else {
-            return Ok(None);
-        };
-        Some(InPlaceExecutable {
-            path: executable_path.to_path_buf(),
-            sha256: exe_sha,
-            runfiles_digest,
-        })
-    } else {
-        None
-    };
-
+    let has_runfiles = has_non_trivial_runfiles(executable_path);
     let content_key = compute_content_key(env_key, &inputs.witnesses, &inputs.glob_packages);
     let _index_lock = lock_exclusive_file(&cache_root.join(LOCKS_SUBDIR), CACHE_INDEX_LOCK_FILE, None)?;
 
-    let resolved_bin = if in_place_executable.is_some() {
-        executable_path.to_path_buf()
-    } else {
-        stage_cached_binary(cache_root, &content_key, executable_path)?
+    let Some(resolved_bin) = stage_cached_binary(cache_root, &content_key, executable_path, has_runfiles)? else {
+        return Ok(None);
     };
 
     after_stage();
@@ -244,7 +212,7 @@ fn record_snapshot_in_with_hook<F: FnOnce()>(
             content_key,
             witnesses: inputs.witnesses.clone(),
             glob_packages: inputs.glob_packages.clone(),
-            in_place_executable,
+            has_runfiles,
         },
     );
     manifest.entries.truncate(MAX_MANIFEST_ENTRIES);
@@ -278,9 +246,7 @@ fn prune_unreferenced_binaries(cache_root: &Path) {
             && manifest.version == CACHE_VERSION
         {
             for item in manifest.entries {
-                if item.in_place_executable.is_none() {
-                    referenced.insert(item.content_key);
-                }
+                referenced.insert(item.content_key);
             }
         }
     }
@@ -293,6 +259,9 @@ fn prune_unreferenced_binaries(cache_root: &Path) {
         let Some(name_str) = name.to_str() else {
             continue;
         };
+        if name_str.starts_with('.') {
+            continue;
+        }
         if !referenced.contains(name_str) {
             let _ = fs::remove_dir_all(entry.path());
         }
@@ -368,77 +337,221 @@ fn dir_has_non_trivial_runfiles(dir: &Path, canon_exe: &Path) -> bool {
     false
 }
 
-/// Compute a deterministic SHA-256 over the runfiles backing `executable_path`
-/// (preferring `<exe>.runfiles_manifest`, falling back to `<exe>.runfiles/`).
-/// Returns `None` if a referenced runfile is missing or unreadable so warm
-/// lookups fall back to Bazel instead of serving a broken or stale runfiles tree.
-fn compute_runfiles_digest(executable_path: &Path) -> Option<String> {
-    let mut manifest_os = OsString::from(executable_path.as_os_str());
-    manifest_os.push(".runfiles_manifest");
-    let manifest_path = PathBuf::from(manifest_os);
-    if let Ok(contents) = fs::read_to_string(&manifest_path) {
-        let mut entries: Vec<(String, String)> = Vec::new();
+fn runfiles_dir_for(executable_path: &Path) -> PathBuf {
+    let mut os = OsString::from(executable_path.as_os_str());
+    os.push(".runfiles");
+    PathBuf::from(os)
+}
+
+fn runfiles_manifest_for(executable_path: &Path) -> PathBuf {
+    let mut os = OsString::from(executable_path.as_os_str());
+    os.push(".runfiles_manifest");
+    PathBuf::from(os)
+}
+
+const MAX_RUNFILES_DEPTH: usize = 64;
+
+/// Copy a file (following symlinks) to `dest`, preserving whether it is
+/// executable. Returns `Ok(false)` if the source cannot be read (e.g. broken
+/// symlink) so the caller can decline caching without failing execution.
+fn copy_materialized_file(source: &Path, dest: &Path, err_path: &Path) -> Result<bool, RepobinError> {
+    let Ok(meta) = fs::metadata(source) else {
+        return Ok(false);
+    };
+    if !meta.is_file() {
+        return Ok(false);
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|source| RepobinError::CreateCacheDir {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    fs::copy(source, dest).map_err(|source| RepobinError::WriteCacheMetadata {
+        path: err_path.to_path_buf(),
+        source,
+    })?;
+    let mode = if meta.permissions().mode() & 0o111 != 0 {
+        0o755
+    } else {
+        0o644
+    };
+    fs::set_permissions(dest, fs::Permissions::from_mode(mode)).map_err(|source| RepobinError::WriteCacheMetadata {
+        path: err_path.to_path_buf(),
+        source,
+    })?;
+    Ok(true)
+}
+
+struct MaterializeCtx<'a> {
+    final_runfiles_dir: &'a Path,
+    manifest_entries: &'a mut BTreeMap<String, PathBuf>,
+    err_path: &'a Path,
+}
+
+fn copy_materialized_dir(
+    source_dir: &Path,
+    dest_dir: &Path,
+    rel_prefix: &str,
+    ctx: &mut MaterializeCtx<'_>,
+    depth: usize,
+    skip_top_manifest: bool,
+) -> Result<bool, RepobinError> {
+    if depth > MAX_RUNFILES_DEPTH {
+        return Ok(false);
+    }
+    let Ok(entries) = fs::read_dir(source_dir) else {
+        return Ok(false);
+    };
+    fs::create_dir_all(dest_dir).map_err(|source| RepobinError::CreateCacheDir {
+        path: dest_dir.to_path_buf(),
+        source,
+    })?;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return Ok(false);
+        };
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            return Ok(false);
+        };
+        if skip_top_manifest && depth == 0 && name_str == "MANIFEST" {
+            continue;
+        }
+        let child_rel = if rel_prefix.is_empty() {
+            name_str.to_string()
+        } else {
+            format!("{rel_prefix}/{name_str}")
+        };
+        if !is_safe_rel_path(&child_rel) {
+            return Ok(false);
+        }
+        let src_path = entry.path();
+        let Ok(meta) = fs::metadata(&src_path) else {
+            return Ok(false);
+        };
+        let dst_path = dest_dir.join(name_str);
+        if meta.is_dir() {
+            if !copy_materialized_dir(&src_path, &dst_path, &child_rel, ctx, depth + 1, false)? {
+                return Ok(false);
+            }
+        } else if meta.is_file() {
+            if !copy_materialized_file(&src_path, &dst_path, ctx.err_path)? {
+                return Ok(false);
+            }
+            ctx.manifest_entries
+                .insert(child_rel.clone(), ctx.final_runfiles_dir.join(&child_rel));
+        } else {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Resolve and materialize `source_exe`'s runfiles into `staging_runfiles_dir`
+/// and emit rewritten `bin.runfiles_manifest` + `bin.runfiles/MANIFEST` files
+/// pointing at `final_runfiles_dir`. Returns `Ok(false)` if any runfile cannot
+/// be safely materialized (e.g. broken symlink or unsafe path).
+fn materialize_runfiles(
+    source_exe: &Path,
+    staging_runfiles_dir: &Path,
+    staging_manifest: &Path,
+    final_runfiles_dir: &Path,
+    err_path: &Path,
+) -> Result<bool, RepobinError> {
+    let mut manifest_entries: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let src_manifest = runfiles_manifest_for(source_exe);
+    if let Ok(contents) = fs::read_to_string(&src_manifest) {
+        fs::create_dir_all(staging_runfiles_dir).map_err(|source| RepobinError::CreateCacheDir {
+            path: staging_runfiles_dir.to_path_buf(),
+            source,
+        })?;
         for raw_line in contents.lines() {
             let line = raw_line.trim();
             if line.is_empty() {
                 continue;
             }
             let (rlocation, target) = match line.split_once(' ') {
-                Some((k, v)) => (k.to_string(), v.trim().to_string()),
-                None => (line.to_string(), String::new()),
+                Some((k, v)) => (k, v.trim()),
+                None => (line, ""),
             };
-            entries.push((rlocation, target));
-        }
-        entries.sort();
-
-        let mut hasher = Sha256::new();
-        update_framed(&mut hasher, "runfiles_kind", b"manifest");
-        update_framed(&mut hasher, "count", &(entries.len() as u64).to_le_bytes());
-        for (rlocation, target) in entries {
-            update_framed(&mut hasher, "rlocation", rlocation.as_bytes());
+            if rlocation == "MANIFEST" {
+                continue;
+            }
+            if !is_safe_rel_path(rlocation) {
+                return Ok(false);
+            }
+            let dest_path = staging_runfiles_dir.join(rlocation);
             if target.is_empty() {
-                update_framed(&mut hasher, "empty_target", b"");
+                if let Some(parent) = dest_path.parent() {
+                    fs::create_dir_all(parent).map_err(|source| RepobinError::CreateCacheDir {
+                        path: parent.to_path_buf(),
+                        source,
+                    })?;
+                }
+                fs::write(&dest_path, b"").map_err(|source| RepobinError::WriteCacheMetadata {
+                    path: err_path.to_path_buf(),
+                    source,
+                })?;
+                manifest_entries.insert(rlocation.to_string(), final_runfiles_dir.join(rlocation));
             } else {
-                let sha = file_sha256(Path::new(&target))?;
-                update_framed(&mut hasher, "target_sha", sha.as_bytes());
+                let target_path = Path::new(target);
+                let Ok(meta) = fs::metadata(target_path) else {
+                    return Ok(false);
+                };
+                if meta.is_dir() {
+                    let mut ctx = MaterializeCtx {
+                        final_runfiles_dir,
+                        manifest_entries: &mut manifest_entries,
+                        err_path,
+                    };
+                    if !copy_materialized_dir(target_path, &dest_path, rlocation, &mut ctx, 0, false)? {
+                        return Ok(false);
+                    }
+                    manifest_entries.insert(rlocation.to_string(), final_runfiles_dir.join(rlocation));
+                } else if meta.is_file() {
+                    if !copy_materialized_file(target_path, &dest_path, err_path)? {
+                        return Ok(false);
+                    }
+                    manifest_entries.insert(rlocation.to_string(), final_runfiles_dir.join(rlocation));
+                } else {
+                    return Ok(false);
+                }
             }
         }
-        return Some(hex_digest(hasher));
-    }
-
-    let mut runfiles_os = OsString::from(executable_path.as_os_str());
-    runfiles_os.push(".runfiles");
-    let runfiles_dir = PathBuf::from(runfiles_os);
-    if !runfiles_dir.is_dir() {
-        return None;
-    }
-
-    let mut files = BTreeMap::new();
-    collect_runfiles_dir_hashes(&runfiles_dir, &runfiles_dir, &mut files)?;
-    let mut hasher = Sha256::new();
-    update_framed(&mut hasher, "runfiles_kind", b"tree");
-    update_framed(&mut hasher, "count", &(files.len() as u64).to_le_bytes());
-    for (rel, sha) in files {
-        update_framed(&mut hasher, "rel", rel.as_bytes());
-        update_framed(&mut hasher, "sha", sha.as_bytes());
-    }
-    Some(hex_digest(hasher))
-}
-
-fn collect_runfiles_dir_hashes(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) -> Option<()> {
-    let entries = fs::read_dir(dir).ok()?;
-    for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path).ok()?;
-        if meta.file_type().is_dir() {
-            collect_runfiles_dir_hashes(root, &path, out)?;
-        } else {
-            let rel = path.strip_prefix(root).ok()?;
-            let sha = file_sha256(&path)?;
-            out.insert(slash_path(rel), sha);
+    } else {
+        let src_dir = runfiles_dir_for(source_exe);
+        if !src_dir.is_dir() {
+            return Ok(false);
+        }
+        let mut ctx = MaterializeCtx {
+            final_runfiles_dir,
+            manifest_entries: &mut manifest_entries,
+            err_path,
+        };
+        if !copy_materialized_dir(&src_dir, staging_runfiles_dir, "", &mut ctx, 0, true)? {
+            return Ok(false);
         }
     }
-    Some(())
+
+    let mut manifest_text = String::new();
+    for (rlocation, final_target) in &manifest_entries {
+        manifest_text.push_str(rlocation);
+        manifest_text.push(' ');
+        manifest_text.push_str(&final_target.to_string_lossy());
+        manifest_text.push('\n');
+    }
+    fs::write(staging_manifest, manifest_text.as_bytes()).map_err(|source| RepobinError::WriteCacheMetadata {
+        path: err_path.to_path_buf(),
+        source,
+    })?;
+    fs::write(staging_runfiles_dir.join("MANIFEST"), manifest_text.as_bytes()).map_err(|source| {
+        RepobinError::WriteCacheMetadata {
+            path: err_path.to_path_buf(),
+            source,
+        }
+    })?;
+    Ok(true)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -612,52 +725,95 @@ fn compute_content_key(
     hex_digest(hasher)
 }
 
-fn stage_cached_binary(cache_root: &Path, content_key: &str, source_exe: &Path) -> Result<PathBuf, RepobinError> {
-    let dest = binary_path(cache_root, content_key);
+fn stage_cached_binary(
+    cache_root: &Path,
+    content_key: &str,
+    source_exe: &Path,
+    has_runfiles: bool,
+) -> Result<Option<PathBuf>, RepobinError> {
+    let entry_dir = binary_entry_dir(cache_root, content_key);
+    let dest = entry_dir.join(CACHED_BIN_NAME);
     if is_executable_file(&dest)
+        && (!has_runfiles || runfiles_dir_for(&dest).is_dir())
         && let (Some(existing_sha), Some(source_sha)) = (file_sha256(&dest), file_sha256(source_exe))
         && existing_sha == source_sha
     {
-        return Ok(dest);
+        return Ok(Some(dest));
     }
 
-    let parent = dest.parent().expect("binary path has parent");
-    fs::create_dir_all(parent).map_err(|source| RepobinError::CreateCacheDir {
-        path: parent.to_path_buf(),
+    let binaries_dir = cache_root.join(BINARIES_SUBDIR);
+    fs::create_dir_all(&binaries_dir).map_err(|source| RepobinError::CreateCacheDir {
+        path: binaries_dir.clone(),
         source,
     })?;
 
-    // Always write into a brand-new temporary inode and atomically rename into
-    // place: overwriting an executable in-place corrupts macOS arm64 kernel
-    // vnode code-signing caches (SIGKILL) and fails with ETXTBSY on Linux if
-    // another process is concurrently executing the binary.
-    let tmp = tempfile::Builder::new()
-        .prefix(".repobin-bin-")
-        .suffix(".tmp")
-        .tempfile_in(parent)
+    // Stage into a brand-new temporary sibling directory and atomically rename
+    // into `binaries/<content_key>/`:
+    //   - never overwrites an executable in-place (avoids macOS arm64 kernel
+    //     vnode code-signing cache SIGKILL and Linux ETXTBSY);
+    //   - makes `bin` and its materialized `bin.runfiles/` + `bin.runfiles_manifest`
+    //     appear together atomically for lock-free warm lookups.
+    let staging_dir = tempfile::Builder::new()
+        .prefix(".staging-")
+        .tempdir_in(&binaries_dir)
         .map_err(|source| RepobinError::WriteCacheMetadata {
             path: dest.clone(),
             source,
         })?;
-    let tmp_path = tmp.into_temp_path();
-    fs::copy(source_exe, &tmp_path).map_err(|source| RepobinError::WriteCacheMetadata {
+    let staged_bin = staging_dir.path().join(CACHED_BIN_NAME);
+    fs::copy(source_exe, &staged_bin).map_err(|source| RepobinError::WriteCacheMetadata {
         path: dest.clone(),
         source,
     })?;
-    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755)).map_err(|source| {
+    fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o755)).map_err(|source| {
         RepobinError::WriteCacheMetadata {
             path: dest.clone(),
             source,
         }
     })?;
-    tmp_path
-        .persist(&dest)
-        .map_err(|err| RepobinError::WriteCacheMetadata {
-            path: dest.clone(),
-            source: err.error,
-        })?;
 
-    Ok(dest)
+    if has_runfiles {
+        let staging_runfiles_dir = runfiles_dir_for(&staged_bin);
+        let staging_manifest = runfiles_manifest_for(&staged_bin);
+        let final_runfiles_dir = runfiles_dir_for(&dest);
+        if !materialize_runfiles(
+            source_exe,
+            &staging_runfiles_dir,
+            &staging_manifest,
+            &final_runfiles_dir,
+            &dest,
+        )? {
+            return Ok(None);
+        }
+    }
+
+    // Move any pre-existing directory aside before renaming the fresh staging
+    // directory into place (rename(2) cannot replace a non-empty directory).
+    let stale_dir = if entry_dir.exists() {
+        let stale = binaries_dir.join(format!(".stale-{content_key}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&stale);
+        fs::rename(&entry_dir, &stale).map_err(|source| RepobinError::WriteCacheMetadata {
+            path: dest.clone(),
+            source,
+        })?;
+        Some(stale)
+    } else {
+        None
+    };
+
+    let staging_path = staging_dir.keep();
+    if let Err(source) = fs::rename(&staging_path, &entry_dir) {
+        let _ = fs::remove_dir_all(&staging_path);
+        if let Some(stale) = stale_dir {
+            let _ = fs::rename(&stale, &entry_dir);
+        }
+        return Err(RepobinError::WriteCacheMetadata { path: dest, source });
+    }
+    if let Some(stale) = stale_dir {
+        let _ = fs::remove_dir_all(&stale);
+    }
+
+    Ok(Some(dest))
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -683,8 +839,12 @@ fn manifest_path(cache_root: &Path, target: &str) -> PathBuf {
     cache_root.join(MANIFESTS_SUBDIR).join(format!("{hex}.json"))
 }
 
+fn binary_entry_dir(cache_root: &Path, content_key: &str) -> PathBuf {
+    cache_root.join(BINARIES_SUBDIR).join(content_key)
+}
+
 fn binary_path(cache_root: &Path, content_key: &str) -> PathBuf {
-    cache_root.join(BINARIES_SUBDIR).join(content_key).join(CACHED_BIN_NAME)
+    binary_entry_dir(cache_root, content_key).join(CACHED_BIN_NAME)
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), RepobinError> {
@@ -970,7 +1130,7 @@ mod tests {
                 content_key: "deadbeef".into(),
                 witnesses: BTreeMap::from([("BUILD.bazel".into(), "00".into())]),
                 glob_packages: BTreeMap::new(),
-                in_place_executable: None,
+                has_runfiles: false,
             }],
         };
         fs::write(&entry, serde_json::to_vec(&bad).unwrap()).unwrap();
@@ -1030,8 +1190,8 @@ mod tests {
     }
 
     #[test]
-    fn non_trivial_runfiles_cache_in_place_and_invalidate_on_binary_or_runfile_change() {
-        use std::os::unix::fs::PermissionsExt;
+    fn non_trivial_runfiles_stage_materialized_into_immutable_cache_and_prune() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
 
         let temp = TempDir::new().unwrap();
         let cache_root = temp.path().join("cache");
@@ -1064,49 +1224,196 @@ mod tests {
             cached.starts_with(cache_root.join("binaries")),
             "trivial runfiles target must stage into binaries/"
         );
+        assert!(
+            !super::runfiles_dir_for(&cached).exists(),
+            "trivial runfiles target should not materialize bin.runfiles/"
+        );
 
-        // Adding an actual data file in runfiles_manifest caches an in-place manifest
-        // entry pointing at `exe` (not copied into `binaries/`) so warm runs skip Bazel.
-        let data_file = repo_root.join("tools/tool/data.txt");
-        touch(&data_file, "hello-v1");
+        // Adding a symlinked data file in runfiles_manifest materializes both the
+        // executable and the resolved runfiles tree inside `binaries/<content_key>/`.
+        let real_data = repo_root.join("tools/tool/real_data.txt");
+        let data_link = repo_root.join("tools/tool/data.txt");
+        touch(&real_data, "hello-v1");
+        symlink(&real_data, &data_link).unwrap();
         touch(
             &manifest,
             &format!(
                 "_main/tools/tool/tool {}\n_main/tools/tool/data.txt {}\n_repo_mapping {}\n",
                 exe.display(),
-                data_file.display(),
+                data_link.display(),
                 repo_mapping.display()
             ),
         );
-        let in_place = record_in(&cache_root, &repo_root, target, &env_key, &exe, &[])
+        let staged = record_in(&cache_root, &repo_root, target, &env_key, &exe, &[])
             .unwrap()
-            .expect("non-trivial runfiles target must record in-place manifest entry");
-        assert_eq!(
-            in_place, exe,
-            "non-trivial runfiles target must execute in place rather than copying into binaries/"
+            .expect("non-trivial runfiles target must stage into immutable binaries/");
+        assert!(
+            staged.starts_with(cache_root.join("binaries")),
+            "non-trivial runfiles target must stage into binaries/<content_key>/"
         );
+        let staged_data = super::runfiles_dir_for(&staged).join("_main/tools/tool/data.txt");
+        assert!(
+            !fs::symlink_metadata(&staged_data).unwrap().file_type().is_symlink(),
+            "staged runfile must be materialized, not a symlink into workspace/output_base"
+        );
+        assert_eq!(fs::read_to_string(&staged_data).unwrap(), "hello-v1");
+
+        // Rewritten manifest must point at the materialized copy inside binaries/.
+        let staged_manifest = fs::read_to_string(super::runfiles_manifest_for(&staged)).unwrap();
+        assert!(
+            staged_manifest.contains(&format!("_main/tools/tool/data.txt {}", staged_data.display())),
+            "staged runfiles_manifest must reference materialized path: {staged_manifest}"
+        );
+
+        // Warm lookup serves the immutable staged path and survives deletion of
+        // the original output-base binary and runfiles.
+        fs::remove_file(&exe).unwrap();
+        fs::remove_file(&manifest).unwrap();
+        fs::remove_file(&real_data).unwrap();
         assert_eq!(
             lookup_in(&cache_root, &repo_root, target, &env_key),
-            Some(exe.clone()),
-            "warm lookup for intact in-place runfiles target must hit without Bazel"
+            Some(staged.clone()),
+            "warm lookup for materialized runfiles target must hit without Bazel"
+        );
+        assert_eq!(fs::read_to_string(&staged_data).unwrap(), "hello-v1");
+    }
+
+    #[test]
+    fn warm_runfiles_dispatch_survives_concurrent_rebuild_in_shared_output_base() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::process::Command;
+
+        let temp = TempDir::new().unwrap();
+        let cache_root = temp.path().join("cache");
+        let shared_output_base = temp
+            .path()
+            .join("bazel-output-base/mono/execroot/_main/bazel-bin/tools/tool");
+        let shared_exe = shared_output_base.join("tool");
+        let shared_manifest = shared_output_base.join("tool.runfiles_manifest");
+        let shared_repo_mapping = shared_output_base.join("repo_mapping");
+        let target = "//tools/tool:tool";
+
+        // Workspace A (rev 1) builds into the shared output base.
+        let ws_a = temp.path().join("ws-a");
+        touch(&ws_a.join("MODULE.bazel"), "module(name = \"mono\")\n");
+        touch(
+            &ws_a.join("tools/tool/BUILD.bazel"),
+            "sh_binary(name = \"tool\", data = [\"data.txt\"]) # rev1\n",
+        );
+        let data_a = ws_a.join("tools/tool/data.txt");
+        touch(&data_a, "payload-rev1");
+        let link_in_ob = shared_output_base.join("data_link.txt");
+        fs::create_dir_all(&shared_output_base).unwrap();
+        symlink(&data_a, &link_in_ob).unwrap();
+        touch(&shared_repo_mapping, "");
+        touch(
+            &shared_exe,
+            concat!(
+                "#!/bin/sh\n",
+                "set -eu\n",
+                "dir_val=\"$(cat \"$0.runfiles/_main/tools/tool/data.txt\")\"\n",
+                "mf_path=\"$(awk '$1 == \"_main/tools/tool/data.txt\" { print $2 }' \"$0.runfiles_manifest\")\"\n",
+                "mf_val=\"$(cat \"$mf_path\")\"\n",
+                "printf 'rev1:%s:%s\\n' \"$dir_val\" \"$mf_val\"\n",
+            ),
+        );
+        fs::set_permissions(&shared_exe, fs::Permissions::from_mode(0o755)).unwrap();
+        touch(
+            &shared_manifest,
+            &format!(
+                "_main/tools/tool/tool {}\n_main/tools/tool/data.txt {}\n_repo_mapping {}\n",
+                shared_exe.display(),
+                link_in_ob.display(),
+                shared_repo_mapping.display()
+            ),
         );
 
-        // Mutating a runfile on disk (e.g. another branch overwriting the dedicated
-        // output base) must invalidate the in-place hit even if `exe` bytes are unchanged.
-        touch(&data_file, "hello-v2");
-        assert!(
-            lookup_in(&cache_root, &repo_root, target, &env_key).is_none(),
-            "changed runfile content must invalidate in-place runfiles hit"
+        let env_a = env_key_for(&ws_a, target);
+        let staged_a = record_in(&cache_root, &ws_a, target, &env_a, &shared_exe, &[])
+            .unwrap()
+            .expect("staged rev 1");
+
+        // Warm lookup for ws_a validates and returns the cached path.
+        // Pause here — before exec — while ws_b rebuilds rev 2 into the exact
+        // same shared output base path.
+        let warm_bin_a = lookup_in(&cache_root, &ws_a, target, &env_a).expect("warm hit for ws_a");
+        assert_eq!(warm_bin_a, staged_a);
+
+        // Workspace B (rev 2) rebuilds into the same shared_exe and overwrites
+        // both the binary and the runfiles symlink/manifest in place.
+        let ws_b = temp.path().join("ws-b");
+        touch(&ws_b.join("MODULE.bazel"), "module(name = \"mono\")\n");
+        touch(
+            &ws_b.join("tools/tool/BUILD.bazel"),
+            "sh_binary(name = \"tool\", data = [\"data.txt\"]) # rev2\n",
+        );
+        let data_b = ws_b.join("tools/tool/data.txt");
+        touch(&data_b, "payload-rev2");
+        fs::remove_file(&link_in_ob).unwrap();
+        symlink(&data_b, &link_in_ob).unwrap();
+        touch(
+            &shared_exe,
+            concat!(
+                "#!/bin/sh\n",
+                "set -eu\n",
+                "dir_val=\"$(cat \"$0.runfiles/_main/tools/tool/data.txt\")\"\n",
+                "mf_path=\"$(awk '$1 == \"_main/tools/tool/data.txt\" { print $2 }' \"$0.runfiles_manifest\")\"\n",
+                "mf_val=\"$(cat \"$mf_path\")\"\n",
+                "printf 'rev2:%s:%s\\n' \"$dir_val\" \"$mf_val\"\n",
+            ),
+        );
+        fs::set_permissions(&shared_exe, fs::Permissions::from_mode(0o755)).unwrap();
+        touch(
+            &shared_manifest,
+            &format!(
+                "_main/tools/tool/tool {}\n_main/tools/tool/data.txt {}\n_repo_mapping {}\n",
+                shared_exe.display(),
+                link_in_ob.display(),
+                shared_repo_mapping.display()
+            ),
         );
 
-        // Restoring data_file restores hit; overwriting `exe` must also invalidate.
-        touch(&data_file, "hello-v1");
-        assert_eq!(lookup_in(&cache_root, &repo_root, target, &env_key), Some(exe.clone()));
-        touch(&exe, "#!/bin/sh\necho overwritten\n");
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        let env_b = env_key_for(&ws_b, target);
+        let staged_b = record_in(&cache_root, &ws_b, target, &env_b, &shared_exe, &[])
+            .unwrap()
+            .expect("staged rev 2");
+        assert_ne!(staged_a, staged_b);
+
+        // Now resume ws_a's paused warm dispatch AFTER rev 2 overwrote the
+        // shared output base: both the executed binary and its later runfile
+        // reads must still belong to rev 1.
+        let out_a = Command::new(&warm_bin_a).output().expect("exec rev 1 binary");
         assert!(
-            lookup_in(&cache_root, &repo_root, target, &env_key).is_none(),
-            "overwritten in-place binary must invalidate cache hit"
+            out_a.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out_a.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out_a.stdout).trim(),
+            "rev1:payload-rev1:payload-rev1"
+        );
+
+        // Rev 2's cached binary reads rev 2's materialized runfiles.
+        let out_b = Command::new(&staged_b).output().expect("exec rev 2 binary");
+        assert!(
+            out_b.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out_b.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out_b.stdout).trim(),
+            "rev2:payload-rev2:payload-rev2"
+        );
+
+        // Even after deleting the entire shared output base, rev 1 still runs cleanly.
+        fs::remove_dir_all(&shared_output_base).unwrap();
+        let out_a_after_rm = Command::new(&warm_bin_a)
+            .output()
+            .expect("exec rev 1 after output_base rm");
+        assert!(out_a_after_rm.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out_a_after_rm.stdout).trim(),
+            "rev1:payload-rev1:payload-rev1"
         );
     }
 

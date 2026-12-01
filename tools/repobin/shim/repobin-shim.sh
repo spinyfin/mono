@@ -517,26 +517,6 @@ emit_module_bazel_refs() {
         print "$k\n";
       }
     ' "$root"
-  else
-    awk '
-      {
-        sub(/#.*/, "")
-        line = $0
-        while (match(line, /"(@@)?\/\/[^"]+"/)) {
-          lit = substr(line, RSTART + 1, RLENGTH - 2)
-          sub(/^@@/, "", lit)
-          sub(/^\/\//, "", lit)
-          if (index(lit, ":") > 0) {
-            pkg = substr(lit, 1, index(lit, ":") - 1)
-            file = substr(lit, index(lit, ":") + 1)
-            print (pkg == "" ? file : pkg "/" file)
-          } else {
-            print lit
-          }
-          line = substr(line, RSTART + RLENGTH)
-        }
-      }
-    ' "$root/MODULE.bazel" | LC_ALL=C sort -u
   fi
 }
 
@@ -680,8 +660,10 @@ touch_shim_last_used() {
 # Prune old entries in shim-repobin/ to keep at most REPOBIN_SHIM_MAX_CACHE_ENTRIES
 # (default 16) most recently used directories (by `.last-used` mtime, falling
 # back to directory mtime), never removing the active key or any entry used
-# within REPOBIN_SHIM_PRUNE_GRACE_SECS (default 60s) so a concurrent lock-free
-# warm hit cannot race with eviction.
+# within REPOBIN_SHIM_PRUNE_GRACE_SECS (default 60s). Each candidate victim is
+# re-statted immediately before removal so a concurrent warm hit that refreshed
+# `.last-used` after the initial snapshot spares the entry, and eviction
+# atomically renames the directory to a hidden tombstone before `rm -rf`.
 prune_shim_cache() {
   local keep_key="$1"
   local max_entries="${REPOBIN_SHIM_MAX_CACHE_ENTRIES:-16}"
@@ -703,6 +685,7 @@ prune_shim_cache() {
       }
       @entries = sort { $last_used{$b} <=> $last_used{$a} || $a cmp $b } @entries;
       my $kept = 0;
+      my @victims;
       for my $e (@entries) {
         if ($e eq $keep || $kept < $max) {
           $kept++;
@@ -711,25 +694,60 @@ prune_shim_cache() {
         if ($grace > 0 && ($now - $last_used{$e}) < $grace) {
           next;
         }
-        print "$e\n";
+        push @victims, $e;
       }
-    ' "$shim_dir" "$keep_key" "$max_entries" "$grace_secs" | while IFS= read -r victim; do
-      [[ -n "$victim" ]] && rm -rf "$shim_dir/$victim"
+      if (@victims && defined $ENV{REPOBIN_SHIM_PRUNE_HOOK} && length $ENV{REPOBIN_SHIM_PRUNE_HOOK}) {
+        system($ENV{REPOBIN_SHIM_PRUNE_HOOK}, $dir, @victims);
+      }
+      for my $e (@victims) {
+        my @st = stat("$dir/$e/.last-used");
+        @st = stat("$dir/$e") unless @st;
+        next unless @st;
+        my $fresh = $st[9] // 0;
+        my $now2 = time();
+        if ($fresh > $last_used{$e} || ($grace > 0 && ($now2 - $fresh) < $grace)) {
+          next;
+        }
+        my $tombstone = "$dir/.evict-$e-$$";
+        if (rename("$dir/$e", $tombstone)) {
+          print "$tombstone\n";
+        }
+      }
+    ' "$shim_dir" "$keep_key" "$max_entries" "$grace_secs" | while IFS= read -r tombstone; do
+      [[ -n "$tombstone" ]] && rm -rf "$tombstone"
     done
   fi
 }
 
+# Attempt a lock-free warm-hit exec. If a concurrent pruner removed the target
+# between `[[ -x ]]` and `exec`, fall back cleanly to the locked build path.
+try_warm_exec() {
+  local repobin_bin="$1"
+  shift
+  touch_shim_last_used "$(dirname -- "$repobin_bin")"
+  shopt -s execfail
+  set +e
+  emit_provenance_and_exec "$repobin_bin" "$repobin_bin" "$@"
+  local exec_rc=$?
+  set -e
+  shopt -u execfail
+  if [[ -x "$repobin_bin" ]]; then
+    exit "$exec_rc"
+  fi
+}
+
 # Compute a content key for //tools/repobin:repobin only when repobin's own
-# package sources are present in the checkout (synthetic test workspaces that
-# omit tools/repobin/BUILD.bazel exercise the uncached Bazel path directly).
+# package sources are present in the checkout AND Perl is available (Perl is
+# required for complete transitive `.bzl` extension discovery, macOS Xcode
+# symlink resolution, single-flight flock, and LRU pruning; without it we skip
+# the shim cache and build via Bazel rather than risk serving a stale binary).
 cache_eligible=0
-if [[ -n "$cache_root" && ${#hash_cmd[@]} -gt 0 && -f "$root/tools/repobin/BUILD.bazel" && -f "$root/tools/repobin/src/main.rs" ]]; then
+if [[ -n "$cache_root" && ${#hash_cmd[@]} -gt 0 && -f "$root/tools/repobin/BUILD.bazel" && -f "$root/tools/repobin/src/main.rs" ]] && command -v perl >/dev/null 2>&1; then
   cache_eligible=1
   shim_key="$(compute_shim_key)"
   cached_repobin="$cache_root/shim-repobin/$shim_key/repobin"
   if [[ -x "$cached_repobin" ]]; then
-    touch_shim_last_used "$(dirname -- "$cached_repobin")"
-    emit_provenance_and_exec "$cached_repobin" "$cached_repobin" "$@"
+    try_warm_exec "$cached_repobin" "$@"
   fi
 fi
 
