@@ -55,6 +55,14 @@ if ! ci_remote_execution_decide "$OS_TYPE" "$(uname -m)"; then
   exit 1
 fi
 echo "--- [ci-env] remote execution ${CI_REMOTE_EXECUTION}: ${CI_REMOTE_EXECUTION_REASON}"
+if [[ "$CI_REMOTE_EXECUTION" == "on" && "$OS_TYPE" == "linux" ]]; then
+  # Observe every installed entrypoint before even the repobin bootstrap.
+  # This is host state, so it must not be answered by an action-cache hit.
+  if ! python3 "$(dirname "${BASH_SOURCE[0]}")/linux-sandbox-drift.py"; then
+    echo "[ci-env] Linux worker sandbox drift gate FAILED; refusing remote builds." >&2
+    exit 1
+  fi
+fi
 if [[ "$CI_REMOTE_EXECUTION" == "on" ]]; then
   # Buildkite sends SIGTERM when timeout_in_minutes hits, then SIGKILL a few
   # seconds later. Write the executor-naming line first, then a short probe:

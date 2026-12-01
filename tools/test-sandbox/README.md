@@ -378,7 +378,7 @@ The sandbox fails closed. If `bwrap` is missing, or a namespace cannot be create
 
 ### The gate
 
-**The sandbox is not part of any action's cache key, and nothing in a build proves a worker has it.** A worker registered without the entrypoint would run every test with no isolation and report the same green result. The guards are the only evidence, and they are evidence about the worker they ran on. So the rule from the macOS section applies per worker: `hermeticity_guard_test` and `network_opt_in_test` passing, uncached, on a given worker is the gate for trusting any test result from that worker.
+**The sandbox is not part of any action's cache key.** Linux remote CI checks each worker's live installed hash before building, but a matching file does not prove that the worker actually uses it or enforces its policy. A worker registered without the entrypoint would run every test with no isolation and report the same green result. The guards are the only evidence, and they are evidence about the worker they ran on. So the rule from the macOS section applies per worker: `hermeticity_guard_test` and `network_opt_in_test` passing, uncached, on a given worker is the gate for trusting any test result from that worker.
 
 Each worker declares a `worker-host` platform property with its own name (`.buildkite/linux-agents-runbook.md`, "Remote execution workers"). Adding that property to a remote run pins every action of the run to the one worker:
 
@@ -393,6 +393,14 @@ INFO: 341 processes: 326 internal, 24 remote.
 Check that the summary reports the actions as `remote` and none as `linux-sandbox` or `local`. Run it against every worker after installing or changing the sandbox script, and against a new worker before it joins the endpoint the agents use. The property changes every action's cache key, so the run also rebuilds the tests' dependencies on that worker, inside the sandbox.
 
 `network_opt_in_test` matters as much as the denial: it fails if the opt-in did not reach the sandbox, which is what would happen if the script stopped reading the variable or a worker ran a different script.
+
+### Keeping the installed sandbox equal to main
+
+The [Linux agents runbook](../../.buildkite/linux-agents-runbook.md#automatic-linux-sandbox-sync-and-drift-reporting) has the exact one-time per-host installation commands for `nativelink-sandbox-sync.service`, its five-minute timer, and the live hash reporter, plus the required CI agent endpoint map. The public main URL needs no host credential and cannot select another ref. Validation precedes an atomic replacement, retaining `~/nativelink/action-sandbox.sh.previous`; failure keeps the installed script and fails loudly in the journal.
+
+Inspect `systemctl --user status nativelink-sandbox-sync.timer nativelink-sandbox-status.service` and `journalctl --user -u nativelink-sandbox-sync.service -n 100 --no-pager`. To roll back, stop both the timer and sync service, then atomically restore the previous copy using the runbook commands. The live reporter immediately reflects that copy, so CI still fails if it differs from the checkout. Resume sync only after main is corrected. The existing manual fallback remains `install -m 755 "$checkout/tools/test-sandbox/linux_remote_action_sandbox.sh" "$HOME/nativelink/action-sandbox.sh"` from a verified main checkout, with the sync stopped.
+
+**The per-worker gate above still applies after every script change, automatic install or rollback.** The timer's quick self-test and CI's four fresh hash checks cannot replace `hermeticity_guard_test` and `network_opt_in_test` on each worker. Sync never installs a non-main ref; a branch editing the sandbox will fail drift until the checkout and main-installed copy agree. Missing/invalid scripts never fall back to unsandboxed actions.
 
 ### What is different from a test on an agent
 

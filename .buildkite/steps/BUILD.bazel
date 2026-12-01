@@ -13,7 +13,6 @@ exports_files(
         "changelog-release.sh",
         "checkleft-release.sh",
         "checks.sh",
-        "ci-env.sh",
         "ci-execlog.sh",
         "disk-cache-gc-cap.sh",
         "fetch-boss-tags.sh",
@@ -36,4 +35,17 @@ filegroup(
     name = "step_scripts",
     srcs = glob(["*.sh"]),
     visibility = ["//.buildkite/steps/tests:__pkg__"],
+)
+
+exports_files(
+    ["linux-sandbox-drift.py"],
+    visibility = ["//tools/remote-execution:__pkg__"],
+)
+
+exports_files(
+    ["ci-env.sh"],
+    visibility = [
+        "//.buildkite/steps/tests:__pkg__",
+        "//tools/remote-execution:__pkg__",
+    ],
 )
