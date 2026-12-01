@@ -654,17 +654,12 @@ pub enum FrontendRequest {
     /// Works for open, merged, and closed PRs regardless of automatic rollout
     /// flags. Reuses a live attempt or an already used idempotency token;
     /// otherwise admits a new epoch and immutable version, preserving history.
-    /// Replies with [`FrontendEvent::ReviewGuideRetryQueued`] or
-    /// [`FrontendEvent::WorkError`].
-    ///
-    /// `on_open` marks a request the app made because a person opened the PR's
-    /// guide and none existed for its current comparison, as opposed to a
-    /// deliberate Generate click. The engine counts such opens (see the
-    /// `review_guide_when_ready` experiment); the generation itself is the same.
+    /// Replies with [`FrontendEvent::ReviewGuideRetryQueued`] or [`FrontendEvent::WorkError`].
     GenerateReviewGuide {
         root_task_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         idempotency_token: Option<String>,
+        /// True when the app asked because a person opened the guide.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         on_open: bool,
     },
@@ -939,14 +934,10 @@ pub enum FrontendRequest {
 
     /// One immutable review-guide version's full Markdown content, by id.
     /// Fetched only when a viewer actually opens the guide — board/task
-    /// detail replies use [`Self::GetReviewGuideSummary`] alone. Replies
-    /// with [`FrontendEvent::ReviewGuideContent`] (`content: None` when the
-    /// version id is unknown).
-    ///
-    /// `on_open` marks the fetch a person's opening of the guide caused, as
-    /// opposed to a refresh or a history lookup. The engine counts such opens.
+    /// detail replies use [`Self::GetReviewGuideSummary`] alone. Replies with [`FrontendEvent::ReviewGuideContent`] (`content: None` when the version id is unknown).
     GetReviewGuideContent {
         version_id: String,
+        /// True when this fetch is from opening the guide, not a refresh.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         on_open: bool,
     },

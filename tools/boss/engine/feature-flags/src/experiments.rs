@@ -1418,7 +1418,6 @@ mod tests {
         }
     }
 
-
     fn store() -> (tempfile::TempDir, FeatureFlagsStore) {
         let tmp = tempfile::TempDir::new().unwrap();
         let store = FeatureFlagsStore::new(tmp.path().join("feature-flags.toml"));
