@@ -1,0 +1,828 @@
+//! Scope gate between a review verdict and revision filing: ordinary findings
+//! still mint a revision; scope-expanding findings become one Needs Attention
+//! decision; a dropped finding is not raised again on the same PR.
+
+use boss_protocol::{
+    CreateExecutionInput, ExecutionKind, ExecutionStatus, OperatorAnswer, ProposalKind, ReviewBatchMemberRole,
+    ReviewBatchMemberStatus, ReviewBatchPhase, Task, TaskKind, TaskStatus, WorkItem,
+};
+
+use super::{batch_input, bind_open_pr, raw};
+use crate::test_support::{
+    apply_review_verdict as apply_verdict, create_test_chore_manual, create_test_product, open_db,
+};
+use crate::work::{
+    CHOICE_FOLLOW_UP, CHOICE_IN_SCOPE, CHOICE_OUT_OF_SCOPE, CREATED_VIA_PREFIX, FakePrStateChecker, PrOpenState,
+    REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS, ReviewBatchMemberCreateInput, SubmitWorkerProposalInput, WorkDb,
+};
+use rusqlite::{OptionalExtension, params};
+
+fn read_task(db: &WorkDb, id: &str) -> Task {
+    match db.get_work_item(id).unwrap() {
+        WorkItem::Task(task) | WorkItem::Chore(task) => task,
+        other => panic!("expected task, got {other:?}"),
+    }
+}
+
+fn open_head(sha: &str) -> FakePrStateChecker {
+    FakePrStateChecker::always(PrOpenState::Open).with_head_sha(sha)
+}
+
+fn member(
+    role: ReviewBatchMemberRole,
+    execution_id: Option<String>,
+    status: ReviewBatchMemberStatus,
+) -> ReviewBatchMemberCreateInput {
+    ReviewBatchMemberCreateInput::builder()
+        .attempt(1)
+        .provider_effort("medium")
+        .requested_driver(match role {
+            ReviewBatchMemberRole::ClaudeReviewer => "claude",
+            ReviewBatchMemberRole::CodexReviewer => "codex",
+            ReviewBatchMemberRole::GrokReviewer => "grok",
+            ReviewBatchMemberRole::Supervisor => "claude",
+            ReviewBatchMemberRole::PostMergeReviewer => "claude",
+        })
+        .resolved_model("test-model")
+        .role(role)
+        .status(status)
+        .maybe_execution_id(execution_id)
+        .build()
+}
+
+/// Move a batch to `supervising`, first giving every `reported` leaf that was
+/// seeded without a report the accepted report a real leaf has: one finding,
+/// which the engine ids `<role>-1`. Verdict validation checks citations against
+/// those stored reports, so the fixture verdicts below cite `claude-1`.
+fn force_batch_supervising(db: &WorkDb, batch_id: &str) {
+    let batch = db.review_batch(batch_id).unwrap().unwrap();
+    let members = db.review_batch_members(batch_id).unwrap();
+    let conn = raw(db);
+    for member in members {
+        let (true, None, Some(execution_id)) = (
+            member.status == ReviewBatchMemberStatus::Reported,
+            member.report_proposal_id.as_ref(),
+            member.execution_id.as_ref(),
+        ) else {
+            continue;
+        };
+        let proposal_id = format!("prop-report-{}", member.id);
+        let payload = serde_json::json!({
+            "batch_id": batch_id, "target_sha": batch.target_sha,
+            "report": {
+                "batch_id": batch_id, "pr_url": batch.pr_url, "target_sha": batch.target_sha,
+                "phase": "pre_merge", "summary": "One defect.",
+                "coverage": {"files_inspected": [], "files_omitted": [], "limitations": []},
+                "findings": [{
+                    "id": format!("{}-1", member.role.as_str().trim_end_matches("_reviewer")),
+                    "severity": "high", "category": "correctness", "confidence": "high",
+                    "file": "src/lib.rs", "title": "Unchecked index", "problem": "p", "impact": "i",
+                    "suggested_fix": "f", "static_evidence": "e", "needs_runtime_verification": false
+                }]
+            }
+        });
+        conn.execute(
+            "INSERT INTO worker_proposals
+                 (id, execution_id, work_item_id, kind, payload_json, idempotency_key, state, created_at)
+             VALUES (?1, ?2, (SELECT work_item_id FROM work_executions WHERE id = ?2),
+                     'review_report', ?3, ?1, 'applied', '0')",
+            rusqlite::params![proposal_id, execution_id, payload.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE pr_review_batch_members SET report_proposal_id = ?1 WHERE id = ?2",
+            rusqlite::params![proposal_id, member.id],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "UPDATE pr_review_batches SET status = 'supervising' WHERE id = ?1",
+        rusqlite::params![batch_id],
+    )
+    .unwrap();
+}
+
+fn mixed_verdict_payload(batch_id: &str, target_sha: &str) -> String {
+    format!(
+        r#"{{"batch_id":"{batch_id}","verdict":{{"batch_id":"{batch_id}","pr_url":"{}","target_sha":"{target_sha}","phase":"pre_merge","summary":"One ordinary defect and one scope-expanding finding.","revision_warranted":true,"findings":[{{"id":"C1","severity":"high","category":"correctness","confidence":"high","file":"src/lib.rs","title":"Unchecked index","detail":"Out of bounds read.","sources":["claude-1"]}},{{"id":"C2","severity":"high","category":"correctness","confidence":"high","file":"src/store.rs","title":"Stored repechage bouts would duplicate on re-sync","detail":"Reconcile stored bouts.","sources":["claude-1"],"scope_expanding":true,"scope_reason":"A+C"}}],"contradictions":[]}}}}"#,
+        super::PR_URL
+    )
+}
+
+fn scoped_only_verdict_payload(batch_id: &str, target_sha: &str) -> String {
+    format!(
+        r#"{{"batch_id":"{batch_id}","verdict":{{"batch_id":"{batch_id}","pr_url":"{}","target_sha":"{target_sha}","phase":"pre_merge","summary":"One scope-expanding finding.","revision_warranted":true,"findings":[{{"id":"C2","severity":"high","category":"correctness","confidence":"high","file":"src/store.rs","title":"Stored repechage bouts would duplicate on re-sync","detail":"Reconcile stored bouts.","sources":["claude-1"],"scope_expanding":true,"scope_reason":"A+C"}}],"contradictions":[]}}}}"#,
+        super::PR_URL
+    )
+}
+
+fn ordinary_verdict_payload(batch_id: &str, target_sha: &str) -> String {
+    format!(
+        r#"{{"batch_id":"{batch_id}","verdict":{{"batch_id":"{batch_id}","pr_url":"{}","target_sha":"{target_sha}","phase":"pre_merge","summary":"One high-severity defect.","revision_warranted":true,"findings":[{{"id":"C1","severity":"high","category":"correctness","confidence":"high","file":"src/lib.rs","title":"Unchecked index","detail":"Out of bounds read.","sources":["claude-1"]}}],"contradictions":[]}}}}"#,
+        super::PR_URL
+    )
+}
+
+fn live_scope_decision_id(db: &WorkDb, cycle_root_id: &str) -> Option<String> {
+    raw(db)
+        .query_row(
+            "SELECT id FROM tasks
+             WHERE created_via LIKE ?1
+               AND deleted_at IS NULL
+               AND status NOT IN ('done', 'archived')
+             ORDER BY created_at ASC, id ASC LIMIT 1",
+            params![format!("{CREATED_VIA_PREFIX}{cycle_root_id}:%")],
+            |row| row.get(0),
+        )
+        .optional()
+        .unwrap()
+}
+
+fn open_review_root(db: &WorkDb) -> String {
+    let product = create_test_product(db);
+    let cycle_root = create_test_chore_manual(db, product.id, "review target");
+    bind_open_pr(db, &cycle_root.id);
+    cycle_root.id
+}
+
+fn stage_verdict_on(
+    db: &WorkDb,
+    cycle_root_id: &str,
+    target_sha: &str,
+    payload: impl Fn(&str, &str) -> String,
+    idempotency_key: &str,
+) -> String {
+    let supervisor = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(cycle_root_id.to_owned())
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    let claude = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(cycle_root_id.to_owned())
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Completed)
+                .build(),
+        )
+        .unwrap();
+    let (batch, _) = db
+        .create_review_batch(
+            batch_input(cycle_root_id.to_owned(), target_sha, ReviewBatchPhase::PreMerge),
+            &[
+                member(
+                    ReviewBatchMemberRole::ClaudeReviewer,
+                    Some(claude.id),
+                    ReviewBatchMemberStatus::Reported,
+                ),
+                member(
+                    ReviewBatchMemberRole::Supervisor,
+                    Some(supervisor.id.clone()),
+                    ReviewBatchMemberStatus::Pending,
+                ),
+            ],
+        )
+        .unwrap();
+    force_batch_supervising(db, &batch.id);
+    db.submit_worker_proposal(SubmitWorkerProposalInput {
+        execution_id: &supervisor.id,
+        work_item_id: cycle_root_id,
+        kind: ProposalKind::ReviewVerdict,
+        payload_json: &payload(&batch.id, target_sha),
+        idempotency_key,
+    })
+    .unwrap()
+    .unwrap()
+    .proposal
+    .id
+}
+
+fn stage_verdict(
+    db: &WorkDb,
+    target_sha: &str,
+    payload: impl Fn(&str, &str) -> String,
+    idempotency_key: &str,
+) -> (String, String) {
+    let cycle_root_id = open_review_root(db);
+    let proposal_id = stage_verdict_on(db, &cycle_root_id, target_sha, payload, idempotency_key);
+    (cycle_root_id, proposal_id)
+}
+
+#[test]
+fn mixed_verdict_files_ordinary_revision_and_one_scope_decision() {
+    let (_dir, db) = open_db();
+    let (root_id, proposal_id) = stage_verdict(&db, "head-sha", mixed_verdict_payload, "mixed-verdict");
+
+    let created = apply_verdict(&db, &proposal_id, &open_head("head-sha"))
+        .unwrap()
+        .expect("ordinary findings must still mint a revision");
+    let revision = read_task(&db, &created);
+    assert_eq!(revision.kind, TaskKind::Revision);
+    assert!(
+        revision.description.contains("Unchecked index"),
+        "{}",
+        revision.description
+    );
+    assert!(
+        !revision
+            .description
+            .contains("Stored repechage bouts would duplicate on re-sync"),
+        "scope-expanding findings must not land in the automatic revision: {}",
+        revision.description
+    );
+
+    let decision_id = live_scope_decision_id(&db, &root_id).expect("mixed verdict must file one decision");
+    let decision = read_task(&db, &decision_id);
+    assert_eq!(decision.status, TaskStatus::Blocked);
+    assert_eq!(decision.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+    assert_eq!(read_task(&db, &root_id).status, TaskStatus::InReview);
+
+    let questions = db.list_operator_questions(&decision_id).unwrap();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].status, boss_protocol::OperatorQuestionStatus::Open);
+    match &questions[0].question.answer_type {
+        boss_protocol::OperatorAnswerType::PerItemChoice { items, choices } => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].id, "C2");
+            assert_eq!(
+                choices.iter().map(String::as_str).collect::<Vec<_>>(),
+                vec![CHOICE_IN_SCOPE, CHOICE_OUT_OF_SCOPE, CHOICE_FOLLOW_UP]
+            );
+        }
+        other => panic!("expected per-item choice, got {other:?}"),
+    }
+    let verdict = db
+        .latest_review_verdict(&root_id)
+        .unwrap()
+        .expect("apply must record the verdict");
+    assert_eq!(
+        verdict.gate_outcome, REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS,
+        "scope-expanding findings still count toward the cycle badge"
+    );
+}
+
+#[test]
+fn verdict_with_no_scope_expanding_findings_raises_no_decision() {
+    let (_dir, db) = open_db();
+    let (cycle_root_id, proposal_id) = stage_verdict(&db, "head-sha", ordinary_verdict_payload, "ordinary-only");
+
+    apply_verdict(&db, &proposal_id, &open_head("head-sha"))
+        .unwrap()
+        .expect("ordinary findings still mint a revision");
+    assert!(live_scope_decision_id(&db, &cycle_root_id).is_none());
+}
+
+#[test]
+fn scoped_only_verdict_files_a_decision_and_no_revision() {
+    let (_dir, db) = open_db();
+    let (cycle_root_id, proposal_id) = stage_verdict(&db, "head-sha", scoped_only_verdict_payload, "scoped-only");
+
+    let created = apply_verdict(&db, &proposal_id, &open_head("head-sha")).unwrap();
+    assert!(created.is_none(), "scope-expanding findings must not mint a revision");
+    let decision_id = live_scope_decision_id(&db, &cycle_root_id).expect("scoped verdict must file a decision");
+    assert_eq!(read_task(&db, &decision_id).status, TaskStatus::Blocked);
+    assert_eq!(read_task(&db, &cycle_root_id).status, TaskStatus::InReview);
+    let verdict = db
+        .latest_review_verdict(&cycle_root_id)
+        .unwrap()
+        .expect("apply must record the verdict");
+    assert_eq!(
+        verdict.gate_outcome, REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS,
+        "a scoped-only high finding must not look like a clean review"
+    );
+}
+
+#[test]
+fn dropped_scope_finding_is_not_reraised_on_the_next_round() {
+    let (_dir, db) = open_db();
+    let cycle_root_id = open_review_root(&db);
+    let first_proposal = stage_verdict_on(
+        &db,
+        &cycle_root_id,
+        "head-a",
+        scoped_only_verdict_payload,
+        "scope-round-1",
+    );
+    apply_verdict(&db, &first_proposal, &open_head("head-a")).unwrap();
+    let decision_id = live_scope_decision_id(&db, &cycle_root_id).expect("first round files a decision");
+    db.answer_operator_question(
+        &decision_id,
+        OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([("C2".to_owned(), CHOICE_OUT_OF_SCOPE.to_owned())]),
+        },
+    )
+    .unwrap();
+    assert_eq!(read_task(&db, &decision_id).status, TaskStatus::Archived);
+    assert!(
+        read_task(&db, &cycle_root_id)
+            .description
+            .contains("Review scope decision"),
+        "the decision must show on the work item"
+    );
+
+    let second_proposal = stage_verdict_on(
+        &db,
+        &cycle_root_id,
+        "head-b",
+        scoped_only_verdict_payload,
+        "scope-round-2",
+    );
+    let created = apply_verdict(&db, &second_proposal, &open_head("head-b")).unwrap();
+    assert!(created.is_none(), "dropped findings must not mint a revision");
+    assert!(
+        live_scope_decision_id(&db, &cycle_root_id).is_none(),
+        "a dropped finding must not be re-raised"
+    );
+    let dropped = db.dropped_review_scope_findings(&cycle_root_id).unwrap();
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(dropped[0].title, "Stored repechage bouts would duplicate on re-sync");
+}
+
+#[test]
+fn in_scope_scope_gate_answer_mints_a_revision() {
+    let (_dir, db) = open_db();
+    let (cycle_root_id, proposal_id) = stage_verdict(&db, "head-sha", scoped_only_verdict_payload, "in-scope-answer");
+    apply_verdict(&db, &proposal_id, &open_head("head-sha")).unwrap();
+    let decision_id = live_scope_decision_id(&db, &cycle_root_id).unwrap();
+    db.answer_operator_question_with(
+        &decision_id,
+        OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([("C2".to_owned(), CHOICE_IN_SCOPE.to_owned())]),
+        },
+        &open_head("head-sha"),
+    )
+    .unwrap();
+    let revision_id: String = raw(&db)
+        .query_row(
+            "SELECT id FROM tasks WHERE kind = 'revision' AND deleted_at IS NULL AND parent_task_id = ?1",
+            params![cycle_root_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let revision = read_task(&db, &revision_id);
+    assert!(
+        revision
+            .description
+            .contains("Stored repechage bouts would duplicate on re-sync"),
+        "{}",
+        revision.description
+    );
+}
+
+#[test]
+fn follow_up_scope_gate_answer_mints_separate_work() {
+    let (_dir, db) = open_db();
+    let (cycle_root_id, proposal_id) = stage_verdict(&db, "head-sha", scoped_only_verdict_payload, "follow-up-answer");
+    apply_verdict(&db, &proposal_id, &open_head("head-sha")).unwrap();
+    let decision_id = live_scope_decision_id(&db, &cycle_root_id).unwrap();
+    db.answer_operator_question_with(
+        &decision_id,
+        OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([("C2".to_owned(), CHOICE_FOLLOW_UP.to_owned())]),
+        },
+        &open_head("head-sha"),
+    )
+    .unwrap();
+    let followup_id: String = raw(&db)
+        .query_row(
+            "SELECT id FROM tasks WHERE kind IN ('followup', 'chore') AND deleted_at IS NULL
+             AND created_via LIKE 'pr_review:scope-followup:%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_ne!(followup_id, decision_id);
+}
+
+#[test]
+fn per_finding_dispositions_partition_revision_followup_and_dropped_on_one_card() {
+    let (_dir, db) = open_db();
+    let (cycle_root_id, proposal_id) = stage_verdict(&db, "head-multi", three_scoped_payload, "multi-scoped");
+    apply_verdict(&db, &proposal_id, &open_head("head-multi")).unwrap();
+    let decision_id = live_scope_decision_id(&db, &cycle_root_id).expect("decision chore must exist");
+
+    // Before answering, all three findings appear as unanswered in durable metrics.
+    let before = db
+        .review_scope_stats(&crate::work::ReviewScopeStatsFilter::default())
+        .unwrap();
+    assert_eq!(before.totals.decisions_raised, 1);
+    assert_eq!(before.totals.findings_held, 3);
+    assert_eq!(before.totals.by_answer.unanswered, 3);
+    assert_eq!(before.totals.by_trigger.a, 1);
+    assert_eq!(before.totals.by_trigger.b, 1);
+    assert_eq!(before.totals.by_trigger.c, 1);
+    assert_eq!(before.totals.by_trigger.d, 1);
+
+    db.answer_operator_question_with(
+        &decision_id,
+        OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([
+                ("C1".to_owned(), CHOICE_IN_SCOPE.to_owned()),
+                ("C2".to_owned(), CHOICE_OUT_OF_SCOPE.to_owned()),
+                ("C3".to_owned(), CHOICE_FOLLOW_UP.to_owned()),
+            ]),
+        },
+        &open_head("head-multi"),
+    )
+    .unwrap();
+
+    // Revision contains ONLY C1.
+    let revision_id: String = raw(&db)
+        .query_row(
+            "SELECT id FROM tasks WHERE kind = 'revision' AND deleted_at IS NULL AND parent_task_id = ?1",
+            params![cycle_root_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let revision = read_task(&db, &revision_id);
+    assert!(
+        revision.description.contains("Add Slack webhook"),
+        "{}",
+        revision.description
+    );
+    assert!(
+        !revision.description.contains("Stored repechage bouts"),
+        "{}",
+        revision.description
+    );
+    assert!(
+        !revision.description.contains("Refactor adjacent pipeline"),
+        "{}",
+        revision.description
+    );
+
+    // Follow-up contains ONLY C3.
+    let followup_id: String = raw(&db)
+        .query_row(
+            "SELECT id FROM tasks WHERE deleted_at IS NULL AND created_via LIKE 'pr_review:scope-followup:%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let followup = read_task(&db, &followup_id);
+    assert!(
+        followup.description.contains("Refactor adjacent pipeline"),
+        "{}",
+        followup.description
+    );
+    assert!(
+        !followup.description.contains("Add Slack webhook"),
+        "{}",
+        followup.description
+    );
+    assert!(
+        !followup.description.contains("Stored repechage bouts"),
+        "{}",
+        followup.description
+    );
+
+    // Metrics reflect all three individual dispositions and a non-null median TTA.
+    let after = db
+        .review_scope_stats(&crate::work::ReviewScopeStatsFilter::default())
+        .unwrap();
+    assert_eq!(after.totals.by_answer.in_scope, 1);
+    assert_eq!(after.totals.by_answer.dropped, 1);
+    assert_eq!(after.totals.by_answer.follow_up, 1);
+    assert_eq!(after.totals.by_answer.unanswered, 0);
+    assert!(after.totals.median_time_to_answer_secs.is_some());
+
+    // Later-round brief context includes dropped (C2), follow-up (C3), and pending in-scope (C1).
+    let prior = db.dropped_review_scope_findings(&cycle_root_id).unwrap();
+    assert_eq!(
+        prior.len(),
+        3,
+        "expected all three prior decisions in context: {prior:?}"
+    );
+}
+
+#[test]
+fn ordinary_high_finding_sharing_dropped_title_is_never_suppressed() {
+    let (_dir, db) = open_db();
+    let cycle_root_id = open_review_root(&db);
+    let first_proposal = stage_verdict_on(
+        &db,
+        &cycle_root_id,
+        "head-1",
+        scoped_only_verdict_payload,
+        "drop-title-round-1",
+    );
+    apply_verdict(&db, &first_proposal, &open_head("head-1")).unwrap();
+    let decision_id = live_scope_decision_id(&db, &cycle_root_id).unwrap();
+    db.answer_operator_question(
+        &decision_id,
+        OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([("C2".to_owned(), CHOICE_OUT_OF_SCOPE.to_owned())]),
+        },
+    )
+    .unwrap();
+
+    // Round 2 has an ORDINARY (scope_expanding=false) high finding with the exact same file and title.
+    let ordinary_same_title = |batch_id: &str, target_sha: &str| {
+        format!(
+            r#"{{"batch_id":"{batch_id}","verdict":{{"batch_id":"{batch_id}","pr_url":"{}","target_sha":"{target_sha}","phase":"pre_merge","summary":"Ordinary high bug.","revision_warranted":true,"findings":[{{"id":"C1","severity":"high","category":"correctness","confidence":"high","file":"src/store.rs","title":"Stored repechage bouts would duplicate on re-sync","detail":"Real bug in PR code.","sources":["claude-1"],"scope_expanding":false}}],"contradictions":[]}}}}"#,
+            super::PR_URL
+        )
+    };
+    let second_proposal = stage_verdict_on(&db, &cycle_root_id, "head-2", ordinary_same_title, "drop-title-round-2");
+    let created = apply_verdict(&db, &second_proposal, &open_head("head-2"))
+        .unwrap()
+        .expect("ordinary high finding must never be suppressed by a dropped scope title");
+    let revision = read_task(&db, &created);
+    assert!(
+        revision
+            .description
+            .contains("Stored repechage bouts would duplicate on re-sync")
+    );
+    let verdict = db.latest_review_verdict(&cycle_root_id).unwrap().unwrap();
+    assert_eq!(verdict.findings_count, 1);
+    assert_eq!(verdict.gate_outcome, REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS);
+}
+
+#[test]
+fn followup_routed_finding_is_suppressed_and_reworded_finding_is_not_blindly_dropped() {
+    let (_dir, db) = open_db();
+    let cycle_root_id = open_review_root(&db);
+    let first_proposal = stage_verdict_on(
+        &db,
+        &cycle_root_id,
+        "head-a",
+        scoped_only_verdict_payload,
+        "followup-round-1",
+    );
+    apply_verdict(&db, &first_proposal, &open_head("head-a")).unwrap();
+    let decision_id = live_scope_decision_id(&db, &cycle_root_id).unwrap();
+    db.answer_operator_question_with(
+        &decision_id,
+        OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([("C2".to_owned(), CHOICE_FOLLOW_UP.to_owned())]),
+        },
+        &open_head("head-a"),
+    )
+    .unwrap();
+
+    // Round 2 repeats the same follow-up finding: must be suppressed (no new card).
+    let second_proposal = stage_verdict_on(
+        &db,
+        &cycle_root_id,
+        "head-b",
+        scoped_only_verdict_payload,
+        "followup-round-2",
+    );
+    apply_verdict(&db, &second_proposal, &open_head("head-b")).unwrap();
+    assert!(
+        live_scope_decision_id(&db, &cycle_root_id).is_none(),
+        "a finding already routed to follow-up must not raise a duplicate card"
+    );
+    let prior = db.dropped_review_scope_findings(&cycle_root_id).unwrap();
+    assert_eq!(prior.len(), 1);
+    assert_eq!(prior[0].decision, CHOICE_FOLLOW_UP);
+    assert_eq!(prior[0].file.as_deref(), Some("src/store.rs"));
+
+    // Round 3 emits a reworded scope finding: engine does not blindly suppress by
+    // loose title matching (rephrasings are prevented via the brief context above).
+    let reworded_payload = |batch_id: &str, target_sha: &str| {
+        format!(
+            r#"{{"batch_id":"{batch_id}","verdict":{{"batch_id":"{batch_id}","pr_url":"{}","target_sha":"{target_sha}","phase":"pre_merge","summary":"Reworded scope finding.","revision_warranted":true,"findings":[{{"id":"C2","severity":"high","category":"correctness","confidence":"high","file":"src/store.rs","title":"Re-sync could duplicate persisted repechage bouts","detail":"Reconcile stored bouts.","sources":["claude-1"],"scope_expanding":true,"scope_reason":"A+C"}}],"contradictions":[]}}}}"#,
+            super::PR_URL
+        )
+    };
+    let third_proposal = stage_verdict_on(&db, &cycle_root_id, "head-c", reworded_payload, "followup-round-3");
+    apply_verdict(&db, &third_proposal, &open_head("head-c")).unwrap();
+    assert!(
+        live_scope_decision_id(&db, &cycle_root_id).is_some(),
+        "a reworded scope finding has a distinct identity key; brief context handles rephrasings"
+    );
+}
+
+fn three_scoped_payload(batch_id: &str, target_sha: &str) -> String {
+    format!(
+        r#"{{"batch_id":"{batch_id}","verdict":{{"batch_id":"{batch_id}","pr_url":"{}","target_sha":"{target_sha}","phase":"pre_merge","summary":"Three scoped findings.","revision_warranted":true,"findings":[{{"id":"C1","severity":"high","category":"correctness","confidence":"high","file":"src/webhook.rs","title":"Add Slack webhook","detail":"Send webhook.","sources":["claude-1"],"scope_expanding":true,"scope_reason":"B"}},{{"id":"C2","severity":"high","category":"correctness","confidence":"high","file":"src/store.rs","title":"Stored repechage bouts would duplicate on re-sync","detail":"Reconcile stored bouts.","sources":["claude-1"],"scope_expanding":true,"scope_reason":"A+C"}},{{"id":"C3","severity":"medium","category":"architecture","confidence":"high","file":"src/big.rs","title":"Refactor adjacent pipeline","detail":"Large rewrite.","sources":["claude-1"],"scope_expanding":true,"scope_reason":"D"}}],"contradictions":[]}}}}"#,
+        super::PR_URL
+    )
+}
+
+#[test]
+fn mixed_scope_answer_after_merge_preserves_both_work_sets() {
+    let (_dir, db) = open_db();
+    let (root, proposal) = stage_verdict(&db, "head-mixed", three_scoped_payload, "closed-mixed");
+    apply_verdict(&db, &proposal, &open_head("head-mixed")).unwrap();
+    let decision = live_scope_decision_id(&db, &root).unwrap();
+    db.answer_operator_question_with(
+        &decision,
+        OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([
+                ("C1".into(), CHOICE_IN_SCOPE.into()),
+                ("C2".into(), CHOICE_OUT_OF_SCOPE.into()),
+                ("C3".into(), CHOICE_FOLLOW_UP.into()),
+            ]),
+        },
+        &FakePrStateChecker::always(PrOpenState::Merged),
+    )
+    .unwrap();
+    let conn = raw(&db);
+    let descriptions: Vec<String> = conn
+        .prepare("SELECT description FROM tasks WHERE deleted_at IS NULL AND created_via IN (?1, ?2)")
+        .unwrap()
+        .query_map(
+            params![
+                format!("pr_review:scope-accepted:{proposal}"),
+                format!("pr_review:scope-followup:{proposal}")
+            ],
+            |row| row.get(0),
+        )
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(descriptions.len(), 2);
+    assert!(descriptions.iter().any(|d| d.contains("Add Slack webhook")));
+    assert!(descriptions.iter().any(|d| d.contains("Refactor adjacent pipeline")));
+    assert_eq!(db.dropped_review_scope_findings(&root).unwrap().len(), 3);
+}
+
+#[test]
+fn unanswered_scope_finding_keeps_one_card_across_rounds() {
+    let (_dir, db) = open_db();
+    let (root, first) = stage_verdict(&db, "head-a", scoped_only_verdict_payload, "pending-first");
+    apply_verdict(&db, &first, &open_head("head-a")).unwrap();
+    let decision = live_scope_decision_id(&db, &root).unwrap();
+    let prior = db.dropped_review_scope_findings(&root).unwrap();
+    assert_eq!(prior.len(), 1);
+    assert_eq!(prior[0].decision, "Awaiting decision");
+    let second = stage_verdict_on(&db, &root, "head-b", scoped_only_verdict_payload, "pending-second");
+    apply_verdict(&db, &second, &open_head("head-b")).unwrap();
+    assert_eq!(live_scope_decision_id(&db, &root).unwrap(), decision);
+    assert_eq!(
+        db.review_scope_stats(&Default::default()).unwrap().totals.findings_held,
+        1
+    );
+}
+
+fn apply_verdict_superseding_before_commit(
+    db: &WorkDb,
+    proposal_id: &str,
+    head_sha: &str,
+) -> anyhow::Result<Option<String>> {
+    let inputs = db.review_verdict_comparison(proposal_id)?;
+    let observation = crate::work::ReviewVerdictObservation {
+        inputs,
+        freshness: Some(crate::work::PreMergeTargetFreshness::Current),
+        deletions: Some(Vec::new()),
+    };
+    db.test_apply_observed_review_verdict_proposal_before_commit(proposal_id, &open_head(head_sha), observation, || {
+        raw(db)
+            .execute(
+                "UPDATE worker_proposals SET state = 'superseded' WHERE id = ?1",
+                params![proposal_id],
+            )
+            .expect("supersede in-flight proposal before commit");
+    })
+}
+
+fn scoped_c2_finding() -> boss_pr_review::ConsolidatedFinding {
+    serde_json::from_value(serde_json::json!({
+        "id": "C2",
+        "severity": "high",
+        "category": "correctness",
+        "confidence": "high",
+        "file": "src/store.rs",
+        "title": "Stored repechage bouts would duplicate on re-sync",
+        "detail": "Reconcile stored bouts.",
+        "sources": ["claude-1"],
+        "scope_expanding": true,
+        "scope_reason": "A+C"
+    }))
+    .unwrap()
+}
+
+#[test]
+fn retried_verdict_does_not_suppress_its_own_pending_scope_findings() {
+    let (_dir, db) = open_db();
+    let (root_id, proposal_id) = stage_verdict(&db, "head-retry", scoped_only_verdict_payload, "retry-own-scope");
+    let root = read_task(&db, &root_id);
+
+    // Simulate a prior apply pass that raised the scope decision and then failed
+    // before `commit_applied_review_verdict` landed.
+    let prior_decision = db
+        .test_raise_review_scope_gate_decision(&root, &root_id, &proposal_id, 42, &[scoped_c2_finding()])
+        .unwrap();
+
+    // Retrying the same still-proposed verdict must not suppress its own rows.
+    let created = apply_verdict(&db, &proposal_id, &open_head("head-retry")).unwrap();
+    assert!(
+        created.is_none(),
+        "scoped-only verdict still mints no automatic revision"
+    );
+
+    let live_decisions: Vec<String> = raw(&db)
+        .prepare("SELECT id FROM tasks WHERE created_via LIKE ?1 AND deleted_at IS NULL")
+        .unwrap()
+        .query_map(params![format!("{CREATED_VIA_PREFIX}{root_id}:%")], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(live_decisions, vec![prior_decision.id]);
+
+    let verdict = db
+        .latest_review_verdict(&root_id)
+        .unwrap()
+        .expect("retried apply must commit the verdict");
+    assert_eq!(verdict.findings_count, 1);
+    assert_eq!(verdict.gate_outcome, REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS);
+    let stats = db.review_scope_stats(&Default::default()).unwrap();
+    assert_eq!(stats.totals.decisions_raised, 1);
+    assert_eq!(stats.totals.findings_held, 1);
+    assert_eq!(stats.totals.by_answer.unanswered, 1);
+}
+
+#[test]
+fn superseded_verdict_through_apply_path_tombstones_scope_decision_and_replacement_counts_once() {
+    let (_dir, db) = open_db();
+    let (root_id, first_proposal) = stage_verdict(&db, "head-sup", mixed_verdict_payload, "superseded-direct");
+
+    // Supersede the proposal during the real apply path (after the scope decision
+    // is materialized and committed, right before `commit_applied_review_verdict`).
+    let applied = apply_verdict_superseding_before_commit(&db, &first_proposal, "head-sup").unwrap();
+    assert!(applied.is_none());
+
+    // The scope decision raised for the superseded proposal must be tombstoned,
+    // and its rows must be gone from stats and suppression/brief context.
+    assert!(live_scope_decision_id(&db, &root_id).is_none());
+    let tombstoned_count: i64 = raw(&db)
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE created_via = ?1 AND deleted_at IS NOT NULL",
+            params![format!("{CREATED_VIA_PREFIX}{root_id}:{first_proposal}")],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tombstoned_count, 1);
+    let stats_after_supersede = db.review_scope_stats(&Default::default()).unwrap();
+    assert_eq!(stats_after_supersede.totals.decisions_raised, 0);
+    assert_eq!(stats_after_supersede.totals.findings_held, 0);
+    assert!(db.dropped_review_scope_findings(&root_id).unwrap().is_empty());
+
+    // Applying a replacement verdict raises a fresh decision and counts it once.
+    let replacement = stage_verdict_on(&db, &root_id, "head-sup-2", scoped_only_verdict_payload, "replacement");
+    apply_verdict(&db, &replacement, &open_head("head-sup-2")).unwrap();
+    let replacement_decision = live_scope_decision_id(&db, &root_id).expect("replacement must raise a decision");
+    assert_eq!(read_task(&db, &replacement_decision).status, TaskStatus::Blocked);
+    let stats_after_replacement = db.review_scope_stats(&Default::default()).unwrap();
+    assert_eq!(stats_after_replacement.totals.decisions_raised, 1);
+    assert_eq!(stats_after_replacement.totals.findings_held, 1);
+    assert_eq!(stats_after_replacement.totals.by_answer.unanswered, 1);
+}
+
+#[test]
+fn superseded_retry_tombstones_previously_raised_scope_decision_and_removes_rows() {
+    let (_dir, db) = open_db();
+    let (root_id, proposal_id) = stage_verdict(&db, "head-sup-retry", mixed_verdict_payload, "superseded-retry");
+    let root = read_task(&db, &root_id);
+
+    // Pre-materialize the scope decision as if an earlier attempt crashed before
+    // bookkeeping commit.
+    let prior_decision = db
+        .test_raise_review_scope_gate_decision(&root, &root_id, &proposal_id, 42, &[scoped_c2_finding()])
+        .unwrap();
+    assert_eq!(
+        db.review_scope_stats(&Default::default()).unwrap().totals.findings_held,
+        1
+    );
+
+    // Retry the apply while the proposal is superseded before bookkeeping commit.
+    let applied = apply_verdict_superseding_before_commit(&db, &proposal_id, "head-sup-retry").unwrap();
+    assert!(applied.is_none());
+
+    // The retry must carry `prior_decision` through `extra_orphan_ids` and
+    // tombstone it + delete its `pr_review_scope_decisions` rows.
+    assert!(live_scope_decision_id(&db, &root_id).is_none());
+    let deleted_at: Option<String> = raw(&db)
+        .query_row(
+            "SELECT deleted_at FROM tasks WHERE id = ?1",
+            params![prior_decision.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(deleted_at.is_some(), "prior scope decision must be tombstoned");
+    let stats = db.review_scope_stats(&Default::default()).unwrap();
+    assert_eq!(stats.totals.decisions_raised, 0);
+    assert_eq!(stats.totals.findings_held, 0);
+    assert!(db.dropped_review_scope_findings(&root_id).unwrap().is_empty());
+}
+
+#[test]
+fn list_operator_questions_resolves_by_question_id() {
+    let (_dir, db) = open_db();
+    let (root_id, proposal_id) = stage_verdict(&db, "head-oq", scoped_only_verdict_payload, "list-by-oq-id");
+    apply_verdict(&db, &proposal_id, &open_head("head-oq")).unwrap();
+    let decision_id = live_scope_decision_id(&db, &root_id).unwrap();
+    let by_task = db.list_operator_questions(&decision_id).unwrap();
+    assert_eq!(by_task.len(), 1);
+    let question_id = &by_task[0].question.id;
+    assert!(question_id.starts_with("oq_"));
+    let by_question_id = db.list_operator_questions(question_id).unwrap();
+    assert_eq!(by_question_id.len(), 1);
+    assert_eq!(by_question_id[0].question.id, *question_id);
+}

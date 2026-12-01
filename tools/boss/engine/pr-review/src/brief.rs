@@ -55,6 +55,20 @@ impl DesignDocSection {
     }
 }
 
+/// A prior scope-gate decision on this PR (dropped, routed to separate work,
+/// accepted in scope with work still pending, or awaiting a decision).
+///
+/// Later reviewers and the consolidating supervisor see these as context and
+/// must not re-raise findings already dropped or routed to separate work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DroppedScopeFinding {
+    pub id: Option<String>,
+    pub file: Option<String>,
+    pub title: String,
+    pub scope_reason: String,
+    pub decision: String,
+}
+
 /// Engine-assembled review inputs for a work-item PR.
 ///
 /// For an ordinary (non-revision) item, [`Self::work_item_brief`] is the
@@ -73,6 +87,11 @@ pub struct ReviewBriefPacket {
     /// covered by one of these is **declared deferred**, not missing.
     #[builder(default)]
     pub deferred_scope_declarations: Vec<String>,
+    /// Findings a previous review round held as scope-expanding and the
+    /// repo owner dropped, routed to separate work, or accepted into pending work,
+    /// plus findings still awaiting a decision. Do not re-raise them.
+    #[builder(default)]
+    pub dropped_scope_findings: Vec<DroppedScopeFinding>,
     #[builder(default)]
     pub unresolved: Vec<UnresolvedReviewInput>,
 }
@@ -92,6 +111,7 @@ impl ReviewBriefPacket {
                 revision_ask: None,
                 design_section: None,
                 deferred_scope_declarations: Vec::new(),
+                dropped_scope_findings: Vec::new(),
                 unresolved: vec![UnresolvedReviewInput::Brief {
                     reason: "work item description is empty".to_owned(),
                 }],
@@ -103,6 +123,7 @@ impl ReviewBriefPacket {
                 revision_ask: None,
                 design_section: None,
                 deferred_scope_declarations: Vec::new(),
+                dropped_scope_findings: Vec::new(),
                 unresolved: Vec::new(),
             }
         }
@@ -324,6 +345,28 @@ pub fn render_brief_packet_block(packet: &ReviewBriefPacket) -> String {
         out.push('\n');
     }
 
+    if !packet.dropped_scope_findings.is_empty() {
+        out.push_str(
+            "**Prior scope decisions** (do not re-raise findings marked out of scope or routed \
+             to separate work, including rephrasings; findings marked in scope are already queued \
+             for revision):\n",
+        );
+        for finding in &packet.dropped_scope_findings {
+            let id = finding.id.as_deref().unwrap_or("?");
+            let file_prefix = finding
+                .file
+                .as_deref()
+                .filter(|f| !f.is_empty())
+                .map(|f| format!(" (`{f}`)"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- `{id}` [{}]{file_prefix} {} — {}\n",
+                finding.scope_reason, finding.title, finding.decision
+            ));
+        }
+        out.push('\n');
+    }
+
     let brief_gaps: Vec<_> = packet
         .unresolved
         .iter()
@@ -467,6 +510,7 @@ mod tests {
                     .to_owned(),
             }),
             deferred_scope_declarations: Vec::new(),
+            dropped_scope_findings: Vec::new(),
             unresolved: Vec::new(),
         };
         let block = render_brief_packet_block(&packet);
@@ -494,6 +538,7 @@ mod tests {
             revision_ask: Some("Restore the broker the first pass inlined away.".to_owned()),
             design_section: None,
             deferred_scope_declarations: Vec::new(),
+            dropped_scope_findings: Vec::new(),
             unresolved: Vec::new(),
         };
         let block = render_brief_packet_block(&packet);
@@ -504,6 +549,30 @@ mod tests {
     }
 
     #[test]
+    fn dropped_scope_findings_render_as_do_not_reraise_context() {
+        let packet = ReviewBriefPacket {
+            task_name: "Address review findings".to_owned(),
+            work_item_brief: Some("Implement the parser.".to_owned()),
+            revision_ask: None,
+            design_section: None,
+            deferred_scope_declarations: Vec::new(),
+            dropped_scope_findings: vec![DroppedScopeFinding {
+                id: Some("C2".to_owned()),
+                file: Some("src/store.rs".to_owned()),
+                title: "Stored repechage bouts would duplicate on re-sync".to_owned(),
+                scope_reason: "A+C".to_owned(),
+                decision: "Out of scope: drop".to_owned(),
+            }],
+            unresolved: Vec::new(),
+        };
+        let block = render_brief_packet_block(&packet);
+        assert!(block.contains("Prior scope decisions"));
+        assert!(block.contains("`C2` [A+C] (`src/store.rs`)"));
+        assert!(block.contains("Stored repechage bouts would duplicate on re-sync"));
+        assert!(block.contains("do not re-raise"));
+    }
+
+    #[test]
     fn unresolved_inputs_render_as_required_blocking_finding() {
         let packet = ReviewBriefPacket {
             task_name: "Add broker".to_owned(),
@@ -511,6 +580,7 @@ mod tests {
             revision_ask: None,
             design_section: None,
             deferred_scope_declarations: Vec::new(),
+            dropped_scope_findings: Vec::new(),
             unresolved: vec![
                 UnresolvedReviewInput::Brief {
                     reason: "work item description is empty".to_owned(),

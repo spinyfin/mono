@@ -994,6 +994,7 @@ mod review_guide_recovery;
 pub use review_guide_recovery::OrphanedGuideSubmission;
 mod review_guide_sources;
 mod review_guide_submission;
+mod review_scope_gate;
 mod review_section;
 mod review_verdict_apply;
 mod review_verdicts;
@@ -1113,6 +1114,11 @@ pub use review_batches::{
 };
 pub use review_findings_followup::ReviewFindingsFollowupInsert;
 pub use review_findings_followup::*;
+pub use review_scope_gate::{
+    CHOICE_FOLLOW_UP, CHOICE_IN_SCOPE, CHOICE_OUT_OF_SCOPE, CREATED_VIA_ACCEPTED_PREFIX, CREATED_VIA_FOLLOWUP_PREFIX,
+    CREATED_VIA_PREFIX, ReviewScopeAnswerCounts, ReviewScopeProductStats, ReviewScopeStatsBucket,
+    ReviewScopeStatsFilter, ReviewScopeStatsReport, ReviewScopeTriggerCounts,
+};
 pub use review_section::*;
 pub use review_verdict_apply::ReviewVerdictApplyStats;
 pub use review_verdict_apply::*;

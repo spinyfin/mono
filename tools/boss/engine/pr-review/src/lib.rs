@@ -46,8 +46,9 @@ mod types;
 
 pub use blocks::{render_boss_construct_sweep_block, render_supersession_flag_block};
 pub use brief::{
-    BreakdownSection, DesignDocSection, ReviewBriefPacket, UnresolvedReviewInput, locate_design_section,
-    locate_design_section_with_breakdown, render_brief_conformance_rubric, render_brief_packet_block,
+    BreakdownSection, DesignDocSection, DroppedScopeFinding, ReviewBriefPacket, UnresolvedReviewInput,
+    locate_design_section, locate_design_section_with_breakdown, render_brief_conformance_rubric,
+    render_brief_packet_block,
 };
 pub use delta_render::{
     DeltaRereviewContext, PriorReviewFinding, PriorReviewRound, render_delta_rereviewer_initial_prompt,
@@ -66,7 +67,7 @@ pub use render::{
 pub use supervisor_render::{SupervisorReportInput, render_supervisor_claude_md, render_supervisor_initial_prompt};
 pub use supervisor_types::{
     ConsolidatedFinding, RejectedFinding, ReviewerPosition, SupervisorContradiction, SupervisorSourceRole,
-    SupervisorVerdict, VerdictIdError,
+    SupervisorVerdict, VerdictIdError, scope_reason_is_well_formed,
 };
 pub use types::{
     PrReviewContext, RegressionCheck, ReviewCoverage, ReviewFinding, ReviewFindingCategory, ReviewFindingConfidence,

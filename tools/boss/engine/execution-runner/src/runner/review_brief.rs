@@ -10,7 +10,8 @@ use boss_design_doc_fetcher::DocFetchOutcome;
 use boss_protocol::{DeferredScopeProposalPayload, ProjectDesignDocState, ProposalKind, TaskKind, WorkItem};
 
 use crate::pr_review::{
-    BreakdownSection, DesignDocSection, ReviewBriefPacket, UnresolvedReviewInput, locate_design_section_with_breakdown,
+    BreakdownSection, DesignDocSection, DroppedScopeFinding, ReviewBriefPacket, UnresolvedReviewInput,
+    locate_design_section_with_breakdown,
 };
 use crate::work::{WorkDb, WorkExecution};
 
@@ -55,6 +56,7 @@ where
             revision_ask: None,
             design_section: None,
             deferred_scope_declarations: Vec::new(),
+            dropped_scope_findings: Vec::new(),
             unresolved: vec![UnresolvedReviewInput::Brief {
                 reason: "work item is not a task or chore, so it has no description".to_owned(),
             }],
@@ -170,13 +172,30 @@ where
         }
     }
 
+    let dropped_scope_findings = load_dropped_scope_findings(work_db, &root_id);
+
     ReviewBriefPacket {
         task_name: task.name.clone(),
         work_item_brief,
         revision_ask,
         design_section,
         deferred_scope_declarations,
+        dropped_scope_findings,
         unresolved,
+    }
+}
+
+fn load_dropped_scope_findings(work_db: &WorkDb, cycle_root_id: &str) -> Vec<DroppedScopeFinding> {
+    match work_db.dropped_review_scope_findings(cycle_root_id) {
+        Ok(findings) => findings,
+        Err(err) => {
+            tracing::warn!(
+                cycle_root_id,
+                error = %err,
+                "pr_review: failed to load dropped scope findings for later-round context",
+            );
+            Vec::new()
+        }
     }
 }
 

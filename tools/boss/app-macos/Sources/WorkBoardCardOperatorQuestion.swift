@@ -51,6 +51,7 @@ struct OperatorQuestionBody: View {
     var onDismiss: (() -> Void)? = nil
 
     @State private var showingDetail = false
+    @State private var itemSelections: [String: String] = [:]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -86,7 +87,50 @@ struct OperatorQuestionBody: View {
 
     @ViewBuilder
     private var answerControls: some View {
-        if question.choices.isEmpty {
+        if !question.choiceItems.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(question.choiceItems, id: \.id) { item in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.label)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Picker(
+                            "",
+                            selection: Binding(
+                                get: { itemSelections[item.id] ?? "" },
+                                set: { itemSelections[item.id] = $0 }
+                            )
+                        ) {
+                            Text("Choose…").tag("")
+                            ForEach(question.choices, id: \.self) { choice in
+                                Text(choice).tag(choice)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .accessibilityIdentifier("operator-question-item-\(item.id)")
+                    }
+                }
+                HStack(spacing: 8) {
+                    whyButton
+                    dismissButton
+                    Spacer(minLength: 0)
+                    Button("Submit") {
+                        onAnswer?(.perItemChoice(itemSelections))
+                    }
+                    .disabled(
+                        question.choiceItems.contains { item in
+                            guard let selected = itemSelections[item.id] else { return true }
+                            return !question.choices.contains(selected)
+                        }
+                    )
+                    .accessibilityIdentifier("operator-question-submit")
+                }
+            }
+            .controlSize(.small)
+            .disabled(question.answerInFlight)
+        } else if question.choices.isEmpty {
             HStack(spacing: 8) {
                 whyButton
                 dismissButton

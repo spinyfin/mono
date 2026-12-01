@@ -75,6 +75,27 @@ impl WorkDb {
         pr_checker: &dyn PrStateChecker,
         observation: ReviewVerdictObservation,
     ) -> Result<Option<String>> {
+        self.apply_observed_review_verdict_proposal_inner(proposal_id, pr_checker, observation, || {})
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_apply_observed_review_verdict_proposal_before_commit(
+        &self,
+        proposal_id: &str,
+        pr_checker: &dyn PrStateChecker,
+        observation: ReviewVerdictObservation,
+        before_commit: impl FnOnce(),
+    ) -> Result<Option<String>> {
+        self.apply_observed_review_verdict_proposal_inner(proposal_id, pr_checker, observation, before_commit)
+    }
+
+    fn apply_observed_review_verdict_proposal_inner(
+        &self,
+        proposal_id: &str,
+        pr_checker: &dyn PrStateChecker,
+        observation: ReviewVerdictObservation,
+        before_commit: impl FnOnce(),
+    ) -> Result<Option<String>> {
         let Some(proposal) = self.worker_proposal(proposal_id)? else {
             return Ok(None);
         };
@@ -94,11 +115,29 @@ impl WorkDb {
             return Ok(None);
         };
 
-        let review_result = verdict.to_review_result();
+        let suppressed_keys = {
+            let conn = self.connect()?;
+            crate::review_scope_gate::suppressed_keys_for_cycle(&conn, &batch.cycle_root_id, Some(&proposal.id))?
+        };
+        let partitioned = crate::review_scope_gate::partition_findings(&verdict.findings, &suppressed_keys);
+        let mut ordinary_verdict = verdict.clone();
+        ordinary_verdict.findings = partitioned.ordinary.clone();
+        let mut remaining_verdict = verdict.clone();
+        remaining_verdict.findings = partitioned
+            .ordinary
+            .into_iter()
+            .chain(partitioned.scoped.iter().cloned())
+            .collect();
+        let review_result = ordinary_verdict.to_review_result();
+        let remaining_result = remaining_verdict.to_review_result();
         // The engine gate is authoritative: the supervisor's
         // `revision_warranted = false` cannot suppress a critical/high
-        // finding or a category that already forces remediation.
-        let original_revision_warranted = boss_pr_review::passes_severity_gate(&review_result);
+        // finding or a category that already forces remediation. Scoped
+        // findings still count for the badge / cycle outcome; they do not
+        // mint the automatic revision.
+        let original_revision_warranted = boss_pr_review::passes_severity_gate(&remaining_result);
+        let ordinary_revision_warranted = boss_pr_review::passes_severity_gate(&review_result);
+        let scoped_findings = partitioned.scoped;
 
         // Stale-head guard. A pre-merge verdict is a judgement about one
         // frozen `target_sha`; if a later push has already moved the PR head
@@ -181,7 +220,8 @@ impl WorkDb {
         {
             duplicate_head = prior_sha.as_deref() == Some(verdict.target_sha.as_str());
         }
-        let revision_warranted = original_revision_warranted && !duplicate_head;
+        let revision_warranted = ordinary_revision_warranted && !duplicate_head;
+        let raise_scope_decision = !scoped_findings.is_empty() && !duplicate_head;
 
         let origin_task = {
             let conn = self.connect()?;
@@ -273,12 +313,23 @@ impl WorkDb {
         };
         if !deletion_signoff.is_empty() {
             self.hold_cycle_root_for_deletion_signoff(&batch.cycle_root_id, &batch.pr_url, &deletion_signoff)?;
+            let mut conn = self.connect()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if let Some(ref existing_task) = existing {
-                let mut conn = self.connect()?;
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 tombstone_orphaned_remediation_in_tx(&tx, &existing_task.id, &now_string())?;
-                tx.commit()?;
             }
+            let decision_via = crate::review_scope_gate::created_via_for_decision(&batch.cycle_root_id, &proposal.id);
+            if let Some(decision) = {
+                tx.query_row(
+                    "SELECT id FROM tasks WHERE created_via = ?1 AND deleted_at IS NULL LIMIT 1",
+                    params![decision_via],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            } {
+                tombstone_orphaned_remediation_in_tx(&tx, &decision, &now_string())?;
+            }
+            tx.commit()?;
         }
 
         let remediating_task = if !deletion_signoff.is_empty() || stale_head {
@@ -298,27 +349,49 @@ impl WorkDb {
             None
         };
 
+        let scope_decision = if !deletion_signoff.is_empty() || stale_head || !raise_scope_decision {
+            None
+        } else {
+            Some(self.raise_review_scope_gate_decision(
+                &origin_task,
+                &batch.cycle_root_id,
+                &proposal.id,
+                batch.pr_number,
+                &scoped_findings,
+            )?)
+        };
+
+        // Remaining findings include scope-expanding ones the human has not
+        // dropped: they still mark the cycle as having findings even when they
+        // do not mint the automatic revision.
         let gate_outcome = if stale_head {
             REVIEW_GATE_OUTCOME_STALE_HEAD
         } else if duplicate_head && original_revision_warranted {
             REVIEW_GATE_OUTCOME_DROPPED_DUPLICATE_HEAD
-        } else if revision_warranted {
+        } else if original_revision_warranted {
             REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS
         } else {
             REVIEW_GATE_OUTCOME_COMPLETED_CLEAN
         };
 
+        before_commit();
+
+        let extra_orphans = scope_decision
+            .as_ref()
+            .map(|task| vec![task.id.clone()])
+            .unwrap_or_default();
         let applied_ref = self.commit_applied_review_verdict(
             &proposal,
             &batch,
             &verdict,
             ReviewVerdictInput {
                 head_sha: Some(verdict.target_sha.clone()),
-                findings_count: review_result.findings.len() as i64,
+                findings_count: remaining_result.findings.len() as i64,
                 revision_warranted: original_revision_warranted,
                 gate_outcome,
             },
             remediating_task.as_ref().map(|task| task.id.as_str()),
+            &extra_orphans,
         )?;
 
         if applied_ref.is_some()
@@ -504,6 +577,7 @@ impl WorkDb {
         verdict: &boss_pr_review::SupervisorVerdict,
         input: ReviewVerdictInput,
         remediating_task_id: Option<&str>,
+        extra_orphan_ids: &[String],
     ) -> Result<Option<String>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -534,10 +608,13 @@ impl WorkDb {
             // it so it never autostarts as the (wrong) chain head, rather
             // than leaving it live alongside whatever the corrected verdict
             // mints under its own `created_via` key.
-            if current_state != ProposalState::Applied.as_str()
-                && let Some(task_id) = remediating_task_id
-            {
-                tombstone_orphaned_remediation_in_tx(&tx, task_id, &now_string())?;
+            if current_state != ProposalState::Applied.as_str() {
+                if let Some(task_id) = remediating_task_id {
+                    tombstone_orphaned_remediation_in_tx(&tx, task_id, &now_string())?;
+                }
+                for task_id in extra_orphan_ids {
+                    tombstone_orphaned_remediation_in_tx(&tx, task_id, &now_string())?;
+                }
             }
             tx.commit()?;
             return Ok(applied_ref);
@@ -896,6 +973,10 @@ fn parent_no_longer_revisable(error: &anyhow::Error) -> bool {
 /// the orphan sweep and reconciler will not re-dispatch it.
 fn tombstone_orphaned_remediation_in_tx(tx: &rusqlite::Transaction<'_>, task_id: &str, now: &str) -> Result<()> {
     tx.execute(
+        "DELETE FROM pr_review_scope_decisions WHERE decision_task_id = ?1",
+        params![task_id],
+    )?;
+    tx.execute(
         "UPDATE tasks SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1 AND deleted_at IS NULL",
         params![task_id, now],
     )?;
@@ -1083,4 +1164,52 @@ pub fn advance_held_revision_after_verdict_in_tx(
     }
     super::review_batches::log_revisions_left_held_in(tx, cycle_root_id, target_sha, "verdict_applied")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod scope_tombstone_tests {
+    use super::*;
+    use crate::test_support::{create_test_chore_manual, create_test_product, open_db};
+
+    #[test]
+    fn orphaned_scope_decision_removes_metrics_and_suppression() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let root = create_test_chore_manual(&db, product.id, "review root");
+        let finding: boss_pr_review::ConsolidatedFinding = serde_json::from_value(serde_json::json!({
+            "id": "finding", "severity": "high", "category": "correctness", "confidence": "high",
+            "file": "src/store.rs", "title": "Backfill stored rows", "detail": "Reconcile old data",
+            "sources": ["claude-1"], "scope_expanding": true, "scope_reason": "A"
+        }))
+        .unwrap();
+        let decision = db
+            .raise_review_scope_gate_decision(&root, &root.id, "proposal-example", 42, &[finding])
+            .unwrap();
+        assert_eq!(
+            db.review_scope_stats(&Default::default())
+                .unwrap()
+                .totals
+                .by_answer
+                .unanswered,
+            1
+        );
+        let mut conn = db.connect().unwrap();
+        let tx = conn.transaction().unwrap();
+        tombstone_orphaned_remediation_in_tx(&tx, &decision.id, &now_string()).unwrap();
+        tx.commit().unwrap();
+        drop(conn);
+        assert_eq!(
+            db.review_scope_stats(&Default::default())
+                .unwrap()
+                .totals
+                .decisions_raised,
+            0
+        );
+        assert!(
+            crate::review_scope_gate::suppressed_keys_for_cycle(&db.connect().unwrap(), &root.id, None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(db.dropped_review_scope_findings(&root.id).unwrap().is_empty());
+    }
 }

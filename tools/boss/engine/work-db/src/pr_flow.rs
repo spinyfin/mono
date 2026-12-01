@@ -2577,12 +2577,12 @@ pub(super) use crate::mappers::{OPERATOR_QUESTION_RECORD_SELECT, map_question};
 
 #[work_db_boundary::instrument]
 impl WorkDb {
-    pub fn list_operator_questions(&self, work_item_id: &str) -> Result<Vec<OperatorQuestionRecord>> {
+    pub fn list_operator_questions(&self, id: &str) -> Result<Vec<OperatorQuestionRecord>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(&format!(
-            "{OPERATOR_QUESTION_RECORD_SELECT} WHERE work_item_id = ?1 ORDER BY created_at, id"
+            "{OPERATOR_QUESTION_RECORD_SELECT} WHERE id = ?1 OR work_item_id = ?1 ORDER BY created_at, id"
         ))?;
-        collect_rows(stmt.query_map([work_item_id], map_question)?)
+        collect_rows(stmt.query_map([id], map_question)?)
     }
 
     pub fn execution_operator_question(&self, execution_id: &str) -> Result<Option<OperatorQuestion>> {
@@ -2832,6 +2832,24 @@ impl WorkDb {
                 if disposition == Some(boss_protocol::ChoiceDisposition::Archive) =>
             {
                 archive_reason = Some("the owner chose to archive this item in an operator question");
+            }
+            (OperatorAnswer::PerItemChoice { choices }, OperatorAnswerType::PerItemChoice { .. })
+                if crate::review_scope_gate::is_scope_gate_item(&task) =>
+            {
+                self.answer_review_scope_gate_in_tx(
+                    &mut crate::review_scope_gate::ScopeGateTx {
+                        pending: &mut pending,
+                        tx: &tx,
+                        pr_checker,
+                        attribution: crate::task_status_audit::WriteAttribution { actor, provenance },
+                    },
+                    &task,
+                    &question.question,
+                    &choices,
+                    &now,
+                    answered_at,
+                )?;
+                archive_reason = Some("review scope-gate decision recorded");
             }
             (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
                 if disposition == Some(boss_protocol::ChoiceDisposition::Park) =>

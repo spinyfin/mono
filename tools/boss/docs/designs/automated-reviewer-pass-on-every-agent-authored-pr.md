@@ -392,6 +392,28 @@ When the severity gate passes, `finalize_pr_review_pass` creates a
 - The revision dispatches on the **general** worker pool with
   `autostart = true` (revising is production work).
 
+**As built (scope gate):** a consolidated finding is `scope_expanding` when
+fixing it would (A) change stored data that already existed before the PR,
+(B) add a persisted surface or integration the PR did not introduce,
+(C) rest on an unverified production premise, or (D) be large
+(~300 lines or ~25% of the current diff, whichever is larger). Bugs,
+missing tests, docs, and refactors inside code the PR itself adds or
+changes are never scope-expanding. Ordinary findings still mint the
+revision above. Scope-expanding findings are omitted from that revision
+and raised together as one Needs Attention per-item choice card for the
+round, with independent options per finding (in scope / out of scope /
+separate follow-up). An unanswered card does not block the rest of the
+revision or the PR. Findings the repo owner marked out of scope or routed
+to separate work are not re-raised on later rounds of the same PR (keyed
+by `(file, title)` and never suppressing ordinary `scope_expanding = false`
+findings); later reviewers see prior scope decisions (dropped, follow-up,
+and pending in-scope) as brief context. Each held finding is also stored
+durably in `pr_review_scope_decisions` (work item, PR, round, finding id,
+severity, triggers A–D, answer, raised/answered timestamps) and queried
+via `bossctl review stats [--product <slug-or-id>] [--since <window>]
+[--until <window>] [--json]`. The decision and its outcome are appended
+to the producing work item's description.
+
 _Divergence:_ the plan had the revision "explicitly inherit" the parent's
 `pr_url` as T955 belt-and-suspenders. As built, revision rows carry
 `pr_url = NULL` by design and the PR is resolved through the revision

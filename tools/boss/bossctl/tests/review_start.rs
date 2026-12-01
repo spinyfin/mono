@@ -162,3 +162,96 @@ async fn review_start_renders_admitted_active_and_legacy_reviews() {
         );
     }
 }
+
+#[test]
+fn review_stats_reports_seeded_scope_decisions_with_filters_and_median_tta() {
+    let dir = std::env::temp_dir().join(format!("bossctl-review-stats-{}", unique_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("state.db");
+    let db = boss_engine::work::WorkDb::open(db_path).unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute_batch(
+        "INSERT INTO products (id, name, slug, status, created_at, updated_at)
+            VALUES ('prod_a', 'Alpha', 'alpha', 'active', '1', '1'),
+                   ('prod_b', 'Beta', 'beta', 'active', '1', '1');
+         INSERT INTO pr_review_scope_decisions
+            (id, product_id, work_item_id, decision_task_id, proposal_id, pr_number, review_round,
+             finding_id, finding_file, finding_title, finding_key, severity, scope_reason,
+             trigger_a, trigger_b, trigger_c, trigger_d, answer, raised_at, answered_at)
+         VALUES
+            ('rsd_1', 'prod_a', 'task_1', 'dec_1', 'prop_1', 101, 1,
+             'C1', 'src/store.rs', 'Reconcile stored bouts', 'src/store.rs' || char(0) || 'reconcile stored bouts',
+             'high', 'A+C', 1, 0, 1, 0, 'dropped', 1700000000, 1700000120),
+            ('rsd_2', 'prod_a', 'task_1', 'dec_1', 'prop_1', 101, 1,
+             'C2', 'src/webhook.rs', 'Add Slack webhook', 'src/webhook.rs' || char(0) || 'add slack webhook',
+             'medium', 'B', 0, 1, 0, 0, 'follow_up', 1700000000, 1700000300),
+            ('rsd_3', 'prod_a', 'task_2', 'dec_2', 'prop_2', 102, 2,
+             'C1', 'src/big.rs', 'Large refactor', 'src/big.rs' || char(0) || 'large refactor',
+             'high', 'D', 0, 0, 0, 1, 'in_scope', 1700001000, 1700001210),
+            ('rsd_4', 'prod_b', 'task_3', 'dec_3', 'prop_3', 201, 1,
+             'C1', 'src/db.rs', 'Backfill old rows', 'src/db.rs' || char(0) || 'backfill old rows',
+             'critical', 'A', 1, 0, 0, 0, 'in_scope', 1699000000, 1699000060);",
+    )
+    .unwrap();
+    drop(conn);
+    drop(db);
+
+    let bin = std::env::var("BOSSCTL_TEST_BINARY").unwrap();
+    let json_out = std::process::Command::new(&bin)
+        .args([
+            "--json",
+            "review",
+            "stats",
+            "--state-root",
+            dir.to_str().unwrap(),
+            "--product",
+            "alpha",
+            "--since",
+            "1699999000",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        json_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed["products"].as_array().unwrap().len(), 1);
+    let alpha = &parsed["products"][0];
+    assert_eq!(alpha["product_slug"], "alpha");
+    assert_eq!(alpha["decisions_raised"], 2);
+    assert_eq!(alpha["findings_held"], 3);
+    assert_eq!(alpha["by_trigger"]["a"], 1);
+    assert_eq!(alpha["by_trigger"]["b"], 1);
+    assert_eq!(alpha["by_trigger"]["c"], 1);
+    assert_eq!(alpha["by_trigger"]["d"], 1);
+    assert_eq!(alpha["by_answer"]["in_scope"], 1);
+    assert_eq!(alpha["by_answer"]["dropped"], 1);
+    assert_eq!(alpha["by_answer"]["follow_up"], 1);
+    assert_eq!(alpha["by_answer"]["unanswered"], 0);
+    assert_eq!(alpha["by_trigger_answer"]["a"]["dropped"], 1);
+    assert_eq!(alpha["by_trigger_answer"]["c"]["dropped"], 1);
+    assert_eq!(alpha["by_trigger_answer"]["d"]["in_scope"], 1);
+    assert_eq!(alpha["by_trigger_answer"]["d"]["dropped"], 0);
+    // Answered latencies for alpha: 120s, 210s and 300s -> median 210s.
+    assert_eq!(alpha["median_time_to_answer_secs"], 210);
+
+    let text_out = std::process::Command::new(&bin)
+        .args(["review", "stats", "--state-root", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        text_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let stdout = String::from_utf8(text_out.stdout).unwrap();
+    assert!(stdout.contains("alpha"), "{stdout}");
+    assert!(stdout.contains("beta"), "{stdout}");
+    assert!(stdout.contains("TOTAL"), "{stdout}");
+    assert!(stdout.contains("alpha D 1 0 0 0"), "{stdout}");
+    assert!(stdout.contains("alpha A 0 1 0 0"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

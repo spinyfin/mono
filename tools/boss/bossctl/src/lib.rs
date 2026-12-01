@@ -1438,6 +1438,15 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Review {
             action: review::ReviewAction::LiveBatches { limit, state_root },
         } => review::review_live_batches(cli.json, state_root, limit),
+        Command::Review {
+            action:
+                review::ReviewAction::Stats {
+                    product,
+                    since,
+                    until,
+                    state_root,
+                },
+        } => review::review_stats(cli.json, state_root, product, since, until),
         Command::LiveStatus {
             action: LiveStatusAction::Debug,
         } => live_status_debug(&cli.socket_path, cli.json).await,

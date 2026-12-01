@@ -1293,6 +1293,10 @@ mod floor_tests {
             super::super::finding_dispositions::MIGRATION_ID,
             Box::new(|c| super::super::finding_dispositions::migrate(c).unwrap()),
         ));
+        steps.push((
+            "20261130_1630_review_scope_decisions",
+            Box::new(|c| super::super::review_scope_gate::migrate_review_scope_decisions(c).unwrap()),
+        ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {
             apply(&expected);

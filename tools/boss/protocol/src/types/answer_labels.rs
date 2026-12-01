@@ -53,7 +53,10 @@ impl OperatorAnswerType {
     pub fn option_labels(&self) -> Option<&AnswerOptionLabels> {
         match self {
             Self::CreatePrerequisiteTask { option_labels, .. } => option_labels.as_ref(),
-            Self::YesNo | Self::LinkPrerequisiteTask { .. } | Self::MultipleChoice { .. } => None,
+            Self::YesNo
+            | Self::LinkPrerequisiteTask { .. }
+            | Self::MultipleChoice { .. }
+            | Self::PerItemChoice { .. } => None,
         }
     }
 
@@ -84,6 +87,11 @@ impl OperatorAnswerType {
             (Some(labels), OperatorAnswer::YesNo { value: false }) => format!("{} (no)", labels.no),
             (None, OperatorAnswer::YesNo { value }) => (if *value { "Yes" } else { "No" }).to_owned(),
             (_, OperatorAnswer::MultipleChoice { value }) => value.clone(),
+            (_, OperatorAnswer::PerItemChoice { choices }) => choices
+                .iter()
+                .map(|(id, value)| format!("{id}={value}"))
+                .collect::<Vec<_>>()
+                .join("; "),
         }
     }
 }
