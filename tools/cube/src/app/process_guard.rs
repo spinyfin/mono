@@ -319,6 +319,30 @@ pub(super) fn sweep_json(report: &ReapReport) -> Value {
     })
 }
 
+/// Audit a removal- or retention-time sweep that killed something or left a
+/// survivor; a quiet sweep is the normal case and not worth a line. `refused`
+/// is always derived from the sweep so every phase reports it identically.
+pub(super) fn audit_sweep(
+    database_path: Option<&Path>,
+    repo: &str,
+    workspace_id: &str,
+    phase: &str,
+    sweep: &ReapReport,
+) {
+    if !sweep_is_noteworthy(sweep, SweepPhase::Remove) {
+        return;
+    }
+    audit!(
+        database_path,
+        "workspace.processes_reaped",
+        repo = repo,
+        workspace_id = workspace_id,
+        phase = phase,
+        refused = !sweep.is_clean(),
+        processes = sweep_json(sweep),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -564,6 +588,41 @@ mod verification_tests {
         assert_eq!(sweep_json(&report)["error"], "process list unavailable");
     }
     #[test]
+    fn reused_leftover_sweep_ignores_the_reused_workspaces_bazel_output_base() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let staged = root.join(".removing-ws");
+        let base = root.join("cache/base");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::os::unix::fs::symlink(base.join("execroot/_main/bazel-out"), staged.join("bazel-out")).unwrap();
+        let original = root.join("ws");
+        let table = StaticProcessTable::new(
+            vec![
+                fake_process(40, 1, "output-base-occupant", base.join("sandbox").to_str()),
+                fake_process(50, 1, "new-holder", original.to_str()),
+                fake_process(70, 1, "staged-holder", staged.to_str()),
+            ],
+            900,
+        );
+        let report = ensure_reused_leftover_removal(&table, "ws", &staged, |_| {}).unwrap();
+        assert_eq!(report.killed_pids(), vec![70]);
+        assert!(table.is_alive(40), "the reused workspace owns the output base now");
+        assert!(table.is_alive(50));
+
+        // Control: the non-reused staged removal still follows the output base.
+        let table = StaticProcessTable::new(
+            vec![fake_process(
+                40,
+                1,
+                "output-base-occupant",
+                base.join("sandbox").to_str(),
+            )],
+            900,
+        );
+        let report = ensure_staged_removal(&table, "ws", &staged, &original, |_| {}).unwrap();
+        assert_eq!(report.killed_pids(), vec![40]);
+    }
+    #[test]
     fn spared_server_is_noteworthy_on_removal() {
         let mut server = fake_process(60, 1, "java", Some("/pool/test"));
         server.argv = vec!["bazel(test)".into()];
@@ -572,28 +631,4 @@ mod verification_tests {
         assert!(sweep_is_noteworthy(&report, SweepPhase::Remove));
         assert_eq!(sweep_json(&report)["spared"][0]["pid"], 60);
     }
-}
-
-/// Audit a removal- or retention-time sweep that killed something or left a
-/// survivor; a quiet sweep is the normal case and not worth a line. `refused`
-/// is always derived from the sweep so every phase reports it identically.
-pub(super) fn audit_sweep(
-    database_path: Option<&Path>,
-    repo: &str,
-    workspace_id: &str,
-    phase: &str,
-    sweep: &ReapReport,
-) {
-    if !sweep_is_noteworthy(sweep, SweepPhase::Remove) {
-        return;
-    }
-    audit!(
-        database_path,
-        "workspace.processes_reaped",
-        repo = repo,
-        workspace_id = workspace_id,
-        phase = phase,
-        refused = !sweep.is_clean(),
-        processes = sweep_json(sweep),
-    );
 }

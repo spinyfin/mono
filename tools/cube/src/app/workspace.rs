@@ -1890,14 +1890,11 @@ pub(super) fn run_workspace_with_process_table(
                 // normal lease candidate discovery. Does not touch the
                 // working copy — an operator should inspect it first.
                 if !store.clear_workspace_quarantine(&target.repo, &target.workspace_id)? {
-                    if store
-                        .get_workspace_cleanup_status(&target.repo, &target.workspace_id)?
-                        .is_some()
-                    {
-                        return Err(CubeError::InvalidArgument(format!(
-                            "workspace `{}/{}` is being cleaned up (retention or repo cleanup is in progress); \
-                             retry force-release once it finishes",
-                            target.repo, target.workspace_id
+                    if let Some(status) = store.get_workspace_cleanup_status(&target.repo, &target.workspace_id)? {
+                        return Err(CubeError::InvalidArgument(force_release_cleanup_message(
+                            &target.repo,
+                            &target.workspace_id,
+                            status,
                         )));
                     }
                     return Err(CubeError::InvalidArgument(format!(
@@ -2501,4 +2498,44 @@ pub(super) fn release_if_setup_not_run<T>(
         }
     }
     result
+}
+
+/// Why force-release cannot clear quarantine while a cleanup mark is set. A
+/// running cleanup finishes on its own; a failed one has stopped and holds the
+/// mark until it is retried or recovered.
+fn force_release_cleanup_message(repo: &str, workspace_id: &str, status: crate::store::CleanupStatus) -> String {
+    match status {
+        crate::store::CleanupStatus::Running => format!(
+            "workspace `{repo}/{workspace_id}` is being cleaned up (retention or repo cleanup is in progress); \
+             retry force-release once it finishes"
+        ),
+        crate::store::CleanupStatus::Failed => format!(
+            "workspace `{repo}/{workspace_id}` has a failed cleanup that is no longer running; \
+             retry the cleanup (retention or repo cleanup) or recover the workspace before force-releasing it"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod force_release_message_tests {
+    use super::force_release_cleanup_message;
+    use crate::store::CleanupStatus;
+
+    #[test]
+    fn running_cleanup_says_retry_after_it_finishes() {
+        let message = force_release_cleanup_message("r", "w", CleanupStatus::Running);
+        assert!(
+            message.contains("in progress") && message.contains("once it finishes"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn failed_cleanup_is_not_reported_as_in_progress() {
+        let message = force_release_cleanup_message("r", "w", CleanupStatus::Failed);
+        assert!(
+            message.contains("failed cleanup") && !message.contains("in progress"),
+            "{message}"
+        );
+    }
 }
