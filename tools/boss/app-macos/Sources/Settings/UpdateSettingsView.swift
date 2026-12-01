@@ -69,10 +69,9 @@ struct UpdateSettingsView: View {
     @ViewBuilder
     private var downloadProgressBar: some View {
         if case .downloading(_, let progress) = model.downloadState {
-            switch progress {
-            case .determinate(let fraction):
+            if let fraction = progress.fraction {
                 ProgressView(value: fraction)
-            case .indeterminate:
+            } else {
                 ProgressView()
             }
         }
@@ -92,6 +91,8 @@ struct UpdateSettingsView: View {
                 return pct > 0 ? "Downloading Boss \(version)… \(pct)%" : "Downloading Boss \(version)…"
             case .indeterminate:
                 return "Downloading Boss \(version)…"
+            case .retrying:
+                return "Boss \(version): \(progress.retryNote ?? "Retrying…")"
             }
         case .readyToInstall(let version):
             return "Boss \(version) downloaded — will install on quit or relaunch."

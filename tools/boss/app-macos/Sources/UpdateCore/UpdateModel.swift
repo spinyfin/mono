@@ -75,16 +75,22 @@ public enum UpdateDownloadState: Equatable, Sendable {
 /// reality — match). `.noop` never stages (placeholder/preview/non-bundle models);
 /// tests inject their own closure.
 struct UpdateStager: Sendable {
-    /// Download, verify, and stage `update`, reporting download progress. Returns
-    /// the staged version on success (freshly staged or already present), `nil` if
-    /// any step failed.
+    /// How a stage attempt ended.
+    enum Outcome: Equatable, Sendable {
+        /// The version is staged (freshly or already present).
+        case staged(VersionTuple)
+        /// A step failed; `reason` is shown to the user.
+        case failed(reason: String)
+    }
+
+    /// Download, verify, and stage `update`, reporting download progress.
     let stage: @Sendable (
         _ update: AvailableUpdate,
         _ onProgress: @Sendable @escaping (DownloadProgress) -> Void
-    ) async -> VersionTuple?
+    ) async -> Outcome
 
     /// Never stages. Used by placeholder/preview models and non-bundle launches.
-    static let noop = UpdateStager { _, _ in nil }
+    static let noop = UpdateStager { _, _ in .failed(reason: "Updates are not available in this build") }
 
     /// Live stager: a real `UpdateDownloader` rooted at
     /// `~/Library/Application Support/Boss/Updates`, with the running bundle's Team ID
@@ -98,9 +104,9 @@ struct UpdateStager: Sendable {
             )
             switch await downloader.download(update, onProgress: onProgress) {
             case .ready(let staged), .alreadyStaged(let staged):
-                return staged.version
-            case .failed:
-                return nil
+                return .staged(staged.version)
+            case .failed(let reason):
+                return .failed(reason: reason)
             }
         }
     }
@@ -645,14 +651,23 @@ public final class UpdateModel: ObservableObject {
                 }
             }
             guard !Task.isCancelled else { return }
-            if let staged {
-                modelLog.info("update download: staged and ready version=\(staged.description, privacy: .public)")
-                self.downloadState = .readyToInstall(version: staged)
-            } else {
-                modelLog.error("update download: staging failed version=\(version.description, privacy: .public)")
-                self.downloadState = .failed(version: version, reason: "Download or verification failed")
+            switch staged {
+            case .staged(let stagedVersion):
+                modelLog.info("update download: staged and ready version=\(stagedVersion.description, privacy: .public)")
+                self.downloadState = .readyToInstall(version: stagedVersion)
+            case .failed(let reason):
+                modelLog.error("update download: staging failed version=\(version.description, privacy: .public) reason=\(reason, privacy: .public)")
+                self.downloadState = .failed(version: version, reason: Self.userFacingFailure(reason))
             }
         }
+    }
+
+    /// The downloader's failure reasons read like log lines (`download failed: …`);
+    /// the UI already prefixes "Download failed:", so drop the duplicate.
+    private static func userFacingFailure(_ reason: String) -> String {
+        let prefix = "download failed: "
+        let trimmed = reason.hasPrefix(prefix) ? String(reason.dropFirst(prefix.count)) : reason
+        return trimmed.isEmpty ? "Download or verification failed" : trimmed
     }
 
     /// Test hook: await the in-flight staging task, if any, so tests can wait for the

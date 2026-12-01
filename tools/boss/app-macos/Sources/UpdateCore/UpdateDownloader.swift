@@ -91,11 +91,30 @@ public enum DownloadProgress: Equatable, Sendable {
     /// The server did not report a content length, so fractional progress can't
     /// be computed; the UI should fall back to an indeterminate spinner.
     case indeterminate
+    /// The connection failed and the download is waiting to retry, resuming from
+    /// the bytes already received. `fraction` (`0...1`) is what is already saved;
+    /// `attempt` of `maxAttempts` counts consecutive failed retries.
+    case retrying(fraction: Double, attempt: Int, maxAttempts: Int)
+
+    /// Fraction downloaded, or `nil` when it can't be computed.
+    public var fraction: Double? {
+        switch self {
+        case .determinate(let fraction), .retrying(let fraction, _, _): return fraction
+        case .indeterminate: return nil
+        }
+    }
+
+    /// One-line status for a download that is retrying (`"Retrying… 63% downloaded"`),
+    /// `nil` for every other kind of progress.
+    public var retryNote: String? {
+        guard case .retrying(let fraction, _, _) = self else { return nil }
+        return "Retrying… \(Int((fraction * 100).rounded(.down)))% downloaded"
+    }
 }
 
-/// Coalesces raw `URLSessionDownloadDelegate` byte counts into whole-percent
-/// `DownloadProgress` samples, so the UI updates smoothly instead of on every
-/// `didWriteData` callback (which can fire many times per second). Pure and
+/// Coalesces raw byte counts into whole-percent `DownloadProgress` samples, so the
+/// UI updates smoothly instead of on every received chunk (which can arrive many
+/// times per second). Pure and
 /// stateful-but-synchronous, so it's unit-testable without any networking.
 struct DownloadProgressCoalescer: Sendable {
     private enum State: Equatable { case unset, indeterminate, percent(Int) }
@@ -120,135 +139,35 @@ struct DownloadProgressCoalescer: Sendable {
 // MARK: - Injectable asset downloader
 
 /// Downloads a remote asset to a local file. Injectable so tests run without a
-/// network. The `.live` implementation uses `URLSession`.
+/// network. The `.resumable` implementation streams over `URLSession` into a
+/// partial file that survives dropped connections and app relaunches.
 struct AssetDownloader: Sendable {
-    /// Download `url`, reporting coalesced progress via `onProgress`. Returns the
-    /// local file URL of the completed download. The returned file is owned by
-    /// the caller (`UpdateDownloader` moves it into the staging directory).
-    let download: @Sendable (_ url: URL, _ onProgress: @Sendable @escaping (DownloadProgress) -> Void) async throws -> URL
+    /// Download `request`, reporting coalesced progress via `onProgress`. Returns the
+    /// local file of the completed download, owned by the caller (`UpdateDownloader`
+    /// moves it into the staging directory).
+    let download: @Sendable (
+        _ request: AssetDownloadRequest,
+        _ onProgress: @Sendable @escaping (DownloadProgress) -> Void
+    ) async throws -> AssetDownloadResult
 
-    /// Foreground `URLSession` download to a temp file, reporting real byte-level
-    /// progress from `URLSessionDownloadDelegate`.
-    ///
-    /// Uses a dedicated delegate-backed session rather than the `download(from:)`
-    /// async convenience API because that API gives no access to
-    /// `didWriteData` callbacks — there is no other way to observe transfer
-    /// progress. A background-configured session (survives app suspension,
-    /// resumable) can be slotted in here later without touching
-    /// `UpdateDownloader` — that lifecycle concern belongs to the app layer,
-    /// not this leaf module.
-    static let live = AssetDownloader { url, onProgress in
-        try await DownloadTaskRunner.run(
-            url: url,
-            temporaryDirectory: liveTemporaryDirectory(),
-            onProgress: onProgress
-        )
-    }
-
-    /// Keep live archive ownership aligned with Foundation's production temp
-    /// semantics. In particular, do not reinterpret ambient `TMPDIR` text:
-    /// Foundation validates and canonicalizes the platform temporary directory.
-    static func liveTemporaryDirectory(fileManager: FileManager = .default) -> URL {
-        fileManager.temporaryDirectory
-    }
-}
-
-/// Runs a single `URLSessionDownloadTask` to completion, reporting coalesced
-/// byte-level progress via `onProgress`. The download moves to a temp file we
-/// own before returning, since the delegate-provided location is reclaimed by
-/// `URLSession` once `urlSession(_:downloadTask:didFinishDownloadingTo:)` returns.
-///
-/// Task cancellation (e.g. a newer version superseding this download) cancels
-/// the underlying `URLSessionDownloadTask` so the transfer actually stops
-/// rather than continuing to completion in the background.
-private final class DownloadTaskRunner: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-    private let onProgress: @Sendable (DownloadProgress) -> Void
-    private let temporaryDirectory: URL
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<URL, Error>?
-    private var coalescer = DownloadProgressCoalescer()
-    /// Set once `run` creates the session; invalidated in `finish` once the
-    /// transfer reaches a terminal state so the session doesn't keep this
-    /// delegate (and its retained `onProgress` closure) alive indefinitely.
-    private var session: URLSession?
-
-    private init(
-        temporaryDirectory: URL,
-        onProgress: @escaping @Sendable (DownloadProgress) -> Void
-    ) {
-        self.temporaryDirectory = temporaryDirectory
-        self.onProgress = onProgress
-    }
-
-    static func run(
-        url: URL,
-        temporaryDirectory: URL,
-        onProgress: @escaping @Sendable (DownloadProgress) -> Void
-    ) async throws -> URL {
-        let delegate = DownloadTaskRunner(
-            temporaryDirectory: temporaryDirectory,
-            onProgress: onProgress
-        )
-        let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
-        // Safe without the lock: no delegate callback can fire until `task.resume()` below.
-        delegate.session = session
-        let task = session.downloadTask(with: url)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                delegate.lock.lock()
-                delegate.continuation = continuation
-                delegate.lock.unlock()
-                task.resume()
-            }
-        } onCancel: {
-            task.cancel()
+    /// Streams the asset into `partialDirectory`, keyed to the exact release
+    /// artifact. A network failure retries with backoff, resuming (HTTP `Range`) from
+    /// the bytes already received; the partial stays on disk when retries run out or
+    /// the app quits, so the next attempt continues instead of restarting.
+    static func resumable(
+        partialDirectory: URL,
+        policy: DownloadRetryPolicy = .standard,
+        stallTimeout: TimeInterval = 30,
+        sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
+            try await Task.sleep(for: .seconds(seconds))
         }
-    }
-
-    private func finish(_ result: Result<URL, Error>) {
-        lock.lock()
-        let pending = continuation
-        continuation = nil
-        let sessionToInvalidate = session
-        session = nil
-        lock.unlock()
-        // The task is already terminal (success, failure, or cancellation) by
-        // the time finish() runs, so finishTasksAndInvalidate() is safe here.
-        sessionToInvalidate?.finishTasksAndInvalidate()
-        switch result {
-        case .success(let url): pending?.resume(returning: url)
-        case .failure(let error): pending?.resume(throwing: error)
+    ) -> AssetDownloader {
+        let transfer = ResumableTransfer(
+            store: PartialDownloadStore(directory: partialDirectory),
+            policy: policy, stallTimeout: stallTimeout, sleep: sleep)
+        return AssetDownloader { request, onProgress in
+            try await transfer.run(request, onProgress: onProgress)
         }
-    }
-
-    func urlSession(
-        _ session: URLSession, downloadTask: URLSessionDownloadTask,
-        didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64
-    ) {
-        lock.lock()
-        let sample = coalescer.sample(
-            totalBytesWritten: totalBytesWritten, totalBytesExpectedToWrite: totalBytesExpectedToWrite)
-        lock.unlock()
-        guard let sample else { return }
-        onProgress(sample)
-    }
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        let stable = temporaryDirectory
-            .appendingPathComponent("boss-update-\(UUID().uuidString).zip")
-        do {
-            try? FileManager.default.removeItem(at: stable)
-            try FileManager.default.moveItem(at: location, to: stable)
-            onProgress(.determinate(1.0))
-            finish(.success(stable))
-        } catch {
-            finish(.failure(error))
-        }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let error else { return }
-        finish(.failure(error))
     }
 }
 
@@ -410,6 +329,8 @@ actor UpdateDownloader {
     private let bundleOps: BundleOperations
     /// Durable structured trail (`Updates/log/`); `nil` in tests that don't assert on it.
     private let log: UpdateLog?
+    /// `Updates/partial/` — the resumable partial download kept between attempts.
+    private let partialStore: PartialDownloadStore
 
     /// `Updates/staging/` — in-progress work; never holds a complete version.
     var stagingDirectory: URL {
@@ -430,6 +351,12 @@ actor UpdateDownloader {
         self.assetDownloader = assetDownloader
         self.bundleOps = bundleOps
         self.log = log
+        self.partialStore = PartialDownloadStore(directory: Self.partialDirectory(in: updatesDirectory))
+    }
+
+    /// `Updates/partial/` for an `Updates/` root.
+    static func partialDirectory(in updatesDirectory: URL) -> URL {
+        updatesDirectory.appendingPathComponent("partial", isDirectory: true)
     }
 
     /// The canonical staging root: `~/Library/Application Support/Boss/Updates`.
@@ -446,7 +373,7 @@ actor UpdateDownloader {
             updatesDirectory: updates,
             currentVersion: currentVersion,
             runningTeamID: runningTeamID,
-            assetDownloader: .live,
+            assetDownloader: .resumable(partialDirectory: partialDirectory(in: updates)),
             bundleOps: .live,
             log: UpdateLog.live(updatesDirectory: updates)
         )
@@ -457,10 +384,44 @@ actor UpdateDownloader {
     /// Download and stage `update`. Returns `.alreadyStaged` without fetching if a
     /// verified bundle for this version is already present, `.ready` on success, or
     /// `.failed` (with a reason) if any step fails.
+    ///
+    /// The transfer continues a partial download left by an earlier attempt. If the
+    /// assembled file then fails verification, it is deleted and the whole artifact
+    /// is fetched again from zero, once; a file that fails verification a second
+    /// time (or that was never resumed) is reported as failed, never installed.
     func download(
         _ update: AvailableUpdate,
         etag: String? = nil,
         onProgress: @Sendable @escaping (DownloadProgress) -> Void = { _ in }
+    ) async -> DownloadOutcome {
+        var trace = DownloadTrace()
+        let outcome = await runPipeline(update, etag: etag, onProgress: onProgress, trace: &trace)
+        guard case .failed(let reason) = outcome, trace.resumedFileFailedVerification else { return outcome }
+
+        downloaderLog.warning(
+            "update download: resumed file failed verification (\(reason, privacy: .public)) — restarting from zero")
+        log?.record(stage: "download", event: "resumed-file-rejected", level: "warning", attempt: trace.attemptID,
+                    from: currentVersion, to: update.version, detail: ["reason": reason])
+        var restart = update
+        restart.attemptID = trace.attemptID
+        var restartTrace = DownloadTrace()
+        return await runPipeline(restart, etag: etag, onProgress: onProgress, trace: &restartTrace)
+    }
+
+    /// What one pipeline run learned that the retry decision in `download` needs.
+    private struct DownloadTrace {
+        var attemptID: String?
+        /// The downloaded file included bytes from an earlier transfer.
+        var resumed = false
+        /// A resumed file was rejected by the size / unzip / signature checks.
+        var resumedFileFailedVerification = false
+    }
+
+    private func runPipeline(
+        _ update: AvailableUpdate,
+        etag: String?,
+        onProgress: @Sendable @escaping (DownloadProgress) -> Void,
+        trace: inout DownloadTrace
     ) async -> DownloadOutcome {
         let version = update.version
         let versionStr = version.description
@@ -485,6 +446,7 @@ actor UpdateDownloader {
         // One attempt id for the whole lifecycle of this version: download → verify →
         // stage now, swap → relaunch → handshake later (read back from the manifest).
         let attemptID = update.attemptID ?? UpdateAttemptID.make()
+        trace.attemptID = attemptID
         let startedAt = Date()
         log?.record(stage: "download", event: "start", attempt: attemptID, from: currentVersion, to: version,
                     detail: ["url": update.assetURL.absoluteString, "expectedBytes": String(update.assetSize), "tag": update.tagName])
@@ -513,15 +475,22 @@ actor UpdateDownloader {
         writeManifest(manifest, to: workDir)
 
         // 1. Download.
-        let downloadedURL: URL
+        let downloadRequest = AssetDownloadRequest(
+            url: update.assetURL, version: versionStr, expectedSize: update.assetSize)
+        let downloaded: AssetDownloadResult
         do {
-            downloadedURL = try await assetDownloader.download(update.assetURL, onProgress)
+            downloaded = try await assetDownloader.download(downloadRequest, onProgress)
         } catch {
+            // A failed transfer keeps its partial for the next attempt; only the
+            // staging bookkeeping is marked failed.
             return fail(workDir, &manifest, "download failed: \(error.localizedDescription)")
         }
+        let downloadedURL = downloaded.fileURL
+        trace.resumed = downloaded.wasResumed
         log?.record(stage: "download", event: "complete", attempt: attemptID, from: currentVersion, to: version,
                     detail: ["url": update.assetURL.absoluteString,
                              "bytes": String(fileSize(of: downloadedURL) ?? -1),
+                             "resumed": String(downloaded.wasResumed),
                              "durationMs": Self.elapsedMs(since: startedAt)])
 
         let zipURL = workDir.appendingPathComponent("Boss-\(versionStr).zip")
@@ -537,7 +506,9 @@ actor UpdateDownloader {
             return fail(workDir, &manifest, "could not stat downloaded asset")
         }
         guard actualSize == update.assetSize else {
-            return fail(workDir, &manifest, "size mismatch: expected \(update.assetSize) bytes, got \(actualSize)")
+            return failVerification(
+                workDir, &manifest, &trace,
+                "size mismatch: expected \(update.assetSize) bytes, got \(actualSize)")
         }
         downloaderLog.info("update download: size verified \(actualSize, privacy: .public) bytes")
         log?.record(stage: "verify", event: "size-ok", attempt: attemptID, from: currentVersion, to: version,
@@ -557,21 +528,22 @@ actor UpdateDownloader {
             try resetDirectory(extractDir)
             try await bundleOps.extract(zipURL, extractDir)
         } catch {
-            return fail(workDir, &manifest, "extraction failed: \(error.localizedDescription)")
+            return failVerification(workDir, &manifest, &trace, "extraction failed: \(error.localizedDescription)")
         }
         downloaderLog.info("update download: archive extracted")
         log?.record(stage: "extract", event: "complete", attempt: attemptID, from: currentVersion, to: version,
                     detail: ["zip": zipURL.path, "extractDir": extractDir.path])
 
         guard let extractedBundle = locateBundle(in: extractDir) else {
-            return fail(workDir, &manifest, "no Boss.app found in archive")
+            return failVerification(workDir, &manifest, &trace, "no Boss.app found in archive")
         }
 
         // 4. Code signature + Team-ID match.
         do {
             try await bundleOps.verifyCodeSignature(extractedBundle)
         } catch {
-            return fail(workDir, &manifest, "code signature verification failed: \(error.localizedDescription)")
+            return failVerification(
+                workDir, &manifest, &trace, "code signature verification failed: \(error.localizedDescription)")
         }
         downloaderLog.info("update download: code signature verified")
         log?.record(stage: "verify", event: "codesign-ok", attempt: attemptID, from: currentVersion, to: version,
@@ -584,8 +556,8 @@ actor UpdateDownloader {
             return fail(workDir, &manifest, "could not read staged bundle Team ID: \(error.localizedDescription)")
         }
         guard stagedTeamID == runningTeamID else {
-            return fail(
-                workDir, &manifest,
+            return failVerification(
+                workDir, &manifest, &trace,
                 "Team ID mismatch: staged \(stagedTeamID ?? "none"), running \(runningTeamID ?? "none")"
             )
         }
@@ -636,6 +608,7 @@ actor UpdateDownloader {
             return .failed(reason: "atomic promotion to \(finalDir.path) failed: \(error.localizedDescription)")
         }
 
+        partialStore.discard(version: versionStr)
         downloaderLog.info("update download: version \(versionStr, privacy: .public) staged and ready at \(finalDir.path, privacy: .public)")
         log?.record(stage: "stage", event: "ready", attempt: attemptID, from: currentVersion, to: version,
                     detail: ["dir": finalDir.path, "sha256": manifest.sha256 ?? "unavailable",
@@ -668,6 +641,13 @@ actor UpdateDownloader {
         // Staging holds only in-progress temp; the actor serialises access, so when
         // cleanup runs nothing is mid-verify and the whole area can be cleared.
         removeChildren(of: stagingDirectory)
+
+        // A partial download is worth keeping only for a version still newer than the
+        // running app (anything else can never be installed).
+        partialStore.prune { name in
+            guard let version = VersionTuple.parse(name) else { return false }
+            return version > currentVersion
+        }
 
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(
@@ -737,6 +717,17 @@ actor UpdateDownloader {
         manifest.failureReason = reason
         writeManifest(manifest, to: workDir)
         return .failed(reason: reason)
+    }
+
+    /// `fail` for a download that did not pass verification. The partial download is
+    /// deleted so nothing derived from these bytes is ever reused, and a resumed
+    /// file is flagged so `download` fetches it again from zero.
+    private func failVerification(
+        _ workDir: URL, _ manifest: inout UpdateManifest, _ trace: inout DownloadTrace, _ reason: String
+    ) -> DownloadOutcome {
+        partialStore.discard(version: manifest.version)
+        trace.resumedFileFailedVerification = trace.resumed
+        return fail(workDir, &manifest, reason)
     }
 
     /// Which lifecycle stage a failure in `state` belongs to, for the update log.

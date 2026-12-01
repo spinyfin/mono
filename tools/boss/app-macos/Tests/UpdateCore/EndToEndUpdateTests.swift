@@ -453,7 +453,7 @@ extension EndToEndUpdateTests {
             let file = root.appendingPathComponent("dl-\(UUID().uuidString).zip")
             _ = FileManager.default.createFile(atPath: file.path, contents: Data(count: bytes))
             onProgress(.determinate(1.0))
-            return file
+            return AssetDownloadResult(fileURL: file)
         }
     }
 
