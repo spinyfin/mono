@@ -264,7 +264,22 @@ fn install_boss_owned_agy(
     fs::create_dir_all(bin_dir)?;
     fs::set_permissions(bin_dir, fs::Permissions::from_mode(0o755))?;
     let result = (|| {
-        fs::copy(host, &temporary)?;
+        // Keep the executable's writable descriptor out of the engine process.
+        // A concurrent fork can otherwise inherit fs::copy's descriptor, making
+        // the subsequent version probe fail with ETXTBSY even after copy returns.
+        // The copy child exits before qualification, closing every writer.
+        let copied = Command::new("/bin/cp")
+            .arg("--")
+            .arg(host)
+            .arg(&temporary)
+            .output()
+            .context("copying the Boss-owned agy executable")?;
+        if !copied.status.success() {
+            bail!(
+                "copying the Boss-owned agy executable: {}",
+                String::from_utf8_lossy(&copied.stderr)
+            );
+        }
         fs::set_permissions(&temporary, fs::Permissions::from_mode(0o555))?;
         qualify(&temporary)?;
         fs::rename(&temporary, owned)?;

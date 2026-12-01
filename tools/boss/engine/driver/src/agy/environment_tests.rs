@@ -88,6 +88,14 @@ fn failed_install_restores_directory_permissions() {
     assert!(install_boss_owned_agy(&source, &bin.join("agy"), |_| bail!("invalid signature")).is_err());
     assert_eq!(fs::metadata(&bin).unwrap().mode() & 0o777, 0o555);
     assert_eq!(fs::read_dir(&bin).unwrap().count(), 0);
+    fs::remove_file(&source).unwrap();
+    let error = install_boss_owned_agy(&source, &bin.join("agy"), |_| {
+        panic!("a failed copy must never be qualified")
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("copying the Boss-owned agy executable"));
+    assert_eq!(fs::metadata(&bin).unwrap().mode() & 0o777, 0o555);
+    assert_eq!(fs::read_dir(&bin).unwrap().count(), 0);
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
 }
 

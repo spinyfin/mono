@@ -1596,7 +1596,9 @@ mod tests {
 
     /// When the root stayed empty the failure says exactly that, with the
     /// scan count and cadence so a starved poll is visible.
-    #[tokio::test]
+    // Filesystem work and executor scheduling must not consume the poll window.
+    // Virtual time still exercises the 100ms poll and the 350ms deadline.
+    #[tokio::test(start_paused = true)]
     async fn failure_says_no_file_existed_when_none_did() {
         let fx = fixture();
         let prepared = PreparedSource::new(fx.ingress.clone()).unwrap();

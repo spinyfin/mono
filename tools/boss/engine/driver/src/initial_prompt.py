@@ -49,14 +49,15 @@ REPLY_BODY = {
 
 _CSI = re.compile(r"\x1b\[([0-?]*)([ -/]*)([@-~])")
 _OSC_END = re.compile(r"\x07|\x1b\\")
+_ASCII_TEXT = re.compile(r"[ -~]+")
 
 
 class TerminalTail:
     """Bounded current-screen text for startup detection, excluding scrollback."""
 
     def __init__(self, height=50, width=220):
-        self.height, self.width = height, width
-        self.rows = [[] for _ in range(height)]
+        self.height, self.width = max(1, height), max(1, width)
+        self.rows = [[] for _ in range(self.height)]
         self.x = self.y = 0
         self.pending = ""
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
@@ -101,6 +102,10 @@ class TerminalTail:
                 self.y += 1
             elif char == "\b":
                 self.x = max(0, self.x - 1)
+            elif " " <= char <= "~":
+                match = _ASCII_TEXT.match(text, pos)
+                self.write_ascii(match[0])
+                consumed = match.end() - pos
             elif char >= " ":
                 if self.x >= self.width:
                     self.x = 0
@@ -114,6 +119,23 @@ class TerminalTail:
             self.scroll()
             pos += consumed
         self.pending = text[pos:]
+
+    def write_ascii(self, text):
+        # Terminal output (including an overlong, rejected escape sequence)
+        # can contain megabytes of ordinary text. Copy a row at a time instead
+        # of doing Unicode classification and two scroll checks per byte.
+        pos = 0
+        while pos < len(text):
+            if self.x >= self.width:
+                self.x = 0
+                self.y += 1
+            self.scroll()
+            count = min(self.width - self.x, len(text) - pos)
+            row = self.rows[self.y]
+            row.extend(" " * max(0, self.x + count - len(row)))
+            row[self.x:self.x + count] = text[pos:pos + count]
+            self.x += count
+            pos += count
 
     def scroll(self):
         while self.y >= self.height:

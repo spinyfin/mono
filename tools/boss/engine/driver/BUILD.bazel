@@ -63,6 +63,15 @@ rust_library(
 rust_test(
     name = "driver_test",
     size = "small",
+    # A 50-run full-suite load test measured 120.6s per serial shard. The 300s
+    # aggregate budget leaves 179.4s of margin; individual test deadlines stay
+    # unchanged. Keep the existing 16 shards instead of adding competing jobs.
+    timeout = "moderate",
+    # Each shard owns one process-wide environment. Running cases concurrently
+    # races HOME overrides and lets a fork inherit another case's writable
+    # executable fixture (ETXTBSY on Linux). Bazel supplies parallelism across
+    # shards; libtest must not add a host-sized pool inside every test action.
+    args = ["--test-threads=1"],
     compile_data = glob([
         "src/agy/testdata/**",
         "src/grok/testdata/**",
@@ -81,9 +90,6 @@ rust_test(
     ],
     edition = "2024",
     env = {"BOSS_TEST_CODEX": "$(rootpath :codex_test_binary)"},
-    # The agy adapter tests spawn a python3 hook process per case. Spread the
-    # crate's tests over native shards so each shard stays well inside the small
-    # budget, instead of raising the limit (see the engine core test target).
     experimental_enable_sharding = True,
     proc_macro_deps = all_crate_deps(
         proc_macro = True,

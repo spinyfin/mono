@@ -31,5 +31,5 @@ tracing = { workspace = true }
 [dev-dependencies]
 boss-pr-review = { path = "../pr-review" }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["full", "test-util"] }
 toml = { workspace = true }

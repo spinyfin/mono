@@ -430,21 +430,17 @@ echo "You are not authenticated.""#,
         let dir = tempfile::tempdir().unwrap();
         let auth = dir.path().join("auth.json");
         fs::write(&auth, "{}").unwrap();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        // A future stamp has age zero under the lock reader's saturating-age rule.
+        // Keep this fixture fresh even if scheduling stalls between creating
+        // it and starting the pass. Age-based release is tested separately in
+        // environment::tests::aged_live_pid_pidfile_does_not_block_readiness.
         fs::write(
             dir.path().join("auth.json.lock"),
-            format!("{}:{now}", std::process::id()),
+            format!("{}:{}", std::process::id(), u64::MAX),
         )
         .unwrap();
         let marker = dir.path().join("cli-ran");
         let program = stub(dir.path(), "grok", &format!("touch {}", marker.display()));
-        // The lock wait judges "fresh" in whole seconds against the budget, so
-        // a sub-second budget would read a stamp written a few milliseconds
-        // ago as aged whenever a second boundary falls in between. Two seconds
-        // keeps the test deterministic and still quick.
         let started = Instant::now();
         let result = refresh_with_program(&program, &auth, Duration::from_secs(2));
         assert!(

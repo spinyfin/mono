@@ -4,9 +4,9 @@
 use super::*;
 use boss_engine_codex_hook_trust::read_attestation_file;
 
-/// Sized to `driver_test`'s `size = "small"` 60s per-shard budget so tests wait
-/// for the real `codex app-server` reply under contention rather than racing
-/// the 10s production deadline.
+/// Allow the real `codex app-server` reply under contention without racing the
+/// 10s production deadline. This per-operation deadline is separate from the
+/// aggregate budget for all the cases in a serial test shard.
 const TEST_OBSERVE_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[test]
