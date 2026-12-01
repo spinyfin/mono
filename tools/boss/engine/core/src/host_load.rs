@@ -27,8 +27,8 @@ use boss_engine_host_load::{
 };
 use tokio::task::JoinHandle;
 
-// `bossctl` reads the series through `WorkDb` and renders it with these.
-pub use boss_engine_host_load::{HostSample, format_local_ms};
+// `bossctl` reads the series through `WorkDb`.
+pub use boss_engine_host_load::HostSample;
 
 use crate::metrics::Registry;
 use crate::settings::SettingsStore;
@@ -120,7 +120,7 @@ crate::register_gauge!(
 );
 
 /// Register every handle this module declares. Called from
-/// [`crate::metrics_init::init_all`] at engine startup.
+/// `boss_engine_app`'s `metrics_init::init_all` at engine startup.
 pub fn register_metrics(registry: &Registry) {
     for gauge in [
         &HOST_LOGICAL_CPUS,

@@ -1676,7 +1676,7 @@ fn print_usage_series_report(report: &boss_protocol::TokenUsageSeriesReport, usd
         tz.label,
         format_bucket_width(report.bucket_width),
     );
-    if tz.offset_s != 0 {
+    if !tz.utc {
         println!("  Bucket starts are UTC-aligned (week = Monday, month = calendar month).");
     }
     if let Some(dim) = report.group_by {

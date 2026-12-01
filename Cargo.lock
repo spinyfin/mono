@@ -1074,6 +1074,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bon",
+ "boss-task-scope",
  "libc",
  "serde",
  "tokio",
@@ -2278,6 +2279,7 @@ dependencies = [
  "boss-build-info",
  "boss-client",
  "boss-engine",
+ "boss-engine-utils",
  "boss-execution-contracts",
  "boss-github",
  "boss-host-enrollment",
