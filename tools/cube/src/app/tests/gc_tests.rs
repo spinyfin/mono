@@ -2026,3 +2026,33 @@ fn retention_fetch_runs_without_lease_lock_and_with_a_claim_exclusion() {
             .is_none()
     );
 }
+
+#[test]
+fn a_retention_reserved_quarantined_row_is_not_reclaimed_or_unquarantined() {
+    let (tempdir, database) = with_database_path();
+    let (store, _path) = setup_unhealthy_gc_scenario(&tempdir, &database);
+    store
+        .update_workspace_health("mono", "mono-agent-001", crate::metadata::WorkspaceHealth::Quarantined)
+        .unwrap();
+    assert!(store.begin_retention_cleanup("mono", "mono-agent-001", 1_000).unwrap());
+
+    // No command is scripted: a probe (fetch + status) in the reserved working
+    // copy would fail the runner.
+    let runner = FakeRunner::default();
+    let reclaimed =
+        crate::app::gc::reclaim_quarantined_workspace(&runner, &store, Some(&database), "mono", "main", &[], None)
+            .unwrap();
+    assert_eq!(reclaimed, None);
+    runner.assert_exhausted();
+    assert!(
+        !store.clear_workspace_quarantine("mono", "mono-agent-001").unwrap(),
+        "a reserved row's quarantine must not be cleared",
+    );
+    let row = store
+        .list_workspaces("mono")
+        .unwrap()
+        .into_iter()
+        .find(|r| r.workspace_id == "mono-agent-001")
+        .unwrap();
+    assert_eq!(row.health_status, Some(crate::metadata::WorkspaceHealth::Quarantined));
+}

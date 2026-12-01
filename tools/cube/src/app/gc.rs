@@ -654,6 +654,11 @@ pub(super) fn reclaim_quarantined_workspace(
     let quarantined = store.list_workspaces_filtered(&WorkspaceListFilter {
         repo: Some(repo),
         effective_state: Some(EffectiveState::FreeQuarantined),
+        // Retention reserves a row with the cleanup mark and then drops the
+        // repo lock; a reserved row is being reaped or reset right now, so a
+        // probe (a fetch plus status read) must not run in its working copy
+        // or clear its quarantine.
+        exclude_cleanup_marked: true,
         ..Default::default()
     })?;
 

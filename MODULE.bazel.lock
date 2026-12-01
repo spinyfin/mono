@@ -1271,7 +1271,7 @@
           "REPO_MAPPING:rules_rust+,bazel_tools bazel_tools",
           "REPO_MAPPING:rules_rust+,rules_cc rules_cc+",
           "REPO_MAPPING:rules_rust+,rules_rust rules_rust+",
-          "FILE:@@//Cargo.lock 430b0b463e6846a61f7de32c515fb62ba4f7bf390ad52f2e8df004ba9ecfe7b7",
+          "FILE:@@//Cargo.lock d5f121fd4cde8e095a6abc85b61f128e53ed551a45c81d969ed47bc102e65d9b",
           "FILE:@@//Cargo.toml 8fdf4ca384aa079de2aa68fcbd4060b86afa53791d78c4888766eb4abf4ed32e",
           "FILE:@@//lib/rust/bazel_support/Cargo.toml 0cdec0a454a3df0c8cfae5aea35be567343f6b62464efa252c31d84f40fc2f77",
           "FILE:@@//lib/rust/broker-robinhood/Cargo.toml 283446ff4724eb01b6f89291264a15a3904596fb9df32f157c50f8f691c3ed23",

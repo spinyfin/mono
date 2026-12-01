@@ -553,6 +553,17 @@ fn a_staged_workspace_cannot_be_rediscovered_and_re_registered() {
     assert!(staged.is_dir(), "the tree is still on disk, just out of circulation");
     assert_eq!(staged.file_name().unwrap(), ".removing-mono-agent-001");
 
+    // The staged identity must stay reserved: a lease that mints now must not
+    // hand out the staged workspace's id (and with it the original path and
+    // Bazel output base the staged cleanup is still using).
+    let mut ids: Vec<String> = Vec::new();
+    ids.extend(crate::app::registration::quarantined_workspace_ids(&repo_record).expect("reserved ids"));
+    assert_eq!(
+        crate::app::provision::next_workspace_id(&repo_record.workspace_prefix, &ids),
+        "mono-agent-002",
+        "the staged highest id must not be minted again",
+    );
+
     // Now do exactly what a concurrent lease would do next.
     let rediscovered = discover_workspaces(&repo_record).expect("discover");
     assert!(

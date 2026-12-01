@@ -2073,6 +2073,17 @@ pub(super) fn run_workspace_with_process_table(
 
             let _lock = RepoLock::acquire(&repo_lock_path(&record.repo, database_path)?)?;
 
+            if !force
+                && store
+                    .get_workspace_cleanup_status(&record.repo, &record.workspace_id)?
+                    .is_some_and(|status| status == crate::store::CleanupStatus::Running)
+            {
+                return Err(CubeError::InvalidArgument(format!(
+                    "workspace `{}/{}` is being cleaned up right now; wait for it to finish or pass --force",
+                    record.repo, record.workspace_id
+                )));
+            }
+
             if record.state == WorkspaceState::Leased && !force {
                 return Err(CubeError::InvalidArgument(format!(
                     "workspace `{}/{}` is currently leased; force-release it first or pass --force",

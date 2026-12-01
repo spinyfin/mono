@@ -621,3 +621,37 @@ fn workspace_remove_without_expunge_resurrects_on_next_lease() {
         "without --expunge the discovered directory resurrects the row"
     );
 }
+
+#[test]
+fn workspace_remove_refuses_a_row_reserved_by_retention_cleanup_unless_forced() {
+    use crate::metadata::WorkspaceCandidate;
+    use crate::store::Store;
+    let (tempdir, database_path) = with_database_path();
+    let workspace_root = tempdir.path().join("workspaces");
+    let workspace_path = workspace_root.join("mono-agent-007");
+    std::fs::create_dir_all(workspace_path.join(".jj")).expect("workspace dir");
+    seed_mono_repo(&workspace_root, &database_path);
+    {
+        let mut store = Store::open_at(&database_path).unwrap();
+        store
+            .sync_workspaces(
+                "mono",
+                &[WorkspaceCandidate {
+                    workspace_id: "mono-agent-007".to_string(),
+                    workspace_path: workspace_path.clone(),
+                }],
+            )
+            .unwrap();
+        assert!(store.begin_retention_cleanup("mono", "mono-agent-007", 1_000).unwrap());
+    }
+
+    let refused = run_with_dependencies(
+        Cli::parse_from(["cube", "workspace", "remove", "mono-agent-007", "--expunge"]),
+        Some(&database_path),
+        &FakeRunner::default(),
+    );
+    assert!(refused.is_err(), "a reserved row must not be removed or expunged");
+    assert!(workspace_path.exists());
+    let store = Store::open_at(&database_path).unwrap();
+    assert_eq!(store.list_workspaces("mono").unwrap().len(), 1);
+}

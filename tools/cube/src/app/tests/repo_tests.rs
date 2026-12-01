@@ -1354,6 +1354,22 @@ mod purge_verification {
     }
 
     #[test]
+    fn purge_refusal_for_an_unreadable_cwd_names_the_reason_and_the_pid() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(tempdir.path()).unwrap().join("mono-agent-001");
+        std::fs::create_dir_all(&ws).unwrap();
+        let table = StaticProcessTable::new(vec![fake_process(77, 1, "mystery", None)], 900);
+
+        let outcome = purge_workspace_trees(&table, None, "mono", std::slice::from_ref(&ws)).unwrap();
+
+        assert!(ws.exists(), "an unverifiable directory is retained");
+        assert_eq!(outcome.refused.len(), 1);
+        let reason = outcome.refused[0]["error"].as_str().expect("a non-null refusal reason");
+        assert!(reason.contains("77"), "reason names the unknown pid: {reason}");
+        assert_eq!(outcome.refused[0]["unknown_cwd_pids"], serde_json::json!([77]));
+    }
+
+    #[test]
     fn purge_kills_killable_occupants_before_removing() {
         let tempdir = tempfile::tempdir().unwrap();
         let ws = std::fs::canonicalize(tempdir.path()).unwrap().join("mono-agent-001");

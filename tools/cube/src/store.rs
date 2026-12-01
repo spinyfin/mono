@@ -1031,6 +1031,7 @@ impl Store {
                   AND workspace_id = ?2
                   AND state = ?3
                   AND health_status = ?4
+                  AND cleanup_status IS NULL
                 "#,
                 params![
                     repo,
