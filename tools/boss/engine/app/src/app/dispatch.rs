@@ -153,6 +153,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::GetConflictResolution { .. } => {
             Box::pin(conflict_resolution::handle_get_conflict_resolution(ctx, r))
         }
+        r @ FrontendRequest::GetConflictRules { .. } => Box::pin(conflict_rules::handle_get_conflict_rules(ctx, r)),
         r @ FrontendRequest::GetCoordinatorHandoff { .. } => {
             Box::pin(coordinator_handoff::handle_get_coordinator_handoff(ctx, r))
         }

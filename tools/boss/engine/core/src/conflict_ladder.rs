@@ -28,7 +28,7 @@ use boss_deterministic_resolvers::{
     ConflictRecipesStore, ConflictRules, ConflictedFile, DeclinedFile, FailedFile, RegistryResolution, ResolvedFile,
     ResolverRegistry,
 };
-use boss_protocol::FrontendEvent;
+use boss_protocol::{ConflictRecipeView, ConflictRulesView, FrontendEvent, KeepBothRuleView};
 
 use boss_execution_contracts::{CubeClient, ExecutionPublisher};
 
@@ -57,7 +57,7 @@ pub(crate) fn builtin_resolvers(base_revision: &str) -> ResolverRegistry {
 /// without a restart. A missing file is the normal case and yields no
 /// rules. A file that does not parse yields no rules either, and says so:
 /// half of a broken rule file is not applied.
-pub(crate) fn load_conflict_rules(work_db: &WorkDb) -> ConflictRules {
+pub fn load_conflict_rules(work_db: &WorkDb) -> ConflictRules {
     if work_db.is_in_memory() {
         return ConflictRules::default();
     }
@@ -85,6 +85,35 @@ pub(crate) fn load_conflict_rules(work_db: &WorkDb) -> ConflictRules {
             );
             ConflictRules::default()
         }
+    }
+}
+
+/// The rules [`load_conflict_rules`] reads, in their wire form, for the
+/// worker-facing `GetConflictRules` read. Workers get the same rules rung 0
+/// runs with, from the engine, never from the Boss state directory.
+pub fn conflict_rules_view(work_db: &WorkDb) -> ConflictRulesView {
+    let rules = load_conflict_rules(work_db);
+    ConflictRulesView {
+        recipes: rules
+            .recipes
+            .into_iter()
+            .map(|r| ConflictRecipeView {
+                name: r.name,
+                glob: r.glob,
+                resolve_command: r.resolve_command,
+                verify_command: r.verify_command,
+                workdir: r.workdir,
+            })
+            .collect(),
+        keep_both: rules
+            .keep_both
+            .into_iter()
+            .map(|r| KeepBothRuleView {
+                name: r.name,
+                glob: r.glob,
+                format_command: r.format_command,
+            })
+            .collect(),
     }
 }
 

@@ -891,6 +891,10 @@ impl Gateway {
                             (v1::WorkerMethod::RunContext, FrontendEvent::WorkerContextResult { .. })
                                 | (v1::WorkerMethod::PrStatus, FrontendEvent::PrStatusResult { .. })
                                 | (v1::WorkerMethod::PrBody, FrontendEvent::PrBodyResult { .. })
+                                | (
+                                    v1::WorkerMethod::ConflictRules,
+                                    FrontendEvent::ConflictRulesResult { .. }
+                                )
                         ),
                         "reply method mismatch"
                     );
@@ -1000,6 +1004,7 @@ impl Gateway {
         let claimed = match &request {
             FrontendRequest::GetWorkerContext { run_id }
             | FrontendRequest::GetPrBody { run_id }
+            | FrontendRequest::GetConflictRules { run_id }
             | FrontendRequest::GetPrStatus { run_id, .. }
             | FrontendRequest::SubmitProposal { run_id, .. }
             | FrontendRequest::ListProposals { run_id, .. }
@@ -1098,6 +1103,9 @@ impl Gateway {
                 self.read(&run, v1::WorkerMethod::RunContext, false, stamp).await
             }
             FrontendRequest::GetPrBody { .. } => self.read(&run, v1::WorkerMethod::PrBody, false, stamp).await,
+            FrontendRequest::GetConflictRules { .. } => {
+                self.read(&run, v1::WorkerMethod::ConflictRules, false, stamp).await
+            }
             FrontendRequest::GetPrStatus { refresh, .. } => {
                 self.read(&run, v1::WorkerMethod::PrStatus, refresh, stamp).await
             }
@@ -1632,10 +1640,11 @@ impl Gateway {
     }
 }
 
-const READ_METHODS: [v1::WorkerMethod; 3] = [
+const READ_METHODS: [v1::WorkerMethod; 4] = [
     v1::WorkerMethod::RunContext,
     v1::WorkerMethod::PrStatus,
     v1::WorkerMethod::PrBody,
+    v1::WorkerMethod::ConflictRules,
 ];
 
 /// Names the request whose wait timed out, per method.

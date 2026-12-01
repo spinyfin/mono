@@ -501,6 +501,7 @@ enum WorkerMethod {
   PR_STATUS = 2;
   PR_BODY = 3;
   PROPOSAL_STATUS = 4;
+  CONFLICT_RULES = 5;
 }
 message WorkerRequest {
   string request_id = 1;

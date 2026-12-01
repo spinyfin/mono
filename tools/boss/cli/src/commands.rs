@@ -1713,6 +1713,11 @@ pub(crate) enum EngineConflictsCommand {
     /// Machine-readable with `--json`. Always scoped to a single
     /// product — never a cross-product blend.
     Hotspots(EngineConflictsHotspotsArgs),
+    /// Print the per-path conflict rules (recipes and keep-both rules) Boss
+    /// is configured with, as the engine parses them. Worker-facing and
+    /// read-only: read the rules from the engine, never from the Boss
+    /// state directory. Empty when none are configured.
+    Rules,
 }
 
 #[derive(Debug, Clone, Args)]

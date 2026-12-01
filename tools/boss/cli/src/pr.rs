@@ -19,7 +19,7 @@ use crate::{CliError, PrCommand, PrStatusArgs, RunContext, connect_for_work, pri
 /// for the reasoning: neither `boss pr status` nor `boss pr body` accepts
 /// it as a flag either, so a command copy-pasted between worker panes
 /// fails loudly instead of reading another run's PR.
-fn require_run_id() -> Result<String, CliError> {
+pub(crate) fn require_run_id() -> Result<String, CliError> {
     std::env::var("BOSS_RUN_ID")
         .ok()
         .filter(|id| !id.trim().is_empty())

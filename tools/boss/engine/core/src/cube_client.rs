@@ -31,34 +31,6 @@ impl std::fmt::Debug for CommandCubeClient {
     }
 }
 
-/// Strip the trailing jj conflict-type descriptor (e.g. `"    2-sided
-/// conflict"` or `"    2-sided conflict including 1 deletion"`) that `jj
-/// resolve --list` glues onto each path, column-aligned with whitespace
-/// padding. Paths can themselves contain spaces, so this deliberately
-/// anchors on the `<N>-sided conflict` marker rather than splitting on
-/// whitespace: it finds the marker, walks back over the digit run that
-/// precedes it, and treats everything before that (whitespace-trimmed) as
-/// the path. Lines that don't match the pattern (already-bare paths, or a
-/// future jj format change) are returned unchanged.
-fn strip_jj_conflict_descriptor(line: &str) -> &str {
-    const MARKER: &str = "-sided conflict";
-    let trimmed = line.trim();
-    let Some(marker_idx) = trimmed.rfind(MARKER) else {
-        return trimmed;
-    };
-    let digits_start = trimmed[..marker_idx]
-        .rfind(|c: char| !c.is_ascii_digit())
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    if digits_start == marker_idx {
-        // No digits immediately before the marker — not actually the
-        // descriptor we're looking for.
-        return trimmed;
-    }
-    let path = trimmed[..digits_start].trim_end();
-    if path.is_empty() { trimmed } else { path }
-}
-
 /// Parse `cube workspace rebase --json`'s `payload` object
 /// (`{status, pushed, conflicted_files, ...}`) into a [`RebaseOutcome`].
 /// Shared by [`CommandCubeClient::rebase_workspace`] and
@@ -66,7 +38,7 @@ fn strip_jj_conflict_descriptor(line: &str) -> &str {
 /// only by the `--no-push` flag, not by output shape. `conflicted_files`
 /// entries come from `jj resolve --list` and may carry a trailing
 /// conflict-type descriptor after the path (see
-/// [`strip_jj_conflict_descriptor`]); that descriptor is stripped here so
+/// [`git_utils::jj_compat::strip_jj_conflict_descriptor`]); that descriptor is stripped here so
 /// every downstream consumer of [`RebaseOutcome::conflicted_files`] sees
 /// bare paths.
 fn parse_rebase_payload(payload: serde_json::Value) -> Result<RebaseOutcome> {
@@ -95,7 +67,7 @@ fn parse_rebase_payload(payload: serde_json::Value) -> Result<RebaseOutcome> {
         .map(|arr| {
             arr.iter()
                 .filter_map(|v| v.as_str())
-                .map(|s| strip_jj_conflict_descriptor(s).to_owned())
+                .map(|s| git_utils::jj_compat::strip_jj_conflict_descriptor(s).to_owned())
                 .collect()
         })
         .unwrap_or_default();
@@ -304,36 +276,7 @@ impl CubeClient for CommandCubeClient {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_rebase_payload, strip_jj_conflict_descriptor};
-
-    /// Reproduces the live incident (flunge, PR brianduff/flunge#906,
-    /// 2026-07-16): rung 1's `conflicted_files` come straight from `jj
-    /// resolve --list`, whose entries carry a trailing conflict-type
-    /// descriptor glued onto the path (e.g. `"MODULE.bazel.lock    2-sided
-    /// conflict"`). Left unstripped, rung 0's resolver lookup does a
-    /// `file_name()` match against the whole annotated string and never
-    /// matches, so the batch gets declined and escalated to an agent even
-    /// though a resolver for the bare filename exists.
-    #[test]
-    fn strip_jj_conflict_descriptor_removes_trailing_annotation() {
-        assert_eq!(
-            strip_jj_conflict_descriptor("MODULE.bazel.lock    2-sided conflict"),
-            "MODULE.bazel.lock",
-        );
-        // Descriptor can carry extra detail past the sided-conflict marker.
-        assert_eq!(
-            strip_jj_conflict_descriptor("f.txt    2-sided conflict including 1 deletion"),
-            "f.txt",
-        );
-        // Paths with internal spaces must not be truncated at the first space.
-        assert_eq!(
-            strip_jj_conflict_descriptor("a b long name.txt    2-sided conflict"),
-            "a b long name.txt",
-        );
-        // Already-bare paths (or an unrecognized future format) pass through.
-        assert_eq!(strip_jj_conflict_descriptor("MODULE.bazel.lock"), "MODULE.bazel.lock");
-        assert_eq!(strip_jj_conflict_descriptor("  spaced.txt  "), "spaced.txt");
-    }
+    use super::parse_rebase_payload;
 
     #[test]
     fn parse_rebase_payload_strips_conflict_descriptors_from_conflicted_files() {

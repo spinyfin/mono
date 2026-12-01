@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
-use boss_protocol::FrontendEvent;
+use boss_protocol::{ConflictRulesView, FrontendEvent};
 use tempfile::tempdir;
 use tokio::sync::Mutex;
 
@@ -2090,6 +2090,39 @@ fn a_github_read_that_still_shows_the_pre_push_head_is_not_the_rung_push() {
     assert!(super::head_is_the_rung_push("bbb", Some("aaa")));
     assert!(!super::head_is_the_rung_push("", Some("aaa")));
     assert!(super::head_is_the_rung_push("bbb", None));
+}
+
+#[test]
+fn conflict_rules_view_delivers_configured_recipes_and_keep_both_rules() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    assert_eq!(conflict_rules_view(&db), ConflictRulesView::default());
+
+    std::fs::write(
+        dir.path().join("conflict-recipes.toml"),
+        format!(
+            "{KEEP_BOTH_RULE}\n[[recipe]]\nname = \"cargo_lock\"\nglob = \"**/Cargo.lock\"\n\
+             resolve_command = [\"cargo\", \"generate-lockfile\"]\nworkdir = \"tools\"\n"
+        ),
+    )
+    .unwrap();
+    let view = conflict_rules_view(&db);
+    assert_eq!(view.keep_both.len(), 1);
+    assert_eq!(view.keep_both[0].name, "entry_list");
+    assert_eq!(view.keep_both[0].glob, "registry.list");
+    assert_eq!(view.keep_both[0].format_command, None);
+    assert_eq!(view.recipes.len(), 1);
+    assert_eq!(view.recipes[0].name, "cargo_lock");
+    assert_eq!(view.recipes[0].resolve_command, ["cargo", "generate-lockfile"]);
+    assert_eq!(view.recipes[0].workdir.as_deref(), Some("tools"));
+
+    // A broken file applies none of its rules, so none are delivered.
+    std::fs::write(
+        dir.path().join("conflict-recipes.toml"),
+        "[[keep_both]]\nname = \"x\"\nglob = \"[\"\n",
+    )
+    .unwrap();
+    assert_eq!(conflict_rules_view(&db), ConflictRulesView::default());
 }
 
 #[path = "conflict_ladder_merge_safety_tests.rs"]

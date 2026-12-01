@@ -82,6 +82,7 @@ mod broadcasts;
 mod ci_remediation;
 mod comments;
 mod conflict_resolution;
+mod conflict_rules;
 mod context;
 mod coordinator_chat;
 mod coordinator_guidance;

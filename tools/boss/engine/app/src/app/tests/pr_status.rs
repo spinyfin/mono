@@ -570,6 +570,58 @@ async fn body_unattributed_caller_is_rejected() {
     }
 }
 
+// ── GetConflictRules ──
+
+async fn call_conflict_rules(state: &Arc<ServerState>, peer_pid: Option<libc::pid_t>, run_id: &str) -> FrontendEvent {
+    let sink = make_session_sink();
+    let ctx = dispatch_with_peer(state, &sink, peer_pid);
+    crate::app::conflict_rules::handle_get_conflict_rules(
+        ctx,
+        FrontendRequest::GetConflictRules {
+            run_id: run_id.to_owned(),
+        },
+    )
+    .await;
+    sole_response(&sink).await
+}
+
+#[tokio::test]
+async fn conflict_rules_deliver_the_configured_rules_to_the_attributed_worker() {
+    let fx = PrFixture::new();
+    // The fixture's work database is `<dir>/state.db`; the rules file sits beside it.
+    let none = match call_conflict_rules(&fx.server_state, Some(self_pid()), &fx.execution_id).await {
+        FrontendEvent::ConflictRulesResult { rules } => rules,
+        other => panic!("expected ConflictRulesResult, got {other:?}"),
+    };
+    assert!(none.recipes.is_empty() && none.keep_both.is_empty());
+
+    std::fs::write(
+        fx._dir.path().join("conflict-recipes.toml"),
+        "[[recipe]]\nname = \"cargo_lock\"\nglob = \"**/Cargo.lock\"\nresolve_command = [\"cargo\", \"generate-lockfile\"]\n\
+         [[keep_both]]\nname = \"entry_list\"\nglob = \"registry.list\"\n",
+    )
+    .unwrap();
+    let rules = match call_conflict_rules(&fx.server_state, Some(self_pid()), &fx.execution_id).await {
+        FrontendEvent::ConflictRulesResult { rules } => rules,
+        other => panic!("expected ConflictRulesResult, got {other:?}"),
+    };
+    assert_eq!(rules.recipes.len(), 1);
+    assert_eq!(rules.recipes[0].glob, "**/Cargo.lock");
+    assert_eq!(rules.keep_both.len(), 1);
+    assert_eq!(rules.keep_both[0].name, "entry_list");
+}
+
+#[tokio::test]
+async fn conflict_rules_unattributed_caller_is_rejected() {
+    let (server_state, _dir) = test_server_state();
+    match call_conflict_rules(&server_state, Some(self_pid()), "exec_missing").await {
+        FrontendEvent::ProposalRejected { error } => {
+            assert_eq!(error.code, ProposalErrorCode::AttributionUnresolved);
+        }
+        other => panic!("expected a rejection, got {other:?}"),
+    }
+}
+
 // ── revision_implementation PR resolution (task.pr_url is NULL by design) ──
 
 #[tokio::test]

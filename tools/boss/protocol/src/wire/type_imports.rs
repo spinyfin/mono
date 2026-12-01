@@ -31,6 +31,7 @@ pub(super) use crate::types::CommentWithThread;
 pub(super) use crate::types::CommentsBannerState;
 pub(super) use crate::types::ConflictHotspotReport;
 pub(super) use crate::types::ConflictResolution;
+pub(super) use crate::types::ConflictRulesView;
 pub(super) use crate::types::CoordinatorGuidanceView;
 pub(super) use crate::types::CoordinatorHandoffAuthorizationDelivery;
 pub(super) use crate::types::CoordinatorHandoffView;

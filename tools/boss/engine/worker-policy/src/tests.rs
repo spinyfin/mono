@@ -261,6 +261,9 @@ fn get_pr_status_and_get_pr_body_are_allowed() {
     assert_allowed(FrontendRequest::GetPrBody {
         run_id: "exec_1".into(),
     });
+    assert_allowed(FrontendRequest::GetConflictRules {
+        run_id: "exec_1".into(),
+    });
 }
 
 #[test]
