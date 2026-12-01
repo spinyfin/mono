@@ -7,6 +7,8 @@ use std::path::Path;
 #[cfg(test)]
 mod experiment_arm_tests;
 #[cfg(test)]
+mod post_merge_slim_tests;
+#[cfg(test)]
 #[path = "worker_spawn/tests.rs"]
 mod tests;
 #[cfg(test)]
@@ -254,22 +256,46 @@ async fn fetch_pr_review_context(pr_url: &str) -> Option<crate::pr_review::PrRev
     })
 }
 
-/// Fetch the raw diff for a PR via `gh pr diff <pr_url>`.
+/// Pure selection of how [`compose_worker_spawn`] fetches and embeds a review diff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReviewDiffFetchPlan {
+    gh_args: Vec<String>,
+    exclude_lockfiles: bool,
+    embed_in_post_merge_prompt: bool,
+}
+
+fn review_diff_fetch_plan(
+    pr_url: &str,
+    member_role: Option<ReviewBatchMemberRole>,
+    slim_post_merge: bool,
+) -> ReviewDiffFetchPlan {
+    let treated_post_merge = slim_post_merge && member_role == Some(ReviewBatchMemberRole::PostMergeReviewer);
+    ReviewDiffFetchPlan {
+        // Always fetch the PR diff rather than a single commit via
+        // `repos/{repo}/commits/{sha}`. After merge, `gh pr diff` is stable and
+        // spans every commit in the PR across squash, merge-commit, and
+        // multi-commit rebase merges (whereas `commits/{merge_commit_oid}`
+        // returns only the final rebased commit for a rebase merge).
+        gh_args: vec!["pr".to_owned(), "diff".to_owned(), pr_url.to_owned()],
+        exclude_lockfiles: treated_post_merge,
+        embed_in_post_merge_prompt: treated_post_merge,
+    }
+}
+
+/// Fetch a PR diff using the selected `gh` arguments.
 ///
 /// Returns the full diff text on success. Returns `None` on any error —
 /// callers fall back gracefully (reviewer fetches the diff itself). The
 /// caller is responsible for deciding whether the diff is small enough to
 /// embed.
-async fn fetch_pr_diff(pr_url: &str) -> Option<String> {
-    let output = gh_scope(callers::WORKER_SPAWN, gh_output(&["pr", "diff", pr_url]))
-        .await
-        .ok()?;
+async fn fetch_pr_diff(pr_url: &str, args: &[&str]) -> Option<String> {
+    let output = gh_scope(callers::WORKER_SPAWN, gh_output(args)).await.ok()?;
 
     if !output.status.success() {
         tracing::warn!(
             pr_url,
             stderr = %String::from_utf8_lossy(&output.stderr).trim(),
-            "fetch_pr_diff: gh pr diff failed; reviewer will fetch diff itself",
+            "fetch_pr_diff: diff fetch failed; reviewer will fetch diff itself",
         );
         return None;
     }
@@ -599,11 +625,16 @@ fn load_batch_leaf_reports(
 /// between the member's creation and the launch cannot split the two). The
 /// member row keeps the profile's model; the launch record carries the one that
 /// ran. Leaf reviewers are never changed.
+///
+/// `slim_post_merge` is the `post_merge_review_slim` treatment, read from the
+/// same launch arm: a post-merge reviewer then runs at `medium` effort rather
+/// than the batch's persisted ordinary policy.
 fn resolve_batch_reviewer_spawn(
     registry: &crate::driver::DriverRegistry,
     member: &ReviewBatchMember,
     work_item_kind: Option<&TaskKind>,
     supervisor_standard_tier: bool,
+    slim_post_merge: bool,
 ) -> anyhow::Result<SpawnConfig> {
     let effort = member.provider_effort.parse::<EffortLevel>().map_err(|error| {
         anyhow::anyhow!(
@@ -611,6 +642,13 @@ fn resolve_batch_reviewer_spawn(
             member.provider_effort
         )
     })?;
+    // Use the launch arm, including sticky retries and stopped experiments,
+    // rather than changing the batch's persisted ordinary policy.
+    let effort = if slim_post_merge && member.role == ReviewBatchMemberRole::PostMergeReviewer {
+        EffortLevel::Medium
+    } else {
+        effort
+    };
     let model = match registry.get(member.requested_driver.as_str()) {
         Some(driver) if supervisor_standard_tier && member.role == ReviewBatchMemberRole::Supervisor => {
             (driver.descriptor().model_menu.review_model_for_tier)(ReviewModelTier::Balanced)
@@ -775,7 +813,14 @@ pub async fn compose_worker_spawn(
         experiment_arms,
         delta_diff_source,
     } = editorial_opts;
-    // Experiments reach the composer as plain options, never as keys.
+    let batch_member = if execution.kind == ExecutionKind::PrReview {
+        work_db
+            .review_batch_member_for_execution(&execution.id)
+            .map_err(|error| anyhow::anyhow!("loading review batch member for spawn: {error}"))?
+    } else {
+        None
+    };
+    let slim_post_merge = experiment_arms.is_treated(crate::feature_flags::POST_MERGE_REVIEW_SLIM_EXPERIMENT);
     let batched_search = experiment_arms.is_treated(crate::feature_flags::BATCHED_SEARCH_EXPERIMENT);
     let ci_fix_standard_tier = experiment_arms.is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT);
     let investigation_routing = experiment_arms.is_treated(crate::feature_flags::INVESTIGATION_ROUTING_EXPERIMENT);
@@ -1145,6 +1190,9 @@ pub async fn compose_worker_spawn(
                     "pr_review execution: PR metadata fetch failed; reviewer will use URL-only prompt",
                 );
             }
+            let diff_plan =
+                review_diff_fetch_plan(pr_url, batch_member.as_ref().map(|member| member.role), slim_post_merge);
+            let diff_args: Vec<&str> = diff_plan.gh_args.iter().map(String::as_str).collect();
             // For a single-reviewer delta re-review round, fetch only the
             // compare diff since `last_reviewed_sha` instead of the full PR
             // diff. Other reviewer paths keep fetching the full PR diff
@@ -1170,7 +1218,7 @@ pub async fn compose_worker_spawn(
                     let diff = if delta_history_rewritten {
                         match delta_diff_source.as_deref() {
                             Some(src) => src.fetch_pr_diff(pr_url).await,
-                            None => fetch_pr_diff(pr_url).await,
+                            None => fetch_pr_diff(pr_url, &diff_args).await,
                         }
                     } else {
                         match delta_diff_source.as_deref() {
@@ -1212,7 +1260,7 @@ pub async fn compose_worker_spawn(
                     }
                 }
             } else if let Some(ref mut ctx) = pr_review_context
-                && let Some(diff) = fetch_pr_diff(pr_url).await
+                && let Some(diff) = fetch_pr_diff(pr_url, &diff_args).await
             {
                 // Mechanical assist for the agent-isms "Boss-construct
                 // references" sub-rule: sweep the diff's added lines for bare
@@ -1224,7 +1272,9 @@ pub async fn compose_worker_spawn(
                     .extend(crate::boss_construct_scan::hit_lines(&diff_hits));
 
                 let line_count = diff.lines().count() as u64;
-                if max_embed_diff_lines > 0 && line_count <= max_embed_diff_lines {
+                if let Some(embedded) =
+                    crate::pr_review::bounded_review_diff(&diff, max_embed_diff_lines, diff_plan.exclude_lockfiles)
+                {
                     tracing::info!(
                         execution_id = %execution.id,
                         pr_url,
@@ -1232,7 +1282,7 @@ pub async fn compose_worker_spawn(
                         max_embed_diff_lines,
                         "pr_review execution: embedding diff in reviewer prompt",
                     );
-                    ctx.diff_content = Some(diff);
+                    ctx.diff_content = Some(embedded);
                 } else {
                     tracing::debug!(
                         execution_id = %execution.id,
@@ -1333,6 +1383,10 @@ pub async fn compose_worker_spawn(
                         destination,
                         scope,
                         &reviewer_repo_slug,
+                        diff_plan
+                            .embed_in_post_merge_prompt
+                            .then(|| pr_review_context.as_ref()?.diff_content.as_deref())
+                            .flatten(),
                     )
                 }
                 Some((_, true, destination)) => {
@@ -1462,13 +1516,6 @@ pub async fn compose_worker_spawn(
     };
     let work_item_kind = work_item_task_kind_enum(work_item);
     let registry = crate::driver::DriverRegistry::default();
-    let batch_member = if execution.kind == ExecutionKind::PrReview {
-        work_db
-            .review_batch_member_for_execution(&execution.id)
-            .map_err(|error| anyhow::anyhow!("loading review batch member for spawn: {error}"))?
-    } else {
-        None
-    };
     // Fail closed when persisted batch ownership and this execution disagree.
     // Legacy admission rejects live batches transactionally, but retain this
     // last safety check for older inconsistent rows or another producer that
@@ -1559,7 +1606,13 @@ pub async fn compose_worker_spawn(
         config
     } else {
         match batch_member.as_ref() {
-            Some(member) => resolve_batch_reviewer_spawn(&registry, member, work_item_kind, supervisor_standard_tier)?,
+            Some(member) => resolve_batch_reviewer_spawn(
+                &registry,
+                member,
+                work_item_kind,
+                supervisor_standard_tier,
+                slim_post_merge,
+            )?,
             None => {
                 let spawn_input = SpawnResolutionInput::builder()
                     .execution_kind(&execution.kind)

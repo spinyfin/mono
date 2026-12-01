@@ -57,10 +57,11 @@ pub use experiments::{
     CI_FIX_STANDARD_TIER_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
     DELTA_REREVIEW_AB_SPLIT_FLAG, DELTA_REREVIEW_EXPERIMENT, EXPERIMENT_FLAG_CATEGORY, EXPERIMENTS, ExperimentArm,
     ExperimentArmSet, ExperimentLane, ExperimentListState, ExperimentListing, ExperimentSpec, ExperimentState,
-    INVESTIGATION_ROUTING_AB_SPLIT_FLAG, INVESTIGATION_ROUTING_EXPERIMENT, SUPERVISOR_STANDARD_TIER_AB_SPLIT_FLAG,
-    SUPERVISOR_STANDARD_TIER_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG, TREATMENT_BUCKET_LIMIT,
-    WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, WORKER_AUTOCOMPACT_EXPERIMENT, ab_split_flag_name, assign_arm, experiment_state,
-    is_valid_key, list_experiments, resolve_arms, resolve_coordinator_arms,
+    INVESTIGATION_ROUTING_AB_SPLIT_FLAG, INVESTIGATION_ROUTING_EXPERIMENT, POST_MERGE_REVIEW_SLIM_AB_SPLIT_FLAG,
+    POST_MERGE_REVIEW_SLIM_EXPERIMENT, SUPERVISOR_STANDARD_TIER_AB_SPLIT_FLAG, SUPERVISOR_STANDARD_TIER_EXPERIMENT,
+    TOKEN_EXPERIMENTS_FLAG, TREATMENT_BUCKET_LIMIT, WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, WORKER_AUTOCOMPACT_EXPERIMENT,
+    ab_split_flag_name, assign_arm, experiment_state, is_valid_key, list_experiments, resolve_arms,
+    resolve_coordinator_arms,
 };
 
 /// One feature flag entry in the registry. The registry is the source
@@ -507,6 +508,20 @@ pub const REGISTRY: &[FeatureFlagSpec] = &[
              the experiments existed and nothing is recorded for them. A worker that is already running keeps the \
              brief and launch options it started with. DEFAULT ON, which changes nothing by itself because every \
              experiment ships off; set false to stop all of them with one click.",
+        category: EXPERIMENT_FLAG_CATEGORY,
+        default_enabled: true,
+        capability_id: None,
+    },
+    FeatureFlagSpec {
+        name: POST_MERGE_REVIEW_SLIM_EXPERIMENT,
+        description: "Slim post-merge reviews: medium effort, embedded landed diff without lockfiles, and no recursive post-merge review of review-minted follow-ups. Requires review_batch_fanout. Ships inert; turn off to stop the treatment on subsequent launches and admission decisions.",
+        category: EXPERIMENT_FLAG_CATEGORY,
+        default_enabled: false,
+        capability_id: None,
+    },
+    FeatureFlagSpec {
+        name: POST_MERGE_REVIEW_SLIM_AB_SPLIT_FLAG,
+        description: "Split post_merge_review_slim across half of PR families. Turn off to treat every family while the experiment is enabled.",
         category: EXPERIMENT_FLAG_CATEGORY,
         default_enabled: true,
         capability_id: None,

@@ -292,7 +292,7 @@ mod reviewer_pool_policy_tests {
             .execution_id("execution")
             .build();
 
-        let config = super::resolve_batch_reviewer_spawn(&registry, &member, None, false).unwrap();
+        let config = super::resolve_batch_reviewer_spawn(&registry, &member, None, false, false).unwrap();
         assert_eq!(config.driver, "codex");
         assert_eq!(config.model, "gpt-5.6-terra");
         assert_eq!(config.effort_level, Some(boss_protocol::EffortLevel::Medium));
@@ -337,7 +337,7 @@ mod supervisor_tier_tests {
 
     fn resolve(member: &ReviewBatchMember, treated: bool) -> crate::effort::SpawnConfig {
         let registry = crate::driver::DriverRegistry::default();
-        super::super::resolve_batch_reviewer_spawn(&registry, member, None, treated).unwrap()
+        super::super::resolve_batch_reviewer_spawn(&registry, member, None, treated, false).unwrap()
     }
 
     #[test]
