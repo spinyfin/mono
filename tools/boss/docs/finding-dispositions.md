@@ -14,7 +14,7 @@ Rejections are recorded without asking, except when a revision rejects **more th
 The question is an ordinary multiple-choice operator question (`Confirm: the rejections stand` / `Overturn: fix the rejected findings`), so it appears on the board's decision surface and answers like any other. While a decision is owed:
 
 - The engine refuses `delivered`, `no-changes-needed`, bare `blocked`, or `blocked` with an unrelated question or mismatched choice labels (`finding_confirmation::refuse_unconfirmed_finish`), and puts the exact command in the refusal so the decision cannot be skipped and the owner's answer cannot be lost.
-- If the worker ends without declaring done (a crash, reap, or nudge breaker), the engine builds and inserts the confirm/overturn `OperatorQuestion` itself, links it to every owed rejection, and parks the revision as `blocked: awaiting_operator_answer` so the decision still appears on the board.
+- If the worker ends without declaring done (a crash, reap, driver fatal exit, or nudge breaker), the engine builds and inserts the confirm/overturn `OperatorQuestion` itself, links it to every owed rejection, and parks the revision as `blocked: awaiting_operator_answer` so the decision still appears on the board.
 - Answering restarts the revision with the recorded answer in its brief, and writes `confirmed` or `overturned` plus the time onto every rejection the question covers. An overturned rejection cannot be submitted again for the same finding.
 
 ## `boss report findings`

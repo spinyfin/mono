@@ -102,9 +102,7 @@ pub(crate) fn overturned_finding_ids(conn: &Connection, work_item_id: &str) -> R
     Ok(ids.collect::<rusqlite::Result<_>>()?)
 }
 
-const OWED: &str = "triggered_confirmation = 1 AND owner_answer IS NULL
-    AND (confirmation_question_id IS NULL
-         OR confirmation_question_id IN (SELECT id FROM operator_questions WHERE status = 'withdrawn'))";
+const OWED: &str = "triggered_confirmation = 1 AND owner_answer IS NULL";
 
 /// A rejection the owner still has to rule on.
 struct OwedRejection {
@@ -266,8 +264,28 @@ pub(crate) fn raise_engine_decision_in_tx(
     if execution.kind != ExecutionKind::RevisionImplementation {
         return Ok(None);
     }
+    let pending: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pr_review_finding_dispositions d
+         JOIN operator_questions q ON q.id = d.confirmation_question_id
+         WHERE d.work_item_id = ?1 AND d.owner_answer IS NULL AND q.status = 'open')",
+        [&execution.work_item_id],
+        |row| row.get(0),
+    )?;
+    if pending {
+        return Ok(None);
+    }
     let owed = owed_rejections(tx, &execution.work_item_id)?;
     if owed.is_empty() {
+        return Ok(None);
+    }
+    let Some(task) = query_task(tx, &execution.work_item_id)? else {
+        return Ok(None);
+    };
+    if task.deleted_at.is_some()
+        || !(matches!(task.status, TaskStatus::Active | TaskStatus::Todo)
+            || (task.status == TaskStatus::Blocked
+                && task.blocked_reason.as_deref() == Some("awaiting_operator_answer")))
+    {
         return Ok(None);
     }
     // Withdraw any stale open question on this item so the one-open-per-item
@@ -569,7 +587,7 @@ mod tests {
         let (db, revision_id, execution_id, _) = fixture_with_revision("crash-raises");
         reject(&db, &revision_id, &execution_id, "f_1");
 
-        // Worker crashes / is reaped without ever submitting `propose done`.
+        // The nudge breaker ends the worker without a done declaration.
         db.record_worker_failure_with_basis(
             &execution_id,
             "worker exited unexpectedly",
@@ -676,6 +694,101 @@ mod tests {
         )
         .expect("exact decision must be accepted");
         assert_eq!(db.list_operator_questions(&revision_id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pending_decision_cannot_be_superseded_by_other_declarations() {
+        let (db, task, execution, _) = fixture_with_revision("pending-guard");
+        reject(&db, &task, &execution, "f_1");
+        run_done_with_key(
+            &db,
+            &task,
+            &execution,
+            RunDoneOutcome::Blocked,
+            Some(decision()),
+            "confirm",
+        )
+        .unwrap();
+        for (key, outcome, question) in [
+            ("delivered", RunDoneOutcome::Delivered, None),
+            ("no-change", RunDoneOutcome::NoChangesNeeded, None),
+            (
+                "unrelated",
+                RunDoneOutcome::Blocked,
+                Some(OperatorQuestion {
+                    text: "Change timeout?".into(),
+                    answer_type: OperatorAnswerType::YesNo,
+                    explanation: "Context: timeout".into(),
+                }),
+            ),
+        ] {
+            assert!(run_done_with_key(&db, &task, &execution, outcome, question, key).is_err());
+            assert_eq!(
+                db.list_operator_questions(&task).unwrap()[0].status,
+                boss_protocol::OperatorQuestionStatus::Open
+            );
+        }
+    }
+
+    #[test]
+    fn crash_and_driver_fatal_raise_confirmation() {
+        for fatal in [false, true] {
+            let (db, task, execution, _) = fixture_with_revision(if fatal { "driver-fatal" } else { "orphan" });
+            reject(&db, &task, &execution, "f_1");
+            if fatal {
+                db.fail_pane_parked_execution(&execution, "fatal").unwrap();
+            } else {
+                db.mark_execution_orphaned(&execution, "dead").unwrap();
+            }
+            let WorkItem::Task(task_row) = db.get_work_item(&task).unwrap() else {
+                panic!("task");
+            };
+            assert_eq!(task_row.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+            assert_eq!(
+                db.list_operator_questions(&task).unwrap()[0].status,
+                boss_protocol::OperatorQuestionStatus::Open
+            );
+        }
+    }
+
+    #[test]
+    fn nonparkable_task_keeps_existing_question() {
+        let (db, task, execution, _) = fixture_with_revision("nonparkable");
+        reject(&db, &task, &execution, "f_1");
+        run_done_with_key(
+            &db,
+            &task,
+            &execution,
+            RunDoneOutcome::Blocked,
+            Some(decision()),
+            "confirm",
+        )
+        .unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE pr_review_finding_dispositions SET confirmation_question_id = NULL WHERE work_item_id = ?1",
+            [&task],
+        )
+        .unwrap();
+        conn.execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&task])
+            .unwrap();
+        // Model an existing open decision on a non-parkable task.
+        conn.execute(
+            "UPDATE operator_questions SET status = 'open', withdrawn_reason = NULL WHERE work_item_id = ?1",
+            [&task],
+        )
+        .unwrap();
+
+        assert!(
+            raise_engine_decision_in_tx(&conn, &execution, "engine:test", None)
+                .unwrap()
+                .is_none()
+        );
+        drop(conn);
+        assert_eq!(
+            db.list_operator_questions(&task).unwrap()[0].status,
+            boss_protocol::OperatorQuestionStatus::Open
+        );
     }
 
     fn two_high_findings() -> ReviewResult {

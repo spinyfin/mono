@@ -54,7 +54,6 @@ fn rows_matching(
            AND (?3 IS NULL OR CAST(t.created_at AS INTEGER) >= ?3)
            AND (?4 IS NULL OR CAST(t.created_at AS INTEGER) < ?4)
            AND (?5 IS NULL OR d.severity = ?5)
-           AND (?6 IS NULL OR d.disposition = ?6)
          ORDER BY CAST(d.created_at AS INTEGER), d.id",
     )?;
     let rows = stmt.query_map(
@@ -63,8 +62,7 @@ fn rows_matching(
             filter.product_id,
             filter.since_epoch_secs,
             filter.until_epoch_secs,
-            filter.severity,
-            filter.disposition
+            filter.severity
         ],
         |row| {
             let sources_json: String = row.get(9)?;
@@ -282,7 +280,15 @@ impl WorkDb {
         let scope = resolve_work_item_scope(&conn, filter)?;
         let rows = rows_matching(&conn, filter, scope.as_deref())?;
         let sent = findings_sent(&conn, filter, scope.as_deref())?;
-        let effective = canonical_effective_rows(&rows);
+        let effective: Vec<_> = canonical_effective_rows(&rows)
+            .into_iter()
+            .filter(|row| {
+                filter
+                    .disposition
+                    .as_ref()
+                    .is_none_or(|value| &row.disposition == value)
+            })
+            .collect();
         let rejected_total = i64::try_from(effective.len())?;
         let by_product = count_rejections(&effective, |row| std::iter::once(row.product_id.clone()));
         let by_severity = count_rejections(&effective, |row| std::iter::once(row.severity.clone()));
@@ -298,6 +304,15 @@ impl WorkDb {
             by_source: groups(Some(&sent.by_source), &by_source),
             confirmations: confirmation_stats(&rows),
         };
+        let rows = rows
+            .into_iter()
+            .filter(|row| {
+                filter
+                    .disposition
+                    .as_ref()
+                    .is_none_or(|value| &row.disposition == value)
+            })
+            .collect();
         Ok(FindingDispositionReport {
             filter: filter.clone(),
             rows,
@@ -557,6 +572,15 @@ mod tests {
         assert_eq!(report.stats.by_disposition[0].rejected, 1);
         assert_eq!(report.stats.by_disposition[0].findings, Some(2));
         assert_eq!(report.stats.by_disposition[0].rejection_rate, Some(0.5));
+        for (disposition, expected) in [("rejected_premise", 0), ("already_handled", 1)] {
+            let filtered = db
+                .finding_disposition_report(&FindingDispositionFilter {
+                    disposition: Some(disposition.into()),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(filtered.stats.rejected_total, expected);
+        }
     }
 
     #[test]
