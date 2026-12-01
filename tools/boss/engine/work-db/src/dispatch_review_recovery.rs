@@ -20,6 +20,11 @@ pub(super) fn restore_review_in(conn: &Connection, id: &str, actor: &str) -> Res
         params![id, actor],
     )?;
     resolve_attention_kind_in_tx(conn, id, CHURN_GUARD_PARKED_ATTENTION_KIND)?;
+    resolve_attention_kind_in_tx(
+        conn,
+        id,
+        super::review_batches::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
+    )?;
     Ok(())
 }
 
@@ -34,11 +39,22 @@ fn clear_dispatch_failed_stamp(conn: &Connection, id: &str) -> Result<()> {
          WHERE id = ?1 AND dispatch_failed_reason IS NOT NULL",
         [id],
     )?;
+    resolve_attention_kind_in_tx(
+        conn,
+        id,
+        super::review_batches::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
+    )?;
     Ok(())
 }
 
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// Capture a bounced review before preparation changes its status.
+    pub fn board_launch_restores_review(&self, id: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        is_bounced_review_in(&conn, id)
+    }
+
     /// Prepare batch-owned legacy retries through batch admission, never by
     /// inserting a memberless reviewer. Task effects wait for accepted launch.
     pub(super) fn prepare_legacy_review_retry(&self, input: &RequestExecutionInput) -> Result<()> {
@@ -57,7 +73,6 @@ impl WorkDb {
             if governing.is_some_and(|e| !e.status.is_terminal() && e.kind != ExecutionKind::PrReview) {
                 return Ok(());
             }
-            super::local_worker_quarantine_store::ensure_work_item_not_quarantined_in(&conn, &id)?;
             ensure_no_live_review_batch(&conn, &id)?;
             let task = query_task(&conn, &id)?.context("review task disappeared")?;
             anyhow::ensure!(
@@ -106,13 +121,39 @@ impl WorkDb {
             return Ok(None);
         };
         let observation = checker.inspect(&batch.pr_url)?;
-        if observation.open_state != PrOpenState::Open
-            || observation
-                .head_sha
-                .as_deref()
-                .is_some_and(|head| head != batch.target_sha)
-        {
+        if observation.open_state != PrOpenState::Open {
             return Ok(None);
+        }
+        if observation
+            .head_sha
+            .as_deref()
+            .is_some_and(|head| head != batch.target_sha)
+        {
+            // New heads need fresh base/classification from normal admission.
+            let mut conn = self.connect()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            restore_review_in(&tx, id, "engine")?;
+            clear_dispatch_failed_stamp(&tx, id)?;
+            // The marker hands even capped generations to normal admission,
+            // which fetches the new head's base and classification.
+            super::workitems::upsert_refreshing_work_item_attention_in_tx(
+                &tx,
+                id,
+                super::review_batches::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
+                "Review waiting for updated PR metadata",
+                "The PR head changed after dispatch failed. Automatic admission will capture the new base and classification before scheduling reviewers.",
+            )?;
+            tx.commit()?;
+            return Ok(None);
+        }
+        if !explicit && batch.status == boss_protocol::ReviewBatchStatus::Failed {
+            let due = super::review_recovery_eligibility::dispatch_failed_review_due_sql("?1");
+            if !self
+                .connect()?
+                .query_row(&format!("SELECT {due}"), [id], |row| row.get::<_, bool>(0))?
+            {
+                return Ok(None);
+            }
         }
         let repo = {
             let conn = self.connect()?;
@@ -162,13 +203,17 @@ impl WorkDb {
         work_item_id: &str,
         checker: &dyn PrStateChecker,
     ) -> Result<Option<WorkExecution>> {
-        let (id, has_dispatch_failure, bounced_to_todo) = {
+        let (id, has_dispatch_failure, active) = {
             let mut conn = self.connect()?;
             let id = resolve_friendly_work_item_id(&conn, work_item_id)?.unwrap_or_else(|| work_item_id.to_owned());
             let Some(task) = query_task(&conn, &id)? else {
                 return Ok(None);
             };
-            if !primary_pr_awaits_review(&conn, &id)? || !matches!(task.status, TaskStatus::Todo | TaskStatus::InReview)
+            if !primary_pr_awaits_review(&conn, &id)?
+                || !matches!(
+                    task.status,
+                    TaskStatus::Todo | TaskStatus::InReview | TaskStatus::Active
+                )
             {
                 return Ok(None);
             }
@@ -183,6 +228,11 @@ impl WorkDb {
                      dispatch_failed_at = NULL WHERE id = ?1 AND dispatch_failed_reason IS NOT NULL",
                     [&id],
                 )?;
+                resolve_attention_kind_in_tx(
+                    &tx,
+                    &id,
+                    super::review_batches::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
+                )?;
                 // The failed attempts stay as history; only their automatic
                 // retry eligibility ends with the PR.
                 super::review_guide_jobs::retire_pre_start_failed_guide_attempts_in(&tx, &id)?;
@@ -193,21 +243,39 @@ impl WorkDb {
             (
                 id,
                 task.dispatch_failed_reason.is_some(),
-                task.status == TaskStatus::Todo,
+                task.status == TaskStatus::Active,
             )
         };
         let (guide_owned, guide_execution) = self.retry_dispatch_failed_review_guide(&id, checker)?;
         if !has_dispatch_failure {
+            if guide_execution.is_some() {
+                let conn = self.connect()?;
+                clear_dispatch_failed_stamp(&conn, &id)?;
+            }
             return Ok(guide_execution);
         }
-        let review = if self.pre_merge_batch_owns_review_recovery(&id)? {
+        let legacy_owed = self.legacy_review_is_owed(&id)?;
+        let has_batch = self
+            .review_batches_for_cycle_root(&id)?
+            .iter()
+            .any(|batch| batch.phase == boss_protocol::ReviewBatchPhase::PreMerge);
+        let review = if has_batch && (!legacy_owed || self.pre_merge_batch_owns_review_recovery(&id)?) {
             let admitted = self.retry_failed_review_batch(&id, checker, false)?;
             if admitted.is_some() {
                 let conn = self.connect()?;
                 restore_review_in(&conn, &id, "engine")?;
+            } else if guide_execution.is_some()
+                && self
+                    .review_batches_for_cycle_root(&id)?
+                    .iter()
+                    .find(|batch| batch.phase == boss_protocol::ReviewBatchPhase::PreMerge)
+                    .is_some_and(|batch| batch.status == boss_protocol::ReviewBatchStatus::Completed)
+            {
+                let conn = self.connect()?;
+                clear_dispatch_failed_stamp(&conn, &id)?;
             }
             Ok(admitted)
-        } else if (guide_owned && !bounced_to_todo) || self.review_guide_is_live(&id)? {
+        } else if !legacy_owed && (guide_owned || self.review_guide_is_live(&id)? || active) {
             // Only the guide failed (or a racing sweep still sees a stale
             // stamp while its replacement guide is live); the legacy reviewer
             // is untouched, and minting another would duplicate it. The stamp
@@ -222,6 +290,17 @@ impl WorkDb {
             self.retry_legacy_review(&id, checker).map(Some)
         };
         let review: Result<Option<WorkExecution>> = review;
+        if guide_owned
+            && guide_execution.is_none()
+            && has_dispatch_failure
+            && (review.as_ref().is_ok_and(|e| e.is_some()) || self.get_dispatch_failed_reason(&id)?.is_some())
+        {
+            self.stamp_dispatch_failed_preserving_status(
+                &id,
+                "review_guide_recovery_pending",
+                "The selected guide could not be admitted; check source capture and dispatch holds.",
+            )?;
+        }
         match review {
             Ok(execution) => Ok(execution.or(guide_execution)),
             // The guide retry already committed; do not lose it to the
@@ -232,6 +311,22 @@ impl WorkDb {
             }
             Err(err) => Err(err),
         }
+    }
+
+    fn legacy_review_is_owed(&self, id: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM work_executions e
+             WHERE e.work_item_id = ?1 AND e.kind = 'pr_review'
+               AND e.status = 'failed'
+               AND e.started_at IS NULL
+               AND NOT EXISTS(SELECT 1 FROM pr_review_batch_members m WHERE m.execution_id = e.id)
+               AND NOT EXISTS(SELECT 1 FROM work_executions n
+                   WHERE n.work_item_id = e.work_item_id AND n.kind = e.kind
+                     AND (n.created_at > e.created_at OR (n.created_at = e.created_at AND n.id > e.id))))",
+            [id],
+            |row| row.get(0),
+        )?)
     }
 
     fn review_guide_is_live(&self, root_id: &str) -> Result<bool> {

@@ -1186,7 +1186,11 @@ impl WorkDb {
              FROM roots
              CROSS JOIN tasks t ON t.id = roots.task_id
              CROSS JOIN products p ON p.id = t.product_id
-             WHERE (
+             WHERE t.dispatch_failed_reason IS NULL
+               AND NOT EXISTS (SELECT 1 FROM tasks stamped_root
+                   WHERE stamped_root.id = roots.cycle_root_id
+                     AND stamped_root.dispatch_failed_reason IS NOT NULL)
+               AND (
                      t.status = 'active'
                      OR EXISTS (
                        SELECT 1 FROM work_attention_items ai

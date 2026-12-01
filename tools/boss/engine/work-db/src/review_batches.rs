@@ -129,38 +129,7 @@ pub const REVIEW_BATCH_STALE_SECS: u64 = 10 * 60;
 /// this.
 pub const MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS: i64 = 2;
 
-/// Whether a failed pre-merge batch may be replaced at the same target: it
-/// never produced a consolidated (non-`stale_head`) verdict. `automatic`
-/// additionally bounds it by [`MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS`] and
-/// leaves a root carrying a dispatch-failure stamp to the recovery sweep, so
-/// the deferred-admission poller cannot burn the budget on generations that
-/// fail pre-start during an outage; recovery (`automatic = false`) is bounded
-/// by the sweep's churn guard instead. A `completed` batch is a terminal
-/// decision and needs an explicit review start. The SQL twin is
-/// [`pre_merge_review_needs_readmission_sql`].
-fn failed_batch_is_remintable_in(conn: &rusqlite::Connection, batch: &ReviewBatch, automatic: bool) -> Result<bool> {
-    if batch.phase != ReviewBatchPhase::PreMerge || batch.status != ReviewBatchStatus::Failed {
-        return Ok(false);
-    }
-    if automatic
-        && (batch.generation >= MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS
-            || conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND dispatch_failed_reason IS NOT NULL)",
-                params![batch.cycle_root_id],
-                |row| row.get::<_, bool>(0),
-            )?)
-    {
-        return Ok(false);
-    }
-    let settled: Option<()> = conn
-        .query_row(
-            "SELECT 1 FROM pr_review_verdicts WHERE batch_id = ?1 AND gate_outcome != ?2 LIMIT 1",
-            params![batch.id, super::review_verdicts::REVIEW_GATE_OUTCOME_STALE_HEAD],
-            |_| Ok(()),
-        )
-        .optional()?;
-    Ok(settled.is_none())
-}
+use super::review_recovery_eligibility::failed_batch_is_remintable_in;
 
 pub(crate) fn has_live_pre_merge_review_batch_in(conn: &Connection, cycle_root_id: &str) -> Result<bool> {
     let found: Option<()> = conn

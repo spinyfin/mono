@@ -31,8 +31,8 @@ pub struct DispatchFailureRecoverySweepOutcome {
     /// a human decision this sweep never auto-retries, regardless of churn
     /// count or cooldown. See the module doc.
     pub deliberate_park_excluded: usize,
-    /// PR-review candidates whose retry admitted nothing (deferred by focus
-    /// or capacity, or the PR head moved). They stay stamped and are retried.
+    /// PR-review candidates whose retry admitted nothing, including admission
+    /// holds and heads returned to normal admission after a push.
     pub review_not_admitted: usize,
 }
 
@@ -244,16 +244,37 @@ pub async fn run_one_pass_with_pr_checker(
             Ok(Some(exec)) => exec,
             // Raced a human retry (or the row moved on) between listing
             // candidates and here, or a review's admission was deferred
-            // (focus hold, capacity) or its PR head moved on. The stamp
-            // stays, so the next pass retries; surface it rather than
-            // continuing silently.
+            // (focus hold, capacity) or its PR head moved on. Persistent
+            // stamped obligations need attention; retired or readmitted
+            // roots have already cleared their stamp.
             Ok(None) => {
                 if is_pr_review_candidate {
                     tracing::info!(
                         work_item_id = %work_item_id,
-                        "dispatch-failure recovery sweep: review retry admitted nothing; leaving stamped for next pass",
+                        "dispatch-failure recovery sweep: review retry admitted nothing",
                     );
                     outcome.review_not_admitted += 1;
+                    // Admission already explains transient capacity/focus holds;
+                    // preserve that specific explanation instead of replacing it.
+                    let explained = work_db
+                        .list_attention_items_for_work_item(&work_item_id)
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|item| {
+                            item.kind == crate::work::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND
+                                && item.status == "open"
+                        });
+                    if (work_db.get_dispatch_failed_reason(&work_item_id).ok().flatten().is_some()
+                        || work_db.dispatch_failed_review_guide_is_owed(&work_item_id).unwrap_or(false))
+                        && !explained
+                        && let Err(err) = work_db.upsert_refreshing_work_item_attention(
+                            &work_item_id,
+                            crate::work::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
+                            "Review recovery needs attention",
+                            "Review recovery could not admit a replacement. Check dispatch holds, review capacity, and guide source-capture errors; refresh a failed capture, or explicitly start a new review if the newest batch is already terminal.",
+                        ) {
+                            tracing::warn!(?err, "could not file review recovery attention");
+                    }
                 }
                 continue;
             }
@@ -727,7 +748,7 @@ mod tests {
         db.update_work_item(
             &root,
             boss_protocol::WorkItemPatch::builder()
-                .status("in_review")
+                .status("active")
                 .pr_url("https://github.com/acme/widget/pull/9")
                 .build(),
         )
@@ -764,7 +785,7 @@ mod tests {
                 .is_err()
         );
         let owner = get_task(&db, &root);
-        assert_eq!(owner.status, boss_protocol::TaskStatus::InReview);
+        assert_eq!(owner.status, boss_protocol::TaskStatus::Active);
         assert!(owner.dispatch_failed_reason.is_some());
         assert_eq!(
             db.count_recent_terminal_executions(&root, 0, None).unwrap(),
@@ -799,6 +820,7 @@ mod tests {
         assert_eq!(guides[0].kind, boss_protocol::ExecutionKind::PrReviewGuide);
         assert_eq!(guides[0].work_item_id, comparison);
         assert!(get_task(&db, &root).dispatch_failed_reason.is_none());
+        assert_eq!(get_task(&db, &root).status, boss_protocol::TaskStatus::Active);
     }
 
     #[tokio::test]
@@ -1051,6 +1073,20 @@ mod tests {
             WorkItemPatch,
         };
 
+        struct NoReadmission;
+        #[async_trait::async_trait]
+        impl boss_observation_contracts::ReviewBatchEnqueuer for NoReadmission {
+            async fn enqueue(
+                &self,
+                _: &WorkDb,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: usize,
+            ) -> anyhow::Result<ReviewBatchDispatch> {
+                panic!("the poller must not admit a stamped outage root")
+            }
+        }
         let (_dir, db) = open_db();
         let chore = db
             .create_chore(
@@ -1092,7 +1128,7 @@ mod tests {
             )
             .build();
         let ReviewBatchDispatch::Created { executions, .. } = db
-            .create_pre_merge_review_batch(input, "git@github.com:spinyfin/mono.git")
+            .create_pre_merge_review_batch(input.clone(), "git@github.com:spinyfin/mono.git")
             .unwrap()
         else {
             panic!("expected initial batch");
@@ -1112,12 +1148,45 @@ mod tests {
         let db = Arc::new(db);
         let checker = FakePrStateChecker::always(PrOpenState::Open);
         let sink = RecordingDispatchEventSink::new();
+        let batch_id = db.review_batches_for_cycle_root(&chore.id).unwrap().remove(0).id;
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE pr_review_batches SET status = 'completed' WHERE id = ?1",
+                [&batch_id],
+            )
+            .unwrap();
+        for _ in 0..2 {
+            let outcome = run_one_pass_with_pr_checker(&db, make_coordinator(db.clone(), 1), &sink, &checker).await;
+            assert_eq!(outcome.review_not_admitted, 1);
+            assert_eq!(
+                db.list_open_attention_items_of_kind(crate::work::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE pr_review_batches SET status = 'failed' WHERE id = ?1",
+                [&batch_id],
+            )
+            .unwrap();
         // The outage continues through generations two and three, which is
         // past the automatic budget of two.
         for generation in 2..=3 {
+            assert!(db.list_tasks_awaiting_pre_merge_review_admission().unwrap().is_empty());
+            let poller = crate::merge_poller::test_support::sweep_deferred_review_admission(&db, &NoReadmission).await;
+            assert_eq!(poller.review_admission_recovered, 0);
             let coordinator = make_coordinator(db.clone(), 1);
             let outcome = run_one_pass_with_pr_checker(&db, coordinator, &sink, &checker).await;
             assert_eq!(outcome.redispatched, 1, "generation {generation} must be admitted");
+            assert!(
+                db.list_open_attention_items_of_kind(crate::work::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND)
+                    .unwrap()
+                    .is_empty()
+            );
             let newest = db.review_batches_for_cycle_root(&chore.id).unwrap().remove(0);
             assert_eq!(newest.generation, generation);
             let member = db.review_batch_members(&newest.id).unwrap().remove(0);
@@ -1132,5 +1201,39 @@ mod tests {
         assert_ne!(newest.status, ReviewBatchStatus::Failed);
         assert_eq!(get_task(&db, &chore.id).status, TaskStatus::InReview);
         assert!(get_task(&db, &chore.id).dispatch_failed_reason.is_none());
+
+        struct MovedHead;
+        impl crate::work::PrStateChecker for MovedHead {
+            fn check(&self, _: &str) -> anyhow::Result<PrOpenState> {
+                Ok(PrOpenState::Open)
+            }
+            fn inspect(&self, _: &str) -> anyhow::Result<crate::work::PrInspect> {
+                Ok(crate::work::PrInspect {
+                    open_state: PrOpenState::Open,
+                    head_sha: Some("new-head".into()),
+                    head_ref_name: None,
+                })
+            }
+        }
+        let member = db.review_batch_members(&newest.id).unwrap().remove(0);
+        fail(&db, member.execution_id.as_deref().unwrap());
+        let outcome = run_one_pass_with_pr_checker(&db, make_coordinator(db.clone(), 1), &sink, &MovedHead).await;
+        assert_eq!(outcome.review_not_admitted, 1);
+        assert!(get_task(&db, &chore.id).dispatch_failed_reason.is_none());
+        assert!(
+            db.list_tasks_awaiting_pre_merge_review_admission()
+                .unwrap()
+                .iter()
+                .any(|candidate| candidate.task_id == chore.id)
+        );
+        let mut fresh = input;
+        fresh.target_sha = "new-head".into();
+        let ReviewBatchDispatch::Created { batch, .. } = db
+            .create_pre_merge_review_batch(fresh, "git@github.com:spinyfin/mono.git")
+            .unwrap()
+        else {
+            panic!("moved head must admit a fresh review")
+        };
+        assert_eq!(batch.target_sha, "new-head");
     }
 }

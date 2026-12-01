@@ -1050,13 +1050,9 @@ impl WorkDb {
         self.reenqueue_failed_review_guides(running_build, None, pr_checker)
     }
 
-    /// Same-build recovery after the dispatch sweep's cooldown and churn gates.
-    pub(super) fn retry_dispatch_failed_review_guide(
-        &self,
-        root_id: &str,
-        checker: &dyn PrStateChecker,
-    ) -> Result<(bool, Option<WorkExecution>)> {
-        let owns_recovery: bool = self.connect()?.query_row(
+    /// Whether a selected guide still needs admission after a pre-start failure.
+    pub fn dispatch_failed_review_guide_is_owed(&self, root_id: &str) -> Result<bool> {
+        Ok(self.connect()?.query_row(
             "SELECT EXISTS(SELECT 1 FROM pr_review_guide_attempts a
              JOIN pr_review_guide_source_series s ON s.id = a.series_id
              JOIN tasks t ON t.id = s.root_task_id AND t.pr_url = s.canonical_pr_url
@@ -1071,7 +1067,16 @@ impl WorkDb {
                    WHERE v.series_id = s.id AND p.head_sha = c.head_sha))",
             [root_id],
             |row| row.get(0),
-        )?;
+        )?)
+    }
+
+    /// Same-build recovery after the dispatch sweep's cooldown and churn gates.
+    pub(super) fn retry_dispatch_failed_review_guide(
+        &self,
+        root_id: &str,
+        checker: &dyn PrStateChecker,
+    ) -> Result<(bool, Option<WorkExecution>)> {
+        let owns_recovery = self.dispatch_failed_review_guide_is_owed(root_id)?;
         if !owns_recovery {
             return Ok((false, None));
         }
@@ -1560,6 +1565,17 @@ pub(super) fn publish_pr_review_guide_version_in_tx(
     })))
 }
 
+/// Retire failed pre-start attempts after PR closure without changing their
+/// pre-start history; superseded attempts cannot be retried or readopted.
+pub(super) fn retire_pre_start_failed_guide_attempts_in(conn: &Connection, root_task_id: &str) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE pr_review_guide_attempts SET status = 'superseded'
+         WHERE failed_pre_start = 1 AND status = 'failed'
+           AND series_id IN (SELECT id FROM pr_review_guide_source_series WHERE root_task_id = ?1)",
+        [root_task_id],
+    )?)
+}
+
 /// Reverse the inferred-death closure of the attempt bound to a
 /// `pr_review_guide` execution, inside the caller's transaction.
 ///
@@ -1580,15 +1596,6 @@ pub(super) fn publish_pr_review_guide_version_in_tx(
 /// series has moved on stands as recorded.
 ///
 /// Returns the reopened attempt id.
-pub(super) fn retire_pre_start_failed_guide_attempts_in(conn: &Connection, root_task_id: &str) -> Result<usize> {
-    Ok(conn.execute(
-        "UPDATE pr_review_guide_attempts SET failed_pre_start = 0
-         WHERE failed_pre_start = 1 AND status = 'failed'
-           AND series_id IN (SELECT id FROM pr_review_guide_source_series WHERE root_task_id = ?1)",
-        [root_task_id],
-    )?)
-}
-
 pub(super) fn reopen_review_guide_attempt_for_readoption(
     tx: &Connection,
     execution_id: &str,

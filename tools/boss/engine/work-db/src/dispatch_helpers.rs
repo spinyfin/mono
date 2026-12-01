@@ -1760,6 +1760,7 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
     pr_checker: &dyn PrStateChecker,
 ) -> Result<WorkExecution> {
     let RequestExecutionInput {
+        restore_review: _,
         work_item_id,
         priority,
         preferred_workspace_id,

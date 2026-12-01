@@ -429,6 +429,16 @@ fn closed_pr_retires_the_failed_guide_candidacy_in_one_pass_and_keeps_history() 
     );
     let owner = query_task(&db.connect().unwrap(), &root).unwrap().unwrap();
     assert!(owner.dispatch_failed_reason.is_none());
+    assert!(
+        db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT failed_pre_start FROM pr_review_guide_attempts WHERE id = ?1",
+                [&failed.id],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap()
+    );
     // The failed attempt itself is preserved as history.
     assert_eq!(
         db.connect()
@@ -439,6 +449,6 @@ fn closed_pr_retires_the_failed_guide_candidacy_in_one_pass_and_keeps_history() 
                 |row| row.get::<_, String>(0)
             )
             .unwrap(),
-        "failed"
+        "superseded"
     );
 }

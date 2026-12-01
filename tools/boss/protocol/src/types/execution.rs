@@ -779,6 +779,10 @@ pub struct DispatchAdmission {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct RequestExecutionInput {
+    /// Internal board intent captured before review preparation restores status.
+    #[serde(skip)]
+    #[builder(default)]
+    pub restore_review: bool,
     pub work_item_id: String,
     /// Request cube to reclaim the preferred workspace with its dirty
     /// working copy intact (passed through to `CreateExecutionInput`

@@ -237,6 +237,7 @@ use handler_helpers::persist_live_status_disabled_slots;
 use handler_helpers::publish_comment_invalidation;
 use handler_helpers::publish_runtime_work_invalidation;
 use handler_helpers::publish_work_invalidation;
+use handler_helpers::read_error_is_peer_disconnect;
 use handler_helpers::read_transcript_tail;
 use handler_helpers::resolve_transcript_for_tail;
 use handler_helpers::restore_persisted_dispatch_pause;
@@ -2986,17 +2987,4 @@ async fn handle_frontend_connection(
     sink.close();
     let _ = writer_task.await;
     read_failure.map_or(Ok(()), Err)
-}
-
-/// Whether a socket read error means the peer went away, as opposed to the
-/// engine failing. Linux reports `ECONNRESET` on a Unix stream whose peer
-/// closed while frames were still unread in its receive buffer: the normal
-/// end of a `boss` CLI invocation that exits on its reply without draining
-/// later pushes, or of the app quitting mid-burst. macOS reports the same
-/// close as plain EOF. Either way the session simply ends.
-fn read_error_is_peer_disconnect(error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
-    )
 }

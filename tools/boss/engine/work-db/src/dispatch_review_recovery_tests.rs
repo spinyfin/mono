@@ -91,7 +91,7 @@ fn parks_do_not_enter_review_or_reenable_autostart() {
 
 #[test]
 fn reconcile_preserves_recovery_stamp_for_bare_failed_review_and_ineligible_host() {
-    for quarantine in [false, true] {
+    for enabled in [false, true] {
         let (_dir, db) = open_db();
         let id = bounced(&db, "in_review");
         db.create_execution(
@@ -106,18 +106,18 @@ fn reconcile_preserves_recovery_stamp_for_bare_failed_review_and_ineligible_host
         db.connect()
             .unwrap()
             .execute(
-                "INSERT OR REPLACE INTO hosts (id, pool_size, enabled, created_at) VALUES ('local', 1, 1, '1')",
-                [],
+                "INSERT OR REPLACE INTO hosts (id, pool_size, enabled, created_at) VALUES ('local', 1, ?1, '1')",
+                [enabled],
             )
             .unwrap();
-        if quarantine {
-            db.write_local_worker_quarantine(&LocalWorkerQuarantine {
-                executions: [("historical-exec".to_owned(), "another-item".to_owned())].into(),
-                scan_error: None,
-            })
-            .unwrap();
-            assert!(db.local_dispatch_quarantine_reason().unwrap().is_some());
-        }
+        assert_eq!(
+            db.connect()
+                .unwrap()
+                .query_row("SELECT enabled FROM hosts WHERE id = 'local'", [], |r| r
+                    .get::<_, bool>(0),)
+                .unwrap(),
+            enabled
+        );
         assert_eq!(
             db.reconcile_stale_attention_signals().unwrap().dispatch_banners_cleared,
             0

@@ -309,7 +309,8 @@ impl WorkDb {
             .audit_actor
             .as_deref()
             .unwrap_or(boss_protocol::LAST_STATUS_ACTOR_ENGINE);
-        let restore_review = super::dispatch_review_recovery::is_bounced_review_in(&tx, &input.work_item_id)?
+        let restore_review = (input.restore_review
+            || super::dispatch_review_recovery::is_bounced_review_in(&tx, &input.work_item_id)?)
             && query_execution(&tx, execution_id)?.is_some_and(|execution| execution.kind == ExecutionKind::PrReview);
         if restore_review {
             super::dispatch_review_recovery::restore_review_in(&tx, &input.work_item_id, actor)?;
@@ -779,7 +780,7 @@ impl WorkDb {
             "SELECT t.id FROM tasks t
              WHERE (
                  (t.status IN ('todo', 'active') AND t.autostart = 0)
-                 OR (t.status = 'in_review' AND t.kind != 'revision'
+                 OR (t.status IN ('in_review', 'active') AND t.kind != 'revision'
                      AND t.pr_url IS NOT NULL AND TRIM(t.pr_url) != '')
              )
                AND t.deleted_at IS NULL
