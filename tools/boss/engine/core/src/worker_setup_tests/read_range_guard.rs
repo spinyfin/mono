@@ -149,7 +149,8 @@ fn a_treated_standard_worker_gets_the_read_gate_on_the_read_tool() {
         serde_json::from_str(&render_settings_json_with_options(&input, &ClaudeDriver, &treated())).unwrap();
     let (matcher, command) = read_range_command(&parsed).expect("treated worker carries the read gate");
     assert_eq!(matcher, "Read");
-    assert!(command.starts_with("python3 "), "{command}");
+    assert!(command.contains("[ -f "), "{command}");
+    assert!(command.contains("] || exit 0; python3 "), "{command}");
     assert!(
         command.contains(&shell_quote(&read_range_guard_script_path().display().to_string())),
         "{command}"
@@ -218,4 +219,20 @@ fn writing_the_workspace_materialises_the_read_gate_only_when_treated() {
 
     write_workspace_files_with_options(&input, &ClaudeDriver, &treated()).unwrap();
     assert_eq!(std::fs::read_to_string(&script).unwrap(), READ_RANGE_GUARD_SCRIPT);
+}
+
+#[test]
+fn pages_pdf_and_notebook_reads_are_approved() {
+    let dir = TempDir::new().unwrap();
+    let long_text = file_with_lines(&dir, "big.rs", 400);
+    let (decision, _) = run_read_guard(serde_json::json!({"file_path": long_text, "pages": "1-5"}));
+    assert_eq!(decision, "approve", "a Read that already names pages is ranged");
+
+    let pdf = file_with_lines(&dir, "doc.pdf", 400);
+    let (decision, _) = run_read_guard(serde_json::json!({"file_path": pdf}));
+    assert_eq!(decision, "approve", "PDF reads use pages, not offset/limit");
+
+    let notebook = file_with_lines(&dir, "analysis.ipynb", 400);
+    let (decision, _) = run_read_guard(serde_json::json!({"file_path": notebook}));
+    assert_eq!(decision, "approve", "notebooks are not line-ranged with offset/limit");
 }

@@ -6,16 +6,15 @@
 //! and write-once, exactly like the other guards) and layers their hook
 //! entries onto a worker's settings file. Both only happen for a launch whose
 //! [`LaunchOptions`] switched the guard on, so a control worker, a reviewer and
-//! an engine with the experiments off write nothing and wire nothing. Split
-//! out of `worker_setup` to keep that file under the repo's size cap.
+//! an engine with the experiments off write nothing and wire nothing.
 
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::driver::LaunchOptions;
 use boss_engine_driver::experiment_guards::{
-    CI_WATCH_GUARD_SCRIPT, CI_WATCH_GUARD_SCRIPT_NAME, ExperimentGuardScripts, READ_RANGE_GUARD_SCRIPT,
-    READ_RANGE_GUARD_SCRIPT_NAME, hook_entries,
+    CI_WATCH_GUARD_SCRIPT_NAME, ExperimentGuardScripts, READ_RANGE_GUARD_SCRIPT, READ_RANGE_GUARD_SCRIPT_NAME,
+    ci_watch_guard_script, hook_entries,
 };
 
 use super::{WorkerKind, WorkerSetupInput};
@@ -65,7 +64,7 @@ fn ci_watch_guard_script_path_in(dir: &Path) -> PathBuf {
         dir,
         CI_WATCH_GUARD_KIND,
         CI_WATCH_GUARD_SCRIPT_NAME,
-        CI_WATCH_GUARD_SCRIPT.as_bytes(),
+        ci_watch_guard_script().as_bytes(),
     )
 }
 
@@ -76,7 +75,7 @@ pub fn ensure_ci_watch_guard_script_in(dir: &Path) -> io::Result<PathBuf> {
         dir,
         CI_WATCH_GUARD_KIND,
         CI_WATCH_GUARD_SCRIPT_NAME,
-        CI_WATCH_GUARD_SCRIPT.as_bytes(),
+        ci_watch_guard_script().as_bytes(),
     )
 }
 

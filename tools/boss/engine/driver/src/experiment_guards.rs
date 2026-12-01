@@ -7,15 +7,18 @@
 //! [`crate::LaunchOptions`] booleans, the engine materialises a script for each
 //! one that is on, and [`hook_entries`] turns the script paths into Claude
 //! settings hook entries. Neither script knows about experiments, and both
-//! fail OPEN on a payload they cannot read, unlike the safety guards.
+//! fail OPEN on a payload they cannot read. Their hook command also exits 0
+//! when the script file is missing, unlike the safety guards.
 //!
 //! - `read_range_guard.py` refuses a whole-file `Read` of a file over 350
-//!   lines (a `Read` carrying both `offset` and `limit` always passes) and
-//!   tells the worker to locate the lines with a line-numbered search first.
+//!   lines (a `Read` carrying both `offset` and `limit`, a `pages` range, or a
+//!   `.pdf`/`.ipynb` target always passes) and tells the worker to locate the
+//!   lines with a line-numbered search first.
 //! - `ci_watch_guard.py` refuses `gh pr checks --watch` and `gh run watch`,
 //!   because the engine watches CI for the worker's PR.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use boss_ssh_transport::shell_quote;
 
@@ -26,8 +29,13 @@ pub const READ_RANGE_GUARD_SCRIPT: &str = include_str!("read_range_guard.py");
 /// commands can be recognised by it.
 pub const READ_RANGE_GUARD_SCRIPT_NAME: &str = "boss-read-range-guard.py";
 
-/// Source of the CI-watch gate (PreToolUse hook on `Bash`).
-pub const CI_WATCH_GUARD_SCRIPT: &str = include_str!("ci_watch_guard.py");
+/// Source of the CI-watch gate (PreToolUse hook on `Bash`), with the shared
+/// command tokenizer spliced in so grouping and wrapper stripping match the
+/// other driver guards.
+pub fn ci_watch_guard_script() -> &'static str {
+    static SCRIPT: OnceLock<String> = OnceLock::new();
+    SCRIPT.get_or_init(|| crate::guard_python::with_command_tokenizer(include_str!("ci_watch_guard.py")))
+}
 
 /// Filename the CI-watch gate is materialised under.
 pub const CI_WATCH_GUARD_SCRIPT_NAME: &str = "boss-ci-watch-guard.py";
@@ -51,7 +59,11 @@ pub struct ExperimentGuardScripts {
 }
 
 fn python_hook_command(script: &Path) -> String {
-    format!("python3 {}", shell_quote(&script.display().to_string()))
+    let quoted = shell_quote(&script.display().to_string());
+    // Cost guards fail open: a missing content-addressed file must not become
+    // Claude Code's PreToolUse exit 2 (a block). Safety guards keep the bare
+    // `python3` form so a missing script still blocks.
+    format!("[ -f {quoted} ] || exit 0; python3 {quoted}")
 }
 
 /// The `PreToolUse` hook entries for `scripts`. Standard workers only: any
@@ -95,13 +107,49 @@ mod tests {
         assert_eq!(hooks[0]["matcher"], "Read");
         assert_eq!(
             hooks[0]["hooks"][0]["command"],
-            "python3 '/tmp/s/boss-read-range-guard.py'"
+            "[ -f '/tmp/s/boss-read-range-guard.py' ] || exit 0; python3 '/tmp/s/boss-read-range-guard.py'"
         );
         assert_eq!(hooks[1]["matcher"], "Bash");
         assert_eq!(
             hooks[1]["hooks"][0]["command"],
-            "python3 '/tmp/s/boss-ci-watch-guard.py'"
+            "[ -f '/tmp/s/boss-ci-watch-guard.py' ] || exit 0; python3 '/tmp/s/boss-ci-watch-guard.py'"
         );
+    }
+
+    #[test]
+    fn ci_watch_script_reuses_the_shared_command_tokenizer() {
+        let script = ci_watch_guard_script();
+        assert!(script.contains("def command_records("), "tokenizer must be spliced in");
+        assert!(
+            script.contains("WRAPPER_VALUE_OPTIONS"),
+            "wrapper option table must be spliced in"
+        );
+        assert!(
+            script.contains("def strip_prefixes("),
+            "prefix stripping must be spliced in"
+        );
+        assert!(
+            !script.contains("# COMMAND_TOKENIZER_FRAGMENT"),
+            "placeholder must not remain in the materialised script"
+        );
+    }
+
+    #[test]
+    fn hook_command_fails_open_when_the_script_file_is_missing() {
+        let script = PathBuf::from("/tmp/s/does-not-exist-boss-read-range-guard.py");
+        let quoted = shell_quote(&script.display().to_string());
+        let command = python_hook_command(&script);
+        assert_eq!(command, format!("[ -f {quoted} ] || exit 0; python3 {quoted}"));
+        let status = std::process::Command::new("sh")
+            .args(["-c", &command])
+            .status()
+            .unwrap();
+        assert_ne!(
+            status.code(),
+            Some(2),
+            "a missing cost-guard script must not be Claude Code's blocking exit"
+        );
+        assert!(status.success(), "missing cost-guard script must fail open: {status:?}");
     }
 
     #[test]
