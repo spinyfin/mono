@@ -286,7 +286,7 @@ pub fn build_grok_pane_command(request: &SpawnRequest<'_>, workspace: &Path, ses
 #[async_trait]
 impl AgentDriver for GrokDriver {
     fn model_api_base_url(&self, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-        Some(env("GROK_CLI_CHAT_PROXY_BASE_URL").unwrap_or_else(|| "https://cli-chat-proxy.grok.com/v1".into()))
+        Some(env(boss_protocol::GROK_BASE_URL_ENV).unwrap_or_else(|| boss_protocol::GROK_DEFAULT_BASE_URL.into()))
     }
     fn descriptor(&self) -> &DriverDescriptor {
         &GROK_DESCRIPTOR

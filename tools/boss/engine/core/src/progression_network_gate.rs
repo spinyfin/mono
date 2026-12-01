@@ -28,10 +28,14 @@
 //!      next worker's brief. No repair work is filed. When the budget is
 //!      spent the owner is asked one question, with the evidence.
 //!    - *reachable but not shown to work* (a connect with no request, a
-//!      request rejected for want of credentials, no endpoint to check): the
+//!      request rejected for want of credentials, or a service-class failure
+//!      with no endpoint to check): the
 //!      failure is unverified. It is neither retried nor called an outage; an
 //!      agent takes it with the repair and restart verbs refused, and asks the
 //!      owner.
+//!    - *unambiguous local test service, or generic failure with no endpoint*: the
+//!      item is cleared without a network record; every repair and restart verb
+//!      stays available. Configured loopback executors are still probed.
 //!    - *not reachable, host degraded*: the item is held. One host-level
 //!      signal is raised, however many items are held behind it.
 //!    - *not reachable, host healthy*: the item is held. One signal is raised
@@ -72,14 +76,14 @@
 //!
 //! Work that ran on another host is not probed: the engine has no bounded
 //! probe to run there, and a probe from this machine would say nothing about
-//! that one. The same holds for an endpoint on the failed work's own machine
-//! (loopback, link-local): a service the work started itself says nothing
-//! about the network (a loopback executor taken from the build's own Bazel
-//! configuration is the exception: work that ran here reaches it as the
-//! engine does, so it is probed). Such an item is recorded as unverified and goes to an
-//! agent, which is refused the repair verbs and a blind restart, and so asks
-//! the owner. A failed required check ran on a CI machine and is not this
-//! gate's business either.
+//! that one. Such work stays unverified, with repair and restart verbs refused.
+//! Local endpoints (loopback, link-local) that are not the build's configured
+//! service are instead cleared: a service the work started itself says nothing
+//! about the network. A configured loopback executor is probed for local work.
+//! Generic transport failures with no endpoint are also cleared. Service-class
+//! failures without an endpoint, ambiguous endpoints, and probes that cannot
+//! verify recovery stay unverified. A failed required check ran on a CI machine
+//! and is not this gate's business either.
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -428,7 +432,7 @@ impl<P: Prober + 'static> NetworkGate<P> {
                             | FailureClass::GitHub
                             | FailureClass::ModelApi
                     );
-                    if generic && !failure.ambiguous_endpoint && (local_endpoint || endpoint.is_none()) {
+                    if !failure.ambiguous_endpoint && (local_endpoint || (generic && endpoint.is_none())) {
                         cleared.insert(candidate.work_item_id);
                         continue;
                     }
@@ -436,11 +440,9 @@ impl<P: Prober + 'static> NetworkGate<P> {
                     let probe_options = remote
                         .as_ref()
                         .filter(|_| {
-                            endpoint.as_ref().is_some_and(|endpoint| {
-                                services
-                                    .iter()
-                                    .any(|service| endpoint.host == service.host && endpoint.port == service.port)
-                            })
+                            endpoint
+                                .as_ref()
+                                .is_some_and(|endpoint| endpoint.configured_service(&services).is_some())
                         })
                         .map(|remote| {
                             let matches = |service: &Option<Endpoint>| {
@@ -448,7 +450,7 @@ impl<P: Prober + 'static> NetworkGate<P> {
                                     .as_ref()
                                     .zip(service.as_ref())
                                     .is_some_and(|(endpoint, service)| {
-                                        endpoint.host == service.host && endpoint.port == service.port
+                                        endpoint.configured_service(&[service]).is_some()
                                     })
                             };
                             let for_cache = matches(&remote.cache) && (about_cache || !matches(&remote.executor));
@@ -921,7 +923,6 @@ pub fn network_signal_health_issue(signal: &NetworkSignal, now_epoch_secs: i64) 
 
 #[cfg(test)]
 mod tests {
-    include!("progression_network_gate_review_tests.rs");
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -1316,6 +1317,39 @@ mod tests {
                 .mint_cleared_progression_executions(Some(&gated.cleared))
                 .unwrap();
             (gated, mint)
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_aliases_preserve_executor_and_cache_probe_options() {
+        for (kind, port, header) in [("executor", 8980, "x-exec"), ("cache", 8981, "x-cache")] {
+            let fx = fx_with_source(
+                NetworkGateConfig::default(),
+                Arc::new(|_, _| {
+                    Some(BazelRemoteEndpoints {
+                        executor: Endpoint::parse("grpc://localhost:8980"),
+                        cache: Endpoint::parse("grpc://localhost:8981"),
+                        instance_name: "local-instance".into(),
+                        executor_headers: boss_engine_network_verification::RemoteHeaders::from_pairs([(
+                            "x-exec".into(),
+                            "key".into(),
+                        )]),
+                        cache_headers: boss_engine_network_verification::RemoteHeaders::from_pairs([(
+                            "x-cache".into(),
+                            "key".into(),
+                        )]),
+                        ..BazelRemoteEndpoints::default()
+                    })
+                }),
+            );
+            fx.failed("Configured loopback service", &format!(
+                "bazel test //... remote {kind} grpc://127.0.0.1:{port}: connection timed out; see https://app.buildbuddy.io/invocation/abc"
+            ));
+            fx.pass(NOW).await;
+            let options = fx.prober.options_for(&format!("grpc://127.0.0.1:{port}"));
+            assert_eq!(options.len(), 1);
+            assert_eq!(options[0].instance_name, "local-instance");
+            assert_eq!(options[0].headers, [(header.to_owned(), "key".to_owned())]);
         }
     }
 
@@ -1783,10 +1817,8 @@ mod tests {
         let (gated, _) = fx.pass(NOW + 10).await;
         assert_eq!(fx.prober.calls(), before, "{:?}", fx.prober.probes.lock().unwrap());
         assert_eq!((gated.retried, gated.held), (0, 0), "{gated:?}");
-        assert_eq!(
-            fx.db.progression_network_record(&other).unwrap().unwrap().verdict,
-            NetworkVerdict::Unverified
-        );
+        assert!(gated.cleared.contains(&other));
+        assert!(fx.db.progression_network_record(&other).unwrap().is_none());
     }
 
     #[tokio::test]
@@ -1884,22 +1916,29 @@ mod tests {
 
     #[tokio::test]
     async fn a_loopback_test_server_failure_is_neither_probed_nor_held_and_the_verbs_stay_available() {
-        let fx = fx();
-        let item = fx.failed("Its own test server", "connect ECONNREFUSED 127.0.0.1:41234");
+        for error in [
+            "connect ECONNREFUSED 127.0.0.1:41234",
+            "io.grpc.StatusRuntimeException: UNAVAILABLE: io exception ... Connection refused: localhost/127.0.0.1:41234",
+            "grpc._channel._InactiveRpcError ... StatusCode.UNAVAILABLE ... ipv4:127.0.0.1:50051: Failed to connect to remote host: Connection refused",
+            "connect ECONNREFUSED http://localhost:3000 and 127.0.0.1:3000",
+        ] {
+            let fx = fx();
+            let item = fx.failed("Its own test server", error);
 
-        let (gated, mint) = fx.pass(NOW).await;
+            let (gated, mint) = fx.pass(NOW).await;
 
-        assert_eq!(fx.prober.calls(), 0, "nothing probed from the engine can answer for it");
-        assert!(gated.signals.is_empty(), "{:?}", gated.signals);
-        assert_eq!((gated.retried, gated.held), (0, 0), "{gated:?}");
-        assert!(gated.cleared.contains(&item), "{gated:?}");
-        assert_eq!(mint.minted.len(), 1);
-        assert!(
-            fx.db.progression_network_record(&item).unwrap().is_none(),
-            "a service the work started itself is a code failure, not a network one"
-        );
-        let run = fx.start_progression(&mint, &item);
-        fx.assert_verbs_not_refused_as_network(&run, &item);
+            assert_eq!(fx.prober.calls(), 0, "nothing probed from the engine can answer for it");
+            assert!(gated.signals.is_empty(), "{:?}", gated.signals);
+            assert_eq!((gated.retried, gated.held), (0, 0), "{gated:?}");
+            assert!(gated.cleared.contains(&item), "{gated:?}");
+            assert_eq!(mint.minted.len(), 1);
+            assert!(
+                fx.db.progression_network_record(&item).unwrap().is_none(),
+                "a service the work started itself is a code failure, not a network one"
+            );
+            let run = fx.start_progression(&mint, &item);
+            fx.assert_verbs_not_refused_as_network(&run, &item);
+        }
     }
 
     #[tokio::test]
@@ -2319,5 +2358,166 @@ mod tests {
         fx.gate.stand_down(&fx.db).await;
 
         assert!(fx.db.progression_network_signals().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn resource_links_on_the_failing_line_never_confirm_recovery() {
+        for error in ["connection timed out", "DNS resolution failed", "TLS handshake failed"] {
+            let fx = fx();
+            let item = fx.failed(
+                "Failure with context",
+                &format!("Revision for https://github.com/acme/repo/pull/12: {error}"),
+            );
+            let (gated, _) = fx.pass(NOW).await;
+            assert!(gated.cleared.contains(&item));
+            assert_eq!(gated.retried, 0);
+            assert_eq!(fx.prober.calls(), 0);
+        }
+        let fx = fx();
+        let item = fx.failed("Service failure", "Revision for https://github.com/acme/repo/pull/12: curl https://service.example.net/status failed: connection timed out");
+        fx.pass(NOW).await;
+        assert_eq!(fx.prober.probed("https://github.com:443"), 0);
+        assert_eq!(fx.prober.probed("https://service.example.net:443"), 1);
+        assert_eq!(
+            fx.db.progression_network_record(&item).unwrap().unwrap().endpoint,
+            "https://service.example.net:443"
+        );
+    }
+
+    #[tokio::test]
+    async fn registered_drivers_resolve_model_failures_despite_a_pr_link() {
+        let registry = boss_engine_driver::DriverRegistry::shared();
+        for slug in registry.slugs() {
+            let fx = fx();
+            let item = fx.failed(
+                "Model service failure",
+                "Revision for https://github.com/acme/repo/pull/12: API Error: Can't reach the API server (ENOTFOUND)",
+            );
+            fx.sql(
+                "UPDATE work_executions SET driver = ?1 WHERE work_item_id = ?2",
+                rusqlite::params![slug, item],
+            );
+            let expected =
+                Endpoint::parse(&registry.get(slug).unwrap().model_api_base_url(&|_| None).unwrap()).unwrap();
+            fx.pass(NOW).await;
+            assert_eq!(fx.prober.probed(&expected.key()), 1, "{slug}");
+            assert_eq!(fx.prober.probed("https://github.com:443"), 0);
+        }
+        for (slug, variable) in [
+            ("claude", "ANTHROPIC_BASE_URL"),
+            ("codex", "OPENAI_BASE_URL"),
+            ("grok", "GROK_CLI_CHAT_PROXY_BASE_URL"),
+        ] {
+            assert_eq!(
+                registry
+                    .get(slug)
+                    .unwrap()
+                    .model_api_base_url(&|name| (name == variable).then(|| "https://proxy.example.net".into()))
+                    .as_deref(),
+                Some("https://proxy.example.net")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unconfigured_grpc_host_receives_no_executor_credentials() {
+        let fx = fx_with_source(
+            NetworkGateConfig::default(),
+            Arc::new(|_, _| {
+                Some(BazelRemoteEndpoints {
+                    executor: Endpoint::parse(HUB),
+                    instance_name: "private-instance".into(),
+                    executor_headers: boss_engine_network_verification::RemoteHeaders::from_pairs([(
+                        "authorization".into(),
+                        "private-token".into(),
+                    )]),
+                    ..BazelRemoteEndpoints::default()
+                })
+            }),
+        );
+        fx.failed(
+            "Another executor",
+            "bazel test //...\nremote execution capabilities: grpcs://other.example.net:443 connection timed out",
+        );
+        fx.pass(NOW).await;
+        assert_eq!(
+            fx.prober.options_for("grpcs://other.example.net:443"),
+            [ProbeOptions::default()]
+        );
+    }
+
+    #[tokio::test]
+    async fn application_probe_sharing_and_storage_require_matching_request_options() {
+        let fx = fx();
+        let endpoint = Endpoint::parse(HUB).unwrap();
+        let options = [
+            ProbeOptions {
+                instance_name: "first".into(),
+                ..ProbeOptions::default()
+            },
+            ProbeOptions {
+                instance_name: "second".into(),
+                ..ProbeOptions::default()
+            },
+            ProbeOptions {
+                instance_name: "first".into(),
+                headers: vec![("authorization".into(), "different-secret".into())],
+            },
+        ];
+        let mut book = ProbeBook::new();
+        let mut fresh = 0;
+        fx.prober
+            .request_options_failing
+            .lock()
+            .unwrap()
+            .insert(probe_key(&endpoint, &options[1]));
+        fx.prober
+            .request_options_failing
+            .lock()
+            .unwrap()
+            .insert(probe_key(&endpoint, &options[2]));
+        fx.gate
+            .shared_probes(
+                &fx.db,
+                options.iter().map(|option| (&endpoint, option)).collect(),
+                NOW,
+                &mut book,
+                &mut fresh,
+            )
+            .await;
+        assert_eq!(fresh, 3);
+        assert_eq!(book.len(), 3);
+        assert!(book[&probe_key(&endpoint, &options[0])].as_ref().unwrap().reachable());
+        assert!(!book[&probe_key(&endpoint, &options[1])].as_ref().unwrap().reachable());
+        assert!(!book[&probe_key(&endpoint, &options[2])].as_ref().unwrap().reachable());
+        assert_eq!(fx.prober.options_for(HUB).len(), 3);
+        for option in &options {
+            let key = probe_key(&endpoint, option);
+            assert!(!key.contains("different-secret"));
+            let stored = fx.db.network_probe_result("local", &key).unwrap().unwrap();
+            assert!(!stored.evidence_json.contains("different-secret"));
+        }
+        book.clear();
+        fx.gate
+            .shared_probes(
+                &fx.db,
+                options.iter().map(|option| (&endpoint, option)).collect(),
+                NOW + 1,
+                &mut book,
+                &mut fresh,
+            )
+            .await;
+        assert_eq!(fresh, 3, "matching stored results are reused");
+        assert!(book[&probe_key(&endpoint, &options[0])].as_ref().unwrap().reachable());
+        assert!(!book[&probe_key(&endpoint, &options[1])].as_ref().unwrap().reachable());
+        assert!(!book[&probe_key(&endpoint, &options[2])].as_ref().unwrap().reachable());
+        let changed = ProbeOptions {
+            instance_name: "third".into(),
+            ..ProbeOptions::default()
+        };
+        fx.gate
+            .shared_probes(&fx.db, vec![(&endpoint, &changed)], NOW + 2, &mut book, &mut fresh)
+            .await;
+        assert_eq!(fresh, 4, "a configuration change requires new evidence");
     }
 }

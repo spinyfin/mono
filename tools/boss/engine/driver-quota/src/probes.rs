@@ -354,19 +354,12 @@ pub mod grok {
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use boss_protocol::{DRIVER_SLUG_GROK, DriverQuotaFailureKind, DriverQuotaOutcome};
+    use boss_protocol::{
+        DRIVER_SLUG_GROK, DriverQuotaFailureKind, DriverQuotaOutcome, GROK_BASE_URL_ENV, GROK_DEFAULT_BASE_URL,
+    };
 
     use crate::DriverQuotaProbe;
     use crate::parse::{parse_grok_billing, unavailable};
-
-    /// Default base URL of the CLI chat proxy — the value compiled into the Grok
-    /// CLI itself.
-    const DEFAULT_BASE_URL: &str = "https://cli-chat-proxy.grok.com/v1";
-
-    /// Environment override the Grok CLI honours for its proxy base URL. Read
-    /// here too so a maintainer pointed at a different proxy gets the quota from
-    /// the same place their driver talks to.
-    const BASE_URL_ENV: &str = "GROK_CLI_CHAT_PROXY_BASE_URL";
 
     /// Path and query the CLI's billing extension requests.
     const BILLING_PATH: &str = "/billing?format=credits";
@@ -422,13 +415,13 @@ pub mod grok {
 
     impl GrokQuotaProbe {
         /// Build a probe reading the given `auth.json`. The base URL comes from
-        /// [`BASE_URL_ENV`] when set, matching the CLI's own override.
+        /// [`GROK_BASE_URL_ENV`] when set, matching the CLI's own override.
         pub fn new(auth_path: impl Into<PathBuf>, refresher: Arc<dyn GrokCredentialRefresher>) -> Self {
-            let base_url = std::env::var(BASE_URL_ENV)
+            let base_url = std::env::var(GROK_BASE_URL_ENV)
                 .ok()
                 .map(|v| v.trim().to_owned())
                 .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned());
+                .unwrap_or_else(|| GROK_DEFAULT_BASE_URL.to_owned());
             Self {
                 auth_path: auth_path.into(),
                 base_url,
