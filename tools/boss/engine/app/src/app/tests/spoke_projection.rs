@@ -623,6 +623,36 @@ async fn a_run_scoped_write_is_applied_through_the_local_handler() {
 }
 
 #[tokio::test]
+async fn a_producer_write_with_deterministic_resolvers_records_the_deterministic_rung() {
+    let mut fx = delivered_with_a_resolvable_pr();
+    let mut payload = boss_protocol_spoke::proposal::conflict_producer_body(
+        &fx.execution_id,
+        "feature",
+        "main",
+        vec!["MODULE.bazel.lock".into()],
+    );
+    payload["deterministic_resolvers"] = json!({"MODULE.bazel.lock": "bazel_module_lock"});
+    fx.receive_run_write(
+        boss_protocol_spoke::proposal::CONFLICT_PRODUCER,
+        "producer-mechanical",
+        payload,
+    );
+    fx.projector().drain().await;
+    let decisions = fx.wire.decisions();
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    assert_eq!(decisions[0].code, ResultCode::Ok as i32);
+    let recorded = fx
+        .state
+        .work_db
+        .latest_conflict_resolution_for_work_item(&fx.work_item_id)
+        .unwrap()
+        .expect("producer conflict row");
+    assert_eq!(recorded.resolved_by_rung, Some(0));
+    let reason = recorded.ladder_reason.expect("the resolver is recorded");
+    assert!(reason.contains("MODULE.bazel.lock (bazel_module_lock)"), "{reason}");
+}
+
+#[tokio::test]
 async fn a_producer_write_cannot_claim_another_execution_via_run_id() {
     let mut fx = delivered_with_a_resolvable_pr();
     let mut payload = boss_protocol_spoke::proposal::conflict_producer_body(

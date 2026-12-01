@@ -284,6 +284,7 @@ pub(super) async fn handle_record_producer_side_conflict(ctx: Dispatch, req: Fro
         head_branch,
         base_branch,
         conflicted_files,
+        deterministic_resolvers,
     } = req
     else {
         unreachable!()
@@ -296,6 +297,7 @@ pub(super) async fn handle_record_producer_side_conflict(ctx: Dispatch, req: Fro
         .head_branch(head_branch)
         .base_branch(base_branch)
         .conflicted_files(conflicted_files)
+        .deterministic_resolvers(deterministic_resolvers.into_iter().collect())
         .build();
     match run_writes::producer_conflict(&server_state, input) {
         Ok(attempt) => send_response(&sink, &request_id, FrontendEvent::ConflictResolution { attempt }),

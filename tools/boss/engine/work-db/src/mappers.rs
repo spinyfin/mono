@@ -842,6 +842,11 @@ pub struct ProducerConflictInsertInput {
     pub head_branch: String,
     pub base_branch: String,
     pub conflicted_files: Vec<String>,
+    /// Set when `boss engine conflicts resolve-rebase` resolved the conflict
+    /// with the deterministic resolvers: the resolver class for each
+    /// conflicted file, by path. Empty when the worker resolved it by hand.
+    #[builder(default)]
+    pub deterministic_resolvers: std::collections::BTreeMap<String, String>,
     /// Submission identity recorded in the same transaction as the conflict
     /// row so a replay is keyed on the write, not on matching branch names.
     pub application_key: Option<String>,

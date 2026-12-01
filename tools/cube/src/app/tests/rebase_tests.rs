@@ -1182,6 +1182,8 @@ fn local_rebase_fetches_real_github_base_without_alias_operations() {
             &cwd,
             existing_pr.then_some(77),
             (!existing_pr).then_some(base),
+            // A clean rebase never reaches the resolver, worker session or not.
+            Some("/bin/boss"),
         )
         .unwrap();
         runner.assert_exhausted();
@@ -1189,6 +1191,148 @@ fn local_rebase_fetches_real_github_base_without_alias_operations() {
         assert_eq!(result.payload["base_branch"], base);
         assert_eq!(result.payload["remote"], "github");
         assert_eq!(result.payload["commits"], "cccc conflicts=false\n");
+        assert!(result.payload["mechanical_resolution"].is_null());
         assert!(result.message.contains("cccc conflicts=false"));
     }
+}
+
+const LOCAL_REBASE_DESTINATION: &str = "\"main\"@\"github\"";
+
+/// The commands of a `local-rebase --base main` whose rebase leaves one
+/// conflicted commit, up to and including the conflict listing.
+fn conflicted_local_rebase_cmds(cwd: &std::path::Path) -> Vec<ExpectedCommand> {
+    let ok = |args: &[&str], output: &str| ExpectedCommand::ok(cwd.to_path_buf(), "jj", args, output);
+    vec![
+        ok(&["git", "remote", "list"], "github git@github.com:org/repo.git\n"),
+        ok(&["git", "fetch", "--remote", "github"], ""),
+        ok(
+            &[
+                "rebase",
+                "-b",
+                "@",
+                "-d",
+                LOCAL_REBASE_DESTINATION,
+                "--ignore-immutable",
+            ],
+            "rebased",
+        ),
+        local_rebase_listing_cmd(cwd, "cccc conflicts=true\n"),
+    ]
+}
+
+fn local_rebase_listing_cmd(cwd: &std::path::Path, listing: &str) -> ExpectedCommand {
+    ExpectedCommand::ok(
+        cwd.to_path_buf(),
+        "jj",
+        &[
+            "log",
+            "-r",
+            &format!("{LOCAL_REBASE_DESTINATION}..@"),
+            "--no-graph",
+            "-T",
+            "commit_id ++ \" conflicts=\" ++ conflict ++ \"\\n\"",
+        ],
+        listing,
+    )
+}
+
+const RESOLVE_REBASE_ARGS: [&str; 8] = [
+    "engine",
+    "conflicts",
+    "resolve-rebase",
+    "--destination",
+    LOCAL_REBASE_DESTINATION,
+    "--base-branch",
+    "main",
+    "--json",
+];
+
+// In a worker session a conflicted rebase goes through the deterministic
+// resolvers before it is reported, and the report reflects what they left.
+#[test]
+fn local_rebase_hands_conflicts_to_the_worker_session_resolver() {
+    let cwd = PathBuf::from("/ws");
+    let mut commands = conflicted_local_rebase_cmds(&cwd);
+    commands.push(ExpectedCommand::ok(
+        cwd.clone(),
+        "/bin/boss",
+        &RESOLVE_REBASE_ARGS,
+        r#"{"status":"conflicts","resolved":[{"path":"MODULE.bazel.lock"}],"remaining":[{"path":"src/lib.rs"}]}"#,
+    ));
+    commands.push(local_rebase_listing_cmd(&cwd, "dddd conflicts=true\n"));
+    let runner = FakeRunner::new(commands);
+
+    let result =
+        crate::app::workspace_local_rebase::rebase_at(&runner, None, &cwd, None, Some("main"), Some("/bin/boss"))
+            .unwrap();
+
+    runner.assert_exhausted();
+    assert_eq!(result.payload["commits"], "dddd conflicts=true\n");
+    assert_eq!(result.payload["mechanical_resolution"]["status"], "conflicts");
+    assert!(
+        result
+            .message
+            .contains("resolved 1 file(s) [MODULE.bazel.lock]; 1 left to resolve by hand [src/lib.rs]"),
+        "{}",
+        result.message
+    );
+}
+
+// Outside a worker session the conflicts are reported exactly as before.
+#[test]
+fn local_rebase_without_a_worker_session_reports_conflicts_untouched() {
+    let cwd = PathBuf::from("/ws");
+    let runner = FakeRunner::new(conflicted_local_rebase_cmds(&cwd));
+
+    let result = crate::app::workspace_local_rebase::rebase_at(&runner, None, &cwd, None, Some("main"), None).unwrap();
+
+    runner.assert_exhausted();
+    assert_eq!(result.payload["commits"], "cccc conflicts=true\n");
+    assert!(result.payload["mechanical_resolution"].is_null());
+}
+
+// A resolver failure fails the command, with the resolver's own explanation.
+#[test]
+fn local_rebase_fails_loudly_when_the_resolver_fails() {
+    let cwd = PathBuf::from("/ws");
+    let mut commands = conflicted_local_rebase_cmds(&cwd);
+    commands.push(failing_cmd(
+        cwd.clone(),
+        "/bin/boss",
+        &RESOLVE_REBASE_ARGS,
+        "a resolver failed: MODULE.bazel.lock: `bazel mod deps` exited 1",
+    ));
+    let runner = FakeRunner::new(commands);
+
+    let error =
+        crate::app::workspace_local_rebase::rebase_at(&runner, None, &cwd, None, Some("main"), Some("/bin/boss"))
+            .unwrap_err()
+            .to_string();
+
+    runner.assert_exhausted();
+    assert!(error.contains("mechanical conflict resolution failed"), "{error}");
+    assert!(error.contains("`bazel mod deps` exited 1"), "{error}");
+    assert!(error.contains("do not hand-merge a lockfile"), "{error}");
+}
+
+#[test]
+fn conflict_resolver_is_the_session_boss_only_inside_a_worker_session() {
+    let resolver = |vars: &[(&str, &str)]| {
+        crate::app::workspace_local_rebase::worker_session_conflict_resolver(|name| {
+            vars.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        })
+    };
+    assert_eq!(
+        resolver(&[("BOSS_RUN_ID", "exec_1"), ("BOSS_BIN", "/bin/boss")]).as_deref(),
+        Some("/bin/boss")
+    );
+    assert_eq!(
+        resolver(&[("BOSS_BIN", "/bin/boss")]),
+        None,
+        "the engine's own cube calls carry no run"
+    );
+    assert_eq!(resolver(&[("BOSS_RUN_ID", "exec_1")]), None);
+    assert_eq!(resolver(&[("BOSS_RUN_ID", " "), ("BOSS_BIN", "/bin/boss")]), None);
 }

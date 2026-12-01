@@ -2026,11 +2026,16 @@ pub enum FrontendRequest {
     /// by the time a worker calls this it has already resolved the
     /// conflict, so there is no separate pending/running lifecycle to
     /// track. Replies with [`FrontendEvent::ConflictResolution`].
+    ///
+    /// Maps mechanically resolved files to their resolver classes for
+    /// deterministic-rung telemetry; empty for manual resolutions.
     RecordProducerSideConflict {
         execution_id: String,
         head_branch: String,
         base_branch: String,
         conflicted_files: Vec<String>,
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        deterministic_resolvers: HashMap<String, String>,
     },
 
     /// App-only acknowledgement of a destructive coordinator recreate — either

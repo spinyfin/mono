@@ -96,6 +96,7 @@ fn conflict_worker_telemetry_verbs_stay_allowed() {
         head_branch: "boss/exec_1".into(),
         base_branch: "main".into(),
         conflicted_files: vec!["app.rs".into()],
+        deterministic_resolvers: Default::default(),
     });
     // `boss engine conflicts mark-failed` (runner.rs conflict prompt).
     assert_allowed(FrontendRequest::MarkConflictResolutionFailed {

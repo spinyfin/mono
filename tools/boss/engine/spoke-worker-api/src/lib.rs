@@ -1045,8 +1045,16 @@ impl Gateway {
                 head_branch,
                 base_branch,
                 conflicted_files,
+                deterministic_resolvers,
                 ..
-            } => self.submit_producer_conflict(execution, head_branch, base_branch, conflicted_files, stamp),
+            } => self.submit_producer_conflict(
+                execution,
+                head_branch,
+                base_branch,
+                conflicted_files,
+                deterministic_resolvers,
+                stamp,
+            ),
             FrontendRequest::MarkConflictResolutionFailed {
                 attempt_id,
                 reason,
@@ -1388,13 +1396,16 @@ impl Gateway {
     }
 
     /// `boss engine conflicts record-producer`: telemetry about a conflict the
-    /// worker already resolved inline.
+    /// worker already resolved inline. `boss engine conflicts resolve-rebase`
+    /// sends the same write with `deterministic_resolvers`, naming the
+    /// resolver that resolved each file instead of the worker.
     fn submit_producer_conflict(
         &self,
         execution: &ExecutionRecord,
         head_branch: String,
         base_branch: String,
         conflicted_files: Vec<String>,
+        deterministic_resolvers: std::collections::HashMap<String, String>,
         stamp: &v1::Stamp,
     ) -> Result<FrontendEvent> {
         let mut fields = Vec::new();
@@ -1412,18 +1423,33 @@ impl Gateway {
                 format!("at most {MAX_CONFLICTED_FILES} paths of at most 1024 bytes"),
             ));
         }
+        if deterministic_resolvers.len() > MAX_CONFLICTED_FILES
+            || deterministic_resolvers
+                .iter()
+                .any(|(path, resolver)| path.len() > 1024 || resolver.len() > 64)
+        {
+            fields.push(ProposalFieldError::new(
+                "deterministic_resolvers",
+                format!("at most {MAX_CONFLICTED_FILES} paths of at most 1024 bytes, resolver names of at most 64"),
+            ));
+        }
+        let mut canonical = boss_protocol_spoke::proposal::conflict_producer_body(
+            &execution.execution_id,
+            &head_branch,
+            &base_branch,
+            conflicted_files,
+        );
+        // Absent for a hand resolution, so that body is unchanged.
+        if !deterministic_resolvers.is_empty() {
+            canonical["deterministic_resolvers"] = json!(deterministic_resolvers);
+        }
         self.submit_run_write(
             execution,
             RunWrite {
                 kind: RunWriteKind::ConflictProducer,
                 scope: String::new(),
                 fields,
-                canonical: boss_protocol_spoke::proposal::conflict_producer_body(
-                    &execution.execution_id,
-                    &head_branch,
-                    &base_branch,
-                    conflicted_files,
-                ),
+                canonical,
             },
             stamp,
         )

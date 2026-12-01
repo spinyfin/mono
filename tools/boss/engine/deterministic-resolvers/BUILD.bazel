@@ -16,6 +16,9 @@ rust_library(
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = [
+        # `boss engine conflicts resolve-rebase` runs the registry on a
+        # worker's own rebase.
+        "//tools/boss/cli:__pkg__",
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/core:__pkg__",
     ],

@@ -581,6 +581,13 @@ fn request_for_run_write(execution_id: &str, contract: &str, payload: &Value) ->
                 payload.get("conflicted_files").cloned().unwrap_or_else(|| json!([])),
             )
             .map_err(|error| format!("conflicted files are unreadable: {error}"))?,
+            deterministic_resolvers: serde_json::from_value(
+                payload
+                    .get("deterministic_resolvers")
+                    .cloned()
+                    .unwrap_or_else(|| json!({})),
+            )
+            .map_err(|error| format!("deterministic resolvers are unreadable: {error}"))?,
         }),
         CONFLICT_MARK_FAILED => Ok(FrontendRequest::MarkConflictResolutionFailed {
             attempt_id: string_field(payload, "attempt_id")?,
@@ -696,6 +703,7 @@ async fn apply_run_write(
             head_branch,
             base_branch,
             conflicted_files,
+            deterministic_resolvers,
         } => run_writes::producer_conflict(
             state,
             boss_work_db::ProducerConflictInsertInput::builder()
@@ -703,6 +711,7 @@ async fn apply_run_write(
                 .head_branch(head_branch)
                 .base_branch(base_branch)
                 .conflicted_files(conflicted_files)
+                .deterministic_resolvers(deterministic_resolvers.into_iter().collect())
                 .application_key(key.to_owned())
                 .spoke_host_id(origin.host_id.clone())
                 .build(),
