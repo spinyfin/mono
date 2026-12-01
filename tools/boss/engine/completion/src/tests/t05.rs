@@ -228,3 +228,149 @@ async fn clean_stop_does_not_take_the_driver_terminal_error_path() {
     assert_ne!(execution.status, ExecutionStatus::Failed);
     assert!(harness.cube.release_calls.lock().await.is_empty());
 }
+
+fn other_turn_end() -> TurnEnd {
+    TurnEnd {
+        session_id: "sess-fatal".to_owned(),
+        reason: boss_protocol::StopReason::Other,
+        continuation: false,
+    }
+}
+
+/// Captured from a production agy 1.5.20 run on 2026-11-30 (`control/agy.log`).
+const AGY_QUOTA_INCIDENT_LOG: &str = "E1130 20:29:08.193734 errorreport.go:282] agent executor error: generating and executing: RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 52h32m50s.\nI1130 20:29:09.140843 common.go:489] Terminal gone, shutting down\n";
+
+struct AgyHomesEnv {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prior: Option<std::ffi::OsString>,
+}
+
+impl AgyHomesEnv {
+    fn set(path: &std::path::Path) -> Self {
+        let lock = crate::driver::agy::AGY_HOMES_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let prior = std::env::var_os(crate::driver::agy::AGY_HOMES_ROOT_ENV);
+        // SAFETY: serialised by AGY_HOMES_ENV_TEST_LOCK.
+        unsafe {
+            std::env::set_var(crate::driver::agy::AGY_HOMES_ROOT_ENV, path.as_os_str());
+        }
+        Self { _lock: lock, prior }
+    }
+}
+
+impl Drop for AgyHomesEnv {
+    fn drop(&mut self) {
+        match &self.prior {
+            Some(value) => unsafe {
+                std::env::set_var(crate::driver::agy::AGY_HOMES_ROOT_ENV, value);
+            },
+            None => unsafe {
+                std::env::remove_var(crate::driver::agy::AGY_HOMES_ROOT_ENV);
+            },
+        }
+    }
+}
+
+fn write_agy_log(homes: &std::path::Path, run_id: &str, body: &str) {
+    let control = homes.join(run_id).join("control");
+    std::fs::create_dir_all(&control).unwrap();
+    std::fs::write(control.join("agy.log"), body).unwrap();
+}
+
+#[tokio::test]
+async fn fatal_agy_stop_empty_transcript_records_agy_log_error() {
+    let workspace = tempdir().unwrap();
+    let homes = tempdir().unwrap();
+    let _env = AgyHomesEnv::set(homes.path());
+    let (_dir, db, _product_id, _chore_id, exec_id) = fixture(workspace.path());
+    db.record_execution_launch_config(&exec_id, "agy", "gemini-3.8-flash", None)
+        .unwrap();
+    write_agy_log(homes.path(), &exec_id, AGY_QUOTA_INCIDENT_LOG);
+
+    let harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let outcome = harness
+        .handler
+        .on_stop_with_turn_end(&exec_id, Some(&other_turn_end()))
+        .await;
+    let detail = match &outcome {
+        StopOutcome::DriverTerminalError { detail } => detail.clone(),
+        other => panic!("expected DriverTerminalError, got {other:?}"),
+    };
+    assert!(
+        detail.contains("Individual quota reached"),
+        "fatal agy stop with an empty transcript must record the log error; got {detail}"
+    );
+    assert!(
+        detail.contains("agy quota exhausted"),
+        "quota signal must be recorded as quota exhausted, not an unrecoverable-error prefix; got {detail}"
+    );
+    assert!(
+        !detail.starts_with("driver reported terminal error:"),
+        "quota failures must not use the unrecoverable-error prefix; got {detail}"
+    );
+    assert!(
+        !detail.contains("no diagnostic text was recovered"),
+        "populated agy.log must supply the diagnostic; got {detail}"
+    );
+
+    let records = db.usage_records_for_window(0, i64::MAX).unwrap();
+    let run = records.runs.iter().find(|r| r.execution_id == exec_id).unwrap();
+    let error_text = run.execution_error_text.as_deref().unwrap();
+    assert!(
+        error_text.contains("agy quota exhausted") && error_text.contains("Individual quota reached"),
+        "run error must name the driver and provider message; got {error_text}"
+    );
+    assert!(
+        !error_text.starts_with("driver reported terminal error:"),
+        "quota run error must not use the terminal-error prefix; got {error_text}"
+    );
+
+    let attentions = db.list_attention_items(&exec_id).unwrap();
+    assert!(
+        attentions.iter().any(|item| {
+            item.title.contains("agy")
+                && item.title.contains("quota")
+                && item.body_markdown.contains("Individual quota reached")
+                && !item.title.contains("unrecoverable error")
+        }),
+        "attention must name the driver, quota, and provider message; got {attentions:?}"
+    );
+}
+
+#[tokio::test]
+async fn fatal_stop_placeholder_only_when_transcript_and_driver_log_are_empty() {
+    let workspace = tempdir().unwrap();
+    let homes = tempdir().unwrap();
+    let _env = AgyHomesEnv::set(homes.path());
+    let (_dir, db, _product_id, _chore_id, exec_id) = fixture(workspace.path());
+    db.record_execution_launch_config(&exec_id, "agy", "gemini-3.8-flash", None)
+        .unwrap();
+
+    let harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let outcome = harness
+        .handler
+        .on_stop_with_turn_end(&exec_id, Some(&other_turn_end()))
+        .await;
+    let detail = match &outcome {
+        StopOutcome::DriverTerminalError { detail } => detail.clone(),
+        other => panic!("expected DriverTerminalError, got {other:?}"),
+    };
+    assert!(
+        detail.contains("no diagnostic text was recovered"),
+        "empty transcript and empty driver log must use the no-diagnostic sentence; got {detail}"
+    );
+    assert!(
+        detail.contains("driver's log"),
+        "placeholder must mention both sources; got {detail}"
+    );
+
+    let records = db.usage_records_for_window(0, i64::MAX).unwrap();
+    let run = records.runs.iter().find(|r| r.execution_id == exec_id).unwrap();
+    assert!(
+        run.execution_error_text
+            .as_deref()
+            .unwrap()
+            .starts_with("driver reported terminal error: ")
+    );
+}

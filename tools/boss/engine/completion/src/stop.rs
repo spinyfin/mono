@@ -577,12 +577,8 @@ impl WorkerCompletionHandler {
         // recorded as a failed progression run, never against the item.
         if execution.kind == ExecutionKind::Progression {
             let driver_error = if turn_end.map(|end| end.reason) == Some(boss_protocol::StopReason::Other) {
-                Some(
-                    on_heap(|| self.read_final_triage_message(execution_id))
-                        .await
-                        .into_message()
-                        .unwrap_or_else(|| "the driver reported a fatal error".to_owned()),
-                )
+                let recovered = on_heap(|| self.recover_fatal_driver_detail(execution_id)).await;
+                Some(recovered.detail_for_progression())
             } else {
                 None
             };
@@ -603,14 +599,8 @@ impl WorkerCompletionHandler {
         // clean turn boundary as a normal idle worker, and nudged (and kept
         // renudging) an already-exited process while its cube lease leaked.
         if turn_end.map(|end| end.reason) == Some(boss_protocol::StopReason::Other) {
-            let detail = on_heap(|| self.read_final_triage_message(execution_id))
-                .await
-                .into_message()
-                .unwrap_or_else(|| {
-                    "the driver reported a fatal error but no diagnostic text was recovered from \
-                     the transcript"
-                        .to_owned()
-                });
+            let recovered = on_heap(|| self.recover_fatal_driver_detail(execution_id)).await;
+            let detail = recovered.detail.clone();
             tracing::error!(
                 execution_id,
                 kind = %execution.kind,
@@ -631,6 +621,9 @@ impl WorkerCompletionHandler {
                 && let Err(err) = self.work_db.fail_pr_review_guide_attempt(&attempt.id, &detail)
             {
                 tracing::warn!(execution_id, attempt_id = %attempt.id, ?err, "review-guide finalizer: failed to record the driver-terminal-error failure");
+            }
+            if recovered.is_quota_exhausted() {
+                return on_heap(|| self.finalize_driver_quota_exhausted(&execution, &recovered)).await;
             }
             return on_heap(|| self.finalize_driver_terminal_error(&execution, &detail)).await;
         }
@@ -1814,5 +1807,75 @@ must not be asked to open one",
         let outcome = on_heap(|| self.finalize_pr_transition(execution_id, pr_url, target, "stop")).await;
         self.record_pr_created_fallback_after_success(&execution, "stop", pr_created_proposal_row_existed, &outcome);
         outcome
+    }
+
+    /// Recover a fatal-driver diagnostic from assistant transcript prose
+    /// first, then the driver's own last error lines. The "no diagnostic"
+    /// sentence is only used when both sources are empty.
+    pub(super) async fn recover_fatal_driver_detail(&self, execution_id: &str) -> RecoveredFatalDriverDetail {
+        let transcript = self
+            .read_final_triage_message(execution_id)
+            .await
+            .into_message()
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty());
+        let driver = crate::driver_transcript::driver_for_spawned_execution(&self.work_db, execution_id)
+            .or_else(|| crate::driver_transcript::driver_for_execution(&self.work_db, execution_id));
+        let log_text = driver
+            .as_ref()
+            .and_then(|d| d.last_error_lines(execution_id))
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty());
+        let raw = match (transcript, log_text) {
+            (Some(text), _) => text,
+            (_, Some(text)) => text,
+            (None, None) => "the driver reported a fatal error but no diagnostic text was recovered from \
+                 the transcript or the driver's log"
+                .to_owned(),
+        };
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        let signal = driver.as_ref().and_then(|d| d.extract_provider_limit(&raw, now));
+        let driver_name = driver.as_ref().map(|d| d.descriptor().name.to_owned());
+        let detail = match signal.as_ref() {
+            Some(signal) if signal.worker_error_class(now) == crate::driver::WorkerErrorClass::QuotaExhausted => {
+                crate::driver::format_quota_terminal_detail(driver_name.as_deref().unwrap_or("worker"), signal)
+            }
+            _ => raw.clone(),
+        };
+        RecoveredFatalDriverDetail {
+            detail,
+            raw,
+            signal,
+            driver_name,
+            now_epoch_s: now,
+        }
+    }
+}
+
+/// Diagnostic recovered for a `StopReason::Other` boundary.
+pub(super) struct RecoveredFatalDriverDetail {
+    pub detail: String,
+    pub raw: String,
+    pub signal: Option<crate::driver::ProviderLimitSignal>,
+    pub driver_name: Option<String>,
+    pub now_epoch_s: i64,
+}
+
+impl RecoveredFatalDriverDetail {
+    pub(super) fn is_quota_exhausted(&self) -> bool {
+        self.signal.as_ref().is_some_and(|signal| {
+            signal.worker_error_class(self.now_epoch_s) == crate::driver::WorkerErrorClass::QuotaExhausted
+        })
+    }
+
+    pub(super) fn detail_for_progression(&self) -> String {
+        if self.detail
+            == "the driver reported a fatal error but no diagnostic text was recovered from \
+                 the transcript or the driver's log"
+        {
+            "the driver reported a fatal error".to_owned()
+        } else {
+            self.detail.clone()
+        }
     }
 }

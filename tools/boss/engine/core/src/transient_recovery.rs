@@ -770,11 +770,27 @@ async fn process_state(
                 "Resolve this attention item once the underlying problem is fixed to \
                      allow the work item to be re-dispatched."
             };
+            let quota_reset_line = if worker_class == Some(WorkerErrorClass::QuotaExhausted) {
+                inspection
+                    .driver
+                    .as_ref()
+                    .and_then(|driver| driver.extract_provider_limit(&error_text, now_epoch_secs))
+                    .and_then(|signal| signal.reset_epoch_s)
+                    .map(|epoch| {
+                        format!(
+                            "\n\n**Quota resets at:** {}",
+                            boss_engine_utils::iso8601::format_epoch_iso8601(epoch)
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             let body = format!(
                 "The engine stopped auto-resuming this work item.\n\n\
                      **Reason:** {reason}\n\n\
                      **Error class:** {class_label}\n\n\
-                     **Last worker error:** {clipped}\n\n\
+                     **Last worker error:** {clipped}{quota_reset_line}\n\n\
                      **Transient resume attempts already made:** {prior_attempts} / {max}\n\n\
                      {resolve_guidance}",
                 reason = reason.as_str(),

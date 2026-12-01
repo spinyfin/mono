@@ -131,11 +131,47 @@ const TRANSIENT_MARKERS: &[&str] = &[
     "deadline exceeded",
 ];
 
+/// Extract a provider quota or rate-limit signal from Grok error text.
+///
+/// Grok 1.0.70's bundled hooks guide documents `StopFailure` class
+/// `rate_limit` with `errorDetails`. Account-window wording
+/// (`usage_limit_reached`, `usage_pool_exhausted`, "You hit your weekly
+/// limit.") is quota exhaustion; a bare `rate_limit` / 429 stays a
+/// short-window rate limit.
+pub fn extract_grok_provider_limit(text: &str, now_epoch_s: i64) -> Option<crate::ProviderLimitSignal> {
+    use crate::provider_limit::{ProviderLimitKind, contains_any, has_status_token, signal_from_text};
+    let lower = text.to_ascii_lowercase();
+    if contains_any(
+        &lower,
+        &[
+            "usage_limit_reached",
+            "usage_pool_exhausted",
+            "you hit your weekly limit",
+            "you've hit your weekly limit",
+            "you have hit your weekly limit",
+            "weekly limit",
+        ],
+    ) {
+        return Some(signal_from_text(ProviderLimitKind::QuotaExhausted, text, now_epoch_s));
+    }
+    if contains_any(&lower, &["rate_limit", "rate limit", "too many requests"])
+        || has_status_token(&lower, "429")
+        || lower.contains("http 429")
+    {
+        return Some(signal_from_text(ProviderLimitKind::RateLimit, text, now_epoch_s));
+    }
+    None
+}
+
 /// Classify a raw Grok/xAI error string. See the module docs for the rule
 /// set. Case-insensitive, substring-based; the haystack is space-padded so
 /// a bare status code like `"500"` at the very start or end still matches
 /// `" 500 "`.
 pub fn classify_grok_error(text: &str) -> WorkerErrorClass {
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    if let Some(signal) = extract_grok_provider_limit(text, now) {
+        return signal.worker_error_class(now);
+    }
     let haystack = format!(" {} ", text.to_lowercase());
     // Permanent wins on overlap: never auto-retry an unambiguous
     // non-retryable failure just because the message also mentions
@@ -237,5 +273,26 @@ mod tests {
             classify_grok_error("billing question from support"),
             WorkerErrorClass::Indeterminate
         );
+    }
+
+    /// Template from grok 1.0.70's bundled hooks guide (`StopFailure`
+    /// class `rate_limit` + `errorDetails`). Not a live capture.
+    const GROK_WEEKLY_LIMIT: &str = "error=rate_limit errorDetails=You hit your weekly limit.";
+
+    #[test]
+    fn weekly_limit_is_quota_exhausted_with_no_reset() {
+        let signal = extract_grok_provider_limit(GROK_WEEKLY_LIMIT, 0).expect("weekly-limit template");
+        assert_eq!(signal.kind, crate::ProviderLimitKind::QuotaExhausted);
+        assert_eq!(signal.reset_epoch_s, None);
+        assert_eq!(classify_grok_error(GROK_WEEKLY_LIMIT), WorkerErrorClass::QuotaExhausted);
+    }
+
+    #[test]
+    fn short_retry_after_rate_limit_stays_transient() {
+        let text = "rate_limit: too many requests. Retry-After: 8s";
+        let signal = extract_grok_provider_limit(text, 0).expect("rate-limit signal");
+        assert_eq!(signal.kind, crate::ProviderLimitKind::RateLimit);
+        assert_eq!(signal.retry_after_secs, Some(8));
+        assert_eq!(classify_grok_error(text), WorkerErrorClass::Transient);
     }
 }

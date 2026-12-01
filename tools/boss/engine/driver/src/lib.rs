@@ -2537,18 +2537,21 @@ pub trait AgentDriver: Send + Sync {
     /// oldest-first.
     fn extract_error_from_transcript(&self, lines: &[serde_json::Value]) -> Option<String>;
 
-    // ── ControlVerbs capability ─────────────────────────────────────────────
-    //
-    // probe / interrupt / stop / reap / classify-error. Each verb is a
-    // declarative plan the engine executes over its own transport (pane
-    // RPCs, process signals). Defaults are the safe answers: unsupported
-    // for probe/interrupt (fire-and-forget), process-only stop, process-
-    // group reap. Override only with evidence about the actual process.
+    // ControlVerbs: probe / interrupt / stop / reap / classify-error.
+    // Defaults: unsupported probe/interrupt, process-only stop, process-group reap.
 
     /// Classify a raw error string from the worker's output for
     /// transient-recovery decisions. Provider-specific: must not route
     /// through another driver's classifier.
     fn classify_error(&self, raw_output: &str) -> WorkerErrorClass;
+
+    fn extract_provider_limit(&self, _text: &str, _now_epoch_s: i64) -> Option<ProviderLimitSignal> {
+        None
+    }
+
+    fn last_error_lines(&self, _run_id: &str) -> Option<String> {
+        None
+    }
 
     /// How the engine should deliver a probe (inject text) into a live
     /// worker of this driver. Defaults to [`ProbeDelivery::Unsupported`].
@@ -2782,6 +2785,7 @@ pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod grok;
+pub mod provider_limit;
 pub mod registry;
 
 // Also available in-module for trait signatures (pub use is an import + re-export).
@@ -2792,6 +2796,7 @@ pub use claude::ClaudeDriver;
 pub use codex::CodexDriver;
 pub use grok::GrokDriver;
 pub use investigation_routing::InvestigationRouting;
+pub use provider_limit::{ProviderLimitKind, ProviderLimitSignal, format_quota_terminal_detail};
 pub use registry::{DriverRegistry, UnknownDriverSlug};
 
 pub mod test_support;

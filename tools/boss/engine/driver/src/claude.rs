@@ -892,6 +892,37 @@ pub fn claude_spawn_args(request: SpawnRequest<'_>, options: &LaunchOptions) -> 
 /// [`boss_engine_transient_error`].
 pub struct ClaudeDriver;
 
+fn extract_claude_provider_limit(text: &str, now_epoch_s: i64) -> Option<crate::ProviderLimitSignal> {
+    use crate::provider_limit::{ProviderLimitKind, contains_any, has_status_token, signal_from_text};
+    let lower = text.to_ascii_lowercase();
+    // Claude Code 2.1.333 ships "Usage limit reached", "You've hit your …",
+    // and `"type":"rate_limit_error"`. Account/session usage limits are
+    // quota exhaustion; a bare rate_limit_error / 429 stays a short-window
+    // rate limit.
+    if contains_any(
+        &lower,
+        &[
+            "usage limit",
+            "usage_limit",
+            "you've hit your",
+            "you have hit your",
+            "quota reached",
+            "quota exhausted",
+            "exhausted your quota",
+        ],
+    ) || (lower.contains("quota") && !contains_any(&lower, &["rate_limit_error", "rate_limit", "too many requests"]))
+    {
+        return Some(signal_from_text(ProviderLimitKind::QuotaExhausted, text, now_epoch_s));
+    }
+    if contains_any(&lower, &["rate_limit_error", "rate_limit", "too many requests"])
+        || has_status_token(&lower, "429")
+        || lower.contains("http 429")
+    {
+        return Some(signal_from_text(ProviderLimitKind::RateLimit, text, now_epoch_s));
+    }
+    None
+}
+
 #[async_trait]
 impl AgentDriver for ClaudeDriver {
     fn model_api_base_url(&self, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
@@ -1312,11 +1343,19 @@ impl AgentDriver for ClaudeDriver {
     }
 
     fn classify_error(&self, raw_output: &str) -> WorkerErrorClass {
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        if let Some(signal) = self.extract_provider_limit(raw_output, now) {
+            return signal.worker_error_class(now);
+        }
         match boss_engine_transient_error::classify_claude_error(raw_output) {
             ErrorClass::Transient => WorkerErrorClass::Transient,
             ErrorClass::Permanent => WorkerErrorClass::Permanent,
             ErrorClass::Indeterminate => WorkerErrorClass::Indeterminate,
         }
+    }
+
+    fn extract_provider_limit(&self, text: &str, now_epoch_s: i64) -> Option<crate::ProviderLimitSignal> {
+        extract_claude_provider_limit(text, now_epoch_s)
     }
 
     /// Probe is typed pane input via tmux `send-keys` — Claude's interactive
@@ -2424,6 +2463,31 @@ mod tests {
         assert_eq!(
             ClaudeDriver.classify_error("authentication_error after request timed out"),
             WorkerErrorClass::Permanent,
+        );
+    }
+
+    /// Template from Claude Code 2.1.333 (`Usage limit reached` / `resets
+    /// <month> <day> at <time> (<zone>)`). Not a live capture.
+    const CLAUDE_USAGE_LIMIT: &str = "Usage limit reached · resets Aug 25 at 7pm (America/Chicago)";
+
+    #[test]
+    fn usage_limit_reached_is_quota_exhausted_with_claude_reset() {
+        use crate::{ProviderLimitKind, WorkerErrorClass};
+        // 2026-08-01T00:00:00Z — same fixed "now" the Claude `/usage` parser uses
+        // so year inference for "Aug 25 at 7pm (America/Chicago)" is deterministic.
+        let now = 1_785_139_200;
+        let signal = ClaudeDriver
+            .extract_provider_limit(CLAUDE_USAGE_LIMIT, now)
+            .expect("usage-limit template is a quota signal");
+        assert_eq!(signal.kind, ProviderLimitKind::QuotaExhausted);
+        assert_eq!(
+            signal.reset_epoch_s,
+            boss_engine_utils::reset_time::parse_claude_reset_epoch("Aug 25 at 7pm (America/Chicago)", now)
+        );
+        assert!(signal.reset_epoch_s.is_some());
+        assert_eq!(
+            ClaudeDriver.classify_error(CLAUDE_USAGE_LIMIT),
+            WorkerErrorClass::QuotaExhausted
         );
     }
 

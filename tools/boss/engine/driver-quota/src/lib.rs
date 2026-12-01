@@ -49,6 +49,7 @@ pub mod parse {
     //! [`DriverQuotaFailureKind::Unparseable`], which the UI renders as an
     //! explicit failure for that driver.
 
+    use boss_engine_utils::reset_time::parse_claude_reset_epoch;
     use boss_protocol::{DriverQuotaFailureKind, DriverQuotaOutcome, DriverQuotaReading, DriverQuotaWindow};
 
     /// Provenance strings shown in the UI next to each figure.
@@ -185,68 +186,6 @@ pub mod parse {
             resets_at_text,
             source: SOURCE_CLAUDE.to_owned(),
         })
-    }
-
-    /// Month abbreviations as `/usage` prints them, in order.
-    const CLAUDE_MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-
-    /// Parse Claude's own reset phrasing — e.g. `"Aug 25 at 7pm (America/Chicago)"`
-    /// or `"Aug 19 at 3:40am (America/Chicago)"` — into an epoch instant.
-    ///
-    /// The clause never states a year, so one is inferred: the stated
-    /// month/day/time is resolved in the stated zone, and if that instant is
-    /// more than a day in the past relative to `now_epoch_s` it is assumed to
-    /// mean next year rather than a year already gone — a reset window does
-    /// not describe the past.
-    fn parse_claude_reset_epoch(clause: &str, now_epoch_s: i64) -> Option<i64> {
-        use boss_engine_utils::local_time::resolve_local_to_utc;
-        use chrono::{Datelike, TimeZone};
-
-        let (date_part, tz_part) = clause.rsplit_once('(')?;
-        let tz: chrono_tz::Tz = tz_part.strip_suffix(')')?.trim().parse().ok()?;
-
-        let (md, time_part) = date_part.trim().split_once(" at ")?;
-        let (month_str, day_str) = md.trim().split_once(' ')?;
-        let month = CLAUDE_MONTHS.iter().position(|m| *m == month_str)? as u32 + 1;
-        let day: u32 = day_str.trim().parse().ok()?;
-
-        let time_part = time_part.trim();
-        let (hm, is_pm) = if let Some(s) = time_part.strip_suffix("am") {
-            (s, false)
-        } else {
-            (time_part.strip_suffix("pm")?, true)
-        };
-        let (hour_str, minute_str) = hm.split_once(':').unwrap_or((hm, "0"));
-        let mut hour: u32 = hour_str.trim().parse().ok()?;
-        let minute: u32 = minute_str.trim().parse().ok()?;
-        if hour == 0 || hour > 12 {
-            return None;
-        }
-        if is_pm && hour != 12 {
-            hour += 12;
-        }
-        if !is_pm && hour == 12 {
-            hour = 0;
-        }
-
-        // The clause never states a year, so one is inferred using the
-        // *local* (in-zone) "now" — `resolve_local_to_utc` below is what
-        // then turns the inferred month/day/time into a UTC instant,
-        // sharing the automation scheduler's DST gap/fold policy instead of
-        // aborting the whole parse on `.single()` returning `None`.
-        let now_local = tz.timestamp_opt(now_epoch_s, 0).single()?;
-        let year = now_local.year();
-        let naive = chrono::NaiveDate::from_ymd_opt(year, month, day)?.and_hms_opt(hour, minute, 0)?;
-        let this_year = resolve_local_to_utc(naive, tz)?;
-        let resolved = if this_year < (now_local - chrono::Duration::days(1)).timestamp() {
-            let naive_next = chrono::NaiveDate::from_ymd_opt(year + 1, month, day)?.and_hms_opt(hour, minute, 0)?;
-            resolve_local_to_utc(naive_next, tz)?
-        } else {
-            this_year
-        };
-        Some(resolved)
     }
 
     // ---------------------------------------------------------------------------

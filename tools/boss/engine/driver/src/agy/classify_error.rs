@@ -1,12 +1,82 @@
 //! Antigravity/Google error vocabulary. Eligibility-service failure was
 //! captured in the permission study's incidental observations. The CLI carries
 //! QUOTA_EXHAUSTED and "You have exhausted your quota on this model."
-//! (agy 1.5.9). Google RPC status spellings are accepted alongside prose.
+//! (agy 1.5.9 / 1.5.20). Google RPC status spellings are accepted alongside prose.
 //! These are error strings, not arbitrary pane history or successful output.
 
 use crate::WorkerErrorClass;
+use crate::provider_limit::{ProviderLimitKind, ProviderLimitSignal, contains_any, has_status_token, signal_from_text};
+use boss_engine_utils::epoch_time::now_epoch_secs;
+
+pub(super) fn extract_agy_provider_limit(text: &str, now_epoch_s: i64) -> Option<ProviderLimitSignal> {
+    let lower = text.to_ascii_lowercase();
+    let has_quota_wording = contains_any(
+        &lower,
+        &[
+            "quota_exhausted",
+            "quota exhausted",
+            "quota_exceeded",
+            "quota exceeded",
+            "quota has been exceeded",
+            "quota has been exhausted",
+            "exhausted your quota",
+        ],
+    );
+    // Google's per-minute / per-second throttle uses quota wording
+    // (`Quota exceeded for quota metric '… per minute'`). That is a
+    // short-window rate limit, not an exhausted daily/account quota.
+    if has_quota_wording
+        && contains_any(
+            &lower,
+            &[
+                "per minute",
+                "perminute",
+                "per_minute",
+                "per second",
+                "retrydelay",
+                "retry in",
+            ],
+        )
+    {
+        return Some(signal_from_text(ProviderLimitKind::RateLimit, text, now_epoch_s));
+    }
+    if contains_any(
+        &lower,
+        &[
+            "quota_exhausted",
+            "quota exhausted",
+            "quota has been exhausted",
+            "exhausted your quota",
+            "subscription limit for this account is used up",
+            "quota reached",
+            "individual quota reached",
+        ],
+    ) || (has_quota_wording && contains_any(&lower, &["per day", "perday", "per_day"]))
+    {
+        return Some(signal_from_text(ProviderLimitKind::QuotaExhausted, text, now_epoch_s));
+    }
+    let has_429 = has_status_token(&lower, "429") || contains_any(&lower, &["http 429", "code 429", "(code 429)"]);
+    let has_resource_exhausted = lower.contains("resource_exhausted") || lower.contains("resourceexhausted");
+    let has_rate_limit = contains_any(&lower, &["rate limit", "rate_limit", "too many requests"]);
+    let has_reset_or_retry = parse_reset_or_retry_present(text, now_epoch_s);
+    // Bare RESOURCE_EXHAUSTED is not a limit signal; it is only one when
+    // combined with 429 / rate-limit wording or a parsed reset/retry duration.
+    if has_429 || has_rate_limit || (has_resource_exhausted && (has_429 || has_rate_limit || has_reset_or_retry)) {
+        return Some(signal_from_text(ProviderLimitKind::RateLimit, text, now_epoch_s));
+    }
+    None
+}
+
+fn parse_reset_or_retry_present(text: &str, now_epoch_s: i64) -> bool {
+    let (reset, retry) = boss_engine_utils::reset_time::parse_reset_fields(text, now_epoch_s);
+    reset.is_some() || retry.is_some()
+}
 
 pub(super) fn classify_agy_error(text: &str) -> WorkerErrorClass {
+    let now = now_epoch_secs();
+    if let Some(signal) = extract_agy_provider_limit(text, now) {
+        return signal.worker_error_class(now);
+    }
     let lower = text.to_ascii_lowercase();
     // Keep status-code boundaries: JSON punctuation and line wraps are OK,
     // but 5000, an identifier, or a path containing 500 must not imply HTTP 500.
@@ -256,5 +326,48 @@ mod tests {
         ] {
             assert_eq!(driver.classify_error(error), WorkerErrorClass::Indeterminate, "{error}");
         }
+    }
+
+    /// Captured from a production agy 1.5.20 run on 2026-11-30: the account
+    /// hit its individual usage quota and the CLI wrote this to
+    /// `control/agy.log`. Not a shipped template.
+    const AGY_QUOTA_INCIDENT_LOG: &str = include_str!("testdata/quota_exhausted_incident.log");
+
+    #[test]
+    fn incident_individual_quota_reached_is_quota_exhausted_with_reset() {
+        use crate::ProviderLimitKind;
+        let driver = AgyDriver::default();
+        let now = 1_764_000_000;
+        let signal = driver
+            .extract_provider_limit(AGY_QUOTA_INCIDENT_LOG, now)
+            .expect("incident log is a quota signal");
+        assert_eq!(signal.kind, ProviderLimitKind::QuotaExhausted);
+        assert_eq!(signal.reset_epoch_s, Some(now + 189_170));
+        assert_eq!(signal.retry_after_secs, Some(189_170));
+        assert!(signal.provider_message.contains("Individual quota reached"));
+        assert_eq!(
+            driver.classify_error(AGY_QUOTA_INCIDENT_LOG),
+            WorkerErrorClass::QuotaExhausted
+        );
+    }
+
+    #[test]
+    fn last_error_lines_reads_agy_log_and_drops_credentials() {
+        use super::super::home::{AGY_HOMES_ROOT_ENV, log_file_for_run};
+        use super::super::test_environment::EnvGuard;
+        let tmp = tempfile::tempdir().unwrap();
+        let _env = EnvGuard::set(&[(AGY_HOMES_ROOT_ENV, tmp.path().to_str().unwrap())]);
+        let run_id = "run-quota-incident";
+        let path = log_file_for_run(run_id).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let body = format!("Authorization: Bearer secret-token\napi_key=sk-ant-secret\n{AGY_QUOTA_INCIDENT_LOG}");
+        std::fs::write(&path, body).unwrap();
+        let lines = AgyDriver::default().last_error_lines(run_id).expect("log tail");
+        assert!(lines.contains("Individual quota reached"));
+        assert!(lines.contains("Resets in 52h32m50s"));
+        let lower = lines.to_ascii_lowercase();
+        assert!(!lower.contains("bearer"));
+        assert!(!lower.contains("sk-ant-"));
+        assert!(!lower.contains("api_key"));
     }
 }
