@@ -1840,6 +1840,9 @@ fn merge_queue_brief_names_failure_source_and_requires_rebased_bazel_evidence() 
         Some(true),
     );
     assert!(legacy.contains("Merge-queue CI verification"));
+    assert!(!legacy.contains("Respond with concise markdown"));
+    assert!(!legacy.contains("## Validation"));
+    assert!(!legacy.contains("## Open Questions"));
     assert!(!prompt.contains("rely on CI to verify the push"));
 }
 

@@ -204,7 +204,7 @@ The worker preamble's "ask the coordinator for taxonomy context; do not query th
 
 Each migration follows the same recipe: add proposals-first read in the consumer → swap the prompt directive (`runner.rs`) to instruct the verb → count fallback hits → delete the parser once fallback is quiet. All flag-gated (`worker_proposals` master flag + per-seam flags), so rollback is a flag flip.
 
-The logical endpoint of seam #8 is worth naming even though it is not v1: the worker's entire terminal report (the structured `## Summary` / `## Validation` / `## Open Questions` block that today is simply dumped into the final response for the engine to keep as prose) could migrate onto a `run_report` proposal kind, making the run's outcome a typed submission rather than markdown. Listed as future work below.
+The logical endpoint of seam #8 is worth naming even though it is not v1: the worker's entire terminal report (the structured `## Summary` / `## Validation` / `## Open Questions` block that today is simply dumped into the final response for the engine to keep as prose) could migrate onto a `run_report` proposal kind, making the run's outcome a typed submission rather than markdown. Listed as future work below. **Since retired (2026-12-02): nothing ever read that block, so worker prompts no longer request it; a `run_report` kind would now introduce the terminal report rather than migrate it.**
 
 ### Run completion: declaration-gated, with a liveness backstop
 
@@ -338,5 +338,5 @@ Entries are PR-sized, one worker, one session. Parallelism notes call out file o
     - Effort: `small`. Dependencies: 15.
 
 20. **`run_report` terminal-report kind** — `future / not a v1 blocker`
-    - Scope: migrate the worker's whole final-response contract (the `## Summary` / `## Validation` / `## Open Questions` block) onto a structured proposal kind, so the run's terminal report is a typed submission to the engine rather than markdown dumped in the final message; completes the seam-#8 direction.
+    - Scope: migrate the worker's whole final-response contract (the `## Summary` / `## Validation` / `## Open Questions` block) onto a structured proposal kind, so the run's terminal report is a typed submission to the engine rather than markdown dumped in the final message; completes the seam-#8 direction. The markdown block itself is no longer requested by worker prompts (retired 2026-12-02, it had no consumer), so this item now adds the report rather than migrating it.
     - Effort: `medium`. Dependencies: 12.

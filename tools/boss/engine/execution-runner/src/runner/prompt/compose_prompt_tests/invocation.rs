@@ -598,11 +598,11 @@ fn implementation_brief_and_validation_exception_are_rendered_once() {
                 .build(),
         );
         assert_eq!(prompt.matches("Description here.").count(), 1);
-        assert!(
-            prompt.contains(
-                "## Open Questions\n\nThe task you were assigned follows.\n\n## Task description\n\n- details:"
-            )
-        );
+        assert!(prompt.contains("\n\nThe task you were assigned follows.\n\n## Task description\n\n- details:"));
+        assert!(!prompt.contains("Respond with concise markdown"));
+        assert!(!prompt.contains("## Validation"));
+        assert!(!prompt.contains("## Open Questions"));
+        assert!(!prompt.contains("Validation section"));
         assert!(!prompt.contains("What this revision should change"));
         assert_eq!(prompt.matches("two or three attempts maximum").count(), 1);
         assert_eq!(prompt.matches("**Hard constraint").count(), 1);

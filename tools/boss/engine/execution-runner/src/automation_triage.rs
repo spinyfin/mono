@@ -239,17 +239,10 @@ is NOT a skip.\n"
     }
     format!(
         "## You MUST report exactly one decision\n\n\
-Report it **both ways**, and make them agree:\n\n\
-1. **Write it to `{decision_artifact_path}`** with the `Write` tool — one JSON \
-object, either `{{\"decision\": \"task\", \"task_id\": \"T42\"}}` or \
-`{{\"decision\": \"skip\", \"reason\": \"<one line>\"}}`. That path is outside \
-the repo, so it never pollutes anything, and it is the channel the engine reads \
-first.\n\
-2. **Also declare the outcome with `{boss} propose automation-outcome`** (below), \
+Declare the outcome with `{boss} propose automation-outcome` (below), \
 as your terminal act. Submission is synchronous and validated immediately: a \
 malformed or provenance-mismatched call fails/rejects right away with a typed \
-reason you can act on, unlike the file the engine only reads after you've moved \
-on.\n\n\
+reason you can act on.\n\n\
 - **If there is work to do** — create exactly **one** task, then declare it:\n\n\
   ```\n  {create_cmd}\n  ```\n\n\
   **Declare every file you expect the task to touch** with one `--target-file <path>` \
@@ -640,10 +633,11 @@ fn claude_md_decision_contract(seam_enabled: bool) -> String {
 /// duplicate that then has to be closed by hand.
 ///
 /// `decision_artifact_path` is the engine-owned file the agent writes its
-/// decision to — the primary channel
-/// ([`StructuredOutputKind::TriageDecision`]). The matching marker/verb line
-/// stays in the prompt as the driver's fallback, so an agent that writes only
-/// one of the two is still understood.
+/// decision to when `automation_outcome_proposals_seam_enabled` is `false`
+/// ([`StructuredOutputKind::TriageDecision`]), paired with the legacy marker
+/// fallback. When `automation_outcome_proposals_seam_enabled` is `true`, the
+/// engine reads `worker_proposals` first, so the prompt asks only for
+/// `boss propose automation-outcome`.
 ///
 /// `automation_outcome_proposals_seam_enabled` mirrors the
 /// `automation_outcome_proposals_seam` feature flag (composed with the
