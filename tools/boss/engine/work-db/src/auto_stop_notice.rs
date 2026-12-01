@@ -82,7 +82,14 @@ const BENIGN_ABANDON_CAUSES: [AbandonCause<'static>; 11] = [
 
 /// The unacknowledged ledger rows that raise a notice, for the items in
 /// `?1` (a JSON array of ids), oldest first within an item.
-fn candidate_sql() -> String {
+///
+/// Driven explicitly from `json_each(?1)` with `CROSS JOIN`s into `tasks` and
+/// `task_status_audit` plus `a.property IN ('autostart', 'execution_abandoned')`
+/// so SQLite probes `task_status_audit_item_property` per requested item
+/// instead of attempting an OR-union across a predicate referencing `t.autostart`
+/// (`MULTI-INDEX OR -> SCAN a / SCAN a`, which scanned the entire ledger twice
+/// on every single-item read and incremental runtime patch).
+static CANDIDATE_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let benign = BENIGN_ABANDON_CAUSES
         .iter()
         .map(|cause| format!("'{}'", cause.code))
@@ -90,13 +97,14 @@ fn candidate_sql() -> String {
         .join(", ");
     format!(
         "SELECT a.work_item_id, a.id, a.property, {derived_reason}, a.detail, a.changed_at
-         FROM task_status_audit a
-         JOIN tasks t ON t.id = a.work_item_id
-         WHERE a.work_item_id IN (SELECT value FROM json_each(?1))
-           AND t.deleted_at IS NULL
+         FROM (SELECT DISTINCT value AS id FROM json_each(?1)) r
+         CROSS JOIN tasks t ON t.id = r.id
+         CROSS JOIN task_status_audit a ON a.work_item_id = t.id
+         WHERE t.deleted_at IS NULL
            AND t.status NOT IN ('done', 'archived')
            AND t.deferred = 0
            AND t.parked_at IS NULL
+           AND a.property IN ('autostart', '{abandoned}')
            AND a.actor = 'engine'
            AND a.id > COALESCE((SELECT k.acked_audit_id FROM task_auto_stop_ack k WHERE k.work_item_id = t.id), 0)
            AND (
@@ -128,6 +136,10 @@ fn candidate_sql() -> String {
         in_flight = IN_FLIGHT_EXECUTION_STATUSES,
         benign = benign,
     )
+});
+
+pub(crate) fn candidate_sql() -> &'static str {
+    &CANDIDATE_SQL
 }
 
 /// The notice of each item in `ids` that has one.
@@ -136,7 +148,7 @@ pub(crate) fn notices_among(conn: &Connection, ids: &[&str]) -> Result<HashMap<S
     if ids.is_empty() {
         return Ok(notices);
     }
-    let mut stmt = conn.prepare_cached(&candidate_sql())?;
+    let mut stmt = conn.prepare_cached(candidate_sql())?;
     let rows = stmt.query_map([super::query_ensure::id_array(ids)], |row| {
         Ok((
             row.get::<_, String>(0)?,
@@ -171,11 +183,31 @@ pub(crate) fn notices_among(conn: &Connection, ids: &[&str]) -> Result<HashMap<S
     Ok(notices)
 }
 
+/// Whether `task` is eligible to carry an [`AutoStopNotice`] under the same
+/// live/unheld item filter enforced in [`candidate_sql`].
+fn is_notice_eligible(task: &Task) -> bool {
+    task.deleted_at.is_none()
+        && !matches!(task.status, TaskStatus::Done | TaskStatus::Archived)
+        && !task.deferred
+        && task.parked_at.is_none()
+}
+
 /// Attach each card's notice. Shared by the whole-board read, the incremental
 /// card re-read and the single-item projection so all three ship the same
 /// notice. A failure is logged and leaves the cards without one.
 pub(super) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task], caller: &str) {
-    let ids: Vec<&str> = tasks.iter().chain(chores.iter()).map(|task| task.id.as_str()).collect();
+    let ids: Vec<&str> = tasks
+        .iter()
+        .chain(chores.iter())
+        .filter(|task| is_notice_eligible(task))
+        .map(|task| task.id.as_str())
+        .collect();
+    if ids.is_empty() {
+        for task in tasks.iter_mut().chain(chores.iter_mut()) {
+            task.auto_stop_notice = None;
+        }
+        return;
+    }
     match notices_among(conn, &ids) {
         Ok(mut notices) => {
             for task in tasks.iter_mut().chain(chores.iter_mut()) {

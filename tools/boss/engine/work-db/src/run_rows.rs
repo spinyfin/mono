@@ -217,12 +217,12 @@ impl WorkDb {
         let Some(run_id) = resolve_run_id_for_execution_hooks(&conn, execution_id)? else {
             return Ok(SetRunTranscriptPathOutcome::RowMissing);
         };
-        let updated = conn.execute(
+        let mut stmt = conn.prepare_cached(
             "UPDATE work_runs
              SET transcript_path = ?2
              WHERE id = ?1 AND transcript_path IS NULL",
-            params![run_id, transcript_path],
         )?;
+        let updated = stmt.execute(params![run_id, transcript_path])?;
         if updated > 0 {
             Ok(SetRunTranscriptPathOutcome::Updated)
         } else {
@@ -242,10 +242,8 @@ impl WorkDb {
         let Some(run_id) = resolve_run_id_for_execution_hooks(&conn, execution_id)? else {
             return Ok(SetRunTranscriptPathOutcome::RowMissing);
         };
-        let updated = conn.execute(
-            "UPDATE work_runs SET transcript_path = ?2 WHERE id = ?1",
-            params![run_id, transcript_path],
-        )?;
+        let mut stmt = conn.prepare_cached("UPDATE work_runs SET transcript_path = ?2 WHERE id = ?1")?;
+        let updated = stmt.execute(params![run_id, transcript_path])?;
         if updated > 0 {
             Ok(SetRunTranscriptPathOutcome::Updated)
         } else {
@@ -359,12 +357,18 @@ impl WorkDb {
         let conn = self.connect()?;
         // Attempts retain usage even if they fail, are cancelled, or have no
         // work-run row yet. The execution binding keeps retries independent.
-        let attempt_updated = conn.execute(
-            "UPDATE pr_review_guide_attempts
-             SET provider_usage_json = CASE WHEN ?3 THEN ?2 ELSE COALESCE(?2, provider_usage_json) END
-             WHERE execution_id = ?1",
-            params![execution_id, snapshot.provider_usage_json, snapshot.full_replacement],
-        )?;
+        let attempt_updated = {
+            let mut stmt = conn.prepare_cached(
+                "UPDATE pr_review_guide_attempts
+                 SET provider_usage_json = CASE WHEN ?3 THEN ?2 ELSE COALESCE(?2, provider_usage_json) END
+                 WHERE execution_id = ?1",
+            )?;
+            stmt.execute(params![
+                execution_id,
+                snapshot.provider_usage_json,
+                snapshot.full_replacement
+            ])?
+        };
         // Same target selection as `set_run_transcript_path_if_unset`: cost
         // and path ride the same hook seam, so they must land on the same
         // run row (the agent-session run, not a pre-start failure sibling).
@@ -384,7 +388,7 @@ impl WorkDb {
             || snapshot.peak_context_tokens.is_some()
             || snapshot.compactions.is_some();
         let assign_tool_calls = snapshot.full_replacement || snapshot.tool_calls_json.is_some();
-        let updated = conn.execute(
+        let mut stmt = conn.prepare_cached(
             "UPDATE work_runs
              SET usage_unavailable = CASE
                      WHEN ?12 = 1 AND ?4 IS NULL THEN COALESCE(?13, 'No provider token usage observed')
@@ -430,31 +434,31 @@ impl WorkDb {
                  compactions = CASE WHEN ?20 = 1 THEN ?19 ELSE compactions END,
                  tool_calls_json = CASE WHEN ?22 = 1 THEN ?21 ELSE tool_calls_json END
              WHERE id = ?1",
-            params![
-                run_id,
-                snapshot.model,
-                snapshot.output_tokens,
-                snapshot.input_tokens,
-                snapshot.cache_creation_tokens,
-                snapshot.cache_read_tokens,
-                snapshot.cache_creation_5m_tokens,
-                snapshot.cache_creation_1h_tokens,
-                snapshot.cache_creation_ttl_split_known,
-                snapshot.rounds,
-                snapshot.agent_active_ms,
-                snapshot.full_replacement,
-                snapshot.usage_unavailable,
-                snapshot.model_mixed,
-                execution_id,
-                snapshot.first_call_context_tokens,
-                snapshot.first_call_cache_write_tokens,
-                snapshot.peak_context_tokens,
-                snapshot.compactions,
-                assign_context_shape,
-                snapshot.tool_calls_json,
-                assign_tool_calls,
-            ],
         )?;
+        let updated = stmt.execute(params![
+            run_id,
+            snapshot.model,
+            snapshot.output_tokens,
+            snapshot.input_tokens,
+            snapshot.cache_creation_tokens,
+            snapshot.cache_read_tokens,
+            snapshot.cache_creation_5m_tokens,
+            snapshot.cache_creation_1h_tokens,
+            snapshot.cache_creation_ttl_split_known,
+            snapshot.rounds,
+            snapshot.agent_active_ms,
+            snapshot.full_replacement,
+            snapshot.usage_unavailable,
+            snapshot.model_mixed,
+            execution_id,
+            snapshot.first_call_context_tokens,
+            snapshot.first_call_cache_write_tokens,
+            snapshot.peak_context_tokens,
+            snapshot.compactions,
+            assign_context_shape,
+            snapshot.tool_calls_json,
+            assign_tool_calls,
+        ])?;
         Ok(updated > 0 || attempt_updated > 0)
     }
 
@@ -484,14 +488,8 @@ impl WorkDb {
         let Some(run_id) = resolve_run_id_for_execution_hooks(&conn, execution_id)? else {
             return Ok(None);
         };
-        let path: Option<String> = conn
-            .query_row(
-                "SELECT transcript_path FROM work_runs WHERE id = ?1",
-                params![run_id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .flatten();
+        let mut stmt = conn.prepare_cached("SELECT transcript_path FROM work_runs WHERE id = ?1")?;
+        let path: Option<String> = stmt.query_row(params![run_id], |row| row.get(0)).optional()?.flatten();
         Ok(path)
     }
 
@@ -741,15 +739,7 @@ impl WorkDb {
     /// transcript it produced stay paired.
     pub fn latest_run_agent_id_for_execution(&self, execution_id: &str) -> Result<Option<String>> {
         let conn = self.connect()?;
-        let Some(run_id) = resolve_run_id_for_execution_hooks(&conn, execution_id)? else {
-            return Ok(None);
-        };
-        let agent_id: Option<String> = conn
-            .query_row("SELECT agent_id FROM work_runs WHERE id = ?1", params![run_id], |row| {
-                row.get(0)
-            })
-            .optional()?;
-        Ok(agent_id)
+        latest_run_agent_id_for_execution_in(&conn, execution_id)
     }
 
     /// Newest local `work_runs` row whose `agent_id` is `agent_id`, or
@@ -762,16 +752,15 @@ impl WorkDb {
     /// local row is the current occupant.
     pub fn latest_local_execution_id_for_agent_id(&self, agent_id: &str) -> Result<Option<String>> {
         let conn = self.connect()?;
-        conn.query_row(
+        let mut stmt = conn.prepare_cached(
             "SELECT execution_id FROM work_runs
              WHERE host_id = 'local' AND agent_id = ?1
              ORDER BY created_at DESC, id DESC
              LIMIT 1",
-            params![agent_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(Into::into)
+        )?;
+        stmt.query_row(params![agent_id], |row| row.get(0))
+            .optional()
+            .map_err(Into::into)
     }
 
     /// `agent_id` of the newest local `work_runs` row for `execution_id`,
@@ -1976,18 +1965,37 @@ pub(crate) const HOOK_RUN_ORDER_BY: &str = "CASE WHEN finished_at IS NULL THEN 0
 
 /// Picks the first of an execution's runs by [`HOOK_RUN_ORDER_BY`].
 pub(crate) fn resolve_run_id_for_execution_hooks(conn: &Connection, execution_id: &str) -> Result<Option<String>> {
-    conn.query_row(
-        &format!(
+    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
             "SELECT id FROM work_runs
              WHERE execution_id = ?1
              ORDER BY {HOOK_RUN_ORDER_BY}
              LIMIT 1"
-        ),
-        params![execution_id],
-        |row| row.get(0),
-    )
-    .optional()
-    .map_err(Into::into)
+        )
+    });
+    let mut stmt = conn.prepare_cached(&SQL)?;
+    stmt.query_row(params![execution_id], |row| row.get(0))
+        .optional()
+        .map_err(Into::into)
+}
+
+/// Connection-level companion to [`WorkDb::latest_run_agent_id_for_execution`]
+/// that resolves `agent_id` in one cached statement.
+pub(crate) fn latest_run_agent_id_for_execution_in(conn: &Connection, execution_id: &str) -> Result<Option<String>> {
+    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "SELECT agent_id FROM work_runs
+             WHERE execution_id = ?1
+             ORDER BY {HOOK_RUN_ORDER_BY}
+             LIMIT 1"
+        )
+    });
+    let mut stmt = conn.prepare_cached(&SQL)?;
+    let agent_id: Option<String> = stmt
+        .query_row(params![execution_id], |row| row.get::<_, Option<String>>(0))
+        .optional()?
+        .flatten();
+    Ok(agent_id)
 }
 
 /// Connection-level PID lookup shared by recovery and the stuck report.
@@ -2034,7 +2042,10 @@ impl boss_engine_driver::ProgressIdentityStore for WorkDb {
 
     fn progress_run_is_non_terminal(&self, run_id: &str) -> Result<bool, String> {
         let conn = self.connect().map_err(|err| format!("{err:#}"))?;
-        conn.query_row("SELECT status FROM work_executions WHERE id = ?1", [run_id], |row| {
+        let mut stmt = conn
+            .prepare_cached("SELECT status FROM work_executions WHERE id = ?1")
+            .map_err(|err| format!("{err:#}"))?;
+        stmt.query_row([run_id], |row| {
             let raw: String = row.get(0)?;
             parse_text_column::<ExecutionStatus>(0, &raw)
         })

@@ -8,6 +8,7 @@ use boss_protocol::{DoingSection, ExecutionKind, FrontendEvent, LiveWorkerState,
 
 use super::ServerState;
 use super::queued_dispatch::{DispatchGate, classify_queued_dispatch};
+use super::republish_coalescer::ReopenOnDrop;
 use boss_work_db::WorkDb;
 
 impl ServerState {
@@ -59,14 +60,43 @@ impl ServerState {
         self.work_db
             .connect()
             .and_then(|conn| {
-                conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM work_executions WHERE status = 'claimed')",
-                    [],
-                    |row| row.get::<_, bool>(0),
-                )
-                .map_err(Into::into)
+                let mut stmt =
+                    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM work_executions WHERE status = 'claimed')")?;
+                stmt.query_row([], |row| row.get::<_, bool>(0)).map_err(Into::into)
             })
             .unwrap_or(true)
+    }
+
+    /// Coalesce fire-and-forget invalidation bursts onto a single in-flight
+    /// queued-dispatch refresh plus at most one trailing pass when another
+    /// invalidation arrives mid-refresh. Prevents dozens of spawned async tasks
+    /// from piling up on `queued_dispatch_refresh` on Tokio worker threads.
+    pub(super) fn schedule_queued_dispatch_republish(self: &Arc<Self>) {
+        // Resolve the runtime before committing to RUNNING so a missing
+        // runtime cannot strand the state.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if !self.queued_dispatch_coalesce_state.request() {
+            return;
+        }
+
+        // Armed before the spawn so a task dropped before its first poll
+        // (runtime shutdown with the task still queued) still reopens it.
+        let weak = Arc::downgrade(self);
+        let mut reopen = ReopenOnDrop::armed(weak.clone(), |s: &ServerState| &s.queued_dispatch_coalesce_state);
+        handle.spawn(async move {
+            loop {
+                let Some(state) = weak.upgrade() else {
+                    return;
+                };
+                state.republish_queued_dispatch_if_changed().await;
+                if !state.queued_dispatch_coalesce_state.finish_pass() {
+                    reopen.disarm();
+                    return;
+                }
+            }
+        });
     }
 
     /// Refresh the stored order and re-push the board snapshot when it moved.
@@ -100,7 +130,7 @@ impl ServerState {
                 state
                     .queued_dispatch_retry_pending
                     .store(false, std::sync::atomic::Ordering::SeqCst);
-                state.republish_queued_dispatch_if_changed().await;
+                state.schedule_queued_dispatch_republish();
             }
         });
     }
@@ -130,7 +160,7 @@ impl ServerState {
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
             if let Some(state) = weak.upgrade() {
-                state.republish_queued_dispatch_if_changed().await;
+                state.schedule_queued_dispatch_republish();
             }
         });
     }

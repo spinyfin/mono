@@ -8,13 +8,15 @@ struct AgentSurfaceCollection<Content: View>: View {
     // Value inputs expose page and geometry changes to SwiftUI diffing.
     let layout: PaneLayoutModel
     let area: CGSize
-    @ViewBuilder let content: (String) -> Content
+    /// Receives the run id and whether its cell is on the selected page, so
+    /// the surface can stop rendering while it is mounted but not shown.
+    @ViewBuilder let content: (String, Bool) -> Content
 
     var body: some View {
         ZStack(alignment: .topLeading) {
             ForEach(runIds, id: \.self) { runId in
                 let location = placement(for: runId)
-                content(runId)
+                content(runId, location.visible)
                     .frame(width: location.frame.width, height: location.frame.height)
                     .position(x: location.frame.midX, y: location.frame.midY)
                     .opacity(location.visible ? 1 : 0)

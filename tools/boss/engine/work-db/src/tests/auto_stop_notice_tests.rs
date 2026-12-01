@@ -550,3 +550,64 @@ fn a_pre_enrichment_autostart_off_derives_its_reason_from_basis() {
         "a pre-enrichment run-start consumption is excluded by the derived code, with no later run"
     );
 }
+
+#[test]
+fn candidate_query_uses_item_property_index_instead_of_scanning_audit_table() {
+    let db = WorkDb::open(temp_db_path("auto-stop-index-plan")).unwrap();
+    let product = create_test_product_named(&db, "Auto stop index plan");
+    let target = create_test_chore_manual(&db, &product.id, "Target");
+    let other = create_test_chore_manual(&db, &product.id, "Noise");
+
+    {
+        let mut conn = db.connect().unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        for idx in 0..4_000 {
+            tx.execute(
+                "INSERT INTO task_status_audit (
+                    work_item_id, property, old_value, new_value, actor, basis, changed_at, reason_code
+                 ) VALUES (?1, 'status', 'todo', 'active', 'engine', 'bench', ?2, 'bench')",
+                rusqlite::params![&other.id, idx.to_string()],
+            )
+            .unwrap();
+        }
+        tx.execute("ANALYZE", []).unwrap();
+        tx.commit().unwrap();
+    }
+
+    let conn = db.connect().unwrap();
+    let explain = format!("EXPLAIN QUERY PLAN {}", crate::auto_stop_notice::candidate_sql());
+    let mut stmt = conn.prepare(&explain).unwrap();
+    let plan: Vec<String> = stmt
+        .query_map([serde_json::to_string(&[&target.id]).unwrap()], |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let joined_plan = plan.join("\n");
+    assert!(
+        joined_plan.contains("task_status_audit_item_property"),
+        "expected candidate_sql to probe task_status_audit_item_property, got:\n{joined_plan}",
+    );
+    assert!(
+        !joined_plan.contains("SCAN a") && !joined_plan.contains("SCAN task_status_audit"),
+        "candidate_sql must never full-scan task_status_audit, got:\n{joined_plan}",
+    );
+    drop(stmt);
+
+    // The plan text is the planner's intent; the step counter is what it did.
+    let mut stmt = conn.prepare(crate::auto_stop_notice::candidate_sql()).unwrap();
+    let rows: Vec<()> = stmt
+        .query_map([serde_json::to_string(&[&target.id]).unwrap()], |_| Ok(()))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(rows.is_empty(), "the target has no stop on its ledger");
+    let fullscan_steps = stmt.get_status(rusqlite::StatementStatus::FullscanStep);
+    assert!(
+        fullscan_steps < 100,
+        "a single-item lookup must not walk the 4,000 unrelated ledger rows, took {fullscan_steps} full-scan steps",
+    );
+}

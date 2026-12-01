@@ -178,10 +178,42 @@ pub(super) struct Observation {
     reads: read_volume::Tracker,
 }
 
+#[derive(Default)]
+pub(super) struct ActiveObservations(Vec<(usize, Rc<Observation>)>);
+
+impl ActiveObservations {
+    pub(super) fn get(&self, id: &usize) -> Option<&Rc<Observation>> {
+        self.0.iter().find_map(|(k, v)| (k == id).then_some(v))
+    }
+
+    pub(super) fn insert(&mut self, id: usize, observation: Rc<Observation>) {
+        if let Some(entry) = self.0.iter_mut().find(|(k, _)| *k == id) {
+            entry.1 = observation;
+        } else {
+            self.0.push((id, observation));
+        }
+    }
+
+    pub(super) fn remove(&mut self, id: &usize) {
+        if let Some(idx) = self.0.iter().position(|(k, _)| k == id) {
+            self.0.swap_remove(idx);
+        }
+    }
+}
+
+impl std::ops::Index<&usize> for ActiveObservations {
+    type Output = Rc<Observation>;
+
+    fn index(&self, id: &usize) -> &Self::Output {
+        self.get(id).expect("active observation for connection")
+    }
+}
+
 thread_local! {
     // A connection guard cannot migrate between threads. Avoid a global lock
-    // for every returned row; only writer transitions and BUSY touch the registry.
-    static ACTIVE: RefCell<HashMap<usize, Rc<Observation>>> = RefCell::default();
+    // and RandomState SipHash for every returned row and statement trace: at
+    // most 1-2 connections are active on a thread at once.
+    static ACTIVE: RefCell<ActiveObservations> = RefCell::default();
 }
 
 #[derive(Clone, Debug)]

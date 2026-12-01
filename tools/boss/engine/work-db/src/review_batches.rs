@@ -340,15 +340,14 @@ pub(crate) fn member_for_execution_in(
     conn: &rusqlite::Connection,
     execution_id: &str,
 ) -> Result<Option<ReviewBatchMember>> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT id, batch_id, attempt, created_at, provider_effort,
                 requested_driver, resolved_model, role, status, updated_at,
                 execution_id, report_proposal_id, terminal_at
          FROM pr_review_batch_members
          WHERE execution_id = ?1",
-        params![execution_id],
-        map_review_batch_member,
-    )
+    )?
+    .query_row(params![execution_id], map_review_batch_member)
     .optional()
     .map_err(Into::into)
 }

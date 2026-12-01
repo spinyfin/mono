@@ -14,7 +14,7 @@ struct ReviewTerminalContent: Codable, Hashable, Identifiable {
     let leaseID: String?
     /// Human-readable task name, e.g. "Fix the fencer scraper".
     var taskName: String?
-    /// Per-product short id, e.g. 808. Displayed as "T808".
+    /// Per-product numeric short id shown in the terminal title.
     var taskShortID: Int?
 
     var id: String { workItemID }
