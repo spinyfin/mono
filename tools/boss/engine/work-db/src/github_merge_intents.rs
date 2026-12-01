@@ -90,6 +90,15 @@ pub(crate) fn record_github_merge_intent_in_tx(
         crate::merge_conflict_merging::link_confirmed_request_to_intent(tx, request_id, &active.id)?;
     }
 
+    // A locally held request now has a GitHub-owned submission. Clear its
+    // continuation marker in the same transaction as the submission record.
+    tx.execute(
+        "UPDATE merge_intents SET reason = NULL, detail = NULL
+         WHERE work_item_id = ?1 AND pr_url = ?2 AND approved_head_sha = ?3
+           AND status = 'active' AND reason = 'waiting_for_checks'",
+        params![input.work_item_id, input.pr_url, input.head_sha],
+    )?;
+
     let changed = tx.execute(
         "UPDATE tasks
          SET merge_queue_state = 'queued', merge_queue_detail = ?2

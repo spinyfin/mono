@@ -4,7 +4,7 @@ When someone asks Boss to merge a work item, the engine starts a merge attempt: 
 
 The request itself is recorded separately, as a **merge intent** on the work item, and a failed attempt does not clear it. It records which PR head the person approved, it stands while the fix is made, and it ends on a specific event with a reason the card shows.
 
-**What this does today, and what it does not.** The intent is recorded, kept through failed attempts, ended on the events below, and shown in the app and CLI. When the item is mergeable again the engine ends the intent and leaves the card in Review with a sentence saying what changed since the approved head. It does **not** merge again on its own: there is no code path from a standing intent to a merge request. See [Not yet automatic](#not-yet-automatic).
+**What this does today, and what it does not.** The intent is recorded, kept through failed attempts, ended on the events below, and shown in the app and CLI. When the item is mergeable again the engine ends the intent and leaves the card in Review with a sentence saying what changed since the approved head. A request held locally because GitHub cannot queue pending checks merges the same approved head when those checks pass. A request whose earlier submission ended still requires another review before merging changed code. See [Not yet automatic](#not-yet-automatic).
 
 ## How it relates to the other merge records
 
@@ -21,11 +21,12 @@ The last three each track one submission to a merge mechanism. `merge_intents` i
 
 Every accepted Merge When Ready records one, replacing any intent already standing for the item (asking again is a fresh approval of the PR as it is now):
 
+- **GitHub cannot queue pending checks.** The engine records the approved head and a `waiting_for_checks` reason atomically. The existing merge poller includes active requests on every pass, including after restart. The card says "Will merge when checks pass". The poller submits the pinned head when required checks pass and there are no conflicts; failed checks, conflicts, requested review changes, a changed head or a merge refusal leave a visible paused explanation. A successful submission clears the waiting reason atomically with its GitHub submission record.
 - **GitHub-native merge accepted.** The approved head is the one `gh pr merge --match-head-commit` was pinned to.
 - **GitHub refused the request because of a deferred conflict.** The request still stands and releases the conflict. The approved head is the one the merge poller last stored for the PR.
 - **Trunk submission accepted.** The approved head is the one the merge poller last stored for the PR.
 
-A request GitHub or Trunk refused for any other reason records nothing: the person saw the error. If the approved head cannot be read, the intent is recorded without one, and the item is later treated as changed (see below).
+A request refused for a reason other than pending checks or a deferred conflict records nothing: the person saw the error. If the approved head cannot be read, the intent is recorded without one, and the item is later treated as changed (see below).
 
 ## What ends an intent
 
@@ -92,7 +93,7 @@ Dequeue replay protection and CI-fix ownership assume the engine host's UTC cloc
 
 These are limits of the current behaviour, stated so that nobody reads more into a standing intent than it does.
 
-- **No new automatic re-merge decision.** When no existing submission or automatic path below owns the merge, a completed CI-fix or conflict revision returns to Review with an explanation. A merge-queue-rebounce worker can already re-enqueue the fixed head itself, so returning to Review is not universal. The decision in `core/src/merge_intent.rs` has no outcome that merges. A change that adds one must keep "no decision" a reason to return to Review: a judgement that is missing, fails or is unsure is not approval. `automatic_merges` is always 0 until then.
+- **No new automatic re-merge decision.** When no existing submission or automatic path below owns the merge, a completed CI-fix or conflict revision returns to Review with an explanation. A merge-queue-rebounce worker can already re-enqueue the fixed head itself, so returning to Review is not universal. The decision in `core/src/merge_intent.rs` has no outcome that merges; locally held same-head requests are continued separately by the existing poller before that settlement decision. A change that adds one must keep "no decision" a reason to return to Review: a judgement that is missing, fails or is unsure is not approval. `automatic_merges` is always 0 until then.
 - **Four existing automatic paths do not consult the intent.** A Trunk-queue product resubmits the PR after an eviction fix. A PR whose GitHub auto-merge stayed armed through a red PR-branch CI run merges when the fix turns it green. A merge that hit a conflict the engine could rebase mechanically is re-requested once the rebase lands (`resolving_conflicts`). A merge-queue-rebounce CI-fix worker re-enqueues its verified fixed head using pinned GitHub auto-merge or `enqueuePullRequest` (`execution-runner/src/runner/prompt.rs`, `compose_queue_ci_fragment`); `queue_ci_evidence` verifies the receipt. All four predate merge intents, merge without any judgement of what the fix changed, and carry on even if the intent has since ended (a reviewer requesting changes mid-rebase does not stop the re-request). While one is live an intent that still stands simply stays `active`. Gating existing automatic paths under the standing intent and its verdict must include this worker requeue, including refusing a missing or ambiguous verdict.
 - **No dedicated withdraw control.** A person withdraws a request by moving the card out of review or removing the PR from GitHub's merge queue.
 - **A push from outside the engine is caught only at the comparison.** The intent does not end the moment someone pushes to the PR. It ends as `needs_review` when the item is next mergeable, with `changed_outside_remediation` if no automatic fix ran in between. A push that lands alongside an automatic fix is reported as that fix's change.

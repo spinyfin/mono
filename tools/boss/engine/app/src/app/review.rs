@@ -8,6 +8,8 @@
 use super::review_ci_rebase::surface_ci_rebase_card_detail;
 use super::*;
 
+mod waiting;
+
 pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         server_state,
@@ -481,6 +483,22 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
             }
             tracing::info!(request_id = %request_id, elapsed_ms = publication_started.elapsed().as_secs_f64() * 1000.0, "merge request board publication completed");
         }
+        Err(err) if err.is::<merge_when_ready::WaitingForChecks>() => {
+            let waiting = err
+                .downcast_ref::<merge_when_ready::WaitingForChecks>()
+                .expect("typed waiting result");
+            let _ = work_db.forget_confirmed_merge_revisions(&confirmation);
+            waiting::accept(
+                &work_db,
+                publisher.as_ref(),
+                &event_bus,
+                (&product_id, &work_item_id, &pr_url),
+                (&sink, &request_id),
+                &waiting.head_sha,
+                reply_already_sent,
+            )
+            .await;
+        }
         Err(err) => {
             let message = format!("{err:#}");
             tracing::warn!(
@@ -542,7 +560,7 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
             let error_message = if after_rebase.is_some() {
                 rebase_arm_error(after_rebase.as_ref(), &format!("arming merge failed: {message}"))
             } else {
-                format!("merge_when_ready failed: {message}")
+                message
             };
             if reply_already_sent {
                 if !conflict_released {
@@ -1371,6 +1389,8 @@ pub(super) async fn handle_release_review_terminal(ctx: Dispatch, req: FrontendR
 
 #[cfg(test)]
 mod trunk_queue_tests {
+    mod auto_merge_disabled;
+
     use std::time::Duration;
 
     use boss_trunk_client::{CallConfig, StaticTokenProvider, TrunkClient};
@@ -2365,7 +2385,7 @@ mod trunk_queue_tests {
     #[tokio::test]
     async fn refused_merge_request_releases_a_deferred_conflict() {
         let server = MockServer::start().await;
-        let refusal = "gh pr merge failed: Pull request is not mergeable: the merge commit cannot be cleanly created";
+        let refusal = "Resolve the PR conflicts before merging again.";
         let direct_executor = Arc::new(FakeDirectMergeExecutor::refusing(refusal));
         let (state, _temp) =
             test_server_state_with_direct_executor(trunk_client_for(server.uri()), Some(direct_executor.clone()));
@@ -2470,7 +2490,7 @@ mod trunk_queue_tests {
         );
 
         let message = merge_error(plain).await;
-        assert_eq!(message, format!("merge_when_ready failed: {refusal}"));
+        assert_eq!(message, refusal);
     }
 
     /// The other way a person asks for a deferred conflict: retrying its

@@ -1,0 +1,90 @@
+use super::*;
+
+#[derive(Default)]
+struct AutoMergeDisabledExecutor {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl merge_when_ready::DirectMergeExecutor for AutoMergeDisabledExecutor {
+    async fn disarm(&self, _pr_url: &str) -> anyhow::Result<()> {
+        panic!("a refused merge request must not need disarming")
+    }
+
+    async fn execute(&self, _pr_url: &str) -> anyhow::Result<merge_when_ready::DirectMergeSuccess> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(merge_when_ready::WaitingForChecks {
+            head_sha: "head-1".to_owned(),
+        }
+        .into())
+    }
+}
+
+#[tokio::test]
+async fn disabled_auto_merge_accepts_a_durable_waiting_request() {
+    for deferred_conflict in [false, true] {
+        let server = MockServer::start().await;
+        let executor = Arc::new(AutoMergeDisabledExecutor::default());
+        let (state, _temp) =
+            test_server_state_with_direct_executor(trunk_client_for(server.uri()), Some(executor.clone()));
+        let product = create_test_product_with_repo(&state.work_db, "widget", Some("git@github.com:acme/widget.git"));
+        let chore = create_test_chore_manual(&state.work_db, product.id.clone(), "merge-widget");
+        let pr_url = "https://github.com/acme/widget/pull/42";
+        state
+            .work_db
+            .update_work_item(
+                &chore.id,
+                WorkItemPatch {
+                    status: Some("in_review".into()),
+                    pr_url: Some(pr_url.into()),
+                    ..WorkItemPatch::default()
+                },
+            )
+            .unwrap();
+        if deferred_conflict {
+            state
+                .work_db
+                .record_conflict_deferral(
+                    boss_work_db::ConflictResolutionInsertInput::builder()
+                        .product_id(product.id.clone())
+                        .work_item_id(chore.id.clone())
+                        .pr_url(pr_url)
+                        .pr_number(42)
+                        .head_branch("feature")
+                        .base_branch("main")
+                        .base_sha_at_trigger("base-1")
+                        .head_sha_before("head-1")
+                        .build(),
+                )
+                .unwrap();
+        }
+        let sink = make_session_sink();
+        handle_merge_when_ready(
+            dispatch_ctx(&state, &sink),
+            FrontendRequest::MergeWhenReady {
+                confirmed_revisions: vec![],
+                work_item_id: chore.id.clone(),
+            },
+        )
+        .await;
+        let reply = tokio::time::timeout(Duration::from_secs(2), sink.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(reply.payload, FrontendEvent::MergeWhenReadyAccepted { .. }));
+        assert_eq!(executor.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let WorkItem::Chore(task) = state.work_db.get_work_item(&chore.id).unwrap() else {
+            panic!("expected a chore");
+        };
+        assert_eq!(task.status, TaskStatus::InReview);
+        let intent = task.merge_intent.expect("accepted request is durable");
+        assert!(intent.is_active());
+        assert_eq!(intent.approved_head_sha.as_deref(), Some("head-1"));
+        assert_eq!(intent.reason.as_deref(), Some("waiting_for_checks"));
+        assert_eq!(intent.detail.as_deref(), Some("Will merge when checks pass"));
+        assert_eq!(
+            state.work_db.open_conflict_deferral(&chore.id).unwrap().is_some(),
+            deferred_conflict
+        );
+    }
+}

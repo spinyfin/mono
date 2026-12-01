@@ -1,21 +1,25 @@
 //! Engine-side "Merge When Ready" action.
 //!
-//! Implements the `MergeWhenReady` RPC: given a PR URL, fires
-//! `gh pr merge --auto --squash` which handles all three cases:
-//! - repo has a merge queue → enqueues the PR
-//! - no merge queue, all required checks pass → merges directly
-//! - no merge queue, checks still pending → enables auto-merge
-//!
-//! The command is pinned to the PR head observed immediately before it runs.
-//! GitHub materializes merge-queue and auto-merge fields asynchronously, so
-//! the caller records the successful request instead of treating an empty
-//! immediate post-command probe as evidence that the request disappeared.
+//! Uses GitHub's live state to choose a pinned squash merge or auto-merge,
+//! falling back when readiness changes during the request. If GitHub cannot
+//! queue pending checks, the caller records a durable local merge request
+//! for the existing merge poller to continue.
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 
 use boss_engine_gh_invocation::gh_output;
 use boss_gh_telemetry::{callers, scope as gh_scope};
+
+#[path = "merge_when_ready_error.rs"]
+mod command_error;
+
+pub use command_error::WaitingForChecks;
+use command_error::{MergeFailure, MergeMode};
+
+#[path = "merge_waiting.rs"]
+mod waiting;
+pub use waiting::resume_waiting_merge;
 
 /// Outcome of a successful merge-when-ready call, whichever mechanism
 /// produced it.
@@ -68,15 +72,15 @@ pub struct DirectMergeSuccess {
 ///
 /// Shells out to `gh pr merge --auto --squash <pr_url>`, binding the request
 /// to the current head SHA. Returns that SHA on success or an `Err` carrying
-/// the `gh` error message when the merge was rejected (conflicts, auth
-/// failure, PR not open, etc.).
+/// a plain-language error when rejected, or [`WaitingForChecks`] when the
+/// caller must durably hold the approved head for the merge poller.
 pub async fn gh_merge_when_ready(pr_url: &str) -> Result<DirectMergeSuccess> {
     gh_merge_when_ready_matching_head(pr_url, None).await
 }
 
 /// Perform "Merge When Ready" for `pr_url`, optionally pinning
-/// `--match-head-commit` to an already-verified `expected_head_sha` without
-/// re-probing GitHub.
+/// `--match-head-commit` to an already-verified `expected_head_sha`. The fresh
+/// readiness probe never replaces that caller-supplied head.
 ///
 /// When `expected_head_sha` is `Some` (non-empty), `gh pr merge` fails before
 /// GitHub accepts anything if GitHub's view of the PR head does not match
@@ -86,46 +90,33 @@ pub async fn gh_merge_when_ready_matching_head(
     pr_url: &str,
     expected_head_sha: Option<&str>,
 ) -> Result<DirectMergeSuccess> {
-    let head_sha = match expected_head_sha.filter(|s| !s.is_empty()) {
-        Some(sha) => sha.to_owned(),
-        None => {
-            let started = std::time::Instant::now();
-            let head_sha = probe_head_sha(pr_url).await?;
-            tracing::info!(
-                pr_url,
-                elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
-                "merge request head probe completed"
-            );
-            head_sha
+    let probe = probe_merge_state(pr_url).await?;
+    let head_sha = expected_head_sha
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&probe.head_ref_oid)
+        .to_owned();
+    if probe.merge_state_status != "CLEAN" {
+        // Do not arm auto-merge over known failed required checks.
+        if let Ok(checks) = required_check_buckets(pr_url).await {
+            reject_failed_checks(&checks)?;
         }
-    };
-    let command_started = std::time::Instant::now();
-    let output = gh_scope(
-        callers::MERGE_WHEN_READY,
-        gh_output(&[
-            "pr",
-            "merge",
-            "--auto",
-            "--squash",
-            "--match-head-commit",
-            &head_sha,
-            pr_url,
-        ]),
-    )
-    .await
-    .map_err(|e| anyhow!("failed to spawn `gh pr merge`: {e}"))?;
-    tracing::info!(
-        pr_url,
-        elapsed_ms = command_started.elapsed().as_secs_f64() * 1000.0,
-        success = output.status.success(),
-        "merge request GitHub command completed"
-    );
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let combined = format!("{}{}", stderr.trim(), stdout.trim());
-        return Err(anyhow!("gh pr merge failed: {}", combined.trim()));
+    }
+    let accepted = command_error::attempt_merge(probe.merge_state_status == "CLEAN", |mode| {
+        run_merge_command(pr_url, &head_sha, mode)
+    })
+    .await?;
+    if !accepted {
+        // A policy refusal alone does not prove checks are pending. Refresh
+        // after both commands before promising an engine-owned continuation.
+        if verify_waiting_for_checks(pr_url, &head_sha).await? {
+            return Err(WaitingForChecks { head_sha }.into());
+        }
+        // CI finished during verification. Honour the now-ready merge.
+        match run_merge_command(pr_url, &head_sha, MergeMode::Direct).await {
+            Ok(()) => {}
+            Err(MergeFailure::Pending) => return Err(WaitingForChecks { head_sha }.into()),
+            Err(err) => return Err(err.into()),
+        }
     }
 
     Ok(DirectMergeSuccess { head_sha })
@@ -162,7 +153,7 @@ pub trait DirectMergeExecutor: Send + Sync {
     async fn execute(&self, pr_url: &str) -> Result<DirectMergeSuccess>;
 
     /// Like [`Self::execute`], but when `expected_head_sha` is `Some`, pins
-    /// `--match-head-commit` directly to that SHA without re-probing GitHub.
+    /// `--match-head-commit` directly to that SHA, regardless of the probe head.
     async fn execute_matching_head(&self, pr_url: &str, expected_head_sha: Option<&str>) -> Result<DirectMergeSuccess> {
         let _ = expected_head_sha;
         self.execute(pr_url).await
@@ -361,6 +352,10 @@ pub async fn resume_after_conflict(
                     }
                 }
             }
+            Err(err) if err.is::<WaitingForChecks>() => {
+                let waiting = err.downcast_ref::<WaitingForChecks>().expect("typed waiting result");
+                db.record_waiting_merge_intent(&candidate.work_item_id, &candidate.pr_url, &waiting.head_sha)?;
+            }
             Err(err) => {
                 db.stop_merge_conflict_resolution(
                     &candidate.work_item_id,
@@ -435,29 +430,130 @@ pub async fn gh_auto_merge_enabled(pr_url: &str) -> Result<bool> {
     }
 }
 
-/// Return the exact PR head the subsequent merge command must match.
-async fn probe_head_sha(pr_url: &str) -> Result<String> {
+async fn run_merge_command(pr_url: &str, head_sha: &str, mode: MergeMode) -> Result<(), MergeFailure> {
+    let mut args = vec!["pr", "merge", "--squash", "--match-head-commit", head_sha, pr_url];
+    if mode == MergeMode::Auto {
+        args.push("--auto");
+    }
+    let started = std::time::Instant::now();
+    let output = gh_scope(callers::MERGE_WHEN_READY, gh_output(&args))
+        .await
+        .map_err(|err| {
+            tracing::warn!(?err, pr_url, "could not run GitHub merge command");
+            MergeFailure::Other
+        })?;
+    tracing::info!(
+        pr_url,
+        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+        success = output.status.success(),
+        "merge request GitHub command completed"
+    );
+    if output.status.success() {
+        return Ok(());
+    }
+    let output = format!(
+        "{} {}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    tracing::warn!(pr_url, %output, "GitHub refused merge command");
+    Err(MergeFailure::classify(&output))
+}
+
+#[derive(serde::Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+#[serde(rename_all = "camelCase")]
+struct MergeProbe {
+    head_ref_oid: String,
+    merge_state_status: String,
+    mergeable: String,
+    state: String,
+    is_draft: bool,
+    review_decision: Option<String>,
+}
+
+async fn probe_merge_state(pr_url: &str) -> Result<MergeProbe> {
     let output = gh_scope(
         callers::MERGE_WHEN_READY,
-        gh_output(&["pr", "view", pr_url, "--json", "headRefOid", "--jq", ".headRefOid"]),
+        gh_output(&[
+            "pr",
+            "view",
+            pr_url,
+            "--json",
+            "headRefOid,mergeStateStatus,mergeable,state,isDraft,reviewDecision",
+        ]),
     )
     .await
-    .map_err(|err| anyhow!("failed to spawn `gh pr view` for merge head: {err}"))?;
+    .map_err(|err| {
+        tracing::warn!(?err, "could not read PR before merge");
+        anyhow!("Could not read the PR from GitHub. Check your connection and sign-in, then try again.")
+    })?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        tracing::warn!(stderr = %String::from_utf8_lossy(&output.stderr), "could not read PR before merge");
         return Err(anyhow!(
-            "failed to read PR head before merge: {}",
-            format!("{}{}", stderr.trim(), stdout.trim()).trim()
+            "Could not read the PR from GitHub. Check your connection and repository access, then try again."
         ));
     }
-    let head_sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if head_sha.is_empty() {
-        return Err(anyhow!(
-            "failed to read PR head before merge: GitHub returned an empty head SHA"
-        ));
+    let probe: MergeProbe = serde_json::from_slice(&output.stdout)
+        .map_err(|_| anyhow!("GitHub returned incomplete PR information. Try again shortly."))?;
+    if probe.head_ref_oid.is_empty() {
+        return Err(anyhow!("GitHub has not reported the PR head yet. Try again shortly."));
     }
-    Ok(head_sha)
+    Ok(probe)
+}
+
+async fn verify_waiting_for_checks(pr_url: &str, head_sha: &str) -> Result<bool> {
+    let probe = probe_merge_state(pr_url).await?;
+    if probe.head_ref_oid != head_sha {
+        return Err(MergeFailure::HeadChanged.into());
+    }
+    if probe.state != "OPEN" {
+        return Err(MergeFailure::Closed.into());
+    }
+    if probe.mergeable == "CONFLICTING" {
+        return Err(MergeFailure::Conflict.into());
+    }
+    if probe.is_draft {
+        return Err(anyhow!("Mark the PR ready for review before merging."));
+    }
+    if probe.review_decision.as_deref() == Some("CHANGES_REQUESTED") {
+        return Err(anyhow!("Address the requested review changes before merging again."));
+    }
+    if probe.merge_state_status == "CLEAN" {
+        return Ok(false);
+    }
+    let checks = required_check_buckets(pr_url).await?;
+    reject_failed_checks(&checks)?;
+    let pending = checks.iter().any(|check| check["bucket"] == "pending");
+    if !pending && probe.review_decision.as_deref() == Some("REVIEW_REQUIRED") {
+        return Err(anyhow!("This PR needs an approving review before it can merge."));
+    }
+    // Checks may finish after the state probe. Retry the direct command even
+    // when that earlier probe still said BLOCKED.
+    Ok(pending)
+}
+
+fn reject_failed_checks(checks: &[serde_json::Value]) -> Result<()> {
+    if checks
+        .iter()
+        .any(|check| matches!(check["bucket"].as_str(), Some("fail" | "cancel")))
+    {
+        return Err(anyhow!("Required checks failed. Fix them before merging again."));
+    }
+    Ok(())
+}
+
+async fn required_check_buckets(pr_url: &str) -> Result<Vec<serde_json::Value>> {
+    let output = gh_scope(
+        callers::MERGE_WHEN_READY,
+        gh_output(&["pr", "checks", pr_url, "--required", "--json", "bucket"]),
+    )
+    .await
+    .map_err(|_| anyhow!("Could not read required checks. Try merging again shortly."))?;
+    // gh exits 8 for pending checks and 1 for failed checks. Parse its typed
+    // buckets even on those exits; an unparseable response is never approval.
+    serde_json::from_slice(&output.stdout)
+        .map_err(|_| anyhow!("Could not confirm the required checks. Check the PR on GitHub and try again."))
 }
 
 #[cfg(test)]

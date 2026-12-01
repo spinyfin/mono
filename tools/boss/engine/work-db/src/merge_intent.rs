@@ -570,9 +570,52 @@ impl WorkDb {
         pr_url: &str,
         approved_head_sha: Option<&str>,
     ) -> Result<MergeIntent> {
+        self.record_merge_request(work_item_id, pr_url, approved_head_sha, false)
+    }
+
+    /// Hold a merge locally when GitHub cannot queue it. The waiting marker
+    /// and approved head commit atomically, so restart cannot lose the request.
+    pub fn record_waiting_merge_intent(&self, work_item_id: &str, pr_url: &str, head_sha: &str) -> Result<MergeIntent> {
+        self.record_merge_request(work_item_id, pr_url, Some(head_sha), true)
+    }
+
+    fn record_merge_request(
+        &self,
+        work_item_id: &str,
+        pr_url: &str,
+        approved_head_sha: Option<&str>,
+        waiting: bool,
+    ) -> Result<MergeIntent> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let intent = record_merge_intent_in_tx(&tx, work_item_id, pr_url, approved_head_sha)?;
+        if waiting {
+            let current: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND pr_url = ?2
+                 AND deleted_at IS NULL AND parked_at IS NULL
+                 AND (status = 'in_review' OR (status = 'blocked' AND blocked_reason IN ('ci_failure', 'ci_failure_exhausted', 'merge_conflict'))))",
+                params![work_item_id, pr_url], |row| row.get(0),
+            )?;
+            anyhow::ensure!(
+                current,
+                "The work item moved on before its merge request could be saved."
+            );
+        }
+        let recorded = record_merge_intent_in_tx(&tx, work_item_id, pr_url, approved_head_sha)?;
+        let id = recorded.id;
+        if waiting {
+            // A completed mechanical rebase may have handed this request back
+            // while checks run. Its old progress text must not hide the wait.
+            tx.execute(
+                "UPDATE tasks SET merge_queue_state = NULL, merge_queue_detail = NULL
+                 WHERE id = ?1 AND pr_url = ?2 AND merge_queue_state = 'resolving_conflicts'",
+                params![work_item_id, pr_url],
+            )?;
+            tx.execute(
+                "UPDATE merge_intents SET reason = 'waiting_for_checks', detail = 'Will merge when checks pass' WHERE id = ?1",
+                [&id],
+            )?;
+        }
+        let intent = query_intent(&tx, "id = ?1", [&id])?.context("merge intent vanished after insert")?;
         tx.commit()?;
         Ok(intent)
     }

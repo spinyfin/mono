@@ -1,0 +1,155 @@
+use super::super::DirectMergeSuccess;
+use super::*;
+use crate::work::WorkItemPatch;
+use boss_execution_contracts::NoopExecutionPublisher;
+use boss_observation_contracts::OpenPrStatus;
+use std::sync::Mutex;
+
+struct Executor {
+    heads: Mutex<Vec<String>>,
+    failure: Option<&'static str>,
+}
+
+#[async_trait::async_trait]
+impl DirectMergeExecutor for Executor {
+    async fn execute(&self, _: &str) -> Result<DirectMergeSuccess> {
+        panic!("continuations must pin the approved head")
+    }
+    async fn execute_matching_head(&self, _: &str, head: Option<&str>) -> Result<DirectMergeSuccess> {
+        let head = head.expect("approved head");
+        self.heads.lock().unwrap().push(head.into());
+        if let Some(failure) = self.failure {
+            anyhow::bail!(failure);
+        }
+        Ok(DirectMergeSuccess { head_sha: head.into() })
+    }
+    async fn disarm(&self, _: &str) -> Result<()> {
+        panic!("local waits never arm auto-merge")
+    }
+}
+
+fn fixture() -> (tempfile::TempDir, WorkDb, PendingMergeCheck, Executor) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+    let product = boss_work_db::test_support::create_test_product_named(&db, "Waiting merge");
+    let task = boss_work_db::test_support::create_test_chore_manual(&db, product.id.clone(), "Merge");
+    let candidate = PendingMergeCheck {
+        work_item_id: task.id.clone(),
+        product_id: product.id,
+        pr_url: "https://github.com/example/repo/pull/42".into(),
+    };
+    db.update_work_item(
+        &task.id,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            pr_url: Some(candidate.pr_url.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.record_waiting_merge_intent(&task.id, &candidate.pr_url, "approved-head")
+        .unwrap();
+    (
+        dir,
+        db,
+        candidate,
+        Executor {
+            heads: Mutex::new(vec![]),
+            failure: None,
+        },
+    )
+}
+
+fn probe(candidate: &PendingMergeCheck, open: OpenPrStatus) -> PrLifecycleProbe {
+    PrLifecycleProbe::builder()
+        .url(&candidate.pr_url)
+        .state(PrLifecycleState::Open(open))
+        .head_ref_oid("approved-head")
+        .labels(vec![])
+        .review(PrReviewState::Unknown)
+        .build()
+}
+
+#[tokio::test]
+async fn pending_request_survives_reopen_and_submits_once_when_green() {
+    let (dir, db, candidate, executor) = fixture();
+    drop(db);
+    let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+    assert!(
+        db.list_work_item_ids_with_pending_merge()
+            .unwrap()
+            .contains(&candidate.work_item_id)
+    );
+    let pending = probe(
+        &candidate,
+        OpenPrStatus {
+            mergeability: OpenPrMergeability::Clean,
+            ci: OpenPrCiStatus::InFlight,
+        },
+    );
+    resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &pending, &executor).await;
+    assert!(executor.heads.lock().unwrap().is_empty());
+    let clean = probe(&candidate, OpenPrStatus::clean());
+    for _ in 0..2 {
+        resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &clean, &executor).await;
+    }
+    assert_eq!(*executor.heads.lock().unwrap(), ["approved-head"]);
+    assert!(
+        db.get_active_github_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+            .unwrap()
+            .unwrap()
+            .reason,
+        None
+    );
+}
+
+#[tokio::test]
+async fn failed_or_conflicting_or_changed_pr_pauses_visibly() {
+    for case in ["failed", "conflict", "head", "permission"] {
+        let (_dir, db, candidate, mut executor) = fixture();
+        let mut observed = probe(&candidate, OpenPrStatus::clean());
+        match case {
+            "failed" => observed.state = PrLifecycleState::Open(OpenPrStatus::ci_failing(vec![])),
+            "conflict" => observed.state = PrLifecycleState::Open(OpenPrStatus::conflict_only()),
+            "head" => observed.head_ref_oid = Some("new-head".into()),
+            _ => executor.failure = Some("GitHub did not allow the merge. Check repository permissions."),
+        }
+        for _ in 0..2 {
+            resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor).await;
+        }
+        assert!(
+            db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+                .unwrap()
+                .is_none()
+        );
+        let item = db.get_work_item(&candidate.work_item_id).unwrap();
+        let boss_protocol::WorkItem::Chore(task) = item else {
+            panic!("chore");
+        };
+        let intent = task.merge_intent.unwrap();
+        assert_eq!(intent.status, MERGE_INTENT_NEEDS_REVIEW);
+        assert!(intent.detail.unwrap().starts_with("Merge paused:"));
+        assert_eq!(executor.heads.lock().unwrap().len(), usize::from(case == "permission"));
+    }
+}
+
+#[tokio::test]
+async fn readiness_without_a_live_request_never_merges() {
+    let (_dir, db, candidate, executor) = fixture();
+    db.park_work_item_as_actor(&candidate.work_item_id, true, None, "human")
+        .unwrap();
+    resume_waiting_merge(
+        &db,
+        &NoopExecutionPublisher,
+        &candidate,
+        &probe(&candidate, OpenPrStatus::clean()),
+        &executor,
+    )
+    .await;
+    assert!(executor.heads.lock().unwrap().is_empty());
+}

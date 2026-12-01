@@ -884,7 +884,7 @@ struct WorkMergeIntent: Hashable {
     /// The fallback line for a request that still stands on a card that is
     /// not in the Merging section, where the section itself already says so.
     func standingLabel(inMergingSection: Bool) -> String? {
-        isActive && !inMergingSection ? "Merge requested" : nil
+        isActive && !inMergingSection ? (detail ?? "Merge requested") : nil
     }
 
     /// The popover's "Merge request" row: the engine's sentence for an ended
