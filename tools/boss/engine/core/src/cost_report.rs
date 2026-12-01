@@ -19,7 +19,9 @@ use boss_protocol::{
     TaskCostReport, TopCostReport, UsageCaveat, WindowCostReport,
 };
 
-use boss_usage_report::{CaveatInput, RunFold, RunSample, RunTokens, UsdOutcome, cause, input_convention, run_caveats};
+use boss_usage_report::{
+    CaveatInput, RunFold, RunSample, RunTokens, UsdOutcome, cause, input_convention, run_caveats, unpriceable_cause,
+};
 
 use crate::cost_pricing;
 
@@ -414,8 +416,9 @@ fn record_caveat_usd(
     if !want_usd {
         return UsdOutcome::NotRequested;
     }
-    if matches!(record.driver.as_deref(), Some(DRIVER_SLUG_GROK | DRIVER_SLUG_AGY)) {
-        return UsdOutcome::Unpriceable(cause::SUBSCRIPTION_UNPRICED);
+    // Same cause ordering as the Breakdown's price_run.
+    if let Some(why) = unpriceable_cause(record_driver_slug(record), run_tokens(record), record.model.as_deref()) {
+        return UsdOutcome::Unpriceable(why);
     }
     match estimate {
         Some(est) => UsdOutcome::Estimate {
@@ -436,6 +439,7 @@ fn record_caveats(
             .maybe_driver(record_driver_slug(record))
             .execution_kind(record.execution_kind.as_str())
             .maybe_run_model(record.model.as_deref())
+            .maybe_execution_model(record.execution_model.as_deref())
             .tokens(run_tokens(record))
             .maybe_usage_unavailable(record.usage_unavailable.as_deref())
             .usd(record_caveat_usd(record, want_usd, estimate))
@@ -1232,6 +1236,50 @@ mod tests {
                 .and_then(|c| c.detail.as_deref()),
             Some("provider omitted cache classes")
         );
+    }
+
+    #[test]
+    fn top_rows_carry_the_launch_model_caveats_from_the_execution_model() {
+        let mut inferred = measured(record("run_inferred", "exec_inferred"), 10, 0, 0, 0);
+        inferred.driver = Some(DRIVER_SLUG_CLAUDE.to_owned());
+        inferred.model = None;
+        inferred.execution_model = Some("opus".to_owned());
+        let mut synthetic = measured(record("run_synth", "exec_synth"), 5, 0, 0, 0);
+        synthetic.driver = Some(DRIVER_SLUG_CLAUDE.to_owned());
+        synthetic.model = Some(crate::run_cost::SYNTHETIC_MODEL.to_owned());
+        synthetic.execution_model = Some("sonnet".to_owned());
+
+        let top = build_top_cost_report(0, i64::MAX, 10, &[inferred, synthetic], false, 0);
+        let by_id = |id: &str| top.rows.iter().find(|r| r.run_id == id).unwrap();
+        let detail = |id: &str, code: &str| {
+            by_id(id)
+                .caveats
+                .iter()
+                .find(|c| c.code == code)
+                .and_then(|c| c.detail.clone())
+        };
+        assert_eq!(
+            detail("run_inferred", "model_from_launch_tuple").as_deref(),
+            Some("opus")
+        );
+        assert_eq!(detail("run_synth", "synthetic_model").as_deref(), Some("sonnet"));
+    }
+
+    #[test]
+    fn top_rows_with_partial_tokens_of_a_priced_model_have_no_unpriced_model_caveat() {
+        let mut partial = measured(record("run_partial", "exec_partial"), 10, 2, 0, 0);
+        partial.cache_creation_tokens = None;
+        partial.cache_read_tokens = None;
+        partial.driver = Some(DRIVER_SLUG_CLAUDE.to_owned());
+        partial.model = Some("claude-sonnet-5".to_owned());
+        let mut unknown = measured(record("run_unknown_model", "exec_unknown_model"), 5, 0, 0, 0);
+        unknown.driver = Some(DRIVER_SLUG_CLAUDE.to_owned());
+        unknown.model = Some("not-a-priced-model".to_owned());
+
+        let top = build_top_cost_report(0, i64::MAX, 10, &[partial, unknown], true, 0);
+        let by_id = |id: &str| top.rows.iter().find(|r| r.run_id == id).unwrap();
+        assert!(!caveat_codes(by_id("run_partial")).contains(&"unpriced_model"));
+        assert!(caveat_codes(by_id("run_unknown_model")).contains(&"unpriced_model"));
     }
 
     #[test]

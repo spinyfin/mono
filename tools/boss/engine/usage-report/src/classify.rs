@@ -323,7 +323,7 @@ pub(crate) fn finalize_kept(facts: &mut RunFacts<'_>, ctx: &ClassifyContext<'_>)
 /// Prices a run when the caller requested USD. The series path uses this
 /// without attaching per-run caveat detail strings.
 pub(crate) fn price_if_requested(facts: &mut RunFacts<'_>, ctx: &ClassifyContext<'_>) {
-    facts.usd = price_run(facts.rec, facts.driver, facts.coverage, facts.convention, ctx.pricer);
+    facts.usd = price_run(facts.rec, facts.driver, ctx.pricer);
 }
 
 /// The execution kind's spend class. The match is exhaustive over
@@ -419,29 +419,39 @@ pub(crate) fn known_total(rec: &UsageRunRecord, coverage: RunCoverage) -> Option
     (coverage != RunCoverage::Unmeasured).then(|| run_tokens(rec).known_total())
 }
 
-fn price_run(
-    rec: &UsageRunRecord,
-    driver: Option<&str>,
-    coverage: RunCoverage,
-    convention: InputConvention,
-    pricer: Option<&dyn UsdEstimator>,
-) -> UsdOutcome {
-    let Some(pricer) = pricer else {
-        return UsdOutcome::NotRequested;
-    };
+/// The first reason a run cannot be priced, before any rate lookup. This is
+/// the single ordering of causes shared by the usage Breakdown and
+/// `boss cost top`; `None` means the run is priceable if its model has a rate.
+pub fn unpriceable_cause(driver: Option<&str>, tokens: RunTokens, run_model: Option<&str>) -> Option<&'static str> {
     // Order matters: the first rule that applies is the reported cause.
-    if coverage == RunCoverage::Unmeasured {
-        return UsdOutcome::Unpriceable(cause::UNMEASURED);
+    if tokens.coverage() == RunCoverage::Unmeasured {
+        return Some(cause::UNMEASURED);
     }
     // By driver, not by model name: an Antigravity run can name a model the
     // API table prices, but it is subscription-billed.
     if matches!(driver, Some(DRIVER_SLUG_GROK | DRIVER_SLUG_AGY)) {
-        return UsdOutcome::Unpriceable(cause::SUBSCRIPTION_UNPRICED);
+        return Some(cause::SUBSCRIPTION_UNPRICED);
     }
-    match convention {
-        InputConvention::Unknown => return UsdOutcome::Unpriceable(cause::DRIVER_UNKNOWN),
-        InputConvention::Gross => return UsdOutcome::Unpriceable(cause::CAPTURE_UNNORMALISED),
+    match input_convention(driver) {
+        InputConvention::Unknown => return Some(cause::DRIVER_UNKNOWN),
+        InputConvention::Gross => return Some(cause::CAPTURE_UNNORMALISED),
         InputConvention::Net => {}
+    }
+    if tokens.classes().iter().any(|(_, value)| value.is_none()) {
+        return Some(cause::TOKENS_INCOMPLETE);
+    }
+    if run_model.is_none() {
+        return Some(cause::UNKNOWN_MODEL);
+    }
+    None
+}
+
+fn price_run(rec: &UsageRunRecord, driver: Option<&str>, pricer: Option<&dyn UsdEstimator>) -> UsdOutcome {
+    let Some(pricer) = pricer else {
+        return UsdOutcome::NotRequested;
+    };
+    if let Some(why) = unpriceable_cause(driver, run_tokens(rec), rec.run_model.as_deref()) {
+        return UsdOutcome::Unpriceable(why);
     }
     let (Some(input), Some(output), Some(cache_creation), Some(cache_read)) = (
         rec.input_tokens,

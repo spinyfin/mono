@@ -83,6 +83,9 @@ pub struct CostRunRecord {
     pub created_at_epoch_s: i64,
     pub work_item_short_id: Option<i64>,
     pub model: Option<String>,
+    /// The model the execution was launched with (`work_executions.model`),
+    /// which names the run when the run itself recorded none.
+    pub execution_model: Option<String>,
     pub reasoning: Option<String>,
     pub effort_level: Option<String>,
     pub input_tokens: Option<i64>,

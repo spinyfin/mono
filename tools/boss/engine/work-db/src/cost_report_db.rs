@@ -100,7 +100,8 @@ pub(crate) const COST_RECORD_COLUMNS: &str = "
     wr.agent_active_ms,
     CAST(wr.started_at AS INTEGER),
     we.driver,
-    wr.usage_unavailable, wr.rounds, wr.peak_context_tokens, wr.first_call_context_tokens, wr.compactions
+    wr.usage_unavailable, wr.rounds, wr.peak_context_tokens, wr.first_call_context_tokens, wr.compactions,
+    we.model
 ";
 
 pub(crate) fn map_cost_run_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
@@ -131,6 +132,7 @@ pub(crate) fn map_cost_run_record(row: &Row) -> rusqlite::Result<CostRunRecord> 
         peak_context_tokens: row.get(23)?,
         first_call_context_tokens: row.get(24)?,
         compactions: row.get(25)?,
+        execution_model: row.get(26)?,
     })
 }
 
@@ -569,7 +571,7 @@ fn cost_row_mapping_preserves_every_owned_field_and_null() {
         .query_row(
             "SELECT 'run-a', 'exec-a', 'task-a', 'Work name', 'task_implementation',
                     'completed', 'orphaned', 100, 42, 'model-a', 'high', 'medium',
-                    0, 11, 12, 5, 7, 13, 14, 99, 'grok', NULL, 2, 80, 60, 1",
+                    0, 11, 12, 5, 7, 13, 14, 99, 'grok', NULL, 2, 80, 60, 1, 'launch-model'",
             [],
             map_cost_run_record,
         )
@@ -602,6 +604,7 @@ fn cost_row_mapping_preserves_every_owned_field_and_null() {
         .peak_context_tokens(80)
         .first_call_context_tokens(60)
         .compactions(1)
+        .execution_model("launch-model")
         .build();
     assert_eq!(record, expected);
 
@@ -609,7 +612,7 @@ fn cost_row_mapping_preserves_every_owned_field_and_null() {
         .query_row(
             "SELECT 'run-a', 'exec-a', 'task-a', NULL, 'task_implementation',
                     'completed', 'orphaned', 100, NULL, NULL, NULL, NULL,
-                    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL",
+                    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL",
             [],
             map_cost_run_record,
         )
