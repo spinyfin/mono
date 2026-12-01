@@ -18,8 +18,15 @@
 //!
 //! `StopFailure` itself is not a channel this classifier reads from — it is
 //! documented but never observed firing in practice, so it must not be
-//! relied on (see the turn-end-recovery module for the same caution applied
-//! to `events.jsonl`). The categories above are still the right vocabulary
+//! relied on. Consequently Grok has no fatal-path error source:
+//! `extract_error_from_transcript` returns `None` (the ACP stream carries no
+//! error record), `last_error_lines` keeps its `None` default (no private
+//! error log), and `StopFailure` is deliberately left out of the wired hook
+//! events rather than adding an ingestion surface on an unverified premise.
+//! Only the alive path (error text captured by transient recovery) is
+//! classified. Revisit once a real `StopFailure` payload is captured from a
+//! live session. See the turn-end-recovery module for the same caution applied
+//! to `events.jsonl`. The categories above are still the right vocabulary
 //! for classifying whatever raw error text Grok's own error rendering
 //! surfaces elsewhere (the transcript, a rendered error line), because they
 //! are xAI's own documented taxonomy for exactly this failure population —
