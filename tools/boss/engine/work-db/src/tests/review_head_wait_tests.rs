@@ -709,6 +709,120 @@ fn focus_held_post_merge_review_keeps_the_focus_mode_reason() {
     );
 }
 
+/// Read `work_item_id`'s runtime through a retained board cache and assert it
+/// equals the uncached projection. Returns `(reason, label, epoch)`, where
+/// `epoch` is the item's `board_runtime_epoch`, so a test can prove the input
+/// it changed is one the epoch does not version.
+fn cached_wait(
+    db: &WorkDb,
+    cache: &crate::board_caches::BoardCaches,
+    product_id: &str,
+    work_item_id: &str,
+) -> (Option<String>, Option<String>, i64) {
+    use boss_metrics::population_timing::PopulationTrace;
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let mut trace = PopulationTrace::new(product_id.to_owned(), "req", Some(1), std::time::Instant::now());
+    let cached = db.get_work_tree_cached_at(product_id, &mut trace, cache, now).unwrap();
+    let plain = db.get_work_tree_at(product_id, now).unwrap();
+    let pick = |tree: &WorkTree| {
+        let runtime = tree
+            .task_runtimes
+            .iter()
+            .find(|runtime| runtime.work_item_id == work_item_id)
+            .expect("runtime on the board");
+        (
+            runtime.dispatch_wait_reason.clone(),
+            runtime.dispatch_wait_label.clone(),
+            runtime.queued_display.as_ref().map(|display| display.text.clone()),
+        )
+    };
+    let (reason, label, display) = pick(&cached);
+    assert_eq!(
+        (reason.clone(), label.clone(), display),
+        pick(&plain),
+        "cached caption diverged from the uncached projection"
+    );
+    let epoch = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT COALESCE((SELECT epoch FROM board_runtime_epoch WHERE work_item_id = ?1), 0)",
+            [work_item_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    (reason, label, epoch)
+}
+
+#[test]
+fn earlier_head_focus_held_caption_follows_a_verdict_through_the_board_cache() {
+    let db = db();
+    let cache = crate::board_caches::BoardCaches::default();
+    let product = create_test_product(&db);
+    focus_on_named_project(&db, &product.id, "Other Project");
+    let item = in_review_item(&db, &product.id, "held review on an earlier head");
+    complete_implementation(&db, &item.id);
+    set_ci(&db, &item.id, "success", None);
+    // The finished review comes first so the held ready review stays the
+    // item's latest execution and the cached queued wait names it.
+    let finished = pending_review(&db, &item.id, ExecutionStatus::Completed);
+    let review = pending_review(&db, &item.id, ExecutionStatus::Ready);
+    attach_live_batch(&db, &item.id, &review.id, "head", "old");
+    db.set_dispatch_wait_reason(&review.id, DISPATCH_WAIT_REASON_FOCUS_MODE)
+        .unwrap();
+    set_head(&db, &item.id, "new-head");
+
+    let (_, before, _) = cached_wait(&db, &cache, &product.id, &item.id);
+    // Warm the cache, then add only a verdict at the new head.
+    cached_wait(&db, &cache, &product.id, &item.id);
+    let (_, _, epoch_settled) = cached_wait(&db, &cache, &product.id, &item.id);
+    insert_clean_verdict(&db, &item.id, &finished.id, "new-head");
+    let (reason, after, epoch_after) = cached_wait(&db, &cache, &product.id, &item.id);
+
+    assert_eq!(epoch_settled, epoch_after, "the verdict write must not move the epoch");
+    assert_ne!(before, after, "the caption must follow the verdict");
+    assert_eq!(reason.as_deref(), Some(DISPATCH_WAIT_REASON_REVIEW_COMPLETE));
+    assert_eq!(
+        after.as_deref(),
+        Some(dispatch_wait_phrase(DISPATCH_WAIT_REASON_REVIEW_COMPLETE).as_str())
+    );
+}
+
+#[test]
+fn focus_change_caption_follows_the_focus_through_the_board_cache() {
+    let db = db();
+    let cache = crate::board_caches::BoardCaches::default();
+    let product = create_test_product(&db);
+    focus_on_named_project(&db, &product.id, "Other Project");
+    let item = in_review_item(&db, &product.id, "held review whose focus changes");
+    complete_implementation(&db, &item.id);
+    set_ci(&db, &item.id, "success", None);
+    let review = pending_review(&db, &item.id, ExecutionStatus::Ready);
+    db.set_dispatch_wait_reason(&review.id, DISPATCH_WAIT_REASON_FOCUS_MODE)
+        .unwrap();
+    let focused = db.load_dispatch_focus().unwrap();
+
+    // Clear focus first so the recorded hold is what the cache would retain.
+    db.save_dispatch_focus(&DispatchFocus::default()).unwrap();
+    let (reason, cleared, epoch_cleared) = cached_wait(&db, &cache, &product.id, &item.id);
+    cached_wait(&db, &cache, &product.id, &item.id);
+    assert_eq!(reason.as_deref(), Some(DISPATCH_WAIT_REASON_FOCUS_MODE));
+    assert_eq!(
+        cleared.as_deref(),
+        Some(dispatch_wait_phrase(DISPATCH_WAIT_REASON_FOCUS_MODE).as_str())
+    );
+
+    db.save_dispatch_focus(&focused).unwrap();
+    let (reason, held, epoch_held) = cached_wait(&db, &cache, &product.id, &item.id);
+
+    assert_eq!(epoch_cleared, epoch_held, "a focus change must not move the epoch");
+    assert_eq!(reason.as_deref(), Some(DISPATCH_WAIT_REASON_FOCUS_MODE));
+    assert_eq!(
+        held.as_deref(),
+        Some("Waiting on focus — AI review held while focus is on Other Project")
+    );
+}
+
 fn poll_ci(db: &WorkDb, id: &str, state: &str, detail: Option<&str>) -> bool {
     db.update_task_pr_poll_state(
         id,
