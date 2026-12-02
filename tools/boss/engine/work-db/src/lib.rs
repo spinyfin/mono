@@ -967,6 +967,8 @@ mod project_postmortem;
 use boss_prose_vocabulary as prose_vocabulary;
 mod queued_display;
 pub use queued_display::QueuedDisplaySnapshot;
+#[cfg(test)]
+mod answer_proposed_edit_tests;
 mod queued_wait;
 pub use queued_wait::DispatchWaitSnapshot;
 #[cfg(test)]

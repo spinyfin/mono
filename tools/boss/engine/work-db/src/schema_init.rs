@@ -1188,6 +1188,10 @@ mod floor_tests {
                 }),
             ),
             (
+                super::super::comment_thread_entries::PROPOSED_EDIT_MIGRATION_ID,
+                Box::new(|c| super::super::comment_thread_entries::migrate_proposed_edits(c).unwrap()),
+            ),
+            (
                 "20261118_0258_execution_launch_failed",
                 Box::new(|c| {
                     c.execute_batch("ALTER TABLE work_executions ADD COLUMN launch_failed INTEGER NOT NULL DEFAULT 0")
