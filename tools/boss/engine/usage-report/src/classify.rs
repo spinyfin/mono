@@ -169,6 +169,14 @@ impl RunFacts<'_> {
         }
     }
 
+    /// Whether this run is a token-measurement unit. Event-only coordinator
+    /// slices carry compaction or inbound counts and no tokens; they still
+    /// fold into the coordinator context summary and are listed as run rows,
+    /// but they are not unmeasured runs.
+    pub(crate) fn contributes_token_coverage(&self) -> bool {
+        !is_event_only_coordinator_slice(self.rec)
+    }
+
     /// This run as the call-statistics accumulator sees it.
     pub(crate) fn calls(&self) -> RunCalls {
         let tokens = run_tokens(self.rec);
@@ -403,6 +411,21 @@ fn normalized_gross_tokens(tokens: &RunTokens) -> Option<i64> {
 /// and partial when it is measured but a class is NULL.
 pub fn run_coverage(rec: &UsageRunRecord) -> RunCoverage {
     run_tokens(rec).coverage()
+}
+
+/// A coordinator hour that recorded only events (a compaction or an inbound
+/// turn) and no model call. Capture writes every token class NULL, rounds
+/// NULL and `usage_unavailable` NULL; the slice exists so the event is not
+/// dropped. It is not a token-measurement unit.
+pub(crate) fn is_event_only_coordinator_slice(rec: &UsageRunRecord) -> bool {
+    rec.execution_kind == COORDINATOR_USAGE_KIND
+        && rec.rounds.is_none()
+        && rec.input_tokens.is_none()
+        && rec.output_tokens.is_none()
+        && rec.cache_creation_tokens.is_none()
+        && rec.cache_read_tokens.is_none()
+        && rec.usage_unavailable.is_none()
+        && (rec.compactions.is_some() || rec.inbound_turns.is_some())
 }
 
 /// The run's token classes, `None` when unmeasured.

@@ -106,6 +106,7 @@ pub(crate) const COST_RECORD_COLUMNS: &str = "
 
 pub(crate) fn map_cost_run_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
     Ok(CostRunRecord {
+        inbound_turns: None,
         run_id: row.get(0)?,
         execution_id: row.get(1)?,
         work_item_id: row.get(2)?,

@@ -1592,6 +1592,10 @@ fn finish_context(slice: &mut CoordinatorUsageSlice, compactions_unknown: bool, 
     slice.context_unknown = false;
 }
 
+/// Token cost records for `boss cost window` / `top`. Event-only slices
+/// (a compaction or inbound turn in an hour with no model call) have every
+/// token class NULL and no `usage_unavailable` reason; they belong to usage
+/// rows for context figures, not to token measurement.
 pub(super) fn query_coordinator_cost_records(
     conn: &Connection,
     since_epoch_s: i64,
@@ -1603,9 +1607,18 @@ pub(super) fn query_coordinator_cost_records(
                 cache_creation_tokens, cache_read_tokens,
                 agent_active_ms, usage_unavailable,
                 cache_creation_5m_tokens, cache_creation_1h_tokens,
-                launched_model
+                launched_model, rounds, compactions, inbound_turns
          FROM coordinator_usage_slices
          WHERE bucket_start_epoch_s >= ?1 AND bucket_start_epoch_s < ?2
+           AND (
+             input_tokens IS NOT NULL
+             OR output_tokens IS NOT NULL
+             OR cache_creation_tokens IS NOT NULL
+             OR cache_read_tokens IS NOT NULL
+             OR usage_unavailable IS NOT NULL
+             OR rounds IS NOT NULL
+             OR (compactions IS NULL AND inbound_turns IS NULL)
+           )
          ORDER BY bucket_start_epoch_s ASC, id ASC",
     )?;
     let rows = stmt.query_map(params![since_epoch_s, until_epoch_s], map_cost_record)?;
@@ -1616,10 +1629,11 @@ fn map_cost_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
     let session_id: String = row.get(1)?;
     let status: String = row.get(2)?;
     Ok(CostRunRecord {
-        rounds: None,
+        rounds: row.get(16)?,
         peak_context_tokens: None,
         first_call_context_tokens: None,
-        compactions: None,
+        compactions: row.get(17)?,
+        inbound_turns: row.get(18)?,
         run_id: row.get(0)?,
         execution_id: format!("{COORDINATOR_EXECUTION_ID_PREFIX}{session_id}"),
         work_item_id: COORDINATOR_USAGE_KIND.to_owned(),
@@ -2102,6 +2116,47 @@ mod tests {
     }
 
     #[test]
+    fn cost_records_keep_duration_only_and_round_only_slices() {
+        let (_dir, db) = open_db();
+        let duration = CoordinatorUsageSlice::builder()
+            .session_id("sess-1")
+            .source("claude_transcript")
+            .driver("claude")
+            .bucket_start_epoch_s(3_600)
+            .first_event_at(3_605)
+            .last_event_at(3_606)
+            .agent_active_ms(1_000)
+            .build();
+        let mut round = duration.clone();
+        round.bucket_start_epoch_s = 10_800;
+        round.rounds = Some(1);
+        round.compactions = Some(0);
+        db.upsert_coordinator_session_usage(&facts_snapshot(
+            vec![
+                ("duration", duration),
+                ("event:inbound", event_fact(7_200, 0, 1, None)),
+                ("round", round),
+            ],
+            None,
+        ))
+        .unwrap();
+        let records = db.cost_records_for_window(0, 100_000).unwrap();
+        assert_eq!(
+            records.len(),
+            2,
+            "only the positively identified event slice is excluded"
+        );
+        assert_eq!(records[0].agent_active_ms, Some(1_000));
+        assert_eq!(records[0].input_tokens, None);
+        assert_eq!(records[0].usage_unavailable, None);
+        assert_eq!(records[0].rounds, None);
+        assert_eq!(records[0].compactions, None);
+        assert_eq!(records[0].inbound_turns, None);
+        assert_eq!(records[1].rounds, Some(1));
+        assert_eq!(records[1].compactions, Some(0));
+    }
+
+    #[test]
     fn context_figures_are_summed_per_slice_and_event_slices_stay_tokenless() {
         let (_dir, db) = open_db();
         db.upsert_coordinator_session_usage(&facts_snapshot(
@@ -2129,6 +2184,9 @@ mod tests {
         assert_eq!(quiet.peak_context_tokens, None);
         assert_eq!(quiet.input_tokens, None, "an event adds no tokens");
         assert_eq!(quiet.inbound_turns, Some(1));
+        let cost = db.cost_records_for_window(0, 100_000).unwrap();
+        assert_eq!(cost.len(), 1, "the tokenless event slice is not a cost record");
+        assert_eq!(cost[0].input_tokens, Some(30));
 
         // Re-reading is idempotent: the same facts never double count.
         db.upsert_coordinator_session_usage(&facts_snapshot(

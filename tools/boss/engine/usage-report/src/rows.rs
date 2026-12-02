@@ -240,6 +240,9 @@ pub fn build_usage_rows_report(
 fn measure(runs: &[&RunFacts<'_>]) -> CostMeasurement {
     let mut fold = RunFold::default();
     for facts in runs {
+        if !facts.contributes_token_coverage() {
+            continue;
+        }
         fold.add(&facts.sample());
     }
     fold.finish()
@@ -273,6 +276,9 @@ fn coordinator_measure(runs: &[&RunFacts<'_>]) -> Option<CostMeasurement> {
 fn spend_class_buckets(runs: &[&RunFacts<'_>]) -> Vec<CostBucket> {
     let mut by_class: BTreeMap<SpendClass, RunFold> = BTreeMap::new();
     for facts in runs {
+        if !facts.contributes_token_coverage() {
+            continue;
+        }
         by_class.entry(facts.spend_class).or_default().add(&facts.sample());
     }
     let mut buckets: Vec<CostBucket> = by_class
@@ -372,7 +378,12 @@ pub(crate) fn pricing_gaps(runs: &[&RunFacts<'_>]) -> BTreeSet<String> {
 }
 
 fn coverage(query: &UsageRowsQuery, runs: &[&RunFacts<'_>], gaps: &BTreeSet<String>, want_usd: bool) -> UsageCoverage {
-    let count = |state: RunCoverage| runs.iter().filter(|facts| facts.coverage == state).count() as u32;
+    let token_runs: Vec<&RunFacts<'_>> = runs
+        .iter()
+        .copied()
+        .filter(|facts| facts.contributes_token_coverage())
+        .collect();
+    let count = |state: RunCoverage| token_runs.iter().filter(|facts| facts.coverage == state).count() as u32;
     let mut by_caveat: BTreeMap<&str, u32> = BTreeMap::new();
     for facts in runs {
         for caveat in &facts.caveats {
@@ -410,7 +421,7 @@ fn coverage(query: &UsageRowsQuery, runs: &[&RunFacts<'_>], gaps: &BTreeSet<Stri
     UsageCoverage::builder()
         .runs_complete(count(RunCoverage::Measured))
         .runs_partial(count(RunCoverage::Partial))
-        .runs_total(runs.len() as u32)
+        .runs_total(token_runs.len() as u32)
         .runs_unmeasured(count(RunCoverage::Unmeasured))
         .runs_zero(count(RunCoverage::Zero))
         .by_caveat(
@@ -424,7 +435,8 @@ fn coverage(query: &UsageRowsQuery, runs: &[&RunFacts<'_>], gaps: &BTreeSet<Stri
         )
         .notes(notes)
         .maybe_runs_priceable(want_usd.then(|| {
-            runs.iter()
+            token_runs
+                .iter()
                 .filter(|facts| matches!(facts.usd, UsdOutcome::Estimate { .. }))
                 .count() as u32
         }))

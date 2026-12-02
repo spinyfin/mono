@@ -1112,6 +1112,29 @@ fn usage_tree_rows(
             ));
         }
         rows.push(row);
+        for day in &execution.coordinator_days {
+            let [peak, compacted] = coordinator_day_cells(day);
+            let mut row = vec![
+                format!("{indent}  day {} UTC", format_utc_day(day.day_start_epoch_s)),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                peak,
+                compacted,
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ];
+            if usd {
+                row.push(String::new());
+            }
+            rows.push(row);
+        }
         if depth == UsageDepth::Run {
             for run in &execution.runs {
                 let tokens = match run.total_tokens {
@@ -1195,15 +1218,17 @@ fn run_call_cells(run: &boss_protocol::RunUsageRow) -> [String; 3] {
 /// Any figure unknown for any contributing slice is `None` and renders as a
 /// dash, never a partial max or sum.
 fn coordinator_context_cells(summary: &boss_protocol::CoordinatorContextSummary) -> [String; 2] {
-    let peak = summary
-        .peak_context_tokens
-        .map_or_else(|| NO_FIGURE.to_owned(), |peak| format!("max {}", format_tokens(peak)));
-    let compactions = summary
-        .compactions
-        .map_or_else(|| NO_FIGURE.to_owned(), |sum| sum.to_string());
-    let inbound = summary
-        .inbound_turns
-        .map_or_else(|| NO_FIGURE.to_owned(), |sum| sum.to_string());
+    coordinator_figure_cells(summary.peak_context_tokens, summary.compactions, summary.inbound_turns)
+}
+
+fn coordinator_day_cells(day: &boss_protocol::CoordinatorDayUsage) -> [String; 2] {
+    coordinator_figure_cells(day.peak_context_tokens, day.compactions, day.inbound_turns)
+}
+
+fn coordinator_figure_cells(peak: Option<i64>, compactions: Option<i64>, inbound: Option<i64>) -> [String; 2] {
+    let peak = peak.map_or_else(|| NO_FIGURE.to_owned(), |peak| format!("max {}", format_tokens(peak)));
+    let compactions = compactions.map_or_else(|| NO_FIGURE.to_owned(), |sum| sum.to_string());
+    let inbound = inbound.map_or_else(|| NO_FIGURE.to_owned(), |sum| sum.to_string());
     [peak, format!("{compactions}, {inbound} inbound")]
 }
 
@@ -2170,6 +2195,42 @@ mod tests {
             .inbound_turns(5)
             .build();
         assert_eq!(run_call_cells(&slice)[2], "2, 5 inbound");
+    }
+
+    #[test]
+    fn coordinator_sessions_print_a_per_utc_day_line() {
+        let mut coord_exec = usage_execution(
+            vec![usage_run(
+                "coord_run_1",
+                boss_protocol::RunCoverage::Measured,
+                Some(50),
+                "estimate_only",
+            )],
+            Some("claude"),
+        );
+        coord_exec.kind = boss_protocol::COORDINATOR_USAGE_KIND.into();
+        coord_exec.spend_class = boss_protocol::SpendClass::Overhead;
+        coord_exec.coordinator_context = Some(boss_protocol::CoordinatorContextSummary {
+            peak_context_tokens: Some(173_801),
+            compactions: Some(3),
+            inbound_turns: Some(5),
+            sessions: 1,
+        });
+        coord_exec.coordinator_days = vec![
+            boss_protocol::CoordinatorDayUsage::builder()
+                .day_start_epoch_s(1_790_035_200)
+                .peak_context_tokens(173_801)
+                .compactions(1)
+                .inbound_turns(2)
+                .build(),
+        ];
+        let rows = usage_tree_rows(&[], &[coord_exec], UsageDepth::Execution, false);
+        let day = rows
+            .iter()
+            .find(|row| row[0].contains("day 2026-09-22 UTC"))
+            .expect("a per-UTC-day line under the coordinator session");
+        assert_eq!(day[8], "max 173,801");
+        assert_eq!(day[9], "1, 2 inbound");
     }
 
     #[test]

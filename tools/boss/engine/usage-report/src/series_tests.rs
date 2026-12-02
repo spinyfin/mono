@@ -1191,6 +1191,77 @@ fn coordinator_runs_appear_as_their_own_series_and_unknown_when_unmeasured() {
 }
 
 #[test]
+fn an_event_only_coordinator_slice_does_not_make_a_series_cell_unmeasured() {
+    let q = UsageSeriesQuery {
+        bucket: Some(UsageBucketWidth::Day),
+        group_by: Some(UsageDimension::ExecutionKind),
+        ..series_query(DAY0, DAY0 + 2 * DAY)
+    };
+    let mut coord = with_tokens(
+        run("coord_run_1", "coord_sess_1", "coordinator:1", DAY0 + 200),
+        Some(400),
+        Some(100),
+        Some(50),
+        Some(450),
+        Some(2_000),
+    );
+    coord.execution_kind = boss_protocol::COORDINATOR_USAGE_KIND.into();
+    let mut event_only = run("coord_event", "coord_sess_1", "coordinator:1", DAY0 + DAY + 200);
+    event_only.execution_kind = boss_protocol::COORDINATOR_USAGE_KIND.into();
+    event_only.compactions = Some(1);
+    event_only.inbound_turns = Some(0);
+
+    let report = build_usage_series_report(
+        &q,
+        &UsageSeriesRecords {
+            runs: vec![coord, event_only],
+            finished_executions: Vec::new(),
+            tasks: Vec::new(),
+        },
+        None,
+    );
+    assert_eq!(
+        report.buckets.len(),
+        1,
+        "the event-only hour does not open a token cell"
+    );
+    let day0_coord = &report.buckets[0].cells[0];
+    assert_eq!(day0_coord.measurement.total_tokens, 1_000);
+    assert_eq!(day0_coord.measurement.runs_unmeasured, 0);
+    assert_eq!(day0_coord.measurement.runs_measured, 1);
+}
+
+#[test]
+fn completed_task_cost_excludes_event_only_coordinator_slices() {
+    let q = series_query(DAY0, DAY0 + DAY);
+    let worker = with_tokens(
+        run("worker", "exec", "root", DAY0 + 100),
+        Some(100),
+        Some(10),
+        Some(0),
+        Some(0),
+        None,
+    );
+    let mut event = run("event", "coord", "root", DAY0 + 200);
+    event.execution_kind = boss_protocol::COORDINATOR_USAGE_KIND.into();
+    event.inbound_turns = Some(1);
+    let report = build_usage_series_report(
+        &q,
+        &UsageSeriesRecords {
+            runs: vec![worker, event],
+            tasks: vec![task("root", "root", Some(DAY0 + 300))],
+            finished_executions: Vec::new(),
+        },
+        None,
+    );
+    let cell = &report.buckets[0].cells[0];
+    assert_eq!(cell.tasks_completed, 1);
+    assert_eq!(cell.tasks_completed_cost.runs_total, 1);
+    assert_eq!(cell.tasks_completed_cost.runs_unmeasured, 0);
+    assert_eq!(cell.tasks_completed_cost.total_tokens, 110);
+}
+
+#[test]
 fn coordinator_hour_slices_stay_out_of_the_tokens_per_run_normalizer() {
     let q = UsageSeriesQuery {
         bucket: Some(UsageBucketWidth::Day),

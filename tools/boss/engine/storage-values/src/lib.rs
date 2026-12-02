@@ -66,6 +66,7 @@ pub struct ProjectPropertyAuditEntry {
 #[derive(Debug, Clone, PartialEq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct CostRunRecord {
+    pub inbound_turns: Option<i64>,
     pub rounds: Option<i64>,
     pub peak_context_tokens: Option<i64>,
     pub first_call_context_tokens: Option<i64>,
