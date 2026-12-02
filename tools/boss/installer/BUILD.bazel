@@ -10,6 +10,12 @@ load(":stamp.bzl", "stamp_flag", "stamp_inputs_analysis_test")
 
 package(default_visibility = ["//visibility:private"])
 
+# CI checks the skip-mode dependency closure against these rules.
+exports_files(
+    ["BUILD.bazel"],
+    visibility = ["//.buildkite/steps/tests:__pkg__"],
+)
+
 # The set of binaries bundled inside Boss.app/Contents/Resources/bin/.
 # cube is bundled here so that the engine can find it even when the macOS GUI
 # launchd PATH excludes the user's shell PATH (~/bin, /opt/homebrew/bin, etc.).
