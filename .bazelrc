@@ -13,9 +13,10 @@ build --jobs=200
 # Keeping their values identical avoids discarding analysis when checkleft
 # switches between tool provisioning, the aspect build, and artifact cquery.
 # The bundled lint/rust manifest repeats them for use in other workspaces.
-# clippy_flags must match the lint/rust severity in CHECKS.yaml (error =>
-# -Dwarnings); if they diverge, the manifest's value reintroduces a
-# configuration change and discards analysis.
+# clippy_flags is repeated in the manifest only when lint/rust severity is
+# error (`{{severity_deny_flag}}` expands to `-Dwarnings`); any other severity
+# drops that flag, so this `.bazelrc` value stands and no configuration
+# change occurs.
 build --@rules_rust//rust/settings:capture_clippy_output=true
 build --@rules_rust//rust/settings:clippy_error_format=json
 build --@rules_rust//rust/settings:clippy_flags=-Dwarnings

@@ -1,4 +1,9 @@
-"""Starlark transition to build checkleft optimized while preserving the caller's top-level config."""
+"""Starlark transition to build checkleft optimized while preserving the caller's top-level config.
+
+`checkleft_opt_config_test` asserts that under a fastbuild + pipelined top-level
+config the wrapped `:checkleft` still compiles with `compilation_mode=opt` and
+`pipelined_compilation=False`.
+"""
 
 _PIPELINED_COMPILATION = str(Label("@rules_rust//rust/settings:pipelined_compilation"))
 

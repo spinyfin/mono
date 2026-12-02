@@ -144,6 +144,10 @@ for script in checks.sh integrity-checkleft.sh; do
     "checkleft step ${script} must not mutate CI_BAZEL_FLAGS after ci-env.sh (would switch configuration between bootstrap, provisioning, and lint)"
   assert_absent "$script" 'REPOBIN_BAZEL_BUILD_FLAGS=' \
     "checkleft step ${script} must not mutate REPOBIN_BAZEL_BUILD_FLAGS after ci-env.sh (would switch configuration between bootstrap, provisioning, and lint)"
+  assert_absent "$script" 'CHECKLEFT_TIMING_BASE_REF' \
+    "checkleft step ${script} must not accept a measurement-only --base-ref override in the PR/integrity gate"
+  assert_absent "$script" '--base-ref' \
+    "checkleft step ${script} must not pass --base-ref; change detection stays automatic"
 done
 
 # Check the resolved mode; the ci-env.sh wiring assertions above verify which
