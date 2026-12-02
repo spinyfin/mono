@@ -3,7 +3,8 @@ mode: declarative
 runtime: declarative-v1
 api_version: v1
 # Allow fifteen minutes for multi-crate changes spanning the engine, protocol,
-# and CLI, including target discovery, Clippy, and shared Bazel server-lock waits.
+# and CLI, including target discovery, Clippy, artifact lookup, and shared
+# Bazel server-lock waits.
 limits:
   timeout_ms: 900000
 include:
@@ -20,12 +21,19 @@ include:
 #     built with these flags makes this invocation a pure artifact lookup.
 #   - the toolchain clippy matches the build's rustc exactly — no channel skew.
 #
-# The two build flags are load-bearing:
+# Workspaces should also set these diagnostic flags in their shared .bazelrc
+# so normal builds and Clippy reuse the same analysis configuration. Keep the
+# flags here as defaults for consumers that have not configured their workspace.
+# They affect only Clippy actions, not ordinary Rust compilation:
 #   - capture_clippy_output=true writes diagnostics to a per-crate .clippy.out
 #     artifact and caps lints at warnings, so the BUILD succeeds even with
 #     violations — checkleft owns pass/fail policy, not bazel.
 #   - clippy_error_format=json makes the artifact rustc-JSON diagnostics
 #     (one JSON object per line — hence artifact_format: jsonl).
+#   - clippy_flags=-Dwarnings matches error policy; capture still caps lints at
+#     warnings, leaving checkleft to decide pass/fail from the diagnostics.
+# Inherit compilation mode and pipelining from the workspace/CI flags. Forcing
+# either here discards analysis and makes dependencies differ from normal builds.
 #
 # Scope note: clippy diagnoses the whole owning crate, so artifacts may carry
 # findings for files that did not change. The runner's change-scope filter
@@ -37,14 +45,6 @@ invocations:
     output_groups:
       - clippy_checks
     build_flags:
-      # CI builds the Checkleft executable in opt for its Wasmtime runtime.
-      # Do not inherit that mode for linting: even metadata-only compilation
-      # otherwise optimizes dependency MIR before serializing it. Keep this
-      # override on both the aspect build and artifact cquery, after CI flags.
-      - "--compilation_mode=fastbuild"
-      # Linting needs dependency metadata, not optimized object code. Paired with
-      # the rules_rust Clippy metadata patch for binary and test targets.
-      - "--@rules_rust//rust/settings:pipelined_compilation=true"
       - "--@rules_rust//rust/settings:capture_clippy_output=true"
       - "--@rules_rust//rust/settings:clippy_error_format=json"
       - "--@rules_rust//rust/settings:clippy_flags={{severity_deny_flag}}"

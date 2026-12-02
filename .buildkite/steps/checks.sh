@@ -19,10 +19,9 @@ set -euo pipefail
 # much slower because its embedded wasmtime/Cranelift JIT runs unoptimized
 # (~17x slower per docs/investigations/checkleft-lib-test-wasm-compile-timeout.md),
 # which costs more than the re-analysis a shared fastbuild config would save.
-# checkleft's own bazel invocations read CI_BAZEL_FLAGS. lint/rust overrides
-# compilation_mode to fastbuild for its metadata-only build and artifact query:
-# optimizing dependency MIR adds work even without object code generation.
-# The Checkleft executable and its Wasmtime runtime remain optimized.
+# checkleft's own bazel invocations read CI_BAZEL_FLAGS, including lint/rust's
+# aspect build and artifact query. They retain this mode and the shared Clippy
+# diagnostic settings in .bazelrc so switching commands preserves analysis.
 # Do not set CI_BAZEL_VERIFY_ONLY: ci-strip is not used here.
 CI_BAZEL_STEP_FLAGS="--compilation_mode=opt"
 CI_REMOTE_EXECUTION_ALLOWED=1
@@ -33,4 +32,5 @@ echo "--- [checks] running checks"
 # terminal (see should_show_progress in tools/checkleft/src/main.rs), which
 # covers CI. Leave it on auto rather than forcing it, so the log stays
 # readable and the automated log-excerpt collector can find the failure.
-CLICOLOR_FORCE=1 bin/checkleft run
+# Retain per-check elapsed_ms in real CI logs for configuration/cache regressions.
+RUST_LOG="${RUST_LOG:-checkleft::runner=info}" CLICOLOR_FORCE=1 bin/checkleft run

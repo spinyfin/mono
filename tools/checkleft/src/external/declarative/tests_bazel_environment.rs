@@ -200,7 +200,8 @@ fn hostile_home_rc_cannot_override_workspace_pin_or_move_cache() {
 }
 
 #[test]
-fn clippy_manifest_overrides_ci_optimization_for_build_and_lookup() {
+fn clippy_manifest_preserves_ci_configuration_for_build_and_lookup() {
+    // Artifact discovery and the aspect build must agree on their configuration.
     let package = crate::external::parse_declarative_check_manifest(include_str!("../../../checks/lint/rust.yaml"))
         .expect("lint/rust manifest must parse");
     let crate::external::ExternalCheckPackageImplementation::Declarative(package) = package.implementation else {
@@ -209,8 +210,8 @@ fn clippy_manifest_overrides_ci_optimization_for_build_and_lookup() {
     let InvocationKind::BazelAspect(spec) = &package.invocations[0].kind else {
         panic!("expected Clippy aspect");
     };
-    // Both commands must override CI's optimized tool-build mode while keeping
-    // its cache settings. Artifact lookup must use the build's configuration.
+    // Tool provisioning, linting, and artifact lookup must share CI's mode and
+    // cache settings, so switching commands preserves the analysis cache.
     let ci_flags = vec![
         "--compilation_mode=opt".to_owned(),
         "--experimental_disk_cache_gc_max_size=29G".to_owned(),
@@ -224,8 +225,8 @@ fn clippy_manifest_overrides_ci_optimization_for_build_and_lookup() {
         assert_eq!(&args[1..3], ci_flags.as_slice());
         assert_eq!(
             args.iter().rev().find(|arg| arg.starts_with("--compilation_mode=")),
-            Some(&"--compilation_mode=fastbuild".to_owned()),
-            "linting and artifact lookup must use unoptimized metadata even in CI"
+            Some(&"--compilation_mode=opt".to_owned()),
+            "linting and artifact lookup must retain the tool-build configuration"
         );
     }
 }

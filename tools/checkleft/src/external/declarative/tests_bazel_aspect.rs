@@ -51,11 +51,14 @@ fn clippy_manifest_parses_as_bazel_aspect() {
         "clippy aspect must emit json diagnostics; got {:?}",
         spec.build_flags
     );
-    assert!(
-        spec.build_flags
-            .iter()
-            .any(|f| f == "--@rules_rust//rust/settings:pipelined_compilation=true"),
-        "clippy must enable dependency metadata to avoid dependency codegen"
+    assert_eq!(
+        spec.build_flags,
+        [
+            "--@rules_rust//rust/settings:capture_clippy_output=true",
+            "--@rules_rust//rust/settings:clippy_error_format=json",
+            "--@rules_rust//rust/settings:clippy_flags={{severity_deny_flag}}",
+        ],
+        "Clippy must inherit compilation mode and pipelining from ordinary builds"
     );
     // A clippy-clean build exits 0 and we read (possibly empty) artifacts.
     assert_eq!(invocation.exit.classify(Some(0)), ExitOutcome::Findings);
