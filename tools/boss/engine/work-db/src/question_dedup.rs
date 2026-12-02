@@ -304,12 +304,14 @@ fn is_negation(token: &str) -> bool {
     matches!(token, "not" | "no" | "never" | "without" | "skip" | "dont" | "don't")
 }
 
-fn tokenize_cause(text: &str) -> (HashSet<String>, HashSet<String>) {
-    let mut meaningful = HashSet::new();
+fn tokenize_cause(text: &str) -> (Vec<String>, HashSet<String>) {
+    let mut meaningful = Vec::new();
     let mut negations = HashSet::new();
     // Split on whitespace and strip only outer sentence punctuation so
     // filenames (`sandbox.sh`), paths (`/usr/local/bin/sandbox.sh`), hosts
-    // (`build-host-1`), and commands remain intact atomic tokens.
+    // (`build-host-1`), and commands remain intact atomic tokens. Keep the
+    // meaningful tokens in order so a swapped source/destination does not
+    // collapse into the same cause.
     for raw in text.split_whitespace() {
         let token = raw
             .trim_matches(|c: char| matches!(c, '?' | '!' | ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']' | '`'))
@@ -321,7 +323,7 @@ fn tokenize_cause(text: &str) -> (HashSet<String>, HashSet<String>) {
         if is_negation(&token) {
             negations.insert(token);
         } else if !is_stopword(&token) {
-            meaningful.insert(token);
+            meaningful.push(token);
         }
     }
     (meaningful, negations)
@@ -336,8 +338,10 @@ fn same_question_text_cause(existing: &str, incoming: &str) -> bool {
     if norm_a == norm_b {
         return true;
     }
-    // Require exact equality of all non-stopword tokens (including every
-    // filename, host, path, command, and verb) and all negation tokens.
+    // Require exact equality of the ordered non-stopword token sequence
+    // (including every filename, host, path, command, and verb) and of
+    // all negation tokens. Direction-reversed pairs such as
+    // `copy A to B` vs `copy B to A` must not match.
     let (tokens_a, neg_a) = tokenize_cause(&norm_a);
     let (tokens_b, neg_b) = tokenize_cause(&norm_b);
     tokens_a.len() >= 3 && neg_a == neg_b && tokens_a == tokens_b
@@ -1347,6 +1351,56 @@ mod tests {
         db.record_worker_awaiting_operator_answer(&e6, "blocked", &mc_archive)
             .unwrap();
         assert_eq!(open_question_count(&db), 6);
+        assert_eq!(open_link_count(&db), 0);
+    }
+
+    #[test]
+    fn swapped_source_and_destination_are_not_the_same_cause() {
+        assert!(!same_question_text_cause(
+            "Copy sandbox.sh from build-1 to build-2?",
+            "Copy sandbox.sh from build-2 to build-1?",
+        ));
+        assert!(!same_question_text_cause("Merge A into B?", "Merge B into A?"));
+        assert!(same_question_text_cause(
+            "Copy sandbox.sh onto the four Linux build hosts?",
+            "Copy sandbox.sh to four Linux build hosts?",
+        ));
+    }
+
+    #[test]
+    fn dedup_does_not_merge_swapped_source_and_destination() {
+        let (_dir, db) = open_test_db();
+        let product = db
+            .create_product(
+                CreateProductInput::builder()
+                    .name("mono")
+                    .repo_remote_url("https://github.com/spinyfin/mono")
+                    .build(),
+            )
+            .unwrap();
+        let parent = create_parent_chore(
+            &db,
+            &product.id,
+            "Experiment PR",
+            "https://github.com/spinyfin/mono/pull/4034",
+        );
+        let (_rev1, exec1) = seed_revision_with_exec(&db, &product.id, &parent.id, "Copy A to B");
+        let (_rev2, exec2) = seed_revision_with_exec(&db, &product.id, &parent.id, "Copy B to A");
+
+        let q_forward = yes_no_question("Copy sandbox.sh from build-1 to build-2?");
+        let q_reverse = yes_no_question("Copy sandbox.sh from build-2 to build-1?");
+        crate::pr_flow::insert_question(&db.connect().unwrap(), &exec1, "prop_1", &q_forward).unwrap();
+        db.record_worker_awaiting_operator_answer(&exec1, "blocked", &q_forward)
+            .unwrap();
+        crate::pr_flow::insert_question(&db.connect().unwrap(), &exec2, "prop_2", &q_reverse).unwrap();
+        db.record_worker_awaiting_operator_answer(&exec2, "blocked", &q_reverse)
+            .unwrap();
+
+        assert_eq!(
+            open_question_count(&db),
+            2,
+            "reversed copy direction must open a second question"
+        );
         assert_eq!(open_link_count(&db), 0);
     }
 

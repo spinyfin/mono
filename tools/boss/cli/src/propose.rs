@@ -608,7 +608,9 @@ pub(crate) struct RunDoneArgs {
     summary: String,
 
     /// One specific decision in everyday words, without internal symbols,
-    /// types, file names, API names, or review jargon. Required with
+    /// types, unrelated code file paths, API names, or review jargon; name
+    /// the file, hosts and command only when the owner must do a human-only
+    /// external action. Required with
     /// `--answer-type yes-no` and `multiple-choice`; not accepted with
     /// `create-prerequisite-task` or `link-prerequisite-task`, whose question
     /// the engine words from the named or resolved task.

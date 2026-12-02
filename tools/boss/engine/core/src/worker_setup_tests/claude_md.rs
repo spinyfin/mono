@@ -549,6 +549,7 @@ fn static_question_contract_lives_in_generated_rules() {
         "Recommendation:\n",
         "Details:\n",
         "no internal symbols",
+        "human-only external action",
         "rough size",
         "\"No = remain blocked\" is not a real choice",
         "Never truncate evidence",
