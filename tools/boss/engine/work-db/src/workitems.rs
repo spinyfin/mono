@@ -1847,16 +1847,20 @@ impl WorkDb {
     /// required disambiguator.
     pub fn find_work_items_by_pr(&self, pr_number: i64) -> Result<Vec<PrWorkItemMatch>> {
         let conn = self.connect()?;
-        // Owners: any live row carrying a pr_url. We parse the number in
-        // Rust (rather than a SQL LIKE) so the match is identical to the
-        // merge poller's and robust to `?`/`#` suffixes.
+        // Owners: any live row carrying a lifecycle-bound pr_url. Scope-gate
+        // decision chores store the same URL as a display reference and are
+        // omitted. We parse the number in Rust (rather than a SQL LIKE) so
+        // the match is identical to the merge poller's and robust to `?`/`#`
+        // suffixes.
         let owners: Vec<Task> = {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT id, product_id, project_id, kind, name, description, status, ordinal, pr_url, deleted_at, created_at, updated_at, autostart, last_status_actor, priority, created_via, blocked_reason, blocked_attempt_id, repo_remote_url, effort_level, model_override, ci_attempt_budget, ci_attempts_used, short_id, ci_required_state, review_required_state, ci_required_detail, review_required_detail, pr_state_polled_at, merge_queue_state, merge_queue_detail, driver, pr_mergeable_state, reasoning, review_cycle, last_reviewed_sha, parent_task_id, (SELECT view_json FROM open_operator_questions WHERE work_item_id = tasks.id) AS operator_question
                  FROM tasks
                  WHERE pr_url IS NOT NULL AND pr_url != '' AND deleted_at IS NULL
+                   AND {binds}
                  ORDER BY created_at ASC",
-            )?;
+                binds = super::review_scope_gate::binds_pr_lifecycle_sql("created_via"),
+            ))?;
             let rows = stmt.query_map([], map_task_with_parent)?;
             collect_rows(rows)?
                 .into_iter()

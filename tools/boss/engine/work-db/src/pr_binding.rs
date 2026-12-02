@@ -126,16 +126,20 @@ pub(crate) fn query_other_work_item_bound_to_pr(
 /// Each tuple is `(id, pr_url, product_id)`, oldest first. The stored URL is
 /// returned as-is; callers compare with [`boss_github::pr_url::same_pr`] so a
 /// decorated or mixed-case URL agrees with the holder policy above.
+/// Review-scope decision chores store `pr_url` as a display reference and
+/// are omitted: they do not own the PR lifecycle.
 pub(crate) fn query_live_pr_holders(
     conn: &rusqlite::Connection,
     work_item_id: &str,
 ) -> Result<Vec<(String, String, String)>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT id, pr_url, product_id FROM tasks
          WHERE pr_url IS NOT NULL AND pr_url != '' AND deleted_at IS NULL
            AND kind != 'revision' AND id != ?1
+           AND {binds}
          ORDER BY created_at ASC, id ASC",
-    )?;
+        binds = super::review_scope_gate::binds_pr_lifecycle_sql("created_via"),
+    ))?;
     stmt.query_map([work_item_id], |row| {
         Ok((
             row.get::<_, String>(0)?,
@@ -164,13 +168,21 @@ pub(crate) fn query_live_holders_of_pr(
 const BOUND_TO_ORIGIN_SQL: &str = "(t.origin_pr_number IS NOT NULL AND t.pr_url LIKE '%/pull/' || t.origin_pr_number)";
 
 /// SQL predicate: another live non-revision row holds `t.pr_url`.
-const SHARED_PR_SQL: &str = "EXISTS (
+/// Scope-gate decision chores store the same URL as a display reference
+/// and are not a second lifecycle holder.
+fn shared_pr_sql() -> String {
+    format!(
+        "EXISTS (
                       SELECT 1 FROM tasks o
                       WHERE o.pr_url = t.pr_url
                         AND o.id != t.id
                         AND o.deleted_at IS NULL
                         AND o.kind != 'revision'
-                    )";
+                        AND {binds}
+                    )",
+        binds = super::review_scope_gate::binds_pr_lifecycle_sql("o.created_via"),
+    )
+}
 
 #[work_db_boundary::instrument]
 impl WorkDb {
@@ -215,6 +227,8 @@ impl WorkDb {
             // A parked row's binding is left as it is while parked: repair is
             // upkeep, and the row re-enters this listing once un-parked.
             let upkeep = super::parking::upkeep_eligible_task_sql("t");
+            let binds_t = super::review_scope_gate::binds_pr_lifecycle_sql("t.created_via");
+            let shared_pr = shared_pr_sql();
             let mut stmt = conn.prepare(&format!(
                 "WITH shared_prs(pr_url) AS (
                      SELECT pr_url FROM tasks INDEXED BY tasks_pr_url_live_non_revision_idx
@@ -243,7 +257,7 @@ impl WorkDb {
                  SELECT t.id, t.product_id, t.status, t.pr_url, t.origin_pr_number, t.doc_branch,
                     we.id, we.repo_remote_url, we.branch_naming, we.worker_branch_prefix,
                     {BOUND_TO_ORIGIN_SQL} AS bound_to_origin,
-                    {SHARED_PR_SQL} AS shared,
+                    {shared_pr} AS shared,
                     EXISTS (
                       SELECT 1 FROM work_executions rv
                       WHERE rv.work_item_id = t.id
@@ -266,11 +280,12 @@ impl WorkDb {
              WHERE t.deleted_at IS NULL
                AND t.kind IN ({CHORE_LIKE_KINDS_SQL})
                AND {upkeep}
+               AND {binds_t}
                AND (
                  t.status NOT IN ('done', 'archived')
                  OR (
                    COALESCE(t.last_status_actor, '') = 'engine'
-                   AND ({BOUND_TO_ORIGIN_SQL} OR {SHARED_PR_SQL})
+                   AND ({BOUND_TO_ORIGIN_SQL} OR {shared_pr})
                  )
                )
                AND t.pr_url IS NOT NULL

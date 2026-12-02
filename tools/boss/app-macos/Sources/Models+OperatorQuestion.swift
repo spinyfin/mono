@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// The open question a blocked worker asked the user, as projected onto a
@@ -53,6 +54,9 @@ struct OperatorQuestion: Hashable {
     /// Yes/No question and for any question stored before options were named,
     /// which keep Yes / No. The card shows exactly what the engine sent.
     var optionLabels: AnswerOptionLabels? = nil
+    /// The PR and work item the question is about, when the engine recorded
+    /// them. The card renders links from this, never from title text.
+    var subject: OperatorQuestionSubject? = nil
 
     /// How many options the engine accepts on a multiple-choice question
     /// (`OperatorAnswerType::MIN_CHOICES` / `MAX_CHOICES`).
@@ -122,7 +126,14 @@ struct OperatorQuestion: Hashable {
                       let label = item["label"] as? String, !label.isEmpty,
                       seenIds.insert(itemId).inserted
                 else { return nil }
-                parsedItems.append(OperatorChoiceItem(id: itemId, label: label))
+                parsedItems.append(
+                    OperatorChoiceItem(
+                        id: itemId,
+                        label: label,
+                        file: Self.nonEmpty(item["file"]),
+                        detail: Self.nonEmpty(item["detail"])
+                    )
+                )
             }
             choiceItems = parsedItems
         }
@@ -137,8 +148,58 @@ struct OperatorQuestion: Hashable {
             prerequisiteTask: prerequisiteTask,
             choices: choices,
             choiceItems: choiceItems,
-            optionLabels: optionLabels
+            optionLabels: optionLabels,
+            subject: OperatorQuestionSubject.parse(answerTypeDict["subject"])
         )
+    }
+
+    private static func nonEmpty(_ value: Any?) -> String? {
+        guard let text = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty
+        else { return nil }
+        return text
+    }
+}
+
+/// The PR under review and the work item that owns it (`OperatorQuestionSubject`
+/// on the wire). Every part is optional: a card links whichever the engine
+/// resolved.
+struct OperatorQuestionSubject: Hashable {
+    var prNumber: Int? = nil
+    var prURL: String? = nil
+    var workItemID: String? = nil
+    var workItemName: String? = nil
+
+    static func parse(_ value: Any?) -> OperatorQuestionSubject? {
+        guard let dict = value as? [String: Any] else { return nil }
+        func text(_ key: String) -> String? {
+            guard let raw = (dict[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty
+            else { return nil }
+            return raw
+        }
+        let subject = OperatorQuestionSubject(
+            prNumber: (dict["pr_number"] as? NSNumber)?.intValue,
+            prURL: text("pr_url"),
+            workItemID: text("work_item_id"),
+            workItemName: text("work_item_name")
+        )
+        return subject == OperatorQuestionSubject() ? nil : subject
+    }
+
+    /// "PR #12", or "Pull request" when only the URL is known.
+    var prLabel: String {
+        prNumber.map { "PR #\($0)" } ?? "Pull request"
+    }
+
+    /// Where a file's diff lives on the PR. GitHub anchors a file in the
+    /// "Files changed" tab by the SHA-256 of its path, so the link lands on that
+    /// file's diff; without a PR there is nothing to link.
+    func fileURL(_ path: String) -> URL? {
+        guard let prURL, var components = URLComponents(string: prURL) else { return nil }
+        let base = components.path.hasSuffix("/") ? String(components.path.dropLast()) : components.path
+        components.path = base + "/files"
+        let digest = SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined()
+        components.fragment = "diff-\(digest)"
+        return components.url
     }
 }
 
@@ -146,6 +207,10 @@ struct OperatorQuestion: Hashable {
 struct OperatorChoiceItem: Hashable {
     let id: String
     let label: String
+    /// File the item concerns; rendered as a link when the card has a PR.
+    var file: String? = nil
+    /// Longer explanation, shown expandable under the label.
+    var detail: String? = nil
 }
 
 /// What the engine calls the two answers of a two-path question
@@ -226,6 +291,8 @@ struct OperatorQuestionPresentation: Equatable {
     /// Names for the two buttons of a prerequisite question whose answers are
     /// distinct actions; `nil` keeps Yes / No.
     var optionLabels: AnswerOptionLabels? = nil
+    /// PR and work item this question is about, linked from the card header.
+    var subject: OperatorQuestionSubject? = nil
 
     /// The inline question is capped here; the popover shows the whole text.
     static let inlineLineLimit = 3
@@ -246,7 +313,8 @@ extension OperatorQuestionPresentation {
             prerequisiteTask: question.prerequisiteTask,
             choices: question.choices,
             choiceItems: question.choiceItems,
-            optionLabels: question.optionLabels
+            optionLabels: question.optionLabels,
+            subject: question.subject
         )
     }
 }

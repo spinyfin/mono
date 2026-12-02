@@ -1321,6 +1321,10 @@ mod floor_tests {
             }),
         ));
         steps.push((
+            super::super::review_scope_gate::PR_LINKS_MIGRATION_ID,
+            Box::new(|c| super::super::review_scope_gate::migrate_review_scope_decision_pr_links(c).unwrap()),
+        ));
+        steps.push((
             "20261130_1630_review_scope_decisions",
             Box::new(|c| super::super::review_scope_gate::migrate_review_scope_decisions(c).unwrap()),
         ));

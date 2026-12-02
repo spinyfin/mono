@@ -217,6 +217,18 @@ fn stage_verdict(
 fn mixed_verdict_files_ordinary_revision_and_one_scope_decision() {
     let (_dir, db) = open_db();
     let (root_id, proposal_id) = stage_verdict(&db, "head-sha", mixed_verdict_payload, "mixed-verdict");
+    // The PR's own title differs from the work item's name; the card must use it.
+    let implementation = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(root_id.clone())
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::Completed)
+                .build(),
+        )
+        .unwrap();
+    db.set_execution_pr_title_before(&implementation.id, "Add bracket seeding")
+        .unwrap();
 
     let created = apply_verdict(&db, &proposal_id, &open_head("head-sha"))
         .unwrap()
@@ -242,13 +254,105 @@ fn mixed_verdict_files_ordinary_revision_and_one_scope_decision() {
     assert_eq!(decision.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
     assert_eq!(read_task(&db, &root_id).status, TaskStatus::InReview);
 
+    // The card names the PR by number and title (not the work item's name, and
+    // not the finding).
+    assert_eq!(decision.name, "Scope decision for PR #42: Add bracket seeding");
+    assert!(!decision.name.contains("review target"), "{}", decision.name);
+
+    // The owner and PR links are persisted on the decision row itself.
+    let (row_owner, row_pr_url, row_pr_title): (String, Option<String>, Option<String>) = raw(&db)
+        .query_row(
+            "SELECT work_item_id, pr_url, pr_title FROM pr_review_scope_decisions WHERE decision_task_id = ?1",
+            params![decision_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(row_owner, root_id);
+    assert_eq!(row_pr_url.as_deref(), Some(super::PR_URL));
+    assert_eq!(row_pr_title.as_deref(), Some("Add bracket seeding"));
+    let owner = read_task(&db, &root_id);
+    assert_eq!(
+        decision.pr_url.as_deref(),
+        Some(super::PR_URL),
+        "the decision task row records the PR so the board and work show can link to it"
+    );
+    assert_eq!(
+        decision.origin_task_short_id, owner.short_id,
+        "the decision task row records the owning work item"
+    );
+    assert_eq!(decision.origin_pr_number, Some(42));
+    assert_eq!(decision.parent_task_id, None);
+    assert!(
+        db.list_pr_binding_repair_candidates()
+            .unwrap()
+            .iter()
+            .all(|candidate| candidate.task_id != decision_id),
+        "a display-only PR reference must not enter binding repair"
+    );
+    assert_eq!(
+        db.other_work_item_bound_to_pr(super::PR_URL, &root_id).unwrap(),
+        None,
+        "the decision chore must not count as a second holder of the owner's PR"
+    );
+    let by_pr = db.find_work_items_by_pr(42).unwrap();
+    assert_eq!(by_pr.len(), 1, "by-pr still has a single owner");
+    assert_eq!(by_pr[0].owner.id, root_id);
+    assert!(
+        !db.list_chores_pending_merge_check()
+            .unwrap()
+            .iter()
+            .any(|row| row.work_item_id == decision_id),
+        "the merge poller must skip the display-only PR reference"
+    );
+    assert!(
+        !decision.name.contains("repechage"),
+        "the title must not repeat the finding: {}",
+        decision.name
+    );
+
     let questions = db.list_operator_questions(&decision_id).unwrap();
     assert_eq!(questions.len(), 1);
     assert_eq!(questions[0].status, boss_protocol::OperatorQuestionStatus::Open);
+    let question = &questions[0].question;
+    assert_eq!(
+        question.text,
+        "A review finding goes beyond what PR #42 set out to do. What should happen to it?"
+    );
+    assert_eq!(decision.blocked_detail.as_deref(), Some(question.text.as_str()));
+    assert!(
+        question
+            .explanation
+            .starts_with("This finding was left out of the automatic revision."),
+        "{}",
+        question.explanation
+    );
+    assert!(
+        !question.explanation.contains("repechage"),
+        "the finding is stated once, on the item: {}",
+        question.explanation
+    );
     match &questions[0].question.answer_type {
-        boss_protocol::OperatorAnswerType::PerItemChoice { items, choices } => {
+        boss_protocol::OperatorAnswerType::PerItemChoice {
+            items,
+            choices,
+            subject,
+        } => {
+            assert_eq!(
+                subject,
+                &Some(boss_protocol::OperatorQuestionSubject {
+                    pr_number: Some(42),
+                    pr_url: Some(super::PR_URL.to_owned()),
+                    work_item_id: Some(root_id.clone()),
+                    work_item_name: Some("review target".to_owned()),
+                })
+            );
             assert_eq!(items.len(), 1);
+            // The id stays the answer key; the label the human reads carries no
+            // raw id or scope-reason token.
             assert_eq!(items[0].id, "C2");
+            assert_eq!(items[0].label, "Stored repechage bouts would duplicate on re-sync");
+            assert_eq!(items[0].file.as_deref(), Some("src/store.rs"));
+            assert_eq!(items[0].detail.as_deref(), Some("Reconcile stored bouts."));
             assert_eq!(
                 choices.iter().map(String::as_str).collect::<Vec<_>>(),
                 vec![CHOICE_IN_SCOPE, CHOICE_OUT_OF_SCOPE, CHOICE_FOLLOW_UP]
@@ -709,7 +813,7 @@ fn retried_verdict_does_not_suppress_its_own_pending_scope_findings() {
     // Simulate a prior apply pass that raised the scope decision and then failed
     // before `commit_applied_review_verdict` landed.
     let prior_decision = db
-        .test_raise_review_scope_gate_decision(&root, &root_id, &proposal_id, 42, &[scoped_c2_finding()])
+        .test_raise_review_scope_gate_decision(&root, &root_id, &proposal_id, 42, super::PR_URL, &[scoped_c2_finding()])
         .unwrap();
 
     // Retrying the same still-proposed verdict must not suppress its own rows.
@@ -786,7 +890,7 @@ fn superseded_retry_tombstones_previously_raised_scope_decision_and_removes_rows
     // Pre-materialize the scope decision as if an earlier attempt crashed before
     // bookkeeping commit.
     let prior_decision = db
-        .test_raise_review_scope_gate_decision(&root, &root_id, &proposal_id, 42, &[scoped_c2_finding()])
+        .test_raise_review_scope_gate_decision(&root, &root_id, &proposal_id, 42, super::PR_URL, &[scoped_c2_finding()])
         .unwrap();
     assert_eq!(
         db.review_scope_stats(&Default::default()).unwrap().totals.findings_held,
@@ -838,7 +942,7 @@ fn stale_head_retry_tombstones_scope_decision_raised_by_failed_prior_pass() {
     // A prior pass raised the decision and failed before its bookkeeping
     // commit; then the PR head moved before the retry.
     let prior_decision = db
-        .test_raise_review_scope_gate_decision(&root, &root_id, &proposal_id, 42, &[scoped_c2_finding()])
+        .test_raise_review_scope_gate_decision(&root, &root_id, &proposal_id, 42, super::PR_URL, &[scoped_c2_finding()])
         .unwrap();
     assert_eq!(
         db.review_scope_stats(&Default::default()).unwrap().totals.findings_held,

@@ -1122,6 +1122,24 @@ pub struct OperatorQuestion {
     pub explanation: String,
 }
 
+/// What a per-item decision card is about: the PR under review and the work
+/// item that owns it. Carried in the stored question rather than on the
+/// decision row so a reader can link to both without parsing title text. Every
+/// field is optional because the engine fills only what it can resolve; a
+/// reader renders whichever links are present.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OperatorQuestionSubject {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item_name: Option<String>,
+}
+
 /// Counts that turn a `create_prerequisite_task` question into split-vs-bypass.
 ///
 /// The affirmative answer (`Split`) still creates `name`. The other
@@ -1240,6 +1258,10 @@ pub enum OperatorAnswerType {
     PerItemChoice {
         items: Vec<OperatorChoiceItem>,
         choices: Vec<String>,
+        /// The PR and work item the items belong to, when the engine raised
+        /// the decision on their behalf.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subject: Option<OperatorQuestionSubject>,
     },
 }
 
@@ -1249,6 +1271,25 @@ pub enum OperatorAnswerType {
 pub struct OperatorChoiceItem {
     pub id: String,
     pub label: String,
+    /// File the item concerns, when it concerns one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// Longer explanation of the item (what is missing, why it matters, the
+    /// suggested fix), shown expandable under the label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl OperatorChoiceItem {
+    /// An item with only an id and a label.
+    pub fn plain(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            file: None,
+            detail: None,
+        }
+    }
 }
 
 /// Closed set of engine-executable item dispositions for a multiple-choice option.
@@ -1461,7 +1502,7 @@ impl OperatorAnswerType {
                     return Err("multiple-choice `choices` must match `options` labels in order".into());
                 }
             }
-            Self::PerItemChoice { items, choices } => {
+            Self::PerItemChoice { items, choices, .. } => {
                 if items.is_empty() {
                     return Err("a per-item choice question needs at least one item".into());
                 }
@@ -1540,7 +1581,7 @@ impl OperatorAnswerType {
                     Err(format!("`{value}` is not one of the offered choices"))
                 }
             }
-            (Self::PerItemChoice { items, choices }, OperatorAnswer::PerItemChoice { choices: selected }) => {
+            (Self::PerItemChoice { items, choices, .. }, OperatorAnswer::PerItemChoice { choices: selected }) => {
                 for item in items {
                     let Some(value) = selected.get(&item.id) else {
                         return Err(format!("missing choice for item `{}`", item.id));
@@ -1766,6 +1807,54 @@ impl std::error::Error for OperatorQuestionError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn per_item_question_stored_before_subjects_and_item_details_still_parses() {
+        let stored = serde_json::json!({
+            "text": "Pick",
+            "answer_type": {
+                "kind": "per_item_choice",
+                "items": [{"id": "C1", "label": "C1 [A] (a.rs) Title"}],
+                "choices": ["In", "Out"]
+            },
+            "explanation": "Old text."
+        });
+        let question: OperatorQuestion = serde_json::from_value(stored.clone()).unwrap();
+        let OperatorAnswerType::PerItemChoice { items, subject, .. } = &question.answer_type else {
+            panic!("expected per-item choice");
+        };
+        assert_eq!(subject, &None);
+        assert_eq!((items[0].file.as_deref(), items[0].detail.as_deref()), (None, None));
+        // Absent optional fields stay absent on the wire.
+        assert_eq!(serde_json::to_value(&question).unwrap(), stored);
+    }
+
+    #[test]
+    fn subject_and_item_detail_round_trip() {
+        let question = OperatorQuestion {
+            text: "Pick".into(),
+            answer_type: OperatorAnswerType::PerItemChoice {
+                items: vec![OperatorChoiceItem {
+                    id: "C1".into(),
+                    label: "Title".into(),
+                    file: Some("a.rs".into()),
+                    detail: Some("Why it matters.".into()),
+                }],
+                choices: vec!["In".into(), "Out".into()],
+                subject: Some(OperatorQuestionSubject {
+                    pr_number: Some(7),
+                    pr_url: Some("https://github.com/o/r/pull/7".into()),
+                    work_item_id: Some("task_1".into()),
+                    work_item_name: Some("Work".into()),
+                }),
+            },
+            explanation: "Text.".into(),
+        };
+        let json = serde_json::to_value(&question).unwrap();
+        assert_eq!(json["answer_type"]["subject"]["pr_number"], 7);
+        assert_eq!(json["answer_type"]["items"][0]["detail"], "Why it matters.");
+        assert_eq!(serde_json::from_value::<OperatorQuestion>(json).unwrap(), question);
+    }
 
     #[test]
     fn question_and_answer_round_trip_and_reserved_tags_are_rejected() {

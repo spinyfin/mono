@@ -164,6 +164,105 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
         XCTAssertEqual(legacy, try renderRow(), "Invalid legacy labels fall back to Yes/No")
     }
 
+    // MARK: Per-item (review-scope) decisions
+
+    private static let scopeChoices = [
+        "In scope: add to a revision",
+        "Out of scope: drop",
+        "Separate work: propose a follow-up",
+    ]
+
+    private func scopeItems(_ count: Int) -> [OperatorChoiceItem] {
+        (1...count).map { index in
+            OperatorChoiceItem(
+                id: "f\(index)",
+                label: "Finding \(index) summary",
+                file: "src/file\(index).rs",
+                detail: "The reviewer's detail for finding \(index)."
+            )
+        }
+    }
+
+    private func scopePresentation(items: Int, choices: [String]? = nil) -> OperatorQuestionPresentation {
+        var question = presentation(
+            text: "A review finding goes beyond what PR #42 set out to do. What should happen to it?",
+            explanation: "Each finding is held until you decide."
+        )
+        question.choices = choices ?? Self.scopeChoices
+        question.choiceItems = scopeItems(items)
+        question.subject = OperatorQuestionSubject(
+            prNumber: 42,
+            prURL: "https://github.com/o/r/pull/42",
+            workItemID: "task_1",
+            workItemName: "Rework the importer"
+        )
+        return question
+    }
+
+    func testOneItemDecisionLaysOutEveryChoiceInlineRatherThanBehindAMenu() throws {
+        let three = fittingHeight(of: scopePresentation(items: 1))
+        let one = fittingHeight(of: scopePresentation(items: 1, choices: [Self.scopeChoices[0]]))
+        guard one > 0 else {
+            throw XCTSkip("host did not lay the view out; offscreen SwiftUI sizing unavailable")
+        }
+        XCTAssertGreaterThan(
+            three, one + 30,
+            "all three choices must occupy their own rows on the card, not collapse into a one-row menu"
+        )
+        let rep = try render(scopePresentation(items: 1))
+        XCTAssertFalse(isUniformlyBlank(rep))
+    }
+
+    func testThreeItemDecisionShowsEveryItemsChoicesInline() throws {
+        let one = fittingHeight(of: scopePresentation(items: 1))
+        let three = fittingHeight(of: scopePresentation(items: 3))
+        guard one > 0 else {
+            throw XCTSkip("host did not lay the view out; offscreen SwiftUI sizing unavailable")
+        }
+        // Each extra item adds its summary, file and three choice rows.
+        XCTAssertGreaterThan(three, one + 2 * 90, "every item must show its own set of choice buttons")
+    }
+
+    func testSelectedChoiceIsDrawnDifferentlyFromUnselected() throws {
+        func rep(_ selection: String?) throws -> Data? {
+            try renderView(
+                OperatorQuestionItemChoiceButtons(
+                    itemID: "f1", choices: Self.scopeChoices, selection: selection, onSelect: { _ in }
+                )
+                .padding(12)
+                .frame(width: width)
+            ).representation(using: .png, properties: [:])
+        }
+        let none = try rep(nil)
+        let first = try rep(Self.scopeChoices[0])
+        let second = try rep(Self.scopeChoices[1])
+        guard let none else { throw XCTSkip("render produced no PNG") }
+        XCTAssertNotEqual(none, first, "choosing an option must mark it")
+        XCTAssertNotEqual(first, second, "the mark must follow the chosen option")
+    }
+
+    func testSubmitNeedsAnOfferedChoiceForEveryItem() {
+        let items = scopeItems(3)
+        let choices = Self.scopeChoices
+        XCTAssertFalse(OperatorQuestionItemChoiceButtons.isComplete(items: items, choices: choices, selections: [:]))
+        XCTAssertFalse(
+            OperatorQuestionItemChoiceButtons.isComplete(
+                items: items, choices: choices, selections: ["f1": choices[0], "f2": choices[1]]
+            )
+        )
+        XCTAssertFalse(
+            OperatorQuestionItemChoiceButtons.isComplete(
+                items: items, choices: choices, selections: ["f1": choices[0], "f2": choices[1], "f3": "not offered"]
+            )
+        )
+        XCTAssertTrue(
+            OperatorQuestionItemChoiceButtons.isComplete(
+                items: items, choices: choices,
+                selections: ["f1": choices[0], "f2": choices[1], "f3": choices[2]]
+            )
+        )
+    }
+
     private func presentation(
         text: String = "Approve bypass of the 30 max file limit (48 needed)?",
         explanation: String = "Sweeps 48 files.",

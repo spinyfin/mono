@@ -29,7 +29,7 @@ pub fn create_in_tx(
         OperatorAnswerType::MultipleChoice { choices, .. } => {
             ("multiple_choice", Some(serde_json::to_string(choices)?))
         }
-        OperatorAnswerType::PerItemChoice { items, choices } => (
+        OperatorAnswerType::PerItemChoice { items, choices, .. } => (
             "per_item_choice",
             Some(serde_json::to_string(&serde_json::json!({
                 "items": items,

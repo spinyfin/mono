@@ -141,7 +141,9 @@ impl WorkDb {
             "SELECT t.id, t.product_id, t.pr_url, t.created_at,
                     {CI_SIGNAL_EXISTS_COLUMNS}
              FROM tasks t
-             WHERE t.deleted_at IS NULL AND t.status NOT IN ('done', 'archived') AND t.kind != 'revision' AND t.pr_url IS NOT NULL"
+             WHERE t.deleted_at IS NULL AND t.status NOT IN ('done', 'archived') AND t.kind != 'revision' AND t.pr_url IS NOT NULL
+                    AND {binds}",
+            binds = super::review_scope_gate::binds_pr_lifecycle_sql("t.created_via"),
         ))?;
         let rows = stmt.query_map([], |r| {
             let id: String = r.get(0)?;

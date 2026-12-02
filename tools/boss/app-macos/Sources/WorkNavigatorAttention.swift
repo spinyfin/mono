@@ -44,7 +44,8 @@ struct WorkNavigatorAttention: View {
                 OperatorQuestionBody(
                     question: presentation,
                     onAnswer: { context.model.answerOperatorQuestion(for: task, answer: $0) },
-                    onDismiss: { context.model.dismissOperatorQuestion(for: task) }
+                    onDismiss: { context.model.dismissOperatorQuestion(for: task) },
+                    onOpenWorkItem: { context.model.selectNavigatorRoot($0) }
                 )
                 .disabled(context.isReadOnly)
             case .group(let group):

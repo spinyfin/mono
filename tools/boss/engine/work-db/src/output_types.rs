@@ -285,6 +285,7 @@ impl WorkDb {
     /// [`Self::list_chores_stranded_blocked_remediation`]). Those queries
     /// differ only in their state predicate; everything else — the
     /// chore-like kind filter, the bound-PR and soft-delete guards, the
+    /// skip of review-scope decision chores (display-only `pr_url`), the
     /// projection, the row mapping, and the oldest-first ordering — is
     /// identical, so it lives here.
     ///
@@ -302,7 +303,9 @@ impl WorkDb {
                AND t.pr_url IS NOT NULL
                AND t.pr_url != ''
                AND t.deleted_at IS NULL
+               AND {binds}
              ORDER BY t.updated_at ASC",
+            binds = super::review_scope_gate::binds_pr_lifecycle_sql("t.created_via"),
         ))?;
         let rows = stmt.query_map([], |row| {
             Ok(PendingMergeCheck {

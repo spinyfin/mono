@@ -2507,16 +2507,11 @@ mod scope_choice_tests {
     fn per_item_type() -> OperatorAnswerType {
         OperatorAnswerType::PerItemChoice {
             items: vec![
-                OperatorChoiceItem {
-                    id: "C1".into(),
-                    label: "C1 finding".into(),
-                },
-                OperatorChoiceItem {
-                    id: "C2".into(),
-                    label: "C2 finding".into(),
-                },
+                OperatorChoiceItem::plain("C1", "C1 finding"),
+                OperatorChoiceItem::plain("C2", "C2 finding"),
             ],
             choices: vec!["In scope".into(), "Out of scope".into()],
+            subject: None,
         }
     }
 

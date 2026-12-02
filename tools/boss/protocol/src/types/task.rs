@@ -219,13 +219,15 @@ pub struct CreateChoreInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind_override: Option<TaskKind>,
 
-    /// Short id of the task whose PR-review produced this follow-up.
-    /// Set only when `kind_override = Followup`; ignored for plain chores.
+    /// Short id of the work item this chore refers back to. Written for
+    /// follow-ups (`kind_override = Followup`) and for review-scope decision
+    /// chores (`created_via` starting `pr_review:scope:`), which record the
+    /// PR-owning work item. Unused for other plain chores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_task_short_id: Option<i64>,
 
-    /// GitHub PR number that was under review when the findings were filed.
-    /// Set only when `kind_override = Followup`; ignored for plain chores.
+    /// GitHub PR number this chore refers back to. Written for follow-ups
+    /// and for review-scope decision chores. Unused for other plain chores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_pr_number: Option<i64>,
 }
@@ -1308,16 +1310,15 @@ pub struct Task {
     #[serde(default)]
     pub doc_link_state: Option<ProjectDesignDocState>,
 
-    /// Per-product short id of the task whose PR-review produced this
-    /// follow-up. Set only on `kind = 'followup'` rows created by
-    /// `block_pending_revisions_on_parent_close` when the reviewed PR
-    /// merges before all findings are addressed. `None` for every other
-    /// task kind.
+    /// Per-product short id of the work item this row refers back to.
+    /// Set on `kind = 'followup'` rows created when a reviewed PR merges
+    /// before findings are addressed, and on review-scope decision chores
+    /// (the PR-owning work item). `None` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_task_short_id: Option<i64>,
 
-    /// GitHub PR number that was under review when the findings were
-    /// filed. Set only on `kind = 'followup'` rows; `None` otherwise.
+    /// GitHub PR number this row refers back to. Set on follow-up rows
+    /// and on review-scope decision chores; `None` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_pr_number: Option<i64>,
 

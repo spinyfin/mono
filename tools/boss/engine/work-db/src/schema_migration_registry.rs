@@ -696,6 +696,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: review_guide_jobs::migrate_terminal_observations,
         },
         Migration {
+            id: review_scope_gate::PR_LINKS_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: review_scope_gate::migrate_review_scope_decision_pr_links,
+        },
+        Migration {
             id: "20261130_1630_review_scope_decisions".into(),
             legacy_version: None,
             apply: review_scope_gate::migrate_review_scope_decisions,
