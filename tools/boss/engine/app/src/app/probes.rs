@@ -328,6 +328,46 @@ pub(super) enum ProbeDispatchOutcome {
     RequeuedAfterFailure,
 }
 
+/// What putting a claimed probe back on the queue did.
+///
+/// Distinct from a boolean so a cancel-out (`Withdrawn`) is not reported as a
+/// requeue: the probe is in no queue and its record is
+/// [`ProbeDeliveryState::Dropped`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProbeRequeueOutcome {
+    /// The probe is at the front of the run's queue again, same id.
+    Requeued,
+    /// The returning notice and a notice queued meanwhile cancelled out.
+    /// Neither is on the queue; both records are [`ProbeDeliveryState::Dropped`].
+    Withdrawn,
+    /// The run is gone, so the probe was settled [`ProbeDeliveryState::Abandoned`]
+    /// instead of being queued against nothing that will drain it.
+    Abandoned,
+}
+
+/// Claim release plus the queue transition, returned together because they
+/// happen in one critical section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReleasedReservation {
+    pub(super) outcome: ProbeRequeueOutcome,
+    pub(super) deferred_completion: bool,
+}
+
+fn take_matching_in_flight_claim(
+    claims: &mut HashMap<String, InFlightProbe>,
+    run_id: &str,
+    probe_id: &str,
+) -> Option<InFlightProbe> {
+    if claims.get(run_id)?.probe_id != probe_id || claims.get(run_id)?.reply_reading {
+        return None;
+    }
+    let mut claim = claims.remove(run_id)?;
+    if let Some(previous) = claim.previous_reply.take() {
+        claims.insert(run_id.to_owned(), *previous);
+    }
+    Some(claim)
+}
+
 impl ProbeDispatchOutcome {
     pub(super) fn as_str(self) -> &'static str {
         match self {
@@ -932,6 +972,18 @@ impl ServerState {
         edit_is_newer: bool,
     ) -> Option<TaskUpdateQueued> {
         let mut pending = self.pending_probes.lock().expect("pending_probes mutex poisoned");
+        self.queue_task_update_into(&mut pending, run_id, edit, edit_is_newer)
+    }
+
+    /// [`Self::queue_task_update_probe`] against an already-held `pending_probes`
+    /// map. Lock order is `in_flight_probes` → `pending_probes` → `probe_lifecycle`.
+    fn queue_task_update_into(
+        &self,
+        pending: &mut HashMap<String, VecDeque<PendingProbe>>,
+        run_id: &str,
+        edit: super::task_update_notice::TaskEdit,
+        edit_is_newer: bool,
+    ) -> Option<TaskUpdateQueued> {
         let waiting = pending.get_mut(run_id).and_then(|queue| {
             queue.iter_mut().find_map(|probe| match &probe.origin {
                 ProbeOrigin::TaskUpdate(waiting_edit) => Some((waiting_edit.clone(), probe)),
@@ -956,7 +1008,6 @@ impl ServerState {
                     pending.remove(run_id);
                 }
             }
-            drop(pending);
             self.set_probe_lifecycle_detail(
                 &probe_id,
                 ProbeDeliveryState::Dropped,
@@ -1061,18 +1112,23 @@ impl ServerState {
     /// `run_id`. Used when a pane write fails after the probe was already
     /// claimed — a later delivery opportunity retries, and the caller's
     /// `probe_id` stays stable across the retry. Delivery sites should call
-    /// [`Self::release_probe_reservation`], which also frees the in-flight
-    /// slot.
+    /// [`Self::release_probe_reservation`], which frees the in-flight slot
+    /// and runs this merge in the same critical section.
     ///
     /// Refuses to re-queue against a run with no live slot mapping: nothing
     /// drains a run's queue after the run itself is gone (only
     /// [`Self::drain_pending_probes`] does, and its callers are teardown
     /// paths that already ran), so pushing a probe back on would leave it
     /// reading `queued` forever. In that case the probe is settled as
-    /// [`ProbeDeliveryState::Abandoned`] here instead, and this returns
-    /// `false` so the caller can report the outcome accurately.
-    pub(super) fn requeue_probe_front(&self, run_id: String, probe: PendingProbe) -> bool {
-        if self.worker_registry.slot_for_run(&run_id).is_none() && !self.spoke_probe_owner_remains(&run_id) {
+    /// [`ProbeDeliveryState::Abandoned`].
+    ///
+    /// Returns [`ProbeRequeueOutcome::Withdrawn`] when a returning
+    /// `[task-update]` notice and a notice queued meanwhile cancel out:
+    /// both records are [`ProbeDeliveryState::Dropped`] and the queue is
+    /// left without them.
+    #[cfg(test)]
+    pub(super) fn requeue_probe_front(&self, run_id: String, probe: PendingProbe) -> ProbeRequeueOutcome {
+        if !self.run_can_take_queued_probes(&run_id) {
             tracing::warn!(
                 run_id,
                 probe_id = %probe.probe_id,
@@ -1084,9 +1140,19 @@ impl ServerState {
                 ProbeDeliveryState::Abandoned,
                 Some("the pane write failed and the run was released before it could be retried".to_owned()),
             );
-            return false;
+            return ProbeRequeueOutcome::Abandoned;
         }
         let mut pending = self.pending_probes.lock().expect("pending_probes mutex poisoned");
+        self.finish_requeue(&mut pending, run_id, probe)
+    }
+
+    fn finish_requeue(
+        &self,
+        pending: &mut HashMap<String, VecDeque<PendingProbe>>,
+        run_id: String,
+        probe: PendingProbe,
+    ) -> ProbeRequeueOutcome {
+        let returning_id = probe.probe_id.clone();
         let mut probe = probe;
         let mut superseded = None;
         if let ProbeOrigin::TaskUpdate(returning) = probe.origin.clone()
@@ -1107,12 +1173,13 @@ impl ServerState {
                     probe.origin = ProbeOrigin::TaskUpdate(merged);
                 }
                 None => {
-                    // The edits cancel out: nothing left to tell the worker.
                     if queue.is_empty() {
                         pending.remove(&run_id);
                     }
-                    drop(pending);
-                    for id in [probe.probe_id.as_str(), superseded.as_deref().unwrap_or_default()] {
+                    for id in [returning_id.as_str(), superseded.as_deref().unwrap_or_default()] {
+                        if id.is_empty() {
+                            continue;
+                        }
                         self.set_probe_lifecycle_detail(
                             id,
                             ProbeDeliveryState::Dropped,
@@ -1122,12 +1189,11 @@ impl ServerState {
                             ),
                         );
                     }
-                    return true;
+                    return ProbeRequeueOutcome::Withdrawn;
                 }
             }
         }
         pending.entry(run_id).or_default().push_front(probe);
-        drop(pending);
         if let Some(id) = superseded {
             self.set_probe_lifecycle_detail(
                 &id,
@@ -1135,7 +1201,7 @@ impl ServerState {
                 Some("folded into the earlier task-update notice that came back to the queue".to_owned()),
             );
         }
-        true
+        ProbeRequeueOutcome::Requeued
     }
 
     fn allocate_probe_id(&self) -> String {
@@ -1390,13 +1456,72 @@ impl ServerState {
     /// the queue with its id intact (callers waiting on the matching
     /// `ProbeReplied` must not see their id reissued) and the run's in-flight
     /// slot is freed for the next attempt — unless the run's slot mapping is
-    /// already gone, in which case [`Self::requeue_probe_front`] settles the
-    /// probe as `Abandoned` instead. Returns `true` when the probe was
-    /// requeued, `false` when it was abandoned, so the caller can report the
-    /// outcome it actually recorded rather than assuming a requeue.
-    pub(super) fn release_probe_reservation(&self, run_id: &str, probe: PendingProbe) -> bool {
-        self.take_in_flight_probe_if(run_id, &probe.probe_id, |_| true);
-        self.requeue_probe_front(run_id.to_owned(), probe)
+    /// already gone, in which case the probe is settled `Abandoned` instead.
+    ///
+    /// Claim release and the pending-queue merge are one operation under the
+    /// `in_flight_probes` → `pending_probes` lock order. A concurrent
+    /// dispatcher cannot claim a notice queued meanwhile in the window
+    /// between those two steps: it blocks on `in_flight_probes` until the
+    /// returning notice has been merged (older edit first, later probe id
+    /// settled `Dropped`) or both have cancelled out (`Withdrawn`).
+    pub(super) fn release_probe_reservation(&self, run_id: &str, probe: PendingProbe) -> ReleasedReservation {
+        let mut in_flight = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
+        // Hold `pending_probes` before dropping the claim so a dispatcher
+        // blocked on `in_flight_probes` cannot observe an empty slot with
+        // the waiting notice still unmerged.
+        let mut pending = self.pending_probes.lock().expect("pending_probes mutex poisoned");
+        let deferred_completion = take_matching_in_flight_claim(&mut in_flight, run_id, &probe.probe_id)
+            .is_some_and(|claim| claim.deferred_completion);
+        let outcome = if !self.run_can_take_queued_probes(run_id) {
+            tracing::warn!(
+                run_id,
+                probe_id = %probe.probe_id,
+                "pane write failed and the run's slot mapping is already gone; \
+                 abandoning instead of re-queuing against a dead run",
+            );
+            self.set_probe_lifecycle_detail(
+                &probe.probe_id,
+                ProbeDeliveryState::Abandoned,
+                Some("the pane write failed and the run was released before it could be retried".to_owned()),
+            );
+            ProbeRequeueOutcome::Abandoned
+        } else {
+            self.finish_requeue(&mut pending, run_id.to_owned(), probe)
+        };
+        ReleasedReservation {
+            outcome,
+            deferred_completion,
+        }
+    }
+
+    /// Drop the in-flight claim and put `edit` back on the queue in the same
+    /// critical section, so a notice queued while the interrupt was in flight
+    /// is merged rather than claimed by a dispatcher that saw the empty slot.
+    ///
+    /// The failed probe keeps its own lifecycle record; the worker is still
+    /// told about the edit under the waiting probe id, or a fresh one.
+    pub(super) fn release_claim_and_requeue_task_update(
+        &self,
+        run_id: &str,
+        failed_probe_id: &str,
+        edit: super::task_update_notice::TaskEdit,
+    ) -> bool {
+        let mut in_flight = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
+        let mut pending = self.pending_probes.lock().expect("pending_probes mutex poisoned");
+        let deferred_completion = take_matching_in_flight_claim(&mut in_flight, run_id, failed_probe_id)
+            .is_some_and(|claim| claim.deferred_completion);
+        if !self.run_can_take_queued_probes(run_id) {
+            return deferred_completion;
+        }
+        let requeued = self.queue_task_update_into(&mut pending, run_id, edit, false);
+        tracing::info!(
+            run_id,
+            failed_probe_id,
+            ?requeued,
+            "task-update: the worker's turn could not be interrupted; notice re-queued for its next \
+             boundary",
+        );
+        deferred_completion
     }
 
     /// True when at least one probe is queued (not yet written into the
@@ -1860,11 +1985,7 @@ impl ServerState {
         if !eligible(claims.get(run_id)?, records.get(probe_id)?.state) {
             return None;
         }
-        let mut claim = claims.remove(run_id)?;
-        if let Some(previous) = claim.previous_reply.take() {
-            claims.insert(run_id.to_owned(), *previous);
-        }
-        Some(claim)
+        take_matching_in_flight_claim(&mut claims, run_id, probe_id)
     }
 
     /// Settle displaced reply contracts only after a confirmed interrupt.

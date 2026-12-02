@@ -15,7 +15,7 @@
 use super::*;
 
 use super::worker_pane_interaction::resume_into_long_tool_call;
-use crate::app::probes::{ProbeOrigin, ServerStateProbeQueuer, TaskUpdateQueued};
+use crate::app::probes::{ProbeOrigin, ProbeRequeueOutcome, ServerStateProbeQueuer, TaskUpdateQueued};
 use crate::app::task_update_notice::{TaskEdit, TaskSpec};
 use boss_engine_completion::nudge_breaker::NudgeBreaker;
 use boss_engine_completion::tests::{StubPrDetector, TestHarness};
@@ -362,8 +362,8 @@ async fn only_a_requested_probe_displaces_a_submitted_one() {
     assert_eq!(delivery.interrupt, boss_protocol::ProbeInterruptOutcome::NotAttempted);
     assert_eq!(server.probe_lifecycle_state(&nudge), Some(ProbeDeliveryState::Consumed));
 
-    // An explicitly requested interrupting probe is a deliberate preemption and keeps
-    // working as before.
+    // An explicitly requested interrupting probe is a deliberate preemption and may still
+    // claim the slot from a submitted probe.
     let requested = server.queue_probe(run_id.clone(), "stop and look at this".into(), false);
     assert!(
         server
@@ -454,7 +454,10 @@ async fn a_returned_notice_merges_with_the_one_queued_meanwhile() {
     else {
         panic!("nothing is waiting, so the edit queues a notice");
     };
-    assert!(server.release_probe_reservation(&run_id, claimed));
+    assert_eq!(
+        server.release_probe_reservation(&run_id, claimed).outcome,
+        ProbeRequeueOutcome::Requeued
+    );
     assert_eq!(server.pending_probe_count(&run_id), 1);
     assert_eq!(server.probe_lifecycle_state(&second), Some(ProbeDeliveryState::Dropped));
 
@@ -469,6 +472,140 @@ async fn a_returned_notice_merges_with_the_one_queued_meanwhile() {
     assert_eq!(queued.probe_id, first);
     assert!(queued.text.contains("- description: \"a\" → \"d\""), "{}", queued.text);
     assert_eq!(queued.text.matches("[task-update]").count(), 1);
+}
+
+/// Queue A→B, claim it, queue B→A while claimed, release: the edits cancel
+/// out, the queue is empty, and both records are Dropped — not "requeued".
+#[test]
+fn cancelling_edits_on_release_withdraws_both_notices() {
+    let (server, _dir) = test_server_state();
+    let run_id = register_working_worker_with_driver(&server, SLOT, Some("grok"));
+    install_live_tmux_delivery(&server, &run_id, SLOT, "boss-6");
+
+    let Some(TaskUpdateQueued::Queued(first)) = server.queue_task_update_probe(&run_id, described("a", "b"), true)
+    else {
+        panic!("the first edit queues a notice");
+    };
+    let claimed = server.try_reserve_probe_for_delivery(&run_id, None, 0).unwrap();
+    let Some(TaskUpdateQueued::Queued(second)) = server.queue_task_update_probe(&run_id, described("b", "a"), true)
+    else {
+        panic!("nothing is waiting, so the reverting edit queues a notice");
+    };
+    let released = server.release_probe_reservation(&run_id, claimed);
+    assert_eq!(released.outcome, ProbeRequeueOutcome::Withdrawn);
+    assert_eq!(server.pending_probe_count(&run_id), 0);
+    assert_eq!(server.probe_lifecycle_state(&first), Some(ProbeDeliveryState::Dropped));
+    assert_eq!(server.probe_lifecycle_state(&second), Some(ProbeDeliveryState::Dropped));
+}
+
+/// A dispatcher that tries to claim during release cannot take the waiting
+/// notice on its own: the claim is still held until the merge finishes. A
+/// second declined write then cancels against the merged notice, not against
+/// a stale older one queued behind it.
+#[test]
+fn releasing_a_claim_merges_before_a_dispatcher_can_claim_the_waiting_notice() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (server, _dir) = test_server_state();
+    let run_id = register_working_worker_with_driver(&server, SLOT, Some("grok"));
+    install_live_tmux_delivery(&server, &run_id, SLOT, "boss-6");
+
+    let Some(TaskUpdateQueued::Queued(first)) = server.queue_task_update_probe(&run_id, described("a", "b"), true)
+    else {
+        panic!("the first edit queues a notice");
+    };
+    let claimed = server.try_reserve_probe_for_delivery(&run_id, None, 0).unwrap();
+    let Some(TaskUpdateQueued::Queued(second)) = server.queue_task_update_probe(&run_id, described("b", "c"), true)
+    else {
+        panic!("nothing is waiting, so the later edit queues a notice");
+    };
+
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let dispatcher = {
+        let server = std::sync::Arc::clone(&server);
+        let run_id = run_id.clone();
+        let stop = std::sync::Arc::clone(&stop);
+        std::thread::spawn(move || {
+            loop {
+                if let Some(probe) = server.try_reserve_probe_for_delivery(&run_id, None, 0) {
+                    return Some(probe);
+                }
+                if stop.load(Ordering::SeqCst) {
+                    return None;
+                }
+                std::thread::yield_now();
+            }
+        })
+    };
+
+    let released = server.release_probe_reservation(&run_id, claimed);
+    assert_eq!(released.outcome, ProbeRequeueOutcome::Requeued);
+    stop.store(true, Ordering::SeqCst);
+    let raced = dispatcher.join().expect("dispatcher thread");
+
+    assert_eq!(
+        server.probe_lifecycle_state(&second),
+        Some(ProbeDeliveryState::Dropped),
+        "the waiting notice must be folded, not claimed on its own",
+    );
+
+    let merged = match raced {
+        Some(probe) => {
+            assert_eq!(
+                probe.probe_id, first,
+                "a dispatcher that lands during release claims the merged notice"
+            );
+            probe
+        }
+        None => server
+            .try_reserve_probe_for_delivery(&run_id, None, 0)
+            .expect("the merged notice is still claimable"),
+    };
+    assert_eq!(merged.probe_id, first);
+    assert!(merged.text.contains("- description: \"a\" → \"c\""), "{}", merged.text);
+
+    let Some(TaskUpdateQueued::Queued(third)) = server.queue_task_update_probe(&run_id, described("c", "a"), true)
+    else {
+        panic!("nothing is waiting while the merged notice is claimed");
+    };
+    let second_release = server.release_probe_reservation(&run_id, merged);
+    assert_eq!(second_release.outcome, ProbeRequeueOutcome::Withdrawn);
+    assert_eq!(server.pending_probe_count(&run_id), 0);
+    assert_eq!(server.probe_lifecycle_state(&first), Some(ProbeDeliveryState::Dropped));
+    assert_eq!(server.probe_lifecycle_state(&third), Some(ProbeDeliveryState::Dropped));
+}
+
+/// The interrupting declined-write path reports Dropped when the returning
+/// notice cancels out, not Queued/"re-queued".
+#[tokio::test(start_paused = true)]
+async fn a_declined_write_that_cancels_out_reports_dropped() {
+    use crate::app::probe_interrupt::requeue_after_write_declined;
+    use boss_protocol::ProbeInterruptOutcome;
+
+    let (server, _dir) = test_server_state();
+    let run_id = register_working_worker_with_driver(&server, SLOT, Some("grok"));
+    install_live_tmux_delivery(&server, &run_id, SLOT, "boss-6");
+
+    let Some(TaskUpdateQueued::Queued(_)) = server.queue_task_update_probe(&run_id, described("a", "b"), true) else {
+        panic!("the first edit queues a notice");
+    };
+    let claimed = server.try_reserve_probe_for_delivery(&run_id, None, 0).unwrap();
+    assert!(
+        server
+            .queue_task_update_probe(&run_id, described("b", "a"), true)
+            .is_some()
+    );
+    let outcome = requeue_after_write_declined(
+        &server,
+        &run_id,
+        claimed,
+        ProbeInterruptOutcome::Interrupted,
+        1,
+        "write declined",
+    )
+    .await;
+    assert_eq!(outcome.state, ProbeDeliveryState::Dropped);
+    assert_eq!(server.pending_probe_count(&run_id), 0);
 }
 
 /// With nothing in flight, an engine message still takes its turn: a nudge

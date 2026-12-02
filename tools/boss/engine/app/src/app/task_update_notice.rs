@@ -133,7 +133,7 @@ impl ServerState {
         }
     }
 
-    fn run_can_take_queued_probes(&self, run_id: &str) -> bool {
+    pub(super) fn run_can_take_queued_probes(&self, run_id: &str) -> bool {
         self.worker_registry.slot_for_run(run_id).is_some() || self.spoke_probe_owner_remains(run_id)
     }
 
@@ -189,32 +189,6 @@ impl ServerState {
             state = delivery.state.as_str(),
             interrupt = delivery.interrupt.as_str(),
             "task-update: interrupting delivery settled",
-        );
-    }
-
-    /// Put a notice whose interrupting delivery wrote nothing back on the
-    /// queue for the worker's next boundary, ahead of any later edit that
-    /// queued behind it meanwhile (the two are folded into one notice).
-    ///
-    /// The probe that failed keeps its `InterruptFailed` record — that
-    /// attempt did fail, and says so — while the worker is still told about
-    /// the edit, under a fresh probe id, once it reaches a boundary.
-    pub(super) fn requeue_task_update_after_failed_interrupt(
-        &self,
-        run_id: &str,
-        failed_probe_id: &str,
-        edit: TaskEdit,
-    ) {
-        if !self.run_can_take_queued_probes(run_id) {
-            return;
-        }
-        let requeued = self.queue_task_update_probe(run_id, edit, false);
-        tracing::info!(
-            run_id,
-            failed_probe_id,
-            ?requeued,
-            "task-update: the worker's turn could not be interrupted; notice re-queued for its next \
-             boundary",
         );
     }
 }
