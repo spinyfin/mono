@@ -1,0 +1,54 @@
+//! Acknowledge a merge only after its local continuation is durable.
+use super::*;
+
+pub(super) async fn accept(
+    work_db: &WorkDb,
+    publisher: &dyn boss_execution_contracts::ExecutionPublisher,
+    event_bus: &EventBus,
+    identity: (&str, &str, &str),
+    reply: (&Arc<SessionSink>, &str),
+    head_sha: &str,
+    reply_already_sent: bool,
+) {
+    let (product_id, work_item_id, pr_url) = identity;
+    let (sink, request_id) = reply;
+    match work_db.record_waiting_merge_intent(work_item_id, pr_url, head_sha) {
+        Ok(_) => {
+            if !reply_already_sent {
+                send_response(
+                    sink,
+                    request_id,
+                    FrontendEvent::MergeWhenReadyAccepted {
+                        work_item_id: work_item_id.to_owned(),
+                        pr_url: pr_url.to_owned(),
+                        action: merge_when_ready::MergeAction::Requested.as_str().to_owned(),
+                    },
+                );
+            }
+            event_bus.publish(Event::PrReconcileRequested {
+                pr_url: pr_url.to_owned(),
+            });
+            publisher
+                .publish_work_item_changed(product_id, work_item_id, "merge_waiting_for_checks")
+                .await;
+        }
+        Err(err) => {
+            tracing::error!(?err, work_item_id, "could not save waiting merge request");
+            let message = "Could not save the merge request. Try merging again.".to_owned();
+            if reply_already_sent {
+                surface_ci_rebase_card_detail(
+                    work_db,
+                    publisher,
+                    product_id,
+                    work_item_id,
+                    pr_url,
+                    &message,
+                    "merge_wait_save_failed",
+                )
+                .await;
+            } else {
+                refuse_merge_when_ready(sink, request_id, work_item_id, message);
+            }
+        }
+    }
+}

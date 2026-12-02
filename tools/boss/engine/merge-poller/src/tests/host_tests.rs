@@ -36,13 +36,15 @@ enum HostCall {
 }
 
 /// Records every call and answers the conflict questions with fixed values.
-#[derive(Default)]
+#[derive(Default, bon::Builder)]
+#[builder(on(String, into))]
 struct RecordingHost {
     calls: StdMutex<Vec<HostCall>>,
     conflict_flagged: bool,
     conflict_retired: bool,
     moot_closed: usize,
     resumes: StdMutex<Vec<String>>,
+    waiting_probes: StdMutex<Vec<PrLifecycleState>>,
 }
 
 impl RecordingHost {
@@ -86,6 +88,16 @@ impl ConflictHandling for RecordingHost {
             raw_merge_state_status: cleared.raw_merge_state_status.to_owned(),
         });
         self.conflict_retired
+    }
+
+    async fn resume_waiting_merge(
+        &self,
+        _: &WorkDb,
+        _: &dyn ExecutionPublisher,
+        _: &PendingMergeCheck,
+        probe: &PrLifecycleProbe,
+    ) {
+        self.waiting_probes.lock().unwrap().push(probe.state.clone());
     }
 
     async fn resume_merge_after_conflict(&self, _: &WorkDb, _: &dyn ExecutionPublisher, candidate: &PendingMergeCheck) {
@@ -509,15 +521,33 @@ async fn merge_resumption_is_offered_only_for_clean_unparked_prs() {
         let (_product, chore) = make_chore_in_review(&db, "C-resume-gate", pr);
         if parked {
             park(&db, &chore);
+            // Parked rows normally receive only a shallow lifecycle probe. A
+            // still-live GitHub submission requires the full observation that
+            // exercises the continuation hook, while parking still forbids
+            // automatic conflict resumption.
+            db.record_github_merge_intent(
+                boss_work_db::GithubMergeIntentInsertInput::builder()
+                    .work_item_id(&chore)
+                    .pr_url(pr)
+                    .head_sha("head-1")
+                    .build(),
+                &boss_engine_storage_values::merge_queue_section::queued_no_position_detail(),
+            )
+            .unwrap();
         }
         let probe = StubProbe::new();
-        probe.set_with_base_head(pr, state, "base-1", "head-1");
+        probe.set_with_base_head(pr, state.clone(), "base-1", "head-1");
         let publisher = Arc::new(RecordingPublisher::default());
         let host = RecordingHost::default();
 
         run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, Some(&host)).await;
 
         assert_eq!(host.resumes.lock().unwrap().len(), expected, "{label}");
+        assert_eq!(
+            *host.waiting_probes.lock().unwrap(),
+            [state],
+            "waiting requests receive even conflict and parked observations: {label}"
+        );
     }
 }
 

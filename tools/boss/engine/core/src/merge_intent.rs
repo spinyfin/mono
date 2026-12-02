@@ -150,6 +150,10 @@ fn settle(db: &WorkDb, candidate: &PendingMergeCheck) -> anyhow::Result<Option<M
     let Some(intent) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
         return Ok(None);
     };
+    // The waiting continuation owns this request until it submits or pauses it.
+    if intent.reason.as_deref() == Some("waiting_for_checks") {
+        return Ok(None);
+    }
     if db.is_parked_or_assume_not(&candidate.work_item_id, "settle merge intent") {
         return Ok(None);
     }

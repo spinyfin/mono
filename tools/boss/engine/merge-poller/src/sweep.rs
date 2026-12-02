@@ -898,6 +898,10 @@ pub(crate) async fn sweep_one(
         None => work_db.is_parked_or_assume_not(&candidate.work_item_id, "merge poller sweep"),
     };
     let parked_for_action = || parked || work_db.is_parked_or_assume_not(&candidate.work_item_id, "merge poller sweep");
+    if let Some(host) = host {
+        host.resume_waiting_merge(work_db, publisher, candidate, &probe_result)
+            .await;
+    }
     match &probe_result.state {
         PrLifecycleState::Merged => {
             let _ = work_db.clear_ci_merge_rebase(&candidate.work_item_id);

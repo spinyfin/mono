@@ -59,6 +59,12 @@ final class MergeIntentTests: XCTestCase {
         return WorkCardSnapshot.build(task: task, context: context).liveStatus
     }
 
+    func testWaitingMergeShowsEngineStatus() {
+        let intent = WorkMergeIntent(status: "active", detail: "Will merge when checks pass")
+        XCTAssertEqual(intent.standingLabel(inMergingSection: false), "Will merge when checks pass")
+        XCTAssertNil(intent.standingLabel(inMergingSection: true))
+    }
+
     func testDecodesAStandingAndAnEndedRequest() throws {
         let standing = try XCTUnwrap(reviewTask(mergeIntent: intentPayload(status: "active")).mergeIntent)
         XCTAssertTrue(standing.isActive)

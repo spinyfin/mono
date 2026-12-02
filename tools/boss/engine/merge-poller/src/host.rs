@@ -128,6 +128,16 @@ pub trait ConflictHandling: Send + Sync {
         cleared: ConflictCleared<'_>,
     ) -> bool;
 
+    /// Reconcile an engine-held request using this pass's live GitHub observation.
+    async fn resume_waiting_merge(
+        &self,
+        _work_db: &WorkDb,
+        _publisher: &dyn ExecutionPublisher,
+        _candidate: &PendingMergeCheck,
+        _probe: &PrLifecycleProbe,
+    ) {
+    }
+
     /// Continue a human-requested merge after a definitive clean probe.
     async fn resume_merge_after_conflict(
         &self,
