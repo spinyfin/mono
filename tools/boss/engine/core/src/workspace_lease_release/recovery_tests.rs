@@ -1069,12 +1069,7 @@ async fn absent_lease_live_waits_for_occupancy_before_preserving() {
     db.record_workspace_lease_generation(&execution.id, "lease", 1).unwrap();
     kill_worker(&db, &execution);
     let registry = HandoffRegistry(vec![registry_row(&repo.worker, "free", None, Some(1))]);
-    let occupied = || async {
-        ProcessSnapshot {
-            cwds: vec![(std::process::id() + 1, repo.worker.canonicalize().unwrap())],
-            complete: true,
-        }
-    };
+    let occupied = || async { OccupiedOccupancy };
     let first = run_one_pass_with_occupancy(&db, &registry, &LiveWorkerStateRegistry::new(), occupied).await;
     assert_eq!((first.released, first.kept), (0, 1), "{first:?}");
     assert_eq!(

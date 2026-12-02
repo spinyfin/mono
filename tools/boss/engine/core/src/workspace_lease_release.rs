@@ -374,9 +374,7 @@ async fn run_one_pass_with_occupancy<O: WorkspaceOccupancy, Fut: Future<Output =
                     )
                 }
                 None => {
-                    format!(
-                        "no shell PID was recorded (live registration: {registered}) and death is unconfirmed"
-                    )
+                    format!("no shell PID was recorded (live registration: {registered}) and death is unconfirmed")
                 }
             };
             raise_attention(

@@ -174,6 +174,7 @@ impl ServerState {
         execution_id: &str,
         identity: &TmuxIdentity,
     ) -> TmuxTeardownOutcome {
+        let workspace = self.execution_workspace(execution_id);
         match tmux
             .show_environment(&identity.session_name, TMUX_SPAWN_TOKEN_ENV)
             .await
@@ -229,13 +230,7 @@ impl ServerState {
                 let pending_usage_persist = self
                     .capture_grok_cost_if_present(execution_id, &identity.session_name)
                     .await;
-                let outcome = match reap_worker_process_tree(
-                    tmux,
-                    &identity.spawn_token,
-                    &self.execution_workspace(execution_id),
-                )
-                .await
-                {
+                let outcome = match reap_worker_process_tree(tmux, &identity.spawn_token, &workspace).await {
                     Ok(_) => self.finish_tmux_reap(execution_id, identity),
                     Err(err) => {
                         self.retain_identity_after_cleanup_failure(execution_id, &err);
@@ -308,11 +303,7 @@ impl ServerState {
         // detached children, before clearing identity or releasing the lease.
 
         let outcome = match tmux
-            .kill_session_verified_in(
-                &identity.session_name,
-                &identity.spawn_token,
-                &self.execution_workspace(execution_id),
-            )
+            .kill_session_verified_in(&identity.session_name, &identity.spawn_token, &workspace)
             .await
         {
             Ok(KillSessionOutcome::Killed | KillSessionOutcome::Absent) => {

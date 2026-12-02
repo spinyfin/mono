@@ -53,7 +53,6 @@ use boss_host_execution::types::{
 /// settings under the system temp dir.
 const REMOTE_SETTINGS_DIR: &str = ".boss-remote/settings";
 
-
 #[async_trait]
 impl Jj for SshHostAdapter {
     async fn workspace_exists(&self, workspace: &Path) -> Result<bool> {
