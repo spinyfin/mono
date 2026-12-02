@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Read-side native SwiftUI coordinator chat panel mounted inside
+/// Native SwiftUI coordinator chat panel mounted inside
 /// `ContentView.workBossPanel` when the chat backend is live or has failed to
 /// start.
 ///
@@ -9,6 +9,10 @@ import SwiftUI
 /// work-item links (`T<n>` / `P<n>`) through `RevealWorkItem`, and shows an
 /// inline failure card with "Switch to terminal coordinator" whenever the chat
 /// backend cannot start or stops.
+///
+/// The input side sits under the conversation: sent messages not yet echoed
+/// by the conversation (pending, queued, failed), a status row with context
+/// usage and Stop, and the composer.
 struct CoordinatorChatPanel: View {
     @ObservedObject var model: CoordinatorChatModel
 
@@ -24,7 +28,7 @@ struct CoordinatorChatPanel: View {
                 Divider()
             }
 
-            if model.items.isEmpty && model.streamingDisplay == nil {
+            if model.items.isEmpty && model.streamingDisplay == nil && model.outgoing.isEmpty {
                 if let failureReason = model.failureReason {
                     ScrollView {
                         failureStateCard(reason: failureReason)
@@ -37,6 +41,15 @@ struct CoordinatorChatPanel: View {
             } else {
                 conversationList
             }
+
+            Divider()
+            CoordinatorChatStatusRow(model: model)
+            CoordinatorChatComposer(model: model)
+        }
+        // Escape stops the turn from anywhere inside the panel; the composer
+        // handles it itself while it has focus.
+        .onKeyPress(.escape) {
+            model.requestStop() ? .handled : .ignored
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .textBackgroundColor))
@@ -69,6 +82,16 @@ struct CoordinatorChatPanel: View {
                             CoordinatorChatStreamingRow(display: streaming)
                                 .equatable()
                                 .id("streaming-\(streaming.itemId)")
+                        }
+
+                        ForEach(model.outgoing) { message in
+                            CoordinatorChatOutgoingRow(
+                                message: message,
+                                onRetry: { model.retrySend(clientMessageId: message.clientMessageId) },
+                                onEdit: { model.editFailedSend(clientMessageId: message.clientMessageId) },
+                                onDismiss: { model.dismissFailedSend(clientMessageId: message.clientMessageId) }
+                            )
+                            .id("outgoing-\(message.clientMessageId)")
                         }
 
                         if let failureReason = model.failureReason {

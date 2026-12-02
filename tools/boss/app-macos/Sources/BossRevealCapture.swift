@@ -33,9 +33,9 @@ import UpdateCore
 /// --capture-reveal-state=markdown-list-rhythm captures the markdown document
 /// viewer with a wrapped-bullet list (`BossMarkdownListCapture`).
 ///
-/// --capture-reveal-state=coordinator-chat-probe hosts the coordinator chat
-/// probe fixture and drives a real conversation through `boss-acp-probe`
-/// (`BossCoordinatorChatProbeCapture`, which lists its own flags).
+/// --capture-reveal-state=coordinator-chat and coordinator-chat-failed render
+/// the native coordinator chat panel from fixture state
+/// (`BossCoordinatorChatCapture`).
 @MainActor
 enum BossRevealCapture {
     private static var window: NSWindow?
@@ -141,10 +141,6 @@ enum BossRevealCapture {
         }
         if state == "markdown-list-rhythm" {
             BossMarkdownListCapture.start(path: path)
-            return
-        }
-        if state == BossCoordinatorChatProbeCapture.stateName {
-            BossCoordinatorChatProbeCapture.start(path: path)
             return
         }
         if state == BossCoordinatorChatCapture.conversationStateName {

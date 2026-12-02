@@ -1429,6 +1429,30 @@ extension EngineClient {
         ], queueIfDisconnected: false, reportIfDisconnected: false)
     }
 
+    /// Queue an operator message for the coordinator. `clientMessageId` is the
+    /// idempotency key: sending the same id again never queues a second copy.
+    /// Not queued across a disconnect — the chat model resends whatever is
+    /// still unacknowledged once the app session registers again.
+    @discardableResult
+    func sendCoordinatorChatSend(text: String, clientMessageId: String) -> String? {
+        sendLine([
+            "type": "coordinator_chat",
+            "op": "send",
+            "text": text,
+            "client_message_id": clientMessageId,
+        ], queueIfDisconnected: false, reportIfDisconnected: false)
+    }
+
+    /// Cancel the coordinator's in-flight turn. The engine returns operator
+    /// messages still queued behind it for the composer.
+    @discardableResult
+    func sendCoordinatorChatCancel() -> String? {
+        sendLine([
+            "type": "coordinator_chat",
+            "op": "cancel",
+        ], queueIfDisconnected: false, reportIfDisconnected: false)
+    }
+
     /// Ask the engine to resolve `id` (a short-form id (`T` or `P` followed by
     /// a positive integer) or a canonical id) using the engine's selected-product rules
     /// and reveal that work item in the app.

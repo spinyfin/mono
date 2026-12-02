@@ -385,14 +385,8 @@ boss-acp-probe converse --cwd "$SESSION_DIR" --journal "$RUN/journal.jsonl" --sc
   --config model=opus --mode auto --settings-json '{"crossSessionInbound":"accept"}' \
   -- node "$ADAPTER_DIR/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js"
 
-# The same conversation through the app fixture, captured without showing a window.
-BOSS_SOCKET_PATH=/tmp/boss-shot-$(uuidgen).sock BOSS_ENGINE_AUTOSTART=0 \
-  bazel run //tools/boss/app-macos:Boss -- --capture-reveal-state=coordinator-chat-probe --capture-to "$RUN/final.png" \
-  --capture-chat-probe="$BUILT_BIN/boss-acp-probe" --capture-chat-session="$SESSION_DIR" \
-  --capture-chat-journal="$RUN/journal.jsonl" --capture-chat-script="$RUN/steps.json" \
-  --capture-chat-probe-arg=--boss-socket --capture-chat-probe-arg="$ENGINE_SOCKET" …
 ```
 
-Add `--air-capability backgroundSubagents --air-capability asyncTasks` for the extension profile. `boss-acp-probe sdk-attach` takes the same session flags and runs the S15 check; `boss-acp-probe transcript-check --cwd … --session …` runs S11. The app's `BOSS_SOCKET_PATH` names a socket nothing listens on, so the capture instance registers with no engine; the isolated engine is reached only by the probe's `--boss-socket`.
+Add `--air-capability backgroundSubagents --air-capability asyncTasks` for the extension profile. `boss-acp-probe sdk-attach` takes the same session flags and runs the S15 check; `boss-acp-probe transcript-check --cwd … --session …` runs S11. The probe is a manual harness only: the app no longer hosts a probe fixture (it was removed when the native chat panel gained its own composer), so drive conversations through `boss-acp-probe` and read the journal, or run the real panel against an isolated engine.
 
 The eight captures taken for this study are registered with the run that produced them: a part-streamed answer, a tool row with its result, an unresolved permission card, the same conversation after Yes and No, a pasted image with its description, Stop followed by a new prompt, a background agent's completion with the agent's turn bracketed, and the end of the long answer used for S14.
