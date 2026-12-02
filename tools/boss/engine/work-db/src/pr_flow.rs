@@ -1936,6 +1936,20 @@ impl WorkDb {
     /// Retain each last known value before comparing the row, so a transient
     /// observation neither moves Review cards nor publishes an invalidation.
     pub fn update_task_pr_poll_state(&self, work_item_id: &str, input: PrPollStateInput) -> Result<PrPollStateOutcome> {
+        self.update_task_pr_poll_state_with_raw_ci(work_item_id, input, None)
+    }
+
+    /// Variant of [`Self::update_task_pr_poll_state`] that also accepts the raw
+    /// PR-head CI state before any queue-side failure override (e.g.
+    /// `merge_queue_rebounce` forcing `"fail"` on the task row while the
+    /// PR-head rollup itself is `"success"` or `"in_progress"`). `None` means
+    /// `input.ci_required_state` already reflects the raw PR-head rollup.
+    pub fn update_task_pr_poll_state_with_raw_ci(
+        &self,
+        work_item_id: &str,
+        input: PrPollStateInput,
+        raw_pr_head_ci_state: Option<&str>,
+    ) -> Result<PrPollStateOutcome> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = now_string();
@@ -1948,7 +1962,8 @@ impl WorkDb {
                 input.ci_required_state,
             )?;
             family_outcomes::observe_ci(&tx, work_item_id, input.pr_head_sha, input.ci_required_state)?;
-            ci_repair_outcomes::observe_ci(&tx, work_item_id, input.pr_head_sha, input.ci_required_state)?;
+            let observed_pr_head_ci = raw_pr_head_ci_state.unwrap_or(input.ci_required_state);
+            ci_repair_outcomes::observe_ci(&tx, work_item_id, input.pr_head_sha, observed_pr_head_ci)?;
         }
         let prior_ci_state = before.as_ref().and_then(|row| row.ci_required_state.clone());
         let prior_mergeable = before.as_ref().and_then(|row| row.pr_mergeable_state.as_deref());

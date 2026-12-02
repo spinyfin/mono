@@ -1,11 +1,13 @@
 //! Durable CI-repair measurements, independent of `ci_remediations.status`.
 //!
-//! A launched fix records the original failing head and the pushed repair
-//! head. The merge poller's `update_task_pr_poll_state` observes the first
-//! terminal CI result on that post-fix head (first write wins). Retrigger and
-//! rebase-only attempts are stored with an exclusion so green and band-aid
-//! rates omit them. Superseding the remediation row does not delete the
-//! outcome. See `tools/boss/docs/ci-repair-outcomes.md`.
+//! A launched fix records the original failing commit SHA (when known) and the
+//! pushed repair head. The merge poller's `update_task_pr_poll_state` observes
+//! the first terminal CI result on each `(family_root, head)` (first write
+//! wins), retaining observations that arrive before worker completion so they
+//! attach when the push is recorded. Retrigger and rebase-only attempts are
+//! stored with an exclusion so green and band-aid rates omit them. Superseding
+//! the remediation row does not delete the outcome. See
+//! `tools/boss/docs/ci-repair-outcomes.md`.
 
 use std::collections::HashMap;
 
@@ -21,7 +23,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             revision_task_id  TEXT,
             attempt_kind      TEXT NOT NULL,
             exclusion         TEXT,
-            original_head     TEXT NOT NULL,
+            original_head     TEXT,
             repair_head       TEXT,
             ci_result         TEXT,
             ci_in_flight      INTEGER NOT NULL DEFAULT 0,
@@ -31,7 +33,15 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             updated_at        TEXT NOT NULL
          );
          CREATE INDEX IF NOT EXISTS ci_repair_outcomes_item_head
-            ON ci_repair_outcomes (work_item_id, repair_head);",
+            ON ci_repair_outcomes (work_item_id, repair_head);
+         CREATE TABLE IF NOT EXISTS ci_head_first_observations (
+            work_item_id      TEXT NOT NULL,
+            head_sha          TEXT NOT NULL,
+            ci_result         TEXT,
+            ci_in_flight      INTEGER NOT NULL DEFAULT 0,
+            updated_at        TEXT NOT NULL,
+            PRIMARY KEY (work_item_id, head_sha)
+         );",
     )?;
     Ok(())
 }
@@ -110,7 +120,7 @@ impl CiRepairBandaid {
     }
 }
 
-/// One stored CI-repair observation.
+/// One stored CI-repair observation, keyed on its family root `work_item_id`.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct CiRepairOutcome {
@@ -119,7 +129,10 @@ pub struct CiRepairOutcome {
     pub revision_task_id: Option<String>,
     pub attempt_kind: String,
     pub exclusion: Option<CiRepairExclusion>,
-    pub original_head: String,
+    /// Original failing PR commit SHA, or `None` when the trigger carried only
+    /// an episode discriminator (e.g. a Trunk queue eviction) and no launch-time
+    /// PR head snapshot was captured.
+    pub original_head: Option<String>,
     pub repair_head: Option<String>,
     pub ci_result: Option<CiRepairCiResult>,
     #[builder(default)]
@@ -177,11 +190,35 @@ pub struct CiRepairPush {
     pub work_item_id: String,
     pub revision_task_id: Option<String>,
     pub attempt_kind: String,
-    pub original_head: String,
+    pub original_head: Option<String>,
     pub repair_head: Option<String>,
     #[builder(default = CiRepairBandaid::Unavailable)]
     pub bandaid: CiRepairBandaid,
     pub execution_id: Option<String>,
+}
+
+/// Resolve the original PR commit SHA for a CI remediation attempt, keeping
+/// episode identity (`trunk:...`, `mq:<sha>@<queue-sha>`) separate from commit
+/// identity:
+/// - `trunk:...` is a per-episode discriminator, never a commit SHA; use the
+///   execution's launch-time `pr_head_before` snapshot, or `None` if absent.
+/// - `mq:...` decodes via [`crate::insert_helpers::merge_queue_rebounce_pr_head`].
+/// - Ordinary branch CI attempts store the raw commit SHA directly.
+pub(crate) fn resolve_original_head(attempt: &CiRemediation, execution: Option<&WorkExecution>) -> Option<String> {
+    let trigger = attempt.head_sha_at_trigger.trim();
+    if trigger.starts_with("trunk:") {
+        return execution
+            .and_then(|e| e.pr_head_before.as_deref())
+            .map(str::trim)
+            .filter(|head| !head.is_empty())
+            .map(str::to_owned);
+    }
+    let decoded = if trigger.starts_with("mq:") {
+        crate::insert_helpers::merge_queue_rebounce_pr_head(trigger).trim()
+    } else {
+        trigger
+    };
+    (!decoded.is_empty()).then(|| decoded.to_owned())
 }
 
 fn map_outcome(row: &Row<'_>) -> rusqlite::Result<CiRepairOutcome> {
@@ -220,20 +257,34 @@ fn read_outcome(conn: &Connection, attempt_id: &str) -> Result<Option<CiRepairOu
         .optional()?)
 }
 
-fn elapsed_ms_for_execution(conn: &Connection, execution_id: &str) -> Result<Option<i64>> {
+/// Repair wall time in milliseconds: from execution start (`work_executions.started_at`,
+/// which `start_execution_run` preserves across resumed sessions, falling back to the
+/// earliest `work_runs.started_at`) to the completion boundary
+/// (`work_executions.finished_at`, falling back to `now` when recorded before execution
+/// terminalization). Never uses `work_runs.finished_at`, which `PaneSpawnRunner` stamps
+/// immediately after spawning the pane.
+fn elapsed_ms_for_execution(conn: &Connection, execution_id: &str, now: &str) -> Result<Option<i64>> {
     let elapsed: Option<i64> = conn
         .query_row(
             "SELECT CAST(
-                 (CAST(COALESCE(wr.finished_at, we.finished_at) AS INTEGER)
-                  - CAST(wr.started_at AS INTEGER)) * 1000 AS INTEGER)
-             FROM work_runs wr
-             JOIN work_executions we ON we.id = wr.execution_id
-             WHERE wr.execution_id = ?1
-               AND wr.started_at IS NOT NULL
-               AND COALESCE(wr.finished_at, we.finished_at) IS NOT NULL
-             ORDER BY wr.created_at DESC, wr.id DESC
-             LIMIT 1",
-            [execution_id],
+                 (CAST(COALESCE(we.finished_at, ?2) AS INTEGER)
+                  - CAST(COALESCE(
+                        we.started_at,
+                        (SELECT MIN(wr.started_at)
+                           FROM work_runs wr
+                          WHERE wr.execution_id = we.id
+                            AND wr.started_at IS NOT NULL)
+                    ) AS INTEGER)) * 1000 AS INTEGER)
+             FROM work_executions we
+             WHERE we.id = ?1
+               AND COALESCE(
+                     we.started_at,
+                     (SELECT MIN(wr.started_at)
+                        FROM work_runs wr
+                       WHERE wr.execution_id = we.id
+                         AND wr.started_at IS NOT NULL)
+                   ) IS NOT NULL",
+            params![execution_id, now],
             |row| row.get(0),
         )
         .optional()?
@@ -241,11 +292,11 @@ fn elapsed_ms_for_execution(conn: &Connection, execution_id: &str) -> Result<Opt
     Ok(elapsed.filter(|ms| *ms >= 0))
 }
 
-fn fill_elapsed_if_missing(conn: &Connection, attempt_id: &str, execution_id: Option<&str>) -> Result<()> {
+fn fill_elapsed_if_missing(conn: &Connection, attempt_id: &str, execution_id: Option<&str>, now: &str) -> Result<()> {
     let Some(execution_id) = execution_id else {
         return Ok(());
     };
-    let Some(elapsed) = elapsed_ms_for_execution(conn, execution_id)? else {
+    let Some(elapsed) = elapsed_ms_for_execution(conn, execution_id, now)? else {
         return Ok(());
     };
     conn.execute(
@@ -257,8 +308,54 @@ fn fill_elapsed_if_missing(conn: &Connection, attempt_id: &str, execution_id: Op
     Ok(())
 }
 
+fn attach_early_ci_observation(
+    conn: &Connection,
+    attempt_id: &str,
+    root: &str,
+    repair_head: Option<&str>,
+    now: &str,
+) -> Result<()> {
+    let Some(repair_head) = repair_head.map(str::trim).filter(|h| !h.is_empty()) else {
+        return Ok(());
+    };
+    let Some((obs_result, obs_in_flight)) = conn
+        .query_row(
+            "SELECT ci_result, ci_in_flight
+               FROM ci_head_first_observations
+              WHERE work_item_id = ?1 AND head_sha = ?2",
+            params![root, repair_head],
+            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    if let Some(result) = obs_result {
+        conn.execute(
+            "UPDATE ci_repair_outcomes
+                SET ci_result = ?2,
+                    ci_in_flight = 0,
+                    updated_at = ?3
+              WHERE attempt_id = ?1
+                AND ci_result IS NULL",
+            params![attempt_id, result, now],
+        )?;
+    } else if obs_in_flight != 0 {
+        conn.execute(
+            "UPDATE ci_repair_outcomes
+                SET ci_in_flight = 1,
+                    updated_at = ?2
+              WHERE attempt_id = ?1
+                AND ci_result IS NULL",
+            params![attempt_id, now],
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn record_push_in_tx(conn: &Connection, push: &CiRepairPush) -> Result<()> {
     let now = now_string();
+    let root = chain_helpers::chain_root(conn, &push.work_item_id)?;
     conn.execute(
         "INSERT OR IGNORE INTO ci_repair_outcomes (
             attempt_id, work_item_id, revision_task_id, attempt_kind, exclusion,
@@ -267,7 +364,7 @@ pub(crate) fn record_push_in_tx(conn: &Connection, push: &CiRepairPush) -> Resul
          ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, NULL, 0, ?7, NULL, ?8, ?8)",
         params![
             push.attempt_id,
-            push.work_item_id,
+            root,
             push.revision_task_id,
             push.attempt_kind,
             push.original_head,
@@ -278,24 +375,27 @@ pub(crate) fn record_push_in_tx(conn: &Connection, push: &CiRepairPush) -> Resul
     )?;
     conn.execute(
         "UPDATE ci_repair_outcomes
-            SET repair_head = COALESCE(?2, repair_head),
-                revision_task_id = COALESCE(?3, revision_task_id),
+            SET original_head = COALESCE(original_head, ?2),
+                repair_head = COALESCE(?3, repair_head),
+                revision_task_id = COALESCE(?4, revision_task_id),
                 bandaid = CASE
-                    WHEN bandaid = 'unavailable' AND ?4 != 'unavailable' THEN ?4
+                    WHEN bandaid = 'unavailable' AND ?5 != 'unavailable' THEN ?5
                     ELSE bandaid
                 END,
-                updated_at = ?5
+                updated_at = ?6
           WHERE attempt_id = ?1
             AND ci_result IS NULL",
         params![
             push.attempt_id,
+            push.original_head,
             push.repair_head,
             push.revision_task_id,
             push.bandaid.as_str(),
             now,
         ],
     )?;
-    fill_elapsed_if_missing(conn, &push.attempt_id, push.execution_id.as_deref())?;
+    attach_early_ci_observation(conn, &push.attempt_id, &root, push.repair_head.as_deref(), &now)?;
+    fill_elapsed_if_missing(conn, &push.attempt_id, push.execution_id.as_deref(), &now)?;
     Ok(())
 }
 
@@ -316,6 +416,20 @@ pub(crate) fn maybe_record_push_from_completion(
     if execution.kind != ExecutionKind::CiRemediation && !is_ci_fix_revision {
         return Ok(());
     }
+    let original_head = resolve_original_head(&attempt, Some(execution));
+    // Guard against no-push completions (early stop, already green, mark-failed):
+    // if the PR head did not advance beyond the failing/baseline head, do not
+    // record a countable repair outcome.
+    if original_head.as_deref() == Some(repair_head)
+        || execution
+            .pr_head_before
+            .as_deref()
+            .map(str::trim)
+            .filter(|head| !head.is_empty())
+            == Some(repair_head)
+    {
+        return Ok(());
+    }
     record_push_in_tx(
         conn,
         &CiRepairPush {
@@ -326,7 +440,7 @@ pub(crate) fn maybe_record_push_from_completion(
                 .clone()
                 .or_else(|| is_ci_fix_revision.then(|| task.id.clone())),
             attempt_kind: attempt.attempt_kind.clone(),
-            original_head: attempt.head_sha_at_trigger.clone(),
+            original_head,
             repair_head: Some(repair_head.to_owned()),
             bandaid: CiRepairBandaid::Unavailable,
             execution_id: Some(execution.id.clone()),
@@ -339,7 +453,23 @@ pub(crate) fn observe_ci(conn: &Connection, work_item_id: &str, head: Option<&st
         return Ok(());
     };
     let now = now_string();
+    let root = chain_helpers::chain_root(conn, work_item_id)?;
     if state == "in_progress" || state == "pending" {
+        conn.execute(
+            "INSERT OR IGNORE INTO ci_head_first_observations (
+                work_item_id, head_sha, ci_result, ci_in_flight, updated_at
+             ) VALUES (?1, ?2, NULL, 1, ?3)",
+            params![root, head, now],
+        )?;
+        conn.execute(
+            "UPDATE ci_head_first_observations
+                SET ci_in_flight = 1,
+                    updated_at = ?3
+              WHERE work_item_id = ?1
+                AND head_sha = ?2
+                AND ci_result IS NULL",
+            params![root, head, now],
+        )?;
         conn.execute(
             "UPDATE ci_repair_outcomes
                 SET ci_in_flight = 1,
@@ -347,13 +477,29 @@ pub(crate) fn observe_ci(conn: &Connection, work_item_id: &str, head: Option<&st
               WHERE work_item_id = ?1
                 AND repair_head = ?2
                 AND ci_result IS NULL",
-            params![work_item_id, head, now],
+            params![root, head, now],
         )?;
         return Ok(());
     }
     if state != "success" && state != "fail" {
         return Ok(());
     }
+    conn.execute(
+        "INSERT OR IGNORE INTO ci_head_first_observations (
+            work_item_id, head_sha, ci_result, ci_in_flight, updated_at
+         ) VALUES (?1, ?2, ?3, 0, ?4)",
+        params![root, head, state, now],
+    )?;
+    conn.execute(
+        "UPDATE ci_head_first_observations
+            SET ci_result = ?3,
+                ci_in_flight = 0,
+                updated_at = ?4
+          WHERE work_item_id = ?1
+            AND head_sha = ?2
+            AND ci_result IS NULL",
+        params![root, head, state, now],
+    )?;
     conn.execute(
         "UPDATE ci_repair_outcomes
             SET ci_result = ?3,
@@ -362,7 +508,7 @@ pub(crate) fn observe_ci(conn: &Connection, work_item_id: &str, head: Option<&st
           WHERE work_item_id = ?1
             AND repair_head = ?2
             AND ci_result IS NULL",
-        params![work_item_id, head, state, now],
+        params![root, head, state, now],
     )?;
     Ok(())
 }
@@ -373,7 +519,32 @@ pub(crate) fn mark_exclusion_in_tx(
     exclusion: CiRepairExclusion,
     attempt: &CiRemediation,
 ) -> Result<()> {
+    mark_exclusion_with_head_in_tx(conn, attempt_id, exclusion, attempt, None)
+}
+
+fn mark_exclusion_with_head_in_tx(
+    conn: &Connection,
+    attempt_id: &str,
+    exclusion: CiRepairExclusion,
+    attempt: &CiRemediation,
+    repair_head_override: Option<&str>,
+) -> Result<()> {
     let now = now_string();
+    let root = chain_helpers::chain_root(conn, &attempt.work_item_id)?;
+    let original_head = resolve_original_head(attempt, None);
+    let repair_head = repair_head_override
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            attempt
+                .head_sha_after
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| original_head.clone());
     conn.execute(
         "INSERT OR IGNORE INTO ci_repair_outcomes (
             attempt_id, work_item_id, revision_task_id, attempt_kind, exclusion,
@@ -382,24 +553,22 @@ pub(crate) fn mark_exclusion_in_tx(
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 0, 'unavailable', NULL, ?8, ?8)",
         params![
             attempt_id,
-            attempt.work_item_id,
+            root,
             attempt.revision_task_id,
             attempt.attempt_kind,
             exclusion.as_str(),
-            attempt.head_sha_at_trigger,
-            attempt
-                .head_sha_after
-                .as_deref()
-                .unwrap_or(attempt.head_sha_at_trigger.as_str()),
+            original_head,
+            repair_head,
             now,
         ],
     )?;
     conn.execute(
         "UPDATE ci_repair_outcomes
             SET exclusion = COALESCE(exclusion, ?2),
-                updated_at = ?3
+                repair_head = COALESCE(repair_head, ?3),
+                updated_at = ?4
           WHERE attempt_id = ?1",
-        params![attempt_id, exclusion.as_str(), now],
+        params![attempt_id, exclusion.as_str(), repair_head, now],
     )?;
     Ok(())
 }
@@ -442,12 +611,33 @@ impl WorkDb {
         Ok(outcome)
     }
 
+    /// Record an exclusion (e.g. a pure rebase detected at completion) for an
+    /// attempt independent of `ci_remediations.status` or CI outcome.
+    pub fn mark_ci_repair_outcome_excluded(
+        &self,
+        attempt_id: &str,
+        exclusion: CiRepairExclusion,
+        repair_head: Option<&str>,
+    ) -> Result<Option<CiRepairOutcome>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(attempt) = query_ci_remediation(&tx, attempt_id)? else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        mark_exclusion_with_head_in_tx(&tx, attempt_id, exclusion, &attempt, repair_head)?;
+        let outcome = read_outcome(&tx, attempt_id)?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
     /// Fill band-aid classification after a compare. Does not overwrite
     /// `detected` / `not_detected` with `unavailable`.
     pub fn set_ci_repair_bandaid(&self, attempt_id: &str, bandaid: CiRepairBandaid) -> Result<Option<CiRepairOutcome>> {
-        let conn = self.connect()?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = now_string();
-        conn.execute(
+        tx.execute(
             "UPDATE ci_repair_outcomes
                 SET bandaid = CASE
                         WHEN ?2 = 'unavailable' THEN bandaid
@@ -457,7 +647,9 @@ impl WorkDb {
               WHERE attempt_id = ?1",
             params![attempt_id, bandaid.as_str(), now],
         )?;
-        read_outcome(&conn, attempt_id)
+        let outcome = read_outcome(&tx, attempt_id)?;
+        tx.commit()?;
+        Ok(outcome)
     }
 
     pub fn ci_repair_outcome(&self, attempt_id: &str) -> Result<Option<CiRepairOutcome>> {
@@ -475,12 +667,13 @@ impl WorkDb {
 
     pub fn list_ci_repair_outcomes_for_work_item(&self, work_item_id: &str) -> Result<Vec<CiRepairOutcome>> {
         let conn = self.connect()?;
+        let root = chain_helpers::chain_root(&conn, work_item_id)?;
         let mut stmt = conn.prepare(&format!(
             "SELECT {OUTCOME_COLUMNS} FROM ci_repair_outcomes
               WHERE work_item_id = ?1
               ORDER BY created_at ASC, attempt_id ASC"
         ))?;
-        let rows = stmt.query_map([work_item_id], map_outcome)?;
+        let rows = stmt.query_map([&root], map_outcome)?;
         collect_rows(rows)
     }
 
@@ -492,8 +685,20 @@ impl WorkDb {
         if root_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let ids = serde_json::to_string(&root_ids.iter().map(AsRef::as_ref).collect::<Vec<_>>())?;
         let conn = self.connect()?;
+        let root_map = chain_helpers::chain_roots(&conn, root_ids)?;
+        let mut normalized: Vec<String> = root_ids
+            .iter()
+            .map(|id| {
+                root_map
+                    .get(id.as_ref())
+                    .cloned()
+                    .unwrap_or_else(|| id.as_ref().to_owned())
+            })
+            .collect();
+        normalized.sort();
+        normalized.dedup();
+        let ids = serde_json::to_string(&normalized)?;
         let mut stmt = conn.prepare(&format!(
             "SELECT {OUTCOME_COLUMNS} FROM ci_repair_outcomes
               WHERE work_item_id IN (SELECT value FROM json_each(?1))"
@@ -512,7 +717,7 @@ impl WorkDb {
 mod tests {
     use super::*;
     use crate::test_support::*;
-    use boss_protocol::{CreateExecutionInput, ExecutionKind, ExecutionStatus, FinishExecutionRunInput};
+    use boss_protocol::{CreateExecutionInput, CreateRevisionInput, ExecutionKind, ExecutionStatus};
 
     const PR: &str = "https://github.com/foo/bar/pull/9";
 
@@ -566,7 +771,7 @@ mod tests {
                 .work_item_id(attempt.work_item_id.clone())
                 .maybe_revision_task_id(attempt.revision_task_id.clone())
                 .attempt_kind(attempt.attempt_kind.clone())
-                .original_head(attempt.head_sha_at_trigger.clone())
+                .maybe_original_head(resolve_original_head(attempt, None))
                 .repair_head(repair_head.to_owned())
                 .maybe_execution_id(execution_id.map(str::to_owned))
                 .build(),
@@ -574,11 +779,11 @@ mod tests {
         .unwrap()
     }
 
-    fn live_ci_execution(db: &WorkDb, chore_id: &str) -> WorkExecution {
+    fn live_ci_execution(db: &WorkDb, work_item_id: &str) -> (WorkExecution, WorkRun) {
         let exec = db
             .create_execution(
                 CreateExecutionInput::builder()
-                    .work_item_id(chore_id)
+                    .work_item_id(work_item_id)
                     .kind(ExecutionKind::CiRemediation)
                     .status(ExecutionStatus::Ready)
                     .repo_remote_url("git@github.com:foo/bar.git")
@@ -588,16 +793,8 @@ mod tests {
         let (exec, run) = db
             .start_execution_run(&exec.id, "agent-1", "repo-1", "lease-1", "ws-1", "/workspaces/ws-1")
             .unwrap();
-        db.finish_execution_run(
-            FinishExecutionRunInput::builder()
-                .execution_id(&exec.id)
-                .run_id(&run.id)
-                .execution_status(ExecutionStatus::WaitingHuman)
-                .run_status("completed")
-                .build(),
-        )
-        .unwrap();
-        exec
+        finish_run_worker_pane_alive(db, &exec.id, &run.id, Some("Spawned worker pane in slot 1."));
+        (exec, run)
     }
 
     #[test]
@@ -614,7 +811,7 @@ mod tests {
         let done = db.ci_repair_outcome(&attempt.id).unwrap().unwrap();
         assert_eq!(done.ci_result, Some(CiRepairCiResult::Success));
         assert!(!done.ci_in_flight);
-        assert_eq!(done.original_head, "orig");
+        assert_eq!(done.original_head.as_deref(), Some("orig"));
         assert_eq!(done.repair_head.as_deref(), Some("repair"));
     }
 
@@ -628,6 +825,199 @@ mod tests {
         poll(&db, &chore, "repair", "success");
         let done = db.ci_repair_outcome(&attempt.id).unwrap().unwrap();
         assert_eq!(done.ci_result, Some(CiRepairCiResult::Fail));
+    }
+
+    #[test]
+    fn terminal_ci_observed_before_completion_is_retained_first_write_wins() {
+        let (_dir, db) = open_db();
+        let (chore, _, attempt) = fixture(&db);
+        let (exec, _) = live_ci_execution(&db, &chore);
+        db.mark_ci_remediation_running(&attempt.id, "lease-1", "ws-1", &exec.id)
+            .unwrap();
+
+        // Worker pushes `repair`; poller sees it fail, then CI reruns and turns
+        // green — all before the worker calls completion.
+        poll(&db, &chore, "repair", "fail");
+        poll(&db, &chore, "repair", "success");
+
+        db.record_worker_pr_completion(
+            &exec.id,
+            PR,
+            Some("repair"),
+            None,
+            WorkerPrCompletionTarget::InReview,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+        let outcome = db.ci_repair_outcome(&attempt.id).unwrap().unwrap();
+        assert_eq!(outcome.ci_result, Some(CiRepairCiResult::Fail));
+        assert!(!outcome.ci_in_flight);
+    }
+
+    #[test]
+    fn completion_after_final_merge_poll_attaches_prior_green_observation() {
+        let (_dir, db) = open_db();
+        let (chore, _, attempt) = fixture(&db);
+        let (exec, _) = live_ci_execution(&db, &chore);
+        db.mark_ci_remediation_running(&attempt.id, "lease-1", "ws-1", &exec.id)
+            .unwrap();
+
+        poll(&db, &chore, "repair", "in_progress");
+        poll(&db, &chore, "repair", "success");
+
+        // PR merges before worker completes; no further open-PR polls happen.
+        db.record_worker_pr_completion(&exec.id, PR, Some("repair"), None, WorkerPrCompletionTarget::Done, None)
+            .unwrap()
+            .unwrap();
+
+        let outcome = db.ci_repair_outcome(&attempt.id).unwrap().unwrap();
+        assert_eq!(outcome.ci_result, Some(CiRepairCiResult::Success));
+        assert!(!outcome.ci_in_flight);
+    }
+
+    #[test]
+    fn completion_without_push_does_not_record_failing_head_as_repair() {
+        let (_dir, db) = open_db();
+        let (chore, _, attempt) = fixture(&db);
+        let (exec, _) = live_ci_execution(&db, &chore);
+        db.mark_ci_remediation_running(&attempt.id, "lease-1", "ws-1", &exec.id)
+            .unwrap();
+
+        // Worker completes without advancing past `orig`.
+        db.record_worker_pr_completion(
+            &exec.id,
+            PR,
+            Some("orig"),
+            None,
+            WorkerPrCompletionTarget::InReview,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(db.ci_repair_outcome(&attempt.id).unwrap(), None);
+        assert!(db.ci_repair_outcome_totals_for_roots(&[&chore]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn namespaced_mq_and_trunk_attempts_resolve_real_original_head_or_none() {
+        let (_dir, db) = open_db();
+        let product = create_test_product_with_repo(&db, "QueueRepair", Some("git@github.com:foo/bar.git"));
+        let chore = create_test_chore_manual(&db, product.id.clone(), "fix-queue-ci");
+        db.update_work_item(
+            &chore.id,
+            WorkItemPatch {
+                status: Some("in_review".into()),
+                pr_url: Some(PR.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1) GitHub merge-queue rebounce key `mq:<sha>@<queue-sha>` decodes to `<sha>`.
+        let mq = db
+            .insert_ci_remediation(CiRemediationInsertInput {
+                product_id: product.id.clone(),
+                work_item_id: chore.id.clone(),
+                pr_url: PR.into(),
+                pr_number: 9,
+                head_branch: "feature".into(),
+                head_sha_at_trigger: "mq:abc1234@queue999".into(),
+                attempt_kind: "fix".into(),
+                consumes_budget: 1,
+                failed_checks: "[]".into(),
+                failure_kind: "merge_queue_rebounce".into(),
+                before_commit_sha: Some("queue999".into()),
+            })
+            .unwrap()
+            .unwrap();
+        let (mq_exec, _) = live_ci_execution(&db, &chore.id);
+        db.mark_ci_remediation_running(&mq.id, "lease-mq", "ws-mq", &mq_exec.id)
+            .unwrap();
+        db.record_worker_pr_completion(
+            &mq_exec.id,
+            PR,
+            Some("def5678"),
+            None,
+            WorkerPrCompletionTarget::InReview,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let mq_out = db.ci_repair_outcome(&mq.id).unwrap().unwrap();
+        assert_eq!(mq_out.original_head.as_deref(), Some("abc1234"));
+        assert_eq!(mq_out.repair_head.as_deref(), Some("def5678"));
+
+        // 2) Trunk eviction with launch-time `pr_head_before` captures the real PR head.
+        let trunk_known = db
+            .insert_ci_remediation(CiRemediationInsertInput {
+                product_id: product.id.clone(),
+                work_item_id: chore.id.clone(),
+                pr_url: PR.into(),
+                pr_number: 9,
+                head_branch: "feature".into(),
+                head_sha_at_trigger: "trunk:entry_1@2026-07-23T01:32:50.000Z".into(),
+                attempt_kind: "fix".into(),
+                consumes_budget: 1,
+                failed_checks: "[]".into(),
+                failure_kind: "trunk_queue_eviction".into(),
+                before_commit_sha: None,
+            })
+            .unwrap()
+            .unwrap();
+        let (trunk_exec, _) = live_ci_execution(&db, &chore.id);
+        db.set_execution_pr_head_before(&trunk_exec.id, "def5678").unwrap();
+        db.mark_ci_remediation_running(&trunk_known.id, "lease-t1", "ws-t1", &trunk_exec.id)
+            .unwrap();
+        db.record_worker_pr_completion(
+            &trunk_exec.id,
+            PR,
+            Some("ghi9012"),
+            None,
+            WorkerPrCompletionTarget::InReview,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let trunk_known_out = db.ci_repair_outcome(&trunk_known.id).unwrap().unwrap();
+        assert_eq!(trunk_known_out.original_head.as_deref(), Some("def5678"));
+        assert_eq!(trunk_known_out.repair_head.as_deref(), Some("ghi9012"));
+
+        // 3) Trunk eviction without `pr_head_before` stores `original_head = None` explicitly.
+        let trunk_unknown = db
+            .insert_ci_remediation(CiRemediationInsertInput {
+                product_id: product.id,
+                work_item_id: chore.id.clone(),
+                pr_url: PR.into(),
+                pr_number: 9,
+                head_branch: "feature".into(),
+                head_sha_at_trigger: "trunk:entry_2@2026-07-23T02:00:00.000Z".into(),
+                attempt_kind: "fix".into(),
+                consumes_budget: 1,
+                failed_checks: "[]".into(),
+                failure_kind: "trunk_queue_eviction".into(),
+                before_commit_sha: None,
+            })
+            .unwrap()
+            .unwrap();
+        let (trunk_exec2, _) = live_ci_execution(&db, &chore.id);
+        db.mark_ci_remediation_running(&trunk_unknown.id, "lease-t2", "ws-t2", &trunk_exec2.id)
+            .unwrap();
+        db.record_worker_pr_completion(
+            &trunk_exec2.id,
+            PR,
+            Some("jkl3456"),
+            None,
+            WorkerPrCompletionTarget::InReview,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let trunk_unknown_out = db.ci_repair_outcome(&trunk_unknown.id).unwrap().unwrap();
+        assert_eq!(trunk_unknown_out.original_head, None);
+        assert_eq!(trunk_unknown_out.repair_head.as_deref(), Some("jkl3456"));
     }
 
     #[test]
@@ -754,39 +1144,88 @@ mod tests {
     }
 
     #[test]
-    fn elapsed_ms_uses_work_run_timestamps_not_agent_active_ms() {
+    fn elapsed_ms_measures_to_execution_completion_not_pane_spawn_or_agent_active_ms() {
         let (_dir, db) = open_db();
         let (chore, _, attempt) = fixture(&db);
-        let exec = live_ci_execution(&db, &chore);
+        let (exec, run1) = live_ci_execution(&db, &chore);
+        db.mark_ci_remediation_running(&attempt.id, "lease-1", "ws-1", &exec.id)
+            .unwrap();
+
+        // Simulate a real PaneSpawnRunner lifecycle: run1 started at T=now-120s
+        // and finished 2 seconds later at pane spawn; a resumed run2 started at
+        // T=now-60s and finished 2 seconds later at pane spawn; agent_active_ms
+        // is 250ms; execution completes now (~120s after initial start).
+        let now_s: i64 = now_string().parse().unwrap();
+        let initial_start = now_s - 120;
+        let spawn_done = initial_start + 2;
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET started_at = ?2 WHERE id = ?1",
+                params![&exec.id, initial_start.to_string()],
+            )
+            .unwrap();
         db.connect()
             .unwrap()
             .execute(
                 "UPDATE work_runs
-                    SET started_at = '1000', finished_at = '1010', agent_active_ms = 250
-                  WHERE execution_id = ?1",
-                [&exec.id],
+                    SET started_at = ?2, finished_at = ?3, agent_active_ms = 250
+                  WHERE id = ?1",
+                params![&run1.id, initial_start.to_string(), spawn_done.to_string()],
             )
             .unwrap();
-        let row = push(&db, &attempt, "repair", Some(&exec.id));
-        assert_eq!(row.elapsed_ms, Some(10_000));
-        let active: i64 = db
-            .connect()
+
+        // Resumed session transitions execution back to ready and creates a
+        // second work_runs row with a later started_at, while
+        // work_executions.started_at stays at initial_start.
+        db.connect()
             .unwrap()
-            .query_row(
-                "SELECT agent_active_ms FROM work_runs WHERE execution_id = ?1",
-                [&exec.id],
-                |r| r.get(0),
+            .execute("UPDATE work_executions SET status = 'ready' WHERE id = ?1", [&exec.id])
+            .unwrap();
+        let (_, run2) = db
+            .start_execution_run(&exec.id, "agent-1", "repo-1", "lease-1", "ws-1", "/workspaces/ws-1")
+            .unwrap();
+        finish_run_worker_pane_alive(&db, &exec.id, &run2.id, Some("Resumed worker pane."));
+        let resume_start = now_s - 60;
+        let resume_spawn_done = resume_start + 2;
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_runs
+                    SET started_at = ?2, finished_at = ?3, agent_active_ms = 500
+                  WHERE id = ?1",
+                params![&run2.id, resume_start.to_string(), resume_spawn_done.to_string()],
             )
             .unwrap();
-        assert_eq!(active, 250);
-        assert_ne!(row.elapsed_ms, Some(active));
+
+        db.record_worker_pr_completion(
+            &exec.id,
+            PR,
+            Some("repair"),
+            None,
+            WorkerPrCompletionTarget::InReview,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+        let row = db.ci_repair_outcome(&attempt.id).unwrap().unwrap();
+        let elapsed = row.elapsed_ms.expect("elapsed_ms should be recorded at completion");
+        // Must reflect ~120s wall time to completion, NOT 2s spawn latency and NOT 250/500ms active time.
+        assert!(
+            (115_000..=130_000).contains(&elapsed),
+            "expected ~120_000ms wall time from initial start to completion, got {elapsed}"
+        );
+        assert_ne!(elapsed, 2_000);
+        assert_ne!(elapsed, 250);
+        assert_ne!(elapsed, 500);
     }
 
     #[test]
     fn record_worker_pr_completion_writes_the_push_and_poll_observes_it() {
         let (_dir, db) = open_db();
         let (chore, _, attempt) = fixture(&db);
-        let exec = live_ci_execution(&db, &chore);
+        let (exec, _) = live_ci_execution(&db, &chore);
         db.mark_ci_remediation_running(&attempt.id, "lease-1", "ws-1", &exec.id)
             .unwrap();
         db.record_worker_pr_completion(
@@ -800,7 +1239,7 @@ mod tests {
         .unwrap()
         .unwrap();
         let row = db.ci_repair_outcome(&attempt.id).unwrap().unwrap();
-        assert_eq!(row.original_head, "orig");
+        assert_eq!(row.original_head.as_deref(), Some("orig"));
         assert_eq!(row.repair_head.as_deref(), Some("repair"));
         assert_eq!(row.bandaid, CiRepairBandaid::Unavailable);
         poll(&db, &chore, "repair", "in_progress");
@@ -813,6 +1252,77 @@ mod tests {
         assert_eq!(agg.next_ci_green, 1);
         assert_eq!(agg.next_ci_unobserved, 0);
         assert_eq!(agg.bandaid_unavailable, 1);
+    }
+
+    #[test]
+    fn raw_pr_head_ci_state_overrides_synthetic_queue_fail_for_observation() {
+        let (_dir, db) = open_db();
+        let (chore, _, attempt) = fixture(&db);
+        push(&db, &attempt, "repair", None);
+        db.update_task_pr_poll_state_with_raw_ci(
+            &chore,
+            PrPollStateInput {
+                pr_head_sha: Some("repair"),
+                ci_required_state: "fail",
+                ..Default::default()
+            },
+            Some("success"),
+        )
+        .unwrap();
+        let done = db.ci_repair_outcome(&attempt.id).unwrap().unwrap();
+        assert_eq!(done.ci_result, Some(CiRepairCiResult::Success));
+    }
+
+    #[test]
+    fn revision_chain_outcomes_and_observations_normalize_to_family_root() {
+        let (_dir, db) = open_db();
+        let (root, _, _) = fixture(&db);
+        let rev = db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&root)
+                    .name("ci-fix-rev")
+                    .description("fix failing CI")
+                    .created_via("ci-fix:attempt-1")
+                    .build(),
+                &FakePrStateChecker::always(PrOpenState::Open),
+            )
+            .unwrap();
+        let product_id = db.get_work_item(&root).unwrap().product_id().to_owned();
+        let rev_attempt = db
+            .insert_ci_remediation(CiRemediationInsertInput {
+                product_id,
+                work_item_id: rev.id.clone(),
+                pr_url: PR.into(),
+                pr_number: 9,
+                head_branch: "feature".into(),
+                head_sha_at_trigger: "orig-rev".into(),
+                attempt_kind: "fix".into(),
+                consumes_budget: 1,
+                failed_checks: "[]".into(),
+                failure_kind: "pr_branch_ci".into(),
+                before_commit_sha: None,
+            })
+            .unwrap()
+            .unwrap();
+
+        // Push recorded with non-root revision id; poll observed on root id.
+        push(&db, &rev_attempt, "repair-rev", None);
+        poll(&db, &root, "repair-rev", "success");
+
+        let outcome = db.ci_repair_outcome(&rev_attempt.id).unwrap().unwrap();
+        assert_eq!(outcome.work_item_id, root);
+        assert_eq!(outcome.ci_result, Some(CiRepairCiResult::Success));
+
+        let by_root = db.list_ci_repair_outcomes_for_work_item(&root).unwrap();
+        let by_rev = db.list_ci_repair_outcomes_for_work_item(&rev.id).unwrap();
+        assert_eq!(by_root.len(), 1);
+        assert_eq!(by_rev, by_root);
+
+        let totals = db.ci_repair_outcome_totals_for_roots(&[&root]).unwrap();
+        let agg = totals.get(&root).unwrap();
+        assert_eq!(agg.countable, 1);
+        assert_eq!(agg.next_ci_green, 1);
     }
 
     #[test]

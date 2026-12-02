@@ -1,0 +1,341 @@
+//! Production-lifecycle completion tests for CI-repair outcomes:
+//! - band-aid classification through both `finalize_declared_delivery` and
+//!   `finalize_pr_transition` (Stop route), including compare errors and
+//!   non-overwrite of existing measured values;
+//! - pure-rebase detection recording `CiRepairExclusion::Rebase` through both
+//!   completion routes for green and red CI without calling the explicit
+//!   `mark_ci_remediation_succeeded_via_rebase` command;
+//! - rebase-shaped compares isolating the worker's delta via `base_ref`
+//!   three-dot diffs when `original_head` is not an ancestor of `repair_head`.
+
+use super::*;
+use crate::work::{
+    CiRemediationInsertInput, CiRepairBandaid, CiRepairCiResult, CiRepairExclusion, CreateRevisionInput,
+    PrPollStateInput, WorkItemPatch,
+};
+use boss_protocol::ExecutionKind;
+
+const PR_URL: &str = "https://github.com/spinyfin/mono/pull/4126";
+
+fn ci_fix_fixture(
+    workspace: &std::path::Path,
+    orig_head: &str,
+    head_sha_at_trigger: &str,
+) -> (TempDir, Arc<WorkDb>, String, String, String, String) {
+    let dir = tempdir().unwrap();
+    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let product = db
+        .create_product(
+            CreateProductInput::builder()
+                .name("RepairProd")
+                .repo_remote_url("git@github.com:spinyfin/mono.git")
+                .build(),
+        )
+        .unwrap();
+    let chore = db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(product.id.clone())
+                .name("parent-pr")
+                .description("parent")
+                .build(),
+        )
+        .unwrap();
+    db.update_work_item(
+        &chore.id,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            pr_url: Some(PR_URL.into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let attempt = db
+        .insert_ci_remediation(CiRemediationInsertInput {
+            product_id: product.id,
+            work_item_id: chore.id.clone(),
+            pr_url: PR_URL.into(),
+            pr_number: 4126,
+            head_branch: "feature".into(),
+            head_sha_at_trigger: head_sha_at_trigger.into(),
+            attempt_kind: "fix".into(),
+            consumes_budget: 1,
+            failed_checks: "[]".into(),
+            failure_kind: "pr_branch_ci".into(),
+            before_commit_sha: None,
+        })
+        .unwrap()
+        .unwrap();
+    let revision = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(&chore.id)
+                .name("fix-ci-rev")
+                .description("fix CI")
+                .created_via(format!("ci-fix:{}", attempt.id))
+                .build(),
+            &FakePrStateChecker::always(PrOpenState::Open),
+        )
+        .unwrap();
+    db.set_ci_remediation_revision_task_id(&attempt.id, &revision.id)
+        .unwrap();
+
+    let exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&revision.id)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Ready)
+                .repo_remote_url("git@github.com:spinyfin/mono.git")
+                .build(),
+        )
+        .unwrap();
+    let (exec, run) = db
+        .start_execution_run(
+            &exec.id,
+            "agent-1",
+            "repo-1",
+            "lease-1",
+            "ws-1",
+            &workspace.display().to_string(),
+        )
+        .unwrap();
+    db.set_execution_pr_head_before(&exec.id, orig_head).unwrap();
+    db.finish_execution_run(
+        FinishExecutionRunInput::builder()
+            .execution_id(&exec.id)
+            .run_id(&run.id)
+            .execution_status(ExecutionStatus::WaitingHuman)
+            .run_status("completed")
+            .build(),
+    )
+    .unwrap();
+    db.mark_ci_remediation_running(&attempt.id, "lease-1", "ws-1", &exec.id)
+        .unwrap();
+    (dir, db, chore.id, revision.id, exec.id, attempt.id)
+}
+
+async fn wait_for_outcome<F>(db: &WorkDb, attempt_id: &str, pred: F) -> crate::work::CiRepairOutcome
+where
+    F: Fn(&crate::work::CiRepairOutcome) -> bool,
+{
+    for _ in 0..50 {
+        if let Some(outcome) = db.ci_repair_outcome(attempt_id).unwrap()
+            && pred(&outcome)
+        {
+            return outcome;
+        }
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    db.ci_repair_outcome(attempt_id)
+        .unwrap()
+        .expect("expected ci_repair_outcome row")
+}
+
+#[tokio::test]
+async fn bandaid_classification_runs_through_declared_delivery_and_stop_routes() {
+    let bandaid_json =
+        r#"[{"filename":"CHECKS.yaml","status":"modified","patch":"@@\n-max_lines: 3000\n+max_lines: 4000\n"}]"#;
+    let real_fix_json =
+        r#"[{"filename":"src/lib.rs","status":"modified","patch":"@@\n+fn repair_bug() -> bool { true }\n"}]"#;
+
+    let cases: &[(&str, Result<&str, &str>, CiRepairBandaid)] = &[
+        ("bandaid", Ok(bandaid_json), CiRepairBandaid::Detected),
+        ("real_fix", Ok(real_fix_json), CiRepairBandaid::NotDetected),
+        (
+            "compare_err",
+            Err("gh api compare failed"),
+            CiRepairBandaid::Unavailable,
+        ),
+    ];
+
+    for declared in [true, false] {
+        for &(label, compare_res, expected) in cases {
+            let workspace = tempdir().unwrap();
+            let (_dir, db, _root_id, _rev_id, exec_id, attempt_id) =
+                ci_fix_fixture(workspace.path(), "orig-sha", "orig-sha");
+
+            let verifier = StubBranchVerifier::ok("feature");
+            verifier.set_head_oid(Ok("repair-sha".into())).await;
+            verifier.set_fresh_head_oid(Ok("repair-sha".into())).await;
+            verifier
+                .is_ancestor_results
+                .lock()
+                .await
+                .insert(("orig-sha".into(), "repair-sha".into()), Ok(true));
+            verifier.compare_files_results.lock().await.insert(
+                ("orig-sha".into(), "repair-sha".into()),
+                compare_res.map(str::to_owned).map_err(str::to_owned),
+            );
+
+            let handler = TestHarness::new(db.clone(), StubPrDetector::ok(Some(PR_URL)))
+                .handler
+                .with_branch_verifier(verifier.clone());
+
+            let outcome = if declared {
+                handler
+                    .finalize_declared_delivery(&db.get_execution(&exec_id).unwrap())
+                    .await
+            } else {
+                handler
+                    .finalize_pr_transition(&exec_id, PR_URL.into(), WorkerPrCompletionTarget::InReview, "stop")
+                    .await
+            };
+            assert!(
+                matches!(outcome, StopOutcome::PrDetected { .. }),
+                "declared={declared} case={label}: unexpected {outcome:?}"
+            );
+
+            let stored = wait_for_outcome(&db, &attempt_id, |o| o.bandaid == expected).await;
+            assert_eq!(
+                stored.bandaid, expected,
+                "declared={declared} case={label}: wrong bandaid"
+            );
+
+            // An Err on a subsequent fill must not overwrite an existing measured value.
+            if expected != CiRepairBandaid::Unavailable {
+                verifier.compare_files_results.lock().await.insert(
+                    ("orig-sha".into(), "repair-sha".into()),
+                    Err("transient network error".into()),
+                );
+                crate::pr_transition::fill_ci_repair_bandaid_for_execution(
+                    &db,
+                    verifier.as_ref(),
+                    &db.get_execution(&exec_id).unwrap(),
+                    PR_URL,
+                )
+                .await;
+                let after_err = db.ci_repair_outcome(&attempt_id).unwrap().unwrap();
+                assert_eq!(
+                    after_err.bandaid, expected,
+                    "declared={declared} case={label}: Err must not overwrite measured bandaid"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn pure_rebase_detected_at_completion_excludes_outcome_for_green_and_red_ci() {
+    for declared in [true, false] {
+        for ci_state in ["success", "fail"] {
+            let workspace = tempdir().unwrap();
+            let (_dir, db, root_id, _rev_id, exec_id, attempt_id) =
+                ci_fix_fixture(workspace.path(), "orig-sha", "orig-sha");
+
+            let verifier = StubBranchVerifier::ok("feature");
+            verifier.set_head_oid(Ok("rebased-sha".into())).await;
+            verifier.set_fresh_head_oid(Ok("rebased-sha".into())).await;
+            verifier.set_base_ref(Ok("main".into())).await;
+            // Identical diff signature before and after -> pure rebase!
+            verifier
+                .diff_signature_results
+                .lock()
+                .await
+                .insert(("main".into(), "orig-sha".into()), Ok("same-sig".into()));
+            verifier
+                .diff_signature_results
+                .lock()
+                .await
+                .insert(("main".into(), "rebased-sha".into()), Ok("same-sig".into()));
+
+            let handler = TestHarness::new(db.clone(), StubPrDetector::ok(Some(PR_URL)))
+                .handler
+                .with_branch_verifier(verifier)
+                .with_enable_revision_triggered_reviews(true);
+
+            let outcome = if declared {
+                handler
+                    .finalize_declared_delivery(&db.get_execution(&exec_id).unwrap())
+                    .await
+            } else {
+                handler
+                    .finalize_pr_transition(&exec_id, PR_URL.into(), WorkerPrCompletionTarget::InReview, "stop")
+                    .await
+            };
+            assert!(
+                matches!(outcome, StopOutcome::PrDetected { .. }),
+                "declared={declared} ci={ci_state}: unexpected {outcome:?}"
+            );
+
+            let stored = wait_for_outcome(&db, &attempt_id, |o| o.exclusion == Some(CiRepairExclusion::Rebase)).await;
+            assert_eq!(
+                stored.exclusion,
+                Some(CiRepairExclusion::Rebase),
+                "declared={declared} ci={ci_state}: pure rebase must be excluded without explicit marker"
+            );
+
+            // Observe green or red CI on the rebased head; totals must keep it
+            // excluded from countable rates in both cases.
+            db.update_task_pr_poll_state(
+                &root_id,
+                PrPollStateInput {
+                    pr_head_sha: Some("rebased-sha"),
+                    ci_required_state: ci_state,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let after_poll = db.ci_repair_outcome(&attempt_id).unwrap().unwrap();
+            let expected_ci = if ci_state == "success" {
+                Some(CiRepairCiResult::Success)
+            } else {
+                Some(CiRepairCiResult::Fail)
+            };
+            assert_eq!(after_poll.ci_result, expected_ci);
+
+            let totals = db.ci_repair_outcome_totals_for_roots(&[&root_id]).unwrap();
+            let row = totals.get(&root_id).unwrap();
+            assert_eq!(row.countable, 0, "declared={declared} ci={ci_state}");
+            assert_eq!(row.excluded_rebase, 1, "declared={declared} ci={ci_state}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn rebased_bandaid_compare_isolates_worker_change_via_base_ref() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _root_id, _rev_id, exec_id, attempt_id) = ci_fix_fixture(workspace.path(), "orig-sha", "orig-sha");
+
+    let before_base_compare = r#"[
+        {"filename":"src/app.rs","status":"modified","patch":"@@ -1,3 +1,4 @@\n+fn original_pr_change() {}\n"},
+        {"filename":"tests/foo.rs","status":"modified","patch":"@@ -1,2 +1,4 @@\n+#[test]\n+fn test_feature() {}\n"}
+    ]"#;
+    let after_base_compare_bandaid = r#"[
+        {"filename":"src/app.rs","status":"modified","patch":"@@ -40,3 +40,4 @@\n+fn original_pr_change() {}\n"},
+        {"filename":"tests/foo.rs","status":"modified","patch":"@@ -20,2 +20,5 @@\n+#[test]\n+#[ignore]\n+fn test_feature() {}\n"}
+    ]"#;
+
+    let verifier = StubBranchVerifier::ok("feature");
+    verifier.set_head_oid(Ok("rebased-fix-sha".into())).await;
+    verifier.set_fresh_head_oid(Ok("rebased-fix-sha".into())).await;
+    verifier.set_base_ref(Ok("main".into())).await;
+    // Worker rebased onto main before pushing, so orig-sha is NOT an ancestor of rebased-fix-sha.
+    verifier
+        .is_ancestor_results
+        .lock()
+        .await
+        .insert(("orig-sha".into(), "rebased-fix-sha".into()), Ok(false));
+    verifier
+        .compare_files_results
+        .lock()
+        .await
+        .insert(("main".into(), "orig-sha".into()), Ok(before_base_compare.into()));
+    verifier.compare_files_results.lock().await.insert(
+        ("main".into(), "rebased-fix-sha".into()),
+        Ok(after_base_compare_bandaid.into()),
+    );
+
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(Some(PR_URL)))
+        .handler
+        .with_branch_verifier(verifier);
+
+    let outcome = handler
+        .finalize_declared_delivery(&db.get_execution(&exec_id).unwrap())
+        .await;
+    assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
+
+    let stored = wait_for_outcome(&db, &attempt_id, |o| o.bandaid == CiRepairBandaid::Detected).await;
+    assert_eq!(stored.bandaid, CiRepairBandaid::Detected);
+}

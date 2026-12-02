@@ -2387,3 +2387,86 @@ async fn closed_unmerged_pr_on_a_non_default_base_still_retires() {
         "retiring a closed-unmerged PR must resolve its open base refusal"
     );
 }
+
+#[tokio::test]
+async fn queue_rebounce_override_does_not_stamp_synthetic_fail_on_green_repair_head() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/2651";
+    let (product_id, chore) = make_chore_in_review(&db, "C-queue-override-ci-outcome", pr);
+    let publisher = Arc::new(RecordingPublisher::default());
+    let candidate = PendingMergeCheck {
+        work_item_id: chore.clone(),
+        product_id,
+        pr_url: pr.to_owned(),
+    };
+
+    assert!(
+        ci_watch::on_merge_queue_rebounce_detected(
+            &db,
+            crate::queue_ci_contract::test_context(publisher.as_ref()),
+            &candidate,
+            "original-pr-head",
+            "synthetic-queue-commit",
+            None,
+            &[RequiredCheckFailure {
+                job_key: None,
+                name: "ci/test".to_owned(),
+                conclusion: "FAILURE".to_owned(),
+                target_url: "https://buildkite.com/foo/bar/builds/1".to_owned(),
+                provider: CiProvider::Buildkite,
+                provider_job_id: Some("job-1".to_owned()),
+            }],
+        )
+        .await
+    );
+    let attempt = db
+        .active_ci_remediation_for_work_item(&chore)
+        .unwrap()
+        .expect("active merge_queue_rebounce attempt");
+    db.record_ci_repair_push(
+        crate::work::CiRepairPush::builder()
+            .attempt_id(attempt.id.clone())
+            .work_item_id(chore.clone())
+            .attempt_kind(attempt.attempt_kind.clone())
+            .original_head("original-pr-head")
+            .repair_head("repaired-pr-head")
+            .build(),
+    )
+    .unwrap();
+
+    // Poll while the merge_queue_rebounce attempt is still active, with the
+    // PR-head rollup green on `repaired-pr-head`. `update_pr_poll_state` keeps
+    // the task's displayed `ci_required_state` as "fail" for the queue failure,
+    // but `ci_repair_outcomes` must record the raw PR-head rollup ("success"),
+    // never the synthetic "fail".
+    let mut probe = crate::probe::parse_probe_json(
+        pr,
+        &serde_json::json!({
+            "state": "OPEN",
+            "baseRefName": "main",
+            "defaultBranch": "main",
+            "headRefOid": "repaired-pr-head",
+        })
+        .to_string(),
+        None,
+    )
+    .unwrap();
+    probe.state = PrLifecycleState::Open(OpenPrStatus {
+        mergeability: OpenPrMergeability::Clean,
+        ci: OpenPrCiStatus::Clean,
+    });
+    crate::sweep::update_pr_poll_state(&db, publisher.as_ref(), &candidate, &probe, None, "test").await;
+
+    let WorkItem::Chore(task) = db.get_work_item(&chore).unwrap() else {
+        panic!("expected chore")
+    };
+    assert_eq!(task.ci_required_state.as_deref(), Some("fail"));
+
+    let outcome = db.ci_repair_outcome(&attempt.id).unwrap().unwrap();
+    assert_eq!(
+        outcome.ci_result,
+        Some(crate::work::CiRepairCiResult::Success),
+        "raw green PR-head rollup must not be overwritten by the synthetic queue-rebounce fail override"
+    );
+}

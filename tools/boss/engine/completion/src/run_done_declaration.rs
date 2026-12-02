@@ -725,12 +725,13 @@ impl WorkerCompletionHandler {
             self.spawn_declared_delivery_audit(execution, &work_item_id, &pr_url);
         }
         if merged {
+            self.spawn_ci_repair_bandaid_fill(&completion.execution, &pr_url);
             return StopOutcome::PrMerged { pr_url };
         }
         if closed_unmerged || completion.binding_mismatch {
             return StopOutcome::PrDetected { pr_url };
         }
-        self.spawn_declared_delivery_post_effects(execution, &work_item_id, &pr_url);
+        self.spawn_declared_delivery_post_effects(&completion.execution, &work_item_id, &pr_url);
 
         StopOutcome::PrDetected { pr_url }
     }
@@ -1158,6 +1159,7 @@ async fn run_declared_delivery_post_effects(
         )
         .await;
     }
+    super::pr_transition::fill_ci_repair_bandaid_for_execution(work_db, branch_verifier, execution, pr_url).await;
     run_declared_delivery_doc_link_detection(
         work_db,
         collaborators,

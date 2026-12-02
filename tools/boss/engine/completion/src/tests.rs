@@ -226,6 +226,12 @@ pub struct StubBranchVerifier {
     /// Every `(pr_url, body)` handed to `post_pr_comment`, in call order.
     #[builder(default = std::sync::Mutex::new(Vec::new()))]
     pub posted_comments: std::sync::Mutex<Vec<(String, String)>>,
+    /// Per-`(base, head)` responses for `fetch_compare_files_json`.
+    #[builder(default = Mutex::new(HashMap::new()))]
+    pub compare_files_results: Mutex<HashMap<(String, String), Result<String, String>>>,
+    /// Per-`(base, head)` responses for `fetch_is_ancestor`.
+    #[builder(default = Mutex::new(HashMap::new()))]
+    pub is_ancestor_results: Mutex<HashMap<(String, String), Result<bool, String>>>,
 }
 
 impl StubBranchVerifier {
@@ -407,6 +413,24 @@ impl BranchVerifier for StubBranchVerifier {
             Some(Ok(sig)) => Ok(sig.clone()),
             Some(Err(msg)) => Err(anyhow::anyhow!(msg.clone())),
             None => Err(anyhow::anyhow!("unexpected base {base} for head {head}")),
+        }
+    }
+
+    async fn fetch_compare_files_json(&self, _repo_slug: &str, base: &str, head: &str) -> Result<String> {
+        let guard = self.compare_files_results.lock().await;
+        match guard.get(&(base.to_owned(), head.to_owned())) {
+            Some(Ok(json)) => Ok(json.clone()),
+            Some(Err(msg)) => Err(anyhow::anyhow!(msg.clone())),
+            None => Err(anyhow::anyhow!("compare files lookup unsupported for {base}...{head}")),
+        }
+    }
+
+    async fn fetch_is_ancestor(&self, _repo_slug: &str, base: &str, head: &str) -> Result<bool> {
+        let guard = self.is_ancestor_results.lock().await;
+        match guard.get(&(base.to_owned(), head.to_owned())) {
+            Some(Ok(val)) => Ok(*val),
+            Some(Err(msg)) => Err(anyhow::anyhow!(msg.clone())),
+            None => Err(anyhow::anyhow!("ancestry lookup unsupported for {base}...{head}")),
         }
     }
 
@@ -2167,6 +2191,8 @@ impl MergeProbe for FixedMergeabilityProbe {
 
 #[cfg(test)]
 mod binding_mismatch;
+#[cfg(test)]
+mod ci_repair_outcomes_tests;
 #[cfg(test)]
 mod conflict_delivery;
 #[cfg(test)]

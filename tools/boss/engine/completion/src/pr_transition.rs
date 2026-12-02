@@ -235,29 +235,79 @@ impl ReviewBatchEnqueuer for GhReviewBatchEnqueuer {
     }
 }
 
-impl WorkerCompletionHandler {
-    /// Classify the original-head → repair-head compare for a CI-fix push.
-    /// Fail-open: a missing outcome, missing SHA, or compare error leaves
-    /// the stored band-aid as `unavailable`.
-    async fn fill_ci_repair_bandaid(&self, execution: &crate::work::WorkExecution) {
-        let Ok(Some(outcome)) = self.work_db.ci_repair_outcome_for_execution(&execution.id) else {
-            return;
-        };
-        let Some(repair_head) = outcome.repair_head.as_deref().filter(|head| !head.is_empty()) else {
-            return;
-        };
-        if outcome.original_head.is_empty() {
+/// Classify the original-head → repair-head diff for a CI-fix push as a
+/// post-effect off the completion teardown path.
+///
+/// Uses `fetch_is_ancestor` to distinguish a direct stacked fix (compare
+/// `original_head...repair_head` directly) from a rebased fix (compare
+/// `base_ref...original_head` and `base_ref...repair_head` and isolate the
+/// worker's delta so intervening base commits do not cause false negatives).
+/// Fail-open: any missing outcome, unknown original head, ancestry/compare
+/// error, or truncated/incomplete diff leaves the stored band-aid as
+/// `unavailable` without overwriting an existing measured value.
+pub(super) async fn fill_ci_repair_bandaid_for_execution(
+    work_db: &crate::work::WorkDb,
+    branch_verifier: &dyn BranchVerifier,
+    execution: &crate::work::WorkExecution,
+    pr_url: &str,
+) {
+    let outcome = match work_db.ci_repair_outcome_for_execution(&execution.id) {
+        Ok(Some(outcome)) => outcome,
+        Ok(None) => return,
+        Err(err) => {
+            tracing::warn!(
+                execution_id = %execution.id,
+                ?err,
+                "ci repair outcome: lookup failed before band-aid classification",
+            );
             return;
         }
-        let Ok(repo_slug) = parse_repo_slug(&execution.repo_remote_url) else {
+    };
+    if outcome.exclusion.is_some() {
+        return;
+    }
+    let Some(repair_head) = outcome
+        .repair_head
+        .as_deref()
+        .map(str::trim)
+        .filter(|head| !head.is_empty())
+    else {
+        return;
+    };
+    let Some(original_head) = outcome
+        .original_head
+        .as_deref()
+        .map(str::trim)
+        .filter(|head| !head.is_empty())
+    else {
+        return;
+    };
+    if original_head == repair_head {
+        return;
+    }
+    let repo_slug = match parse_repo_slug(&execution.repo_remote_url) {
+        Ok(slug) => slug,
+        Err(err) => {
+            tracing::warn!(
+                execution_id = %execution.id,
+                attempt_id = %outcome.attempt_id,
+                repo_remote_url = %execution.repo_remote_url,
+                ?err,
+                "ci repair outcome: cannot parse repo slug for band-aid classification",
+            );
             return;
-        };
-        let json = match self
-            .branch_verifier
-            .fetch_compare_files_json(&repo_slug, &outcome.original_head, repair_head)
+        }
+    };
+
+    let detection = match branch_verifier
+        .fetch_is_ancestor(&repo_slug, original_head, repair_head)
+        .await
+    {
+        Ok(true) => match branch_verifier
+            .fetch_compare_files_json(&repo_slug, original_head, repair_head)
             .await
         {
-            Ok(json) => json,
+            Ok(json) => boss_ci_log_reader::bandaid::classify_bandaid_from_compare_files_json(&json),
             Err(err) => {
                 tracing::info!(
                     execution_id = %execution.id,
@@ -267,20 +317,103 @@ impl WorkerCompletionHandler {
                 );
                 return;
             }
-        };
-        let bandaid = match boss_ci_log_reader::bandaid::classify_bandaid_from_compare_files_json(&json) {
-            boss_ci_log_reader::bandaid::BandaidDetection::Detected => crate::work::CiRepairBandaid::Detected,
-            boss_ci_log_reader::bandaid::BandaidDetection::NotDetected => crate::work::CiRepairBandaid::NotDetected,
-            boss_ci_log_reader::bandaid::BandaidDetection::Unavailable => crate::work::CiRepairBandaid::Unavailable,
-        };
-        if let Err(err) = self.work_db.set_ci_repair_bandaid(&outcome.attempt_id, bandaid) {
-            tracing::warn!(
+        },
+        Ok(false) => {
+            let effective_pr_url = if !pr_url.is_empty() {
+                Some(pr_url)
+            } else {
+                execution.pr_url.as_deref()
+            };
+            let Some(pr_number) = effective_pr_url.and_then(pr_number_from_url) else {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    attempt_id = %outcome.attempt_id,
+                    pr_url,
+                    "ci repair outcome: cannot parse PR number for rebased band-aid compare",
+                );
+                return;
+            };
+            let base_ref = match branch_verifier.fetch_pr_base_ref(&repo_slug, pr_number).await {
+                Ok(base_ref) => base_ref,
+                Err(err) => {
+                    tracing::info!(
+                        execution_id = %execution.id,
+                        attempt_id = %outcome.attempt_id,
+                        ?err,
+                        "ci repair outcome: base ref unavailable for rebased band-aid compare",
+                    );
+                    return;
+                }
+            };
+            let before_json = match branch_verifier
+                .fetch_compare_files_json(&repo_slug, &base_ref, original_head)
+                .await
+            {
+                Ok(json) => json,
+                Err(err) => {
+                    tracing::info!(
+                        execution_id = %execution.id,
+                        attempt_id = %outcome.attempt_id,
+                        ?err,
+                        "ci repair outcome: pre-fix base compare unavailable for rebased band-aid classification",
+                    );
+                    return;
+                }
+            };
+            let after_json = match branch_verifier
+                .fetch_compare_files_json(&repo_slug, &base_ref, repair_head)
+                .await
+            {
+                Ok(json) => json,
+                Err(err) => {
+                    tracing::info!(
+                        execution_id = %execution.id,
+                        attempt_id = %outcome.attempt_id,
+                        ?err,
+                        "ci repair outcome: post-fix base compare unavailable for rebased band-aid classification",
+                    );
+                    return;
+                }
+            };
+            boss_ci_log_reader::bandaid::classify_bandaid_from_rebased_compares_json(&before_json, &after_json)
+        }
+        Err(err) => {
+            tracing::info!(
                 execution_id = %execution.id,
                 attempt_id = %outcome.attempt_id,
                 ?err,
-                "ci repair outcome: failed to store band-aid classification",
+                "ci repair outcome: ancestry check unavailable; leaving band-aid unavailable",
             );
+            return;
         }
+    };
+
+    let bandaid = match detection {
+        boss_ci_log_reader::bandaid::BandaidDetection::Detected => crate::work::CiRepairBandaid::Detected,
+        boss_ci_log_reader::bandaid::BandaidDetection::NotDetected => crate::work::CiRepairBandaid::NotDetected,
+        boss_ci_log_reader::bandaid::BandaidDetection::Unavailable => crate::work::CiRepairBandaid::Unavailable,
+    };
+    if let Err(err) = work_db.set_ci_repair_bandaid(&outcome.attempt_id, bandaid) {
+        tracing::warn!(
+            execution_id = %execution.id,
+            attempt_id = %outcome.attempt_id,
+            ?err,
+            "ci repair outcome: failed to store band-aid classification",
+        );
+    }
+}
+
+impl WorkerCompletionHandler {
+    /// Spawn [`fill_ci_repair_bandaid_for_execution`] as a fire-and-forget
+    /// post-effect off the completion teardown path.
+    pub(super) fn spawn_ci_repair_bandaid_fill(&self, execution: &crate::work::WorkExecution, pr_url: &str) {
+        let work_db = Arc::clone(&self.work_db);
+        let branch_verifier = Arc::clone(&self.branch_verifier);
+        let execution = execution.clone();
+        let pr_url = pr_url.to_owned();
+        boss_task_scope::spawn(async move {
+            fill_ci_repair_bandaid_for_execution(&work_db, branch_verifier.as_ref(), &execution, &pr_url).await;
+        });
     }
 
     /// Stop hook path, `"pr_recheck"` for the merge-poller's
@@ -966,7 +1099,6 @@ impl WorkerCompletionHandler {
             elapsed_ms = record_started.elapsed().as_millis(),
             "pr completion: execution terminalized; teardown in flight",
         );
-        self.fill_ci_repair_bandaid(&completion.execution).await;
         // The batch was admitted before the completion write, so it can have
         // reached its decision in between, while the run was still live and
         // its decision could not find the revision. Settling after the write
@@ -1053,6 +1185,7 @@ impl WorkerCompletionHandler {
         self.publisher
             .publish_work_item_changed(&product_id, &work_item_id, publish_reason)
             .await;
+        self.spawn_ci_repair_bandaid_fill(&completion.execution, &pr_url);
         // Doc-link auto-population. Two independent pointers:
         //  - every leaf work item -> the TASK's own `doc_*` pointer
         //    (`design_detector::on_task_doc_pr_*`). Independent of kind.
