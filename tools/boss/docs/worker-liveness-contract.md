@@ -352,10 +352,6 @@ The periodic attention reconciler is not a substitute: a snapshot can publish
 a warning between two healthy sweep observations, so its sweep-to-sweep comparison
 need not see the transition. Healthy timestamp-only updates remain deduplicated.
 
-The December 1 report of fresh tool events alongside a hung card is consistent
-with this publication gap; the historical runs' checkpoint and published snapshot
-were not available to establish their exact sequence. The regression exercises
-the gap using an isolated server and an actual worker-topic subscription.
 With fresh tool progress the two-hour classifier is healthy; a blocking or
 yielded command is protected even with an old checkpoint. The idle-park sweep
 uses the same reducer's `Working` turn state and defers while it is mid-turn.
