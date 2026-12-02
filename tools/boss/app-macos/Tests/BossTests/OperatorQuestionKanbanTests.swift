@@ -106,10 +106,14 @@ final class OperatorQuestionKanbanTests: XCTestCase {
         XCTAssertEqual(question.choiceItems.count, 1)
     }
 
-    func testFileLinkPointsAtTheFileInThePRDiff() throws {
+    func testFileLinkPointsAtPRHeadIncludingUnchangedFiles() throws {
         let subject = OperatorQuestionSubject(prNumber: 42, prURL: "https://github.com/o/r/pull/42")
         let url = try XCTUnwrap(subject.fileURL("src/net.rs"))
-        XCTAssertEqual(url.absoluteString.hasPrefix("https://github.com/o/r/pull/42/files#diff-"), true)
+        XCTAssertEqual(url.absoluteString, "https://github.com/o/r/blob/refs/pull/42/head/src/net.rs")
+        XCTAssertNotNil(subject.fileURL("README.md"))
+        XCTAssertNil(subject.fileURL("PR description"))
+        XCTAssertNil(subject.fileURL("../secret.rs"))
+        XCTAssertNil(subject.fileURL("/tmp/file.rs"))
         XCTAssertNil(OperatorQuestionSubject(prNumber: 42).fileURL("src/net.rs"))
     }
 

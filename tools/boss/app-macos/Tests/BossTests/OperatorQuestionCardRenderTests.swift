@@ -183,10 +183,11 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
         }
     }
 
-    private func scopePresentation(items: Int, choices: [String]? = nil) -> OperatorQuestionPresentation {
+    private func scopePresentation(items: Int, choices: [String]? = nil, answerInFlight: Bool = false) -> OperatorQuestionPresentation {
         var question = presentation(
             text: "A review finding goes beyond what PR #42 set out to do. What should happen to it?",
-            explanation: "Each finding is held until you decide."
+            explanation: "Each finding is held until you decide.",
+            answerInFlight: answerInFlight
         )
         question.choices = choices ?? Self.scopeChoices
         question.choiceItems = scopeItems(items)
@@ -261,6 +262,40 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
                 selections: ["f1": choices[0], "f2": choices[1], "f3": choices[2]]
             )
         )
+    }
+
+    func testSingleItemAnswersOnClickWithoutSubmit() {
+        let question = scopePresentation(items: 1)
+        var state = OperatorItemAnswerState()
+        var answers: [OperatorAnswer] = []
+        XCTAssertFalse(state.showsSubmit(question))
+        state.select("f1", choice: Self.scopeChoices[0], question: question) { answers.append($0) }
+        XCTAssertEqual(answers, [.perItemChoice(["f1": Self.scopeChoices[0]])])
+        state.submit(question) { answers.append($0) }
+        XCTAssertEqual(answers.count, 1)
+    }
+
+    func testMultipleItemsWaitForCompleteSelectionAndSubmit() {
+        var question = scopePresentation(items: 3)
+        var state = OperatorItemAnswerState()
+        var answers: [OperatorAnswer] = []
+        XCTAssertTrue(state.showsSubmit(question))
+        state.select("f1", choice: Self.scopeChoices[0], question: question) { answers.append($0) }
+        XCTAssertFalse(state.canSubmit(question))
+        state.submit(question) { answers.append($0) }
+        XCTAssertTrue(answers.isEmpty)
+        state.select("f2", choice: Self.scopeChoices[1], question: question) { answers.append($0) }
+        state.select("f3", choice: Self.scopeChoices[2], question: question) { answers.append($0) }
+        XCTAssertTrue(answers.isEmpty)
+        XCTAssertTrue(state.canSubmit(question))
+        question = scopePresentation(items: 3, answerInFlight: true)
+        state.submit(question) { answers.append($0) }
+        XCTAssertTrue(answers.isEmpty)
+        question = scopePresentation(items: 3)
+        state.submit(question) { answers.append($0) }
+        XCTAssertEqual(answers, [.perItemChoice([
+            "f1": Self.scopeChoices[0], "f2": Self.scopeChoices[1], "f3": Self.scopeChoices[2],
+        ])])
     }
 
     private func presentation(
