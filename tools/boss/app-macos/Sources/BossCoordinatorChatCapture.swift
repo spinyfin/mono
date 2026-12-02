@@ -268,6 +268,19 @@ enum BossCoordinatorChatCapture {
                     trigger: nil
                 ))
             ),
+            CoordinatorChatItem(
+                id: "notice-36",
+                seq: 36,
+                updatedSeq: 36,
+                tsMs: 1_795_000_000_036,
+                kind: .notice(CoordinatorChatNoticeItem(
+                    noticeKind: .loginRequired,
+                    text: "Claude CLI is not authenticated.",
+                    postTokens: nil,
+                    preTokens: nil,
+                    trigger: nil
+                ))
+            ),
         ]
     }
 }

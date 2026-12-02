@@ -212,6 +212,21 @@ final class BossCaptureTests: XCTestCase {
         ]
         XCTAssertNil(BossWindowCapture.pickWindowIndex(from: windows))
     }
+
+    @MainActor
+    func testCoordinatorChatConversationFixtureIncludesLoginRequiredNotice() {
+        let kinds: [CoordinatorChatNoticeKind] = BossCoordinatorChatCapture.fixtureItems().compactMap { item in
+            if case .notice(let notice) = item.kind { return notice.noticeKind }
+            return nil
+        }
+        XCTAssertTrue(kinds.contains(.sessionStarted))
+        XCTAssertTrue(kinds.contains(.compaction))
+        XCTAssertTrue(kinds.contains(.error))
+        XCTAssertTrue(
+            kinds.contains(.loginRequired),
+            "conversation capture must render the login-required callout, not only list it in the doc comment"
+        )
+    }
 }
 
 /// Opaque fill view used only by the cacheDisplay hermetic pin.
