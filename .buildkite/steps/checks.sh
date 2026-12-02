@@ -36,4 +36,10 @@ echo "--- [checks] running checks"
 # covers CI. Leave it on auto rather than forcing it, so the log stays
 # readable and the automated log-excerpt collector can find the failure.
 # Retain per-check elapsed_ms in real CI logs for configuration/cache regressions.
-RUST_LOG="${RUST_LOG:-checkleft::runner=info}" CLICOLOR_FORCE=1 bin/checkleft run
+# Manual timing builds can pin the diff base so a shared-crate comparison does
+# not change when main advances; ordinary PR checks use automatic detection.
+checkleft_args=()
+if [[ -n "${CHECKLEFT_TIMING_BASE_REF:-}" ]]; then
+  checkleft_args+=(--base-ref "$CHECKLEFT_TIMING_BASE_REF")
+fi
+RUST_LOG="${RUST_LOG:-checkleft::runner=info}" CLICOLOR_FORCE=1 bin/checkleft run ${checkleft_args[@]+"${checkleft_args[@]}"}
