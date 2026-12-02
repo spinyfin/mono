@@ -11,7 +11,8 @@
 # the hub accepted a connection and then does not answer (or reports a
 # stalled store), it writes why to that command's terminal and stops the
 # command, so bazel fails instead of waiting until the hub is restarted.
-# Re-run with --config=dev-local to finish on this Mac.
+# Stop and report it; a human owner may use --config=dev-local to finish
+# on this Mac.
 #
 # Usage:
 #   dev-remote-workspace-status.sh            start the watchdog, then exec
@@ -76,13 +77,13 @@ watchdog_reason() {
   fi
   case "$status" in
     timeout)
-      echo "dev-remote watchdog: the hub at ${host} port ${port} did not answer a status request within ${status_timeout_s}s; stopping this build${count_reason}. Re-run with --config=dev-local to finish on this Mac. See tools/remote-execution/README.md, \"What bounds a stuck action\"."
+      echo "dev-remote watchdog: the hub at ${host} port ${port} did not answer a status request within ${status_timeout_s}s; stopping this build${count_reason}. Stop and report it; a human owner may use --config=dev-local to finish on this Mac. See tools/remote-execution/README.md, \"What bounds a stuck action\"."
       ;;
     503)
-      echo "dev-remote watchdog: the hub at ${host} port ${port} reports a failed or stalled store (status 503); stopping this build${count_reason}. Re-run with --config=dev-local to finish on this Mac. See tools/remote-execution/README.md, \"What bounds a stuck action\"."
+      echo "dev-remote watchdog: the hub at ${host} port ${port} reports a failed or stalled store (status 503); stopping this build${count_reason}. Stop and report it; a human owner may use --config=dev-local to finish on this Mac. See tools/remote-execution/README.md, \"What bounds a stuck action\"."
       ;;
     *)
-      echo "dev-remote watchdog: the hub at ${host} port ${port} is stuck (status ${status}); stopping this build${count_reason}. Re-run with --config=dev-local to finish on this Mac."
+      echo "dev-remote watchdog: the hub at ${host} port ${port} is stuck (status ${status}); stopping this build${count_reason}. Stop and report it; a human owner may use --config=dev-local to finish on this Mac."
       ;;
   esac
 }
@@ -221,8 +222,8 @@ start_watchdog() {
   host_port="$(remote_status_endpoint_host_port "$endpoint")" || return 0
   host="${host_port% *}"
   port="${host_port##* }"
-  # A hub we cannot connect to is not stuck: this build will fall back
-  # locally. Do not arm a watchdog that would only see `unreachable`.
+  # A hub we cannot connect to is not stuck: an unreachable endpoint
+  # fails the build. Do not arm a watchdog that would only see `unreachable`.
   if ! remote_status_tcp_reachable "$(watchdog_os)" "$host" "$port" "$connect_timeout_s"; then
     return 0
   fi
