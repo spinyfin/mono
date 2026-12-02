@@ -498,6 +498,7 @@ mod t05;
 mod t06;
 mod t07;
 mod task_flag_audit;
+mod task_update_notice;
 mod tmux_stub;
 mod tmux_teardown;
 mod tmux_worker_statuses;

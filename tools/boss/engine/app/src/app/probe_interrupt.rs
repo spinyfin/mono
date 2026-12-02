@@ -57,7 +57,7 @@ use super::*;
 use boss_protocol::{ProbeInterruptOutcome, WorkerActivity};
 
 use crate::app::pane_delivery::{PaneInjectOutcome, PaneInjectRequest, PaneInputPosture};
-use crate::app::probes::PendingProbe;
+use crate::app::probes::{PendingProbe, ProbeOrigin};
 use boss_engine_driver::InterruptPlan;
 
 /// How often the confirmation wait re-reads the slot's live activity.
@@ -824,6 +824,14 @@ async fn settle_interrupt_failure(
     server_state
         .surface_undelivered_probe(run_id, &probe_id, state, &failure.detail)
         .await;
+    // A `[task-update]` notice has no caller waiting to retry it, and the
+    // worker must still hear about the edit: it goes back on the queue for
+    // the boundary the busy worker will reach on its own.
+    if let ProbeOrigin::TaskUpdate(edit) = probe.origin
+        && crate::app::task_update_notice::goes_back_on_the_queue_after(state)
+    {
+        server_state.requeue_task_update_after_failed_interrupt(run_id, &probe_id, edit);
+    }
     if deferred_completion {
         server_state.completion_handler.on_stop(run_id).await;
     }

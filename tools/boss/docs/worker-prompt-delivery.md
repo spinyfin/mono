@@ -179,6 +179,10 @@ A write made after the engine interrupted a busy worker is reported `consumed` t
 
 The 30 s is `SUBMIT_CONFIRM_TIMEOUT`'s measurement applied to the same interval: Return to `UserPromptSubmit` peaked at 4.0 s under heavy load. A turn that starts is seen in well under a second.
 
+### The engine's own messages take turns
+
+Auto-nudges and description-change (`[task-update]`) notices are both queued on the run's probe queue and delivered one at a time: one is written, the worker answers it, and the boundary that ends that reply turn delivers the next. Neither interrupts the other's reply turn; a busy worker is interrupted for one only when the turn in progress is its own work. Edits made while a notice is still waiting are folded into it, so a burst of edits is one re-read prompt. The rules and the incident behind them are in [worker liveness](worker-liveness-contract.md), "One ordered path for the engine's own messages". Text an operator sends on purpose (`bossctl probe`, `agents send`) still interrupts whatever turn is in progress.
+
 ### What the nudge breaker counts
 
 A nudge counts against the worker only once the worker was given it ([`nudge_breaker`](../engine/completion/src/nudge_breaker.rs)). Before every nudge decision the ladder reads what became of the previous nudge:
@@ -200,6 +204,8 @@ A turn boundary that lands while the engine is itself interrupting the worker to
 | `probe delivery failed: the text was written into a parked pane and the driver never …` | the delivery was settled `unconfirmed` (error), with the same fields                 |
 | `auto-nudge: held — the previous nudge has not reached the worker yet …`                | the ladder did not advance and did not count                                         |
 | `auto-nudge: the previous nudge was not delivered; it is not counted against …`         | a nudge was handed back; `consecutive_delivery_failures` is the run toward the bound |
+| `task-update: another probe is in flight for this worker; the notice waits for the …`   | a description-change notice is queued behind a nudge or probe being answered         |
+| `task-update: folded into the notice already waiting for the worker; it gets one …`     | a second edit joined the queued notice instead of queueing another prompt            |
 
 `pane` reads `pane_in_mode=…, foreground=…, activity=…`. `pane_tail` is the last 20 non-blank lines of the pane, where a composer is drawn: text still sitting there after a failed delivery is the swallowed-Return case.
 

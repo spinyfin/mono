@@ -319,6 +319,22 @@ Three things close the ordering hole:
   engine logs; the historical transcript alone cannot establish which guard
   or sweep delay accounted for that interval.
 
+## One ordered path for the engine's own messages
+
+A turn the worker spends answering something the engine typed into its pane is a turn the engine asked for. The engine must not cut that turn short to deliver another message of its own, and it must not read the result as the worker, or the pane, having failed.
+
+The engine originates two kinds of message to a running worker without anyone asking for that delivery: the completion ladder's auto-nudges, and the `[task-update]` notice sent when the name or description of an active task is edited. Both travel the run's probe queue (`pending_probes`, `engine/app/src/app/probes.rs`), tagged with a `ProbeOrigin`, and share the run's single in-flight slot. The rules:
+
+- **One at a time, in queue order.** A message is written, the worker answers it, and the turn boundary that ends that reply turn delivers the next one. Each is delivered once.
+- **A reply turn is never interrupted by an engine message.** The interrupting delivery (`probe_interrupt::deliver_probe_interrupting`) may still cut short the worker's _own_ turn to hand it a nudge or a notice. When the run's in-flight slot is held, the turn in progress is the worker being handed, or answering, another probe; `try_reserve_specific_probe_for_delivery` refuses the claim for an engine-originated probe, and it stays `queued` for the boundary. Nothing is sent to the pane, and the probe that was being answered is settled `replied` at its boundary as usual.
+- **A waiting message is not a failed delivery.** A queued nudge reads as "not shown yet": the ladder issues nothing and counts nothing, and its five-minute give-up (`NUDGE_DELIVERY_DEADLINE`) is taken only while the worker is idle, whereas the boundary that ends the reply turn writes the waiting nudge as part of that same boundary. The count of consecutive undelivered nudges that fails an execution is therefore reached only by deliveries that really failed: a pane that takes the text and starts no turn, a driver that is gone, a released pane.
+- **Edits are folded.** At most one `[task-update]` notice waits per run. An edit made while one is still queued is merged into it (`queue_task_update_probe`), so the worker gets one re-read prompt describing the change from the task as it last saw it to the task as it now reads. An edit that puts the task back as the worker last saw it withdraws the waiting notice (`dropped`). A notice the worker has already been handed is not rewritten; a later edit queues a new one behind it.
+- **A notice that could not interrupt is not lost.** If the worker's own turn does not yield to Escape, that attempt is settled `interrupt_failed` and the notice is queued again for the worker's next boundary.
+
+A probe somebody asked for (`bossctl probe`, `agents send`, a coordinator) is a deliberate preemption and keeps the older rule: it may take the slot from a probe that has been submitted and is only awaiting its reply, and the displaced probe is settled `orphaned` with "reply turn interrupted by probe …". If that probe was an auto-nudge the ladder still reads it as not delivered. That is an operator's choice, made one probe at a time; the engine no longer makes it on its own.
+
+The failure this replaces (2026-12-01): a worker was starting on a task whose description was edited four times in a few minutes. Each edit's notice interrupted the turn in which the worker was answering an auto-nudge, each interrupted nudge was counted as undelivered, and the execution was failed with "auto-nudge delivery failed 3 times in a row … reply turn interrupted by probe" although the worker was healthy and every message had reached it. The notice was then written outside the probe queue (`send_input_to_worker`), which is why nothing ordered it against the nudge.
+
 ## Rules of thumb for future work here
 
 - **A dead pane is terminal evidence.** `remain-on-exit` keeps a tmux session listed after its worker command has exited. `#{pane_dead}=1` must not be treated as a live worker, and it must not disprove an inferred death.

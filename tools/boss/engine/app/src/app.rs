@@ -146,6 +146,7 @@ mod spoke_probe_tests;
 mod spoke_probes;
 mod spoke_projection;
 mod subscriptions;
+mod task_update_notice;
 #[cfg(test)]
 mod tests;
 mod tmux_health;

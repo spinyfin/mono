@@ -2062,7 +2062,7 @@ const MID_TURN_PROBE_VERIFY_TIMEOUT: Duration = Duration::from_secs(6);
 /// **This is where a probe's transport is selected.** Transport follows the
 /// worker's *posture*, not the caller's flag: a probe queued against a
 /// mid-turn worker whose driver buffers pane input is delivered here, into
-/// the agent's composer, exactly as the chore-update path
+/// the agent's composer, exactly as an operator's direct send
 /// ([`ServerState::send_input_to_worker`]) already does. Only a posture that
 /// forbids a mid-turn write falls through to [`dispatch_probe_on_stop`].
 /// `urgent` no longer selects a transport — it is queue *priority* alone
@@ -2079,10 +2079,17 @@ const MID_TURN_PROBE_VERIFY_TIMEOUT: Duration = Duration::from_secs(6);
 /// in [`dispatch_probe_reply_on_stop`] so the queue drains from there. Probes
 /// therefore arrive in queue order, one per reply cycle, never two at once.
 ///
-/// A chore-update written by [`ServerState::send_input_to_worker`] shares the
-/// composer with probes but not this queue, so the two are not serialized
-/// against each other: the agent consumes whichever text reached the composer
-/// first. That is the same ordering a human typing into the pane would get.
+/// The engine's own messages — the completion ladder's auto-nudges and the
+/// `[task-update]` notice a work-item edit produces — all travel this queue,
+/// so they are serialized against each other: one is delivered, the worker
+/// answers it, and the boundary that ends that reply turn delivers the next.
+/// None of them interrupts another's reply turn (see
+/// [`super::probes::ProbeOrigin`] and "One ordered path for the engine's own
+/// messages" in `tools/boss/docs/worker-liveness-contract.md`). Text an
+/// operator sends to a *parked* worker with
+/// [`ServerState::send_input_to_worker`] is written directly and shares the
+/// composer but not this queue — the ordering a human typing into the pane
+/// would get.
 ///
 /// **Posture short-circuit (before pop):** the ordering in
 /// [`dispatch_worker_event_fanout`] is load-bearing. `dispatch_live_worker_state`
@@ -2454,7 +2461,7 @@ async fn inject_probe_mid_turn(
 /// * [`PaneInputPosture::MidTurnBuffered`] — the worker is mid-turn on a
 ///   driver that buffers pane input, so the write lands in the agent's
 ///   composer and it picks the text up as it works. This is the same
-///   transport the chore-update notice already uses via
+///   transport an operator's direct send already uses via
 ///   [`ServerState::send_input_to_worker`], and it is why a probe no longer
 ///   has to wait out a long autonomous turn — or even a single long tool
 ///   call, which a `PostToolUse`-only design would still stall behind.
