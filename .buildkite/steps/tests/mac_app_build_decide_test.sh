@@ -191,7 +191,7 @@ decide
 expect "docs-only change" 0 "upload ${SKIPPED}"$'\n'"annotate info"
 [[ "$output" == *"mac-app-build skipped: no macOS app/installer targets affected"* ]] \
   || fail "docs-only change: the log does not say why it skipped"
-grep -q -- "--max_idle_secs=1800 query .*--output=streamed_jsonproto" "${STUB_LOG}.bazel" \
+grep -q -- "--max_idle_secs=300 query .*--output=streamed_jsonproto" "${STUB_LOG}.bazel" \
   || fail "the query did not start bazel with CI's startup options: $(cat "${STUB_LOG}.bazel")"
 
 # 2. The startup rc file for the agent's OS is passed when the checkout has one.
@@ -199,7 +199,7 @@ os_type="$(uname -s | tr '[:upper:]' '[:lower:]')"
 : > "${agent}/.ci.${os_type}.startup.bazelrc"
 decide
 expect "docs-only change with a startup rc" 0 "upload ${SKIPPED}"$'\n'"annotate info"
-grep -q -- "--max_idle_secs=1800 --bazelrc=.ci.${os_type}.startup.bazelrc query " "${STUB_LOG}.bazel" \
+grep -q -- "--max_idle_secs=300 --bazelrc=.ci.${os_type}.startup.bazelrc query " "${STUB_LOG}.bazel" \
   || fail "the query did not pass the startup rc file: $(cat "${STUB_LOG}.bazel")"
 
 # 3. The build is not skipped on main, a merge-queue branch or a tag even if

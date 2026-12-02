@@ -30,15 +30,17 @@ cd "$tmpdir" || exit 1
 
 assert_eq ".ci.darwin.startup.bazelrc" "$(ci_bazel_startup_rc darwin)" "startup rc name"
 
+assert_eq "300" "$CI_BAZEL_MAX_IDLE_SECS" "idle timeout is 5 minutes"
+
 # No startup rc file for the OS: the idle time alone.
-assert_eq "--max_idle_secs=1800" "$(ci_bazel_startup_flags linux)" "flags without a startup rc"
+assert_eq "--max_idle_secs=300" "$(ci_bazel_startup_flags linux)" "flags without a startup rc"
 
 # With one: the rc file follows, by the relative path the server was started
 # with, so the options match those of a server another step started.
 : > .ci.linux.startup.bazelrc
-assert_eq "--max_idle_secs=1800 --bazelrc=.ci.linux.startup.bazelrc" "$(ci_bazel_startup_flags linux)" \
+assert_eq "--max_idle_secs=300 --bazelrc=.ci.linux.startup.bazelrc" "$(ci_bazel_startup_flags linux)" \
   "flags with a startup rc"
-assert_eq "--max_idle_secs=1800" "$(ci_bazel_startup_flags darwin)" "another OS's rc file is not used"
+assert_eq "--max_idle_secs=300" "$(ci_bazel_startup_flags darwin)" "another OS's rc file is not used"
 
 # ci-env.sh and mac-app-build-decide.sh both take their startup options from
 # this file, and neither writes the idle time itself.

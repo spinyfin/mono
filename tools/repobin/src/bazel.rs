@@ -13,6 +13,9 @@ const OUTPUT_BASE_ENV: &str = "REPOBIN_OUTPUT_BASE";
 const NO_DEDICATED_OUTPUT_BASE_ENV: &str = "REPOBIN_NO_DEDICATED_OUTPUT_BASE";
 const NO_DISPATCH_CACHE_ENV: &str = "REPOBIN_NO_DISPATCH_CACHE";
 const DEDICATED_OUTPUT_BASE_DIR: &str = "bazel-output-base";
+// Local dedicated-output-base idle only. CI never takes this path:
+// `CI_BAZEL_STARTUP_FLAGS` is set, so `resolve_repobin_output_base` returns
+// None and CI's `--max_idle_secs` from bazel-startup-flags.sh applies.
 const DEDICATED_MAX_IDLE_SECS: &str = "--max_idle_secs=1800";
 
 pub(crate) fn extra_bazel_startup_flags() -> Vec<String> {
@@ -573,7 +576,7 @@ mod tests {
                 &repo_mono,
                 None,
                 false,
-                &["--max_idle_secs=1800".to_string()]
+                &["--max_idle_secs=300".to_string()]
             ),
             None,
             "CI_BAZEL_STARTUP_FLAGS must keep CI's single managed server unless overridden"
@@ -584,7 +587,7 @@ mod tests {
                 &repo_mono,
                 Some(Path::new("/custom/ob")),
                 false,
-                &["--max_idle_secs=1800".to_string()]
+                &["--max_idle_secs=300".to_string()]
             ),
             Some(PathBuf::from("/custom/ob"))
         );
