@@ -90,6 +90,9 @@ impl MergeFailure {
             || text.contains("bad credentials")
             || text.contains("http 403")
             || text.contains("http 401")
+            || text.contains("does not have the correct permissions")
+            || text.contains("does not have permission to")
+            || text.contains("must have write access")
         {
             Self::Permission
         } else if is_pending_check_refusal(&text) {
@@ -125,7 +128,7 @@ impl std::fmt::Display for MergeFailure {
             }
             Self::BehindBase => "This PR is behind its base branch. Update it, then merge again.",
             Self::MergeMethodNotAllowed => {
-                "This repository does not allow squash merges. Change the merge method, then merge again."
+                "Boss merges with squash, but this repository does not allow squash merges. Allow squash merging in the repository settings, then merge again."
             }
             Self::Draft => "Mark the PR ready for review before merging.",
             Self::ReviewRequired => "This PR needs an approving review before it can merge.",
@@ -353,6 +356,14 @@ mod wording_tests {
         ] {
             assert_eq!(MergeFailure::classify(text), MergeFailure::Other, "{text}");
         }
+    }
+
+    #[test]
+    fn graphql_merge_permission_refusal_is_permission() {
+        assert_eq!(
+            MergeFailure::classify("octocat does not have the correct permissions to execute `MergePullRequest`"),
+            MergeFailure::Permission
+        );
     }
 
     #[test]

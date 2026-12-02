@@ -262,3 +262,69 @@ async fn repeated_policy_or_contradictory_wait_refusals_pause_once() {
         );
     }
 }
+
+async fn detail_after_sweeps(candidate_state: &str, review: PrReviewState, sweeps: usize) -> (usize, Option<String>) {
+    let (_dir, db, candidate, executor) = fixture();
+    let mut observed = probe(&candidate, OpenPrStatus::clean());
+    observed.raw_merge_state_status = candidate_state.into();
+    observed.review = review;
+    for _ in 0..sweeps {
+        resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor).await;
+    }
+    let boss_protocol::WorkItem::Chore(task) = db.get_work_item(&candidate.work_item_id).unwrap() else {
+        panic!("chore");
+    };
+    let detail = task.merge_intent.and_then(|i| i.detail);
+    (executor.heads.lock().unwrap().len(), detail)
+}
+
+#[tokio::test]
+async fn definite_refusal_states_pause_immediately_with_a_reason() {
+    for (state, review, expected) in [
+        ("BEHIND", PrReviewState::Unknown, "behind its base"),
+        ("DRAFT", PrReviewState::Unknown, "ready for review"),
+        ("BLOCKED", PrReviewState::Required, "approving review"),
+    ] {
+        let (calls, detail) = detail_after_sweeps(state, review, 1).await;
+        assert_eq!(calls, 0, "{state}");
+        let detail = detail.unwrap();
+        assert!(
+            detail.starts_with("Merge paused:") && detail.contains(expected),
+            "{detail}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn persistently_blocked_state_is_eventually_put_to_github_and_pauses() {
+    let (_dir, db, candidate, mut executor) = fixture();
+    executor.failure = Some("policy");
+    let mut observed = probe(&candidate, OpenPrStatus::clean());
+    observed.raw_merge_state_status = "BLOCKED".into();
+    for _ in 0..UNSETTLED_SWEEP_LIMIT {
+        resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor).await;
+    }
+    assert!(executor.heads.lock().unwrap().is_empty());
+    resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor).await;
+    assert_eq!(executor.heads.lock().unwrap().len(), 1);
+    assert!(
+        db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn unclassified_refusals_do_not_touch_automatic_merges() {
+    let (_dir, db, candidate, mut executor) = fixture();
+    executor.failure = Some("other");
+    let observed = probe(&candidate, OpenPrStatus::clean());
+    for _ in 0..2 {
+        resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor).await;
+    }
+    let intent = db
+        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+        .unwrap()
+        .unwrap();
+    assert_eq!(intent.automatic_merges, 0);
+}

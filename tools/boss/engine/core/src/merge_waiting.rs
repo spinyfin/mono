@@ -8,9 +8,33 @@ use boss_observation_contracts::{
     OpenPrCiStatus, OpenPrMergeability, PrLifecycleProbe, PrLifecycleState, PrReviewState,
 };
 use boss_protocol::{MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_NO_DECISION};
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 
 /// Pause after this many consecutive unclassified refusals on a waiting intent.
-const UNCLASSIFIED_REFUSAL_LIMIT: i64 = 3;
+const UNCLASSIFIED_REFUSAL_LIMIT: u32 = 3;
+/// Sweeps to wait for GitHub's merge state to settle after checks pass before
+/// asking GitHub directly, so its typed refusal can pause the request.
+const UNSETTLED_SWEEP_LIMIT: u32 = 3;
+
+#[derive(Default)]
+struct Streaks {
+    unsettled: u32,
+    refusals: u32,
+}
+
+/// Consecutive-sweep counters per intent. In memory on purpose: a restart
+/// only restarts the bounded settling window, and no stored field is reused.
+static STREAKS: LazyLock<Mutex<HashMap<String, Streaks>>> = LazyLock::new(Default::default);
+
+fn with_streaks<T>(intent_id: &str, f: impl FnOnce(&mut Streaks) -> T) -> T {
+    let mut map = STREAKS.lock().unwrap_or_else(|e| e.into_inner());
+    f(map.entry(intent_id.to_owned()).or_default())
+}
+
+fn forget_streaks(intent_id: &str) {
+    STREAKS.lock().unwrap_or_else(|e| e.into_inner()).remove(intent_id);
+}
 
 fn github_merge_state_ready(status: &str) -> bool {
     matches!(status.to_ascii_uppercase().as_str(), "CLEAN" | "UNSTABLE" | "HAS_HOOKS")
@@ -55,6 +79,7 @@ async fn resume(
         return Ok(false);
     };
     let pause = |detail: String| {
+        forget_streaks(&intent.id);
         db.end_merge_intent(
             &intent.id,
             &MergeIntentEnd {
@@ -83,10 +108,28 @@ async fn resume(
     if open.mergeability != OpenPrMergeability::Clean || open.ci != OpenPrCiStatus::Clean {
         return Ok(false);
     }
-    // GitHub's mergeStateStatus can stay BLOCKED/UNKNOWN for a short time
-    // after required checks turn green. Wait for a ready state before merging.
-    if !github_merge_state_ready(&probe.raw_merge_state_status) {
-        return Ok(false);
+    // Definite refusals pause now with a plain-language reason.
+    let state = probe.raw_merge_state_status.to_ascii_uppercase();
+    if state == "BEHIND" {
+        return pause(format!("Merge paused: {}", MergeFailure::BehindBase));
+    }
+    if state == "DRAFT" {
+        return pause(format!("Merge paused: {}", MergeFailure::Draft));
+    }
+    if probe.review == PrReviewState::Required {
+        return pause(format!("Merge paused: {}", MergeFailure::ReviewRequired));
+    }
+    // mergeStateStatus can stay BLOCKED/UNKNOWN briefly after required checks
+    // turn green. Wait a bounded number of sweeps, then ask GitHub anyway so
+    // its typed refusal (or the merge itself) settles the request.
+    if !github_merge_state_ready(&state) {
+        let unsettled = with_streaks(&intent.id, |s| {
+            s.unsettled += 1;
+            s.unsettled
+        });
+        if unsettled <= UNSETTLED_SWEEP_LIMIT {
+            return Ok(false);
+        }
     }
     // Once accepted by GitHub, its submission record owns subsequent probes.
     if db
@@ -106,6 +149,7 @@ async fn resume(
     }
     match executor.execute_matching_head(&candidate.pr_url, Some(head)).await {
         Ok(success) => {
+            forget_streaks(&intent.id);
             if db
                 .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)?
                 .as_ref()
@@ -152,7 +196,11 @@ async fn resume(
             pause(format!("Merge paused: {err}"))
         }
         Err(err) => {
-            if db.note_waiting_merge_unclassified_refusal(&intent.id)? >= UNCLASSIFIED_REFUSAL_LIMIT {
+            let refusals = with_streaks(&intent.id, |s| {
+                s.refusals += 1;
+                s.refusals
+            });
+            if refusals >= UNCLASSIFIED_REFUSAL_LIMIT {
                 return pause(
                     "Merge paused: GitHub kept refusing this merge. Check the PR on GitHub, then merge again.".into(),
                 );

@@ -648,21 +648,6 @@ impl WorkDb {
         Ok(intent)
     }
 
-    /// Count one unclassified refusal while a local wait is still standing.
-    /// Reuses `automatic_merges` as the consecutive-refusal counter so a
-    /// waiting request is not retried forever. Returns the new count.
-    pub fn note_waiting_merge_unclassified_refusal(&self, intent_id: &str) -> Result<i64> {
-        let conn = self.connect()?;
-        conn.execute(
-            "UPDATE merge_intents SET automatic_merges = automatic_merges + 1
-             WHERE id = ?1 AND status = ?2 AND reason = 'waiting_for_checks'",
-            params![intent_id, MERGE_INTENT_ACTIVE],
-        )?;
-        query_intent(&conn, "id = ?1", params![intent_id])?
-            .map(|intent| intent.automatic_merges)
-            .context("merge intent vanished after unclassified refusal")
-    }
-
     /// The request standing for this exact item and PR.
     pub fn active_merge_intent(&self, work_item_id: &str, pr_url: &str) -> Result<Option<MergeIntent>> {
         let conn = self.connect()?;
