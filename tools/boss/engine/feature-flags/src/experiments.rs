@@ -305,6 +305,7 @@ pub const EXPERIMENTS: &[ExperimentSpec] = &[
         lane: Some(ExperimentLane::WorkerPrompt),
         requires: &[],
         splits: true,
+        primary_stage: "filed_work",
     },
 ];
 
