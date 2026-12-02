@@ -379,10 +379,18 @@ async fn settle(
     }
     // A submission that is still live owns what happens next: GitHub's
     // queue or armed auto-merge, or Trunk's resubmit after an eviction fix.
+    // The exception is a Trunk submission parked for a conflict: it waits for
+    // a resolution, and once nothing is resolving it and the PR reads
+    // mergeable it would otherwise stay parked forever.
+    let trunk = db.get_active_trunk_merge_intent(&candidate.work_item_id)?;
+    let parked_trunk = trunk.filter(|trunk| {
+        trunk.last_trunk_state.as_deref() == Some(crate::work::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
+            && trunk.pr_url == candidate.pr_url
+    });
     if db
         .get_active_github_merge_intent(&candidate.work_item_id, &candidate.pr_url)?
         .is_some()
-        || db.get_active_trunk_merge_intent(&candidate.work_item_id)?.is_some()
+        || (parked_trunk.is_none() && db.get_active_trunk_merge_intent(&candidate.work_item_id)?.is_some())
     {
         observe_wait(db, &candidate.work_item_id, "waiting_for_queue");
         return Ok(None);
@@ -399,6 +407,7 @@ async fn settle(
         || db
             .active_conflict_resolution_for_work_item(&candidate.work_item_id)?
             .is_some()
+        || (parked_trunk.is_some() && db.has_live_conflict_revision_for_pr(&candidate.pr_url)?)
     {
         observe_wait(db, &candidate.work_item_id, "waiting_for_ci_or_conflict_resolution");
         return Ok(None);
@@ -425,7 +434,14 @@ async fn settle(
         }
         Outcome::Return(end) => {
             forget_unanswered_remerges(&intent.id);
-            Ok(db.end_merge_intent(&intent.id, &end)?.then_some(Settled::Ended(end)))
+            let ended = db.end_merge_intent(&intent.id, &end)?;
+            if ended && let Some(parked) = parked_trunk {
+                // The request is over, so the parked submission has nothing
+                // left to wait for. Dropping it lets the next Merge press
+                // submit the PR to the queue afresh.
+                db.retire_trunk_merge_intent(&parked.id, "cancelled")?;
+            }
+            Ok(ended.then_some(Settled::Ended(end)))
         }
         Outcome::Remerge { head, basis } => {
             if intent.approved_head_sha.as_deref() != Some(&head)

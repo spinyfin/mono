@@ -667,6 +667,72 @@ async fn readiness_alone_never_creates_or_ends_a_request() {
     );
 }
 
+fn park_trunk_intent_for_conflict(f: &Fixture) {
+    f.db.insert_trunk_merge_intent(
+        crate::work::TrunkMergeIntentInsertInput::builder()
+            .work_item_id(f.candidate.work_item_id.clone())
+            .pr_url(PR)
+            .pr_number(42)
+            .repo("example/repo")
+            .target_branch("main")
+            .initial_trunk_state(crate::work::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
+            .build(),
+    )
+    .unwrap()
+    .expect("the first intent for the item");
+}
+
+/// Trunk rejected the PR for a conflict and nothing is resolving it any
+/// more; the PR reads mergeable. The request must not stay parked behind
+/// a queue entry that will never be resubmitted: it ends by the ordinary
+/// head rule and the parked submission is dropped, so the next Merge
+/// press submits the PR afresh.
+#[tokio::test]
+async fn a_queue_parked_request_with_nothing_resolving_it_ends_in_review() {
+    for (head, status) in [(APPROVED, MERGE_INTENT_LAPSED), (FIXED, MERGE_INTENT_NEEDS_REVIEW)] {
+        let f = fixture(APPROVED);
+        let id = &f.candidate.work_item_id;
+        f.db.record_merge_intent(id, PR, Some(APPROVED)).unwrap();
+        park_trunk_intent_for_conflict(&f);
+        f.probe(head, "success");
+
+        f.settle().await;
+
+        let ended = f.on_card().expect("the ended request stays on the card");
+        assert_eq!(ended.status, status);
+        assert!(f.standing().is_none());
+        assert!(
+            f.db.get_active_trunk_merge_intent(id).unwrap().is_none(),
+            "the parked submission is dropped"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_queue_parked_request_is_kept_while_a_resolution_is_live() {
+    let f = fixture(APPROVED);
+    let id = &f.candidate.work_item_id;
+    f.db.record_merge_intent(id, PR, Some(APPROVED)).unwrap();
+    park_trunk_intent_for_conflict(&f);
+    f.db.insert_conflict_resolution(
+        ConflictResolutionInsertInput::builder()
+            .product_id(&f.candidate.product_id)
+            .work_item_id(id)
+            .pr_url(PR)
+            .pr_number(42)
+            .head_branch("feature")
+            .base_branch("main")
+            .head_sha_before(APPROVED)
+            .build(),
+    )
+    .unwrap();
+
+    f.settle().await;
+
+    assert!(f.standing().is_some(), "the resolution's landing resubmits the PR");
+    assert!(f.db.get_active_trunk_merge_intent(id).unwrap().is_some());
+}
+
 #[tokio::test]
 async fn a_live_submission_keeps_the_request_standing() {
     let f = fixture(APPROVED);

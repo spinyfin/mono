@@ -6,6 +6,9 @@
 //! context every handler receives.
 
 use super::review_ci_rebase::surface_ci_rebase_card_detail;
+use super::review_conflict_merge::{
+    ConflictEvidence, is_parked_for_conflict, resume_trunk_conflict_resolution, start_conflict_resolution_for_merge,
+};
 use super::*;
 
 mod waiting;
@@ -652,16 +655,27 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                 error = %message,
                 "merge_when_ready: GitHub refused the merge request",
             );
-            // When enabled (the InReview path), a merge request is what a
+            // However the conflict was learned, a Merge gesture never asks the
+            // person to resolve it: the engine starts resolution and keeps the
+            // request standing, so `MergeFailure::Conflict` never reaches the card.
+            let is_conflict = matches!(
+                err.downcast_ref::<merge_when_ready::MergeFailure>(),
+                Some(merge_when_ready::MergeFailure::Conflict)
+            );
+            // Other refusals only start resolution when a conflict was being
+            // held back (the InReview path): a merge request is what a
             // deferred conflict waits for, and GitHub can refuse the request
-            // *because* of that conflict. The request still stands as a human
-            // asking: release the conflict so it is resolved now, and say so.
-            let conflict_released = if release_deferred_conflict_on_refusal {
-                release_deferred_conflict_for_merge(
+            // *because* of that conflict without saying so.
+            let conflict_released = if is_conflict || release_deferred_conflict_on_refusal {
+                start_conflict_resolution_for_merge(
                     &work_db,
                     publisher.as_ref(),
                     &event_bus,
                     (&product_id, &work_item_id, &pr_url),
+                    ConflictEvidence {
+                        confirmed: is_conflict,
+                        base_branch: after_rebase.as_ref().map(|after| after.base_branch.as_str()),
+                    },
                 )
                 .await
             } else {
@@ -699,7 +713,11 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                     resolved_at: None,
                 });
             }
-            if conflict_released && let Err(err) = work_db.note_merge_refusal(&work_item_id, &message) {
+            // Conflict resolution owns the standing request without a refusal banner.
+            if conflict_released
+                && !is_conflict
+                && let Err(err) = work_db.note_merge_refusal(&work_item_id, &message)
+            {
                 tracing::warn!(work_item_id = %work_item_id, ?err, "merge_when_ready: could not keep the refusal");
             }
             if kick_reconciler_on_error {
@@ -736,51 +754,6 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
             }
         }
     }
-}
-
-/// End the deferral of a merge conflict on `pr_url` because a merge was
-/// requested for it, and wake the merge poller so the resolution starts on
-/// its next pass rather than its next sweep. Returns `true` when a conflict
-/// was being held back. Only the request that GitHub refused needs this: an
-/// accepted one is recorded as a merge intent, which the conflict watcher
-/// already treats as the PR being ready.
-async fn release_deferred_conflict_for_merge(
-    work_db: &WorkDb,
-    publisher: &dyn boss_execution_contracts::ExecutionPublisher,
-    event_bus: &EventBus,
-    (product_id, work_item_id, pr_url): (&str, &str, &str),
-) -> bool {
-    let request = (|| -> anyhow::Result<bool> {
-        let Some(deferral) = work_db.open_conflict_deferral(work_item_id)? else {
-            return Ok(false);
-        };
-        if deferral.pr_url != pr_url {
-            return Ok(false);
-        }
-        work_db.start_merge_conflict_resolution(work_item_id, pr_url, &deferral.base_branch)
-    })();
-    match request {
-        Ok(true) => {}
-        Ok(false) => return false,
-        Err(err) => {
-            tracing::warn!(%work_item_id, ?err, "merge_when_ready: could not retain merge request for resolution");
-            return false;
-        }
-    }
-    if let Err(err) = work_db.end_conflict_deferral(work_item_id, boss_work_db::ConflictDeferralEnd::MergeRequested) {
-        // The durable request also releases deferral on the next watcher pass.
-        tracing::warn!(%work_item_id, %pr_url, ?err, "merge_when_ready: deferred conflict will be released by the poller");
-    }
-    // GitHub refused the submission, so there is no accepted head to record:
-    // the request is for the PR as the merge poller last saw it.
-    remember_merge_request(work_db, work_item_id, pr_url, None);
-    publisher
-        .publish_work_item_changed(product_id, work_item_id, "merge_conflict_resolution_requested")
-        .await;
-    event_bus.publish(Event::PrReconcileRequested {
-        pr_url: pr_url.to_owned(),
-    });
-    true
 }
 
 /// Optional post-rebase tracking recorded after merge is armed.
@@ -993,6 +966,22 @@ pub(super) async fn handle_trunk_queue_merge(
                             return;
                         }
                     }
+                }
+                Some(active) if !retire_stale_and_retry && is_parked_for_conflict(&active, &pr_url) => {
+                    // The queue rejected the PR for a conflict and the intent
+                    // is parked. Merge means "get this merged": start or
+                    // await the resolution, or resubmit if it is mergeable.
+                    resume_trunk_conflict_resolution(
+                        &server_state,
+                        &work_db,
+                        &sink,
+                        &request_id,
+                        &product_id,
+                        work_item_id,
+                        pr_url,
+                    )
+                    .await;
+                    return;
                 }
                 Some(active) => {
                     // Duplicate click: an intent is already active for this

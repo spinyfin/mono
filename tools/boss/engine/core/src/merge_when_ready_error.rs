@@ -90,7 +90,10 @@ impl MergeFailure {
             || text.contains("expected head")
         {
             Self::HeadChanged
-        } else if text.contains("conflict") || text.contains("cannot be cleanly created") {
+        } else if text.contains("conflict")
+            || text.contains("cannot be cleanly created")
+            || text.contains("is in dirty status")
+        {
             Self::Conflict
         } else if is_transport_failure(&text) {
             Self::Other
@@ -336,6 +339,7 @@ mod tests {
             ),
             ("HTTP 401: Bad credentials", MergeFailure::Permission),
             ("Pull request is not mergeable: conflicts", MergeFailure::Conflict),
+            ("Pull request #7 is in dirty status", MergeFailure::Conflict),
             ("GraphQL: Pull request is closed", MergeFailure::Closed),
             ("GraphQL: Unexpected problem", MergeFailure::Other),
             ("HTTP 403: API rate limit exceeded", MergeFailure::Other),

@@ -2424,7 +2424,7 @@ pub async fn on_resolved(
 }
 
 mod queue_eviction;
-pub(crate) use queue_eviction::on_queue_conflict_eviction;
+pub use queue_eviction::on_queue_conflict_eviction;
 
 #[cfg(test)]
 #[path = "conflict_watch_tests/mod.rs"]

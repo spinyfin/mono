@@ -63,7 +63,7 @@ fn retryable_failure(reason: &str) -> QueueConflictHandoff {
 /// SHAs and labels; its mergeability is deliberately not consulted.
 /// `colliding_pr` names the queued sibling PR when Trunk's eviction comment
 /// identified one.
-pub(crate) async fn on_queue_conflict_eviction(
+pub async fn on_queue_conflict_eviction(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
     pr_checker: &dyn PrStateChecker,

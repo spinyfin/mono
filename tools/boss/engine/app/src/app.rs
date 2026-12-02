@@ -137,6 +137,7 @@ pub(crate) mod readoption;
 mod republish_coalescer;
 mod review;
 mod review_ci_rebase;
+mod review_conflict_merge;
 mod review_guide;
 mod review_start;
 mod run_writes;
