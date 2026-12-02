@@ -259,6 +259,11 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
+            id: review_drivers::AGY_REVIEWER_ROLE_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: review_drivers::migrate_agy_reviewer_role,
+        },
+        Migration {
             id: "20261201_0300_attention_bound_pr_at_raise".into(),
             legacy_version: None,
             apply: |conn| {

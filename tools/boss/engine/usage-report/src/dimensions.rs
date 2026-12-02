@@ -38,7 +38,8 @@ pub(crate) fn pipeline_stage(kind: &str, role: Option<&str>, task: Option<&Usage
             Some(Ok(ReviewBatchMemberRole::PostMergeReviewer)) => "post_merge_review",
             None
             | Some(Ok(
-                ReviewBatchMemberRole::ClaudeReviewer
+                ReviewBatchMemberRole::AgyReviewer
+                | ReviewBatchMemberRole::ClaudeReviewer
                 | ReviewBatchMemberRole::CodexReviewer
                 | ReviewBatchMemberRole::GrokReviewer,
             )) => "pre_merge_review",

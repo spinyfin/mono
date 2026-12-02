@@ -581,7 +581,7 @@ fn review_verdict_unknown_source_reason(
     let mut statement = tx.prepare(
         "SELECT role, report_proposal_id FROM pr_review_batch_members
          WHERE batch_id = ?1 AND status = 'reported'
-           AND role IN ('claude_reviewer', 'codex_reviewer', 'grok_reviewer')
+           AND role IN ('agy_reviewer', 'claude_reviewer', 'codex_reviewer', 'grok_reviewer')
          ORDER BY role",
     )?;
     let reported: Vec<(String, Option<String>)> = statement

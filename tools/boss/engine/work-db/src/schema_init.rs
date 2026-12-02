@@ -451,6 +451,18 @@ mod tests {
             "expected worker_proposals table in the baseline"
         );
 
+        let members_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pr_review_batch_members'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            members_sql.contains("agy_reviewer"),
+            "fresh schema must allow agy_reviewer members: {members_sql}"
+        );
+
         let work_attachments_exists: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'work_attachments')",
@@ -1323,6 +1335,10 @@ mod floor_tests {
         steps.push((
             review_verdicts::HELD_BACK_FINDING_IDS_MIGRATION_ID,
             Box::new(|c| review_verdicts::migrate_held_back_finding_ids(c).unwrap()),
+        ));
+        steps.push((
+            super::super::review_drivers::AGY_REVIEWER_ROLE_MIGRATION_ID,
+            Box::new(|c| super::super::review_drivers::migrate_agy_reviewer_role(c).unwrap()),
         ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {

@@ -1018,6 +1018,7 @@ pub mod queue_ci_evidence;
 mod review_badge;
 mod review_batch_solo;
 mod review_batches;
+mod review_drivers;
 mod review_findings_followup;
 mod review_guide_context;
 mod review_guide_findings;
@@ -1150,6 +1151,7 @@ pub use review_batches::{
     RetryDeadReviewBatchMember, ReviewBatchCreateInput, ReviewBatchDispatch, ReviewBatchMemberCreateInput,
     ReviewBatchQuorumOutcome, ReviewHoldSettlement,
 };
+pub use review_drivers::eligible_review_drivers;
 pub use review_findings_followup::ReviewFindingsFollowupInsert;
 pub use review_findings_followup::*;
 pub use review_scope_gate::{

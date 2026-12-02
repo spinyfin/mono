@@ -201,6 +201,7 @@ impl std::str::FromStr for ReviewBatchStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewBatchMemberRole {
+    AgyReviewer,
     ClaudeReviewer,
     CodexReviewer,
     GrokReviewer,
@@ -211,11 +212,35 @@ pub enum ReviewBatchMemberRole {
 impl ReviewBatchMemberRole {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::AgyReviewer => "agy_reviewer",
             Self::ClaudeReviewer => "claude_reviewer",
             Self::CodexReviewer => "codex_reviewer",
             Self::GrokReviewer => "grok_reviewer",
             Self::Supervisor => "supervisor",
             Self::PostMergeReviewer => "post_merge_reviewer",
+        }
+    }
+
+    /// Driver slug this leaf role reviews as, or `None` for supervisor and
+    /// post-merge members (those are not configured through the reviewer pair).
+    pub const fn leaf_driver_slug(self) -> Option<&'static str> {
+        match self {
+            Self::AgyReviewer => Some("agy"),
+            Self::ClaudeReviewer => Some("claude"),
+            Self::CodexReviewer => Some("codex"),
+            Self::GrokReviewer => Some("grok"),
+            Self::Supervisor | Self::PostMergeReviewer => None,
+        }
+    }
+
+    /// Inverse of [`Self::leaf_driver_slug`] for a leaf reviewer slug.
+    pub fn from_leaf_driver_slug(slug: &str) -> Option<Self> {
+        match slug {
+            "agy" => Some(Self::AgyReviewer),
+            "claude" => Some(Self::ClaudeReviewer),
+            "codex" => Some(Self::CodexReviewer),
+            "grok" => Some(Self::GrokReviewer),
+            _ => None,
         }
     }
 }
@@ -231,6 +256,7 @@ impl std::str::FromStr for ReviewBatchMemberRole {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
+            "agy_reviewer" => Ok(Self::AgyReviewer),
             "claude_reviewer" => Ok(Self::ClaudeReviewer),
             "codex_reviewer" => Ok(Self::CodexReviewer),
             "grok_reviewer" => Ok(Self::GrokReviewer),
@@ -248,9 +274,11 @@ impl ReviewBatchMemberRole {
     pub const fn stage(self) -> ReviewStage {
         match self {
             Self::Supervisor => ReviewStage::Consolidation,
-            Self::ClaudeReviewer | Self::CodexReviewer | Self::GrokReviewer | Self::PostMergeReviewer => {
-                ReviewStage::Reviewers
-            }
+            Self::AgyReviewer
+            | Self::ClaudeReviewer
+            | Self::CodexReviewer
+            | Self::GrokReviewer
+            | Self::PostMergeReviewer => ReviewStage::Reviewers,
         }
     }
 }
@@ -433,6 +461,30 @@ fn first_generation() -> i64 {
     1
 }
 
+/// Configured two-driver pre-merge reviewer pair.
+///
+/// Slot order is preserved on disk. Both slots must be distinct registered
+/// review-capable drivers (`agy`, `claude`, `codex`). Defaults to claude then
+/// codex. Light single-reviewer batches always use Claude and ignore the pair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewDrivers {
+    pub drivers: [String; 2],
+}
+
+impl ReviewDrivers {
+    pub fn new(first: impl Into<String>, second: impl Into<String>) -> Self {
+        Self {
+            drivers: [first.into(), second.into()],
+        }
+    }
+}
+
+impl Default for ReviewDrivers {
+    fn default() -> Self {
+        Self::new("claude", "codex")
+    }
+}
+
 /// One persisted reviewer or supervisor attempt within a batch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
@@ -470,17 +522,28 @@ mod tests {
     fn review_batch_discriminators_round_trip() {
         assert_eq!("pre_merge".parse(), Ok(ReviewBatchPhase::PreMerge));
         assert_eq!("supervising".parse(), Ok(ReviewBatchStatus::Supervising));
+        assert_eq!("agy_reviewer".parse(), Ok(ReviewBatchMemberRole::AgyReviewer));
         assert_eq!("grok_reviewer".parse(), Ok(ReviewBatchMemberRole::GrokReviewer));
         assert_eq!("reported".parse(), Ok(ReviewBatchMemberStatus::Reported));
         assert_eq!("consolidation".parse(), Ok(ReviewStage::Consolidation));
         assert_eq!("applying".parse(), Ok(ReviewStage::Applying));
         assert_eq!(ReviewStage::Applying.as_str(), "applying");
+        assert_eq!(ReviewBatchMemberRole::AgyReviewer.leaf_driver_slug(), Some("agy"));
+        assert_eq!(
+            ReviewBatchMemberRole::from_leaf_driver_slug("agy"),
+            Some(ReviewBatchMemberRole::AgyReviewer)
+        );
+        assert_eq!(
+            ReviewDrivers::default().drivers,
+            ["claude".to_owned(), "codex".to_owned()]
+        );
     }
 
     #[test]
     fn only_the_supervisor_role_is_the_consolidation_stage() {
         assert_eq!(ReviewBatchMemberRole::Supervisor.stage(), ReviewStage::Consolidation);
         for role in [
+            ReviewBatchMemberRole::AgyReviewer,
             ReviewBatchMemberRole::ClaudeReviewer,
             ReviewBatchMemberRole::CodexReviewer,
             ReviewBatchMemberRole::GrokReviewer,

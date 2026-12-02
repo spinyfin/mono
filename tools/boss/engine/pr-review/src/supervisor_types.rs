@@ -29,6 +29,7 @@ fn join_ids(ids: &[String]) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SupervisorSourceRole {
+    Agy,
     Claude,
     Codex,
     /// Historical three-leaf batches only; never configured for a new batch.
@@ -39,6 +40,7 @@ impl SupervisorSourceRole {
     pub fn from_member_role(role: boss_protocol::ReviewBatchMemberRole) -> Option<Self> {
         use boss_protocol::ReviewBatchMemberRole::*;
         match role {
+            AgyReviewer => Some(Self::Agy),
             ClaudeReviewer => Some(Self::Claude),
             CodexReviewer => Some(Self::Codex),
             GrokReviewer => Some(Self::Grok),
@@ -49,6 +51,7 @@ impl SupervisorSourceRole {
     pub fn member_role(self) -> boss_protocol::ReviewBatchMemberRole {
         use boss_protocol::ReviewBatchMemberRole::*;
         match self {
+            Self::Agy => AgyReviewer,
             Self::Claude => ClaudeReviewer,
             Self::Codex => CodexReviewer,
             Self::Grok => GrokReviewer,
@@ -58,6 +61,7 @@ impl SupervisorSourceRole {
     /// Parse a role name as written by [`Self::as_str`].
     pub fn parse(value: &str) -> Option<Self> {
         match value {
+            "agy" => Some(Self::Agy),
             "claude" => Some(Self::Claude),
             "codex" => Some(Self::Codex),
             "grok" => Some(Self::Grok),
@@ -67,6 +71,7 @@ impl SupervisorSourceRole {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Agy => "agy",
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Grok => "grok",
@@ -612,6 +617,7 @@ mod tests {
     #[test]
     fn source_role_round_trips_as_snake_case() {
         for (role, expected) in [
+            (SupervisorSourceRole::Agy, "\"agy\""),
             (SupervisorSourceRole::Claude, "\"claude\""),
             (SupervisorSourceRole::Codex, "\"codex\""),
             (SupervisorSourceRole::Grok, "\"grok\""),
