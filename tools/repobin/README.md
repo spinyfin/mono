@@ -42,11 +42,14 @@ manifests, and toolchain config (`MODULE.bazel`, `MODULE.bazel.lock`,
 warm hit it runs the cached binary directly without spawning Bazel at all, and
 workspaces on identical tool sources share one cached binary. On a miss outside
 CI, repobin builds inside a per-repo dedicated output base
-(`$REPOBIN_CACHE_DIR/bazel-output-base/<repo-id>`) behind a per-repo
-cross-process `flock` (`$REPOBIN_CACHE_DIR/locks/build-<repo-id>.lock`) so
-concurrent workspaces share a single build and never queue behind or flip the
-analysis cache of a workspace's own `bazel test` server. Evicted manifest
-entries are pruned from `$REPOBIN_CACHE_DIR/binaries/` under a short global
+(`$REPOBIN_CACHE_DIR/bazel-output-base/<repo-id>`). Concurrent misses for the
+same tool inputs single-flight behind a per-env-key `flock`
+(`$REPOBIN_CACHE_DIR/locks/build-<env-key>.lock`); unrelated binaries and
+checkouts do not wait on each other. Bazel already serialises commands against
+that dedicated output base, so the flock is only cache single-flight, not a
+host-wide build lock. Builds stay off the workspace `bazel test` server so
+neither flips the other's analysis cache between `fastbuild` and `opt`.
+Evicted manifest entries are pruned from `$REPOBIN_CACHE_DIR/binaries/` under a short global
 index lock (`$REPOBIN_CACHE_DIR/locks/cache-index.lock`), and targets with
 non-trivial `.runfiles` are cached in place with executable and runfiles
 SHA-256 verification so warm runs still skip Bazel. A _repo cache_

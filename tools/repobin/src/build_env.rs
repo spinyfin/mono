@@ -163,8 +163,8 @@ fn hash_macos_xcode_identity(hasher: &mut Sha256, link_path: &Path) {
 
 /// Derive a filesystem-safe repository identifier from `MODULE.bazel` or
 /// `WORKSPACE*` so sibling workspaces of the same repository share one
-/// dedicated Bazel output base and build lock while unrelated repositories
-/// (such as pinned foreign repos) remain isolated.
+/// dedicated Bazel output base while unrelated repositories (such as pinned
+/// foreign repos) remain isolated.
 pub(crate) fn repo_identity(repo_root: &Path) -> String {
     if let Ok(raw) = fs::read_to_string(repo_root.join("MODULE.bazel"))
         && let Some(name) = extract_call_name_arg(&raw, "module")

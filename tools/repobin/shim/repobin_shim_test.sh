@@ -451,6 +451,25 @@ if ! grep -q 'waiting for build lock (//tools/repobin:repobin)' "$tmp/conc-a.err
 fi
 pass "concurrent workspaces share a single shim bazel build and report lock contention"
 
+# 17b. Concurrent workspaces with different shim content keys build in parallel
+#      and do not wait on a host-wide per-repo lock.
+printf '%s\n' 'fn main() { /* concurrent-diff-a */ }' > "$cached_ws_a/tools/repobin/src/main.rs"
+printf '%s\n' 'fn main() { /* concurrent-diff-b */ }' > "$cached_ws_b/tools/repobin/src/main.rs"
+rm -f "$slow_build_count"
+diff_cache="$tmp/concurrent-diff-shim-cache"
+(cd "$cached_ws_a" && env PATH="$slow_dir:$decoy_dir:/usr/bin:/bin" REPOBIN_CACHE_DIR="$diff_cache" FAKE_REPOBIN_LOG="$tmp/diff-a.log" bin/checkleft run) > "$tmp/diff-a.out" 2> "$tmp/diff-a.err" &
+pid_diff_a=$!
+(cd "$cached_ws_b" && env PATH="$slow_dir:$decoy_dir:/usr/bin:/bin" REPOBIN_CACHE_DIR="$diff_cache" FAKE_REPOBIN_LOG="$tmp/diff-b.log" bin/checkleft run) > "$tmp/diff-b.out" 2> "$tmp/diff-b.err" &
+pid_diff_b=$!
+wait "$pid_diff_a" || fail "concurrent-diff ws_a failed: $(cat "$tmp/diff-a.err")"
+wait "$pid_diff_b" || fail "concurrent-diff ws_b failed: $(cat "$tmp/diff-b.err")"
+diff_builds="$(wc -l < "$slow_build_count" | tr -d '[:space:]')"
+[[ "$diff_builds" == "2" ]] || fail "expected 2 parallel shim builds for different content keys, got $diff_builds"
+if grep -q 'waiting for build lock' "$tmp/diff-a.err" "$tmp/diff-b.err"; then
+  fail "different shim content keys must not wait on a shared lock; a=$(cat "$tmp/diff-a.err") b=$(cat "$tmp/diff-b.err")"
+fi
+pass "concurrent workspaces with different shim keys build in parallel"
+
 # 18. Editing a sibling Cargo workspace member's Cargo.toml invalidates shim cache
 #     even when Cargo.lock and MODULE.bazel.lock are unchanged.
 sib_cache="$tmp/sib-shim-cache"
@@ -559,7 +578,9 @@ bg_cache="$tmp/bg-shim-cache"
 run_in "$cached_ws_a" env PATH="$bg_dir:$decoy_dir:/usr/bin:/bin" REPOBIN_CACHE_DIR="$bg_cache" bin/checkleft run
 [[ $rc -eq 0 ]] || fail "bg-child shim run failed ($rc): $(cat "$tmp/stderr")"
 bg_pid="$(cat "$bg_pid_file")"
-if ! perl -MFcntl=:flock -e 'open(my $fh, ">>", $ARGV[0]) or exit 2; flock($fh, LOCK_EX | LOCK_NB) or exit 1;' "$bg_cache/locks/build-mono.lock"; then
+bg_lock="$(find "$bg_cache/locks" -name 'build-shim-*.lock' | head -n 1)"
+[[ -n "$bg_lock" ]] || fail "expected a per-shim-key build lock under $bg_cache/locks"
+if ! perl -MFcntl=:flock -e 'open(my $fh, ">>", $ARGV[0]) or exit 2; flock($fh, LOCK_EX | LOCK_NB) or exit 1;' "$bg_lock"; then
   kill "$bg_pid" 2>/dev/null || true
   fail "backgrounded bazel child inherited fd 9 and kept build.lock held"
 fi

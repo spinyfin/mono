@@ -82,11 +82,13 @@ pub(crate) fn plan_from_target<B: BazelAdapter>(
         });
     }
 
-    // Single-flight cold misses across concurrent workspaces and protect
-    // repobin's dedicated per-repo Bazel output base from concurrent callers.
-    let _build_lock = match cache_root {
-        Some(root) => Some(dispatch_cache::acquire_build_lock(root, repo_root, target)?),
-        None => None,
+    // Single-flight cold misses for this env_key so concurrent workspaces
+    // share one Bazel build. Different env_keys do not wait on each other:
+    // Bazel already serialises commands against a shared output base, and CI
+    // agents each have their own daemon.
+    let _build_lock = match (cache_root, pre_lock_env_key.as_deref()) {
+        (Some(root), Some(key)) => Some(dispatch_cache::acquire_build_lock(root, key, target)?),
+        _ => None,
     };
 
     // Recompute env_key *after* acquiring the lock so any edits that occurred
@@ -578,6 +580,110 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_different_targets_build_in_parallel() {
+        struct ParallelBazel {
+            in_flight: Arc<AtomicUsize>,
+            max_in_flight: Arc<AtomicUsize>,
+            builds: Arc<AtomicUsize>,
+        }
+
+        impl BazelAdapter for ParallelBazel {
+            fn build(&self, repo_root: &Path, target: &str) -> Result<(), crate::app::RepobinError> {
+                self.builds.fetch_add(1, Ordering::SeqCst);
+                let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(current, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(150));
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                let rel = target.trim_start_matches("//");
+                let exe = repo_root.join("bazel-bin").join(rel.replace(':', "/"));
+                fs::create_dir_all(exe.parent().unwrap()).unwrap();
+                fs::write(&exe, format!("binary-{target}")).unwrap();
+                Ok(())
+            }
+
+            fn resolve_executable(&self, repo_root: &Path, target: &str) -> Result<PathBuf, crate::app::RepobinError> {
+                let rel = target.trim_start_matches("//");
+                Ok(repo_root.join("bazel-bin").join(rel.replace(':', "/")))
+            }
+
+            fn resolve_source_files(
+                &self,
+                repo_root: &Path,
+                target: &str,
+            ) -> Result<Vec<PathBuf>, crate::app::RepobinError> {
+                let rel = target.trim_start_matches("//");
+                let pkg = rel.split(':').next().unwrap_or(rel);
+                Ok(vec![repo_root.join(pkg).join("src/main.rs")])
+            }
+
+            fn build_flags(&self) -> Vec<String> {
+                vec!["--compilation_mode=opt".to_string()]
+            }
+        }
+
+        let temp = TempDir::new().unwrap();
+        let cache_root = temp.path().join("cache");
+        let repo_root = temp.path().join("repo");
+        let targets = ["//tools/checkleft:checkleft", "//tools/cube:cube"];
+        for target in targets {
+            let rel = target.trim_start_matches("//");
+            let pkg = rel.split(':').next().unwrap_or(rel);
+            fs::create_dir_all(repo_root.join(pkg).join("src")).unwrap();
+            fs::write(repo_root.join("Cargo.lock"), b"version = 4\n").unwrap();
+            fs::write(repo_root.join(".bazelversion"), b"9.3.3\n").unwrap();
+            fs::write(repo_root.join(pkg).join("BUILD.bazel"), b"rust_binary(...)\n").unwrap();
+            fs::write(
+                repo_root.join(pkg).join("src/main.rs"),
+                format!("fn main() {{ /* {target} */ }}\n"),
+            )
+            .unwrap();
+        }
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let builds = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(targets.len()));
+
+        let handles: Vec<_> = targets
+            .into_iter()
+            .map(|target| {
+                let cache_root = cache_root.clone();
+                let repo_root = repo_root.clone();
+                let in_flight = Arc::clone(&in_flight);
+                let max_in_flight = Arc::clone(&max_in_flight);
+                let builds = Arc::clone(&builds);
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    let bazel = ParallelBazel {
+                        in_flight,
+                        max_in_flight,
+                        builds,
+                    };
+                    barrier.wait();
+                    plan_from_target(&bazel, Some(&cache_root), &repo_root, "tool", target, &repo_root, &[])
+                        .expect("parallel dispatch plan")
+                })
+            })
+            .collect();
+
+        let plans: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            2,
+            "distinct targets must each run their own Bazel build"
+        );
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 2,
+            "distinct targets must not wait on a shared per-repo build lock; max in-flight was {}",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+        for plan in &plans {
+            assert!(plan.executable_path.starts_with(&cache_root));
+        }
+        assert_ne!(plans[0].executable_path, plans[1].executable_path);
+    }
+
+    #[test]
     fn corrupt_cache_falls_through_without_error() {
         let temp = TempDir::new().unwrap();
         let cache_root = temp.path().join("cache");
@@ -740,8 +846,16 @@ mod tests {
         fs::write(&lockfile, b"version = 4\n# lock-v1\n").unwrap();
         fs::write(&exe, b"binary-lock-v2").unwrap();
 
-        // Hold the build lock while the worker thread enters plan_from_target (computing lock-v1 pre-lock).
-        let held_lock = crate::dispatch_cache::acquire_build_lock(&cache_root, &repo_root, target).unwrap();
+        // Hold the env_key lock while the worker thread enters plan_from_target (computing lock-v1 pre-lock).
+        let key_v1 = crate::build_env::compute_env_key(
+            crate::dispatch_cache::CACHE_VERSION,
+            &repo_root,
+            target,
+            &["--compilation_mode=opt".to_string()],
+            &[],
+        )
+        .unwrap();
+        let held_lock = crate::dispatch_cache::acquire_build_lock(&cache_root, &key_v1, target).unwrap();
         let cache_for_thread = cache_root.clone();
         let repo_for_thread = repo_root.clone();
         let exe_for_thread = exe.clone();

@@ -26,8 +26,8 @@
 #     1. on a cache hit, run the cached `repobin` binary directly without
 #        spawning Bazel at all;
 #     2. on a miss, build //tools/repobin:repobin once (in repobin's dedicated
-#        Bazel output base when outside CI, serialized across workspaces via
-#        flock) and populate the shared cache;
+#        Bazel output base when outside CI, single-flight per bootstrap content
+#        key) and populate the shared cache;
 #     3. exec that repobin — `repobin exec <tool> -- "$@"` (or the repobin
 #        CLI itself for bin/repobin) — which in turn runs a content-cached
 #        tool binary or builds on miss with the caller's cwd intact.
@@ -170,8 +170,8 @@ hash_file() {
 
 # Derive a filesystem-safe repository identifier from MODULE.bazel or
 # WORKSPACE* matching build_env::repo_identity so sibling workspaces of the
-# same repo share one dedicated output base and build lock while unrelated
-# repositories stay isolated.
+# same repo share one dedicated output base while unrelated repositories stay
+# isolated.
 compute_repo_id() {
   local raw=""
   if [[ -f "$root/MODULE.bazel" ]]; then
@@ -752,6 +752,7 @@ try_warm_exec() {
 # symlink resolution, single-flight flock, and LRU pruning; without it we skip
 # the shim cache and build via Bazel rather than risk serving a stale binary).
 cache_eligible=0
+shim_key=""
 if [[ -n "$cache_root" && ${#hash_cmd[@]} -gt 0 && -f "$root/tools/repobin/BUILD.bazel" && -f "$root/tools/repobin/src/main.rs" ]] && command -v perl >/dev/null 2>&1; then
   cache_eligible=1
   shim_key="$(compute_shim_key)"
@@ -770,14 +771,14 @@ bazel_bin="$(command -v bazel || command -v bazelisk || true)"
 quiet_flags=(--color=no --curses=no --noshow_progress --ui_event_filters=-info)
 repobin_target='//tools/repobin:repobin'
 
-# Acquire the per-repo cross-process build lock when using the shared cache or
-# dedicated output base so concurrent workspaces build once and never collide
-# on repobin's Bazel server.
+# Single-flight the bootstrap Bazel build per shim content key so concurrent
+# workspaces with identical //tools/repobin:repobin inputs share one build,
+# without serialising unrelated tool builds on the same host.
 lock_held=0
 lock_path=""
-if [[ -n "$cache_root" ]] && command -v perl >/dev/null 2>&1; then
+if [[ -n "$cache_root" && "$cache_eligible" -eq 1 && -n "$shim_key" ]] && command -v perl >/dev/null 2>&1; then
   mkdir -p "$cache_root/locks"
-  lock_path="$cache_root/locks/build-$repo_id.lock"
+  lock_path="$cache_root/locks/build-shim-$shim_key.lock"
   exec 9>>"$lock_path"
   if perl -MFcntl=:flock -e '
       my ($target, $path) = @ARGV;

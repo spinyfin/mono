@@ -9,9 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::app::RepobinError;
-use crate::build_env::{
-    file_sha256, hex_digest, list_package_files, parse_bazelignore, repo_identity, slash_path, update_framed,
-};
+use crate::build_env::{file_sha256, hex_digest, list_package_files, parse_bazelignore, slash_path, update_framed};
 use crate::cache::lock_exclusive_file;
 
 // v5: content-addressed cross-workspace binary cache.
@@ -56,12 +54,16 @@ pub struct BuildLock {
     _file: File,
 }
 
-/// Acquire an exclusive per-repository cross-process lock covering cold-miss
-/// Bazel builds and repobin's dedicated output base for that repository.
-pub fn acquire_build_lock(cache_root: &Path, repo_root: &Path, target: &str) -> Result<BuildLock, RepobinError> {
+/// Acquire an exclusive cross-process lock for one dispatch-cache env_key.
+///
+/// Concurrent cold misses with the same env_key (same target and workspace-level
+/// inputs) share a single Bazel build. Misses for a different env_key do not
+/// wait: Bazel already serialises commands against a shared output base, and CI
+/// agents each run their own daemon, so a host-wide per-repo lock would only
+/// queue unrelated tool builds.
+pub fn acquire_build_lock(cache_root: &Path, env_key: &str, target: &str) -> Result<BuildLock, RepobinError> {
     let locks_dir = cache_root.join(LOCKS_SUBDIR);
-    let repo_id = repo_identity(repo_root);
-    let lock_file_name = format!("build-{repo_id}.lock");
+    let lock_file_name = format!("build-{env_key}.lock");
     let label = format!("build of {target}");
     let file = lock_exclusive_file(&locks_dir, &lock_file_name, Some(&label))?;
     Ok(BuildLock { _file: file })
@@ -1449,11 +1451,10 @@ mod tests {
 
         let (staged_tx, staged_rx) = mpsc::channel();
         let cache_a = cache_root.clone();
-        let repo_a_clone = repo_a.clone();
         let env_a_clone = env_a.clone();
         let thread_a = thread::spawn(move || {
-            // Different repo identities acquire distinct per-repo build locks.
-            let _build_lock_a = super::acquire_build_lock(&cache_a, &repo_a_clone, target).unwrap();
+            // Distinct env_keys acquire distinct build locks.
+            let _build_lock_a = super::acquire_build_lock(&cache_a, &env_a_clone, target).unwrap();
             super::record_snapshot_in_with_hook(&cache_a, target, &env_a_clone, &exe_a, &inputs_a, move || {
                 // Signal repo B right after repo A stages its binary, before A writes its manifest.
                 staged_tx.send(()).unwrap();
@@ -1464,10 +1465,9 @@ mod tests {
         });
 
         let cache_b = cache_root.clone();
-        let repo_b_clone = repo_b.clone();
         let env_b_clone = env_b.clone();
         let thread_b = thread::spawn(move || {
-            let _build_lock_b = super::acquire_build_lock(&cache_b, &repo_b_clone, target).unwrap();
+            let _build_lock_b = super::acquire_build_lock(&cache_b, &env_b_clone, target).unwrap();
             staged_rx.recv().unwrap();
             super::record_snapshot_in(&cache_b, target, &env_b_clone, &exe_b, &inputs_b)
                 .unwrap()
@@ -1489,6 +1489,59 @@ mod tests {
         assert_eq!(hit_b, staged_b);
         assert_eq!(fs::read_to_string(&hit_a).unwrap(), "binary-repo-a");
         assert_eq!(fs::read_to_string(&hit_b).unwrap(), "binary-repo-b");
+    }
+
+    #[test]
+    fn distinct_env_keys_do_not_block_each_other() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let temp = TempDir::new().unwrap();
+        let cache_root = temp.path().join("cache");
+        let _hold = super::acquire_build_lock(&cache_root, "key-a", "//tools/a:a").unwrap();
+        let cache_for_b = cache_root.clone();
+        let (tx, rx) = mpsc::channel();
+        let waiter = thread::spawn(move || {
+            let lock_b = super::acquire_build_lock(&cache_for_b, "key-b", "//tools/b:b").unwrap();
+            tx.send(()).unwrap();
+            lock_b
+        });
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("distinct env_keys must not share a build lock");
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn same_env_key_single_flights() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let temp = TempDir::new().unwrap();
+        let cache_root = temp.path().join("cache");
+        let hold = super::acquire_build_lock(&cache_root, "key-a", "//tools/a:a").unwrap();
+        let cache_for_waiter = cache_root.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let waiter = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let started = Instant::now();
+            let lock = super::acquire_build_lock(&cache_for_waiter, "key-a", "//tools/a:a").unwrap();
+            done_tx.send(started.elapsed()).unwrap();
+            lock
+        });
+        started_rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(80));
+        drop(hold);
+        let waited = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("same-key waiter must acquire after release");
+        assert!(
+            waited >= Duration::from_millis(50),
+            "same env_key must block; waited {waited:?}"
+        );
+        waiter.join().unwrap();
     }
 
     #[test]
