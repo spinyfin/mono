@@ -175,7 +175,7 @@ async fn a_command_naming_a_run_the_hub_does_not_hold_is_never_stored_or_sent() 
             .await;
         assert_eq!(outcome, Err(boss_spoke_stream::CommandOutcome::NotSubmitted));
         assert!(fx.db.host_command_wire(HOST, "forged").unwrap().is_none());
-        wall_park(TICK).await;
+        wall_park(Duration::from_millis(200)).await;
         assert!(peer.commands().is_empty());
 
         // The held run, by contrast, is accepted.

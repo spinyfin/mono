@@ -9,6 +9,7 @@
 //! those three names dropped from `required`. They do not add unimplemented
 //! features to Hello to make the handshake succeed.
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use boss_execution_contracts::{PaneCaptureOutcome, PaneCaptureRequest};
 use boss_protocol_spoke::{
@@ -21,7 +22,9 @@ use crate::support::*;
 use crate::{lease, spawn, standard};
 
 fn adapter_config() -> SpokeAdapterConfig {
-    SpokeAdapterConfig::builder().build()
+    SpokeAdapterConfig::builder()
+        .command_deadline(Duration::from_secs(5))
+        .build()
 }
 
 /// Production hub contract set. Same as `Contracts::first_release()`.

@@ -327,11 +327,18 @@ impl SpokeHostAdapter {
         let result = match stored.result {
             Some(bytes) => boss_protocol_spoke::v1::CommandResult::decode(bytes.as_slice())?,
             None => {
-                let mut command = Command::decode(stored.wire.as_slice())?;
-                command.sequence = 0;
+                let command = Command::decode(stored.wire.as_slice())?;
+                let body = command.body.context("stored lease command has no body")?;
                 match self
                     .hub
-                    .send_command(self.host_name(), "lease", command, self.hub.config.command_deadline)
+                    .send_stable(
+                        self.host_name(),
+                        "lease",
+                        stored.command_id.clone(),
+                        command.run,
+                        body,
+                        self.hub.config.command_deadline,
+                    )
                     .await
                 {
                     Ok(result) => result,

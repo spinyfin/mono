@@ -695,8 +695,16 @@ pub struct Fixture {
 }
 
 impl Fixture {
+    /// Answered commands use an explicit 5s deadline so a hang fails the
+    /// test in 5s. Tests that need a shorter deadline freeze the clock and
+    /// expire it with virtual time.
     pub async fn new() -> Self {
-        Self::with(SpokeAdapterConfig::builder().build()).await
+        Self::with(
+            SpokeAdapterConfig::builder()
+                .command_deadline(Duration::from_secs(5))
+                .build(),
+        )
+        .await
     }
 
     pub async fn with(config: SpokeAdapterConfig) -> Self {

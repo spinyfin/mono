@@ -178,6 +178,7 @@ impl update::HealthProbe for FailsFor {
     }
 }
 
+#[derive(Clone)]
 struct Release {
     manifest: Vec<u8>,
     signature: String,
@@ -1522,7 +1523,12 @@ fn real_daemon_release(id: &str, daemon: Vec<u8>) -> Release {
 }
 
 fn working_release(id: &str) -> Release {
-    real_daemon_release(id, real_spoke_bytes().to_vec())
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Release>>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut map = cache.lock().expect("working_release cache");
+    map.entry(id.to_owned())
+        .or_insert_with(|| real_daemon_release(id, real_spoke_bytes().to_vec()))
+        .clone()
 }
 
 /// A candidate whose daemon exits at once.
