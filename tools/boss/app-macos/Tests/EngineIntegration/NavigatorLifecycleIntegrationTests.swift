@@ -10,9 +10,13 @@ import XCTest
 /// No worker, GitHub API, production socket or production database is used.
 @MainActor
 final class NavigatorLifecycleIntegrationTests: XCTestCase {
+    /// Lets a timed-out wait report what the engine and its database held.
+    private var fixture: NavigatorEngineFixture?
+
     func testRevisionQuestionReviewMergeKeepsRootAndDraft() async throws {
         let fixture = try NavigatorEngineFixture()
         defer { fixture.stop() }
+        self.fixture = fixture
         try fixture.sql("""
             INSERT INTO products(id,name,slug,status,created_at,updated_at,auto_pr_maintenance_enabled)
             VALUES ('prod_nav','Navigator lifecycle','navigator-lifecycle','active','100','100',0);
@@ -166,22 +170,34 @@ final class NavigatorLifecycleIntegrationTests: XCTestCase {
         XCTAssertFalse(observed.isWorkerActive)
     }
 
-    private func refresh(_ model: ChatViewModel, section: NavigatorSection) async throws {
+    private func refresh(_ model: ChatViewModel, section: NavigatorSection, line: UInt = #line) async throws {
         let before = Set(model.boardReadFences["prod_nav"]?.trees.keys.map { $0 } ?? [])
         model.engine.sendGetWorkTree(productId: "prod_nav", flow: .manualRefresh)
         let after = Set(model.boardReadFences["prod_nav"]?.trees.keys.map { $0 } ?? [])
         let requestID = try XCTUnwrap(after.subtracting(before).first)
-        try await wait("engine projected \(section)") {
-            model.boardReadFences["prod_nav"]?.trees[requestID] == nil
-                && model.task(withID: "task_nav_root")?.navigator?.root?.knownSection == section
+        let replyPending = { model.boardReadFences["prod_nav"]?.trees[requestID] != nil }
+        let root = { model.task(withID: "task_nav_root")?.navigator?.root }
+        try await wait(
+            "engine projected \(section): app holds \(root()?.section ?? "no root"), reply \(replyPending() ? "pending" : "applied")",
+            line: line
+        ) {
+            !replyPending() && root()?.knownSection == section
         }
         if model.navigator.selectedRootID != nil { XCTAssertEqual(model.navigator.selectedRootID, "task_nav_root") }
     }
 
-    private func wait(_ label: String, until predicate: () -> Bool) async throws {
+    /// `label` is read only on timeout, so it can describe the state then.
+    private func wait(_ label: @autoclosure () -> String, line: UInt = #line, until predicate: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(60)
         while !predicate(), Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
-        guard predicate() else { throw NSError(domain: "NavigatorLifecycle", code: 1, userInfo: [NSLocalizedDescriptionKey: label]) }
+        guard predicate() else {
+            // A label alone cannot tell a slow engine from one whose recovery
+            // passes changed the fixture's rows, so report both sides.
+            fixture?.printRelevantEngineLog()
+            throw NSError(domain: "NavigatorLifecycle", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "\(label()) (line \(line)); \(fixture?.rowStates() ?? "no fixture")",
+            ])
+        }
     }
 
     private func capture(_ host: NSView, name: String) async throws {
@@ -203,6 +219,7 @@ final class NavigatorLifecycleIntegrationTests: XCTestCase {
 private final class NavigatorEngineFixture {
     let socket: String
     private let db: String
+    private let logPath: String
     private let process = Process()
     private let log: FileHandle
     private let stdout: FileHandle
@@ -213,7 +230,7 @@ private final class NavigatorEngineFixture {
         let runfiles = try XCTUnwrap(env["TEST_SRCDIR"])
         socket = "\(root)/navigator.sock"
         db = "\(root)/navigator.db"
-        let logPath = "\(root)/navigator-engine.log"
+        logPath = "\(root)/navigator-engine.log"
         FileManager.default.createFile(atPath: logPath, contents: nil)
         log = try FileHandle(forWritingTo: URL(fileURLWithPath: logPath))
         let output = Pipe()
@@ -249,9 +266,15 @@ private final class NavigatorEngineFixture {
         try? log.close()
     }
 
-    func sql(_ statement: String) throws {
+    /// Applies one step of the scenario as a single transaction. The engine
+    /// is live and its recovery passes read this database at any moment; with
+    /// each statement committing on its own they could see a half-built step,
+    /// such as an active task whose execution and run are not inserted yet,
+    /// which is exactly the state those passes exist to repair.
+    func sql(_ statements: String) throws {
         try connection { connection in
-            guard sqlite3_exec(connection, statement, nil, nil, nil) == SQLITE_OK else {
+            // A failed step leaves its transaction open; closing discards it.
+            guard sqlite3_exec(connection, "BEGIN IMMEDIATE;\n\(statements)\n;COMMIT;", nil, nil, nil) == SQLITE_OK else {
                 throw NSError(domain: "NavigatorFixtureSQL", code: 1, userInfo: [
                     NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(connection)),
                 ])
@@ -269,6 +292,25 @@ private final class NavigatorEngineFixture {
             guard sqlite3_step(statement) == SQLITE_ROW, let text = sqlite3_column_text(statement, 0) else { return nil }
             return String(cString: text)
         }
+    }
+
+    func rowStates() -> String {
+        ["tasks", "work_executions", "work_runs"].map { table in
+            let states = try? scalar("SELECT group_concat(id||'='||status,' ') FROM (SELECT id,status FROM \(table) ORDER BY id)")
+            return "\(table)[\(states ?? "none")]"
+        }.joined(separator: " ")
+    }
+
+    /// The engine's warnings and whatever it logged about the fixture's rows.
+    func printRelevantEngineLog() {
+        guard let text = try? String(contentsOfFile: logPath, encoding: .utf8) else {
+            return print("navigator engine log unavailable")
+        }
+        let relevant = text.split(separator: "\n").filter { line in
+            ["WARN", "ERROR", "task_nav", "nav-"].contains { line.contains($0) }
+        }
+        print("navigator engine log: \(relevant.count) relevant lines, last \(min(relevant.count, 40)) shown")
+        relevant.suffix(40).forEach { print("  \($0.prefix(400))") }
     }
 
     private func connection<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
