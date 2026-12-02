@@ -29,6 +29,16 @@ pub enum MergeAction {
     /// Direct-path response while GitHub's derived queue/auto-merge state is
     /// still converging; it is accurate without a replica-lagged probe.
     Requested,
+    /// Conflict resolution already owns the standing merge request.
+    ResolvingConflicts,
+    /// A request exists but this click did not submit to the queue.
+    RequestRecorded,
+    /// The queue already reports this PR as merged.
+    AlreadyMerged,
+    /// An earlier update is waiting for GitHub checks.
+    RebaseWaitingForChecks,
+    /// Another operation is preparing this PR.
+    InProgress,
     /// The PR was submitted to a `trunk_queue`-mechanism product's Trunk
     /// merge queue (`POST submitPullRequest`). Produced by
     /// `app::review::handle_merge_when_ready`'s `MergeMechanism::TrunkQueue`
@@ -54,6 +64,11 @@ impl MergeAction {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Requested => "merge_requested",
+            Self::ResolvingConflicts => "resolving_conflicts",
+            Self::RequestRecorded => "merge_request_recorded",
+            Self::AlreadyMerged => "already_merged",
+            Self::RebaseWaitingForChecks => "rebase_waiting_for_checks",
+            Self::InProgress => "merge_in_progress",
             Self::TrunkEnqueued => "trunk_enqueued",
             Self::TrunkAlreadyEnqueued => "trunk_already_enqueued",
             Self::RebasingOntoBase => "rebasing_onto_base",

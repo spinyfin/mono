@@ -344,7 +344,7 @@ extension ChatViewModel {
             showDisconnectedActionNotice()
         case .notConnected(let requestKind):
             if requestKind == "merge_when_ready" {
-                failOutstandingMergeRequests(message: "Merge request could not be sent. Check the engine connection and retry.")
+                failOutstandingMergeRequests(message: "This PR’s merge request could not be sent; reconnect to Boss and try again.")
             }
             if requestKind == "recreate_coordinator" {
                 if engine.hasUnsentAction(kind: requestKind) {
@@ -362,7 +362,10 @@ extension ChatViewModel {
             }
             // Only kinds retained for Retry earn the "your actions are saved" notice.
             if refreshUnsentActions() { showDisconnectedActionNotice() }
-            appendSystemMessage("Not connected to the engine; \(requestKind) was not sent.", alwaysShow: true)
+            let connectionMessage = requestKind == "merge_when_ready"
+                ? "This PR’s merge request could not be sent; reconnect to Boss and try again."
+                : "Not connected to the engine; \(requestKind) was not sent."
+            appendSystemMessage(connectionMessage, alwaysShow: true)
         case .actionNotSaved(let requestKind):
             showActionNotSaved(requestKind: EngineClient.describeAction(kind: requestKind))
         case .workItemUpdateDecodeFailed(let message, let requestId):
@@ -1012,10 +1015,15 @@ extension ChatViewModel {
     /// as a fresh submission.
     private static func mergeWhenReadyFeedbackText(for action: String) -> String {
         switch action {
-        case "trunk_enqueued": return "Submitted to Trunk merge queue"
-        case "trunk_already_enqueued": return "Already in Trunk merge queue"
-        case "rebasing_onto_base": return "Rebasing onto base before merging"
-        default: return "Merge requested"
+        case "trunk_enqueued": return "This PR was added to the merge queue."
+        case "trunk_already_enqueued": return "This PR is already in the merge queue."
+        case "already_merged": return "This PR is already merged."
+        case "resolving_conflicts": return "Boss is resolving conflicts and will merge this PR afterwards."
+        case "merge_request_recorded": return "The merge request for this PR is already recorded."
+        case "rebasing_onto_base": return "Boss is updating this PR before merging."
+        case "rebase_waiting_for_checks": return "This PR has been updated and is waiting for checks."
+        case "merge_in_progress": return "Boss is already preparing this PR to merge."
+        default: return "The merge request for this PR was accepted."
         }
     }
 

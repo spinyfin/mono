@@ -735,7 +735,7 @@ async fn ci_failure_up_to_date_branch_refuses_without_rebasing() {
         match envelope.payload {
             FrontendEvent::WorkError { message } => {
                 assert!(
-                    message.contains("CI is failing on an up-to-date branch"),
+                    message.contains("up to date but its checks are failing"),
                     "unexpected refusal message: {message}"
                 );
             }
@@ -1224,7 +1224,7 @@ async fn mechanical_rebase_flag_off_refuses_behind_ci_failed_merge() {
     match envelope.payload {
         FrontendEvent::WorkError { message } => {
             assert!(
-                message.contains("mechanical rebase is disabled; rebase manually"),
+                message.contains("rebase it manually"),
                 "unexpected refusal message: {message}"
             );
         }
@@ -1266,7 +1266,7 @@ async fn lagged_github_head_after_rebase_refuses_without_arming() {
         chore_of(&state.work_db, &chore_id)
             .blocked_detail
             .as_deref()
-            .is_some_and(|d| d.contains("GitHub still reports the pre-rebase head"))
+            .is_some_and(|d| d.contains("GitHub has not picked up the updated PR yet"))
     })
     .await;
     assert_eq!(cube.rebase_calls(), 1);
@@ -1317,7 +1317,7 @@ async fn direct_merge_executor_returning_pre_rebase_head_is_refused() {
         chore_of(&state.work_db, &chore_id)
             .blocked_detail
             .as_deref()
-            .is_some_and(|d| d.contains("GitHub still reports the pre-rebase head"))
+            .is_some_and(|d| d.contains("GitHub has not picked up the updated PR yet"))
     })
     .await;
     assert_eq!(direct_executor.calls(), vec![pr_url.to_owned()]);
@@ -1547,7 +1547,7 @@ async fn retry_after_head_wait_timeout_arms_rebased_pr_without_rebasing_again() 
         chore_of(&state.work_db, &chore_id)
             .blocked_detail
             .as_deref()
-            .is_some_and(|d| d.contains("GitHub still reports the pre-rebase head"))
+            .is_some_and(|d| d.contains("GitHub has not picked up the updated PR yet"))
     })
     .await;
     assert_eq!(cube.rebase_calls(), 1);
@@ -1648,7 +1648,7 @@ async fn trunk_merge_refuses_before_rebasing_while_withdraw_cancel_is_pending() 
     match envelope.payload {
         FrontendEvent::WorkError { message } => {
             assert!(
-                message.contains("a previous queue withdrawal is still pending"),
+                message.contains("still leaving the merge queue"),
                 "unexpected refusal message: {message}"
             );
         }
@@ -1741,7 +1741,7 @@ async fn trunk_retry_after_head_wait_timeout_submits_once_after_card_returns_to_
         chore_of(&state.work_db, &chore_id)
             .blocked_detail
             .as_deref()
-            .is_some_and(|d| d.contains("GitHub still reports the pre-rebase head"))
+            .is_some_and(|d| d.contains("GitHub has not picked up the updated PR yet"))
     })
     .await;
     assert_eq!(cube.rebase_calls(), 1);
@@ -1810,7 +1810,7 @@ async fn direct_retry_after_head_wait_timeout_arms_when_card_returned_to_review(
         chore_of(&state.work_db, &chore_id)
             .blocked_detail
             .as_deref()
-            .is_some_and(|d| d.contains("GitHub still reports the pre-rebase head"))
+            .is_some_and(|d| d.contains("GitHub has not picked up the updated PR yet"))
     })
     .await;
 
@@ -2032,7 +2032,7 @@ async fn merge_click_replies_rebasing_onto_base_before_slow_rebase_completes() {
         .unwrap()
         .expect("expected duplicate click refusal");
     assert!(
-        matches!(&dup.payload, FrontendEvent::WorkError { message } if message.contains("already in progress")),
+        matches!(&dup.payload, FrontendEvent::MergeWhenReadyAccepted { action, .. } if action == "merge_in_progress"),
         "expected immediate refusal for in-flight rebase, got {:?}",
         dup.payload
     );
@@ -2250,7 +2250,7 @@ async fn ci_merge_rebase_refusal_outcomes_leave_expected_card_state() {
             RefusalCase::DeferredForLiveWriter,
             424u64,
             "ci_failure",
-            Some("a worker is currently active on this PR's branch"),
+            Some("This PR is being updated"),
         ),
         (
             RefusalCase::HaltedForSignoff,
@@ -2481,7 +2481,9 @@ async fn late_arm_failure_after_ci_unblocks_files_attention_item() {
                 item.kind == "ci_merge_rebase_failed"
                     && item.status == "open"
                     && item.resolved_at.is_none()
-                    && item.body_markdown.contains("GitHub refused the merge request")
+                    && item
+                        .body_markdown
+                        .contains("This PR could not be merged; check it on GitHub and try again.")
             })
     })
     .await;

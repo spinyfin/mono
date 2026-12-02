@@ -60,7 +60,7 @@ extension ChatViewModel {
             mergingWhenReadyIDs.remove(task.id)
             mergeRequestStartedAt.removeValue(forKey: task.id)
             mergeRevisionConfirmationOrigins.removeValue(forKey: task.id)
-            mergeErrorNoticesByTaskID[task.id] = "Merge request could not be sent. Check the engine connection and retry."
+            mergeErrorNoticesByTaskID[task.id] = "This PR’s merge request could not be sent; reconnect to Boss and try again."
         }
     }
 
@@ -118,7 +118,7 @@ extension ChatViewModel {
             mergingWhenReadyIDs.remove(workItemID)
             mergeRequestStartedAt.removeValue(forKey: workItemID)
             mergeRevisionConfirmationOrigins.removeValue(forKey: workItemID)
-            mergeErrorNoticesByTaskID[workItemID] = "Merge request could not be sent. Check the engine connection and retry."
+            mergeErrorNoticesByTaskID[workItemID] = "This PR’s merge request could not be sent; reconnect to Boss and try again."
         }
         presentNextQueuedMergeRevisionConfirmationIfNeeded()
     }

@@ -281,7 +281,7 @@ async fn detail_after_sweeps(candidate_state: &str, review: PrReviewState, sweep
 #[tokio::test]
 async fn definite_refusal_states_pause_immediately_with_a_reason() {
     for (state, review, expected) in [
-        ("BEHIND", PrReviewState::Unknown, "behind its base"),
+        ("BEHIND", PrReviewState::Unknown, "needs an update from its base branch"),
         ("DRAFT", PrReviewState::Unknown, "ready for review"),
         ("BLOCKED", PrReviewState::Required, "approving review"),
     ] {
