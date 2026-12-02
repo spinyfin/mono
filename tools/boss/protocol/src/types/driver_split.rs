@@ -36,6 +36,11 @@ pub const DRIVER_SLUG_CLAUDE: &str = "claude";
 pub const DRIVER_SLUG_GROK: &str = "grok";
 pub const DRIVER_SLUG_AGY: &str = "agy";
 
+/// Default proxy base URL compiled into the Grok CLI.
+pub const GROK_DEFAULT_BASE_URL: &str = "https://cli-chat-proxy.grok.com/v1";
+/// Environment override used by the Grok CLI and its quota probe.
+pub const GROK_BASE_URL_ENV: &str = "GROK_CLI_CHAT_PROXY_BASE_URL";
+
 /// A four-way allocation of eligible dispatch traffic. Shares are whole
 /// percentage points and MUST sum to exactly 100 — see the module doc.
 ///

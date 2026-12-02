@@ -121,6 +121,17 @@ impl Endpoint {
         }
     }
 
+    /// The endpoint is on this machine's loopback (`localhost`, `127.0.0.0/8`,
+    /// `::1`), where different spellings are one address. Narrower than
+    /// [`Endpoint::is_local`]: link-local and unspecified addresses can be other
+    /// machines, so they never alias each other.
+    pub fn is_loopback(&self) -> bool {
+        if self.host == "localhost" || self.host.ends_with(".localhost") {
+            return true;
+        }
+        self.host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    }
+
     /// Parse a `--remote_executor` / `--remote_cache` value. Bazel treats a
     /// value with no scheme as `grpcs`, on port 443 when it names none.
     pub fn parse_remote_service(text: &str) -> Option<Self> {
@@ -139,7 +150,7 @@ impl Endpoint {
     /// different ports; a matching host alone says nothing about the port.
     pub fn configured_service<'a>(&self, configured: &[&'a Endpoint]) -> Option<&'a Endpoint> {
         configured.iter().copied().find(|service| {
-            service.port == self.port && (service.host == self.host || (service.is_local() && self.is_local()))
+            service.port == self.port && (service.host == self.host || (service.is_loopback() && self.is_loopback()))
         })
     }
 
@@ -325,17 +336,26 @@ pub fn detect(text: &str) -> Option<NetworkFailure> {
     Some(NetworkFailure {
         ambiguous_endpoint: {
             let (start, end) = line_bounds(text, at);
-            let endpoints = service_endpoints(&text[start..end], Urls::Any);
+            let endpoints = service_endpoints(&text[start..end], service_urls(class));
             endpoints.first().is_some_and(|first| {
                 endpoints
                     .iter()
-                    .any(|endpoint| endpoint.host != first.host || endpoint.port != first.port)
+                    .any(|endpoint| endpoint.configured_service(&[first]).is_none())
             })
         },
         class,
         endpoint,
         excerpt: excerpt_at(text, at),
     })
+}
+
+fn service_urls(class: FailureClass) -> Urls {
+    match class {
+        // A remote-execution service is reached over gRPC; an http(s) URL in
+        // its failure is a link, not the executor.
+        FailureClass::RemoteExecution | FailureClass::ServiceUnavailable => Urls::Grpc,
+        _ => Urls::Any,
+    }
 }
 
 /// The endpoint the failing line names. The text is the whole recorded
@@ -346,12 +366,7 @@ pub fn detect(text: &str) -> Option<NetworkFailure> {
 /// their service is reached at.
 fn failing_endpoint(text: &str, class: FailureClass, at: usize) -> Option<Endpoint> {
     let (start, end) = line_bounds(text, at);
-    let urls = match class {
-        // A remote-execution service is reached over gRPC; an http(s) URL in
-        // its failure is a link, not the executor.
-        FailureClass::RemoteExecution | FailureClass::ServiceUnavailable => Urls::Grpc,
-        _ => Urls::Any,
-    };
+    let urls = service_urls(class);
     let line = &text[start..end];
     // A model API must be named as the API server, rather than merely
     // linked in the surrounding failure prose.
@@ -417,7 +432,7 @@ fn service_endpoint(text: &str, urls: Urls) -> Option<Endpoint> {
     let first = endpoints.first()?;
     endpoints
         .iter()
-        .all(|endpoint| endpoint.host == first.host && endpoint.port == first.port)
+        .all(|endpoint| endpoint.configured_service(&[first]).is_some())
         .then(|| first.clone())
 }
 
@@ -461,9 +476,10 @@ fn service_endpoints(text: &str, urls: Urls) -> Vec<Endpoint> {
                 matches!(endpoint.scheme, Scheme::Grpc | Scheme::Grpcs) && endpoint.port == address.port
             });
         if !executor_socket
-            && !endpoints
-                .iter()
-                .any(|endpoint| endpoint.host == address.host && (address.port == 0 || endpoint.port == address.port))
+            && !endpoints.iter().any(|endpoint| {
+                (endpoint.host == address.host || (endpoint.is_loopback() && address.is_loopback()))
+                    && (address.port == 0 || endpoint.port == address.port)
+            })
         {
             endpoints.push(address);
         }
@@ -648,6 +664,11 @@ fn introduced_host_endpoint(text: &str) -> Option<Endpoint> {
 /// A literal socket address: `203.0.113.7:8980`, `localhost:8980`, `[::1]:8980`.
 fn socket_endpoint(text: &str) -> Option<Endpoint> {
     tokens(text).find_map(|token| {
+        // Python gRPC renders socket targets with an address-family prefix.
+        let token = token
+            .strip_prefix("ipv4:")
+            .or_else(|| token.strip_prefix("ipv6:"))
+            .unwrap_or(token);
         let (host, port) = split_host_port(token)?;
         let literal = host.parse::<Ipv4Addr>().is_ok() || host == "localhost" || token.starts_with('[');
         if !literal {
@@ -1207,7 +1228,6 @@ pub fn bazel_remote_endpoints(
 
 #[cfg(test)]
 mod tests {
-    include!("detect_review_tests.rs");
     use super::*;
 
     fn found(text: &str) -> NetworkFailure {
@@ -1219,6 +1239,34 @@ mod tests {
             .endpoint
             .unwrap_or_else(|| panic!("expected an endpoint in: {text}"))
             .key()
+    }
+
+    #[test]
+    fn grpc_address_family_prefixes_identify_local_sockets() {
+        for (address, expected) in [("ipv4:127.0.0.1:50051", "127.0.0.1"), ("ipv6:[::1]:50051", "::1")] {
+            let endpoint = found(&format!("grpc UNAVAILABLE {address}: Connection refused"))
+                .endpoint
+                .unwrap();
+            assert_eq!(endpoint.host, expected);
+            assert_eq!(endpoint.port, 50051);
+            assert!(endpoint.is_local());
+        }
+    }
+
+    #[test]
+    fn executor_links_and_loopback_aliases_do_not_make_endpoints_ambiguous() {
+        for text in [
+            "grpc grpcs://remote.example.com:443 connection timed out; see https://app.buildbuddy.io/invocation/abc",
+            "grpc grpcs://remote.example.com:443 connection timed out; see https://docs.example.com/help",
+        ] {
+            let failure = found(text);
+            assert!(!failure.ambiguous_endpoint);
+            assert_eq!(failure.endpoint.unwrap().key(), "grpcs://remote.example.com:443");
+        }
+        let failure = found("connect ECONNREFUSED http://localhost:3000 and 127.0.0.1:3000");
+        assert!(!failure.ambiguous_endpoint);
+        assert!(failure.endpoint.unwrap().is_local());
+        assert!(found("connect ECONNREFUSED http://localhost:3000 and 127.0.0.1:3001").ambiguous_endpoint);
     }
 
     #[test]
@@ -1386,13 +1434,27 @@ mod tests {
             let (endpoint, inferred) = named.clone().as_remote_execution(&configured);
             assert_eq!((endpoint.scheme, inferred), (Scheme::Grpc, false), "{named}");
         }
-        for named in ["127.0.0.1:41234", "203.0.113.7:8980"] {
+        for named in [
+            "127.0.0.1:41234",
+            "203.0.113.7:8980",
+            "169.254.1.2:8980",
+            "0.0.0.0:8980",
+        ] {
             assert_eq!(
                 Endpoint::parse(named).unwrap().configured_service(&configured),
                 None,
                 "{named}"
             );
         }
+    }
+
+    #[test]
+    fn link_local_hosts_are_not_aliases_of_each_other_or_of_loopback() {
+        let link = Endpoint::parse("grpc://169.254.1.2:8980").unwrap();
+        let other = Endpoint::parse("169.254.9.9:8980").unwrap();
+        assert_eq!(other.configured_service(&[&link]), None);
+        assert_eq!(link.configured_service(&[&link]), Some(&link));
+        assert!(link.is_local() && !link.is_loopback());
     }
 
     #[test]
@@ -1965,5 +2027,68 @@ mod tests {
         let invocation = BazelInvocation::from_failure_text("bazel build --google_default_credentials //...");
         assert_eq!(invocation.flags, ["--google_default_credentials"]);
         assert!(!invocation.unmodelled);
+    }
+
+    #[test]
+    fn a_github_resource_link_is_context_even_on_the_failing_line() {
+        for path in ["pull/12", "issues/12", "blob/main/code.rs"] {
+            let prefix = format!("Revision for https://github.com/acme/repo/{path}:");
+            for error in [
+                "connection timed out",
+                "DNS resolution failed",
+                "TLS handshake failed",
+                "API Error: Can't reach the API server (ENOTFOUND)",
+            ] {
+                let failure = found(&format!("{prefix} {error}"));
+                assert_ne!(failure.class, FailureClass::GitHub);
+                assert_eq!(failure.endpoint, None);
+            }
+            assert_eq!(
+                endpoint(&format!(
+                    "{prefix} curl https://service.example.net/status failed: connection timed out"
+                )),
+                "https://service.example.net:443"
+            );
+            assert_eq!(
+                endpoint(&format!("{prefix} Could not resolve host: service.example.net")),
+                "host://service.example.net"
+            );
+        }
+        let ambiguous =
+            found("https://api.github.com/repos/acme/repo and https://service.example.net: connection timed out");
+        assert_ne!(ambiguous.class, FailureClass::GitHub);
+        assert_eq!(ambiguous.endpoint, None);
+    }
+
+    #[test]
+    fn complete_command_headers_are_lexed_and_redacted() {
+        let cache = found("bazel test --remote_header=x-key=private //...: remote cache connection timed out");
+        assert!(cache.excerpt.contains("cache"), "cache selection survives redaction");
+        assert!(!cache.excerpt.contains("private"));
+        for text in [
+            "bazel test --remote_header=x-key=secret --remote_exec_header='authorization=Bearer private token' //...",
+            "Ran `bazel test --remote_header=x-key=secret --remote_exec_header='authorization=Bearer private token' //...` and failed",
+            "\"bazel test --remote_header=x-key=secret --remote_exec_header='authorization=Bearer private token' //...\" failed",
+        ] {
+            let invocation = BazelInvocation::from_failure_text(text);
+            assert!(!invocation.unmodelled);
+            assert!(!format!("{invocation:?}").contains("secret"));
+            assert!(!format!("{invocation:?}").contains("private token"));
+            let remote = bazel_remote_endpoints(&[], None, &|_| RcFile::Missing, &invocation, "linux").unwrap();
+            assert_eq!(
+                remote.executor_headers.iter().collect::<Vec<_>>(),
+                [("x-key", "secret"), ("authorization", "Bearer private token")]
+            );
+        }
+        for text in [
+            "bazel test --remote_header='authorization=Bearer unfinished",
+            "bazel test --remote_header=authorization=Bearer... //...",
+            "bazel test --remote_header --config=ci //...",
+            "Ran `bazel test --remote_header=x-key=incomplete",
+            "bazel test --remote_header=x-key=secret \\",
+            "bazel test --remote_header='authorization=Bearer $TOKEN' //...",
+        ] {
+            assert!(BazelInvocation::from_failure_text(text).unmodelled);
+        }
     }
 }
