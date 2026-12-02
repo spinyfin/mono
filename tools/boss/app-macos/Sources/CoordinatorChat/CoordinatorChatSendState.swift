@@ -10,8 +10,8 @@ import Foundation
 /// `queued` once the engine has written it to its intent log but the
 /// conversation has not yet echoed it, and gone from this ledger once an
 /// operator message item with the same client message id arrives (the
-/// delivered state, rendered by the conversation itself). `failed` keeps the
-/// text so the operator can retry or take it back into the composer.
+/// delivered state, rendered by the conversation itself). `failed` retains
+/// the text for Retry or Edit.
 enum CoordinatorChatSendStatus: Equatable, Sendable {
     case pending
     case queued
@@ -28,6 +28,8 @@ struct CoordinatorChatOutgoingMessage: Identifiable, Equatable, Sendable {
     let clientMessageId: String
     let text: String
     var status: CoordinatorChatSendStatus
+    /// Conversation generation this send targeted, when known.
+    var generation: String? = nil
 
     var id: String { clientMessageId }
 }
@@ -44,35 +46,39 @@ struct CoordinatorChatSendLedger: Equatable, Sendable {
     var isEmpty: Bool { messages.isEmpty }
 
     /// Sends the engine has accepted but not yet echoed into the conversation.
-    var queuedCount: Int {
-        messages.filter { $0.status == .queued }.count
+    var queuedMessages: [CoordinatorChatOutgoingMessage] {
+        messages.filter { $0.status == .queued }
     }
 
-    /// Messages whose acknowledgement has not arrived.
-    var pendingMessages: [CoordinatorChatOutgoingMessage] {
-        messages.filter { $0.status == .pending }
+    /// Count of sends the engine has accepted but not yet echoed.
+    var queuedCount: Int {
+        queuedMessages.count
+    }
+
+    /// Pending messages that have no in-flight send request (for example after
+    /// a connection drop cleared request attribution).
+    var untransmittedPendingMessages: [CoordinatorChatOutgoingMessage] {
+        let inFlight = Set(clientMessageIdByRequestId.values)
+        return messages.filter { $0.status == .pending && !inFlight.contains($0.clientMessageId) }
     }
 
     func message(clientMessageId: String) -> CoordinatorChatOutgoingMessage? {
         messages.first { $0.clientMessageId == clientMessageId }
     }
 
-    func ownsRequest(_ requestId: String?) -> Bool {
-        guard let requestId else { return false }
-        return clientMessageIdByRequestId[requestId] != nil
-    }
-
     /// Adds a message as `pending`, or returns it to `pending` when the same
     /// client message id is resent (the engine treats the id as an
     /// idempotency key, so a resend never duplicates the prompt).
-    mutating func beginSend(clientMessageId: String, text: String) {
+    mutating func beginSend(clientMessageId: String, text: String, generation: String? = nil) {
         if let index = messages.firstIndex(where: { $0.clientMessageId == clientMessageId }) {
             messages[index].status = .pending
+            messages[index].generation = generation
         } else {
             messages.append(CoordinatorChatOutgoingMessage(
                 clientMessageId: clientMessageId,
                 text: text,
-                status: .pending
+                status: .pending,
+                generation: generation
             ))
         }
     }
@@ -108,11 +114,27 @@ struct CoordinatorChatSendLedger: Equatable, Sendable {
 
     /// Fails every message that has not been delivered and has not already
     /// failed, for events that end the conversation they were sent into.
-    mutating func failUndelivered(reason: String) {
+    /// When `exceptGeneration` is provided, messages already belonging to that
+    /// generation (or actively in flight without a prior generation) are kept.
+    mutating func failUndelivered(reason: String, exceptGeneration: String? = nil) {
+        let inFlight = Set(clientMessageIdByRequestId.values)
+        var failedIds = Set<String>()
         for index in messages.indices where !messages[index].status.isFailed {
+            if let exceptGeneration {
+                if messages[index].generation == exceptGeneration {
+                    continue
+                }
+                if messages[index].generation == nil, inFlight.contains(messages[index].clientMessageId) {
+                    messages[index].generation = exceptGeneration
+                    continue
+                }
+            }
             messages[index].status = .failed(reason: reason)
+            failedIds.insert(messages[index].clientMessageId)
         }
-        clientMessageIdByRequestId.removeAll()
+        if !failedIds.isEmpty {
+            clientMessageIdByRequestId = clientMessageIdByRequestId.filter { !failedIds.contains($0.value) }
+        }
     }
 
     /// Drops request attribution after the connection that carried the

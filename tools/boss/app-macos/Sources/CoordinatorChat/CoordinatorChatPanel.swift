@@ -10,9 +10,9 @@ import SwiftUI
 /// inline failure card with "Switch to terminal coordinator" whenever the chat
 /// backend cannot start or stops.
 ///
-/// The input side sits under the conversation: messages the operator has sent
-/// but the conversation has not echoed yet (pending, queued, failed), a status
-/// row with context usage and Stop, and the composer.
+/// The input side sits under the conversation: sent messages not yet echoed
+/// by the conversation (pending, queued, failed), a status row with context
+/// usage and Stop, and the composer.
 struct CoordinatorChatPanel: View {
     @ObservedObject var model: CoordinatorChatModel
 

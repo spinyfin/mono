@@ -320,4 +320,16 @@ extension ChatViewModel {
         }
         return sent
     }
+
+    /// Inline explanation shown in the Ideas header when
+    /// `sendIdeaDraftToCoordinator()` returns `false`.
+    var ideaSendFailureNote: String {
+        if coordinatorChat.isBackendActive {
+            if let reason = coordinatorChat.sendUnavailableReason {
+                return "Couldn't send: \(reason)"
+            }
+            return "Couldn't send to coordinator chat. Try again in a moment."
+        }
+        return "Couldn't send: the coordinator pane isn't ready yet. Try again in a moment."
+    }
 }

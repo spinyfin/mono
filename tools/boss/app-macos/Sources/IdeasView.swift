@@ -238,7 +238,7 @@ private struct IdeaEditorView: View {
                     if chat.sendIdeaDraftToCoordinator() {
                         sendFailureNote = nil
                     } else {
-                        sendFailureNote = "Couldn't send: the coordinator pane isn't ready yet. Try again in a moment."
+                        sendFailureNote = chat.ideaSendFailureNote
                     }
                 } label: {
                     Label("Send to Coordinator", systemImage: "arrow.up.message")

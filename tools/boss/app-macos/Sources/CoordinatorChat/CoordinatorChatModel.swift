@@ -583,6 +583,15 @@ final class CoordinatorChatModel: ObservableObject {
     private var lastFetchedSeq: UInt64 = 0
     private var hasCompletedInitialFetch = false
 
+    /// Queued messages that were awaiting a Stop response when the socket
+    /// dropped, so a post-reconnect fetch can return withdrawn messages to the
+    /// composer once without resending Cancel against a later turn.
+    private struct PendingStopRecovery {
+        let generation: String?
+        let requestedAtSeq: UInt64
+        let queuedClientMessageIds: [String]
+    }
+
     private var pendingFetchRequestId: String?
     private var pendingFetchAfterSeq: UInt64 = 0
     private var needsFollowUpFetch = false
@@ -590,6 +599,9 @@ final class CoordinatorChatModel: ObservableObject {
     private var pendingRevealRequestIds: Set<String> = []
     private var pendingSwitchRequestId: String?
     private var pendingCancelRequestId: String?
+    private var pendingStopRequestedAtSeq: UInt64?
+    private var pendingStopRecovery: PendingStopRecovery?
+    private var awaitingPostReconnectFetch = false
     private var sendLedger = CoordinatorChatSendLedger()
     /// Backend of the latest `AttachCoordinatorPane`, if any.
     private var attachedBackend: CoordinatorBackend?
@@ -631,11 +643,9 @@ final class CoordinatorChatModel: ObservableObject {
         ensureSubscribed()
         // Fetch once after registration so a startup failure recorded before
         // Subscribe arrived (or an already-running chat generation) is observed
-        // immediately without waiting for the next push.
+        // immediately without waiting for the next push. Automatic resend of
+        // pending messages waits for this fetch to settle the active generation.
         requestFetch(afterSeq: hasCompletedInitialFetch ? lastFetchedSeq : 0)
-        if isBackendActive {
-            resendPendingMessages()
-        }
     }
 
     /// Called when the engine sends `AttachCoordinatorPane`.
@@ -654,15 +664,14 @@ final class CoordinatorChatModel: ObservableObject {
             } else {
                 requestFetch(afterSeq: lastFetchedSeq)
             }
-            if !wasActive {
-                resendPendingMessages()
-            }
         case .terminal:
             isBackendActive = false
             failureReason = nil
             revealErrorMessage = nil
+            awaitingPostReconnectFetch = false
             failUndeliveredSends(reason: "The coordinator is using the terminal backend, so this message was not sent.")
             clearStopState()
+            pendingStopRecovery = nil
             isLoadingBacklog = false
             hasCompletedInitialFetch = false
             lastFetchedSeq = 0
@@ -682,13 +691,24 @@ final class CoordinatorChatModel: ObservableObject {
         pendingSwitchRequestId = nil
         attachedBackend = nil
         isLoadingBacklog = false
+        awaitingPostReconnectFetch = true
         supersedePendingFetch()
         needsFollowUpFetch = false
         pendingRevealRequestIds.removeAll()
         // Answers to requests on the dropped connection can no longer arrive.
-        // Messages still waiting for an answer are resent after the next
-        // registration; their client message ids make the resend idempotent.
+        // Messages still waiting for an answer are reconciled against the fresh
+        // post-reconnect fetch before resending in the matching generation.
         sendLedger.forgetRequests()
+        if isStopPending {
+            let queuedIds = sendLedger.queuedMessages.map(\.clientMessageId)
+            if !queuedIds.isEmpty {
+                pendingStopRecovery = PendingStopRecovery(
+                    generation: generation,
+                    requestedAtSeq: pendingStopRequestedAtSeq ?? lastSeq,
+                    queuedClientMessageIds: queuedIds
+                )
+            }
+        }
         clearStopState()
         streamingFlushTask?.cancel()
         streamingFlushTask = nil
@@ -759,8 +779,8 @@ final class CoordinatorChatModel: ObservableObject {
         )
     }
 
-    /// Sends the composer's draft and clears it. The draft stays when the send
-    /// cannot start, so nothing the operator typed is lost.
+    /// Sends the composer's draft and clears it. Preserves the draft when
+    /// sending cannot start.
     @discardableResult
     func submitDraft() -> Bool {
         guard send(text: draft) else { return false }
@@ -777,7 +797,8 @@ final class CoordinatorChatModel: ObservableObject {
     func send(text: String) -> Bool {
         guard canSend, !Self.isBlank(text) else { return false }
         let clientMessageId = makeClientMessageId()
-        sendLedger.beginSend(clientMessageId: clientMessageId, text: text)
+        let sendGeneration = awaitingPostReconnectFetch ? nil : generation
+        sendLedger.beginSend(clientMessageId: clientMessageId, text: text, generation: sendGeneration)
         guard let requestId = sendMessage(text, clientMessageId) else {
             sendLedger.remove(clientMessageId: clientMessageId)
             return false
@@ -830,6 +851,7 @@ final class CoordinatorChatModel: ObservableObject {
         stopErrorMessage = nil
         if let requestId = cancelTurn() {
             pendingCancelRequestId = requestId
+            pendingStopRequestedAtSeq = lastSeq
             isStopPending = true
         } else {
             stopErrorMessage = "Couldn't send Stop: not connected to the engine."
@@ -838,7 +860,8 @@ final class CoordinatorChatModel: ObservableObject {
     }
 
     private func transmit(_ message: CoordinatorChatOutgoingMessage) {
-        sendLedger.beginSend(clientMessageId: message.clientMessageId, text: message.text)
+        let sendGeneration = awaitingPostReconnectFetch ? nil : generation
+        sendLedger.beginSend(clientMessageId: message.clientMessageId, text: message.text, generation: sendGeneration)
         if let requestId = sendMessage(message.text, message.clientMessageId) {
             sendLedger.bind(requestId: requestId, to: message.clientMessageId)
         } else {
@@ -850,21 +873,34 @@ final class CoordinatorChatModel: ObservableObject {
         publishOutgoing()
     }
 
-    private func resendPendingMessages() {
-        for message in sendLedger.pendingMessages {
-            transmit(message)
+    private func resendPendingMessages(forGeneration currentGeneration: String) {
+        let candidates = sendLedger.untransmittedPendingMessages.filter {
+            $0.generation == nil || $0.generation == currentGeneration
+        }
+        guard !candidates.isEmpty else { return }
+        if canSend {
+            for message in candidates {
+                transmit(message)
+            }
+        } else if let reason = failureReason {
+            let cleaned = Self.cleanSendError(reason)
+            for message in candidates {
+                sendLedger.markFailed(clientMessageId: message.clientMessageId, reason: cleaned)
+            }
+            publishOutgoing()
         }
     }
 
-    private func failUndeliveredSends(reason: String) {
+    private func failUndeliveredSends(reason: String, exceptGeneration: String? = nil) {
         guard !sendLedger.isEmpty else { return }
-        sendLedger.failUndelivered(reason: reason)
+        sendLedger.failUndelivered(reason: reason, exceptGeneration: exceptGeneration)
         publishOutgoing()
     }
 
     private func clearStopState() {
         isStopPending = false
         pendingCancelRequestId = nil
+        pendingStopRequestedAtSeq = nil
     }
 
     private func publishOutgoing() {
@@ -886,16 +922,49 @@ final class CoordinatorChatModel: ObservableObject {
         }
     }
 
-    /// A Stop answered: queued messages it took back return to the composer,
-    /// ahead of whatever the operator has typed since.
+    /// A Stop answered: prepends returned messages to the current draft.
     private func applyCancelled(returned drafts: [CoordinatorChatReturnedDraft]) {
         clearStopState()
+        pendingStopRecovery = nil
         stopErrorMessage = nil
         guard !drafts.isEmpty else { return }
         for draft in drafts {
             sendLedger.removeReturned(draft)
         }
         let returned = drafts.map(\.text).joined(separator: "\n\n")
+        draft = Self.prependingToDraft(returned, to: draft)
+        publishOutgoing()
+    }
+
+    /// If the socket dropped after Stop was sent and before its response
+    /// arrived, restores any still-queued messages that the engine withdrew
+    /// once the post-reconnect fetch confirms cancellation or turn completion.
+    private func reconcilePendingStopRecovery(for snapshot: CoordinatorChatFetchOutcome) {
+        guard let recovery = pendingStopRecovery else { return }
+        pendingStopRecovery = nil
+        if let recoveryGeneration = recovery.generation, recoveryGeneration != snapshot.generation {
+            return
+        }
+        let sawTurnBoundaryAfterStop = items.contains { item in
+            if case .turnBoundary = item.kind {
+                return item.seq > recovery.requestedAtSeq
+            }
+            return false
+        }
+        let stopConfirmed = connectionState.cancelRequested
+            || connectionState.phase == .idle
+            || sawTurnBoundaryAfterStop
+        guard stopConfirmed else { return }
+
+        var returnedTexts: [String] = []
+        for id in recovery.queuedClientMessageIds {
+            if let message = sendLedger.message(clientMessageId: id), message.status == .queued {
+                sendLedger.remove(clientMessageId: id)
+                returnedTexts.append(message.text)
+            }
+        }
+        guard !returnedTexts.isEmpty else { return }
+        let returned = returnedTexts.joined(separator: "\n\n")
         draft = Self.prependingToDraft(returned, to: draft)
         publishOutgoing()
     }
@@ -942,6 +1011,7 @@ final class CoordinatorChatModel: ObservableObject {
             pendingFetchRequestId = nil
             needsFollowUpFetch = false
             isLoadingBacklog = false
+            awaitingPostReconnectFetch = false
             if isBackendActive {
                 failureReason = message
             }
@@ -1040,6 +1110,7 @@ final class CoordinatorChatModel: ObservableObject {
         case let .backendNotRunning(reason):
             isLoadingBacklog = false
             needsFollowUpFetch = false
+            awaitingPostReconnectFetch = false
             noteBackendNotRunning(reason: reason)
         case .sent, .cancelled, .permissionAnswered:
             break
@@ -1091,6 +1162,8 @@ final class CoordinatorChatModel: ObservableObject {
         self.isBackendActive = true
         self.failureReason = failureReason ?? state.phase.failedReason
         self.isLoadingBacklog = false
+        self.awaitingPostReconnectFetch = false
+        self.pendingStopRecovery = nil
         self.rawStreaming = inProgress
         flushStreamingDisplayNow()
         bumpScrollVersion()
@@ -1113,6 +1186,8 @@ final class CoordinatorChatModel: ObservableObject {
             }
         }
         isAppRegistered = true
+        awaitingPostReconnectFetch = false
+        pendingStopRecovery = nil
         publishOutgoing()
     }
 
@@ -1158,8 +1233,12 @@ final class CoordinatorChatModel: ObservableObject {
         needsFollowUpFetch = false
         failureReason = nil
         clearStreaming()
+        pendingStopRecovery = nil
         // A message not echoed by the old generation was never sent to the new one.
-        failUndeliveredSends(reason: "The coordinator restarted before this message was delivered.")
+        failUndeliveredSends(
+            reason: "The coordinator restarted before this message was delivered.",
+            exceptGeneration: newGeneration
+        )
         bumpScrollVersion()
     }
 
@@ -1325,8 +1404,16 @@ final class CoordinatorChatModel: ObservableObject {
         }
         peerTurnMessageIDs = Self.computePeerTurnMessageIDs(items)
         reconcileDeliveredSends()
+        awaitingPostReconnectFetch = false
         if generationChanged {
-            failUndeliveredSends(reason: "The coordinator restarted before this message was delivered.")
+            pendingStopRecovery = nil
+            failUndeliveredSends(
+                reason: "The coordinator restarted before this message was delivered.",
+                exceptGeneration: snapshot.generation
+            )
+        } else {
+            reconcilePendingStopRecovery(for: snapshot)
+            resendPendingMessages(forGeneration: snapshot.generation)
         }
 
         lastFetchedSeq = generationChanged ? snapshotWatermark : max(lastFetchedSeq, snapshotWatermark)

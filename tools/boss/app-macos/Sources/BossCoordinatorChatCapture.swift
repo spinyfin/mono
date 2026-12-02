@@ -81,16 +81,16 @@ enum BossCoordinatorChatCapture {
             // Input side: one message queued behind the running turn, one that
             // failed, and a draft in the composer.
             model.loadSendFixture(
-                draft: "Also check whether T21 still needs a review before the rebase.",
+                draft: "Also check whether the PR still needs a review before the rebase.",
                 outgoing: [
                     CoordinatorChatOutgoingMessage(
                         clientMessageId: "fixture-queued",
-                        text: "/compact keep the P7 notes",
+                        text: "/compact keep the project notes",
                         status: .queued
                     ),
                     CoordinatorChatOutgoingMessage(
                         clientMessageId: "fixture-failed",
-                        text: "Then rebase T18 onto main.",
+                        text: "Then rebase the branch onto main.",
                         status: .failed(reason: "The coordinator chat is not running.")
                     ),
                 ]

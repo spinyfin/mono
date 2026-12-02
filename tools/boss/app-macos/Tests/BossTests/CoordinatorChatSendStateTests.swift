@@ -88,12 +88,12 @@ final class CoordinatorChatSendStateTests: XCTestCase {
     func testSentMessageIsPendingThenQueuedThenDeliveredByEngineEcho() {
         let (model, wire) = makeLiveModel(phase: .working)
 
-        model.draft = "check on T42"
+        model.draft = "check on the review"
         XCTAssertTrue(model.submitDraft())
         XCTAssertEqual(model.draft, "")
-        XCTAssertEqual(wire.sends.map(\.text), ["check on T42"])
+        XCTAssertEqual(wire.sends.map(\.text), ["check on the review"])
         XCTAssertEqual(model.outgoing.map(\.status), [.pending])
-        XCTAssertEqual(model.outgoing.first?.text, "check on T42")
+        XCTAssertEqual(model.outgoing.first?.text, "check on the review")
 
         model.apply(.sent(clientMessageId: "client-1"), requestId: "send-1")
         XCTAssertEqual(model.outgoing.map(\.status), [.queued])
@@ -101,7 +101,7 @@ final class CoordinatorChatSendStateTests: XCTestCase {
 
         model.apply(CoordinatorChatTopicEvent(
             generation: "gen-1",
-            update: .item(operatorItem(seq: 5, text: "check on T42", clientMessageId: "client-1"))
+            update: .item(operatorItem(seq: 5, text: "check on the review", clientMessageId: "client-1"))
         ))
         XCTAssertTrue(model.outgoing.isEmpty)
         XCTAssertNil(model.statusSummary.queuedLabel)
@@ -160,9 +160,9 @@ final class CoordinatorChatSendStateTests: XCTestCase {
     @MainActor
     func testSlashTextIsSentUnchanged() {
         let (model, wire) = makeLiveModel()
-        model.draft = "/compact keep the P7 notes\nsecond line"
+        model.draft = "/compact keep the project notes\nsecond line"
         XCTAssertTrue(model.submitDraft())
-        XCTAssertEqual(wire.sends.first?.text, "/compact keep the P7 notes\nsecond line")
+        XCTAssertEqual(wire.sends.first?.text, "/compact keep the project notes\nsecond line")
     }
 
     // MARK: - Refusals
@@ -277,18 +277,83 @@ final class CoordinatorChatSendStateTests: XCTestCase {
     // MARK: - Reconnect and generations
 
     @MainActor
-    func testUnacknowledgedSendIsResentAfterReconnectWithTheSameClientId() {
+    func testUnacknowledgedSendIsResentAfterReconnectOnceSameGenerationFetchSettles() {
         let (model, wire) = makeLiveModel()
         XCTAssertTrue(model.send(text: "hello"))
         model.connectionLost()
         XCTAssertEqual(model.outgoing.map(\.status), [.pending])
 
         model.appSessionRegistered()
+        // Automatic resend must wait until the post-reconnect fetch confirms the generation.
+        XCTAssertEqual(wire.sends.count, 1)
+
+        let fetchRequest = "fetch-\(wire.fetches.count)"
+        model.apply(
+            .fetch(CoordinatorChatFetchOutcome(
+                generation: "gen-1",
+                items: [],
+                lastSeq: 1,
+                state: makeState(phase: .idle),
+                inProgress: nil
+            )),
+            requestId: fetchRequest
+        )
         XCTAssertEqual(wire.sends.map(\.clientMessageId), ["client-1", "client-1"])
         XCTAssertEqual(wire.sends.last?.requestId, "send-2")
 
         model.apply(.sent(clientMessageId: "client-1"), requestId: "send-2")
         XCTAssertEqual(model.outgoing.map(\.status), [.queued])
+    }
+
+    @MainActor
+    func testReconnectWithNewGenerationFailsPendingSendWithoutDuplicateTransmit() {
+        let (model, wire) = makeLiveModel()
+        XCTAssertTrue(model.send(text: "from gen one"))
+        XCTAssertEqual(wire.sends.count, 1)
+
+        model.connectionLost()
+        model.appSessionRegistered()
+        // Still held while generation is unknown.
+        XCTAssertEqual(wire.sends.count, 1)
+
+        let fetchRequest = "fetch-\(wire.fetches.count)"
+        model.apply(
+            .fetch(CoordinatorChatFetchOutcome(
+                generation: "gen-2",
+                items: [],
+                lastSeq: 1,
+                state: makeState(phase: .idle),
+                inProgress: nil
+            )),
+            requestId: fetchRequest
+        )
+        // Never transmitted into gen-2; failed cleanly so Retry/Edit is safe.
+        XCTAssertEqual(wire.sends.count, 1)
+        XCTAssertEqual(model.outgoing.count, 1)
+        XCTAssertTrue(model.outgoing[0].status.isFailed)
+    }
+
+    @MainActor
+    func testReconnectWithSameGenerationDoesNotResendAlreadyDeliveredPendingSend() {
+        let (model, wire) = makeLiveModel()
+        XCTAssertTrue(model.send(text: "delivered during drop"))
+        model.connectionLost()
+        model.appSessionRegistered()
+        XCTAssertEqual(wire.sends.count, 1)
+
+        let fetchRequest = "fetch-\(wire.fetches.count)"
+        model.apply(
+            .fetch(CoordinatorChatFetchOutcome(
+                generation: "gen-1",
+                items: [operatorItem(seq: 4, text: "delivered during drop", clientMessageId: "client-1")],
+                lastSeq: 4,
+                state: makeState(phase: .working),
+                inProgress: nil
+            )),
+            requestId: fetchRequest
+        )
+        XCTAssertEqual(wire.sends.count, 1)
+        XCTAssertTrue(model.outgoing.isEmpty)
     }
 
     @MainActor
@@ -406,6 +471,106 @@ final class CoordinatorChatSendStateTests: XCTestCase {
         XCTAssertFalse(model.isStopPending)
     }
 
+    @MainActor
+    func testStopWithLostResponseRestoresQueuedMessageOnReconnectWithoutSending() {
+        let (model, wire) = makeLiveModel(phase: .working)
+        XCTAssertTrue(model.send(text: "queued before stop"))
+        model.apply(.sent(clientMessageId: "client-1"), requestId: "send-1")
+        XCTAssertEqual(model.outgoing.map(\.status), [.queued])
+
+        model.draft = "typed after stop"
+        XCTAssertTrue(model.requestStop())
+        XCTAssertEqual(wire.cancels, ["cancel-1"])
+
+        // Socket drops after the engine withdrew the queued message but before
+        // the cancelled RPC response reaches the app.
+        model.connectionLost()
+        XCTAssertEqual(model.outgoing.map(\.status), [.queued])
+
+        model.appSessionRegistered()
+        let fetchRequest = "fetch-\(wire.fetches.count)"
+        model.apply(
+            .fetch(CoordinatorChatFetchOutcome(
+                generation: "gen-1",
+                items: [],
+                lastSeq: 5,
+                state: makeState(phase: .idle, cancelRequested: false),
+                inProgress: nil
+            )),
+            requestId: fetchRequest
+        )
+
+        XCTAssertTrue(model.outgoing.isEmpty)
+        XCTAssertEqual(model.draft, "queued before stop\n\ntyped after stop")
+        XCTAssertEqual(wire.sends.count, 1)
+        XCTAssertEqual(wire.cancels.count, 1)
+    }
+
+    @MainActor
+    func testStopWithLostResponseDoesNotRestoreQueuedMessageIfDeliveredDuringDisconnect() {
+        let (model, wire) = makeLiveModel(phase: .working)
+        XCTAssertTrue(model.send(text: "actually delivered"))
+        model.apply(.sent(clientMessageId: "client-1"), requestId: "send-1")
+        XCTAssertTrue(model.requestStop())
+        model.connectionLost()
+
+        model.appSessionRegistered()
+        let fetchRequest = "fetch-\(wire.fetches.count)"
+        model.apply(
+            .fetch(CoordinatorChatFetchOutcome(
+                generation: "gen-1",
+                items: [operatorItem(seq: 6, text: "actually delivered", clientMessageId: "client-1")],
+                lastSeq: 6,
+                state: makeState(phase: .idle),
+                inProgress: nil
+            )),
+            requestId: fetchRequest
+        )
+
+        XCTAssertTrue(model.outgoing.isEmpty)
+        XCTAssertEqual(model.draft, "")
+        XCTAssertEqual(wire.cancels.count, 1)
+    }
+
+    @MainActor
+    func testStopWithLostResponseRestoresQueuedMessageWhenTurnClosedAndNewTurnStarted() {
+        let (model, wire) = makeLiveModel(phase: .working)
+        XCTAssertTrue(model.send(text: "withdrawn queued draft"))
+        model.apply(.sent(clientMessageId: "client-1"), requestId: "send-1")
+        XCTAssertTrue(model.requestStop())
+        model.connectionLost()
+
+        model.appSessionRegistered()
+        let fetchRequest = "fetch-\(wire.fetches.count)"
+        let cancelledBoundary = CoordinatorChatItem(
+            id: "turn-8",
+            seq: 8,
+            updatedSeq: 8,
+            tsMs: 1_795_000_000_008,
+            kind: .turnBoundary(CoordinatorChatTurnBoundaryItem(
+                agentInitiated: false,
+                error: nil,
+                origin: .human,
+                stopReason: "cancelled"
+            ))
+        )
+        model.apply(
+            .fetch(CoordinatorChatFetchOutcome(
+                generation: "gen-1",
+                items: [cancelledBoundary],
+                lastSeq: 9,
+                state: makeState(phase: .working, cancelRequested: false),
+                inProgress: nil
+            )),
+            requestId: fetchRequest
+        )
+
+        XCTAssertTrue(model.outgoing.isEmpty)
+        XCTAssertEqual(model.draft, "withdrawn queued draft")
+        // Must not resend Cancel against the later turn.
+        XCTAssertEqual(wire.cancels.count, 1)
+    }
+
     // MARK: - Ledger
 
     func testLedgerKeepsAFailureWhenALateAcknowledgementArrives() {
@@ -444,17 +609,17 @@ final class CoordinatorChatSendStateTests: XCTestCase {
         vm.coordinatorChat.apply(CoordinatorChatTopicEvent(generation: "gen-1", update: .state(makeState(phase: .idle))))
         sent.removeAll()
 
-        vm.ideaDraftBody = "/review the P7 plan"
+        vm.ideaDraftBody = "/review the project plan"
         XCTAssertTrue(vm.sendIdeaDraftToCoordinator())
 
         XCTAssertTrue(terminalPastes.isEmpty)
         XCTAssertEqual(sent.count, 1)
         XCTAssertEqual(sent[0]["type"] as? String, "coordinator_chat")
         XCTAssertEqual(sent[0]["op"] as? String, "send")
-        XCTAssertEqual(sent[0]["text"] as? String, "/review the P7 plan")
+        XCTAssertEqual(sent[0]["text"] as? String, "/review the project plan")
         XCTAssertFalse((sent[0]["client_message_id"] as? String ?? "").isEmpty)
         XCTAssertEqual(vm.navigationMode, .work)
-        XCTAssertEqual(vm.coordinatorChat.outgoing.map(\.text), ["/review the P7 plan"])
+        XCTAssertEqual(vm.coordinatorChat.outgoing.map(\.text), ["/review the project plan"])
     }
 
     @MainActor
@@ -469,9 +634,9 @@ final class CoordinatorChatSendStateTests: XCTestCase {
             return true
         }
 
-        vm.ideaDraftBody = "/review the P7 plan"
+        vm.ideaDraftBody = "/review the project plan"
         XCTAssertTrue(vm.sendIdeaDraftToCoordinator())
-        XCTAssertEqual(terminalPastes, [" /review the P7 plan"])
+        XCTAssertEqual(terminalPastes, [" /review the project plan"])
         XCTAssertTrue(sent.allSatisfy { ($0["op"] as? String) != "send" })
     }
 
@@ -487,5 +652,17 @@ final class CoordinatorChatSendStateTests: XCTestCase {
         vm.ideaDraftBody = "an idea"
         XCTAssertFalse(vm.sendIdeaDraftToCoordinator())
         XCTAssertTrue(vm.coordinatorChat.outgoing.isEmpty)
+        XCTAssertEqual(vm.ideaSendFailureNote, "Couldn't send: Disconnected from the engine.")
+    }
+
+    @MainActor
+    func testIdeaSendFailureNoteUsesTerminalWordingWhenChatBackendIsNotActive() {
+        let vm = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        vm.ideaDraftBody = "an idea"
+        XCTAssertFalse(vm.sendIdeaDraftToCoordinator())
+        XCTAssertEqual(
+            vm.ideaSendFailureNote,
+            "Couldn't send: the coordinator pane isn't ready yet. Try again in a moment."
+        )
     }
 }
