@@ -339,7 +339,7 @@ impl WorkDb {
     /// and withdraw progression questions whose PR premises no longer hold;
     /// while the question stays open, they are not admitted to automatic
     /// remediation or merge.
-    pub fn list_chores_awaiting_operator_answer_with_active_ci_fix(&self) -> Result<Vec<PendingMergeCheck>> {
+    pub fn list_items_awaiting_answer_for_pr_observation(&self) -> Result<Vec<PendingMergeCheck>> {
         self.query_pending_merge_checks(
             "t.status = 'blocked'
                AND t.blocked_reason = 'awaiting_operator_answer'
@@ -815,7 +815,7 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        let listed = db.list_chores_awaiting_operator_answer_with_active_ci_fix().unwrap();
+        let listed = db.list_items_awaiting_answer_for_pr_observation().unwrap();
         assert!(
             listed.iter().any(|row| row.work_item_id == item),
             "the observation list must include the parent"

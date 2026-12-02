@@ -297,10 +297,7 @@ async fn reconcile_batch_unlocked(
     let held_active = &lists.held_active;
     let orphaned_chains = &lists.orphaned_chains;
 
-    let awaiting_answer = candidates_for_pr_urls(
-        work_db.list_chores_awaiting_operator_answer_with_active_ci_fix(),
-        &wanted,
-    );
+    let awaiting_answer = candidates_for_pr_urls(work_db.list_items_awaiting_answer_for_pr_observation(), &wanted);
 
     // Probe only the requested URLs that still have a live candidate row.
     // A URL that has dropped off every list costs nothing here and is
@@ -468,8 +465,7 @@ async fn reconcile_batch_unlocked(
         .await;
     }
     for candidate in &awaiting_answer {
-        observe_awaiting_answer_for_moot_ci_fix(work_db, publisher, host, candidate, &probe_results, "adaptive_batch")
-            .await;
+        observe_awaiting_answer_pr_state(work_db, publisher, host, candidate, &probe_results, "adaptive_batch").await;
     }
     // On sub-sweep adaptive / shared-CI wakes, only query merge-queue dequeue
     // timelines for `in_review` rows that actually have a merge request/queue
@@ -2008,7 +2004,7 @@ pub(crate) async fn dispatch_ci_axis(
 /// withdraw a progression question whose PR premises no longer hold. While the
 /// question stays open, its hold stays and the item is not admitted to
 /// [`sweep_one`].
-pub(crate) async fn observe_awaiting_answer_for_moot_ci_fix(
+pub(crate) async fn observe_awaiting_answer_pr_state(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
     host: Option<&dyn SweepHost>,
