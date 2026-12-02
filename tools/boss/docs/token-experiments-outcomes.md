@@ -20,19 +20,19 @@ Every figure below comes from `boss cost experiment <key>`. Its definitions are 
 
 ## Summary
 
-| Experiment                 | Status (2026-12-01)      | Decision                            | One-line outcome                                                                           |
-| -------------------------- | ------------------------ | ----------------------------------- | ------------------------------------------------------------------------------------------ |
-| `worker_autocompact`       | `all`                    | Adopted: on for all, 2026-12-01     | About −40% tokens per merged family at the decision (−30% now), quality neutral to better. |
-| `batched_search`           | `off`                    | Failed, 2026-12-01; flag turned off | Tokens per merged family +11% (+3.0M), with no quality gain.                               |
-| `delta_rereview`           | `off`                    | Failed, 2026-12-01; flag turned off | Tokens per merged family +41% (+9.2M), and post-merge follow-ups per merged PR doubled.    |
-| `supervisor_standard_tier` | `split`                  | None yet                            | Split turned on 2026-12-01; 12 and 13 families, too few for a delta.                       |
-| `claude_lean_environment`  | `split`                  | None yet                            | Split turned on 2026-12-01; no outcome yet.                                                |
-| `ci_fix_standard_tier`     | `split`                  | None yet                            | Split turned on 2026-12-01; no outcome yet.                                                |
-| `investigation_routing`    | `off`                    | None                                | Never enabled; no family has recorded an arm.                                              |
-| `post_merge_review_slim`   | `off`                    | None                                | Never enabled; its guardrail report has not landed.                                        |
-| `revision_gate_bar`        | Not in the running build | None                                | Merged on `main` 2026-12-01; not yet registered in the installed engine.                   |
-| `min_review_changed_lines` | Not in the running build | None                                | Merged on `main` 2026-12-01; not yet registered in the installed engine.                   |
-| Others                     | Open PR or proposed      | None                                | See [Not yet registered](#not-yet-registered).                                             |
+| Experiment                 | Status (2026-12-01)      | Decision                            | One-line outcome                                                                                                    |
+| -------------------------- | ------------------------ | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `worker_autocompact`       | `all`                    | Adopted: on for all, 2026-12-01     | About −40% tokens per merged family at the decision (−30% now), quality neutral to better.                          |
+| `batched_search`           | `off`                    | Failed, 2026-12-01; flag turned off | Tokens per merged family +11% (+3.0M); the rule barely changed behaviour and the excess was Codex polling outliers. |
+| `delta_rereview`           | `off`                    | Failed, 2026-12-01; flag turned off | Tokens per merged family +41% (+9.2M), and post-merge follow-ups per merged PR doubled.                             |
+| `supervisor_standard_tier` | `split`                  | None yet                            | Split turned on 2026-12-01; 12 and 13 families, too few for a delta.                                                |
+| `claude_lean_environment`  | `split`                  | None yet                            | Split turned on 2026-12-01; no outcome yet.                                                                         |
+| `ci_fix_standard_tier`     | `split`                  | None yet                            | Split turned on 2026-12-01; no outcome yet.                                                                         |
+| `investigation_routing`    | `off`                    | None                                | Never enabled; no family has recorded an arm.                                                                       |
+| `post_merge_review_slim`   | `off`                    | None                                | Never enabled; its guardrail report has not landed.                                                                 |
+| `revision_gate_bar`        | Not in the running build | None                                | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                            |
+| `min_review_changed_lines` | Not in the running build | None                                | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                            |
+| Others                     | Open PR or proposed      | None                                | See [Not yet registered](#not-yet-registered).                                                                      |
 
 ## Registered experiments
 
@@ -79,7 +79,23 @@ Every figure below comes from `boss cost experiment <key>`. Its definitions are 
 
 #### Why it likely failed
 
-Analysis in progress.
+**Short answer:** noise around a treatment that barely changed behaviour. The +11% does not show that batching harms anything; it shows that prompting did not produce batching.
+
+**What it changed.** Treated Standard workers (implementation and every kind of revision, never reviewers) got one rule under the brief's opening line (`tools/boss/engine/execution-runner/src/runner/prompt/tool_use.rs:30`, applied at `prompt.rs:217-221`): "Batch independent tool calls. When you need several independent searches, listings or file reads, issue them together as parallel tool calls in a single turn rather than one per turn…". The hypothesis was that fewer model rounds mean fewer full-context re-reads, and so fewer tokens.
+
+**What happened** (about 20:26 CT, 2026-12-01). Per family, treatment cost more: 30.2M against 27.2M tokens per merged family (39 families / 27 merged against 42 / 30). Per run, treatment was cheaper: 4.40M against 4.71M tokens, and 25.3 against 28.4 rounds. The excess comes from treatment families having more runs: 91 against 71 review-finding revisions and 220 against 180 pre-merge reviews. Review-finding revisions cost 1,084M against 487M tokens, of which Codex accounts for 830M against 311M. Three Codex revision runs alone account for 527M (mono#3986 at 208M tokens and 748 rounds, mono#3994 at 191M, mono#4045 at 128M), and most of their tool calls were `write_stdin` polls of long-running commands (547 of 747, 322 of 408, 168 of 271).
+
+**Likely reasons, ranked:**
+
+1. **The excess is polling outliers in Codex revisions, unrelated to the rule** (confirmed). Those runs did few reads or searches. The investigation's C9 finding, that workers are told to keep polling long commands, explains them better than anything the rule touches.
+2. **Codex never batched in either arm** (confirmed). Tool calls per round were exactly 1.00 for every Codex stage. Codex bundles shell commands into one script instead, so the rule had no effect there.
+3. **Claude barely changed** (confirmed from the aggregates and 11 transcripts). Tool calls per API message for implementation runs were 1.11 in treatment against 1.18 in control. Control already made 33–41% of its calls in parallel, and 6 of 8 non-empty treatment runs fell in the same 32–52% range. The rule was present in every treatment transcript.
+4. **Bigger batched results bloating context:** a hypothesis the data contradicts. Treatment Claude runs read less (244 KB against 736 KB per run), and tokens per round were flat (201K against 198K).
+5. **More review findings, hence more revisions** (Claude-first treatment 6.50 against 3.83 findings per PR): no plausible link to the rule; most likely noise.
+
+**Confounders and confidence.** Only 27 and 30 merged families. 24 mixed families (about 23% of those enrolled) were excluded. Per-driver signs contradict each other: Claude-first treatment cost more (35.2M against 25.7M), Codex-first treatment cost less (27.5M against 47.7M). Control had more agy-first families (7 against 4). The experiment overlapped `worker_autocompact`, `delta_rereview` (which changes review cost directly) and `supervisor_standard_tier`. Token data is incomplete: 48 of 87 control implementation runs were measured, and Grok and agy record no tool breakdown.
+
+**What a better variant would test.** Claude only. Check that the rule is followed by measuring tool calls per API message. Measure trimmed tokens per implementation run, not per family. Exclude, or first fix, polling-dominated runs (C9). Run it alone, without review experiments alongside. If tool calls per message do not move, the better levers are ranged reads (R7 step 1) or a cheap-model exploration subagent (R7 step 3).
 
 ### `delta_rereview`
 
