@@ -27,7 +27,12 @@ async fn agy_tool_origin_tracks_claimed_parent() {
     }
 }
 
-#[tokio::test]
+// The engine bounds a hook read with a real-time deadline, and how long a
+// sender needs to push two megabytes through the socket depends on host load.
+// Neither is what this test is about, so the clock is paused: it cannot
+// advance while the blocking sender is still running, and the engine has to
+// drain to the sender's half-close before it answers.
+#[tokio::test(start_paused = true)]
 async fn oversized_sender_finishes_writing_and_receives_permanent_rejection() {
     let (_dir, db, _) = db_with_started_execution(None);
     let registry = DriverRegistry::default();

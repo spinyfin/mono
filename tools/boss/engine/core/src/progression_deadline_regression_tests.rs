@@ -145,8 +145,17 @@ async fn repeated_teardown_failures_raise_attention_and_success_clears_retries()
             sweep.viewers = Arc::new(UnconfirmedViewer);
         }
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        // The first pass fails the run at its deadline, and the row's
+        // `finished_at` comes from the real clock, which can already read a
+        // second later than `now`. Later passes are timed from that stamp so
+        // each one is past the terminal grace and retries teardown, whichever
+        // side of a second boundary the stamp landed on.
+        let mut retry_base = now;
         for pass in 0..3 {
-            assert_eq!(sweep.run_one_pass(now + pass * 60).await, 0);
+            assert_eq!(sweep.run_one_pass(retry_base + pass * 60).await, 0);
+            if pass == 0 {
+                retry_base = db.get_execution(&execution).unwrap().finished_epoch().unwrap();
+            }
             let items = db.list_attention_items(&execution).unwrap();
             assert_eq!(
                 items
@@ -159,7 +168,7 @@ async fn repeated_teardown_failures_raise_attention_and_success_clears_retries()
         assert_eq!(sweep.teardown_retries.lock().unwrap().failure_count(&execution), 3);
         sweep.pane_releaser = Arc::new(RecordingReaper::new(coordinator.clone(), db.clone()));
         sweep.viewers = Arc::new(NoViewers);
-        assert_eq!(sweep.run_one_pass(now + 180).await, 1);
+        assert_eq!(sweep.run_one_pass(retry_base + 180).await, 1);
         assert!(coordinator.progression_worker_pool().claims().await.is_empty());
         assert_eq!(sweep.teardown_retries.lock().unwrap().failure_count(&execution), 0);
     }

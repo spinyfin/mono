@@ -164,6 +164,26 @@ mod tests {
         );
     }
 
+    /// Run the fake `nohup` once before the wrapper does. The wrapper gives its
+    /// detached supervisor a fixed thirty seconds to publish the worker PID, and
+    /// the first thing the supervisor does is exec `nohup`. On a loaded macOS
+    /// host the first exec of a freshly written script can stall for longer than
+    /// that (the system scans it), so the wrapper gives up before the supervisor
+    /// has run a single command. Paying for that first exec here leaves the
+    /// wrapper's bound measuring its own launch. Only macOS scans, so other
+    /// hosts skip the extra exec.
+    fn warm_fake_nohup(bin_dir: &std::path::Path) {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let status = Command::new("/bin/sh")
+            .args(["-c", "exec \"$0\" /bin/sh -c :"])
+            .arg(bin_dir.join("nohup"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "warming the fake nohup: {status:?}");
+    }
+
     #[test]
     fn wrapper_handshake_reports_the_direct_driver_pid() {
         let temp = tempfile::tempdir().unwrap();
@@ -193,6 +213,8 @@ mod tests {
             std::fs::write(&path, body).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+
+        warm_fake_nohup(&bin_dir);
 
         let path = format!(
             "{}:{}:/usr/bin:/bin",
@@ -267,6 +289,8 @@ mod tests {
             std::fs::write(&path, body).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+
+        warm_fake_nohup(&bin_dir);
 
         // Preserve the captured stdout pipe on fd 3 before the production
         // wrapper redirects the detached supervisor's stdout/stderr to its log.
