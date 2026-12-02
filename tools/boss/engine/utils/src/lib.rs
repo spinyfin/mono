@@ -17,6 +17,7 @@ pub mod json_extract;
 pub mod local_time;
 pub mod process_args;
 pub mod quoted_field;
+pub mod reset_time;
 pub mod string_clip;
 pub mod thread_cpu;
 pub mod token;

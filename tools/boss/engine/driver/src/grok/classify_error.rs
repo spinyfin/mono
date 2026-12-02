@@ -18,8 +18,15 @@
 //!
 //! `StopFailure` itself is not a channel this classifier reads from — it is
 //! documented but never observed firing in practice, so it must not be
-//! relied on (see the turn-end-recovery module for the same caution applied
-//! to `events.jsonl`). The categories above are still the right vocabulary
+//! relied on. Consequently Grok has no fatal-path error source:
+//! `extract_error_from_transcript` returns `None` (the ACP stream carries no
+//! error record), `last_error_lines` keeps its `None` default (no private
+//! error log), and `StopFailure` is deliberately left out of the wired hook
+//! events rather than adding an ingestion surface on an unverified premise.
+//! Only the alive path (error text captured by transient recovery) is
+//! classified. Revisit once a real `StopFailure` payload is captured from a
+//! live session. See the turn-end-recovery module for the same caution applied
+//! to `events.jsonl`. The categories above are still the right vocabulary
 //! for classifying whatever raw error text Grok's own error rendering
 //! surfaces elsewhere (the transcript, a rendered error line), because they
 //! are xAI's own documented taxonomy for exactly this failure population —
@@ -74,26 +81,21 @@ const PERMANENT_MARKERS: &[&str] = &[
 ];
 
 /// Substrings marking a **transient**, retryable failure: xAI's
-/// `rate_limit` / `server_error` `StopFailure` classes (503/529 fold into
-/// `rate_limit` per Grok's own docs), plus generic transport-level errors.
+/// `server_error` `StopFailure` class and 5xx/529 capacity errors, plus
+/// generic transport-level errors. `rate_limit` / 429 wording never reaches
+/// this list: `extract_grok_provider_limit` claims it first.
 const TRANSIENT_MARKERS: &[&str] = &[
-    "rate_limit",
-    "rate limit",
-    "too many requests",
     "server_error",
-    " 429 ",
     " 500 ",
     " 502 ",
     " 503 ",
     " 504 ",
     " 529 ",
-    "http 429",
     "http 500",
     "http 502",
     "http 503",
     "http 504",
     "http 529",
-    "error code: 429",
     "error code: 500",
     "error code: 502",
     "error code: 503",
@@ -131,11 +133,47 @@ const TRANSIENT_MARKERS: &[&str] = &[
     "deadline exceeded",
 ];
 
+/// Extract a provider quota or rate-limit signal from Grok error text.
+///
+/// Grok 1.0.70's bundled hooks guide documents `StopFailure` class
+/// `rate_limit` with `errorDetails`. Account-window wording
+/// (`usage_limit_reached`, `usage_pool_exhausted`, "You hit your weekly
+/// limit.") is quota exhaustion; a bare `rate_limit` / 429 stays a
+/// short-window rate limit.
+pub fn extract_grok_provider_limit(text: &str, now_epoch_s: i64) -> Option<crate::ProviderLimitSignal> {
+    use crate::provider_limit::{ProviderLimitKind, contains_any, has_status_token, signal_from_text};
+    let lower = text.to_ascii_lowercase();
+    if contains_any(
+        &lower,
+        &[
+            "usage_limit_reached",
+            "usage_pool_exhausted",
+            "you hit your weekly limit",
+            "you've hit your weekly limit",
+            "you have hit your weekly limit",
+            "weekly limit",
+        ],
+    ) {
+        return Some(signal_from_text(ProviderLimitKind::QuotaExhausted, text, now_epoch_s));
+    }
+    if contains_any(&lower, &["rate_limit", "rate limit", "too many requests"])
+        || has_status_token(&lower, "429")
+        || lower.contains("http 429")
+    {
+        return Some(signal_from_text(ProviderLimitKind::RateLimit, text, now_epoch_s));
+    }
+    None
+}
+
 /// Classify a raw Grok/xAI error string. See the module docs for the rule
 /// set. Case-insensitive, substring-based; the haystack is space-padded so
 /// a bare status code like `"500"` at the very start or end still matches
 /// `" 500 "`.
 pub fn classify_grok_error(text: &str) -> WorkerErrorClass {
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    if let Some(signal) = extract_grok_provider_limit(text, now) {
+        return signal.worker_error_class(now);
+    }
     let haystack = format!(" {} ", text.to_lowercase());
     // Permanent wins on overlap: never auto-retry an unambiguous
     // non-retryable failure just because the message also mentions
@@ -237,5 +275,26 @@ mod tests {
             classify_grok_error("billing question from support"),
             WorkerErrorClass::Indeterminate
         );
+    }
+
+    /// Template from grok 1.0.70's bundled hooks guide (`StopFailure`
+    /// class `rate_limit` + `errorDetails`). Not a live capture.
+    const GROK_WEEKLY_LIMIT: &str = "error=rate_limit errorDetails=You hit your weekly limit.";
+
+    #[test]
+    fn weekly_limit_is_quota_exhausted_with_no_reset() {
+        let signal = extract_grok_provider_limit(GROK_WEEKLY_LIMIT, 0).expect("weekly-limit template");
+        assert_eq!(signal.kind, crate::ProviderLimitKind::QuotaExhausted);
+        assert_eq!(signal.reset_epoch_s, None);
+        assert_eq!(classify_grok_error(GROK_WEEKLY_LIMIT), WorkerErrorClass::QuotaExhausted);
+    }
+
+    #[test]
+    fn short_retry_after_rate_limit_stays_transient() {
+        let text = "rate_limit: too many requests. Retry-After: 8s";
+        let signal = extract_grok_provider_limit(text, 0).expect("rate-limit signal");
+        assert_eq!(signal.kind, crate::ProviderLimitKind::RateLimit);
+        assert_eq!(signal.retry_after_secs, Some(8));
+        assert_eq!(classify_grok_error(text), WorkerErrorClass::Transient);
     }
 }

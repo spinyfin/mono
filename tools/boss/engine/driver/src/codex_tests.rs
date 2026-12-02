@@ -1846,3 +1846,51 @@ fn progression_guard_admits_only_inspection_and_declaration() {
         assert_eq!(run_progression_guard(payload), "block", "{tool}");
     }
 }
+
+/// Shape `rollout_task_complete_error_message` renders for codex-cli 0.169.0.
+/// Sources: the 0.169.0 binary's `CodexErrorInfo` string table
+/// (`usage_limit_exceeded`, `session_budget_exceeded`, `rate_limit_exceeded`)
+/// and its message template "You\u{2019}ve hit your usage limit." (U+2019).
+const CODEX_USAGE_LIMIT: &str = "codex_error_info=usage_limit_exceeded resets_at=1760968500: You\u{2019}ve hit your usage limit. Try again at Oct 20th, 2026 3:15 PM.";
+
+#[test]
+fn usage_limit_reached_is_quota_exhausted_with_resets_at() {
+    let driver = CodexDriver::default();
+    let signal = driver
+        .extract_provider_limit(CODEX_USAGE_LIMIT, 0)
+        .expect("usage-limit template is a quota signal");
+    assert_eq!(signal.kind, crate::ProviderLimitKind::QuotaExhausted);
+    assert_eq!(signal.reset_epoch_s, Some(1_760_968_500));
+    assert_eq!(
+        driver.classify_error(CODEX_USAGE_LIMIT),
+        WorkerErrorClass::QuotaExhausted
+    );
+}
+
+#[test]
+fn session_budget_exceeded_is_quota_exhausted() {
+    let driver = CodexDriver::default();
+    let signal = driver
+        .extract_provider_limit("codex_error_info=session_budget_exceeded: budget used", 0)
+        .expect("quota signal");
+    assert_eq!(signal.kind, crate::ProviderLimitKind::QuotaExhausted);
+}
+
+#[test]
+fn short_retry_after_rate_limit_stays_transient() {
+    let driver = CodexDriver::default();
+    let text = "codex_error_info=rate_limit_exceeded: Too many requests. Retry-After: 8s";
+    let signal = driver.extract_provider_limit(text, 0).expect("rate-limit signal");
+    assert_eq!(signal.kind, crate::ProviderLimitKind::RateLimit);
+    assert_eq!(signal.retry_after_secs, Some(8));
+    assert_eq!(driver.classify_error(text), WorkerErrorClass::Transient);
+}
+
+#[test]
+fn non_quota_http_400_stays_indeterminate() {
+    let text = "codex_error_info=other: {\"type\":\"error\",\"status\":400,\"code\":\"bad_request\"}";
+    assert_eq!(
+        CodexDriver::default().classify_error(text),
+        WorkerErrorClass::Indeterminate
+    );
+}

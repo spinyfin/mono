@@ -770,11 +770,16 @@ async fn process_state(
                 "Resolve this attention item once the underlying problem is fixed to \
                      allow the work item to be re-dispatched."
             };
+            let quota_reset_line = if worker_class == Some(WorkerErrorClass::QuotaExhausted) {
+                quota_reset_line(inspection.driver.as_deref(), &error_text, now_epoch_secs)
+            } else {
+                String::new()
+            };
             let body = format!(
                 "The engine stopped auto-resuming this work item.\n\n\
                      **Reason:** {reason}\n\n\
                      **Error class:** {class_label}\n\n\
-                     **Last worker error:** {clipped}\n\n\
+                     **Last worker error:** {clipped}{quota_reset_line}\n\n\
                      **Transient resume attempts already made:** {prior_attempts} / {max}\n\n\
                      {resolve_guidance}",
                 reason = reason.as_str(),
@@ -1148,6 +1153,21 @@ pub(crate) async fn read_transcript_tail(path: &str, max_bytes: u64) -> Vec<Valu
 fn clip(s: &str, max_bytes: usize) -> String {
     let one_line = s.trim().replace('\n', " ");
     boss_engine_utils::string_clip::clip_to_bytes(&one_line, max_bytes)
+}
+
+/// Attention-body line naming when the provider says the quota resets, or an
+/// empty string when the driver finds no parseable reset in `error_text`.
+fn quota_reset_line(driver: Option<&dyn AgentDriver>, error_text: &str, now_epoch_s: i64) -> String {
+    driver
+        .and_then(|driver| driver.extract_provider_limit(error_text, now_epoch_s))
+        .and_then(|signal| signal.reset_epoch_s)
+        .map(|epoch| {
+            format!(
+                "\n\n**Quota resets at:** {}",
+                boss_engine_utils::iso8601::format_epoch_iso8601(epoch)
+            )
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

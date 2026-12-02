@@ -2550,6 +2550,28 @@ pub trait AgentDriver: Send + Sync {
     /// through another driver's classifier.
     fn classify_error(&self, raw_output: &str) -> WorkerErrorClass;
 
+    /// Recognise a provider quota or rate-limit failure in raw driver error
+    /// text (a transcript error row, a log tail, a fatal stop message).
+    ///
+    /// `now_epoch_s` is supplied by the caller so the implementation is pure:
+    /// relative phrasing ("resets in 3h") is resolved against it, and an
+    /// unparseable reset is left absent rather than invented. The returned
+    /// message is bounded in size and has credentials and account identifiers
+    /// redacted. Returns `None` for any other kind of failure.
+    fn extract_provider_limit(&self, _text: &str, _now_epoch_s: i64) -> Option<ProviderLimitSignal> {
+        None
+    }
+
+    /// The tail of this driver's own private error log for the run
+    /// `run_id` (the execution id). Consulted for every fatal run alongside
+    /// any transcript error rows, so its output may overlap with them;
+    /// callers dedupe. Bounded to a few KiB of the newest lines, with
+    /// credentials and account identifiers redacted in place. `None` when the
+    /// driver keeps no such log or it holds nothing relevant.
+    fn last_error_lines(&self, _run_id: &str) -> Option<String> {
+        None
+    }
+
     /// How the engine should deliver a probe (inject text) into a live
     /// worker of this driver. Defaults to [`ProbeDelivery::Unsupported`].
     fn probe(&self) -> ProbeDelivery {
@@ -2782,6 +2804,7 @@ pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod grok;
+pub mod provider_limit;
 pub mod registry;
 
 // Also available in-module for trait signatures (pub use is an import + re-export).
@@ -2792,6 +2815,7 @@ pub use claude::ClaudeDriver;
 pub use codex::CodexDriver;
 pub use grok::GrokDriver;
 pub use investigation_routing::InvestigationRouting;
+pub use provider_limit::{ProviderLimitKind, ProviderLimitSignal, format_quota_terminal_detail, redact_diagnostic};
 pub use registry::{DriverRegistry, UnknownDriverSlug};
 
 pub mod test_support;

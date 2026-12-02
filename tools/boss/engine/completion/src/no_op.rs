@@ -429,6 +429,58 @@ impl WorkerCompletionHandler {
         .await
     }
 
+    /// Finalize a fatal Stop whose driver reported a provider quota /
+    /// exhausted-limit signal. The run error and attention name the driver,
+    /// the provider's own message, and the reset time — not "unrecoverable
+    /// error". Other fatal errors keep
+    /// [`Self::finalize_driver_terminal_error`].
+    pub(super) async fn finalize_driver_quota_exhausted(
+        &self,
+        execution: &crate::work::WorkExecution,
+        recovered: &crate::stop::RecoveredFatalDriverDetail,
+    ) -> StopOutcome {
+        let driver_name = recovered.driver_name.as_deref().unwrap_or("worker");
+        let reset_line = recovered
+            .signal
+            .as_ref()
+            .and_then(|signal| signal.reset_epoch_s)
+            .map(|epoch| {
+                format!(
+                    "\n\n**Quota resets at:** {}",
+                    boss_engine_utils::iso8601::format_epoch_iso8601(epoch)
+                )
+            })
+            .unwrap_or_default();
+        let body = format!(
+            "The worker's {driver_name} driver reported that the provider quota is exhausted, \
+             so the engine failed this execution instead of retrying on the same entitlement.\n\n\
+             **Provider message:**\n\n{message}\n{reset_line}\n\
+             The execution's cube lease and worker slot have been released.",
+            message = recovered
+                .signal
+                .as_ref()
+                .map(|signal| signal.provider_message.as_str())
+                .unwrap_or(recovered.raw.as_str()),
+        );
+        let title = format!("{driver_name} model quota is exhausted; resolve after the quota resets");
+        self.finalize_pane_parked_failure(
+            execution,
+            &recovered.detail,
+            PaneParkedFailure::builder()
+                .teardown_reason("driver_quota_exhausted")
+                .attention_kind(DRIVER_TERMINAL_ERROR_ATTENTION_KIND)
+                .attention_title(title.as_str())
+                .attention_body(body)
+                .publish_event("worker_driver_quota_exhausted")
+                .log_label("driver quota exhausted")
+                .outcome(StopOutcome::DriverTerminalError {
+                    detail: recovered.detail.clone(),
+                })
+                .build(),
+        )
+        .await
+    }
+
     /// Finalize a completed remote worker whose structured-output artifact
     /// the engine could not pull off its host — [`boss_execution_contracts::CollectOutcome::Failed`]:
     /// positive proof (an invalid descriptor, or a copy that ran and failed)

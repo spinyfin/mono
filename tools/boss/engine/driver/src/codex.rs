@@ -38,6 +38,11 @@ use crate::guard_python;
 pub mod guard_trace;
 mod pane_monitor;
 mod progress;
+
+/// Prefix of the assistant turn the Codex progress normaliser emits for a
+/// rollout's fatal error. Shared with fatal-boundary recovery so the two
+/// cannot drift apart.
+pub const FATAL_ERROR_PREFIX: &str = "Codex reported a fatal error:";
 mod review_guide_guard;
 pub use review_guide_guard::{review_guide_allow_rules, review_guide_deny_rules};
 mod reviewer_publish_guard;
@@ -1846,6 +1851,51 @@ impl CodexDriver {
     }
 }
 
+fn extract_codex_provider_limit(text: &str, now_epoch_s: i64) -> Option<crate::ProviderLimitSignal> {
+    use crate::provider_limit::{ProviderLimitKind, contains_any, has_status_token, signal_from_text};
+    // codex-cli 0.169.0 serialises CodexErrorInfo as snake_case
+    // (`usage_limit_exceeded`, `session_budget_exceeded`,
+    // `rate_limit_exceeded`, ...) and words the message with a typographic
+    // apostrophe ("You\u{2019}ve hit your usage limit."). Fold curly quotes to
+    // ASCII so one marker matches both spellings.
+    let lower = text.replace(['\u{2018}', '\u{2019}'], "'").to_ascii_lowercase();
+    // Rate-limit types (`rate_limit_exceeded`) stay RateLimit.
+    if contains_any(
+        &lower,
+        &[
+            "usage_limit_exceeded",
+            "session_budget_exceeded",
+            "usage_limit_reached",
+            "usagelimitexceeded",
+            "usage limit exceeded",
+            "you've hit your usage limit",
+            "you have hit your usage limit",
+            "hit your usage limit",
+            "credits_depleted",
+            "credits depleted",
+            "workspace_owner_usage_limit_reached",
+        ],
+    ) || (lower.contains("usage_limit") && lower.contains("reached"))
+    {
+        return Some(signal_from_text(ProviderLimitKind::QuotaExhausted, text, now_epoch_s));
+    }
+    if contains_any(
+        &lower,
+        &[
+            "rate_limit_exceeded",
+            "rate_limit_reached",
+            "rate_limit",
+            "rate limit",
+            "too many requests",
+        ],
+    ) || has_status_token(&lower, "429")
+        || lower.contains("http 429")
+    {
+        return Some(signal_from_text(ProviderLimitKind::RateLimit, text, now_epoch_s));
+    }
+    None
+}
+
 #[async_trait]
 impl AgentDriver for CodexDriver {
     fn model_api_base_url(&self, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
@@ -2407,14 +2457,19 @@ impl AgentDriver for CodexDriver {
         None
     }
 
-    fn classify_error(&self, _raw_output: &str) -> WorkerErrorClass {
-        // Must not route through `classify_claude_error`. Real Codex
-        // classification (rate limits, quota, auth) is ControlVerbs follow-on.
-        // Indeterminate is the documented "recognised as an error but not
-        // confidently bucketed; use bounded recovery" class — RecoveryPolicy
-        // retries it, then escalates. Explicit, not a silent uncapped
-        // Transient that would auto-resume a permanent failure.
+    fn classify_error(&self, raw_output: &str) -> WorkerErrorClass {
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        if let Some(signal) = self.extract_provider_limit(raw_output, now) {
+            return signal.worker_error_class(now);
+        }
+        // Must not route through `classify_claude_error`. Provider quota and
+        // rate-limit signals are classified above; every other Codex error
+        // stays Indeterminate — RecoveryPolicy retries it, then escalates.
         WorkerErrorClass::Indeterminate
+    }
+
+    fn extract_provider_limit(&self, text: &str, now_epoch_s: i64) -> Option<crate::ProviderLimitSignal> {
+        extract_codex_provider_limit(text, now_epoch_s)
     }
 
     /// Probes are typed into the tmux pane via `send-keys`, at a turn

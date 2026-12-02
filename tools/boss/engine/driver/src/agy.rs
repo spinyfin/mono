@@ -674,6 +674,15 @@ impl AgentDriver for AgyDriver {
         classify_error::classify_agy_error(raw_output)
     }
 
+    fn extract_provider_limit(&self, text: &str, now_epoch_s: i64) -> Option<super::ProviderLimitSignal> {
+        classify_error::extract_agy_provider_limit(text, now_epoch_s)
+    }
+
+    fn last_error_lines(&self, run_id: &str) -> Option<String> {
+        let path = log_file_for_run(run_id).ok()?;
+        crate::provider_limit::last_error_lines_from_file(&path)
+    }
+
     // All typed delivery uses the engine's blocking-dialog guard and Enter
     // submit key; a probe must never answer an approval or trust dialog.
     fn probe(&self) -> super::ProbeDelivery {

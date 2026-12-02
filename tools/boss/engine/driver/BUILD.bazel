@@ -48,6 +48,7 @@ rust_library(
         "//tools/boss/command-runner",
         "//tools/boss/engine/codex-hook-trust",
         "//tools/boss/engine/codex-rollout",
+        "//tools/boss/engine/live-status-redact",
         "//tools/boss/engine/ssh-transport",
         "//tools/boss/engine/structured-output",
         "//tools/boss/engine/transcript-tail",

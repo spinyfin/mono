@@ -45,3 +45,19 @@ fn agy_eligibility_service_failure_uses_bounded_transient_recovery() {
         },
     );
 }
+
+#[test]
+fn quota_escalation_body_names_the_reset_time_from_the_incident_text() {
+    let driver = crate::driver::agy::AgyDriver::default();
+    let text = "agent executor error: generating and executing: RESOURCE_EXHAUSTED (code 429): \
+                Individual quota reached. Please upgrade your subscription to increase your limits. \
+                Resets in 52h32m50s.";
+    let now = 1_764_000_000;
+    let line = quota_reset_line(Some(&driver), text, now);
+    let expected = boss_engine_utils::iso8601::format_epoch_iso8601(now + 189_170);
+    assert!(
+        line.contains("**Quota resets at:**") && line.contains(&expected),
+        "{line}"
+    );
+    assert_eq!(quota_reset_line(Some(&driver), "quota reached", now), "");
+}

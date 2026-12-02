@@ -15,6 +15,7 @@ boss-engine-codex-hook-trust = { path = "../codex-hook-trust" }
 boss-engine-codex-rollout = { path = "../codex-rollout" }
 boss-log-files = { path = "../../log-files" }
 boss-engine-structured-output = { path = "../structured-output" }
+boss-engine-live-status-redact = { path = "../live-status-redact" }
 boss-engine-transient-error = { path = "../transient-error" }
 boss-engine-utils = { path = "../utils" }
 boss-engine-worker-bin = { path = "../worker-bin" }

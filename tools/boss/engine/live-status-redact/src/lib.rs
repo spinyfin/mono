@@ -317,7 +317,15 @@ fn secret_patterns() -> &'static [Regex] {
             r"(?i)Bearer\s+[A-Za-z0-9._\-]{16,}",
             // Generic key/value pairs that say "password=foo" or
             // "token: bar" — match the value, not the label.
-            r"(?i)\b(password|passwd|pwd|api[_\-]?key|secret|token)\s*[:=]\s*[^\s,;]{6,}",
+            r#"(?i)\b(password|passwd|pwd|api[_\-]?key|secret|token)["']?\s*[:=]\s*["']?[^\s,;"']{6,}"#,
+            // Compound credential names (`refresh_token=...`,
+            // `id_token: ...`, `session_cookie=...`) that the label list
+            // above misses because `_` is a word character.
+            r#"(?i)\b[a-z0-9_\-]*(password|passwd|secret|token|api[_\-]?key|cookie)["']?\s*[:=]\s*["']?[^\s,;"']{4,}"#,
+            // Whole authorization header values (any scheme).
+            r#"(?i)\bauthorization["']?\s*[:=]\s*[^\r\n]+"#,
+            // E-mail addresses and similar account identifiers.
+            r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}",
             // AWS-shaped key/value pairs without the prefixes above.
             r"(?i)aws_[a-z_]*key[a-z_]*\s*[:=]\s*\S+",
             // Slack bot/user tokens.
@@ -351,6 +359,21 @@ mod tests {
         let out = redact_text(input);
         assert!(out.contains(REDACTED), "out = {out}");
         assert!(!out.contains("sk-ant-api03"), "out = {out}");
+    }
+
+    #[test]
+    fn redacts_compound_token_names_and_emails() {
+        let out = redact_text("refresh_token=abcdef123 id_token: zzzzzzzz user bob@example.com failed");
+        assert!(!out.contains("abcdef123"), "out = {out}");
+        assert!(!out.contains("zzzzzzzz"), "out = {out}");
+        assert!(!out.contains("bob@example.com"), "out = {out}");
+        assert!(out.contains("failed"), "out = {out}");
+    }
+
+    #[test]
+    fn keeps_task_prefixed_words() {
+        let out = redact_text("task-runner and disk-full risk-high ask-again");
+        assert_eq!(out, "task-runner and disk-full risk-high ask-again");
     }
 
     #[test]
@@ -400,6 +423,26 @@ mod tests {
         let out = redact_text("reading /Users/alice/.ssh/id_rsa");
         assert!(out.contains(REDACTED));
         assert!(!out.contains("id_rsa"));
+    }
+
+    #[test]
+    fn token_counters_survive_but_compound_credentials_are_redacted() {
+        for kept in ["max_tokens: 8192", "input_tokens=12345", "cache_read_tokens: 20000"] {
+            assert_eq!(redact_text(kept), kept);
+        }
+        assert!(!redact_text("refresh_token=abcdef123").contains("abcdef123"));
+        assert!(!redact_text("session_cookie=abcdef123").contains("abcdef123"));
+    }
+
+    #[test]
+    fn quoted_json_credential_keys_are_redacted() {
+        let out = redact_text(r#"invalid_grant {"refresh_token":"abcdef12345","api_key":"qwertyuiop"}"#);
+        assert!(!out.contains("abcdef12345"), "{out}");
+        assert!(!out.contains("qwertyuiop"), "{out}");
+        let out = redact_text(r#"{"authorization": "Basic dXNlcjpwYXNz"}"#);
+        assert!(!out.contains("dXNlcjpwYXNz"), "{out}");
+        let kept = r#"{"max_tokens": 8192, "input_tokens": 12345}"#;
+        assert_eq!(redact_text(kept), kept);
     }
 
     #[test]

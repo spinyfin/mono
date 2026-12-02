@@ -902,7 +902,7 @@ impl CodexTranscriptSession {
                 // lifecycle filler, so transcript readers recover the provider's
                 // diagnostic instead of finding no assistant text at all.
                 if let Some(message) = rollout_task_complete_error_message(payload) {
-                    return Some(assistant_text(&format!("Codex reported a fatal error: {message}")));
+                    return Some(assistant_text(&format!("{} {message}", super::FATAL_ERROR_PREFIX)));
                 }
                 // A partial rollout can terminate before the canonical
                 // response_item flushes. Keep last_agent_message only in that
@@ -952,11 +952,31 @@ fn rollout_task_complete_error_message(payload: &Map<String, Value>) -> Option<S
     }
     let message = error.get("message").and_then(Value::as_str);
     let info = error.get("codex_error_info").and_then(Value::as_str);
-    Some(match (info, message) {
-        (Some(info), Some(message)) => format!("codex_error_info={info}: {message}"),
-        (None, Some(message)) => message.to_owned(),
-        (Some(info), None) => format!("codex_error_info={info}"),
-        (None, None) => error.to_string(),
+    let resets_at = error
+        .get("resets_at")
+        .or_else(|| error.get("resetsAt"))
+        .and_then(|value| {
+            value
+                .as_i64()
+                .map(|n| n.to_string())
+                .or_else(|| value.as_str().map(ToOwned::to_owned))
+        });
+    let mut head = match info {
+        Some(info) => format!("codex_error_info={info}"),
+        None => String::new(),
+    };
+    if let Some(resets_at) = resets_at {
+        if !head.is_empty() {
+            head.push(' ');
+        }
+        head.push_str("resets_at=");
+        head.push_str(&resets_at);
+    }
+    Some(match (head.is_empty(), message) {
+        (false, Some(message)) => format!("{head}: {message}"),
+        (false, None) => head,
+        (true, Some(message)) => message.to_owned(),
+        (true, None) => error.to_string(),
     })
 }
 

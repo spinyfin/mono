@@ -208,6 +208,7 @@ fn classify_failed(
         if text.contains("progression: driver error:")
             || text.contains("driver reported")
             || text.contains("turn.failed")
+            || text.contains("quota exhausted")
         {
             return EndReason::new(code::FAILED_DRIVER_ERROR, "Failed: driver error");
         }
@@ -631,6 +632,15 @@ mod tests {
             false,
         );
         assert_eq!(r.value, code::FAILED_DRIVER_ERROR);
+        let quota = end_reason(
+            "failed",
+            None,
+            Some("agy quota exhausted: Individual quota reached. Resets in 52h32m50s."),
+            None,
+            true,
+            false,
+        );
+        assert_eq!(quota.value, code::FAILED_DRIVER_ERROR);
     }
 
     #[test]

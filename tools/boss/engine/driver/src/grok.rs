@@ -69,7 +69,7 @@ pub use home::{
     resolve_grok_auth_source, trust_path_variants,
 };
 
-use classify_error::classify_grok_error;
+use classify_error::{classify_grok_error, extract_grok_provider_limit};
 use environment::GrokProcessEnvironment;
 use home::{read_session_id, read_workspace_path_stamp};
 pub use oauth_refresh::{GROK_LOGIN_AFFIRMATION, GrokOauthLiveness, refresh_shared_oauth_credential_blocking};
@@ -770,10 +770,11 @@ impl AgentDriver for GrokDriver {
     }
 
     fn classify_error(&self, raw_output: &str) -> WorkerErrorClass {
-        // xAI/Grok-specific classification (design T-13, `grok/classify_error.rs`).
-        // Must not route through `classify_claude_error` — Grok's own
-        // `StopFailure` vocabulary only partially overlaps with Claude's.
         classify_grok_error(raw_output)
+    }
+
+    fn extract_provider_limit(&self, text: &str, now_epoch_s: i64) -> Option<crate::ProviderLimitSignal> {
+        extract_grok_provider_limit(text, now_epoch_s)
     }
 
     /// Probe is typed pane input via tmux `send-keys` — Grok's interactive
