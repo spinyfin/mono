@@ -689,6 +689,18 @@ fn pr_numbers_for_description_recovers_trunk_queue_pr_number() {
     assert_eq!(pr_numbers_for_description(&gha_env), ["99"]);
 }
 
+#[test]
+fn pr_numbers_for_description_recovers_gha_merge_group_gh_readonly_queue_refs() {
+    let env = CiEnvironment {
+        github_actions: true,
+        github_event_name: Some("merge_group".to_owned()),
+        github_ref: Some("refs/heads/gh-readonly-queue/main/pr-123-pr-124-abc".to_owned()),
+        ..Default::default()
+    };
+    assert_eq!(pr_numbers_for_description(&env), ["123", "124"]);
+    assert_eq!(branch_from_ci_env(&env), None);
+}
+
 // --- resolve_ref_for_upload merge-queue branch ---
 
 #[test]
