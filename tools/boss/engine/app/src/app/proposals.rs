@@ -1207,13 +1207,17 @@ impl Accepted {
         if let Some(proposal_id) = apply_proposal_id {
             let work_db = Arc::clone(&work_db);
             let publisher = server_state.publisher.clone();
+            let experiments = boss_engine_runtime::review_verdict_apply_sweep::ReviewVerdictExperiments::new(
+                server_state.feature_flags.clone(),
+            );
             boss_work_db::db_diagnostics::spawn(async move {
                 let created = boss_work_db::db_diagnostics::spawn_blocking(move || {
-                    boss_engine_runtime::review_verdict_apply_sweep::apply_review_verdict_proposal(
+                    boss_engine_runtime::review_verdict_apply_sweep::apply_review_verdict_proposal_with(
                         &work_db,
                         &proposal_id,
                         &boss_work_db::GhPrStateChecker,
                         &boss_engine_runtime::review_verdict_apply_sweep::observe_merge_parent_deletions,
+                        &experiments,
                     )
                 })
                 .await;

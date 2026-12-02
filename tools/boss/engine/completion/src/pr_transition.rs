@@ -63,6 +63,61 @@ pub fn delta_rereview_decision(
     }
 }
 
+/// The experiment arm `key` assigns the PR family rooted at `cycle_root_id`, or `None` when the
+/// experiment is not running (off, or held by another experiment in its lane).
+fn experiment_arm_for_family(
+    feature_flags: &crate::feature_flags::FeatureFlagsStore,
+    cycle_root_id: &str,
+    key: &str,
+) -> Option<crate::feature_flags::ExperimentArm> {
+    let state = feature_flags.experiment_state(key);
+    crate::feature_flags::assign_arm(state, crate::work::experiment_bucket(cycle_root_id, key))
+}
+
+/// How severe a finding in an always-on category must be to mint a revision for the PR family
+/// rooted at `cycle_root_id` (the `revision_gate_bar` experiment). Treatment raises the bar to
+/// medium; control, a stopped arm and a family outside the experiment keep today's gate.
+///
+/// Both gate callers resolve through this — the batch/supervisor apply path in the engine core
+/// and the legacy single-reviewer path in `finalize_passes` — so they cannot disagree.
+pub fn revision_gate_bar_for_family(
+    feature_flags: &crate::feature_flags::FeatureFlagsStore,
+    cycle_root_id: &str,
+) -> boss_pr_review::AlwaysOnCategoryBar {
+    match experiment_arm_for_family(
+        feature_flags,
+        cycle_root_id,
+        crate::feature_flags::REVISION_GATE_BAR_EXPERIMENT,
+    ) {
+        Some(crate::feature_flags::ExperimentArm::Treatment) => boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove,
+        _ => boss_pr_review::AlwaysOnCategoryBar::Any,
+    }
+}
+
+/// The changed-lines threshold below which a revision push is not re-reviewed, for the PR family
+/// rooted at `cycle_root_id` (the `min_review_changed_lines` experiment). `configured` is the
+/// `BOSS_MIN_REVIEW_CHANGED_LINES` setting, which control keeps unchanged. A treated family uses
+/// the larger of that setting and the experiment's threshold.
+///
+/// The skip gate itself never skips a PR's first review, so raising the threshold cannot change
+/// that.
+pub fn effective_min_review_changed_lines(
+    feature_flags: &crate::feature_flags::FeatureFlagsStore,
+    cycle_root_id: &str,
+    configured: u64,
+) -> u64 {
+    match experiment_arm_for_family(
+        feature_flags,
+        cycle_root_id,
+        crate::feature_flags::MIN_REVIEW_CHANGED_LINES_EXPERIMENT,
+    ) {
+        Some(crate::feature_flags::ExperimentArm::Treatment) => {
+            configured.max(crate::feature_flags::MIN_REVIEW_CHANGED_LINES_TREATMENT)
+        }
+        _ => configured,
+    }
+}
+
 /// Convenience boolean projection of [`delta_rereview_decision`]: `true` when
 /// this automatic pre-merge review should use the single-reviewer Light-tier
 /// delta re-review path.
@@ -457,6 +512,7 @@ impl WorkerCompletionHandler {
                             self.check_noop_skip_outcome(
                                 &pr_url,
                                 producing,
+                                &cycle_root_id,
                                 review_cycle,
                                 last_reviewed_sha.as_deref(),
                                 pure_rebase_gate.post_head,

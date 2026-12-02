@@ -16,14 +16,72 @@ use crate::work::{
     ReviewVerdictObservation, WorkDb,
 };
 use anyhow::Result;
+use boss_feature_flags::FeatureFlagsStore;
+use boss_pr_review::AlwaysOnCategoryBar;
 use boss_protocol::{ProposalState, WorkerProposal};
 
-/// Observe the comparison above storage, before applying its owned result.
-pub fn apply_review_verdict_proposal(
+/// Posts one comment on a PR: `(pr_url, body)`.
+type CommentPoster = dyn Fn(&str, &str) -> Result<()> + Send + Sync;
+
+/// What the apply path needs from the feature flags, resolved above storage so the work database
+/// stays free of flag state.
+///
+/// Today that is the `revision_gate_bar` experiment: how severe a finding in an always-on category
+/// must be to mint a revision, and the one PR comment that carries the findings below the bar.
+/// `Default` is no experiment: today's gate, and no comment.
+#[derive(Clone, Default)]
+pub struct ReviewVerdictExperiments {
+    feature_flags: Option<Arc<FeatureFlagsStore>>,
+    comment_poster: Option<Arc<CommentPoster>>,
+}
+
+impl ReviewVerdictExperiments {
+    /// Resolve experiment arms from `feature_flags`, posting the below-bar comment through `gh`.
+    pub fn new(feature_flags: Arc<FeatureFlagsStore>) -> Self {
+        Self {
+            feature_flags: Some(feature_flags),
+            comment_poster: None,
+        }
+    }
+
+    /// Post the below-bar comment through `poster` instead of `gh`.
+    #[must_use]
+    pub fn with_comment_poster(mut self, poster: Arc<CommentPoster>) -> Self {
+        self.comment_poster = Some(poster);
+        self
+    }
+
+    fn revision_gate_bar(&self, cycle_root_id: &str) -> AlwaysOnCategoryBar {
+        self.feature_flags.as_ref().map_or(AlwaysOnCategoryBar::Any, |flags| {
+            boss_engine_completion::revision_gate_bar_for_family(flags, cycle_root_id)
+        })
+    }
+
+    /// Best-effort: the verdict is already committed, and the comment only carries findings that
+    /// were never going to block the PR.
+    fn post_below_bar_comment(&self, proposal_id: &str, comment: &crate::work::ReviewVerdictBelowBarComment) {
+        let result = match &self.comment_poster {
+            Some(poster) => poster(&comment.pr_url, &comment.body),
+            None => boss_github::gh_runner::post_pr_comment_blocking(&comment.pr_url, &comment.body),
+        };
+        if let Err(error) = result {
+            tracing::warn!(
+                proposal_id,
+                pr_url = %comment.pr_url,
+                ?error,
+                "review-verdict apply: failed to post the below-bar findings comment",
+            );
+        }
+    }
+}
+
+/// Observe the comparison above storage, before applying its owned result, under `experiments`.
+pub fn apply_review_verdict_proposal_with(
     db: &WorkDb,
     proposal_id: &str,
     pr_checker: &dyn PrStateChecker,
     observe: &dyn Fn(&MergeParentComparison) -> Vec<String>,
+    experiments: &ReviewVerdictExperiments,
 ) -> anyhow::Result<Option<String>> {
     let Some(proposal) = db.worker_proposal(proposal_id)? else {
         return Ok(None);
@@ -55,15 +113,21 @@ pub fn apply_review_verdict_proposal(
     } else {
         None
     };
-    db.apply_observed_review_verdict_proposal(
+    let revision_gate_bar = experiments.revision_gate_bar(&inputs.cycle_root_id);
+    let applied = db.apply_observed_review_verdict_proposal_reporting(
         proposal_id,
         pr_checker,
         ReviewVerdictObservation {
             inputs,
             freshness,
             deletions,
+            revision_gate_bar,
         },
-    )
+    )?;
+    if let Some(comment) = &applied.below_bar_comment {
+        experiments.post_below_bar_comment(proposal_id, comment);
+    }
+    Ok(applied.remediation_id)
 }
 
 pub fn observe_merge_parent_deletions(input: &MergeParentComparison) -> Vec<String> {
@@ -79,15 +143,16 @@ pub fn observe_merge_parent_deletions(input: &MergeParentComparison) -> Vec<Stri
 /// redundantly: a proposal already applied is skipped, and the
 /// `pr_review:` created_via key plus the batch/proposal unique indexes
 /// make rematerialisation a no-op.
-pub(crate) fn apply_pending_review_verdicts(
+pub(crate) fn apply_pending_review_verdicts_with(
     db: &WorkDb,
     pr_checker: &dyn PrStateChecker,
     observe: &dyn Fn(&MergeParentComparison) -> Vec<String>,
+    experiments: &ReviewVerdictExperiments,
 ) -> Result<ReviewVerdictApplyStats> {
     let pending = db.list_proposed_review_verdicts()?;
     let mut stats = ReviewVerdictApplyStats::default();
     for proposal in pending {
-        match apply_review_verdict_proposal(db, &proposal.id, pr_checker, observe) {
+        match apply_review_verdict_proposal_with(db, &proposal.id, pr_checker, observe, experiments) {
             Ok(created) => {
                 // `apply_review_verdict_proposal` also returns `Ok(None)`
                 // for a proposal it deliberately left `proposed` for
@@ -155,23 +220,33 @@ pub fn spawn_loop(
     coordinator: Arc<ExecutionCoordinator>,
     dispatch_events: Arc<dyn DispatchEventSink>,
     interval: Duration,
+    experiments: ReviewVerdictExperiments,
 ) -> tokio::task::JoinHandle<()> {
     crate::sweep_loop::spawn_work_sweep_loop(
         work_db,
         coordinator,
         dispatch_events,
         interval,
-        |work_db, coordinator, _dispatch_events| Box::pin(run_one_pass(work_db, coordinator)),
+        move |work_db, coordinator, _dispatch_events| Box::pin(run_one_pass(work_db, coordinator, experiments.clone())),
     )
 }
 
 /// Apply every still-proposed `review_verdict`. Kicks the scheduler when
 /// a revision or follow-up was created so it does not wait for the next
 /// heartbeat.
-pub async fn run_one_pass(work_db: &WorkDb, coordinator: Arc<ExecutionCoordinator>) -> ReviewVerdictApplyStats {
+pub async fn run_one_pass(
+    work_db: &WorkDb,
+    coordinator: Arc<ExecutionCoordinator>,
+    experiments: ReviewVerdictExperiments,
+) -> ReviewVerdictApplyStats {
     let work_db_clone = work_db.clone();
     let stats = match tokio::task::spawn_blocking(move || {
-        apply_pending_review_verdicts(&work_db_clone, &GhPrStateChecker, &observe_merge_parent_deletions)
+        apply_pending_review_verdicts_with(
+            &work_db_clone,
+            &GhPrStateChecker,
+            &observe_merge_parent_deletions,
+            &experiments,
+        )
     })
     .await
     {
@@ -337,10 +412,16 @@ mod observation_tests {
         };
         let observed = std::sync::atomic::AtomicUsize::new(0);
 
-        let created = apply_review_verdict_proposal(&db, &proposal.id, &checker, &|_| {
-            observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            vec![]
-        })
+        let created = apply_review_verdict_proposal_with(
+            &db,
+            &proposal.id,
+            &checker,
+            &|_| {
+                observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                vec![]
+            },
+            &ReviewVerdictExperiments::default(),
+        )
         .unwrap();
 
         assert_eq!(created, None);
@@ -367,7 +448,14 @@ mod observation_tests {
             inspects: Default::default(),
         };
 
-        apply_review_verdict_proposal(&db, &proposal.id, &checker, &|_| vec![]).unwrap();
+        apply_review_verdict_proposal_with(
+            &db,
+            &proposal.id,
+            &checker,
+            &|_| vec![],
+            &ReviewVerdictExperiments::default(),
+        )
+        .unwrap();
 
         assert_eq!(checker.inspects.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(
@@ -382,22 +470,28 @@ mod observation_tests {
         let (root, proposal) = stage_conflict_resolution_verdict(&db);
         let checker = FakePrStateChecker::always(PrOpenState::Open).with_head_sha("head");
 
-        let error = apply_review_verdict_proposal(&db, &proposal.id, &checker, &|input| {
-            assert_eq!(input.repo_slug, "acme/widget");
-            assert_eq!(
-                (&*input.head_before, &*input.base_sha, &*input.head_after),
-                ("before", "base", "head")
-            );
-            // Re-entering storage here also proves the service holds no connection lock.
-            db.connect()
-                .unwrap()
-                .execute(
-                    "UPDATE tasks SET repo_remote_url = 'https://github.com/acme/renamed' WHERE id = ?1",
-                    [&root],
-                )
-                .unwrap();
-            vec!["src/lib.rs".to_owned()]
-        })
+        let error = apply_review_verdict_proposal_with(
+            &db,
+            &proposal.id,
+            &checker,
+            &|input| {
+                assert_eq!(input.repo_slug, "acme/widget");
+                assert_eq!(
+                    (&*input.head_before, &*input.base_sha, &*input.head_after),
+                    ("before", "base", "head")
+                );
+                // Re-entering storage here also proves the service holds no connection lock.
+                db.connect()
+                    .unwrap()
+                    .execute(
+                        "UPDATE tasks SET repo_remote_url = 'https://github.com/acme/renamed' WHERE id = ?1",
+                        [&root],
+                    )
+                    .unwrap();
+                vec!["src/lib.rs".to_owned()]
+            },
+            &ReviewVerdictExperiments::default(),
+        )
         .unwrap_err();
         assert!(error.to_string().contains("comparison changed during observation"));
         assert_eq!(
@@ -408,10 +502,16 @@ mod observation_tests {
             matches!(db.get_work_item(&root).unwrap(), boss_protocol::WorkItem::Chore(task) if task.status == boss_protocol::TaskStatus::InReview)
         );
 
-        apply_review_verdict_proposal(&db, &proposal.id, &checker, &|input| {
-            assert_eq!(input.repo_slug, "acme/renamed");
-            vec!["src/lib.rs".to_owned()]
-        })
+        apply_review_verdict_proposal_with(
+            &db,
+            &proposal.id,
+            &checker,
+            &|input| {
+                assert_eq!(input.repo_slug, "acme/renamed");
+                vec!["src/lib.rs".to_owned()]
+            },
+            &ReviewVerdictExperiments::default(),
+        )
         .unwrap();
         assert!(
             matches!(db.get_work_item(&root).unwrap(), boss_protocol::WorkItem::Chore(task) if task.status == boss_protocol::TaskStatus::Blocked)

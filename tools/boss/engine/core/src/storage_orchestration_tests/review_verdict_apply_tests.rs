@@ -201,8 +201,13 @@ fn clean_verdict_payload(batch_id: &str, target_sha: &str) -> String {
 }
 
 fn findings_verdict_payload(batch_id: &str, target_sha: &str) -> String {
+    finding_verdict_payload(batch_id, target_sha, "high", "correctness")
+}
+
+/// A pre-merge verdict carrying the one finding `claude-1` reported, at `severity` in `category`.
+fn finding_verdict_payload(batch_id: &str, target_sha: &str, severity: &str, category: &str) -> String {
     format!(
-        r#"{{"batch_id":"{batch_id}","verdict":{{"batch_id":"{batch_id}","pr_url":"{PR_URL}","target_sha":"{target_sha}","phase":"pre_merge","summary":"One high-severity defect.","revision_warranted":true,"findings":[{{"id":"C1","severity":"high","category":"correctness","confidence":"high","file":"src/lib.rs","title":"Unchecked index","detail":"Out of bounds read.","sources":["claude-1"]}}],"contradictions":[]}}}}"#
+        r#"{{"batch_id":"{batch_id}","verdict":{{"batch_id":"{batch_id}","pr_url":"{PR_URL}","target_sha":"{target_sha}","phase":"pre_merge","summary":"One high-severity defect.","revision_warranted":true,"findings":[{{"id":"C1","severity":"{severity}","category":"{category}","confidence":"high","file":"src/lib.rs","title":"Unchecked index","detail":"Out of bounds read.","sources":["claude-1"]}}],"contradictions":[]}}}}"#
     )
 }
 
@@ -1369,6 +1374,16 @@ fn stage_clean_verdict_with_key(
 }
 
 fn stage_findings_verdict(db: &WorkDb, cycle_root_id: &str, target_sha: &str) -> (String, String) {
+    stage_finding_verdict(db, cycle_root_id, target_sha, "high", "correctness")
+}
+
+fn stage_finding_verdict(
+    db: &WorkDb,
+    cycle_root_id: &str,
+    target_sha: &str,
+    severity: &str,
+    category: &str,
+) -> (String, String) {
     let supervisor = db
         .create_execution(
             CreateExecutionInput::builder()
@@ -1410,7 +1425,7 @@ fn stage_findings_verdict(db: &WorkDb, cycle_root_id: &str, target_sha: &str) ->
             execution_id: &supervisor.id,
             work_item_id: cycle_root_id,
             kind: ProposalKind::ReviewVerdict,
-            payload_json: &findings_verdict_payload(&batch.id, target_sha),
+            payload_json: &finding_verdict_payload(&batch.id, target_sha, severity, category),
             idempotency_key: "verdict-1",
         })
         .unwrap()
@@ -2450,4 +2465,251 @@ fn verdict_with_an_unknown_live_head_is_held_until_inspect_succeeds() {
         assert!(created.is_some(), "{label}: applies once inspect succeeds");
         assert_eq!(proposal_state(&db, &proposal_id), ProposalState::Applied, "{label}");
     }
+}
+
+// ---- `revision_gate_bar` experiment -------------------------------------------------------------
+
+use std::sync::{Arc, Mutex};
+
+use crate::review_verdict_apply_sweep::ReviewVerdictExperiments;
+use boss_feature_flags::{
+    FeatureFlagsStore, REVISION_GATE_BAR_AB_SPLIT_FLAG, REVISION_GATE_BAR_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG,
+};
+
+/// Flags with `revision_gate_bar` running (split across families) or, when `running` is false,
+/// left at their shipped defaults.
+fn bar_flags(dir: &std::path::Path, running: bool) -> Arc<FeatureFlagsStore> {
+    let flags = Arc::new(FeatureFlagsStore::new(dir.join("feature-flags.toml")));
+    flags.load().unwrap();
+    if running {
+        flags.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
+        flags.set(REVISION_GATE_BAR_EXPERIMENT, true).unwrap();
+        flags.set(REVISION_GATE_BAR_AB_SPLIT_FLAG, true).unwrap();
+    }
+    flags
+}
+
+/// A review target whose deterministic `revision_gate_bar` bucket puts it in the requested arm.
+fn review_target_in_arm(db: &WorkDb, product_id: &str, treated: bool) -> String {
+    for idx in 0..200 {
+        let chore = create_test_chore_manual(db, product_id.to_owned(), format!("gate-bar-{treated}-{idx}"));
+        let in_treatment = crate::work::experiment_bucket(&chore.id, REVISION_GATE_BAR_EXPERIMENT) < 50;
+        if in_treatment == treated {
+            bind_open_pr(db, &chore.id);
+            return chore.id;
+        }
+    }
+    panic!("failed to draw a review target in arm treated={treated}");
+}
+
+/// What one apply of a one-finding verdict did.
+struct BarOutcome {
+    revision: Option<String>,
+    comments: Vec<(String, String)>,
+    revisions: i64,
+    cycle: i64,
+}
+
+fn apply_one_finding(running: bool, treated: bool, severity: &str, category: &str) -> BarOutcome {
+    apply_one_finding_in_batch(running, treated, severity, category, false)
+}
+
+/// As [`apply_one_finding`], optionally as an explicit (`bossctl review start`) batch.
+fn apply_one_finding_in_batch(
+    running: bool,
+    treated: bool,
+    severity: &str,
+    category: &str,
+    explicit: bool,
+) -> BarOutcome {
+    let (dir, db) = open_db();
+    let product = create_test_product(&db);
+    let root = review_target_in_arm(&db, &product.id, treated);
+    let (batch_id, proposal_id) = stage_finding_verdict(&db, &root, "head-sha", severity, category);
+    if explicit {
+        raw(&db)
+            .execute(
+                "UPDATE pr_review_batches SET explicit = 1 WHERE id = ?1",
+                rusqlite::params![batch_id],
+            )
+            .unwrap();
+    }
+    let comments = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&comments);
+    let experiments = ReviewVerdictExperiments::new(bar_flags(dir.path(), running)).with_comment_poster(Arc::new(
+        move |pr_url, body| {
+            sink.lock().unwrap().push((pr_url.to_owned(), body.to_owned()));
+            Ok(())
+        },
+    ));
+    let checker = FakePrStateChecker::always(PrOpenState::Open).with_head_sha("head-sha");
+    let stats = apply_pending_review_verdicts_with_experiments(&db, &checker, &experiments).unwrap();
+    assert_eq!(stats.applied, 1, "the staged verdict must apply: {stats:?}");
+    assert_eq!(proposal_state(&db, &proposal_id), ProposalState::Applied);
+    let revisions = revision_count(&db, &root);
+    let (cycle, _) = db.get_task_review_cycle_state(&root).unwrap();
+    let comments = comments.lock().unwrap().clone();
+    BarOutcome {
+        revision: (revisions > 0).then(|| root.clone()),
+        comments,
+        revisions,
+        cycle,
+    }
+}
+
+#[test]
+fn a_treated_family_gets_no_revision_for_a_low_severity_always_on_finding_and_a_comment_instead() {
+    let outcome = apply_one_finding(true, true, "low", "regression");
+    assert_eq!(
+        outcome.revisions, 0,
+        "the raised bar must keep a low finding from minting a revision"
+    );
+    assert_eq!(outcome.cycle, 1, "the pass still counts as a review cycle");
+    let [(pr_url, body)] = outcome.comments.as_slice() else {
+        panic!("expected exactly one comment, got {:?}", outcome.comments);
+    };
+    assert_eq!(pr_url, PR_URL);
+    assert!(body.contains("Unchecked index"), "{body}");
+    assert!(body.contains("no revision was started"), "{body}");
+}
+
+#[test]
+fn a_treated_family_still_gets_a_revision_for_a_medium_always_on_finding() {
+    let outcome = apply_one_finding(true, true, "medium", "regression");
+    assert_eq!(outcome.revisions, 1);
+    assert!(outcome.revision.is_some());
+    assert!(
+        outcome.comments.is_empty(),
+        "a minted revision already carries the finding"
+    );
+}
+
+#[test]
+fn a_treated_family_still_gets_a_revision_for_a_high_severity_finding() {
+    let outcome = apply_one_finding(true, true, "high", "correctness");
+    assert_eq!(outcome.revisions, 1);
+    assert!(outcome.comments.is_empty());
+}
+
+#[test]
+fn a_control_family_keeps_todays_gate_for_a_low_severity_always_on_finding() {
+    let outcome = apply_one_finding(true, false, "low", "regression");
+    assert_eq!(
+        outcome.revisions, 1,
+        "control must mint the revision today's gate mints"
+    );
+    assert!(outcome.comments.is_empty());
+}
+
+#[test]
+fn with_the_experiment_off_a_low_severity_always_on_finding_mints_a_revision() {
+    let outcome = apply_one_finding(false, true, "low", "regression");
+    assert_eq!(outcome.revisions, 1, "the experiment ships inert");
+    assert!(outcome.comments.is_empty());
+}
+
+#[test]
+fn a_low_severity_finding_outside_the_always_on_categories_mints_nothing_under_either_gate() {
+    let outcome = apply_one_finding(true, true, "low", "correctness");
+    assert_eq!(outcome.revisions, 0);
+    assert!(
+        outcome.comments.is_empty(),
+        "the bar changed nothing here, so there is nothing to carry"
+    );
+}
+
+#[test]
+fn a_treated_familys_explicit_batch_keeps_todays_gate_for_a_low_severity_always_on_finding() {
+    let outcome = apply_one_finding_in_batch(true, true, "low", "regression", true);
+    assert_eq!(outcome.revisions, 1, "a manual review is untouched by the raised bar");
+    assert!(outcome.comments.is_empty());
+}
+
+#[test]
+fn a_treated_familys_post_merge_batch_keeps_todays_gate_for_a_low_severity_always_on_finding() {
+    let (dir, db) = open_db();
+    let product = create_test_product(&db);
+    let root = review_target_in_arm(&db, &product.id, true);
+    // Merge the PR the target was bound to, so the verdict is a post-merge follow-up.
+    bind_merged_pr(&db, &root);
+    let merge_sha = "merge-commit-sha";
+    let reviewer = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(root.clone())
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Completed)
+                .build(),
+        )
+        .unwrap();
+    let (batch, _) = db
+        .create_review_batch(
+            post_merge_batch_input(root.clone(), merge_sha),
+            &[member(
+                ReviewBatchMemberRole::PostMergeReviewer,
+                Some(reviewer.id.clone()),
+                ReviewBatchMemberStatus::Pending,
+            )],
+        )
+        .unwrap();
+    let payload = post_merge_findings_verdict_payload(&batch.id, merge_sha)
+        .replace("\"severity\":\"high\"", "\"severity\":\"low\"")
+        .replace("\"category\":\"correctness\"", "\"category\":\"regression\"");
+    let outcome = db
+        .submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id: &reviewer.id,
+            work_item_id: &root,
+            kind: ProposalKind::ReviewVerdict,
+            payload_json: &payload,
+            idempotency_key: "post-merge-low",
+        })
+        .unwrap()
+        .unwrap();
+    let comments = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&comments);
+    let experiments = ReviewVerdictExperiments::new(bar_flags(dir.path(), true)).with_comment_poster(Arc::new(
+        move |pr_url, body| {
+            sink.lock().unwrap().push((pr_url.to_owned(), body.to_owned()));
+            Ok(())
+        },
+    ));
+    let checker = FakePrStateChecker::always(PrOpenState::Merged).with_head_sha("head-sha");
+    apply_pending_review_verdicts_with_experiments(&db, &checker, &experiments).unwrap();
+    assert_eq!(proposal_state(&db, &outcome.proposal.id), ProposalState::Applied);
+    let followups = db
+        .list_tasks(&product.id, None, None, true)
+        .unwrap()
+        .iter()
+        .filter(|task| task.created_via.starts_with(CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX))
+        .count();
+    assert_eq!(followups, 1, "a post-merge follow-up keeps today's gate");
+    assert!(comments.lock().unwrap().is_empty());
+}
+
+#[test]
+fn applying_the_same_below_bar_verdict_twice_posts_one_comment() {
+    let (dir, db) = open_db();
+    let product = create_test_product(&db);
+    let root = review_target_in_arm(&db, &product.id, true);
+    let (_batch, proposal_id) = stage_finding_verdict(&db, &root, "head-sha", "low", "regression");
+    let comments = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&comments);
+    let experiments = ReviewVerdictExperiments::new(bar_flags(dir.path(), true)).with_comment_poster(Arc::new(
+        move |pr_url, body| {
+            sink.lock().unwrap().push((pr_url.to_owned(), body.to_owned()));
+            Ok(())
+        },
+    ));
+    let checker = FakePrStateChecker::always(PrOpenState::Open).with_head_sha("head-sha");
+    for _ in 0..2 {
+        crate::review_verdict_apply_sweep::apply_review_verdict_proposal_with(
+            &db,
+            &proposal_id,
+            &checker,
+            &|_| vec![],
+            &experiments,
+        )
+        .unwrap();
+    }
+    assert_eq!(comments.lock().unwrap().len(), 1);
 }

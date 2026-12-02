@@ -27,6 +27,9 @@ pub struct MergeParentComparison {
 #[builder(on(String, into))]
 pub struct ReviewVerdictComparisonInputs {
     pub proposal_id: String,
+    /// The review-cycle root (the PR family) the batch belongs to. The service keys a family's
+    /// experiment arm on it.
+    pub cycle_root_id: String,
     pub target_sha: String,
     pub pr_url: String,
     pub pre_merge: bool,
@@ -41,6 +44,26 @@ pub struct ReviewVerdictObservation {
     /// batch, whose target cannot move.
     pub freshness: Option<PreMergeTargetFreshness>,
     pub deletions: Option<Vec<String>>,
+    /// How severe a finding in an always-on category must be to mint a revision, decided once by
+    /// the service from the family's experiment arm. Only a pre-merge verdict honours it.
+    pub revision_gate_bar: boss_pr_review::AlwaysOnCategoryBar,
+}
+
+/// What one apply pass did beyond the remediation it may have minted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewVerdictApplication {
+    /// The remediation work item the verdict minted or already had, if any.
+    pub remediation_id: Option<String>,
+    /// Findings a raised revision bar stopped from minting a revision, rendered as the one PR
+    /// comment that carries them. `None` unless this pass applied a verdict the bar changed.
+    pub below_bar_comment: Option<ReviewVerdictBelowBarComment>,
+}
+
+/// The PR comment that carries findings below the revision bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewVerdictBelowBarComment {
+    pub pr_url: String,
+    pub body: String,
 }
 
 /// Count from one apply pass.
@@ -75,6 +98,19 @@ impl WorkDb {
         pr_checker: &dyn PrStateChecker,
         observation: ReviewVerdictObservation,
     ) -> Result<Option<String>> {
+        Ok(self
+            .apply_observed_review_verdict_proposal_reporting(proposal_id, pr_checker, observation)?
+            .remediation_id)
+    }
+
+    /// [`Self::apply_observed_review_verdict_proposal`], also reporting the below-bar comment the
+    /// caller should post.
+    pub fn apply_observed_review_verdict_proposal_reporting(
+        &self,
+        proposal_id: &str,
+        pr_checker: &dyn PrStateChecker,
+        observation: ReviewVerdictObservation,
+    ) -> Result<ReviewVerdictApplication> {
         self.apply_observed_review_verdict_proposal_inner(proposal_id, pr_checker, observation, || {})
     }
 
@@ -86,7 +122,9 @@ impl WorkDb {
         observation: ReviewVerdictObservation,
         before_commit: impl FnOnce(),
     ) -> Result<Option<String>> {
-        self.apply_observed_review_verdict_proposal_inner(proposal_id, pr_checker, observation, before_commit)
+        Ok(self
+            .apply_observed_review_verdict_proposal_inner(proposal_id, pr_checker, observation, before_commit)?
+            .remediation_id)
     }
 
     fn apply_observed_review_verdict_proposal_inner(
@@ -95,12 +133,16 @@ impl WorkDb {
         pr_checker: &dyn PrStateChecker,
         observation: ReviewVerdictObservation,
         before_commit: impl FnOnce(),
-    ) -> Result<Option<String>> {
+    ) -> Result<ReviewVerdictApplication> {
+        let nothing = ReviewVerdictApplication {
+            remediation_id: None,
+            below_bar_comment: None,
+        };
         let Some(proposal) = self.worker_proposal(proposal_id)? else {
-            return Ok(None);
+            return Ok(nothing);
         };
         if proposal.kind != ProposalKind::ReviewVerdict || proposal.state != ProposalState::Proposed {
-            return Ok(None);
+            return Ok(nothing);
         }
         let payload: ReviewVerdictProposalPayload = serde_json::from_str(&proposal.payload_json)?;
         let verdict: boss_pr_review::SupervisorVerdict = serde_json::from_value(payload.verdict.clone())?;
@@ -112,7 +154,7 @@ impl WorkDb {
             );
         };
         let Some(batch) = self.applying_batch_after_quorum_nudge(batch, &proposal)? else {
-            return Ok(None);
+            return Ok(nothing);
         };
 
         let suppressed_keys = {
@@ -135,8 +177,19 @@ impl WorkDb {
         // finding or a category that already forces remediation. Scoped
         // findings still count for the badge / cycle outcome; they do not
         // mint the automatic revision.
-        let original_revision_warranted = boss_pr_review::passes_severity_gate(&remaining_result);
-        let ordinary_revision_warranted = boss_pr_review::passes_severity_gate(&review_result);
+        //
+        // A raised bar (the `revision_gate_bar` experiment) applies to a pre-merge verdict only:
+        // a post-merge follow-up is not a revision of an open PR, so it keeps today's gate.
+        // An explicit batch (`bossctl review start`) is a manual review and keeps today's gate too.
+        let bar = if batch.phase == boss_protocol::ReviewBatchPhase::PreMerge && !batch.explicit {
+            observation.revision_gate_bar
+        } else {
+            boss_pr_review::AlwaysOnCategoryBar::Any
+        };
+        let original_revision_warranted = boss_pr_review::passes_severity_gate_with_bar(&remaining_result, bar);
+        let ordinary_revision_warranted = boss_pr_review::passes_severity_gate_with_bar(&review_result, bar);
+        // What today's gate would have done, to tell when the bar changed the outcome.
+        let unbarred_revision_warranted = boss_pr_review::passes_severity_gate(&review_result);
         let scoped_findings = partitioned.scoped;
 
         // Stale-head guard. A pre-merge verdict is a judgement about one
@@ -170,7 +223,7 @@ impl WorkDb {
                         "review-verdict apply: the live PR head is unknown, so the verdict's freshness \
                          cannot be established; leaving the proposal proposed for retry",
                     );
-                    return Ok(None);
+                    return Ok(nothing);
                 }
             }
         } else {
@@ -381,7 +434,7 @@ impl WorkDb {
             .as_ref()
             .map(|task| vec![task.id.clone()])
             .unwrap_or_default();
-        let applied_ref = self.commit_applied_review_verdict(
+        let (applied_ref, applied_by_this_call) = self.commit_applied_review_verdict(
             &proposal,
             &batch,
             &verdict,
@@ -410,7 +463,30 @@ impl WorkDb {
             );
         }
 
-        Ok(applied_ref)
+        // The bar stopped a revision that today's gate would have minted: the findings below it
+        // still reach the PR, in one comment. A verdict held for staleness, a duplicate head or a
+        // deletion sign-off minted nothing under either gate, so it has nothing to carry.
+        let bar_changed_outcome = unbarred_revision_warranted
+            && !ordinary_revision_warranted
+            && gate_outcome == REVIEW_GATE_OUTCOME_COMPLETED_CLEAN
+            && !duplicate_head
+            && deletion_signoff.is_empty();
+        // Only the call that made the `proposed` -> `applied` transition carries the comment: a
+        // concurrent apply of the same proposal (accept path vs sweep) must not post it twice.
+        let below_bar_comment = if bar_changed_outcome && applied_by_this_call {
+            let findings = boss_pr_review::findings_below_bar(&review_result);
+            (!findings.is_empty()).then(|| ReviewVerdictBelowBarComment {
+                pr_url: batch.pr_url.clone(),
+                body: boss_pr_review::render_below_bar_comment(&findings, &verdict.target_sha),
+            })
+        } else {
+            None
+        };
+
+        Ok(ReviewVerdictApplication {
+            remediation_id: applied_ref,
+            below_bar_comment,
+        })
     }
 
     /// The batch's own state machine is the authority on whether this verdict is ready to
@@ -579,7 +655,7 @@ impl WorkDb {
         input: ReviewVerdictInput,
         remediating_task_id: Option<&str>,
         extra_orphan_ids: &[String],
-    ) -> Result<Option<String>> {
+    ) -> Result<(Option<String>, bool)> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current_state: Option<String> = tx
@@ -590,7 +666,7 @@ impl WorkDb {
             )
             .optional()?;
         let Some(current_state) = current_state else {
-            return Ok(None);
+            return Ok((None, false));
         };
         if current_state != ProposalState::Proposed.as_str() {
             let applied_ref: Option<String> = tx.query_row(
@@ -618,7 +694,7 @@ impl WorkDb {
                 }
             }
             tx.commit()?;
-            return Ok(applied_ref);
+            return Ok((applied_ref, false));
         }
 
         let stale_head = input.gate_outcome == REVIEW_GATE_OUTCOME_STALE_HEAD;
@@ -731,7 +807,7 @@ impl WorkDb {
             task_id: batch.cycle_root_id.clone(),
         });
         commit_and_publish(tx, pending, self.event_bus())?;
-        Ok(remediating_task_id.is_some().then_some(applied_ref))
+        Ok((remediating_task_id.is_some().then_some(applied_ref), true))
     }
 
     /// Undecided review verdicts, oldest first, so they apply in the order
@@ -819,6 +895,7 @@ impl WorkDb {
         let comparison = self.merge_parent_comparison(&origin_task, &verdict.target_sha)?;
         Ok(ReviewVerdictComparisonInputs {
             proposal_id: proposal_id.to_owned(),
+            cycle_root_id: batch.cycle_root_id.clone(),
             target_sha: verdict.target_sha,
             pr_url: batch.pr_url,
             pre_merge: batch.phase == boss_protocol::ReviewBatchPhase::PreMerge,

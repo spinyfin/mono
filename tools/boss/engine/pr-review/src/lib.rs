@@ -57,13 +57,14 @@ pub use delta_render::{
     DeltaRereviewContext, PriorReviewFinding, PriorReviewRound, render_delta_rereviewer_initial_prompt,
 };
 pub use parsing::{
-    PrReviewMetadata, classify_changed_files, classify_pr_review_metadata, extract_review_result,
-    extract_review_result_verbose, passes_severity_gate, review_result_from_candidates,
+    AlwaysOnCategoryBar, PrReviewMetadata, classify_changed_files, classify_pr_review_metadata, extract_review_result,
+    extract_review_result_verbose, findings_below_bar, passes_severity_gate, passes_severity_gate_with_bar,
+    review_result_from_candidates,
 };
 pub use post_merge_render::{render_post_merge_reviewer_claude_md, render_post_merge_reviewer_initial_prompt};
 pub use render::{
     ParsedRevisionFinding, REVISION_CLOSE_SENTENCE, REVISION_HARD_RULE_HEADING, ReviewOrigin,
-    ReviewerReportDestination, parse_revision_findings, render_batch_reviewer_initial_prompt,
+    ReviewerReportDestination, parse_revision_findings, render_batch_reviewer_initial_prompt, render_below_bar_comment,
     render_post_merge_followup_provenance, render_post_merge_followup_title, render_reviewer_claude_md,
     render_reviewer_initial_prompt, render_revision_instructions, render_revision_title,
 };

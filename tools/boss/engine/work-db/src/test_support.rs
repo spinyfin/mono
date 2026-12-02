@@ -73,6 +73,7 @@ pub fn apply_review_verdict_without_freshness(
             inputs: db.review_verdict_comparison(proposal_id)?,
             freshness: None,
             deletions: Some(vec![]),
+            revision_gate_bar: Default::default(),
         },
     )
 }
