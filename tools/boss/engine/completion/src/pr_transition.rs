@@ -395,14 +395,12 @@ impl WorkerCompletionHandler {
         // cannot say which review the push would be held for, and a hold
         // taken anyway is one nothing releases. It fails here, before
         // anything is admitted, the way a declared delivery does. Every
-        // other kind keeps the fail-open behaviour described above. Only
-        // batch mode keys the hold on a head; the legacy single-reviewer
-        // hold is released by that reviewer's own verdict.
+        // other kind keeps the fail-open behaviour described above. The
+        // hold is keyed on the head.
         if !merged
             && matches!(target, WorkerPrCompletionTarget::InReview)
             && pr_head_after.is_none()
             && self.enable_revision_triggered_reviews
-            && self.feature_flags.is_enabled("review_batch_fanout")
             && execution.kind == ExecutionKind::RevisionImplementation
             && !super::run_done_declaration::review_skipped_before_hold(
                 &self.work_db,
@@ -590,249 +588,195 @@ impl WorkerCompletionHandler {
                             // the producing execution as not-yet-terminal around the
                             // same moment and would otherwise both enqueue a `pr_review`
                             // execution for the same unchanged head sha.
-                            if self.feature_flags.is_enabled("review_batch_fanout") {
-                                let decision = delta_rereview_decision(
-                                    &self.feature_flags,
+                            let decision =
+                                delta_rereview_decision(&self.feature_flags, &self.work_db, &producing.work_item_id);
+                            match self
+                                .review_batch_enqueuer
+                                .enqueue_with_mode(
                                     &self.work_db,
                                     &producing.work_item_id,
-                                );
-                                match self
-                                    .review_batch_enqueuer
-                                    .enqueue_with_mode(
-                                        &self.work_db,
-                                        &producing.work_item_id,
-                                        &producing.repo_remote_url,
-                                        &pr_url,
-                                        self.review_pool_size,
-                                        decision,
-                                    )
-                                    .await
-                                {
-                                    Ok(crate::work::ReviewBatchDispatch::Created { batch, executions }) => {
+                                    &producing.repo_remote_url,
+                                    &pr_url,
+                                    self.review_pool_size,
+                                    decision,
+                                )
+                                .await
+                            {
+                                Ok(crate::work::ReviewBatchDispatch::Created { batch, executions }) => {
+                                    tracing::info!(
+                                        execution_id,
+                                        batch_id = %batch.id,
+                                        leaf_executions = executions.len(),
+                                        pr_url = %pr_url,
+                                        producing_kind = %producing.kind,
+                                        trigger,
+                                        "review batch leaf executions enqueued; holding producing task for reviewer pass",
+                                    );
+                                    self.publisher.kick_scheduler();
+                                    if producing.kind == ExecutionKind::RevisionImplementation {
+                                        review_hold_head = Some(batch.target_sha.clone());
+                                    }
+                                    true
+                                }
+                                Ok(crate::work::ReviewBatchDispatch::ExistingBatch { batch, executions }) => {
+                                    let decided = matches!(
+                                        batch.status,
+                                        boss_protocol::ReviewBatchStatus::Completed
+                                            | boss_protocol::ReviewBatchStatus::Failed
+                                    );
+                                    if decided && producing.kind == ExecutionKind::RevisionImplementation {
+                                        // Another row's admission created the batch
+                                        // for this head and it has already reached
+                                        // its decision. A hold taken now would wait
+                                        // for a decision that is not coming, so the
+                                        // revision goes to `in_review` as a batch's
+                                        // decision would have sent it.
+                                        tracing::info!(
+                                            execution_id,
+                                            batch_id = %batch.id,
+                                            batch_status = %batch.status,
+                                            target_sha = %batch.target_sha,
+                                            pr_url = %pr_url,
+                                            "review batch for this head has already reached its decision; \
+                                             advancing the revision to in_review without a hold",
+                                        );
+                                        false
+                                    } else {
                                         tracing::info!(
                                             execution_id,
                                             batch_id = %batch.id,
                                             leaf_executions = executions.len(),
                                             pr_url = %pr_url,
-                                            producing_kind = %producing.kind,
-                                            trigger,
-                                            "review batch leaf executions enqueued; holding producing task for reviewer pass",
+                                            "review batch already enqueued for immutable target",
                                         );
-                                        self.publisher.kick_scheduler();
                                         if producing.kind == ExecutionKind::RevisionImplementation {
                                             review_hold_head = Some(batch.target_sha.clone());
                                         }
                                         true
                                     }
-                                    Ok(crate::work::ReviewBatchDispatch::ExistingBatch { batch, executions }) => {
-                                        let decided = matches!(
-                                            batch.status,
-                                            boss_protocol::ReviewBatchStatus::Completed
-                                                | boss_protocol::ReviewBatchStatus::Failed
-                                        );
-                                        if decided && producing.kind == ExecutionKind::RevisionImplementation {
-                                            // Another row's admission created the batch
-                                            // for this head and it has already reached
-                                            // its decision. A hold taken now would wait
-                                            // for a decision that is not coming, so the
-                                            // revision goes to `in_review` as a batch's
-                                            // decision would have sent it.
-                                            tracing::info!(
+                                }
+                                Ok(crate::work::ReviewBatchDispatch::LegacyExecution(review_exec)) => {
+                                    tracing::info!(
+                                        execution_id,
+                                        review_execution_id = %review_exec.id,
+                                        pr_url = %pr_url,
+                                        "legacy reviewer already owns this target; preserving mode separation",
+                                    );
+                                    true
+                                }
+                                Ok(crate::work::ReviewBatchDispatch::AdmissionDeferred) => {
+                                    tracing::info!(
+                                        execution_id,
+                                        pr_url = %pr_url,
+                                        "pre-merge review admission deferred (pool full, or held by focus / \
+                                         all-spawns pause); holding the task pending review — the deferred-\
+                                         admission sweep retries once a reservation is free and the PR may \
+                                         dispatch",
+                                    );
+                                    file_admission_deferred_attention(&self.work_db, &producing.work_item_id, &pr_url);
+                                    true
+                                }
+                                Ok(crate::work::ReviewBatchDispatch::AlreadyReviewed) => {
+                                    tracing::info!(
+                                        execution_id,
+                                        pr_url = %pr_url,
+                                        "current head already has an informative review verdict; holding the \
+                                         task pending review — the deferred-admission sweep advances it to \
+                                         in_review on the next pass without dispatching another reviewer",
+                                    );
+                                    // File the same marker a deferral would, so the
+                                    // candidate query's marker arm surfaces this hold
+                                    // on the very next sweep pass rather than waiting
+                                    // out the 10-minute staleness cutoff — matching
+                                    // what the log line above actually promises.
+                                    file_admission_deferred_attention(&self.work_db, &producing.work_item_id, &pr_url);
+                                    true
+                                }
+                                Err(error) => {
+                                    tracing::warn!(
+                                        execution_id,
+                                        ?error,
+                                        "failed to create immutable review batch; using legacy reviewer path",
+                                    );
+                                    // The failed `enqueue_review_batch` call could not resolve the
+                                    // current target SHA, so we cannot probe `review_batch_for_target`
+                                    // directly. Instead check for any non-terminal pre_merge batch
+                                    // already open for this cycle root: if one exists, a legacy
+                                    // execution here would let old-mode and batch-mode finalizers act
+                                    // on the same target, which must never happen.
+                                    match self.work_db.review_batches_for_cycle_root(&producing.work_item_id) {
+                                        Err(error) => {
+                                            // Fail safe, not fail open: a query error must never be
+                                            // read as "no live batch exists", or this fallback would
+                                            // mint a legacy reviewer on top of a batch it simply
+                                            // failed to see, recreating the double-ownership this
+                                            // guard exists to prevent. Leaving the target alone this
+                                            // pass is recoverable — the next `pr_recheck` sweep
+                                            // retries the same check.
+                                            tracing::warn!(
                                                 execution_id,
-                                                batch_id = %batch.id,
-                                                batch_status = %batch.status,
-                                                target_sha = %batch.target_sha,
+                                                ?error,
                                                 pr_url = %pr_url,
-                                                "review batch for this head has already reached its decision; \
-                                                 advancing the revision to in_review without a hold",
+                                                "failed to query existing review batches for cycle root; \
+                                                 skipping legacy reviewer this pass to avoid double ownership",
                                             );
-                                            false
-                                        } else {
-                                            tracing::info!(
-                                                execution_id,
-                                                batch_id = %batch.id,
-                                                leaf_executions = executions.len(),
-                                                pr_url = %pr_url,
-                                                "review batch already enqueued for immutable target",
-                                            );
-                                            if producing.kind == ExecutionKind::RevisionImplementation {
-                                                review_hold_head = Some(batch.target_sha.clone());
-                                            }
                                             true
                                         }
-                                    }
-                                    Ok(crate::work::ReviewBatchDispatch::LegacyExecution(review_exec)) => {
-                                        tracing::info!(
-                                            execution_id,
-                                            review_execution_id = %review_exec.id,
-                                            pr_url = %pr_url,
-                                            "legacy reviewer already owns this target; preserving mode separation",
-                                        );
-                                        true
-                                    }
-                                    Ok(crate::work::ReviewBatchDispatch::AdmissionDeferred) => {
-                                        tracing::info!(
-                                            execution_id,
-                                            pr_url = %pr_url,
-                                            "pre-merge review admission deferred (pool full, or held by focus / \
-                                             all-spawns pause); holding the task pending review — the deferred-\
-                                             admission sweep retries once a reservation is free and the PR may \
-                                             dispatch",
-                                        );
-                                        file_admission_deferred_attention(
-                                            &self.work_db,
-                                            &producing.work_item_id,
-                                            &pr_url,
-                                        );
-                                        true
-                                    }
-                                    Ok(crate::work::ReviewBatchDispatch::AlreadyReviewed) => {
-                                        tracing::info!(
-                                            execution_id,
-                                            pr_url = %pr_url,
-                                            "current head already has an informative review verdict; holding the \
-                                             task pending review — the deferred-admission sweep advances it to \
-                                             in_review on the next pass without dispatching another reviewer",
-                                        );
-                                        // File the same marker a deferral would, so the
-                                        // candidate query's marker arm surfaces this hold
-                                        // on the very next sweep pass rather than waiting
-                                        // out the 10-minute staleness cutoff — matching
-                                        // what the log line above actually promises.
-                                        file_admission_deferred_attention(
-                                            &self.work_db,
-                                            &producing.work_item_id,
-                                            &pr_url,
-                                        );
-                                        true
-                                    }
-                                    Err(error) => {
-                                        tracing::warn!(
-                                            execution_id,
-                                            ?error,
-                                            "failed to create immutable review batch; using legacy reviewer path",
-                                        );
-                                        // The failed `enqueue_review_batch` call could not resolve the
-                                        // current target SHA, so we cannot probe `review_batch_for_target`
-                                        // directly. Instead check for any non-terminal pre_merge batch
-                                        // already open for this cycle root: if one exists, a legacy
-                                        // execution here would let old-mode and batch-mode finalizers act
-                                        // on the same target, which must never happen.
-                                        match self.work_db.review_batches_for_cycle_root(&producing.work_item_id) {
-                                            Err(error) => {
-                                                // Fail safe, not fail open: a query error must never be
-                                                // read as "no live batch exists", or this fallback would
-                                                // mint a legacy reviewer on top of a batch it simply
-                                                // failed to see, recreating the double-ownership this
-                                                // guard exists to prevent. Leaving the target alone this
-                                                // pass is recoverable — the next `pr_recheck` sweep
-                                                // retries the same check.
-                                                tracing::warn!(
+                                        Ok(batches) => {
+                                            let existing_batch = batches.into_iter().find(|batch| {
+                                                batch.phase == boss_protocol::ReviewBatchPhase::PreMerge
+                                                    && !matches!(
+                                                        batch.status,
+                                                        boss_protocol::ReviewBatchStatus::Completed
+                                                            | boss_protocol::ReviewBatchStatus::Failed
+                                                    )
+                                            });
+                                            if let Some(batch) = existing_batch {
+                                                tracing::info!(
                                                     execution_id,
-                                                    ?error,
+                                                    batch_id = %batch.id,
+                                                    batch_target_sha = %batch.target_sha,
                                                     pr_url = %pr_url,
-                                                    "failed to query existing review batches for cycle root; \
-                                                     skipping legacy reviewer this pass to avoid double ownership",
+                                                    "a live pre_merge batch is open for this cycle root (target \
+                                                     SHA unknown after the failed fetch); skipping the legacy \
+                                                     reviewer to preserve mode separation — the next \
+                                                     pr_recheck pass will create a batch for the current head \
+                                                     if needed",
                                                 );
                                                 true
-                                            }
-                                            Ok(batches) => {
-                                                let existing_batch = batches.into_iter().find(|batch| {
-                                                    batch.phase == boss_protocol::ReviewBatchPhase::PreMerge
-                                                        && !matches!(
-                                                            batch.status,
-                                                            boss_protocol::ReviewBatchStatus::Completed
-                                                                | boss_protocol::ReviewBatchStatus::Failed
-                                                        )
-                                                });
-                                                if let Some(batch) = existing_batch {
-                                                    tracing::info!(
-                                                        execution_id,
-                                                        batch_id = %batch.id,
-                                                        batch_target_sha = %batch.target_sha,
-                                                        pr_url = %pr_url,
-                                                        "a live pre_merge batch is open for this cycle root (target \
-                                                         SHA unknown after the failed fetch); skipping the legacy \
-                                                         reviewer to preserve mode separation — the next \
-                                                         pr_recheck pass will create a batch for the current head \
-                                                         if needed",
-                                                    );
-                                                    true
-                                                } else {
-                                                    match self.work_db.create_pr_review_execution_dedup(
-                                                        &producing.work_item_id,
-                                                        &producing.repo_remote_url,
-                                                    ) {
-                                                        Ok((review_exec, _)) => {
-                                                            self.publisher.kick_scheduler();
-                                                            tracing::info!(
-                                                                execution_id,
-                                                                review_execution_id = %review_exec.id,
-                                                                "legacy reviewer enqueued after batch metadata \
-                                                                 failure",
-                                                            );
-                                                            true
-                                                        }
-                                                        Err(legacy_error)
-                                                            if legacy_error
-                                                                .is::<crate::work::LiveReviewBatchOwnsCycle>() =>
-                                                        {
-                                                            true
-                                                        }
-                                                        Err(legacy_error) => {
-                                                            tracing::warn!(
-                                                                execution_id,
-                                                                ?legacy_error,
-                                                                "failed to create legacy reviewer after batch \
-                                                                 metadata failure",
-                                                            );
-                                                            false
-                                                        }
+                                            } else {
+                                                match self.work_db.create_pr_review_execution_dedup(
+                                                    &producing.work_item_id,
+                                                    &producing.repo_remote_url,
+                                                ) {
+                                                    Ok((review_exec, _)) => {
+                                                        self.publisher.kick_scheduler();
+                                                        tracing::info!(
+                                                            execution_id,
+                                                            review_execution_id = %review_exec.id,
+                                                            "legacy reviewer enqueued after batch metadata \
+                                                             failure",
+                                                        );
+                                                        true
+                                                    }
+                                                    Err(legacy_error)
+                                                        if legacy_error
+                                                            .is::<crate::work::LiveReviewBatchOwnsCycle>() =>
+                                                    {
+                                                        true
+                                                    }
+                                                    Err(legacy_error) => {
+                                                        tracing::warn!(
+                                                            execution_id,
+                                                            ?legacy_error,
+                                                            "failed to create legacy reviewer after batch \
+                                                             metadata failure",
+                                                        );
+                                                        false
                                                     }
                                                 }
                                             }
                                         }
-                                    }
-                                }
-                            } else {
-                                match self.work_db.create_pr_review_execution_dedup(
-                                    &producing.work_item_id,
-                                    &producing.repo_remote_url,
-                                ) {
-                                    Ok((review_exec, true)) => {
-                                        tracing::info!(
-                                            execution_id,
-                                            review_execution_id = %review_exec.id,
-                                            pr_url = %pr_url,
-                                            producing_kind = %producing.kind,
-                                            trigger,
-                                            "pr_review execution enqueued; \
-                                             holding producing task for reviewer pass",
-                                        );
-                                        self.publisher.kick_scheduler();
-                                        true
-                                    }
-                                    Ok((review_exec, false)) => {
-                                        tracing::info!(
-                                            execution_id,
-                                            review_execution_id = %review_exec.id,
-                                            pr_url = %pr_url,
-                                            producing_kind = %producing.kind,
-                                            trigger,
-                                            "pr_review execution already enqueued/in-flight for this \
-                                             item; reusing instead of dispatching a duplicate review",
-                                        );
-                                        true
-                                    }
-                                    Err(err) if err.is::<crate::work::LiveReviewBatchOwnsCycle>() => true,
-                                    Err(err) => {
-                                        tracing::warn!(
-                                            execution_id,
-                                            ?err,
-                                            "failed to create pr_review execution; \
-                                     falling back to immediate in_review",
-                                        );
-                                        false
                                     }
                                 }
                             }
@@ -1846,8 +1790,8 @@ mod observation_seam_tests {
         }
     }
 
-    /// Exercise both scheduling modes with the same parked and unparked fixture.
-    async fn check_parked_completion(park: bool, fanout: bool) {
+    /// Exercise the parked and unparked fixture.
+    async fn check_parked_completion(park: bool) {
         let (dir, db) = open_db_arc();
         let product = create_test_product(&db);
         let chore = create_test_chore(&db, product.id.clone(), "parked completion");
@@ -1871,7 +1815,6 @@ mod observation_seam_tests {
             dir.path().join("feature-flags.toml"),
         ));
         flags.load().unwrap();
-        flags.set("review_batch_fanout", fanout).unwrap();
         let enqueuer = Arc::new(RecordingBatchEnqueuer::default());
         let handler = super::super::tests::integration_handler(db.clone(), PR)
             .with_feature_flags(flags)
@@ -1887,8 +1830,8 @@ mod observation_seam_tests {
         let batches = db.review_batches_for_cycle_root(&chore.id).unwrap();
         assert_eq!(
             enqueuer.calls.load(std::sync::atomic::Ordering::Relaxed),
-            usize::from(fanout && !park),
-            "only an unparked row in fanout mode may call the batch enqueuer"
+            usize::from(!park),
+            "only an unparked row may call the batch enqueuer"
         );
         if park {
             assert_eq!(outcome, StopOutcome::PrDetected { pr_url: PR.into() });
@@ -1901,25 +1844,14 @@ mod observation_seam_tests {
             assert_eq!(status, boss_protocol::TaskStatus::InReview);
         } else {
             assert_eq!(outcome, StopOutcome::ReviewerEnqueued { pr_url: PR.into() });
-            if fanout {
-                assert_eq!(batches.len(), 1, "control: fanout creates a review batch");
-            } else {
-                assert!(has_reviewer, "control: legacy mode creates a pr_review execution");
-                assert!(batches.is_empty());
-            }
+            assert_eq!(batches.len(), 1, "control: admission creates a review batch");
         }
     }
 
     #[tokio::test]
-    async fn parked_row_completion_schedules_no_reviewer() {
-        check_parked_completion(false, false).await;
-        check_parked_completion(true, false).await;
-    }
-
-    #[tokio::test]
     async fn parked_row_completion_schedules_no_review_batch() {
-        check_parked_completion(false, true).await;
-        check_parked_completion(true, true).await;
+        check_parked_completion(false).await;
+        check_parked_completion(true).await;
     }
 
     #[tokio::test]

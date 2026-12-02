@@ -611,12 +611,10 @@ impl WorkerCompletionHandler {
         } else {
             None
         };
-        // In batch mode a hold with no head is one nothing can release, so a
-        // delivery whose head cannot be read fails visibly instead of taking
-        // it. The legacy single-reviewer hold is released by that reviewer's
-        // own verdict and needs no head.
-        if holds_revision_for_review && delivered_head.is_none() && self.feature_flags.is_enabled("review_batch_fanout")
-        {
+        // A revision hold is keyed on the delivered head, so a hold with no
+        // head is one nothing can release: a delivery whose head cannot be
+        // read fails visibly instead of taking it.
+        if holds_revision_for_review && delivered_head.is_none() {
             return self.fail_delivery_with_unreadable_head(execution, &pr_url).await;
         }
 
@@ -1394,91 +1392,75 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
         return;
     }
 
-    if feature_flags.is_enabled("review_batch_fanout") {
-        let decision = super::pr_transition::delta_rereview_decision(feature_flags, work_db, work_item_id);
-        match review_batch_enqueuer
-            .enqueue_with_mode(
-                work_db,
+    let decision = super::pr_transition::delta_rereview_decision(feature_flags, work_db, work_item_id);
+    match review_batch_enqueuer
+        .enqueue_with_mode(
+            work_db,
+            work_item_id,
+            repo_remote_url,
+            pr_url,
+            review_pool_size,
+            decision,
+        )
+        .await
+    {
+        Ok(
+            dispatch @ (crate::work::ReviewBatchDispatch::AdmissionDeferred
+            | crate::work::ReviewBatchDispatch::AlreadyReviewed),
+        ) => {
+            // Nothing was admitted. The marker hands the hold to the
+            // deferred-admission sweep, which retries every pass; this
+            // line is the only record of why the completion left it held.
+            tracing::info!(
+                execution_id = %execution.id,
                 work_item_id,
-                repo_remote_url,
                 pr_url,
-                review_pool_size,
-                decision,
-            )
-            .await
-        {
-            Ok(
-                dispatch @ (crate::work::ReviewBatchDispatch::AdmissionDeferred
-                | crate::work::ReviewBatchDispatch::AlreadyReviewed),
-            ) => {
-                // Nothing was admitted. The marker hands the hold to the
-                // deferred-admission sweep, which retries every pass; this
-                // line is the only record of why the completion left it held.
-                tracing::info!(
-                    execution_id = %execution.id,
-                    work_item_id,
-                    pr_url,
-                    "run_done post-effects: no review batch admitted ({dispatch:?}); holding the task for the \
-                     deferred-admission sweep",
-                );
-                file_admission_deferred_attention(work_db, work_item_id, pr_url);
-            }
-            Ok(dispatch) => {
-                tracing::info!(
-                    work_item_id,
-                    pr_url,
-                    "run_done post-effects: review batch enqueued ({dispatch:?})"
-                );
-                if execution.kind == ExecutionKind::RevisionImplementation
-                    && let crate::work::ReviewBatchDispatch::Created { batch, .. }
-                    | crate::work::ReviewBatchDispatch::ExistingBatch { batch, .. } = &dispatch
-                {
-                    // The batch for this head may be one another row's
-                    // admission created, and it may already have reached its
-                    // decision. The hold is settled against it either way.
-                    super::revision_review_hold::settle_revision_hold(
-                        work_db,
-                        publisher,
-                        work_item_id,
-                        &batch.target_sha,
-                        "run_done_post_effects",
-                    )
-                    .await;
-                }
-                publisher.kick_scheduler();
-            }
-            Err(error) => {
-                tracing::warn!(
-                    work_item_id,
-                    ?error,
-                    "run_done post-effects: failed to create immutable review batch; falling back to legacy reviewer",
-                );
-                if let Err(err) = work_db.create_pr_review_execution_dedup(work_item_id, repo_remote_url) {
-                    tracing::warn!(
-                        work_item_id,
-                        ?err,
-                        "run_done post-effects: failed to create legacy reviewer after batch failure",
-                    );
-                    if !err.is::<crate::work::LiveReviewBatchOwnsCycle>() {
-                        release_pending_review_hold_unconditional(work_db, work_item_id);
-                    }
-                } else {
-                    publisher.kick_scheduler();
-                }
-            }
+                "run_done post-effects: no review batch admitted ({dispatch:?}); holding the task for the \
+                 deferred-admission sweep",
+            );
+            file_admission_deferred_attention(work_db, work_item_id, pr_url);
         }
-    } else {
-        match work_db.create_pr_review_execution_dedup(work_item_id, repo_remote_url) {
-            Ok(_) => publisher.kick_scheduler(),
-            Err(err) => {
+        Ok(dispatch) => {
+            tracing::info!(
+                work_item_id,
+                pr_url,
+                "run_done post-effects: review batch enqueued ({dispatch:?})"
+            );
+            if execution.kind == ExecutionKind::RevisionImplementation
+                && let crate::work::ReviewBatchDispatch::Created { batch, .. }
+                | crate::work::ReviewBatchDispatch::ExistingBatch { batch, .. } = &dispatch
+            {
+                // The batch for this head may be one another row's
+                // admission created, and it may already have reached its
+                // decision. The hold is settled against it either way.
+                super::revision_review_hold::settle_revision_hold(
+                    work_db,
+                    publisher,
+                    work_item_id,
+                    &batch.target_sha,
+                    "run_done_post_effects",
+                )
+                .await;
+            }
+            publisher.kick_scheduler();
+        }
+        Err(error) => {
+            tracing::warn!(
+                work_item_id,
+                ?error,
+                "run_done post-effects: failed to create immutable review batch; falling back to legacy reviewer",
+            );
+            if let Err(err) = work_db.create_pr_review_execution_dedup(work_item_id, repo_remote_url) {
                 tracing::warn!(
                     work_item_id,
                     ?err,
-                    "run_done post-effects: failed to create legacy pr_review execution"
+                    "run_done post-effects: failed to create legacy reviewer after batch failure",
                 );
                 if !err.is::<crate::work::LiveReviewBatchOwnsCycle>() {
                     release_pending_review_hold_unconditional(work_db, work_item_id);
                 }
+            } else {
+                publisher.kick_scheduler();
             }
         }
     }

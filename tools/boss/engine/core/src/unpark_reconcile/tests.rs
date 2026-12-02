@@ -196,6 +196,7 @@ impl Fixture {
                 crate::completion_adapters::completion_collaborators(),
             )
             .with_dispatch_events(events.clone())
+            .with_review_pool_size(1000)
             .with_feature_flags(flags),
         );
         let host = CoreSweepHost::with_remediation(ladder.map(|ladder| ConflictRemediationQueue::new(ladder)));
@@ -211,6 +212,18 @@ impl Fixture {
             .convergence(Arc::new(NoopLiveWorkerConvergence))
             .gh_budget(budget.clone())
             .max_review_cycles(3)
+            .pr_metadata_fetcher(Arc::new(|_| {
+                Box::pin(async {
+                    Ok(serde_json::json!({
+                        "state": "OPEN",
+                        "baseRefOid": "base-1",
+                        "headRefOid": "head-1",
+                        "files": [{"path": "src/lib.rs"}],
+                        "additions": 10,
+                        "deletions": 2,
+                    }))
+                })
+            }))
             .build();
         Self::builder()
             .dir(dir)

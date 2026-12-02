@@ -101,12 +101,11 @@ fn fill_pre_merge_pool(db: &WorkDb, product_id: &str) -> Vec<String> {
     ids
 }
 
-fn fanout_flags(path: &std::path::Path) -> Arc<crate::feature_flags::FeatureFlagsStore> {
+fn test_flags(path: &std::path::Path) -> Arc<crate::feature_flags::FeatureFlagsStore> {
     let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
         path.join("feature-flags.toml"),
     ));
     flags.load().unwrap();
-    flags.set("review_batch_fanout", true).unwrap();
     flags
 }
 
@@ -124,7 +123,7 @@ async fn finalize_pr_transition_holds_on_admission_deferral_then_sweep_admits() 
     let flags_dir = tempdir().unwrap();
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
-        .with_feature_flags(fanout_flags(flags_dir.path()))
+        .with_feature_flags(test_flags(flags_dir.path()))
         .with_review_batch_enqueuer(Arc::new(FixedShaReviewBatchEnqueuer {
             base_sha: "base-sha".to_owned(),
             target_sha: "new-head-sha".to_owned(),
