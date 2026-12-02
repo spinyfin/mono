@@ -5,6 +5,7 @@ import hashlib
 from http.server import ThreadingHTTPServer
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -162,6 +163,28 @@ class SandboxTest(unittest.TestCase):
         del urls["diziet"]
         with self.assertRaises(ValueError):
             DRIFT.check_all(urls, self.installed)
+
+    def run_main(self, value):
+        env = {k: v for k, v in os.environ.items() if k != "CI_LINUX_SANDBOX_STATUS_URLS"}
+        if value is not None:
+            env["CI_LINUX_SANDBOX_STATUS_URLS"] = value
+        return subprocess.run([sys.executable, "-I", str(ROOT / ".buildkite/steps/linux-sandbox-drift.py")],
+                              env=env, capture_output=True, text=True)
+
+    def test_unset_or_empty_urls_warn_and_skip(self):
+        for value in (None, "", "  "):
+            result = self.run_main(value)
+            self.assertEqual(result.returncode, 0)
+            self.assertIn("WARNING", result.stderr)
+            self.assertIn("CI_LINUX_SANDBOX_STATUS_URLS", result.stderr)
+            self.assertIn("linux-agents-runbook.md", result.stderr)
+
+    def test_set_but_incomplete_or_invalid_urls_still_fail(self):
+        partial = json.dumps({"empiricist": "http://127.0.0.1:1/sandbox"})
+        for value in ("{}", partial, "not json"):
+            result = self.run_main(value)
+            self.assertEqual(result.returncode, 1, value)
+            self.assertIn("FAILED", result.stderr)
 
     def test_invalid_json_and_timeout_fail_closed(self):
         for failure in (ValueError("invalid JSON"), TimeoutError("timed out")):
