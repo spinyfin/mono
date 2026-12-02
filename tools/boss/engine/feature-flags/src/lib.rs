@@ -64,7 +64,7 @@ pub use experiments::{
     REVISION_GATE_BAR_AB_SPLIT_FLAG, REVISION_GATE_BAR_EXPERIMENT, SUPERVISOR_STANDARD_TIER_AB_SPLIT_FLAG,
     SUPERVISOR_STANDARD_TIER_EXPERIMENT, TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG, TERSE_WORKER_OUTPUT_EXPERIMENT,
     TOKEN_EXPERIMENTS_FLAG, TREATMENT_BUCKET_LIMIT, WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, WORKER_AUTOCOMPACT_EXPERIMENT,
-    ab_split_flag_name, assign_arm, experiment_spec, experiment_state, is_retired_experiment, is_valid_key, list_experiments,
+    ab_split_flag_name, assign_arm, experiment_state, is_retired_experiment, is_valid_key, list_experiments,
     resolve_arms, resolve_coordinator_arms,
 };
 

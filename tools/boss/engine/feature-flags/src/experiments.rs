@@ -209,11 +209,6 @@ pub struct ExperimentSpec {
     pub primary_stage: &'static str,
 }
 
-/// The registered experiment `key`, or `None` for an unknown key.
-pub fn experiment_spec(key: &str) -> Option<&'static ExperimentSpec> {
-    EXPERIMENTS.iter().find(|spec| spec.key == key)
-}
-
 /// Name of the flag that switches `key` between half of families and all.
 pub fn ab_split_flag_name(key: &str) -> String {
     format!("{key}_ab_split")
