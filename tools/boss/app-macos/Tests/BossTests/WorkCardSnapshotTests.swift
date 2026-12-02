@@ -82,6 +82,7 @@ final class WorkCardSnapshotTests: XCTestCase {
         "mergeQueueState",
         "mergeQueueDetail",
         "mergeIntent",
+        "mergeBlockingState",
         "prMergeableState",
         "conflictResolutionDeferred",
         "reviewGuideLifecycle",
@@ -937,6 +938,27 @@ final class WorkCardSnapshotTests: XCTestCase {
                 mutate: {
                     var t = $0
                     t.mergeIntent = WorkMergeIntent(status: "needs_review", detail: "The PR changed.")
+                    return t
+                }
+            ),
+            Case(
+                name: "mergeBlockingState",
+                context: review,
+                base: {
+                    Self.makeTask(
+                        id: "task_1",
+                        status: "in_review",
+                        prURL: "https://github.com/x/y/pull/4"
+                    )
+                },
+                mutate: {
+                    var t = $0
+                    t.mergeBlockingState = WorkMergeBlockingState(
+                        kind: "conflict",
+                        badgeLabel: "Conflict",
+                        statusLine: "Pull request has merge conflicts",
+                        tooltip: "This pull request has merge conflicts with its base branch."
+                    )
                     return t
                 }
             ),

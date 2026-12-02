@@ -88,6 +88,10 @@ pub fn classify_review_section(task: &Task) -> Option<ReviewSection> {
         || task.blocked_reason.is_some()
         || task.ci_required_state.as_deref() == Some("fail")
         || (task.pr_mergeable_state.as_deref() == Some("conflicting") && !task.conflict_resolution_deferred)
+        || task
+            .merge_blocking_state
+            .as_ref()
+            .is_some_and(|s| s.kind != "resolving_conflict")
         || (task.has_in_progress_revision && task.in_revision_blocked_only);
     if blocked {
         return Some(ReviewSection::Blocked);

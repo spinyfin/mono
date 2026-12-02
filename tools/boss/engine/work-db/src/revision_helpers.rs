@@ -566,7 +566,8 @@ pub(crate) fn attach_in_progress_revision_flag(tasks: &mut [Task], chores: &mut 
 pub(crate) fn attach_ready_for_review_flag(tasks: &mut [Task], chores: &mut [Task]) {
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
         task.ready_for_review = super::review_section::is_ready_ignoring_mergeability(task)
-            && task.pr_mergeable_state.as_deref() == Some("mergeable");
+            && task.pr_mergeable_state.as_deref() == Some("mergeable")
+            && task.merge_blocking_state.is_none();
     }
 }
 
@@ -1540,6 +1541,7 @@ pub(crate) fn attach_task_derived_projections_traced(
     tasks = attach_revision_projections(tasks, &chores);
     attach_in_progress_revision_flag(&mut tasks, &mut chores);
     super::board_patch::attach_conflict_deferral(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
+    crate::merge_blocking::attach(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
     super::auto_stop_notice::attach(conn, &mut tasks, &mut chores, "attach_task_derived_projections");
     attach_ready_for_review_flag(&mut tasks, &mut chores);
     if let Err(err) = attach_ai_reviewing_flag(conn, &mut tasks, &mut chores) {
@@ -1599,6 +1601,7 @@ fn copy_derived_projection_fields(dst: &mut Task, src: &Task) {
     dst.in_revision_blocked_only = src.in_revision_blocked_only;
     dst.has_attachments = src.has_attachments;
     dst.conflict_resolution_deferred = src.conflict_resolution_deferred;
+    dst.merge_blocking_state = src.merge_blocking_state.clone();
     dst.auto_stop_notice = src.auto_stop_notice.clone();
     dst.ai_reviewing = src.ai_reviewing;
     dst.ai_review_stage = src.ai_review_stage.clone();

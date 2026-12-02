@@ -162,6 +162,7 @@ struct WorkCardSnapshot: Equatable {
     let reviewRequiredDetail: String?
     let mergeQueueState: String?
     let mergeQueueDetail: String?
+    let mergeBlockingState: WorkMergeBlockingState?
     let prMergeableState: String?
     let conflictResolutionDeferred: Bool
     let externalRefLink: ExternalRefLinkPresentation?
@@ -307,13 +308,15 @@ struct WorkCardSnapshot: Equatable {
             }
             if task.isInMergingSection {
                 return queueLabel
+                    ?? task.mergeBlockingState?.statusLine
                     ?? context.liveStatus
                     ?? standingMergeRequest
             }
             if MergeQueueDetail.parse(task.mergeQueueDetail)?.disarmError != nil {
-                return queueLabel ?? context.liveStatus ?? endedMergeRequest
+                return queueLabel ?? task.mergeBlockingState?.statusLine ?? context.liveStatus ?? endedMergeRequest
             }
-            return context.liveStatus
+            return task.mergeBlockingState?.statusLine
+                ?? context.liveStatus
                 ?? endedMergeRequest
                 ?? queueLabel
                 ?? standingMergeRequest
@@ -467,6 +470,7 @@ struct WorkCardSnapshot: Equatable {
             reviewRequiredDetail: reviewRequiredDetail,
             mergeQueueState: mergeQueueState,
             mergeQueueDetail: mergeQueueDetail,
+            mergeBlockingState: task.mergeBlockingState,
             prMergeableState: task.prMergeableState,
             conflictResolutionDeferred: task.conflictResolutionDeferred,
             externalRefLink: context.externalRefLink,

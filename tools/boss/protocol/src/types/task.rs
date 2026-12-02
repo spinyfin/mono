@@ -23,6 +23,25 @@ pub struct AiReviewBadge {
     pub findings_markdown: Option<String>,
 }
 
+/// Engine-derived merge-blocking state for a PR card (conflicts, merge-queue
+/// rejection/eviction, or blocked merge intent). Clients render this directly
+/// without re-deriving from raw queue or intent states.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeBlockingState {
+    /// Machine key for styling (`"resolving_conflict"`, `"conflict"`,
+    /// `"queue_rejected_conflict"`, `"queue_rejected_ci"`, `"queue_rejected"`,
+    /// `"merge_blocked"`).
+    pub kind: String,
+    /// Compact plain-language badge label (e.g. `"Conflict"`,
+    /// `"Queue rejected: conflict"`, `"Queue rejected: CI"`,
+    /// `"Resolving conflict"`).
+    pub badge_label: String,
+    /// Plain-language status line for the card, replacing generic wait text.
+    pub status_line: String,
+    /// Plain-language tooltip explaining the blocking state.
+    pub tooltip: String,
+}
+
 /// Discriminator for the `tasks.status` column. Exhaustive match enforces
 /// that every callsite handles new variants explicitly — adding a new status
 /// here produces a compile error at every status-keyed branch that must
@@ -1290,6 +1309,13 @@ pub struct Task {
     /// `review_blocked_reason`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_blocked_category: Option<String>,
+
+    /// Engine-derived merge-blocking state for a PR card (conflicts, merge-queue
+    /// rejection/eviction, or blocked merge intent). `None` when no
+    /// merge-blocking condition applies. Derived during board/item projection;
+    /// never stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_blocking_state: Option<MergeBlockingState>,
 
     /// Resolved doc-link state for this work item, derived from the
     /// task's own `doc_*` columns. Independent of `kind`: any work item

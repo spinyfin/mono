@@ -767,6 +767,41 @@ struct ResolvingConflictsBadge: View {
     }
 }
 
+/// Compact badge for an engine-derived merge-blocking state (`Conflict`,
+/// `Queue rejected: conflict`, `Queue rejected: CI`, `Resolving conflict`, etc.).
+struct MergeBlockingBadge: View {
+    let state: WorkMergeBlockingState
+
+    var isResolving: Bool { state.kind == "resolving_conflict" }
+
+    var systemImage: String {
+        isResolving ? "arrow.triangle.2.circlepath" : "exclamationmark.triangle.fill"
+    }
+
+    var tint: Color {
+        isResolving ? .orange : .red
+    }
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: systemImage)
+                .font(.caption2)
+            Text(state.badgeLabel)
+                .font(.caption.weight(.semibold))
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3)
+        .background(tint.opacity(0.12))
+        .clipShape(Capsule())
+        .layoutPriority(-1)
+        .help(state.tooltip)
+        .accessibilityLabel(state.badgeLabel)
+    }
+}
+
 /// "resolving CI failure" PR-card chip. Rendered on cards routed to the
 /// Doing column because a CI-remediation worker is actively running
 /// against them. Symmetric to [[ResolvingConflictsBadge]] — same visual

@@ -1058,6 +1058,7 @@ mod stuck_activity;
 mod stuck_report;
 mod stuck_snapshot;
 pub use progression_brief_reads::{ExecutionDiagnosis, ProductPrCiSnapshot, ProgressionCreateBudget, StatusAuditRow};
+mod merge_blocking;
 mod sweep_reads;
 mod task_insert;
 mod task_status_audit;

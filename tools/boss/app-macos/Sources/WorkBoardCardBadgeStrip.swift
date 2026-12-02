@@ -49,6 +49,7 @@ struct WorkBoardCardBadgeStripSlice: Equatable {
     let showsTerminalButton: Bool
     let terminalTooltip: String
     let showsMergeWhenReady: Bool
+    let mergeBlockingState: WorkMergeBlockingState?
     let showsDeferredScopeBadge: Bool
     let deferredScopeItems: [DeferredScopeAttention]
     let deferredScopeActionInFlightIDs: Set<String>
@@ -91,6 +92,7 @@ struct WorkBoardCardBadgeStripSlice: Equatable {
         self.showsTerminalButton = snapshot.showsTerminalButton
         self.terminalTooltip = snapshot.terminalTooltip
         self.showsMergeWhenReady = snapshot.showsMergeWhenReady
+        self.mergeBlockingState = snapshot.mergeBlockingState
         self.showsDeferredScopeBadge = snapshot.showsDeferredScopeBadge
         self.deferredScopeItems = snapshot.deferredScopeItems
         self.deferredScopeActionInFlightIDs = snapshot.deferredScopeActionInFlightIDs
@@ -270,6 +272,9 @@ struct WorkBoardCardBadgeStrip: View, @MainActor Equatable {
             }
             if slice.showsMergeWhenReady {
                 MergeWhenReadyControl(isRequesting: isRequestingMerge, onConfirm: { onMergeWhenReady?() })
+            }
+            if let mergeBlockingState = slice.mergeBlockingState {
+                MergeBlockingBadge(state: mergeBlockingState)
             }
             if slice.showsDeferredScopeBadge {
                 DeferredScopeCardBadge(

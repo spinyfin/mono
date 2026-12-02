@@ -129,6 +129,9 @@ struct WorkTask: Identifiable, Hashable {
     /// The standing merge request on this card, when one says something about
     /// it. Mirrors `Task.merge_intent`; see `WorkMergeIntent`.
     var mergeIntent: WorkMergeIntent? = nil
+    /// Engine-derived merge-blocking state (conflict, queue rejection, or
+    /// blocked merge intent). Mirrors `Task.merge_blocking_state`.
+    var mergeBlockingState: WorkMergeBlockingState? = nil
     /// Raw GitHub mergeability at last poll, independent of CI, review, and
     /// merge-queue state. One of `"mergeable"`, `"conflicting"`, or
     /// `"unknown"`; `nil` until the first probe completes. This is the only
@@ -907,4 +910,29 @@ struct WorkMergeIntent: Hashable {
     }
 
     private static func short(_ sha: String) -> String { String(sha.prefix(7)) }
+}
+
+/// Engine-derived merge-blocking state for a PR card (`Task.merge_blocking_state`).
+struct WorkMergeBlockingState: Hashable {
+    var kind: String
+    var badgeLabel: String
+    var statusLine: String
+    var tooltip: String
+
+    static func parse(_ payload: Any?) -> WorkMergeBlockingState? {
+        guard let object = payload as? [String: Any],
+              let kind = object["kind"] as? String,
+              let badgeLabel = object["badge_label"] as? String,
+              let statusLine = object["status_line"] as? String,
+              let tooltip = object["tooltip"] as? String
+        else {
+            return nil
+        }
+        return WorkMergeBlockingState(
+            kind: kind,
+            badgeLabel: badgeLabel,
+            statusLine: statusLine,
+            tooltip: tooltip
+        )
+    }
 }
