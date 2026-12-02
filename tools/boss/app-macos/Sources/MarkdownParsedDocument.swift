@@ -9,6 +9,7 @@ struct PreparedMarkdownKey: Hashable, Sendable {
     let source: String
     let collapsedHeadings: Set<String>
     let baseURL: URL?
+    var automaticBriefFolding = false
 }
 
 /// Pre-parsed heading chunks, attributed content, editorial spacing, and column
@@ -26,14 +27,16 @@ struct PreparedMarkdownDocument: Sendable {
         source: String,
         collapsedHeadings: Set<String>,
         baseURL: URL?,
+        automaticBriefFolding: Bool = false,
         precomputedMeasure: CGFloat? = nil,
         precomputedLineStarts: [String.Index]? = nil
     ) -> PreparedMarkdownDocument {
-        let key = PreparedMarkdownKey(
+        var key = PreparedMarkdownKey(
             source: source,
             collapsedHeadings: collapsedHeadings,
             baseURL: baseURL
         )
+        key.automaticBriefFolding = automaticBriefFolding
         let measure = precomputedMeasure ?? MarkdownDocumentMeasure.forSource(source)
         let lineStarts = precomputedLineStarts ?? MarkdownHeadingSections.lineStarts(in: source)
         do {
@@ -46,10 +49,15 @@ struct PreparedMarkdownDocument: Sendable {
                 in: source,
                 lineStarts: lineStarts
             )
+            let resolvedHeadings = automaticBriefFolding
+                ? Set(headings.map(\.text).filter { $0 == RevisionBriefCollapsibleHeadings.hardRule })
+                : collapsedHeadings
+            key = PreparedMarkdownKey(source: source, collapsedHeadings: resolvedHeadings, baseURL: baseURL)
+            key.automaticBriefFolding = automaticBriefFolding
             let sections = MarkdownHeadingSections.sections(
                 in: source,
                 headings: headings,
-                collapsibleHeadings: collapsedHeadings
+                collapsibleHeadings: resolvedHeadings
             )
             let chunks = sections.map { section -> MarkdownDocumentChunk in
                 let text = String(source[section.range])
@@ -112,6 +120,14 @@ final class PreparedMarkdownCache {
         guard let value = entries[key] else { return nil }
         touch(key)
         return value
+    }
+
+    /// Automatic brief requests can find the resolved key without parsing headings.
+    func getBrief(source: String, baseURL: URL?) -> PreparedMarkdownDocument? {
+        guard let key = order.first(where: {
+            $0.automaticBriefFolding && $0.source == source && $0.baseURL == baseURL
+        }) else { return nil }
+        return get(key)
     }
 
     func insert(_ document: PreparedMarkdownDocument) {

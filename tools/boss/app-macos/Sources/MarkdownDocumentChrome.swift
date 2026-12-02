@@ -257,6 +257,7 @@ private struct StructuredTextHeightKey: PreferenceKey {
 @MainActor
 final class MarkdownChunkAppearProbe {
     private(set) var appeared: Set<Int> = []
+    var columnAppearGenerations: [Int] = []
     func record(_ index: Int) { appeared.insert(index) }
 }
 
@@ -268,6 +269,33 @@ extension EnvironmentValues {
     var markdownChunkAppearProbe: MarkdownChunkAppearProbe? {
         get { self[MarkdownChunkAppearProbeKey.self] }
         set { self[MarkdownChunkAppearProbeKey.self] = newValue }
+    }
+}
+
+/// Optional callback fired when the document's first chunk (plain or collapsed)
+/// appears. Generic hook so callers can measure click-to-content time without
+/// the renderer knowing about them.
+struct MarkdownFirstChunkAppearance: Equatable {
+    let signpost: NavigatorBriefSwitchSignpost
+    let documentID: String
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.signpost === rhs.signpost && lhs.documentID == rhs.documentID
+    }
+
+    @MainActor func callAsFunction() {
+        signpost.end(documentID: documentID)
+    }
+}
+
+private struct MarkdownFirstChunkAppearKey: EnvironmentKey {
+    static var defaultValue: MarkdownFirstChunkAppearance? { nil }
+}
+
+extension EnvironmentValues {
+    var markdownFirstChunkAppear: MarkdownFirstChunkAppearance? {
+        get { self[MarkdownFirstChunkAppearKey.self] }
+        set { self[MarkdownFirstChunkAppearKey.self] = newValue }
     }
 }
 
@@ -290,6 +318,8 @@ private struct MarkdownDocumentColumn: View {
     let documentURL: URL?
     let initialFragment: String?
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.markdownFirstChunkAppear) private var firstChunkAppear
+    @Environment(\.markdownChunkAppearProbe) private var columnProbe
     @Environment(\.markdownRepositoryContext) private var repositoryContext
     let projectShortID: String
     let clickStartTime: Date?
@@ -343,7 +373,10 @@ private struct MarkdownDocumentColumn: View {
     }
 
     private var matchingPrepared: PreparedMarkdownDocument? {
-        guard let preparedDocument, preparedDocument.key == currentPreparedKey else { return nil }
+        guard let preparedDocument,
+              preparedDocument.key.source == source,
+              preparedDocument.key.collapsedHeadings == collapsedByDefaultHeadings,
+              preparedDocument.key.baseURL == baseURL else { return nil }
         return preparedDocument
     }
 
@@ -457,10 +490,15 @@ private struct MarkdownDocumentColumn: View {
             if matchingPrepared == nil {
                 refreshCachedChunks(source: source, headings: collapsedByDefaultHeadings)
             }
-            // Invalidate once after first appearance so the lazily built chunk
-            // views render even though no search corpus is parsed here (the
-            // corpus is built on demand when the find bar opens).
-            highlightGeneration &+= 1
+            // Only the unprepared path needs a nudge: `refreshCachedChunks`
+            // replaces parsed content under unchanged chunk text, and
+            // StructuredText re-parses only when its tagged markup changes. A
+            // prepared document supplies its parsed chunks up front, so bumping
+            // here would re-parse and re-lay-out every visible chunk for nothing.
+            if matchingPrepared == nil {
+                highlightGeneration &+= 1
+            }
+            columnProbe?.columnAppearGenerations.append(highlightGeneration)
             if findState.isActive {
                 syncFindState()
             }
@@ -626,6 +664,14 @@ private struct MarkdownDocumentColumn: View {
 
     @ViewBuilder
     private func chunkView(_ entry: RenderedMarkdownChunk) -> some View {
+        chunkContent(entry)
+            .onAppear {
+                if entry.id == 0 { firstChunkAppear?() }
+            }
+    }
+
+    @ViewBuilder
+    private func chunkContent(_ entry: RenderedMarkdownChunk) -> some View {
         switch entry.chunk {
         case .plain(let text):
             DocumentStructuredText(
@@ -1026,7 +1072,9 @@ private struct DocumentStructuredText: View {
         )
         .textual.textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .onAppear { appearProbe?.record(chunkIndex) }
+        .onAppear {
+            appearProbe?.record(chunkIndex)
+        }
     }
 }
 

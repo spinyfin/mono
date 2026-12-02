@@ -66,6 +66,32 @@ final class MarkdownDocumentChromeTests: XCTestCase {
         XCTAssertFalse(EnvironmentValues().markdownEditorialStyle)
     }
 
+    /// Hosting the column exercises its actual appearance refresh path.
+    func testAppearHighlightNudgeOnlyForUnpreparedDocuments() {
+        let source = "# Heading\n\nBody."
+        let prepared = PreparedMarkdownDocument.prepare(
+            source: source, collapsedHeadings: [], baseURL: nil, automaticBriefFolding: true
+        )
+        for usePrepared in [false, true] {
+            let probe = MarkdownChunkAppearProbe()
+            let view = MarkdownDocumentChrome(
+                title: "Brief", source: source, commentsEnabled: false,
+                preparedDocument: usePrepared ? prepared : nil
+            ).environment(\.markdownChunkAppearProbe, probe)
+            let hosting = NSHostingView(rootView: view)
+            hosting.frame = NSRect(x: 0, y: 0, width: 760, height: 400)
+            let window = NSWindow(contentRect: hosting.frame, styleMask: [], backing: .buffered, defer: false)
+            window.contentView = hosting
+            hosting.layoutSubtreeIfNeeded()
+            let deadline = Date().addingTimeInterval(2)
+            while probe.columnAppearGenerations.isEmpty, Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+            }
+            XCTAssertEqual(probe.columnAppearGenerations, [usePrepared ? 0 : 1])
+            window.contentView = nil
+        }
+    }
+
     func testEditorialTypographyAndCollapsedHeadingMetrics() {
         XCTAssertEqual(
             MarkdownEditorialMetrics.headingScales[0], 3.08, accuracy: 0.0001)
