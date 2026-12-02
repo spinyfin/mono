@@ -1,8 +1,11 @@
 //! Lifecycle closure rules and one-time cleanup migration for `attention_groups`.
 //!
 //! Keeps open attention groups in sync with their members and sources:
-//! - Rule 1: when every member is resolved (dismissed, withdrawn, merged — and
-//!   in the one-time sweep, answered/skipped as well), the group closes.
+//! - Rule 1: when every member is resolved and no answer remains to consume
+//!   (`open` and `answered` counts are both zero, and the group is not
+//!   purely skipped or empty), the group auto-dismisses. Fully answered
+//!   groups stay live until [`super::WorkDb::action_attention_group`]
+//!   submits those answers and terminals the group as `actioned`.
 //! - Rule 2: when a design PR merges, its open design-doc question groups
 //!   resolve (`dismissed_reason = "design_pr_merged"`).
 //! - Rule 3: archiving a project or finishing/archiving the source task
@@ -49,10 +52,18 @@ impl AttentionLifecycleMigrationReport {
 
 /// Dismiss a single non-terminal group inside an open transaction, rejecting
 /// any staged followup proposals so they never sit `proposed` after the group
-/// closes.
+/// closes. Lifecycle callers stamp proposals as `policy` with
+/// `auto-closed: <reason>`; the operator dismiss path uses
+/// [`mark_followup_group_proposals_rejected_in_tx`] directly with `human`.
 pub(super) fn dismiss_group_in_tx(conn: &Connection, group_id: &str, reason: &str, now: &str) -> Result<bool> {
     let members = members_in_tx(conn, group_id)?;
-    mark_followup_group_proposals_rejected_in_tx(conn, group_id, &members)?;
+    mark_followup_group_proposals_rejected_in_tx(
+        conn,
+        group_id,
+        &members,
+        boss_protocol::ProposalDecider::Policy,
+        &format!("auto-closed: {reason}"),
+    )?;
     let changed = conn.execute(
         "UPDATE attention_groups
             SET state = 'dismissed',
@@ -75,9 +86,9 @@ fn collect_ids(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> R
 ///
 /// Matches any open/partially-answered `question` group tied to `task` (either
 /// directly via `source_task_id` / `association_task_id`, via a revision of
-/// `task`, or as a project-scoped `design_doc` group on `task.project_id` whose
-/// `source_task_id` is unset or whose `source_doc_path` matches the project's
-/// design doc).
+/// `task`, or as a project-scoped `design_doc` group with no source task whose
+/// `source_doc_path` is already used by a group sourced from `task`). Other
+/// design tasks in the same project keep their own open groups.
 pub(crate) fn resolve_design_doc_question_groups_for_merge_in_tx(
     conn: &Connection,
     task: &Task,
@@ -97,14 +108,16 @@ pub(crate) fn resolve_design_doc_question_groups_for_merge_in_tx(
                     OR (
                         g.source_kind = 'design_doc'
                         AND g.association_project_id = ?2
-                        AND (
-                            g.source_task_id IS NULL
-                            OR EXISTS (
-                                SELECT 1 FROM projects p
-                                 WHERE p.id = ?2
-                                   AND p.design_doc_path IS NOT NULL
-                                   AND p.design_doc_path = g.source_doc_path
-                            )
+                        AND g.source_task_id IS NULL
+                        AND g.source_doc_path IS NOT NULL
+                        AND EXISTS (
+                            SELECT 1 FROM attention_groups linked
+                             WHERE linked.source_kind = 'design_doc'
+                               AND linked.source_doc_path = g.source_doc_path
+                               AND (
+                                   linked.source_task_id = ?1
+                                   OR linked.association_task_id = ?1
+                               )
                         )
                     )
                 )",
@@ -231,6 +244,25 @@ pub(crate) fn withdraw_open_worker_question_groups_for_task_in_tx(
         }
     }
     Ok(closed)
+}
+
+/// Rule 1 auto-dismiss predicate, shared by group-state recomputation and the
+/// one-time migration sweep.
+///
+/// A group auto-dismisses when no member still needs operator action: zero
+/// `open` members, zero `answered` members waiting to be consumed by
+/// `WorkDb::action_attention_group`, and not a purely-skipped or empty group
+/// (those stay live so the operator can still submit or edit). Followup
+/// members whose proposals were accepted (`answer_state = answered`) keep
+/// the group actionable until it is actioned.
+pub(super) fn members_auto_dismiss_group(members: &[Attention]) -> bool {
+    if members.is_empty() {
+        return false;
+    }
+    let open = members.iter().any(|m| m.answer_state == "open");
+    let answered = members.iter().any(|m| m.answer_state == "answered");
+    let all_skipped = members.iter().all(|m| m.answer_state == "skipped");
+    !open && !answered && !all_skipped
 }
 
 /// Choose the most specific dismissal reason from a resolved group's member
@@ -397,9 +429,10 @@ pub fn migrate_with_report(conn: &Connection) -> Result<AttentionLifecycleMigrat
         }
     }
 
-    // 5. Rule 1: any remaining open / partially_answered group (any kind) with
-    //    no `open` members left (every member is answered, withdrawn, dismissed,
-    //    skipped, or merged — or the group has zero members).
+    // 5. Rule 1: remaining open / partially_answered groups whose members
+    //    match the runtime auto-dismiss predicate (no open answers left to
+    //    consume). Fully answered question groups and accepted followup
+    //    groups stay live until they are actioned.
     let resolved_member_ids = collect_ids(
         conn,
         "SELECT g.id
@@ -414,6 +447,9 @@ pub fn migrate_with_report(conn: &Connection) -> Result<AttentionLifecycleMigrat
     )?;
     for id in resolved_member_ids {
         let members = members_in_tx(conn, &id)?;
+        if !members_auto_dismiss_group(&members) {
+            continue;
+        }
         let reason = resolved_members_reason(&members);
         if dismiss_group_in_tx(conn, &id, reason, &now)? {
             report.members_resolved += 1;

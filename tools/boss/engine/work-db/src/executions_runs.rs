@@ -814,6 +814,19 @@ impl WorkDb {
     /// so callers can push live updates when needed.
     pub fn resolve_open_work_item_attention_kind(&self, kind: &str) -> Result<Vec<WorkAttentionItem>> {
         let mut conn = self.connect()?;
+        let has_open: bool = conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM work_attention_items
+                  WHERE work_item_id IS NOT NULL
+                    AND kind = ?1
+                    AND status = 'open'
+             )",
+            [kind],
+            |row| row.get(0),
+        )?;
+        if !has_open {
+            return Ok(Vec::new());
+        }
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let ids: Vec<String> = {
             let mut stmt = tx.prepare(
@@ -828,15 +841,9 @@ impl WorkDb {
             tx.commit()?;
             return Ok(Vec::new());
         }
-        let now = now_string();
+        resolve_work_attention_kind_in_tx(&tx, None, kind)?;
         let mut resolved = Vec::with_capacity(ids.len());
         for id in &ids {
-            tx.execute(
-                "UPDATE work_attention_items
-                    SET status = 'resolved', resolved_at = COALESCE(resolved_at, ?2)
-                  WHERE id = ?1 AND status = 'open'",
-                params![id, now],
-            )?;
             if let Some(item) = query_attention_item(&tx, id)? {
                 resolved.push(item);
             }

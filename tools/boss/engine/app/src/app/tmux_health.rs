@@ -36,7 +36,7 @@ impl ServerState {
         match boss_tmux::Tmux::resolve(&self.tmux_socket_path) {
             Ok(tmux) => {
                 let probe = boss_engine_runtime::tmux_health::probe_installed(&tmux).await;
-                installed_ok = matches!(probe, VersionProbe::Version(_));
+                installed_ok = installed_probe_clears_health_notice(&probe);
                 issues.extend(tracker.evaluate("Installed tmux", probe, N));
                 servers.retain(|old| old.socket_path() != tmux.socket_path());
                 servers.push(tmux);
@@ -68,6 +68,18 @@ impl ServerState {
         if changed {
             self.broadcast_engine_health().await;
         }
+    }
+}
+
+/// Clear the product-level tmux notice only when preflight would classify
+/// the installed binary as dispatch-ready. A parseable version below the
+/// minimum still blocks dispatch, so it must leave the notice in place.
+fn installed_probe_clears_health_notice(probe: &boss_engine_runtime::tmux_health::VersionProbe) -> bool {
+    match probe {
+        boss_engine_runtime::tmux_health::VersionProbe::Version(output) => {
+            boss_engine_runtime::tmux_preflight::installed_version_is_dispatch_ready(output)
+        }
+        _ => false,
     }
 }
 
@@ -115,5 +127,22 @@ mod tests {
                 assert!(merged[0].body.contains(source), "{installed} / {server:?}: {source}");
             }
         }
+    }
+
+    #[test]
+    fn unsupported_parseable_tmux_keeps_the_health_notice() {
+        use boss_engine_runtime::tmux_health::VersionProbe;
+        assert!(!installed_probe_clears_health_notice(&VersionProbe::Version(
+            "tmux 3.1".to_owned()
+        )));
+        assert!(!installed_probe_clears_health_notice(&VersionProbe::Failed(
+            "version probe failed".to_owned()
+        )));
+        assert!(installed_probe_clears_health_notice(&VersionProbe::Version(
+            "tmux 3.2".to_owned()
+        )));
+        assert!(installed_probe_clears_health_notice(&VersionProbe::Version(
+            "tmux 3.8".to_owned()
+        )));
     }
 }

@@ -898,6 +898,7 @@ pub(crate) fn mark_followup_proposal_decided_in_tx(
     source_proposal_id: Option<&str>,
     applied_ref: Option<&str>,
     decision_reason: &str,
+    decided_by: ProposalDecider,
 ) -> Result<()> {
     let Some(proposal_id) = source_proposal_id else {
         return Ok(());
@@ -915,7 +916,7 @@ pub(crate) fn mark_followup_proposal_decided_in_tx(
         params![
             proposal_id,
             state.as_str(),
-            boss_protocol::ProposalDecider::Human.as_str(),
+            decided_by.as_str(),
             decision_reason,
             applied_ref,
             now,

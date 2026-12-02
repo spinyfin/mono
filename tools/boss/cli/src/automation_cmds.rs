@@ -1408,7 +1408,7 @@ mod attention_member_view_tests {
 
     #[test]
     fn member_view_extracts_question_options_recommendation_and_status() {
-        let prompt = "Question from T10 Migrate store\n\n\
+        let prompt = "Question from Migrate store\n\n\
             Which rollout should the migration use?\n\n\
             Context:\nTwo rollout modes exist.\n\
             Recommendation:\nI recommend Gradual because it limits blast radius.\n\

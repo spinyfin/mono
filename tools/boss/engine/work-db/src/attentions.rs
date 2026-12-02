@@ -363,14 +363,14 @@ fn insert_member(conn: &Connection, group_id: &str, ordinal: i64, input: &Create
 
 /// Recompute and persist a non-terminal group's `state` from its members:
 /// - `open` while every member is untouched (or there are no members yet),
-/// - `dismissed` once every member has been dismissed/withdrawn/merged (zero
-///   `open` and zero `answered` members, and not purely `skipped`), so group
-///   state follows its members automatically without leaving an empty shell
-///   open,
+/// - `dismissed` once [`lifecycle::members_auto_dismiss_group`] is true
+///   (zero `open` and zero `answered` members, and not purely `skipped`),
 /// - `partially_answered` once any member has been touched while either open
 ///   members remain or answered/skipped members await [`WorkDb::action_attention_group`].
 ///
-/// Terminal groups (`actioned`/`dismissed`) are left untouched.
+/// Fully answered groups stay `partially_answered` until action consumes the
+/// answers and terminals the group as `actioned`. Terminal groups
+/// (`actioned`/`dismissed`) are left untouched.
 fn recompute_group_state(conn: &Connection, group_id: &str, dismiss_reason: Option<&str>) -> Result<()> {
     let state: String = conn.query_row("SELECT state FROM attention_groups WHERE id = ?1", [group_id], |row| {
         row.get(0)
@@ -384,18 +384,13 @@ fn recompute_group_state(conn: &Connection, group_id: &str, dismiss_reason: Opti
         return Ok(());
     }
     let open_count = members.iter().filter(|m| m.answer_state == "open").count();
-    let answered_count = members.iter().filter(|m| m.answer_state == "answered").count();
-    let skipped_count = members.iter().filter(|m| m.answer_state == "skipped").count();
 
     if open_count == members.len() {
         conn.execute("UPDATE attention_groups SET state = 'open' WHERE id = ?1", [group_id])?;
         return Ok(());
     }
 
-    // When zero open members and zero answered members remain — and at least
-    // one member was dismissed, withdrawn, or merged (not purely skipped, which
-    // still lets the user edit or submit-to-dismiss) — close the group.
-    if open_count == 0 && answered_count == 0 && skipped_count < members.len() {
+    if lifecycle::members_auto_dismiss_group(&members) {
         let now = now_string();
         let reason = dismiss_reason
             .map(str::trim)
@@ -679,7 +674,13 @@ impl WorkDb {
         // followup" outcome) would otherwise sit `proposed` forever. Stamp
         // them `rejected` here instead.
         let members = members_in_tx(&tx, &group.id)?;
-        mark_followup_group_proposals_rejected_in_tx(&tx, &group.id, &members)?;
+        mark_followup_group_proposals_rejected_in_tx(
+            &tx,
+            &group.id,
+            &members,
+            boss_protocol::ProposalDecider::Human,
+            &format!("human dismissed attention group {} without actioning", group.id),
+        )?;
         let now = now_string();
         tx.execute(
             "UPDATE attention_groups
@@ -810,16 +811,13 @@ fn members_in_tx(conn: &Connection, group_id: &str) -> Result<Vec<Attention>> {
 /// non-followup group is inert for the same reason.
 fn mark_followup_group_proposals_rejected_in_tx(
     conn: &Connection,
-    group_id: &str,
+    _group_id: &str,
     members: &[Attention],
+    decided_by: boss_protocol::ProposalDecider,
+    decision_reason: &str,
 ) -> Result<()> {
     for m in members {
-        mark_followup_proposal_decided_in_tx(
-            conn,
-            m.source_proposal_id.as_deref(),
-            None,
-            &format!("human dismissed attention group {group_id} without actioning"),
-        )?;
+        mark_followup_proposal_decided_in_tx(conn, m.source_proposal_id.as_deref(), None, decision_reason, decided_by)?;
     }
     Ok(())
 }
@@ -1402,6 +1400,7 @@ fn action_followup_group(
             m.source_proposal_id.as_deref(),
             Some(created.id.as_str()),
             &decision_reason,
+            boss_protocol::ProposalDecider::Human,
         )?;
         created_ids.push(created.id);
     }
@@ -1424,6 +1423,7 @@ fn action_followup_group(
                 },
                 group.id
             ),
+            boss_protocol::ProposalDecider::Human,
         )?;
     }
 
@@ -1762,6 +1762,9 @@ impl WorkDb {
             return Ok(false);
         }
         let members = members_in_tx(conn, group_id)?;
+        if !lifecycle::members_auto_dismiss_group(&members) {
+            return Ok(false);
+        }
         let reason = lifecycle::resolved_members_reason(&members);
         let now = now_string();
         lifecycle::dismiss_group_in_tx(conn, group_id, reason, &now)

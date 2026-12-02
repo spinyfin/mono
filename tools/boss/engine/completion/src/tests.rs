@@ -2414,3 +2414,133 @@ pub fn memory_db() -> (WorkDb, String) {
     let product = create_test_product(&db);
     (db, product.id)
 }
+
+#[tokio::test]
+async fn merged_design_pr_skips_design_doc_question_reconcile() {
+    use crate::work::{CreateProjectInput, TaskKind};
+
+    struct CountingAttentionsDetection {
+        reconcile: AtomicUsize,
+        backstop: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl boss_observation_contracts::AttentionsDetection for CountingAttentionsDetection {
+        async fn reconcile_design_doc_questions(
+            &self,
+            _: &WorkDb,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: bool,
+        ) -> boss_observation_contracts::AttentionsCreated {
+            self.reconcile.fetch_add(1, Ordering::SeqCst);
+            None
+        }
+
+        async fn extract_doc_questions_backstop(
+            &self,
+            _: &WorkDb,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: bool,
+        ) -> boss_observation_contracts::AttentionsCreated {
+            self.backstop.fetch_add(1, Ordering::SeqCst);
+            None
+        }
+
+        async fn reconcile_task_followups(
+            &self,
+            _: &WorkDb,
+            _: &str,
+            _: &str,
+            _: Option<&Path>,
+            _: Option<&str>,
+        ) -> boss_observation_contracts::AttentionsCreated {
+            None
+        }
+
+        async fn extract_followups_backstop(
+            &self,
+            _: &WorkDb,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+        ) -> boss_observation_contracts::AttentionsCreated {
+            None
+        }
+    }
+
+    let workspace = tempdir().unwrap();
+    let dir = tempdir().unwrap();
+    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let product = create_test_product(&db);
+    let project = db
+        .create_project(
+            CreateProjectInput::builder()
+                .product_id(product.id.clone())
+                .name("Design project")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    let design = db
+        .list_tasks(&product.id, Some(&project.id), None, false)
+        .unwrap()
+        .into_iter()
+        .find(|task| task.kind == TaskKind::Design)
+        .expect("project creates a design task");
+    let pr_url = "https://github.com/spinyfin/mono/pull/9102";
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = ?2 WHERE id = ?1",
+            rusqlite::params![design.id, pr_url],
+        )
+        .unwrap();
+    let execution = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(design.id.clone())
+                .kind(crate::work::ExecutionKind::ProjectDesign)
+                .status(crate::work::ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    let (execution, run) = db
+        .start_execution_run(
+            &execution.id,
+            "worker-1",
+            "mono",
+            "lease-1",
+            "mono-agent-001",
+            workspace.path().to_str().unwrap(),
+        )
+        .unwrap();
+    finish_run_worker_pane_alive(&db, &execution.id, &run.id, Some("spawned worker pane"));
+
+    let detection = Arc::new(CountingAttentionsDetection {
+        reconcile: AtomicUsize::new(0),
+        backstop: AtomicUsize::new(0),
+    });
+    let mut collaborators = CompletionCollaborators::noop();
+    collaborators.attentions_detection = detection.clone();
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(Some(pr_url)))
+        .handler
+        .with_collaborators(collaborators);
+
+    let outcome = handler
+        .finalize_pr_transition(&execution.id, pr_url.to_owned(), WorkerPrCompletionTarget::Done, "test")
+        .await;
+    assert!(
+        !matches!(outcome, StopOutcome::DbError),
+        "finalize must succeed; got {outcome:?}"
+    );
+    assert_eq!(
+        detection.reconcile.load(Ordering::SeqCst),
+        0,
+        "merged design PRs must not open new design-doc question groups"
+    );
+    assert_eq!(detection.backstop.load(Ordering::SeqCst), 0);
+}

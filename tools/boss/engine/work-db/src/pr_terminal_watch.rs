@@ -569,6 +569,38 @@ mod tests {
     }
 
     #[test]
+    fn settling_orphaned_revisions_dismisses_their_question_groups() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let root = create_test_chore_manual(&db, product.id, "owner of the merged PR");
+        set_task(&db, &root.id, "archived", Some(PR));
+        let findings = revision(&db, "task_rev_questions", &root.id, "in_review", None);
+        let (_a, group) = db
+            .create_attention(
+                CreateAttentionInput::builder()
+                    .kind("question")
+                    .group_key(format!("worker_question|{findings}"))
+                    .association_task_id(&findings)
+                    .source_task_id(&findings)
+                    .source_kind("task_transcript")
+                    .question_type("yes_no")
+                    .prompt_text("Still open on the orphaned revision?")
+                    .build(),
+            )
+            .unwrap();
+
+        db.settle_orphaned_revisions_after_pr_close(&root.id, PR, PrClose::Merged)
+            .unwrap();
+
+        let closed = db.get_attention_group(&group.id).unwrap();
+        assert_eq!(closed.state, "dismissed");
+        assert_eq!(
+            closed.dismissed_reason.as_deref(),
+            Some(crate::attentions::lifecycle::REASON_SOURCE_TASK_DONE)
+        );
+    }
+
+    #[test]
     fn merged_pr_settles_revisions_of_a_deleted_root_and_spares_a_live_one() {
         let (_dir, db) = open_db();
         let product = create_test_product(&db);

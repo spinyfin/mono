@@ -635,6 +635,12 @@ pub fn resolve_revision_on_parent_close(
                    AND deleted_at IS NULL",
                 params![rev.id, now],
             )?;
+            attentions::lifecycle::dismiss_open_question_groups_for_task_in_tx(
+                conn,
+                &rev.id,
+                attentions::lifecycle::REASON_SOURCE_TASK_DONE,
+                now,
+            )?;
             comments::reconcile_comments_for_task(conn, &rev.id, comments::CommentReconcileOutcome::Resolved, now)?;
             tracing::info!(
                 revision_id = %rev.id,
