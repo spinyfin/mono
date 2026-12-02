@@ -15,26 +15,18 @@ set -euo pipefail
 # nothing it passes to bazel is a credential. checkleft and
 # repobin build the tools they then run, which downloads those outputs as usual.
 #
-# Build bin/checkleft in opt rather than fastbuild: a fastbuild checkleft is
-# much slower because its embedded wasmtime/Cranelift JIT runs unoptimized
-# (~17x slower per docs/investigations/checkleft-lib-test-wasm-compile-timeout.md).
+# Use the shared checkleft step configuration (fastbuild + pipelined Rust
+# compilation) across repobin bootstrap, checkleft provisioning, and lint/rust's
+# aspect build + artifact query so Bazel never discards its analysis cache
+# mid-step. bin/checkleft points at //tools/checkleft:checkleft_opt, whose
+# target-level transition keeps checkleft's embedded Wasmtime/Cranelift runtime
+# compiled in opt (~17x faster per
+# docs/investigations/checkleft-lib-test-wasm-compile-timeout.md) without
+# switching the top-level configuration.
 # Do not set CI_BAZEL_VERIFY_ONLY: ci-strip is not used here.
-CI_BAZEL_STEP_FLAGS="--compilation_mode=opt"
+CI_BAZEL_CHECKLEFT=1
 CI_REMOTE_EXECUTION_ALLOWED=1
 source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"
-
-# checkleft's own bazel invocations (lint/rust's aspect build and artifact
-# query) read CI_BAZEL_FLAGS. Run those in fastbuild with pipelined Rust
-# compilation so Clippy needs only unoptimized dependency metadata (see
-# third_party/patches/rules_rust-0.70.0-clippy-metadata.patch); optimized,
-# non-pipelined dependency objects made lint/rust time out in CI. These flags
-# come last, so they win over the opt above, and they apply to both the aspect
-# build and the artifact query, so the manifest needs no per-invocation
-# compilation_mode or pipelining override. Only the checkleft executable
-# (REPOBIN_BAZEL_BUILD_FLAGS) stays opt; pipelining is kept identical there.
-CI_CHECKLEFT_LINT_FLAGS="--compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true"
-export CI_BAZEL_FLAGS="$CI_BAZEL_FLAGS $CI_CHECKLEFT_LINT_FLAGS"
-export REPOBIN_BAZEL_BUILD_FLAGS="$REPOBIN_BAZEL_BUILD_FLAGS --@rules_rust//rust/settings:pipelined_compilation=true"
 
 echo "--- [checks] running checks"
 # checkleft already defaults --show-progress off outside an interactive

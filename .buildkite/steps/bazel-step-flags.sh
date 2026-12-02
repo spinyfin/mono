@@ -16,20 +16,29 @@
 #
 # A step may set CI_BAZEL_STEP_FLAGS before sourcing ci-env.sh; a non-empty
 # value is used as-is. Otherwise:
+#   CI_BAZEL_CHECKLEFT=1    → --compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true
+#                             (shared by checks.sh and integrity-checkleft.sh so
+#                             repobin bootstrap, checkleft provisioning, and
+#                             lint/rust aspect build + cquery stay on one
+#                             configuration; //tools/checkleft:checkleft_opt
+#                             keeps checkleft's Wasmtime runtime in opt via a
+#                             target-level transition)
 #   CI_BAZEL_VERIFY_ONLY=1  → --config=ci-strip --compilation_mode=fastbuild
 #                             (matches bazel_verify_only)
 #   unset                   → --compilation_mode=fastbuild
 #                             (fallback for a step that sets neither variable)
-# Checkleft steps (`checks.sh`, `integrity-checkleft.sh`) and release steps set
-# CI_BAZEL_STEP_FLAGS=--compilation_mode=opt: checkleft's embedded
-# wasmtime/Cranelift JIT is much slower when unoptimized, and release steps
-# match `bazel build -c opt`. --config=release and credential --defines stay on
+# Release steps set CI_BAZEL_STEP_FLAGS=--compilation_mode=opt to match
+# `bazel build -c opt`. --config=release and credential --defines stay on
 # the Boss.app compile only: they stamp the binary and embed secrets, and must
 # not re-key tool-install. That command is the documented exception.
 
 ci_resolve_bazel_step_flags() {
   if [[ -n "${CI_BAZEL_STEP_FLAGS:-}" ]]; then
     printf '%s\n' "$CI_BAZEL_STEP_FLAGS"
+    return 0
+  fi
+  if [[ "${CI_BAZEL_CHECKLEFT:-}" == "1" ]]; then
+    printf '%s\n' "--compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true"
     return 0
   fi
   if [[ "${CI_BAZEL_VERIFY_ONLY:-}" == "1" ]]; then

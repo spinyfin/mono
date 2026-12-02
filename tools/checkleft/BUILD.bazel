@@ -3,6 +3,7 @@ load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("//tools/checkleft/musl:transition.bzl", "musl_binary")
 load("//tools/checkleft/wasm:defs.bzl", "precompiled_cwasm_dir")
+load(":opt_transition.bzl", "opt_binary")
 
 exports_files(["Cargo.toml"])
 
@@ -128,6 +129,18 @@ rust_binary(
     deps = [
         ":checkleft_lib",
     ] + all_crate_deps(normal = True),
+)
+
+# Optimized wrapper for repobin dispatch (REPOBIN.toml). Transitions `:checkleft`
+# to `-c opt` with default pipelining so Wasmtime/Cranelift stays fast and shares
+# opt action keys with release builds, while callers (CI checkleft steps and
+# local workspaces) keep a single top-level fastbuild configuration without
+# discarding Bazel's analysis cache. Marked `manual` so wildcard `bazel build //...`
+# does not pay for a second opt compile during ordinary fastbuild runs.
+opt_binary(
+    name = "checkleft_opt",
+    binary = ":checkleft",
+    tags = ["manual"],
 )
 
 # Test-only twin of `:checkleft`, linked against `:checkleft_lib_test_support`

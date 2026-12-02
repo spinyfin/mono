@@ -36,7 +36,11 @@ include:
 # either here discards analysis and makes dependencies differ from normal builds.
 # A workspace that enables pipelined_compilation gets metadata-only dependency
 # builds for Clippy via third_party/patches/rules_rust-0.70.0-clippy-metadata.patch;
-# this repository's CI checks step passes it in the flags checkleft forwards.
+# this repository's CI checkleft steps (checks.sh and integrity-checkleft.sh)
+# pass fastbuild + pipelined_compilation=true via CI_BAZEL_CHECKLEFT=1 in
+# bazel-step-flags.sh. External consumers whose CI sets --compilation_mode=opt
+# in CI_BAZEL_FLAGS inherit opt unless their CI step configures fastbuild /
+# pipelining explicitly.
 #
 # Scope note: clippy diagnoses the whole owning crate, so artifacts may carry
 # findings for files that did not change. The runner's change-scope filter

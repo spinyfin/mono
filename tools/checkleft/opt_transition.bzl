@@ -1,0 +1,49 @@
+"""Starlark transition to build checkleft optimized while preserving the caller's top-level config."""
+
+_PIPELINED_COMPILATION = str(Label("@rules_rust//rust/settings:pipelined_compilation"))
+
+def _opt_transition_impl(_settings, _attr):
+    return {
+        "//command_line_option:compilation_mode": "opt",
+        _PIPELINED_COMPILATION: False,
+    }
+
+opt_transition = transition(
+    implementation = _opt_transition_impl,
+    inputs = [],
+    outputs = [
+        "//command_line_option:compilation_mode",
+        _PIPELINED_COMPILATION,
+    ],
+)
+
+def _opt_binary_impl(ctx):
+    binary = ctx.attr.binary[0]
+    src = binary[DefaultInfo].files_to_run.executable
+    out = ctx.actions.declare_file(ctx.label.name)
+    ctx.actions.symlink(
+        output = out,
+        target_file = src,
+        is_executable = True,
+    )
+    return [
+        DefaultInfo(
+            executable = out,
+            runfiles = binary[DefaultInfo].default_runfiles,
+        ),
+    ]
+
+opt_binary = rule(
+    implementation = _opt_binary_impl,
+    executable = True,
+    attrs = {
+        "binary": attr.label(
+            mandatory = True,
+            executable = True,
+            cfg = opt_transition,
+        ),
+        "_allowlist_function_transition": attr.label(
+            default = "@bazel_tools//tools/allowlists/function_transition_allowlist",
+        ),
+    },
+)

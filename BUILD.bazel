@@ -25,6 +25,11 @@ exports_files(
 # `tools/boss/CHECKS.yaml`) because `scope: changeset` is only honoured
 # there.
 exports_files(
+    ["REPOBIN.toml"],
+    visibility = ["//.buildkite/steps/tests:__pkg__"],
+)
+
+exports_files(
     ["CHECKS.yaml"],
     visibility = [
         "//tools/boss/engine/core:__pkg__",

@@ -16,10 +16,10 @@ target = "//tools/boss/bossctl:bossctl"
 target = "//tools/changelog:changelog"
 
 [tools.checkleft]
-target = "//tools/checkleft:checkleft"
+target = "//tools/checkleft:checkleft_opt"
 
 [tools.checks]
-target = "//tools/checkleft:checkleft"
+target = "//tools/checkleft:checkleft_opt"
 
 [tools.cube]
 target = "//tools/cube:cube"

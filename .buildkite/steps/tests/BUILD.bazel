@@ -67,6 +67,7 @@ sh_test(
     size = "small",
     srcs = ["bazel_step_flags_test.sh"],
     data = [
+        "//:REPOBIN.toml",
         "//.buildkite/steps:bazel-build-test.sh",
         "//.buildkite/steps:bazel-step-flags.sh",
         "//.buildkite/steps:boss-release.sh",

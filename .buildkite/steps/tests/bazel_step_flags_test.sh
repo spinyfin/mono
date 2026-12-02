@@ -19,11 +19,11 @@ fail() {
   failures=$((failures + 1))
 }
 
-# Run the resolver in a subshell so cases cannot leak VERIFY_ONLY / STEP_FLAGS
-# into each other. Each optional argument is a VAR=value assignment.
+# Run the resolver in a subshell so cases cannot leak VERIFY_ONLY / CHECKLEFT /
+# STEP_FLAGS into each other. Each optional argument is a VAR=value assignment.
 resolve_with() {
   (
-    unset CI_BAZEL_VERIFY_ONLY CI_BAZEL_STEP_FLAGS
+    unset CI_BAZEL_VERIFY_ONLY CI_BAZEL_CHECKLEFT CI_BAZEL_STEP_FLAGS
     local assign
     for assign in "$@"; do
       export "${assign?}"
@@ -51,12 +51,18 @@ expect_resolve "--compilation_mode=fastbuild" "default (unspecified)"
 expect_resolve "--config=ci-strip --compilation_mode=fastbuild" \
   "CI_BAZEL_VERIFY_ONLY=1 matches bazel_verify_only" \
   "CI_BAZEL_VERIFY_ONLY=1"
+expect_resolve "--compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true" \
+  "CI_BAZEL_CHECKLEFT=1 selects shared fastbuild + pipelined configuration" \
+  "CI_BAZEL_CHECKLEFT=1"
 expect_resolve "--compilation_mode=opt" \
   "explicit CI_BAZEL_STEP_FLAGS wins" \
   "CI_BAZEL_STEP_FLAGS=--compilation_mode=opt"
 expect_resolve "--compilation_mode=opt" \
   "explicit CI_BAZEL_STEP_FLAGS wins over VERIFY_ONLY" \
   "CI_BAZEL_VERIFY_ONLY=1" "CI_BAZEL_STEP_FLAGS=--compilation_mode=opt"
+expect_resolve "--compilation_mode=opt" \
+  "explicit CI_BAZEL_STEP_FLAGS wins over CHECKLEFT" \
+  "CI_BAZEL_CHECKLEFT=1" "CI_BAZEL_STEP_FLAGS=--compilation_mode=opt"
 
 # --- ci-env.sh wiring ---------------------------------------------------------
 
@@ -128,10 +134,49 @@ for script in bazel-build-test.sh mac-app-build.sh integrity-bazel.sh verify-bos
 done
 
 for script in checks.sh integrity-checkleft.sh; do
-  assert_before_source "$script" '^CI_BAZEL_STEP_FLAGS="--compilation_mode=opt"' \
-    "checkleft step ${script} must set opt before sourcing"
+  assert_before_source "$script" '^CI_BAZEL_CHECKLEFT=1' \
+    "checkleft step ${script} must set CI_BAZEL_CHECKLEFT=1 before sourcing"
+  assert_absent "$script" '^CI_BAZEL_STEP_FLAGS=' \
+    "checkleft step ${script} must use CI_BAZEL_CHECKLEFT=1, not an explicit STEP_FLAGS override"
   assert_absent "$script" '^CI_BAZEL_VERIFY_ONLY=1' \
     "checkleft step ${script} must not select ci-strip"
+  assert_absent "$script" 'CI_BAZEL_FLAGS=' \
+    "checkleft step ${script} must not mutate CI_BAZEL_FLAGS after ci-env.sh (would switch configuration between bootstrap, provisioning, and lint)"
+  assert_absent "$script" 'REPOBIN_BAZEL_BUILD_FLAGS=' \
+    "checkleft step ${script} must not mutate REPOBIN_BAZEL_BUILD_FLAGS after ci-env.sh (would switch configuration between bootstrap, provisioning, and lint)"
+done
+
+# Verify that bootstrap (CI_BAZEL_FLAGS), provisioning (REPOBIN_BAZEL_FLAGS +
+# REPOBIN_BAZEL_BUILD_FLAGS), and Clippy (CI_BAZEL_FLAGS) all receive the exact
+# same effective flags under CI_BAZEL_CHECKLEFT=1.
+base_flags="--config=ci-linux --experimental_disk_cache_gc_max_size=100G"
+checkleft_step_flags="$(resolve_with "CI_BAZEL_CHECKLEFT=1")"
+bootstrap_and_clippy_flags="${base_flags} ${checkleft_step_flags}"
+provisioning_flags="${base_flags} ${checkleft_step_flags}"
+if [[ "$bootstrap_and_clippy_flags" != "$provisioning_flags" ]]; then
+  fail "bootstrap/clippy flags ('${bootstrap_and_clippy_flags}') differ from provisioning flags ('${provisioning_flags}')"
+fi
+if [[ "$checkleft_step_flags" != *"--compilation_mode=fastbuild"* || "$checkleft_step_flags" != *"--@rules_rust//rust/settings:pipelined_compilation=true"* ]]; then
+  fail "checkleft step flags must include fastbuild and pipelined_compilation=true; got '${checkleft_step_flags}'"
+fi
+
+# REPOBIN.toml must dispatch checkleft through the opt-transitioned wrapper so
+# Wasmtime stays optimized while checkleft CI steps stay on one fastbuild config.
+repobin_toml="${workspace}/REPOBIN.toml"
+for tool in checkleft checks; do
+  actual_target="$(awk -v hdr="[tools.${tool}]" '
+    $0 == hdr { in_sec = 1; next }
+    /^\[/ { in_sec = 0 }
+    in_sec && /^target[[:space:]]*=/ {
+      sub(/^target[[:space:]]*=[[:space:]]*"/, "")
+      sub(/".*$/, "")
+      print
+      exit
+    }
+  ' "$repobin_toml")"
+  if [[ "$actual_target" != "//tools/checkleft:checkleft_opt" ]]; then
+    fail "REPOBIN.toml [tools.${tool}] must target //tools/checkleft:checkleft_opt, got '${actual_target}'"
+  fi
 done
 
 for script in boss-release.sh checkleft-release.sh release-release.sh \
