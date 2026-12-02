@@ -43,10 +43,11 @@ pub fn build_quota_history(
             let first = records.partition_point(|(idx, _)| *idx <= start_idx);
             let last = records.partition_point(|(idx, _)| *idx <= sample_idx);
             for (_, delta) in &records[first..last] {
-                fold_quota_delta(&mut fold, delta);
+                fold_quota_delta(&mut fold, delta, &sample.driver);
                 fold_quota_delta(
                     by_model.entry(label_or_none(delta.model.as_deref())).or_default(),
                     delta,
+                    &sample.driver,
                 );
             }
             intervals.push(
@@ -99,12 +100,13 @@ struct QuotaCounterDelta {
     usage_unavailable: bool,
 }
 
-fn fold_quota_delta(fold: &mut RunFold, delta: &QuotaCounterDelta) {
+fn fold_quota_delta(fold: &mut RunFold, delta: &QuotaCounterDelta, driver: &str) {
     fold.add(&RunSample {
         tokens: delta.tokens,
         agent_active_ms: delta.agent_active_ms,
         usage_unavailable: delta.usage_unavailable.then_some("usage unavailable"),
         usd: UsdOutcome::NotRequested,
+        convention: input_convention(Some(driver).filter(|slug| !slug.is_empty())),
     });
 }
 
