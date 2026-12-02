@@ -106,8 +106,10 @@ impl ProbeQueuer for ServerStateProbeQueuer {
             return;
         };
         // Keep the specific id: an older --no-interrupt probe must not be
-        // substituted for this nudge when the worker is busy.
-        let probe_id = server.queue_probe(run_id.to_owned(), text.to_owned(), false);
+        // substituted for this nudge when the worker is busy. Queued as the
+        // engine's own message, so the interrupt below cuts short the
+        // worker's own turn but never the reply turn of another probe.
+        let probe_id = server.queue_engine_probe(run_id.to_owned(), text.to_owned(), ProbeOrigin::AutoNudge);
         let busy = Self::worker_is_busy(&server, run_id);
         self.nudges.lock().expect("queuer nudges mutex poisoned").insert(
             run_id.to_owned(),
@@ -342,11 +344,60 @@ impl ProbeDispatchOutcome {
     }
 }
 
+/// Who is behind a queued probe. It decides one thing: whether delivering the
+/// probe may cut short the reply turn of a probe the worker is already
+/// answering.
+///
+/// The engine sends a worker messages on its own initiative — the completion
+/// ladder's auto-nudges and the `[task-update]` notices a work-item edit
+/// produces — and those must never preempt each other: an auto-nudge whose
+/// reply turn the engine itself interrupted would be settled `Orphaned`, read
+/// by the ladder as a failed delivery, and three of them fail a healthy
+/// worker (see "One ordered path for the engine's own messages" in
+/// `tools/boss/docs/worker-liveness-contract.md`). So an engine-originated
+/// probe takes its turn in the run's queue behind whatever holds the
+/// in-flight slot, and only a delivery somebody explicitly asked for keeps
+/// the right to displace a submitted probe.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) enum ProbeOrigin {
+    /// A delivery somebody asked for: `bossctl probe`, `bossctl agents send`,
+    /// the coordinator. Its interrupting form may displace a probe that was
+    /// already submitted and only awaits its reply.
+    #[default]
+    Requested,
+    /// An auto-nudge from the completion ladder.
+    AutoNudge,
+    /// A `[task-update]` notice. Carries the edit it describes so a later
+    /// edit can be folded into it while it is still queued.
+    TaskUpdate(super::task_update_notice::TaskEdit),
+}
+
+impl ProbeOrigin {
+    /// True for a message the engine sends on its own initiative.
+    pub(super) fn is_engine_originated(&self) -> bool {
+        !matches!(self, Self::Requested)
+    }
+}
+
 /// One queued probe that has not yet been dispatched into the worker.
 #[derive(Debug, Clone)]
 pub(super) struct PendingProbe {
     pub(super) probe_id: String,
     pub(super) text: String,
+    pub(super) origin: ProbeOrigin,
+}
+
+/// What [`ServerState::queue_task_update_probe`] did with an edit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum TaskUpdateQueued {
+    /// No notice was waiting for the run: a new probe was queued.
+    Queued(String),
+    /// A notice was still waiting: it now describes both edits, under the
+    /// probe id it already had.
+    Folded(String),
+    /// A notice was still waiting and the edits cancel out — the task reads
+    /// as it did when the worker last saw it — so the notice was withdrawn.
+    Cancelled(String),
 }
 
 /// One probe that has been written into the worker's pane and is
@@ -847,7 +898,96 @@ impl ServerState {
     /// `PostToolUse`, then at every `Stop`). One probe is delivered per
     /// reply cycle: see [`Self::has_in_flight_probe`].
     pub fn queue_probe(&self, run_id: String, text: String, urgent: bool) -> String {
-        self.queue_probe_inner(run_id, text, urgent, false)
+        self.queue_probe_inner(run_id, text, urgent, false, ProbeOrigin::Requested)
+    }
+
+    /// Queue one of the engine's own messages — see [`ProbeOrigin`]. It joins
+    /// the back of the run's queue and never displaces a probe the worker is
+    /// already answering.
+    pub(super) fn queue_engine_probe(&self, run_id: String, text: String, origin: ProbeOrigin) -> String {
+        debug_assert!(origin.is_engine_originated());
+        self.queue_probe_inner(run_id, text, false, false, origin)
+    }
+
+    /// Queue a `[task-update]` notice for `edit`, or fold `edit` into the
+    /// notice already waiting in `run_id`'s queue.
+    ///
+    /// At most one notice waits per run. Several edits made before the worker
+    /// reaches a delivery boundary reach it as one re-read prompt spanning
+    /// the task as the worker last saw it to the task as it now stands,
+    /// rather than as one prompt — and one turn — per edit. `edit_is_newer`
+    /// says which side of the waiting notice `edit` belongs on: `true` for a
+    /// fresh edit, `false` for an older notice coming back after a delivery
+    /// attempt that wrote nothing.
+    ///
+    /// Returns `None` when `edit` changes nothing and no notice is waiting.
+    ///
+    /// The search and the insert share one `pending_probes` critical section,
+    /// so two edits racing each other cannot both conclude that nothing is
+    /// queued. Lock order is `pending_probes` → `probe_lifecycle`; the
+    /// lifecycle lock is a leaf everywhere else.
+    pub(super) fn queue_task_update_probe(
+        &self,
+        run_id: &str,
+        edit: super::task_update_notice::TaskEdit,
+        edit_is_newer: bool,
+    ) -> Option<TaskUpdateQueued> {
+        let mut pending = self.pending_probes.lock().expect("pending_probes mutex poisoned");
+        let waiting = pending.get_mut(run_id).and_then(|queue| {
+            queue.iter_mut().find_map(|probe| match &probe.origin {
+                ProbeOrigin::TaskUpdate(waiting_edit) => Some((waiting_edit.clone(), probe)),
+                _ => None,
+            })
+        });
+        if let Some((waiting_edit, probe)) = waiting {
+            let merged = if edit_is_newer {
+                waiting_edit.followed_by(&edit)
+            } else {
+                edit.followed_by(&waiting_edit)
+            };
+            let probe_id = probe.probe_id.clone();
+            if let Some(text) = merged.notice_text() {
+                probe.text = text;
+                probe.origin = ProbeOrigin::TaskUpdate(merged);
+                return Some(TaskUpdateQueued::Folded(probe_id));
+            }
+            if let Some(queue) = pending.get_mut(run_id) {
+                queue.retain(|probe| probe.probe_id != probe_id);
+                if queue.is_empty() {
+                    pending.remove(run_id);
+                }
+            }
+            drop(pending);
+            self.set_probe_lifecycle_detail(
+                &probe_id,
+                ProbeDeliveryState::Dropped,
+                Some(
+                    "a later edit put the task back as the worker last saw it, so there was nothing left to tell it"
+                        .to_owned(),
+                ),
+            );
+            return Some(TaskUpdateQueued::Cancelled(probe_id));
+        }
+        let text = edit.notice_text()?;
+        let probe_id = self.allocate_probe_id();
+        // The record must exist before the probe is visible to a dispatcher.
+        self.probe_lifecycle
+            .lock()
+            .expect("probe_lifecycle mutex poisoned")
+            .insert(
+                probe_id.clone(),
+                ProbeRecord::builder()
+                    .run_id(run_id)
+                    .urgent(false)
+                    .state(ProbeDeliveryState::Queued)
+                    .build(),
+            );
+        pending.entry(run_id.to_owned()).or_default().push_back(PendingProbe {
+            probe_id: probe_id.clone(),
+            text,
+            origin: ProbeOrigin::TaskUpdate(edit),
+        });
+        Some(TaskUpdateQueued::Queued(probe_id))
     }
 
     /// Same as [`Self::queue_probe`], but additionally tags the minted probe
@@ -867,14 +1007,22 @@ impl ServerState {
     /// Use this method for any probe whose delivery is meant to ack an
     /// open `worker_signal` attention item.
     pub fn queue_probe_resolving_worker_signal(&self, run_id: String, text: String, urgent: bool) -> String {
-        self.queue_probe_inner(run_id, text, urgent, true)
+        self.queue_probe_inner(run_id, text, urgent, true, ProbeOrigin::Requested)
     }
 
-    fn queue_probe_inner(&self, run_id: String, text: String, urgent: bool, resolves_worker_signal: bool) -> String {
+    fn queue_probe_inner(
+        &self,
+        run_id: String,
+        text: String,
+        urgent: bool,
+        resolves_worker_signal: bool,
+        origin: ProbeOrigin,
+    ) -> String {
         let probe_id = self.allocate_probe_id();
         let probe = PendingProbe {
             probe_id: probe_id.clone(),
             text,
+            origin,
         };
         // Urgency lives on the queue (position) and on the lifecycle record
         // below (`ProbeRecord::urgent`, what `bossctl probe-status` reports).
@@ -1070,6 +1218,14 @@ impl ServerState {
     /// held by a probe still `Queued`/`Injected`/`Buffered` does block it, which is what
     /// keeps a write in progress from being delivered twice.
     ///
+    /// That displacement is reserved for a delivery somebody asked for. An
+    /// engine-originated probe ([`ProbeOrigin::is_engine_originated`]) is
+    /// refused whenever the slot is held at all, exactly as
+    /// [`Self::try_reserve_probe_for_delivery`] refuses: the turn in progress
+    /// is the worker answering another probe, and the engine does not cut its
+    /// own message's reply short to deliver another of its own. The probe
+    /// stays `Queued` and the boundary that ends that reply turn delivers it.
+    ///
     /// Returns `None` — routing the caller to
     /// [`super::probe_interrupt::raced_to_another_dispatcher`] — both when
     /// the run's slot is already claimed and when `probe_id` is not present
@@ -1084,6 +1240,16 @@ impl ServerState {
     ) -> Option<PendingProbe> {
         let mut in_flight = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
         if let Some(held) = in_flight.get(run_id) {
+            let yields_to_the_holder = self
+                .pending_probes
+                .lock()
+                .expect("pending_probes mutex poisoned")
+                .get(run_id)
+                .and_then(|queue| queue.iter().find(|probe| probe.probe_id == probe_id))
+                .is_some_and(|probe| probe.origin.is_engine_originated());
+            if yields_to_the_holder {
+                return None;
+            }
             let records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
             let record = records.get(&held.probe_id)?;
             if held.awaiting_turn_start
