@@ -1,4 +1,5 @@
-//! The Yes path of a `create_prerequisite_task` operator question.
+//! The Yes path of a `create_prerequisite_task` operator question, and the
+//! auto-apply path for an over-limit file-count split.
 //!
 //! A blocked worker that cannot proceed until some other, unrelated piece of
 //! work lands proposes that work as a prerequisite task. On a Yes answer,
@@ -20,8 +21,21 @@
 use super::dispatch_admission::primary_pr_awaits_review;
 use super::pr_flow::question_restart::RestartAfterAnswer;
 use super::*;
-use boss_protocol::{CREATED_VIA_ENGINE_AUTO, OperatorQuestionView, TaskStatus};
+use anyhow::Context;
+use boss_protocol::{
+    CREATED_VIA_ENGINE_AUTO, CreateRevisionInput, ExecutionKind, LAST_STATUS_ACTOR_ENGINE, OperatorQuestion,
+    OperatorQuestionView, TaskStatus,
+};
 use chrono::{DateTime, Utc};
+
+/// Why the engine is creating this prerequisite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SplitOrigin {
+    /// The owner approved the prerequisite through Yes or the Split option.
+    OwnerApproved,
+    /// An over-limit change named a first PR; the engine split it without asking.
+    OverLimitAuto,
+}
 
 /// The prerequisite the blocked task now waits on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,11 +79,19 @@ fn find_equivalent_open_task(conn: &Connection, task: &Task, name: &str) -> Resu
 }
 
 /// The proposed prerequisite and the timestamps of the Yes that approved it.
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 pub(super) struct Approval<'a> {
     pub question: &'a OperatorQuestionView,
     pub proposed: (&'a str, &'a str),
     pub answered_at: DateTime<Utc>,
     pub now: &'a str,
+    #[builder(default = SplitOrigin::OwnerApproved)]
+    pub origin: SplitOrigin,
+    /// When false, create or link the prerequisite and record the note, but
+    /// leave the asking task's status alone (an in-review parent cannot park).
+    #[builder(default = true)]
+    pub park: bool,
 }
 
 pub(super) fn approve_in_tx(
@@ -84,6 +106,8 @@ pub(super) fn approve_in_tx(
         proposed: (name, brief),
         answered_at,
         now,
+        origin,
+        park,
     } = approval;
     if let Some(owner) = prerequisite_link::explicit_owner(conn, task, &question.answer_type)? {
         return approve_existing_in_tx(
@@ -144,13 +168,15 @@ pub(super) fn approve_in_tx(
         pending,
         conn,
         task,
-        ParkBehind {
-            question,
-            prerequisite: &prerequisite,
-            created,
-            answered_at,
-            now,
-        },
+        ParkBehind::builder()
+            .question(question)
+            .prerequisite(&prerequisite)
+            .created(created)
+            .answered_at(answered_at)
+            .now(now)
+            .origin(origin)
+            .park(park)
+            .build(),
         false,
         attribution,
     )
@@ -206,24 +232,30 @@ pub(super) fn approve_existing_in_tx(
         pending,
         conn,
         task,
-        ParkBehind {
-            question,
-            prerequisite: &prerequisite,
-            created: false,
-            answered_at,
-            now,
-        },
+        ParkBehind::builder()
+            .question(question)
+            .prerequisite(&prerequisite)
+            .created(false)
+            .answered_at(answered_at)
+            .now(now)
+            .build(),
         true,
         attribution,
     )
 }
 
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 struct ParkBehind<'a> {
     question: &'a OperatorQuestionView,
     prerequisite: &'a Task,
     created: bool,
     answered_at: DateTime<Utc>,
     now: &'a str,
+    #[builder(default = SplitOrigin::OwnerApproved)]
+    origin: SplitOrigin,
+    #[builder(default = true)]
+    park: bool,
 }
 
 fn park_behind(
@@ -240,6 +272,8 @@ fn park_behind(
         created,
         answered_at,
         now,
+        origin,
+        park: should_park,
     } = park;
     order_project_prerequisites(conn, task, prerequisite, now)?;
 
@@ -304,29 +338,49 @@ fn park_behind(
     let description = format!(
         "{}{}",
         task.description,
-        prerequisite_note(question, prerequisite, created, enabled_dispatch, from_link, &timestamp,)
+        prerequisite_note(
+            question,
+            prerequisite,
+            created,
+            enabled_dispatch,
+            from_link,
+            (origin, should_park),
+            &timestamp,
+        )
     );
     super::description_guard::validate_description_update(&task.description, &description, false)?;
-    // `todo` + autostart first, so the edge below parks the task through the
-    // ordinary engine auto-block (`blocked` / `dependency`) and the cascade
-    // can later move it back to `todo` and dispatch it.
-    crate::task_status_audit::execute(
-        conn,
-        &basis,
-        actor,
-        "UPDATE tasks SET description = ?2, status = 'todo', blocked_reason = NULL,
-         blocked_detail = NULL, autostart = 1, last_status_actor = ?4, updated_at = ?3 WHERE id = ?1",
-        params![task.id, description, now, actor],
-    )?;
-    add_dependency_edge_in_tx(pending, conn, &task.id, &prerequisite.id, RELATION_BLOCKS, now)?;
-    queue_gated_execution(conn, task, question)?;
-    stamp_answered_waiting(conn, &task.id)?;
+    if should_park {
+        // `todo` + autostart first, so the edge below parks the task through the
+        // ordinary engine auto-block (`blocked` / `dependency`) and the cascade
+        // can later move it back to `todo` and dispatch it.
+        crate::task_status_audit::execute(
+            conn,
+            &basis,
+            actor,
+            "UPDATE tasks SET description = ?2, status = 'todo', blocked_reason = NULL,
+             blocked_detail = NULL, autostart = 1, last_status_actor = ?4, updated_at = ?3 WHERE id = ?1",
+            params![task.id, description, now, actor],
+        )?;
+        add_dependency_edge_in_tx(pending, conn, &task.id, &prerequisite.id, RELATION_BLOCKS, now)?;
+        queue_gated_execution(conn, task, question)?;
+        stamp_answered_waiting(conn, &task.id)?;
+    } else {
+        crate::task_status_audit::execute(
+            conn,
+            &basis,
+            actor,
+            "UPDATE tasks SET description = ?2, updated_at = ?3 WHERE id = ?1",
+            params![task.id, description, now],
+        )?;
+    }
     operation.end()?;
     tracing::info!(
         work_item_id = %task.id,
         prerequisite_id = %prerequisite.id,
         created,
-        "operator approved a prerequisite task; dependent parked behind it",
+        park = should_park,
+        ?origin,
+        "prerequisite linked; dependent waits when the asking task can park",
     );
     Ok(LinkedPrerequisite {
         id: prerequisite.id.clone(),
@@ -651,6 +705,7 @@ fn prerequisite_note(
     created: bool,
     enabled_dispatch: bool,
     from_link: bool,
+    (origin, parked): (SplitOrigin, bool),
     timestamp: &str,
 ) -> String {
     // The canonical id, never the friendly short id: a worker that quotes the
@@ -667,14 +722,168 @@ fn prerequisite_note(
     } else {
         "An equivalent open task already existed, so this task now links to it instead of creating a duplicate."
     };
-    format!(
-        "\n\n---\n\n## Prerequisite approved by the repo owner ({timestamp})\n\n\
+    let wait = if parked {
+        "This task now depends on it (a `blocks` dependency): it stays parked until the prerequisite is done, and it is then dispatched again. When you resume, assume the prerequisite's change is on `main`; do not redo its work here."
+    } else {
+        "This task kept its current status. Remaining work continues as a revision on the open pull request when there is one, and that revision waits on the prerequisite."
+    };
+    match origin {
+        SplitOrigin::OwnerApproved => format!(
+            "\n\n---\n\n## Prerequisite approved by the repo owner ({timestamp})\n\n\
 - **Prerequisite task:** {label}\n\
 - **Why this task cannot proceed without it:** {}\n\
 - **Asked by run:** `{}`\n\n\
-The repo owner approved this. {outcome} This task now depends on it (a `blocks` dependency): it stays parked until the prerequisite is done, and it is then dispatched again. When you resume, assume the prerequisite's change is on `main`; do not redo its work here.\n",
-        question.explanation, question.execution_id
-    )
+The repo owner approved this. {outcome} {wait}\n",
+            question.explanation, question.execution_id
+        ),
+        SplitOrigin::OverLimitAuto => format!(
+            "\n\n---\n\n## Over-limit change split automatically ({timestamp})\n\n\
+- **Prerequisite task:** {label}\n\
+- **Why this task cannot proceed without it:** {}\n\
+- **Declared by run:** `{}`\n\n\
+The change exceeded the file-count limit, so the first pull request was created as a prerequisite instead of asking whether to keep everything in one pull request. {outcome} {wait}\n",
+            question.explanation, question.execution_id
+        ),
+    }
+}
+
+/// Create the first PR of an over-limit split and, when the asking task can
+/// park, wait on it. No question is stored and no file-count bypass is offered.
+///
+/// Terminal rows are left untouched (do not reopen them). Domain-blocked rows
+/// get the prerequisite and a note without changing status. In-review parents
+/// with an open PR keep their review lifecycle; a continuation revision waits
+/// on the prerequisite.
+pub(super) fn auto_apply_over_limit_split_in_tx(
+    pending: &mut PendingEvents,
+    conn: &Connection,
+    task: &Task,
+    execution_id: &str,
+    question: &OperatorQuestion,
+    now: &str,
+) -> Result<Option<LinkedPrerequisite>> {
+    if task.deleted_at.is_some() || task.status.is_terminal() {
+        return Ok(None);
+    }
+    let Some((name, brief, _)) = question.answer_type.over_limit_split() else {
+        return Ok(None);
+    };
+    let answered_at = DateTime::from_timestamp(now.parse::<i64>()?, 0)
+        .context("auto-split timestamp is outside the supported range")?;
+    let view = OperatorQuestionView::builder()
+        .id(format!("auto-split-{execution_id}"))
+        .text(question.text.clone())
+        .answer_type(question.answer_type.clone())
+        .explanation(question.explanation.clone())
+        .asked_at(now)
+        .execution_id(execution_id)
+        .build();
+    let execution_kind = query_execution(conn, execution_id)?
+        .map(|execution| execution.kind)
+        .unwrap_or(ExecutionKind::TaskImplementation);
+    let park = super::pr_flow::question_parkable(task, execution_kind);
+    let attribution = crate::task_status_audit::WriteAttribution {
+        actor: LAST_STATUS_ACTOR_ENGINE,
+        provenance: Some("over_limit_split"),
+    };
+    let linked = approve_in_tx(
+        pending,
+        conn,
+        task,
+        Approval::builder()
+            .question(&view)
+            .proposed((name, brief))
+            .answered_at(answered_at)
+            .now(now)
+            .origin(SplitOrigin::OverLimitAuto)
+            .park(park)
+            .build(),
+        attribution,
+    )?;
+    if !park && task.status == TaskStatus::InReview && task.pr_url.as_deref().is_some_and(|url| !url.is_empty()) {
+        let root = get_chain_root_task(conn, &task.id)?.unwrap_or_else(|| task.clone());
+        let continuation = crate::revision_helpers::insert_revision_in_tx(
+            conn,
+            CreateRevisionInput::builder()
+                .parent_task_id(&root.id)
+                .description(format!(
+                    "Finish the remainder of the over-limit change after '{name}' lands."
+                ))
+                .created_via(CREATED_VIA_ENGINE_AUTO)
+                .build(),
+            &root.id,
+            &root,
+            LAST_STATUS_ACTOR_ENGINE,
+            Some("over_limit_split"),
+        )?;
+        let continuation_id = continuation.id.clone();
+        let prerequisite = query_task(conn, &linked.id)?.context("missing auto-split prerequisite")?;
+        park_behind(
+            pending,
+            conn,
+            &continuation,
+            ParkBehind::builder()
+                .question(&view)
+                .prerequisite(&prerequisite)
+                .created(false)
+                .answered_at(answered_at)
+                .now(now)
+                .origin(SplitOrigin::OverLimitAuto)
+                .build(),
+            false,
+            attribution,
+        )?;
+        tracing::info!(
+            work_item_id = %task.id,
+            prerequisite_id = %linked.id,
+            continuation_id,
+            "over-limit change split automatically; in-review parent kept, continuation waits"
+        );
+        return Ok(Some(linked));
+    }
+    tracing::info!(
+        work_item_id = %task.id,
+        prerequisite_id = %linked.id,
+        created = linked.created,
+        park,
+        "over-limit change split automatically; no file-count bypass was offered"
+    );
+    Ok(Some(linked))
+}
+
+/// Apply an over-limit split under a SAVEPOINT. On error, roll back to the
+/// savepoint and return `Ok(None)` so the caller can still terminalize the
+/// execution and fall through to the question path.
+pub(super) fn try_auto_apply_over_limit_split(
+    pending: &mut PendingEvents,
+    tx: &mut rusqlite::Transaction<'_>,
+    task: &Task,
+    execution_id: &str,
+    question: &OperatorQuestion,
+    now: &str,
+) -> Result<Option<LinkedPrerequisite>> {
+    if question.answer_type.over_limit_split().is_none() {
+        return Ok(None);
+    }
+    let mut auto_pending = PendingEvents::new();
+    let savepoint = tx.savepoint()?;
+    match auto_apply_over_limit_split_in_tx(&mut auto_pending, &savepoint, task, execution_id, question, now) {
+        Ok(linked) => {
+            savepoint.commit()?;
+            pending.append(auto_pending);
+            Ok(linked)
+        }
+        Err(err) => {
+            drop(savepoint);
+            tracing::error!(
+                work_item_id = %task.id,
+                execution_id,
+                error = %err,
+                "over-limit auto-split failed; falling through to the question path"
+            );
+            Ok(None)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -715,14 +924,131 @@ mod tests {
                 created,
                 enabled_dispatch,
                 from_link,
+                (SplitOrigin::OwnerApproved, true),
                 "2026-10-23 00:00 UTC",
             );
             crate::prose_vocabulary::assert_no_forbidden_prose("prerequisite approval note", &note);
             assert!(note.contains("## Prerequisite approved by the repo owner (2026-10-23 00:00 UTC)"));
+            let auto = prerequisite_note(
+                &question,
+                &prerequisite,
+                created,
+                enabled_dispatch,
+                from_link,
+                (SplitOrigin::OverLimitAuto, true),
+                "2026-10-23 00:00 UTC",
+            );
+            crate::prose_vocabulary::assert_no_forbidden_prose("over-limit auto-split note", &auto);
+            assert!(auto.contains("## Over-limit change split automatically (2026-10-23 00:00 UTC)"));
+            assert!(!auto.contains("Bypass limit"));
+            let unparked = prerequisite_note(
+                &question,
+                &prerequisite,
+                created,
+                enabled_dispatch,
+                from_link,
+                (SplitOrigin::OverLimitAuto, false),
+                "2026-10-23 00:00 UTC",
+            );
+            crate::prose_vocabulary::assert_no_forbidden_prose("over-limit auto-split note in review", &unparked);
+            assert!(unparked.contains("This task kept its current status"));
             if from_link {
                 assert!(note.contains("This task now waits for the named existing task"));
                 assert!(!note.contains("instead of creating a duplicate"));
             }
         }
+    }
+
+    #[test]
+    fn try_auto_apply_rolls_back_a_description_guard_or_timestamp_error() {
+        let (_tmp, db) = crate::test_support::open_db();
+        let product = crate::test_support::create_test_product(&db);
+        let task = crate::test_support::create_test_chore(&db, product.id.clone(), "Too many files");
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET description = ?2 WHERE id = ?1",
+                rusqlite::params![task.id, "x".repeat(501)],
+            )
+            .unwrap();
+        let other = crate::test_support::create_test_product(&db);
+        let foreign = db
+            .create_project(
+                boss_protocol::CreateProjectInput::builder()
+                    .product_id(&other.id)
+                    .name("Other product project")
+                    .no_design_task(true)
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        let execution = db
+            .create_execution(
+                boss_protocol::CreateExecutionInput::builder()
+                    .work_item_id(&task.id)
+                    .kind(ExecutionKind::TaskImplementation)
+                    .status(boss_protocol::ExecutionStatus::Running)
+                    .build(),
+            )
+            .unwrap();
+        let question = OperatorQuestion {
+            text: "Split this 48-file change (limit 30) by landing 'Extract the first capability' first.".into(),
+            answer_type: boss_protocol::OperatorAnswerType::CreatePrerequisiteTask {
+                name: "Extract the first capability".into(),
+                brief: "Land the first PR.".into(),
+                file_count_bypass: Some(boss_protocol::FileCountBypassSpec::new(48, 30)),
+                option_labels: None,
+                existing_id: None,
+                existing_pr: None,
+            },
+            explanation: "Context:\n48 files, limit 30.\nRecommendation:\nSplit.".into(),
+        };
+        let mut conn = db.connect().unwrap();
+        let mut tx = conn.transaction().unwrap();
+        let task = query_task(&tx, &task.id).unwrap().unwrap();
+        let mut pending = PendingEvents::new();
+        let parse_err = try_auto_apply_over_limit_split(
+            &mut pending,
+            &mut tx,
+            &task,
+            &execution.id,
+            &question,
+            "not-a-unix-timestamp",
+        )
+        .unwrap();
+        assert!(parse_err.is_none(), "a failed auto-split must not look applied");
+
+        // A foreign-product project fails after the prerequisite insert, so
+        // the savepoint has to roll that write back.
+        tx.execute(
+            "UPDATE tasks SET project_id = ?2 WHERE id = ?1",
+            rusqlite::params![task.id, foreign.id],
+        )
+        .unwrap();
+        let task = query_task(&tx, &task.id).unwrap().unwrap();
+        let linked =
+            try_auto_apply_over_limit_split(&mut pending, &mut tx, &task, &execution.id, &question, "1733011200")
+                .unwrap();
+        assert!(linked.is_none(), "a failed auto-split must not look applied");
+        tx.commit().unwrap();
+        drop(conn);
+        let created: i64 = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM tasks WHERE name = 'Extract the first capability'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(created, 0, "the savepoint must roll back the prerequisite");
+        assert_eq!(
+            query_task(&db.connect().unwrap(), &task.id)
+                .unwrap()
+                .unwrap()
+                .description
+                .len(),
+            501
+        );
     }
 }

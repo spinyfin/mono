@@ -595,7 +595,7 @@ fn named_bypass_answer_reaches_the_file_count_bypass_consumer() {
             answer_type: boss_protocol::OperatorAnswerType::CreatePrerequisiteTask {
                 name: "Extract the first capability".to_owned(),
                 brief: "Land the first capability as its own PR.".to_owned(),
-                file_count_bypass: Some(boss_protocol::FileCountBypassSpec { files: 48, limit: 30 }),
+                file_count_bypass: Some(boss_protocol::FileCountBypassSpec::new(48, 30)),
                 option_labels: Some(boss_protocol::AnswerOptionLabels::split_or_bypass()),
                 existing_id: None,
                 existing_pr: None,
@@ -648,6 +648,106 @@ fn named_bypass_answer_reaches_the_file_count_bypass_consumer() {
     let (stored, description) = run("Split");
     assert_eq!(stored.as_deref(), Some("yes"));
     assert!(!description.contains("## Repo owner approval"), "{description}");
+}
+
+#[test]
+fn no_split_attention_answers_authorize_only_yes() {
+    let (db, product_id, project_id, _task_id) = fixture();
+    let run = |answer: &str| {
+        // A parent with an open PR, so the answer continues that PR as a revision.
+        let task = db
+            .create_task(
+                CreateTaskInput::builder()
+                    .product_id(product_id.clone())
+                    .project_id(project_id.clone())
+                    .name(format!("Parent for {answer}"))
+                    .build(),
+            )
+            .unwrap();
+        let task_id = task.id.clone();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/example/repo/pull/1' WHERE id = ?1",
+                [&task_id],
+            )
+            .unwrap();
+        let task = read_task(&db, &task_id);
+        let execution = create_ready_chore_execution(&db, task_id.clone());
+        let question = boss_protocol::OperatorQuestion {
+            text: "Keep this 48-file change in one PR (limit 30)?".to_owned(),
+            answer_type: boss_protocol::OperatorAnswerType::CreatePrerequisiteTask {
+                name: String::new(),
+                brief: String::new(),
+                file_count_bypass: Some(boss_protocol::FileCountBypassSpec::new(48, 30)),
+                option_labels: None,
+                existing_id: None,
+                existing_pr: None,
+            },
+            explanation: "Context:\n48 files, limit 30.\nWhy no split:\nThe generated tree must change together.\nYes:\nKeep one PR.\nNo:\nFind a split.\nRecommendation:\nYes.".to_owned(),
+        };
+        let conn = db.connect().unwrap();
+        let (attention, _group) =
+            crate::attentions::worker_questions::create_in_tx(&conn, &task, &execution.id, &question).unwrap();
+        assert!(!attention.prompt_text.as_deref().unwrap().contains("Prerequisite:"));
+        assert!(!attention.prompt_text.as_deref().unwrap().contains("creates or links"));
+        let before: i64 = conn.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0)).unwrap();
+        // The asking run records its question; the parent is not parked on it.
+        conn.execute(
+            "INSERT INTO operator_questions
+             (id, work_item_id, execution_id, proposal_id, question_json, status, withdrawn_reason, created_at)
+             VALUES (?1, ?2, ?3, 'prop_example', ?4, 'withdrawn', 'task_not_parkable', '1')",
+            rusqlite::params![
+                format!("oq_{}", execution.id),
+                task_id,
+                execution.id,
+                serde_json::to_string(&question).unwrap()
+            ],
+        )
+        .unwrap();
+        drop(conn);
+        let group = db
+            .answer_attention(&attention.id, Some(answer.to_owned()), false, false)
+            .unwrap();
+        let stored = db.list_attentions_for_group(&group.id).unwrap();
+        let checker = FakePrStateChecker::always(PrOpenState::Open);
+        let actioned = db
+            .action_attention_group(&group.id, false, &Default::default(), &checker)
+            .unwrap();
+        let after: i64 = db
+            .connect()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(after, before + 1, "only the successor is created");
+        assert_eq!(read_task(&db, &task_id).status, TaskStatus::InReview);
+        (
+            stored[0].answer.clone(),
+            read_task(&db, &actioned.produced_work_item_ids[0]).description,
+        )
+    };
+
+    let (stored, description) = run("yes");
+    assert_eq!(stored.as_deref(), Some("yes"));
+    assert!(
+        description.contains("A No answer does not authorize the proposed action."),
+        "{description}"
+    );
+    assert!(description.contains("## Repo owner approval"), "{description}");
+    assert!(description.contains("answered Yes"), "{description}");
+    assert!(
+        description.contains("up to 48 files (repository limit 30)"),
+        "{description}"
+    );
+
+    let (stored, description) = run("no");
+    assert_eq!(stored.as_deref(), Some("no"));
+    assert!(!description.contains("## Repo owner approval"), "{description}");
+    assert!(!description.contains("BYPASS_CHANGE_FILE_COUNT"), "{description}");
+    assert!(
+        description.contains("A No answer does not authorize the proposed action."),
+        "{description}"
+    );
 }
 
 #[test]

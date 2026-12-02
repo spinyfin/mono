@@ -1203,6 +1203,131 @@ fn done_records_the_disposition_and_a_delivered_run_looks_for_no_pr() {
 }
 
 #[test]
+fn over_limit_split_on_a_progression_run_creates_the_prerequisite_and_progresses() {
+    let fx = fx();
+    let item = fx.chore("Too many files");
+    fx.fail(&item, "worker_failed");
+    let run = fx.run(&item, FINGERPRINT, STUCK);
+    let outcome = done(
+        &fx,
+        &run,
+        json!({
+            "outcome": "blocked",
+            "summary": "The change is 48 files against a limit of 30",
+            "criterion": "3",
+            "question": {
+                "answer_type": {
+                    "kind": "create_prerequisite_task",
+                    "name": "Extract the first capability",
+                    "brief": "Land the first capability as its own PR. The remainder stays on this task.",
+                    "file_count_bypass": {"files": 48, "limit": 30}
+                },
+                "explanation": "Context:\nThe change is 48 files against a limit of 30.\nRecommendation:\nLand the first capability as its own PR, then finish the rest."
+            }
+        }),
+        "split",
+    );
+    assert_eq!(outcome.proposal.state, ProposalState::Applied);
+    let finished = fx.db.finish_progression_declared(&run).unwrap().expect("finished");
+    assert_eq!(finished.status, ExecutionStatus::Completed);
+    assert_eq!(
+        fx.db.progression_disposition(&run).unwrap(),
+        Some(ProgressionDisposition::Progressed)
+    );
+    assert!(
+        fx.db.list_operator_questions(&item).unwrap().is_empty(),
+        "an over-limit split must not store a question"
+    );
+    let created: i64 = fx
+        .db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE name = 'Extract the first capability' AND deleted_at IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(created, 1);
+    let parked = fx.task(&item);
+    assert_eq!(parked.status, TaskStatus::Blocked);
+    assert_eq!(parked.blocked_reason.as_deref(), Some("dependency"));
+    assert!(parked.description.contains("Over-limit change split automatically"));
+}
+
+#[test]
+fn failed_progression_split_preserves_an_owner_question() {
+    let fx = fx();
+    let item = fx.chore("Too many files");
+    fx.fail(&item, "worker_failed");
+    let run = fx.run(&item, FINGERPRINT, STUCK);
+    let other = create_test_product(&fx.db);
+    let project = fx
+        .db
+        .create_project(
+            boss_protocol::CreateProjectInput::builder()
+                .product_id(&other.id)
+                .name("Other product project")
+                .no_design_task(true)
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    fx.db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET project_id = ?2 WHERE id = ?1",
+            params![item, project.id],
+        )
+        .unwrap();
+    let outcome = done(
+        &fx,
+        &run,
+        json!({
+            "outcome": "blocked",
+            "summary": "The change is 48 files against a limit of 30",
+            "criterion": "3",
+            "question": {
+                "answer_type": {
+                    "kind": "create_prerequisite_task",
+                    "name": "Extract the first capability",
+                    "brief": "Land the first capability as its own PR. The remainder stays on this task.",
+                    "file_count_bypass": {"files": 48, "limit": 30}
+                },
+                "explanation": "Context:\nThe change is 48 files against a limit of 30.\nRecommendation:\nLand the first capability as its own PR, then finish the rest."
+            }
+        }),
+        "split",
+    );
+    assert_eq!(outcome.proposal.state, ProposalState::Applied);
+    let finished = fx.db.finish_progression_declared(&run).unwrap().expect("finished");
+    assert_eq!(finished.status, ExecutionStatus::Completed);
+    assert_eq!(
+        fx.db.progression_disposition(&run).unwrap(),
+        Some(ProgressionDisposition::Asked)
+    );
+    let questions = fx.db.list_operator_questions(&item).unwrap();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].status, boss_protocol::OperatorQuestionStatus::Open);
+    let created: i64 = fx
+        .db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE name = 'Extract the first capability' AND deleted_at IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(created, 0, "the failed prerequisite insert is rolled back");
+    let parked = fx.task(&item);
+    assert_eq!(parked.status, TaskStatus::Blocked);
+    assert_eq!(parked.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+    assert!(parked.blocked_detail.unwrap().contains("48"));
+}
+
+#[test]
 fn a_bare_blocked_and_a_question_without_a_criterion_are_refused_for_a_progression_run() {
     let fx = fx();
     let item = fx.chore("Stuck");

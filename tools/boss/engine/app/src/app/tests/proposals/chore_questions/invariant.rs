@@ -346,50 +346,18 @@ async fn exercise(kind: &TaskKind, status: &TaskStatus, payload: Value, answer: 
     assert_eq!(state.work_db.list_attentions_for_group(&group.id).unwrap().len(), 1);
 }
 
-/// An in-review parent cannot park, so the split-vs-bypass question becomes a
-/// worker-question attention. No on that card must still record the scoped
-/// file-count authorization on the successor that continues the same PR.
+/// An in-review parent cannot park, so an over-limit split still creates the
+/// first PR and records the note, without opening a question or offering a
+/// file-count bypass.
 #[tokio::test]
-async fn file_count_no_on_in_review_source_records_bypass_on_successor() {
-    file_count_successor(boss_work_db::PrOpenState::Open, true, true).await;
-}
-
-#[tokio::test]
-async fn file_count_no_after_pr_finished_requires_fresh_approval() {
-    for pr_state in [
-        boss_work_db::PrOpenState::Merged,
-        boss_work_db::PrOpenState::ClosedUnmerged,
-    ] {
-        file_count_successor(pr_state, true, false).await;
-    }
-}
-
-#[tokio::test]
-async fn file_count_no_without_a_pr_requires_fresh_approval() {
-    file_count_successor(boss_work_db::PrOpenState::Open, false, false).await;
-}
-
-async fn file_count_successor(pr_state: boss_work_db::PrOpenState, has_pr: bool, authorized: bool) {
+async fn over_limit_split_on_in_review_creates_the_prerequisite_without_a_question() {
     for kind in [TaskKind::ProjectTask, TaskKind::Chore] {
-        file_count_successor_for_kind(pr_state.clone(), has_pr, authorized, &kind).await;
+        over_limit_split_in_review_for_kind(&kind).await;
     }
 }
 
-async fn file_count_successor_for_kind(
-    pr_state: boss_work_db::PrOpenState,
-    has_pr: bool,
-    authorized: bool,
-    kind: &TaskKind,
-) {
+async fn over_limit_split_in_review_for_kind(kind: &TaskKind) {
     let (state, _dir, execution, task) = fixture(kind, &TaskStatus::InReview, false);
-    if !has_pr {
-        state
-            .work_db
-            .connect()
-            .unwrap()
-            .execute("UPDATE tasks SET pr_url = NULL WHERE id = ?1", [&task])
-            .unwrap();
-    }
     submitted(
         call_with_peer(
             &state,
@@ -402,7 +370,11 @@ async fn file_count_successor_for_kind(
         )
         .await,
     );
-    let attention: String = state
+    assert!(
+        state.work_db.list_operator_questions(&task).unwrap().is_empty(),
+        "an over-limit split must not store a question"
+    );
+    let attention: Option<String> = state
         .work_db
         .connect()
         .unwrap()
@@ -412,63 +384,58 @@ async fn file_count_successor_for_kind(
             [&task],
             |row| row.get(0),
         )
+        .optional()
         .unwrap();
-    let group = state
-        .work_db
-        .answer_attention(&attention, Some("no".into()), false, false)
-        .unwrap();
-    let members = state.work_db.list_attentions_for_group(&group.id).unwrap();
-    let wire = serde_json::to_value(&members[0]).unwrap();
-    assert_eq!(wire["question_type"], "yes_no");
-    let labels: Value = serde_json::from_str(wire["choice_options"].as_str().unwrap()).unwrap();
-    assert_eq!(labels, serde_json::json!({"yes": "Split", "no": "Bypass limit"}));
-    assert_eq!(wire["answer"], "no");
-    let result = state
-        .work_db
-        .action_attention_group(
-            &group.id,
-            false,
-            &Default::default(),
-            &boss_work_db::StaticPrStateChecker(pr_state),
-        )
-        .unwrap();
-    assert_eq!(result.produced_work_item_ids.len(), 1);
-    let produced = &result.produced_work_item_ids[0];
-    let (description, produced_kind): (String, String) = state
+    assert!(attention.is_none(), "an over-limit split must not open a question card");
+    let (status, description): (String, String) = state
         .work_db
         .connect()
         .unwrap()
-        .query_row("SELECT description, kind FROM tasks WHERE id = ?1", [produced], |row| {
+        .query_row("SELECT status, description FROM tasks WHERE id = ?1", [&task], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })
         .unwrap();
-    assert_eq!(
-        produced_kind,
-        if has_pr && authorized {
-            "revision"
-        } else if *kind == TaskKind::Chore {
-            "chore"
-        } else {
-            "design"
-        }
-    );
-    if !authorized {
-        assert!(description.contains("**Answer:** no"));
-        assert!(description.contains("grants no authorization for a new PR"));
-        assert!(description.contains("requires fresh approval"));
-        assert!(!description.contains("Repo owner approval"));
-        assert!(!description.contains("BYPASS_CHANGE_FILE_COUNT="));
-        return;
-    }
-    assert!(description.contains("**Answer:** no"));
-    assert!(description.contains("Repo owner approval"));
-    assert!(description.contains("Bypass limit — keep this change in one PR"));
-    assert!(description.contains("change/file-count for this PR only, up to 48 files"));
+    assert_eq!(status, "in_review");
+    assert!(description.contains("Over-limit change split automatically"));
     assert!(
-        description
-            .contains("BYPASS_CHANGE_FILE_COUNT=Split-vs-bypass question answered Bypass limit by the repo owner on ")
+        !description.contains("Bypass limit"),
+        "an over-limit split must not offer a file-count bypass: {description}"
     );
-    assert!(description.contains("one-PR exception for this PR only"));
-    assert!(description.contains("Checkleft does not enforce the approved count"));
-    assert!(!description.contains("A No answer does not authorize the proposed action."));
+    let created: i64 = state
+        .work_db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE name = 'Extract the first capability' AND deleted_at IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(created, 1, "{kind:?}");
+    let continuation: String = state
+        .work_db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT id FROM tasks
+             WHERE kind = 'revision' AND deleted_at IS NULL
+               AND status = 'blocked' AND blocked_reason = 'dependency'
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let edge: i64 = state
+        .work_db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM work_item_dependencies
+             WHERE dependent_id = ?1 AND relation = 'blocks'
+               AND prerequisite_id IN (SELECT id FROM tasks WHERE name = 'Extract the first capability')",
+            [&continuation],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(edge, 1, "continuation {continuation} {kind:?}");
 }

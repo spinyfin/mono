@@ -1140,14 +1140,18 @@ pub struct OperatorQuestionSubject {
     pub work_item_name: Option<String>,
 }
 
-/// Counts that turn a `create_prerequisite_task` question into split-vs-bypass.
+/// Counts that mark a `create_prerequisite_task` proposal as an over-limit
+/// change: the change is larger than the repository `change/file-count`
+/// `max_files` limit.
 ///
-/// The affirmative answer (`Split`) still creates `name`. The other
-/// (`Bypass limit`) authorizes a `change/file-count` exception for
-/// this PR only, and redispatches so the next worker
-/// finishes in one PR. Absent on ordinary prerequisite questions, whose No
-/// records the declined path and redispatches with no authorization.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+/// When `name` / `brief` name the first PR of a split along a capability
+/// boundary, the engine auto-applies that split unless the change is still
+/// near the limit *and* the worker supplies a clunky-split reason. Near plus
+/// clunky is the only case that asks Split / Bypass limit. A spec with no
+/// prerequisite name or brief is the no-coherent-split channel: the owner is
+/// asked whether to keep one PR, and the explanation must say why no split
+/// exists. Absent on ordinary prerequisite questions, which still ask Yes/No.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FileCountBypassSpec {
     /// Projected upper-bound non-deleted file count of the single-PR change.
@@ -1157,12 +1161,78 @@ pub struct FileCountBypassSpec {
     pub files: u32,
     /// The repository `change/file-count` `max_files` limit.
     pub limit: u32,
+    /// Why splitting this near-limit change would be clunky. Ignored unless
+    /// [`Self::is_near_limit`]; a far-over change with this set is rejected
+    /// so it can never produce a bypass question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_clunky_reason: Option<String>,
 }
 
 impl FileCountBypassSpec {
+    /// A change is near the limit when `files <= ceil(limit * 1.2)`.
+    /// 20% over is still close enough that keeping one PR is a real
+    /// alternative to a split; past that, the engine always splits and never
+    /// offers a bypass for a proposed split. A bypass is a close call only
+    /// when the change is near the limit *and* the split would be clunky.
+    pub const NEAR_LIMIT_NUMERATOR: u32 = 6;
+    /// Denominator pairing [`Self::NEAR_LIMIT_NUMERATOR`] (`6/5` = 1.2).
+    pub const NEAR_LIMIT_DENOMINATOR: u32 = 5;
+
+    pub fn new(files: u32, limit: u32) -> Self {
+        Self {
+            files,
+            limit,
+            split_clunky_reason: None,
+        }
+    }
+
+    pub fn with_clunky_reason(mut self, reason: impl Into<String>) -> Self {
+        let reason = reason.into();
+        self.split_clunky_reason = (!reason.trim().is_empty()).then_some(reason);
+        self
+    }
+
+    /// Largest `files` that is still near `limit`: `ceil(limit * 6 / 5)`.
+    pub fn near_limit_max_files(limit: u32) -> u32 {
+        limit
+            .saturating_mul(Self::NEAR_LIMIT_NUMERATOR)
+            .div_ceil(Self::NEAR_LIMIT_DENOMINATOR)
+    }
+
+    pub fn is_near_limit(&self) -> bool {
+        self.files <= Self::near_limit_max_files(self.limit)
+    }
+
+    pub fn clunky_reason(&self) -> Option<&str> {
+        self.split_clunky_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+    }
+
+    /// Near the limit *and* the worker said the split would be clunky: ask
+    /// Split / Bypass limit. Any other over-limit spec with a named first PR
+    /// auto-splits.
+    pub fn asks_bypass(&self) -> bool {
+        self.is_near_limit() && self.clunky_reason().is_some()
+    }
+
+    /// Extra files and the rounded percent overage, for engine-owned question
+    /// text (`3 files (10%) over the limit of 30`).
+    pub fn overage(&self) -> (u32, u32) {
+        let extra = self.files.saturating_sub(self.limit);
+        let percent = if self.limit == 0 {
+            0
+        } else {
+            let rounded = (u64::from(extra) * 100 + u64::from(self.limit) / 2) / u64::from(self.limit);
+            u32::try_from(rounded).unwrap_or(u32::MAX)
+        };
+        (extra, percent)
+    }
+
     /// `files` and `limit` must both be at least 1, and `files` must exceed
-    /// `limit` — otherwise there is no over-limit change to split or keep.
-    pub fn validate(self) -> Result<(), String> {
+    /// `limit` — otherwise there is no over-limit change to split.
+    pub fn validate(&self) -> Result<(), String> {
         if self.files == 0 {
             return Err("file count must be at least 1".into());
         }
@@ -1171,8 +1241,22 @@ impl FileCountBypassSpec {
         }
         if self.files <= self.limit {
             return Err(format!(
-                "file count ({}) must exceed the limit ({}) to ask a split-or-bypass question",
+                "file count ({}) must exceed the limit ({}) to split an over-limit change",
                 self.files, self.limit
+            ));
+        }
+        if let Some(reason) = &self.split_clunky_reason
+            && reason.trim().is_empty()
+        {
+            return Err("split-clunky reason must be nonempty when set".into());
+        }
+        if self.clunky_reason().is_some() && !self.is_near_limit() {
+            return Err(format!(
+                "a clunky-split reason is only accepted when the change is within 20% of the \
+                 file-count limit (at most {} files for limit {}); this {}-file change always splits",
+                Self::near_limit_max_files(self.limit),
+                self.limit,
+                self.files
             ));
         }
         Ok(())
@@ -1190,8 +1274,13 @@ pub enum OperatorAnswerType {
     /// behind it. The "why this task cannot unblock without it" line is the
     /// question's `explanation`.
     ///
-    /// When `file_count_bypass` is set, No authorizes a file-count exception
-    /// for this PR instead of taking the ordinary declined path.
+    /// When `file_count_bypass` is set with a nonempty `name` / `brief`, this
+    /// is an over-limit split. The engine auto-applies it unless the change is
+    /// still near the limit *and* `split_clunky_reason` is set, in which case
+    /// the stored question is Split / Bypass limit. When `file_count_bypass` is
+    /// set with empty `name` / `brief`, this is the no-coherent-split channel:
+    /// Yes keeps one PR, No redispatches to find a split. Stored questions
+    /// with Split / Bypass limit labels treat No as a scoped file-count exception.
     ///
     /// `existing_id` / `existing_pr` are optional explicit references. When the engine
     /// resolves either to an open task that already owns the work, it
@@ -1661,24 +1750,104 @@ impl OperatorAnswerType {
         }
     }
 
-    /// The question wording for a split-vs-file-count-bypass proposal. States
-    /// the projected upper-bound file count, the repository limit, and the
-    /// first PR's name, and names both paths as the buttons do.
-    pub fn file_count_split_question_text(name: &str, spec: FileCountBypassSpec) -> String {
+    /// Wording for an over-limit split. Near-limit + clunky is a real
+    /// question (files vs limit, overage, clunky reason, first PR). Any other
+    /// named split is engine-applied and is not shown as a choice.
+    pub fn file_count_split_question_text(name: &str, spec: &FileCountBypassSpec) -> String {
+        if spec.asks_bypass() {
+            Self::file_count_bypass_question_text(name, spec)
+        } else {
+            format!(
+                "Split this {}-file change (limit {}) by landing '{name}' first.",
+                spec.files, spec.limit
+            )
+        }
+    }
+
+    /// Engine-owned Split / Bypass limit wording: files vs limit (+N/%), the
+    /// clunky reason, and the proposed first PR. Kept to 500 characters.
+    pub fn file_count_bypass_question_text(name: &str, spec: &FileCountBypassSpec) -> String {
+        let (extra, percent) = spec.overage();
+        let reason = spec.clunky_reason().unwrap_or("the split would be awkward");
+        let prefix = format!(
+            "This {}-file change is {extra} files ({percent}%) over the limit of {}. Split by landing '{name}' first, or keep it in one PR? The split is clunky: ",
+            spec.files, spec.limit
+        );
+        const CAP: usize = 500;
+        let prefix_chars = prefix.chars().count();
+        if prefix_chars >= CAP {
+            return prefix.chars().take(CAP).collect();
+        }
+        let budget = CAP - prefix_chars;
+        let mut reason: String = reason.chars().take(budget).collect();
+        if reason.chars().count() == budget && spec.clunky_reason().is_some_and(|full| full.chars().count() > budget) {
+            while reason.chars().count() > budget.saturating_sub(1) {
+                reason.pop();
+            }
+            reason.push('…');
+        }
+        format!("{prefix}{reason}")
+    }
+
+    /// Engine-owned wording when the worker cannot name a first PR.
+    pub fn no_coherent_split_question_text(spec: &FileCountBypassSpec) -> String {
         format!(
-            "Split this {}-file change (limit {}) by landing '{name}' first, or bypass the limit and keep it in one PR?",
+            "This {}-file change (limit {}) has no coherent split. Keep it in one PR?",
             spec.files, spec.limit
         )
     }
 
-    /// The recorded file-count approval spec on a split-vs-bypass prerequisite question.
-    pub fn file_count_bypass(&self) -> Option<FileCountBypassSpec> {
+    /// The recorded over-limit spec on a `create_prerequisite_task` proposal.
+    pub fn file_count_bypass(&self) -> Option<&FileCountBypassSpec> {
         match self {
-            Self::CreatePrerequisiteTask { file_count_bypass, .. } => *file_count_bypass,
+            Self::CreatePrerequisiteTask { file_count_bypass, .. } => file_count_bypass.as_ref(),
             Self::YesNo
             | Self::LinkPrerequisiteTask { .. }
             | Self::MultipleChoice { .. }
             | Self::PerItemChoice { .. } => None,
+        }
+    }
+
+    /// A concrete over-limit split the engine auto-applies: named first PR,
+    /// and not the near-limit + clunky bypass question.
+    pub fn over_limit_split(&self) -> Option<(&str, &str, &FileCountBypassSpec)> {
+        match self {
+            Self::CreatePrerequisiteTask {
+                name,
+                brief,
+                file_count_bypass: Some(spec),
+                ..
+            } if !name.trim().is_empty() && !brief.trim().is_empty() && !spec.asks_bypass() => {
+                Some((name, brief, spec))
+            }
+            _ => None,
+        }
+    }
+
+    /// Near-limit change whose split the worker flagged as clunky: ask
+    /// Split / Bypass limit instead of auto-applying.
+    pub fn near_limit_clunky_bypass(&self) -> Option<(&str, &str, &FileCountBypassSpec)> {
+        match self {
+            Self::CreatePrerequisiteTask {
+                name,
+                brief,
+                file_count_bypass: Some(spec),
+                ..
+            } if !name.trim().is_empty() && !brief.trim().is_empty() && spec.asks_bypass() => Some((name, brief, spec)),
+            _ => None,
+        }
+    }
+
+    /// Over-limit change with no named first PR: ask whether to keep one PR.
+    pub fn no_coherent_split(&self) -> Option<&FileCountBypassSpec> {
+        match self {
+            Self::CreatePrerequisiteTask {
+                name,
+                brief,
+                file_count_bypass: Some(spec),
+                ..
+            } if name.trim().is_empty() && brief.trim().is_empty() => Some(spec),
+            _ => None,
         }
     }
 }
@@ -1909,7 +2078,7 @@ mod tests {
         let split = OperatorAnswerType::CreatePrerequisiteTask {
             name: "Extract the first PR".into(),
             brief: "Stand-alone brief".into(),
-            file_count_bypass: Some(super::FileCountBypassSpec { files: 48, limit: 30 }),
+            file_count_bypass: Some(super::FileCountBypassSpec::new(48, 30)),
             option_labels: None,
             existing_id: None,
             existing_pr: None,
@@ -1927,9 +2096,11 @@ mod tests {
         assert_eq!(serde_json::from_value::<OperatorAnswerType>(json).unwrap(), split);
         assert_eq!(
             split.file_count_bypass(),
-            Some(super::FileCountBypassSpec { files: 48, limit: 30 })
+            Some(&super::FileCountBypassSpec::new(48, 30))
         );
         assert_eq!(prerequisite.file_count_bypass(), None);
+        assert!(split.over_limit_split().is_some());
+        assert!(prerequisite.over_limit_split().is_none());
         assert!(
             serde_json::from_value::<OperatorAnswerType>(
                 serde_json::json!({"kind": "create_prerequisite_task", "name": "x"})
@@ -1976,9 +2147,9 @@ mod tests {
         assert_eq!(
             OperatorAnswerType::file_count_split_question_text(
                 "Extract the first PR",
-                super::FileCountBypassSpec { files: 48, limit: 30 }
+                &super::FileCountBypassSpec::new(48, 30)
             ),
-            "Split this 48-file change (limit 30) by landing 'Extract the first PR' first, or bypass the limit and keep it in one PR?"
+            "Split this 48-file change (limit 30) by landing 'Extract the first PR' first."
         );
         let old: super::RunDoneProposalPayload =
             serde_json::from_str(r#"{"outcome":"blocked","summary":"Waiting"}"#).unwrap();
@@ -2093,12 +2264,67 @@ mod tests {
         };
         assert!(prerequisite.check_answer(&yes).is_ok());
         assert!(prerequisite.check_answer(&choose("n")).is_err());
-        let spec = super::FileCountBypassSpec { files: 48, limit: 30 };
+        let spec = super::FileCountBypassSpec::new(48, 30);
         assert!(spec.validate().is_ok());
-        assert!(super::FileCountBypassSpec { files: 0, limit: 30 }.validate().is_err());
-        assert!(super::FileCountBypassSpec { files: 48, limit: 0 }.validate().is_err());
-        assert!(super::FileCountBypassSpec { files: 30, limit: 30 }.validate().is_err());
-        assert!(super::FileCountBypassSpec { files: 29, limit: 30 }.validate().is_err());
+        assert!(super::FileCountBypassSpec::new(0, 30).validate().is_err());
+        assert!(super::FileCountBypassSpec::new(48, 0).validate().is_err());
+        assert!(super::FileCountBypassSpec::new(30, 30).validate().is_err());
+        assert!(super::FileCountBypassSpec::new(29, 30).validate().is_err());
+        assert_eq!(super::FileCountBypassSpec::near_limit_max_files(30), 36);
+        assert!(super::FileCountBypassSpec::new(36, 30).is_near_limit());
+        assert!(!super::FileCountBypassSpec::new(37, 30).is_near_limit());
+        assert!(
+            super::FileCountBypassSpec::new(37, 30)
+                .with_clunky_reason("generated types")
+                .validate()
+                .is_err(),
+            "far-over clunky reasons are rejected so they never produce a bypass"
+        );
+        let near = super::FileCountBypassSpec::new(33, 30).with_clunky_reason("shared generated types");
+        assert!(near.validate().is_ok());
+        assert!(near.asks_bypass());
+        assert_eq!(near.overage(), (3, 10));
+        let text = OperatorAnswerType::file_count_bypass_question_text("Extract the first PR", &near);
+        assert!(text.contains("33-file"));
+        assert!(text.contains("3 files (10%)"));
+        assert!(text.contains("limit of 30"));
+        assert!(text.contains("Extract the first PR"));
+        assert!(text.contains("shared generated types"));
+        assert!(text.chars().count() <= 500);
+        assert_eq!(
+            OperatorAnswerType::no_coherent_split_question_text(&super::FileCountBypassSpec::new(48, 30)),
+            "This 48-file change (limit 30) has no coherent split. Keep it in one PR?"
+        );
+        let split_type = OperatorAnswerType::CreatePrerequisiteTask {
+            name: "Extract the first PR".into(),
+            brief: "Land the first capability.".into(),
+            file_count_bypass: Some(super::FileCountBypassSpec::new(48, 30)),
+            option_labels: None,
+            existing_id: None,
+            existing_pr: None,
+        };
+        assert!(split_type.over_limit_split().is_some());
+        assert!(split_type.near_limit_clunky_bypass().is_none());
+        let clunky_type = OperatorAnswerType::CreatePrerequisiteTask {
+            name: "Extract the first PR".into(),
+            brief: "Land the first capability.".into(),
+            file_count_bypass: Some(near),
+            option_labels: None,
+            existing_id: None,
+            existing_pr: None,
+        };
+        assert!(clunky_type.over_limit_split().is_none());
+        assert!(clunky_type.near_limit_clunky_bypass().is_some());
+        let no_split = OperatorAnswerType::CreatePrerequisiteTask {
+            name: String::new(),
+            brief: String::new(),
+            file_count_bypass: Some(super::FileCountBypassSpec::new(48, 30)),
+            option_labels: None,
+            existing_id: None,
+            existing_pr: None,
+        };
+        assert!(no_split.no_coherent_split().is_some());
+        assert!(no_split.over_limit_split().is_none());
     }
 }
 

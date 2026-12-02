@@ -158,6 +158,54 @@ fn park_item_on_question(conn: &Connection, execution: &WorkExecution) -> Result
     Ok(false)
 }
 
+/// Apply a declared over-limit split from the applied `run_done` payload
+/// before the run tries to park on a question that was never stored.
+fn auto_apply_declared_over_limit_split(
+    pending: &mut PendingEvents,
+    tx: &mut rusqlite::Transaction<'_>,
+    execution: &WorkExecution,
+    execution_id: &str,
+) -> Result<bool> {
+    let declaration: Option<(String, String)> = tx
+        .query_row(
+            "SELECT id, payload_json FROM worker_proposals
+             WHERE execution_id = ?1 AND kind = 'run_done' AND state = 'applied'
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+            [execution_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((proposal_id, payload_json)) = declaration else {
+        return Ok(false);
+    };
+    let payload: RunDoneProposalPayload = match serde_json::from_str(&payload_json) {
+        Ok(payload) => payload,
+        Err(_) => return Ok(false),
+    };
+    let Some(question) = payload.question.as_ref() else {
+        return Ok(false);
+    };
+    if question.answer_type.over_limit_split().is_none() {
+        return Ok(false);
+    }
+    let Some(task) = query_task(tx, &execution.work_item_id)? else {
+        return Ok(false);
+    };
+    let now = now_string();
+    if crate::prerequisite_question::try_auto_apply_over_limit_split(pending, tx, &task, execution_id, question, &now)?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    // Retain a failed split as an answerable question instead of treating the
+    // missing question row as a withdrawn declaration.
+    if crate::pr_flow::insert_question_with_liveness(tx, execution_id, &proposal_id, question, None)?.is_some() {
+        return Ok(false);
+    }
+    crate::attentions::worker_questions::create_in_tx(tx, &task, execution_id, question)?;
+    Ok(true)
+}
+
 /// Move `item_id` to `blocked: awaiting_operator_answer` with `question` as its
 /// detail, superseding the halt it was stuck in: a dispatch-failure stamp is
 /// cleared and a `deliberate_park` attention is resolved, because the question
@@ -227,7 +275,7 @@ impl WorkDb {
         timeout_reason: Option<&str>,
     ) -> Result<Option<WorkExecution>> {
         let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let execution = query_execution(&tx, execution_id).require("execution", execution_id)?;
         if execution.status.is_terminal() {
             return Ok(None);
@@ -257,7 +305,13 @@ impl WorkDb {
             .map_err(anyhow::Error::msg)?;
         let mut pending = PendingEvents::new();
         if disposition == ProgressionDisposition::Asked {
-            if park_item_on_question(&tx, &execution)? {
+            let auto_applied = auto_apply_declared_over_limit_split(&mut pending, &mut tx, &execution, execution_id)?;
+            if auto_applied {
+                tx.execute(
+                    "UPDATE work_executions SET progression_disposition = ?2 WHERE id = ?1",
+                    params![execution_id, ProgressionDisposition::Progressed.as_str()],
+                )?;
+            } else if park_item_on_question(&tx, &execution)? {
                 tx.execute(
                     "UPDATE work_executions SET progression_disposition = ?2 WHERE id = ?1",
                     params![execution_id, ProgressionDisposition::Withdrawn.as_str()],
