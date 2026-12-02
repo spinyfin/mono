@@ -1168,8 +1168,9 @@ fn merge_intent_lines(intent: &boss_protocol::MergeIntent) -> Vec<String> {
 }
 
 /// PR and owning-work-item lines `work show` prints from the task row.
-/// Scope-gate decision chores store those as non-binding references on the
-/// row so the card does not depend on title text.
+/// Scope-gate decision chores keep `pr_url` unset so they do not own the PR;
+/// their PR link is rendered from the operator question's `subject` instead,
+/// while `origin_task_short_id` still links the owning work item on the row.
 fn task_reference_detail_lines(task: &Task) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(pr_url) = &task.pr_url {
@@ -1621,15 +1622,15 @@ mod parked_list_tests {
     #[test]
     fn task_show_prints_pr_url_and_origin_task_from_the_row() {
         let mut task = Task::builder()
-            .id("task_decision")
+            .id("task_bound")
             .product_id("prod_1")
-            .kind(TaskKind::Chore)
-            .name("Scope decision for PR #42: Add bracket seeding")
+            .kind(TaskKind::Task)
+            .name("Add bracket seeding")
             .description("")
-            .status(TaskStatus::Blocked)
+            .status(TaskStatus::Todo)
             .created_at("")
             .updated_at("")
-            .created_via("pr_review:scope:task_owner:wp_1")
+            .created_via("manual")
             .build();
         task.pr_url = Some("https://github.com/example/repo/pull/42".to_owned());
         task.origin_task_short_id = Some(7);
@@ -1641,6 +1642,20 @@ mod parked_list_tests {
                 "Origin task: T7",
             ]
         );
+
+        let mut scope_chore = Task::builder()
+            .id("task_decision")
+            .product_id("prod_1")
+            .kind(TaskKind::Chore)
+            .name("Scope decision for PR #42: Add bracket seeding")
+            .description("")
+            .status(TaskStatus::Blocked)
+            .created_at("")
+            .updated_at("")
+            .created_via("pr_review:scope:task_owner:wp_1")
+            .build();
+        scope_chore.origin_task_short_id = Some(7);
+        assert_eq!(task_reference_detail_lines(&scope_chore), ["Origin task: T7"]);
     }
 
     #[test]
