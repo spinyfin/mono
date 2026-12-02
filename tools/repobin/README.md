@@ -60,8 +60,9 @@ agents each run their own daemon and output base, so they take no such lock and
 do not wait on each other. The bootstrap shim takes the same output-base lock.
 Lock files are empty, one per distinct key, and are not pruned (unlinking a file
 another process already opened would let two holders lock different inodes).
-Builds stay off the workspace `bazel test` server so neither flips the other's analysis cache between `fastbuild` and `opt`.
-Evicted manifest entries are pruned from `$REPOBIN_CACHE_DIR/binaries/` under a short global
+Builds stay off the workspace `bazel test` server so neither flips the other's
+analysis cache between `fastbuild` and `opt`. Evicted manifest entries are pruned
+from `$REPOBIN_CACHE_DIR/binaries/` under a short global
 index lock (`$REPOBIN_CACHE_DIR/locks/cache-index.lock`), and targets with
 non-trivial `.runfiles` are cached in place with executable and runfiles
 SHA-256 verification so warm runs still skip Bazel. A _repo cache_
@@ -71,6 +72,24 @@ invocations serialise on a per-cache `flock`.
 
 This crate is standalone — it is not part of the Boss system, though Boss's
 own CLIs (`boss`, `cube`) are typical tools dispatched through it.
+
+## Lock-wait verification
+
+[Buildkite build 30937](https://buildkite.com/flunge/mono/builds/30937)
+ran commit `4788374e3080d857993497e1f9468d19426d1a66`. The pipeline,
+`bazel-build-test`, and `checks` job logs retrieved while the build was running
+contain no repobin `waiting for ... lock` lines, including no `build-mono.lock`
+wait. The build/test job installed repobin on the shared Mac
+`skaffen-local-1-any`; the checks job installed it on `headcrash-2`. This is an
+observation of those log snapshots, not a measured zero-second wait or proof
+that concurrent cold misses occurred.
+
+The `boss-release` step does not run on this PR. After merge, inspect its log on
+a shared CI Mac during a repobin miss: there must be no `build-mono.lock` wait,
+and any per-key or output-base wait must last only seconds. Use timestamped
+wait messages and the following build/cache-hit messages to bound each wait;
+if there is no wait message, report that explicitly. Keep build execution time
+separate from lock-wait time.
 
 ## Install
 
