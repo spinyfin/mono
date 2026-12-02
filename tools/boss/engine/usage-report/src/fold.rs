@@ -266,6 +266,29 @@ pub fn median(values: &mut [i64]) -> Option<f64> {
     })
 }
 
+/// The mean after dropping the `floor(trim_each_side * n)` smallest and the
+/// same number of largest values; `None` for no values.
+///
+/// Robust to a single runaway family that would drag a plain mean: with
+/// `trim_each_side = 0.1`, ten or more values lose their extreme on each end.
+/// With fewer values than the fraction can trim, nothing is dropped and this is
+/// the plain mean. `trim_each_side` is clamped to `[0, 0.5)` so at least one
+/// value always remains.
+pub fn trimmed_mean(values: &mut [i64], trim_each_side: f64) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable();
+    let fraction = if trim_each_side.is_finite() {
+        trim_each_side.clamp(0.0, 0.499)
+    } else {
+        0.0
+    };
+    let drop = (values.len() as f64 * fraction).floor() as usize;
+    let kept = &values[drop..values.len() - drop];
+    Some(kept.iter().map(|&v| v as f64).sum::<f64>() / kept.len() as f64)
+}
+
 /// Running tool-call class statistics for one set of runs, folded in one pass.
 ///
 /// Only runs that recorded a [`RunToolCalls`] contribute to class totals and
@@ -474,5 +497,29 @@ mod tests {
         });
         fold.add(&sample(all(1), UsdOutcome::NotRequested));
         assert!(!fold.finish().contains_gross);
+    }
+    #[test]
+    fn median_and_trimmed_mean_resist_one_runaway_value() {
+        // Nine ordinary families and one 128M-token outlier.
+        let ordinary = [10_000_000, 11_000_000, 12_000_000, 10_500_000, 11_500_000];
+        let mut values: Vec<i64> = ordinary.iter().chain(&ordinary).copied().collect();
+        values[9] = 128_000_000;
+        let mean = values.iter().sum::<i64>() as f64 / values.len() as f64;
+        assert!(mean > 20_000_000.0, "the outlier drags the plain mean to {mean}");
+        assert_eq!(median(&mut values.clone()), Some(11_000_000.0));
+        // One value off each end of ten: the outlier and the smallest go.
+        let trimmed = trimmed_mean(&mut values, 0.1).unwrap();
+        assert!((trimmed - 11_000_000.0).abs() < 100_000.0, "trimmed mean {trimmed}");
+    }
+
+    #[test]
+    fn trimmed_mean_edges() {
+        assert_eq!(trimmed_mean(&mut [], 0.1), None);
+        assert_eq!(trimmed_mean(&mut [7], 0.1), Some(7.0));
+        // Too few values for the fraction to drop one: the plain mean.
+        assert_eq!(trimmed_mean(&mut [1, 2, 6], 0.1), Some(3.0));
+        // Never trims everything away.
+        assert_eq!(trimmed_mean(&mut [1, 5, 9], 0.9), Some(5.0));
+        assert_eq!(trimmed_mean(&mut [1, 2, 3], f64::NAN), Some(2.0));
     }
 }

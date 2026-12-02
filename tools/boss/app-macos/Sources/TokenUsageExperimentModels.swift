@@ -72,6 +72,10 @@ struct FamilyOutcomeMetrics: Codable, Equatable, Hashable, Sendable {
     var reviewFindingsPerPr: Double?
     var postMergeFollowupsPerMergedPr: Double?
     var tokensPerMergedFamily: Double?
+    /// Median and trimmed mean over the same families as the mean; one runaway
+    /// family moves the mean but not these.
+    var medianTokensPerMergedFamily: Double?
+    var trimmedMeanTokensPerMergedFamily: Double?
     var mergedFamiliesTokensUnmeasured: UInt64 = 0
     var outputTokensPerMergedFamily: Double?
     var mergedFamiliesOutputTokensUnmeasured: UInt64 = 0
@@ -103,6 +107,8 @@ struct FamilyOutcomeMetrics: Codable, Equatable, Hashable, Sendable {
         reviewFindingsPerPr: Double? = nil,
         postMergeFollowupsPerMergedPr: Double? = nil,
         tokensPerMergedFamily: Double? = nil,
+        medianTokensPerMergedFamily: Double? = nil,
+        trimmedMeanTokensPerMergedFamily: Double? = nil,
         mergedFamiliesTokensUnmeasured: UInt64 = 0,
         outputTokensPerMergedFamily: Double? = nil,
         mergedFamiliesOutputTokensUnmeasured: UInt64 = 0,
@@ -131,6 +137,8 @@ struct FamilyOutcomeMetrics: Codable, Equatable, Hashable, Sendable {
         self.reviewFindingsPerPr = reviewFindingsPerPr
         self.postMergeFollowupsPerMergedPr = postMergeFollowupsPerMergedPr
         self.tokensPerMergedFamily = tokensPerMergedFamily
+        self.medianTokensPerMergedFamily = medianTokensPerMergedFamily
+        self.trimmedMeanTokensPerMergedFamily = trimmedMeanTokensPerMergedFamily
         self.mergedFamiliesTokensUnmeasured = mergedFamiliesTokensUnmeasured
         self.outputTokensPerMergedFamily = outputTokensPerMergedFamily
         self.mergedFamiliesOutputTokensUnmeasured = mergedFamiliesOutputTokensUnmeasured
@@ -162,6 +170,10 @@ struct FamilyOutcomeMetrics: Codable, Equatable, Hashable, Sendable {
         reviewFindingsPerPr = try c.decodeIfPresent(Double.self, forKey: .reviewFindingsPerPr)
         postMergeFollowupsPerMergedPr = try c.decodeIfPresent(Double.self, forKey: .postMergeFollowupsPerMergedPr)
         tokensPerMergedFamily = try c.decodeIfPresent(Double.self, forKey: .tokensPerMergedFamily)
+        medianTokensPerMergedFamily = try c.decodeIfPresent(Double.self, forKey: .medianTokensPerMergedFamily)
+        trimmedMeanTokensPerMergedFamily = try c.decodeIfPresent(
+            Double.self, forKey: .trimmedMeanTokensPerMergedFamily
+        )
         mergedFamiliesTokensUnmeasured = try c.decodeIfPresent(UInt64.self, forKey: .mergedFamiliesTokensUnmeasured) ?? 0
         outputTokensPerMergedFamily = try c.decodeIfPresent(Double.self, forKey: .outputTokensPerMergedFamily)
         mergedFamiliesOutputTokensUnmeasured = try c.decodeIfPresent(UInt64.self, forKey: .mergedFamiliesOutputTokensUnmeasured) ?? 0
@@ -182,6 +194,8 @@ struct ExperimentOutcomeDeltas: Codable, Equatable, Hashable, Sendable {
     var reviewFindingsPerPr: Double?
     var postMergeFollowupsPerMergedPr: Double?
     var tokensPerMergedFamily: Double?
+    var medianTokensPerMergedFamily: Double?
+    var trimmedMeanTokensPerMergedFamily: Double?
     var outputTokensPerMergedFamily: Double?
     var cacheReadTokensPerMergedFamily: Double?
 
@@ -197,6 +211,8 @@ struct ExperimentOutcomeDeltas: Codable, Equatable, Hashable, Sendable {
         reviewFindingsPerPr: Double? = nil,
         postMergeFollowupsPerMergedPr: Double? = nil,
         tokensPerMergedFamily: Double? = nil,
+        medianTokensPerMergedFamily: Double? = nil,
+        trimmedMeanTokensPerMergedFamily: Double? = nil,
         outputTokensPerMergedFamily: Double? = nil,
         cacheReadTokensPerMergedFamily: Double? = nil
     ) {
@@ -211,6 +227,8 @@ struct ExperimentOutcomeDeltas: Codable, Equatable, Hashable, Sendable {
         self.reviewFindingsPerPr = reviewFindingsPerPr
         self.postMergeFollowupsPerMergedPr = postMergeFollowupsPerMergedPr
         self.tokensPerMergedFamily = tokensPerMergedFamily
+        self.medianTokensPerMergedFamily = medianTokensPerMergedFamily
+        self.trimmedMeanTokensPerMergedFamily = trimmedMeanTokensPerMergedFamily
         self.outputTokensPerMergedFamily = outputTokensPerMergedFamily
         self.cacheReadTokensPerMergedFamily = cacheReadTokensPerMergedFamily
     }

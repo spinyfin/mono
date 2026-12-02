@@ -20,7 +20,8 @@ use boss_protocol::{
 };
 
 use boss_usage_report::{
-    CaveatInput, RunFold, RunSample, RunTokens, UsdOutcome, cause, input_convention, price_run_tokens, run_caveats,
+    CaveatInput, RunFold, RunSample, RunTokens, UsdOutcome, cause, input_convention, normalise_run_tokens,
+    price_run_tokens, run_caveats,
 };
 
 use crate::cost_pricing;
@@ -394,13 +395,18 @@ fn usd_row_fields(usd: UsdOutcome) -> (Option<f64>, bool) {
     }
 }
 
+/// The record's token classes on the net convention (Codex's gross `input` has
+/// its cache reads removed), so every sum counts each token once.
 fn run_tokens(record: &CostRunRecord) -> RunTokens {
-    RunTokens {
-        input: record.input_tokens,
-        output: record.output_tokens,
-        cache_creation: record.cache_creation_tokens,
-        cache_read: record.cache_read_tokens,
-    }
+    normalise_run_tokens(
+        record_driver_slug(record),
+        RunTokens {
+            input: record.input_tokens,
+            output: record.output_tokens,
+            cache_creation: record.cache_creation_tokens,
+            cache_read: record.cache_read_tokens,
+        },
+    )
 }
 
 fn record_driver_slug(record: &CostRunRecord) -> Option<&str> {
@@ -673,7 +679,8 @@ pub fn build_top_cost_report(
     let mut rows: Vec<CostTopRow> = Vec::with_capacity(ranking.len());
     for &index in &ranking {
         let record = &records[index];
-        let total_tokens = run_tokens(record).known_total();
+        let tokens = run_tokens(record);
+        let total_tokens = tokens.known_total();
 
         let usd = record_usd(record, want_usd);
         let (estimated_usd, unsplit_cache_write) = usd_row_fields(usd);
@@ -685,22 +692,17 @@ pub fn build_top_cost_report(
                 .work_item_id(record.work_item_id.clone())
                 .maybe_short_id(record.work_item_short_id)
                 .maybe_cache_creation_tokens(record.cache_creation_tokens)
-                .maybe_cache_read_tokens(record.cache_read_tokens)
-                .maybe_input_tokens(record.input_tokens)
+                .maybe_cache_read_tokens(tokens.cache_read)
+                .maybe_input_tokens(tokens.input)
                 .kind(record.execution_kind.clone())
                 .name(record.work_item_name.as_deref().unwrap_or(NO_TASK_NAME))
                 .maybe_output_tokens(record.output_tokens)
                 .status(record.run_status.clone())
                 .total_tokens(total_tokens)
                 .tokens_partial(
-                    [
-                        record.input_tokens,
-                        record.output_tokens,
-                        record.cache_creation_tokens,
-                        record.cache_read_tokens,
-                    ]
-                    .iter()
-                    .any(Option::is_none),
+                    [tokens.input, tokens.output, tokens.cache_creation, tokens.cache_read]
+                        .iter()
+                        .any(Option::is_none),
                 )
                 .maybe_effort_level(record.effort_level.clone())
                 .maybe_driver(record.driver.clone())
@@ -1248,8 +1250,11 @@ mod tests {
         assert_eq!(by_id("run_claude").input_convention, InputConvention::Net);
         assert_eq!(caveat_codes(by_id("run_claude")), ["subagents_excluded"]);
 
-        assert_eq!(by_id("run_codex").input_convention, InputConvention::Gross);
-        assert_eq!(caveat_codes(by_id("run_codex")), ["gross_input"]);
+        assert_eq!(by_id("run_codex").input_convention, InputConvention::Net);
+        assert!(
+            caveat_codes(by_id("run_codex")).is_empty(),
+            "Codex's gross input is normalised, so it carries no input caveat"
+        );
 
         assert!(caveat_codes(by_id("run_synth")).contains(&"synthetic_model"));
         assert!(caveat_codes(by_id("run_synth")).contains(&"subagents_excluded"));
@@ -1351,7 +1356,7 @@ mod tests {
     }
 
     #[test]
-    fn task_report_marks_gross_totals_and_echoes_the_run_span() {
+    fn task_report_echoes_the_run_span_and_marks_nothing_gross() {
         let mut early = measured(record("run_early", "exec_claude"), 10, 0, 0, 0);
         early.driver = Some(DRIVER_SLUG_CLAUDE.to_owned());
         early.created_at_epoch_s = 1_000;
@@ -1361,7 +1366,7 @@ mod tests {
         late.execution_id = "exec_codex".to_owned();
 
         let report = build_task_cost_report("task_1", None, "t", &[early, late], false, 0);
-        assert!(report.overall.contains_gross);
+        assert!(!report.overall.contains_gross, "Codex input is normalised to net");
         assert_eq!(report.first_run_created_at_epoch_s, Some(1_000));
         assert_eq!(report.last_run_created_at_epoch_s, Some(5_000));
         let claude_exec = report
@@ -1375,29 +1380,59 @@ mod tests {
             .iter()
             .find(|row| row.execution_id == "exec_codex")
             .unwrap();
-        assert!(codex_exec.measurement.contains_gross);
+        assert!(!codex_exec.measurement.contains_gross);
     }
 
     #[test]
-    fn window_report_marks_gross_when_a_codex_run_is_folded() {
+    fn window_report_does_not_mark_a_folded_codex_run_gross() {
         let mut claude = measured(record("run_claude", "exec_claude"), 10, 0, 0, 0);
         claude.driver = Some(DRIVER_SLUG_CLAUDE.to_owned());
         let mut codex = measured(record("run_codex", "exec_codex"), 20, 0, 0, 0);
         codex.driver = Some("codex".to_owned());
         let window = build_window_cost_report(0, i64::MAX, &[claude, codex], false, 0);
-        assert!(window.overall.contains_gross);
+        assert!(!window.overall.contains_gross);
         let codex_bucket = window
             .by_driver
             .iter()
             .find(|bucket| bucket.label == "codex")
             .expect("codex driver bucket");
-        assert!(codex_bucket.measurement.contains_gross);
+        assert!(!codex_bucket.measurement.contains_gross);
         let claude_bucket = window
             .by_driver
             .iter()
             .find(|bucket| bucket.label == DRIVER_SLUG_CLAUDE)
             .expect("claude driver bucket");
         assert!(!claude_bucket.measurement.contains_gross);
+    }
+
+    #[test]
+    fn codex_cache_reads_are_counted_once_in_the_window_and_top_reports() {
+        // Stored as the provider reports it: 100k input already includes the
+        // 80k cache reads.
+        let mut codex = measured(record("run_codex", "exec_codex"), 100_000, 5_000, 0, 80_000);
+        codex.driver = Some("codex".to_owned());
+        let mut claude = measured(record("run_claude", "exec_claude"), 100_000, 5_000, 0, 80_000);
+        claude.driver = Some(DRIVER_SLUG_CLAUDE.to_owned());
+
+        let window = build_window_cost_report(0, i64::MAX, &[codex.clone(), claude.clone()], false, 0);
+        let bucket = |label: &str| {
+            &window
+                .by_driver
+                .iter()
+                .find(|bucket| bucket.label == label)
+                .unwrap()
+                .measurement
+        };
+        assert_eq!(bucket("codex").total_tokens, 105_000);
+        assert_eq!(bucket("codex").input_tokens, Some(20_000));
+        assert_eq!(bucket("codex").cache_read_tokens, Some(80_000));
+        assert_eq!(bucket(DRIVER_SLUG_CLAUDE).total_tokens, 185_000);
+        assert_eq!(window.overall.total_tokens, 105_000 + 185_000);
+
+        let top = build_top_cost_report(0, i64::MAX, 10, &[codex, claude], false, 0);
+        assert_eq!(top.rows[0].run_id, "run_claude", "ranked by the normalised total");
+        let row = top.rows.iter().find(|r| r.run_id == "run_codex").unwrap();
+        assert_eq!((row.total_tokens, row.input_tokens), (105_000, Some(20_000)));
     }
 
     #[test]

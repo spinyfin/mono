@@ -285,6 +285,10 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
     };
     let mut outcomes = boss_engine_runtime::cost_report::outcomes::build_experiment_outcomes_in_window(
         experiment.as_deref(),
+        experiment
+            .as_deref()
+            .and_then(boss_feature_flags::experiment_spec)
+            .map(|spec| spec.primary_stage),
         &records,
         since_epoch_s,
         until_epoch_s,

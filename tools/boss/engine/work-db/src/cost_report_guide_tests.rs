@@ -443,14 +443,15 @@ fn a_review_guide_runs_task_attribution_survives_source_retention() {
     let before_rows = rows_report(&db, 0, i64::MAX);
     assert_eq!(before_rows.tasks.len(), 1);
     assert_eq!(before_rows.tasks[0].task_id, task);
-    assert_eq!(before_rows.tasks[0].direct.total_tokens, 71_800);
+    assert_eq!(before_rows.tasks[0].direct.total_tokens, 41_800);
+    // (The guide run is Codex: its 30,000 cached tokens are inside its input and count once.)
     assert_eq!(before_rows.tasks[0].direct.runs_total, 1);
     assert_eq!(before_rows.taskless.len(), 0);
     // Completion window excludes the guide run's `created_at`; the extra-run
     // fetch still has to pull it for `tasks_completed_cost`.
     let before_series = series_report(&db, 1_000, 2_000);
     let before_completed = series_completed_cost(&before_series);
-    assert_eq!(before_completed, (71_800, 1));
+    assert_eq!(before_completed, (41_800, 1));
 
     assert!(foreign_keys_on(&db), "prune must run with foreign keys on");
     db.prune_pr_review_guide_sources(crate::review_guide_sources::SourceRetentionPolicy::default())

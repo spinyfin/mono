@@ -211,6 +211,9 @@ impl SpendClass {
 
 /// Whether a driver's reported `input` already excludes cache reads (`net`)
 /// or contains them (`gross`). Totals that mix conventions are not comparable.
+/// The engine normalises Codex's gross input to net before summing, so it
+/// reports `net` for every known driver; `gross` remains for compatibility
+/// with older engines.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputConvention {
@@ -313,10 +316,9 @@ pub struct CallStats {
     /// `rounds / runs_with_rounds`; `None` when no run recorded rounds.
     pub rounds_per_run: Option<f64>,
     /// The normalised token classes each run reported, summed, over those
-    /// rounds, taken over the runs that have both tokens and rounds. For
-    /// `InputConvention::Gross` runs (such as Codex), `cache_read` is
-    /// subtracted from `input` before summing so cached reads are counted once;
-    /// runs with `InputConvention::Unknown` are excluded from both numerator
+    /// rounds, taken over the runs that have both tokens and rounds. Codex's
+    /// stored gross `input` has its `cache_read` removed first, so cached reads
+    /// are counted once; runs with `InputConvention::Unknown` are excluded from both numerator
     /// and denominator. A floor when any contributing run is `partial`. `None`
     /// when no such run exists or they made no rounds.
     pub tokens_per_round: Option<f64>,
@@ -1171,7 +1173,7 @@ pub struct UsageSeriesNote {
 /// Range and data-quality coverage for [`TokenUsageSeriesReport`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 pub struct UsageSeriesCoverage {
-    /// Caveat counts across the filtered in-window runs (e.g. `gross_input` so
+    /// Caveat counts across the filtered in-window runs (e.g. `subagents_excluded` so
     /// a driver-mix shift reveals when comparability changes).
     #[serde(default)]
     #[builder(default)]

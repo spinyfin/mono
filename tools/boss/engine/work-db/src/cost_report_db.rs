@@ -134,6 +134,7 @@ pub(crate) fn map_cost_run_record(row: &Row) -> rusqlite::Result<CostRunRecord> 
         first_call_context_tokens: row.get(24)?,
         compactions: row.get(25)?,
         execution_model: row.get(26)?,
+        pipeline_stage: None,
     })
 }
 
@@ -2389,7 +2390,8 @@ mod tests {
         assert_eq!(guide.work_item_id, "comparison_seed_1");
         assert_eq!(
             (guide.measurement.runs_measured, guide.measurement.input_tokens),
-            (1, Some(40_000))
+            (1, Some(10_000)),
+            "the Codex guide run's 30,000 cached tokens are taken out of its input"
         );
         let coord = report
             .coordinator_measurement
@@ -2427,7 +2429,6 @@ mod tests {
         for code in [
             caveat::PRE_CAPTURE,
             caveat::DRIVER_NOT_RECORDED,
-            caveat::GROSS_INPUT,
             caveat::SUBAGENTS_EXCLUDED,
             caveat::SYNTHETIC_MODEL,
             caveat::MODEL_FROM_LAUNCH_TUPLE,

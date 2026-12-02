@@ -57,9 +57,11 @@ pub struct CostMeasurement {
     #[serde(default)]
     #[builder(default)]
     pub tokens_partial: bool,
-    /// `true` when at least one measured run folded into this total used a
-    /// gross-input driver (Codex). A client should label the figure `gross`;
-    /// mixed gross and net totals are not comparable.
+    /// `true` when at least one measured run folded into this total reports
+    /// `input` inclusive of cache reads (`InputConvention::Gross`). The engine
+    /// normalises Codex to net before summing, so it no longer sets this; it
+    /// stays for clients of an older engine. A client should label such a
+    /// figure `gross`; mixed gross and net totals are not comparable.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[builder(default)]
     pub contains_gross: bool,
@@ -222,7 +224,7 @@ pub struct CostTopRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver: Option<String>,
     /// Per-run caveats from the same classifier the usage rows report uses
-    /// (`gross_input`, `subagents_excluded`, `synthetic_model`,
+    /// (`subagents_excluded`, `synthetic_model`,
     /// `driver_not_recorded`, plus `tokens_partial` / `unsplit_cache_write`
     /// when they apply). Empty when none apply.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -392,6 +394,24 @@ impl ExperimentListEntry {
     }
 }
 
+/// Tokens one pipeline stage spent over the merged families of a set, up to
+/// their merge. The stages of a [`FamilyOutcomeMetrics`] partition the same
+/// runs `tokens_per_merged_family` averages, so their means sum to it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StageTokens {
+    /// A `pipeline_stage` usage dimension value (`filed_work`,
+    /// `pre_merge_review`, `review_supervisor`, `ci_fix_revision`, ...).
+    pub stage: String,
+    /// Tokens of the stage's runs, over the merged families with a complete
+    /// token measurement (the families `tokens_per_merged_family` averages).
+    pub total_tokens: u64,
+    /// `total_tokens` over those families, counting a family that ran nothing
+    /// in this stage as zero. Sums over the stages to the family mean.
+    pub mean_tokens_per_merged_family: Option<f64>,
+    /// Median of the stage's tokens over the same families, zero for a family
+    /// that ran nothing in the stage. Medians do not add up across stages.
+    pub median_tokens_per_merged_family: Option<f64>,
+}
 /// Outcome figures for one set of PR families: one arm, or one driver within
 /// an arm. Every ratio and median is `None` when its denominator or sample is
 /// empty, never zero.
@@ -455,6 +475,21 @@ pub struct FamilyOutcomeMetrics {
     /// Mean tokens over merged families whose every run was measured; `None`
     /// when no merged family is fully measured.
     pub tokens_per_merged_family: Option<f64>,
+    /// Median tokens over the same merged families as
+    /// `tokens_per_merged_family`. Unlike the mean, one runaway family cannot
+    /// move it; prefer it, or the trimmed mean, to read a treatment effect.
+    #[serde(default)]
+    pub median_tokens_per_merged_family: Option<f64>,
+    /// Mean of the same figures after dropping the highest and lowest 10% of
+    /// families (rounded down, so under ten families it is the plain mean).
+    #[serde(default)]
+    pub trimmed_mean_tokens_per_merged_family: Option<f64>,
+    /// Tokens per merged family by pipeline stage, over the same families,
+    /// ordered as the `pipeline_stage` dimension. Only the stages that ran at
+    /// least one run appear; empty when no merged family is fully measured.
+    #[serde(default)]
+    #[builder(default)]
+    pub stage_tokens: Vec<StageTokens>,
     /// Merged families left out of `tokens_per_merged_family` because at least
     /// one of their runs has no token measurement.
     #[serde(default)]
@@ -520,6 +555,26 @@ pub struct ExperimentOutcomeDeltas {
     pub output_tokens_per_merged_family: Option<f64>,
     #[serde(default)]
     pub cache_read_tokens_per_merged_family: Option<f64>,
+    #[serde(default)]
+    pub median_tokens_per_merged_family: Option<f64>,
+    #[serde(default)]
+    pub trimmed_mean_tokens_per_merged_family: Option<f64>,
+    /// Per-stage mean and median token deltas, the experiment's primary stage
+    /// first (see [`ExperimentOutcomes::primary_stage`]), then the other stages
+    /// either arm ran, in `pipeline_stage` order.
+    #[serde(default)]
+    #[builder(default)]
+    pub stage_tokens: Vec<StageTokensDelta>,
+}
+
+/// Treatment-minus-control tokens per merged family for one pipeline stage.
+/// A stage one arm never ran counts as zero in that arm; each figure is `None`
+/// when an arm has no fully measured merged family.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StageTokensDelta {
+    pub stage: String,
+    pub mean_tokens_per_merged_family: Option<f64>,
+    pub median_tokens_per_merged_family: Option<f64>,
 }
 
 /// [`FamilyOutcomeMetrics`] for the families whose first launched execution
@@ -568,6 +623,11 @@ pub struct ArmOutcomes {
 pub struct ExperimentOutcomes {
     /// The experiment read, or `None` for the all-families figure.
     pub experiment: Option<String>,
+    /// The pipeline stage the experiment is expected to move, from the
+    /// experiment registry; `None` for the all-families figure or an unknown
+    /// key. Its tokens delta leads [`ExperimentOutcomeDeltas::stage_tokens`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_stage: Option<String>,
     /// Inclusive lower bound on family first launch (`opened_at`), in Unix
     /// epoch seconds, when a window was requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]

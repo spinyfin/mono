@@ -403,3 +403,57 @@ fn execution_nodes_project_recorded_experiment_arms_and_omit_when_absent() {
         "absent experiment_arms must be omitted on the wire"
     );
 }
+
+#[test]
+fn every_experiments_primary_stage_is_a_known_pipeline_stage() {
+    use crate::{PIPELINE_STAGES, pipeline_stage_of};
+    for spec in boss_feature_flags::EXPERIMENTS {
+        assert!(
+            PIPELINE_STAGES.contains(&spec.primary_stage),
+            "{} names primary stage {:?}, which is not a pipeline stage",
+            spec.key,
+            spec.primary_stage
+        );
+    }
+    // The vocabulary is exactly what the classifier can return.
+    let mut produced = std::collections::BTreeSet::new();
+    for kind in [
+        "task_implementation",
+        "revision_implementation",
+        "pr_review",
+        "pr_review_guide",
+        "progression",
+        "ci_remediation",
+        "conflict_resolution",
+        "automation_triage",
+        "answer_agent",
+        "product_design",
+        "project_design",
+        "future_kind",
+    ] {
+        for role in [
+            None,
+            Some("supervisor"),
+            Some("post_merge_reviewer"),
+            Some("claude_reviewer"),
+        ] {
+            for via in [
+                None,
+                Some("pr_review:review"),
+                Some("pr_review:post_merge:proposal"),
+                Some("ci-fix:attempt"),
+                Some("merge-conflict:attempt"),
+                Some("progression:execution"),
+                Some("future:source"),
+            ] {
+                produced.insert(pipeline_stage_of(kind, role, via));
+            }
+        }
+    }
+    for stage in &produced {
+        assert!(PIPELINE_STAGES.contains(stage), "{stage} is produced but not listed");
+    }
+    for stage in PIPELINE_STAGES {
+        assert!(produced.contains(stage), "{stage} is listed but never produced");
+    }
+}

@@ -25,9 +25,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use boss_protocol::{
     ArmOutcomes, DriverComparison, DriverOutcomes, ExperimentListEntry, ExperimentOutcomeDeltas, ExperimentOutcomes,
-    FamilyOutcomeMetrics,
+    FamilyOutcomeMetrics, StageTokens, StageTokensDelta,
 };
-use boss_usage_report::{RunFold, median};
+use boss_usage_report::{PIPELINE_STAGES, RunFold, median, pipeline_stage_of, trimmed_mean};
 
 /// Map a live [`boss_feature_flags::ExperimentListing`] into the wire
 /// [`ExperimentListEntry`] shape shared by `boss cost experiment` and
@@ -52,7 +52,7 @@ pub fn experiment_list_entry(listing: boss_feature_flags::ExperimentListing) -> 
         .build()
 }
 
-use super::fold_record;
+use super::{CostRunRecord, fold_record};
 pub use boss_engine_storage_values::{FamilyOutcomeRecord, RecordedLaunchArm};
 
 /// Arm label of the one arm of the all-families figure.
@@ -139,7 +139,7 @@ fn enrolment<'a>(family: &'a FamilyOutcomeRecord) -> Enrolment<'a> {
 /// Fold the families of `experiment` (or every family, when `None`) into
 /// per-arm outcomes, with no window bounds recorded on the result.
 pub fn build_experiment_outcomes(experiment: Option<&str>, families: &[FamilyOutcomeRecord]) -> ExperimentOutcomes {
-    build_experiment_outcomes_in_window(experiment, families, None, None)
+    build_experiment_outcomes_in_window(experiment, None, families, None, None)
 }
 
 /// Fold the families of `experiment` (or every family, when `None`) into
@@ -150,8 +150,13 @@ pub fn build_experiment_outcomes(experiment: Option<&str>, families: &[FamilyOut
 /// present so an empty arm reads as zero families and not as a missing one.
 /// Without one, every family is in the single arm [`ALL_FAMILIES_ARM`]:
 /// `launch_arms` is not consulted and nothing is excluded.
+///
+/// `primary_stage` is the pipeline stage the experiment is expected to move
+/// (from the experiment registry). It is echoed on the result and its tokens
+/// delta is listed first among the per-stage deltas.
 pub fn build_experiment_outcomes_in_window(
     experiment: Option<&str>,
+    primary_stage: Option<&str>,
     families: &[FamilyOutcomeRecord],
     since_epoch_s: Option<i64>,
     until_epoch_s: Option<i64>,
@@ -187,7 +192,7 @@ pub fn build_experiment_outcomes_in_window(
         let treatment = &arms[0].outcomes;
         let control = &arms[1].outcomes;
         match comparability_shortfall(treatment.families, control.families) {
-            None => (true, None, Some(compute_deltas(treatment, control))),
+            None => (true, None, Some(compute_deltas(treatment, control, primary_stage))),
             Some(reason) => (false, Some(reason), None),
         }
     } else {
@@ -200,6 +205,7 @@ pub fn build_experiment_outcomes_in_window(
     };
     ExperimentOutcomes::builder()
         .maybe_experiment(experiment.map(str::to_owned))
+        .maybe_primary_stage(experiment.and(primary_stage).map(str::to_owned))
         .maybe_since_epoch_s(since_epoch_s)
         .maybe_until_epoch_s(until_epoch_s)
         .arms(arms)
@@ -212,7 +218,11 @@ pub fn build_experiment_outcomes_in_window(
         .maybe_not_comparable_reason(not_comparable_reason)
         .maybe_deltas(deltas)
         .by_driver(by_driver)
-        .notes(notes(experiment, since_epoch_s.is_some() || until_epoch_s.is_some()))
+        .notes(notes(
+            experiment,
+            primary_stage,
+            since_epoch_s.is_some() || until_epoch_s.is_some(),
+        ))
         .build()
 }
 
@@ -250,8 +260,21 @@ fn delta(treatment: Option<f64>, control: Option<f64>) -> Option<f64> {
 /// `median_time_to_merge_secs`) are emitted whenever both arms have a defined
 /// metric value, even if an arm has fewer than `MIN_COMPARABLE_FAMILIES_PER_ARM`
 /// merged families.
-fn compute_deltas(treatment: &FamilyOutcomeMetrics, control: &FamilyOutcomeMetrics) -> ExperimentOutcomeDeltas {
+fn compute_deltas(
+    treatment: &FamilyOutcomeMetrics,
+    control: &FamilyOutcomeMetrics,
+    primary_stage: Option<&str>,
+) -> ExperimentOutcomeDeltas {
     ExperimentOutcomeDeltas::builder()
+        .maybe_median_tokens_per_merged_family(delta(
+            treatment.median_tokens_per_merged_family,
+            control.median_tokens_per_merged_family,
+        ))
+        .maybe_trimmed_mean_tokens_per_merged_family(delta(
+            treatment.trimmed_mean_tokens_per_merged_family,
+            control.trimmed_mean_tokens_per_merged_family,
+        ))
+        .stage_tokens(stage_deltas(treatment, control, primary_stage))
         .maybe_merge_rate(delta(treatment.merge_rate, control.merge_rate))
         .maybe_first_attempt_ci_pass_rate(delta(
             treatment.first_attempt_ci_pass_rate,
@@ -311,7 +334,7 @@ fn driver_comparisons(treatment: &[DriverOutcomes], control: &[DriverOutcomes]) 
             let c = control.get(driver).copied();
             let shortfall = comparability_shortfall(t.map_or(0, |m| m.families), c.map_or(0, |m| m.families));
             let deltas = match (shortfall.as_ref(), t, c) {
-                (None, Some(t), Some(c)) => Some(compute_deltas(t, c)),
+                (None, Some(t), Some(c)) => Some(compute_deltas(t, c, None)),
                 _ => None,
             };
             DriverComparison {
@@ -319,6 +342,54 @@ fn driver_comparisons(treatment: &[DriverOutcomes], control: &[DriverOutcomes]) 
                 comparable: shortfall.is_none(),
                 not_comparable_reason: shortfall,
                 deltas,
+            }
+        })
+        .collect()
+}
+
+/// Per-stage treatment-minus-control token deltas, the primary stage first and
+/// the rest in `pipeline_stage` order. Only stages either arm ran appear. A
+/// stage one arm never ran counts as zero there, provided that arm has a fully
+/// measured merged family at all; otherwise the figure is `None`.
+fn stage_deltas(
+    treatment: &FamilyOutcomeMetrics,
+    control: &FamilyOutcomeMetrics,
+    primary_stage: Option<&str>,
+) -> Vec<StageTokensDelta> {
+    let measured = |metrics: &FamilyOutcomeMetrics| metrics.tokens_per_merged_family.is_some();
+    let figures = |metrics: &FamilyOutcomeMetrics, stage: &str| -> (Option<f64>, Option<f64>) {
+        if !measured(metrics) {
+            return (None, None);
+        }
+        match metrics.stage_tokens.iter().find(|entry| entry.stage == stage) {
+            Some(entry) => (
+                entry.mean_tokens_per_merged_family,
+                entry.median_tokens_per_merged_family,
+            ),
+            None => (Some(0.0), Some(0.0)),
+        }
+    };
+    let ran = |stage: &str| {
+        [treatment, control]
+            .iter()
+            .any(|metrics| metrics.stage_tokens.iter().any(|entry| entry.stage == stage))
+    };
+    let primary = primary_stage.filter(|stage| ran(stage));
+    primary
+        .into_iter()
+        .chain(
+            PIPELINE_STAGES
+                .iter()
+                .copied()
+                .filter(|stage| Some(*stage) != primary && ran(stage)),
+        )
+        .map(|stage| {
+            let (treatment_mean, treatment_median) = figures(treatment, stage);
+            let (control_mean, control_median) = figures(control, stage);
+            StageTokensDelta {
+                stage: stage.to_owned(),
+                mean_tokens_per_merged_family: delta(treatment_mean, control_mean),
+                median_tokens_per_merged_family: delta(treatment_median, control_median),
             }
         })
         .collect()
@@ -379,11 +450,18 @@ pub(super) fn metrics(cohort: &[&FamilyOutcomeRecord]) -> FamilyOutcomeMetrics {
     let (mut measured_tokens, mut measured_families) = (0u64, 0u64);
     let (mut measured_output_tokens, mut measured_output_families) = (0u64, 0u64);
     let (mut measured_cache_read_tokens, mut measured_cache_read_families) = (0u64, 0u64);
+    // Each fully measured family's tokens, in total and by pipeline stage.
+    let mut family_tokens: Vec<i64> = Vec::new();
+    let mut family_stage_tokens: Vec<BTreeMap<&'static str, i64>> = Vec::new();
     for family in &merged {
         let mut one = RunFold::default();
+        let mut by_stage: BTreeMap<&'static str, i64> = BTreeMap::new();
         for run in &family.runs {
             fold_record(&mut cost, run, false, &mut gaps);
             fold_record(&mut one, run, false, &mut gaps);
+            let mut run_fold = RunFold::default();
+            fold_record(&mut run_fold, run, false, &mut gaps);
+            *by_stage.entry(run_stage(run)).or_default() += run_fold.finish().total_tokens;
         }
         let one = one.finish();
         // A family with no recorded run has no measurement either, so it is
@@ -399,8 +477,11 @@ pub(super) fn metrics(cohort: &[&FamilyOutcomeRecord]) -> FamilyOutcomeMetrics {
                 measured_cache_read_tokens += cache_read;
                 measured_cache_read_families += 1;
             }
+            family_tokens.push(one.total_tokens);
+            family_stage_tokens.push(by_stage);
         }
     }
+    let stage_tokens = stage_token_rows(&family_stage_tokens);
     FamilyOutcomeMetrics::builder()
         .families(families)
         .merged_families(merged_families)
@@ -424,6 +505,9 @@ pub(super) fn metrics(cohort: &[&FamilyOutcomeRecord]) -> FamilyOutcomeMetrics {
         .maybe_review_findings_per_pr(ratio(findings, families))
         .maybe_post_merge_followups_per_merged_pr(ratio(followups, merged_families))
         .maybe_tokens_per_merged_family(ratio(measured_tokens, measured_families))
+        .maybe_median_tokens_per_merged_family(median(&mut family_tokens.clone()))
+        .maybe_trimmed_mean_tokens_per_merged_family(trimmed_mean(&mut family_tokens, TRIM_EACH_SIDE))
+        .stage_tokens(stage_tokens)
         .merged_families_tokens_unmeasured(merged_families - measured_families)
         .maybe_output_tokens_per_merged_family(ratio(measured_output_tokens, measured_output_families))
         .merged_families_output_tokens_unmeasured(merged_families - measured_output_families)
@@ -432,11 +516,51 @@ pub(super) fn metrics(cohort: &[&FamilyOutcomeRecord]) -> FamilyOutcomeMetrics {
         .build()
 }
 
+/// The fraction of families dropped from each end for the trimmed mean.
+const TRIM_EACH_SIDE: f64 = 0.1;
+
+/// The pipeline stage a run belongs to: the one the family outcome read
+/// resolved, else what its execution kind alone says.
+fn run_stage(run: &CostRunRecord) -> &'static str {
+    match run.pipeline_stage.as_deref() {
+        Some(stage) => PIPELINE_STAGES
+            .iter()
+            .copied()
+            .find(|known| *known == stage)
+            .unwrap_or_else(|| pipeline_stage_of(&run.execution_kind, None, None)),
+        None => pipeline_stage_of(&run.execution_kind, None, None),
+    }
+}
+
+/// Per-stage rows over the fully measured families, one map per family. A
+/// family that ran nothing in a stage counts as zero there, so the stage means
+/// add up to the family mean. Only stages some family ran appear, in
+/// `pipeline_stage` order.
+fn stage_token_rows(families: &[BTreeMap<&'static str, i64>]) -> Vec<StageTokens> {
+    PIPELINE_STAGES
+        .iter()
+        .filter(|stage| families.iter().any(|family| family.contains_key(*stage)))
+        .map(|stage| {
+            let mut per_family: Vec<i64> = families
+                .iter()
+                .map(|family| family.get(stage).copied().unwrap_or(0))
+                .collect();
+            let total: i64 = per_family.iter().sum();
+            StageTokens {
+                stage: (*stage).to_owned(),
+                total_tokens: total as u64,
+                mean_tokens_per_merged_family: ratio(total as u64, per_family.len() as u64),
+                median_tokens_per_merged_family: median(&mut per_family),
+            }
+        })
+        .collect()
+}
+
 fn ratio(numerator: u64, denominator: u64) -> Option<f64> {
     (denominator != 0).then(|| numerator as f64 / denominator as f64)
 }
 
-fn notes(experiment: Option<&str>, windowed: bool) -> Vec<String> {
+fn notes(experiment: Option<&str>, primary_stage: Option<&str>, windowed: bool) -> Vec<String> {
     let mut notes = Vec::new();
     match experiment {
         Some(_) => {
@@ -449,6 +573,16 @@ fn notes(experiment: Option<&str>, windowed: bool) -> Vec<String> {
             notes.push("Every PR family whose first launch the family outcome ledger saw is in one arm. Families that launched before the ledger opened are not tracked.".into());
         }
     }
+    if experiment.is_some()
+        && let Some(stage) = primary_stage
+    {
+        notes.push(format!(
+            "The experiment's primary stage is `{stage}`; its tokens delta is listed first. A whole-family total is dominated by stages the experiment does not touch, so read the primary stage and the median before the mean."
+        ));
+        if stage == "post_merge_review" {
+            notes.push("The primary stage runs after the merge, so none of its tokens are in the per-merged-family figures here (the read stops at each family's merge). Measure it with `boss cost rows --group-by pipeline_stage` over the same window.".into());
+        }
+    }
     if windowed {
         notes.push("Window bounds filter families by their first launch (`opened_at`) on the half-open interval [since, until); each matched family is counted whole up to its merge.".into());
     }
@@ -456,7 +590,7 @@ fn notes(experiment: Option<&str>, windowed: bool) -> Vec<String> {
         "Per-driver rows group families by the driver of the family's first launched execution; later executions in the family may have run on another driver.".into(),
         "First-attempt CI is the first terminal CI result on the first head published after the family's first launch. Unobserved families are left out of the rate, with the denominator shown. CI-fix loops count launched CI-fix revisions and `ci_remediation` executions per family, merged or not.".into(),
         "Revisions per family, review batches and review findings are over every family, merged or not. Revisions per merged PR, post-merge follow-ups and median time to merge (first launch to merge) are over merged families only.".into(),
-        "Tokens, output tokens and cache-read tokens per merged family average only merged families whose every run, up to the merge, recorded that figure, with excluded counts reported; missing classes and unmeasured runs are never priced as zero. Post-merge reviews run after the merge and are not in these figures: read them with `boss cost rows`.".into(),
+        "Tokens, output tokens and cache-read tokens per merged family average only merged families whose every run, up to the merge, recorded that figure, with excluded counts reported; missing classes and unmeasured runs are never priced as zero. The median and the trimmed mean (highest and lowest 10% of families dropped, rounded down) are over the same families; one runaway family moves the mean but not them. Per-stage means count a family that ran nothing in a stage as zero, so they add up to the mean. Post-merge reviews run after the merge and are not in these figures: read them with `boss cost rows`.".into(),
     ]);
     notes
 }
@@ -916,7 +1050,7 @@ mod tests {
             records.push(control);
         }
 
-        let outcomes = build_experiment_outcomes_in_window(Some("alpha"), &records, Some(100), Some(5_000));
+        let outcomes = build_experiment_outcomes_in_window(Some("alpha"), None, &records, Some(100), Some(5_000));
         assert!(outcomes.comparable);
         assert_eq!(outcomes.not_comparable_reason, None);
         assert_eq!(outcomes.since_epoch_s, Some(100));
@@ -1057,5 +1191,187 @@ mod tests {
         let deltas = outcomes.deltas.expect("deltas emitted when comparable");
         assert_eq!(deltas.output_tokens_per_merged_family, Some(-200.0));
         assert_eq!(deltas.cache_read_tokens_per_merged_family, Some(-2_000.0));
+    }
+    /// A merged family whose runs are `(kind, tokens)` pairs, as the family
+    /// outcome read stamps them with a pipeline stage.
+    fn staged_family(arm: &str, runs: &[(&str, &str, i64)]) -> FamilyOutcomeRecord {
+        let mut family = family(&[arm_val(arm)]);
+        family.runs = runs
+            .iter()
+            .map(|(kind, stage, tokens)| {
+                let mut run = run(Some(*tokens));
+                run.execution_kind = (*kind).to_owned();
+                run.pipeline_stage = Some((*stage).to_owned());
+                run
+            })
+            .collect();
+        family
+    }
+
+    fn arm_of(records: Vec<FamilyOutcomeRecord>, name: &str) -> FamilyOutcomeMetrics {
+        arm(&build_experiment_outcomes(Some("alpha"), &records), name)
+            .outcomes
+            .clone()
+    }
+
+    #[test]
+    fn median_and_trimmed_mean_ignore_one_runaway_family_the_mean_does_not() {
+        // Nine ordinary families (1M tokens) and one 128M-token outlier.
+        let mut records: Vec<_> = (0..9)
+            .map(|_| staged_family("control", &[("task_implementation", "filed_work", 1_000_000)]))
+            .collect();
+        records.push(staged_family(
+            "control",
+            &[("task_implementation", "filed_work", 128_000_000)],
+        ));
+        let control = arm_of(records, "control");
+        assert_eq!(control.tokens_per_merged_family, Some(13_700_000.0));
+        assert_eq!(control.median_tokens_per_merged_family, Some(1_000_000.0));
+        // One family off each end of ten: the outlier goes, the mean is ordinary.
+        assert_eq!(control.trimmed_mean_tokens_per_merged_family, Some(1_000_000.0));
+    }
+
+    #[test]
+    fn stage_tokens_partition_the_family_total_and_the_means_sum_to_the_family_mean() {
+        let records = vec![
+            staged_family(
+                "control",
+                &[
+                    ("task_implementation", "filed_work", 600),
+                    ("pr_review", "pre_merge_review", 300),
+                    ("pr_review", "review_supervisor", 100),
+                ],
+            ),
+            staged_family(
+                "control",
+                &[
+                    ("task_implementation", "filed_work", 400),
+                    ("revision_implementation", "ci_fix_revision", 200),
+                ],
+            ),
+            // A stage this family never ran counts as zero in that stage's mean.
+            staged_family("control", &[("task_implementation", "filed_work", 500)]),
+        ];
+        let control = arm_of(records, "control");
+        let total = control.tokens_per_merged_family.unwrap();
+        assert_eq!(total, (1_000.0 + 600.0 + 500.0) / 3.0);
+        let by_stage: BTreeMap<_, _> = control
+            .stage_tokens
+            .iter()
+            .map(|stage| (stage.stage.as_str(), stage))
+            .collect();
+        assert_eq!(
+            control
+                .stage_tokens
+                .iter()
+                .map(|stage| stage.stage.as_str())
+                .collect::<Vec<_>>(),
+            ["filed_work", "ci_fix_revision", "pre_merge_review", "review_supervisor"]
+        );
+        let summed: f64 = control
+            .stage_tokens
+            .iter()
+            .map(|stage| stage.mean_tokens_per_merged_family.unwrap())
+            .sum();
+        assert!(
+            (summed - total).abs() < 1e-9,
+            "stage means {summed} vs family mean {total}"
+        );
+        assert_eq!(
+            control.stage_tokens.iter().map(|stage| stage.total_tokens).sum::<u64>(),
+            2_100
+        );
+        assert_eq!(by_stage["filed_work"].total_tokens, 1_500);
+        assert_eq!(by_stage["filed_work"].median_tokens_per_merged_family, Some(500.0));
+        // Two of three families ran no CI fix, so its median is zero.
+        assert_eq!(by_stage["ci_fix_revision"].median_tokens_per_merged_family, Some(0.0));
+    }
+
+    #[test]
+    fn a_run_without_a_resolved_stage_is_bucketed_by_its_execution_kind() {
+        let mut one = family(&[arm_val("control")]);
+        let mut review = run(Some(40));
+        review.execution_kind = "pr_review".to_owned();
+        one.runs = vec![run(Some(60)), review];
+        let control = arm_of(vec![one], "control");
+        let stages: Vec<_> = control
+            .stage_tokens
+            .iter()
+            .map(|s| (s.stage.as_str(), s.total_tokens))
+            .collect();
+        // A review with no role is not a supervisor, so it is a plain pre-merge review.
+        assert_eq!(stages, [("filed_work", 60), ("pre_merge_review", 40)]);
+    }
+
+    #[test]
+    fn the_primary_stage_delta_leads_and_a_stage_one_arm_skipped_counts_as_zero() {
+        let min = MIN_COMPARABLE_FAMILIES_PER_ARM as usize;
+        let mut records = Vec::new();
+        for _ in 0..min {
+            // Treatment spends less in review and runs no supervisor.
+            records.push(staged_family(
+                "treatment",
+                &[
+                    ("task_implementation", "filed_work", 1_000),
+                    ("pr_review", "pre_merge_review", 100),
+                ],
+            ));
+            records.push(staged_family(
+                "control",
+                &[
+                    ("task_implementation", "filed_work", 1_000),
+                    ("pr_review", "pre_merge_review", 400),
+                    ("pr_review", "review_supervisor", 50),
+                ],
+            ));
+        }
+        let outcomes =
+            build_experiment_outcomes_in_window(Some("alpha"), Some("pre_merge_review"), &records, None, None);
+        assert_eq!(outcomes.primary_stage.as_deref(), Some("pre_merge_review"));
+        let deltas = outcomes.deltas.expect("comparable");
+        let stages: Vec<_> = deltas
+            .stage_tokens
+            .iter()
+            .map(|stage| {
+                (
+                    stage.stage.as_str(),
+                    stage.mean_tokens_per_merged_family,
+                    stage.median_tokens_per_merged_family,
+                )
+            })
+            .collect();
+        assert_eq!(
+            stages,
+            [
+                ("pre_merge_review", Some(-300.0), Some(-300.0)),
+                ("filed_work", Some(0.0), Some(0.0)),
+                ("review_supervisor", Some(-50.0), Some(-50.0)),
+            ]
+        );
+        // The per-stage deltas add up to the whole-family delta.
+        let summed: f64 = deltas
+            .stage_tokens
+            .iter()
+            .map(|stage| stage.mean_tokens_per_merged_family.unwrap())
+            .sum();
+        assert_eq!(Some(summed), deltas.tokens_per_merged_family);
+        assert_eq!(deltas.median_tokens_per_merged_family, Some(-350.0));
+        assert_eq!(deltas.trimmed_mean_tokens_per_merged_family, Some(-350.0));
+        assert!(
+            outcomes
+                .notes
+                .iter()
+                .any(|note| note.contains("primary stage is `pre_merge_review`"))
+        );
+    }
+
+    #[test]
+    fn a_post_merge_primary_stage_says_why_it_has_no_tokens_here() {
+        let outcomes = build_experiment_outcomes_in_window(Some("alpha"), Some("post_merge_review"), &[], None, None);
+        assert!(
+            outcomes.notes.iter().any(|note| note.contains("runs after the merge")),
+            "{:?}",
+            outcomes.notes
+        );
     }
 }

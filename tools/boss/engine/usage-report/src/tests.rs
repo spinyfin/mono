@@ -294,8 +294,8 @@ fn overall_is_the_sum_of_direct_over_tasks_and_taskless_never_inclusive() {
 
     assert_eq!(
         report.overall.total_tokens,
-        1_191 + 18,
-        "direct of 4 task runs plus the taskless run"
+        791 + 18,
+        "direct of 4 task runs plus the taskless run, the Codex run's 400 cached tokens counted once"
     );
 }
 
@@ -761,7 +761,7 @@ fn dimension_values_carry_labels_and_name_an_absent_driver_not_recorded() {
 // ── Classification ────────────────────────────────────────────────────────
 
 #[test]
-fn input_convention_is_net_for_claude_grok_and_antigravity_and_gross_for_codex() {
+fn input_convention_is_net_for_every_known_driver_once_codex_is_normalised() {
     assert_eq!(input_convention(Some("claude")), InputConvention::Net);
     assert_eq!(
         input_convention(Some("grok")),
@@ -769,7 +769,11 @@ fn input_convention_is_net_for_claude_grok_and_antigravity_and_gross_for_codex()
         "Grok input is fresh input (inputTokens minus cached reads)"
     );
     assert_eq!(input_convention(Some("agy")), InputConvention::Net);
-    assert_eq!(input_convention(Some("codex")), InputConvention::Gross);
+    assert_eq!(
+        input_convention(Some("codex")),
+        InputConvention::Net,
+        "Codex's gross input is normalised to net before any sum"
+    );
     assert_eq!(input_convention(Some("someday")), InputConvention::Unknown);
     assert_eq!(input_convention(None), InputConvention::Unknown);
 }
@@ -867,7 +871,7 @@ fn a_resolved_driver_is_distinct_from_the_launch_tuple_and_from_unknown() {
     );
     assert_eq!(
         only_run_of(&executions[1]).input_convention,
-        InputConvention::Gross,
+        InputConvention::Net,
         "classification uses the resolved slug"
     );
     assert_eq!(
@@ -920,13 +924,13 @@ fn caveat_codes_follow_each_case() {
         caveat_codes_of(with_driver(run("r", "e", "t1", BASE_EPOCH_S), None)),
         codes(&[caveat::DRIVER_NOT_RECORDED])
     );
-    // Codex input is gross.
+    // Codex input is gross, but it is normalised to net, so no caveat marks it.
     assert_eq!(
         caveat_codes_of(with_driver(
             tokens(run("r", "e", "t1", BASE_EPOCH_S), 9, 1, 0, 4),
             Some("codex")
         )),
-        codes(&[caveat::GROSS_INPUT])
+        codes(&[])
     );
     // The literal synthetic marker, with the launched alias as detail.
     let mut synthetic = with_model(tokens(run("r", "e", "t1", BASE_EPOCH_S), 1, 1, 1, 1), "<synthetic>");
@@ -1018,7 +1022,7 @@ fn coverage_counts_each_caveat_once_per_run() {
             .map(|c| c.runs)
             .unwrap_or(0)
     };
-    assert_eq!(count(caveat::GROSS_INPUT), 1);
+    assert_eq!(count("gross_input"), 0, "Codex input is normalised, not caveated");
     assert_eq!(count(caveat::SUBAGENTS_EXCLUDED), 3);
     assert_eq!(count(caveat::DRIVER_NOT_RECORDED), 0);
     let total = report.coverage;
@@ -1146,7 +1150,11 @@ fn usd_causes_follow_the_first_rule_that_applies() {
             .map(|r| (r.estimated_usd, r.unpriceable_cause.clone()))
             .unwrap()
     };
-    assert_eq!(cause_of("codex").1.as_deref(), Some(cause::CAPTURE_UNNORMALISED));
+    assert_eq!(
+        cause_of("codex").1.as_deref(),
+        Some(cause::UNKNOWN_MODEL),
+        "a normalised Codex run is priced like any net run, so only its model can block it"
+    );
     assert_eq!(cause_of("nodriver").1.as_deref(), Some(cause::DRIVER_UNKNOWN));
     assert_eq!(cause_of("incomplete").1.as_deref(), Some(cause::TOKENS_INCOMPLETE));
     assert_eq!(cause_of("unknown").1.as_deref(), Some(cause::UNKNOWN_MODEL));
@@ -1455,8 +1463,8 @@ fn every_node_and_group_carries_call_stats_over_its_own_runs() {
 }
 
 #[test]
-fn tokens_per_round_normalises_gross_input_and_excludes_unknown_convention() {
-    // Codex reports gross input (100,000 already includes 80,000 cache reads).
+fn tokens_per_round_counts_codex_cache_reads_once_and_excludes_unknown_convention() {
+    // Codex stores gross input (100,000 already includes 80,000 cache reads).
     // Normalised total is (100,000 - 80,000) + 5,000 + 0 + 80,000 = 105,000,
     // not 185,000.
     let codex = with_calls(
@@ -1502,6 +1510,77 @@ fn tokens_per_round_normalises_gross_input_and_excludes_unknown_convention() {
     assert_eq!(mixed.overall_calls.rounds, 25);
     assert_eq!(mixed.overall_calls.rounds_per_run, Some(25.0 / 3.0));
     assert_eq!(mixed.overall_calls.tokens_per_round, Some(210_000.0 / 20.0));
+}
+
+#[test]
+fn codex_cache_reads_are_counted_once_in_every_total() {
+    // The same stored classes: Codex's `input` (100,000) already contains its
+    // 80,000 cache reads, Claude's does not.
+    let codex = with_driver(
+        tokens(run("r_codex", "e1", "t1", BASE_EPOCH_S), 100_000, 5_000, 0, 80_000),
+        Some("codex"),
+    );
+    let claude = tokens(run("r_claude", "e2", "t1", BASE_EPOCH_S + 1), 100_000, 5_000, 0, 80_000);
+
+    let report = build(&window(), &records(vec![codex, claude], vec![task("t1", "t1", 2)]));
+    let runs: Vec<_> = report.tasks[0].executions.iter().flat_map(|e| &e.runs).collect();
+    let by_id = |id: &str| runs.iter().find(|r| r.run_id == id).copied().unwrap();
+
+    let codex_run = by_id("r_codex");
+    assert_eq!(
+        codex_run.total_tokens,
+        Some(105_000),
+        "100k input includes the 80k cache reads"
+    );
+    let classes = codex_run.tokens.as_ref().expect("measured");
+    assert_eq!((classes.input, classes.cache_read), (Some(20_000), Some(80_000)));
+    assert_eq!(codex_run.input_convention, InputConvention::Net);
+
+    assert_eq!(
+        by_id("r_claude").total_tokens,
+        Some(185_000),
+        "a net driver sums every class"
+    );
+    assert_eq!(report.overall.total_tokens, 105_000 + 185_000);
+    assert_eq!(report.overall.input_tokens, Some(20_000 + 100_000));
+    assert_eq!(report.overall.cache_read_tokens, Some(160_000));
+}
+
+#[test]
+fn normalise_run_tokens_only_adjusts_codex_and_only_when_both_figures_are_known() {
+    use crate::{RunTokens, normalise_run_tokens};
+    let stored = RunTokens {
+        input: Some(100),
+        output: Some(10),
+        cache_creation: Some(0),
+        cache_read: Some(80),
+    };
+    let codex = normalise_run_tokens(Some("codex"), stored);
+    assert_eq!(
+        (codex.input, codex.cache_read, codex.known_total()),
+        (Some(20), Some(80), 110)
+    );
+    for driver in [Some("claude"), Some("grok"), Some("agy"), None] {
+        assert_eq!(
+            normalise_run_tokens(driver, stored),
+            stored,
+            "{driver:?} is already net"
+        );
+    }
+    // An unreported class is never invented: the run keeps what it has.
+    let no_cache = RunTokens {
+        cache_read: None,
+        ..stored
+    };
+    assert_eq!(normalise_run_tokens(Some("codex"), no_cache), no_cache);
+    let no_input = RunTokens { input: None, ..stored };
+    assert_eq!(normalise_run_tokens(Some("codex"), no_input), no_input);
+    // Cache reads larger than input (a malformed row) saturate at zero.
+    let skewed = RunTokens {
+        cache_read: Some(500),
+        ..stored
+    };
+    assert_eq!(normalise_run_tokens(Some("codex"), skewed).input, Some(0));
 }
 
 #[test]
@@ -1850,17 +1929,20 @@ fn a_review_guide_run_is_listed_under_the_task_that_owns_its_pr() {
     );
     let guide = &node.executions[1];
     assert_eq!(guide.spend_class, SpendClass::Overhead);
-    assert_eq!(guide.measurement.total_tokens, 245);
-    assert_eq!(guide.runs[0].input_convention, InputConvention::Gross);
+    assert_eq!(
+        guide.measurement.total_tokens, 205,
+        "the Codex guide run's 40 cached tokens count once"
+    );
+    assert_eq!(guide.runs[0].input_convention, InputConvention::Net);
 
     assert_eq!(
         node.direct.total_tokens,
-        110 + 245,
+        110 + 205,
         "the task's cost includes its guide"
     );
     assert_eq!(node.direct.runs_total, 3);
     assert_eq!(node.runs_outside_window, 1);
-    assert_eq!(report.overall.total_tokens, 355);
+    assert_eq!(report.overall.total_tokens, 315);
 
     // A guide run with no recorded usage is listed as unknown, never as zero.
     let failed = &node.executions[2].runs[0];
@@ -1875,7 +1957,7 @@ fn a_review_guide_run_is_listed_under_the_task_that_owns_its_pr() {
         .iter()
         .map(|b| (b.label.as_str(), b.measurement.total_tokens))
         .collect();
-    assert_eq!(split, [("overhead", 245), ("implementation", 110)]);
+    assert_eq!(split, [("overhead", 205), ("implementation", 110)]);
 }
 
 #[test]
@@ -1907,14 +1989,14 @@ fn review_guide_runs_group_under_their_own_execution_kind_and_their_tasks_produc
             )
         })
         .collect();
-    assert_eq!(groups, [("pr_review_guide", 245, 1), ("task_implementation", 110, 1)]);
+    assert_eq!(groups, [("pr_review_guide", 205, 1), ("task_implementation", 110, 1)]);
 
     let mut by_product = window();
     by_product.group_by = vec![UsageDimension::Product];
     let report = build(&by_product, &recs);
     assert_eq!(report.groups.len(), 1, "the guide run takes its task's product");
     assert_eq!(report.groups[0].key[0].value, "prod_a");
-    assert_eq!(report.groups[0].measurement.total_tokens, 355);
+    assert_eq!(report.groups[0].measurement.total_tokens, 315);
 }
 
 #[test]

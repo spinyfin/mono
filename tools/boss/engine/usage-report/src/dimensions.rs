@@ -26,9 +26,42 @@ pub(crate) fn experiment_value(recorded: Option<&str>, experiment: Option<&str>)
     }
 }
 
+/// Every value [`pipeline_stage`] can return: the vocabulary of the
+/// `pipeline_stage` usage dimension, and of an experiment's primary stage.
+pub const PIPELINE_STAGES: &[&str] = &[
+    "filed_work",
+    "review_finding_revision",
+    "post_merge_follow_up",
+    "ci_fix_revision",
+    "conflict_revision",
+    "progression_minted_work",
+    "pre_merge_review",
+    "review_supervisor",
+    "post_merge_review",
+    "review_guide",
+    "progression",
+    "automation_triage",
+    "answer_agent",
+    "project_design",
+    "product_design",
+    "unclassified",
+];
+
+/// The pipeline stage of a run, from its execution kind, its review-batch role
+/// (when it is a batch member) and how its task was created. Public so a
+/// family-outcome read, which has no task record, buckets runs under the same
+/// stage names the usage dimension uses.
+pub fn pipeline_stage_of(kind: &str, role: Option<&str>, task_created_via: Option<&str>) -> &'static str {
+    stage_of(kind, role, task_created_via)
+}
+
 /// Review role wins over task provenance: a review of a CI fix is still a review.
 /// Unknown execution kinds or review roles remain unclassified.
 pub(crate) fn pipeline_stage(kind: &str, role: Option<&str>, task: Option<&UsageTaskRecord>) -> &'static str {
+    stage_of(kind, role, task.and_then(|task| task.created_via.as_deref()))
+}
+
+fn stage_of(kind: &str, role: Option<&str>, created_via: Option<&str>) -> &'static str {
     let Ok(kind) = kind.parse::<ExecutionKind>() else {
         return "unclassified";
     };
@@ -57,7 +90,7 @@ pub(crate) fn pipeline_stage(kind: &str, role: Option<&str>, task: Option<&Usage
         | ExecutionKind::ChoreImplementation
         | ExecutionKind::RevisionImplementation
         | ExecutionKind::InvestigationImplementation => {
-            let source = task.and_then(|task| task.created_via.as_deref()).unwrap_or("");
+            let source = created_via.unwrap_or("");
             if source.starts_with(CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX) {
                 "post_merge_follow_up"
             } else if source.starts_with(CREATED_VIA_PR_REVIEW_PREFIX) {

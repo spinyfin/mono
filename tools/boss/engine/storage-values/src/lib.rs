@@ -97,6 +97,12 @@ pub struct CostRunRecord {
     pub cache_read_tokens: Option<i64>,
     pub agent_active_ms: Option<i64>,
     pub started_at_epoch_s: Option<i64>,
+    /// The run's pipeline stage (`filed_work`, `pre_merge_review`,
+    /// `review_supervisor`, ...), when the reader that built the record
+    /// resolved it. Only the family outcome read does; it needs the execution's
+    /// review-batch role and its task's provenance. `None` elsewhere, where the
+    /// stage is derived from `execution_kind` alone.
+    pub pipeline_stage: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]

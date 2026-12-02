@@ -411,6 +411,8 @@ final class TokenUsageExperimentTests: XCTestCase {
                     reviewFindingsPerPr: -0.5,
                     postMergeFollowupsPerMergedPr: -0.1,
                     tokensPerMergedFamily: -120_000.0,
+                    medianTokensPerMergedFamily: -90_000.0,
+                    trimmedMeanTokensPerMergedFamily: -100_000.0,
                     outputTokensPerMergedFamily: -8_500.0,
                     cacheReadTokensPerMergedFamily: -95_000.0
                 ),
@@ -441,6 +443,10 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertNil(snapshot.notComparableReason)
         let tokensDelta = snapshot.outcomeRows.first { $0.id == "outcome-tokens-per-family" }?.delta
         XCTAssertEqual(tokensDelta?.text, "-120,000")
+        XCTAssertEqual(
+            snapshot.outcomeRows.first { $0.id == "outcome-tokens-per-family-median" }?.delta?.text, "-90,000")
+        XCTAssertEqual(
+            snapshot.outcomeRows.first { $0.id == "outcome-tokens-per-family-trimmed" }?.delta?.text, "-100,000")
         let outputRow = snapshot.outcomeRows.first { $0.id == "outcome-output-tokens-per-family" }
         XCTAssertEqual(outputRow?.treatment.text, "25,000")
         XCTAssertEqual(outputRow?.delta?.text, "-8,500")

@@ -493,7 +493,7 @@ enum ExperimentComparisonBuilder {
             ExperimentComparisonRow(
                 id: "usage-tokens",
                 metric: "Tokens",
-                detail: "All recorded runs of merged PR families (Codex gross input)",
+                detail: "All recorded runs of merged PR families",
                 treatment: solTokens,
                 control: astraTokens
             ),
