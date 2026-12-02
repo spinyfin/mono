@@ -159,22 +159,28 @@ impl ServerState {
             }
         }
         for state in &mut states {
-            let checkpoint = self.live_worker_states.semantic_progress_for_slot(state.slot_id);
-            let fidelity = self.live_worker_states.progress_fidelity_for_slot(state.slot_id);
-            let held = self.hold_registry.is_held(&state.run_id);
-            let has_active_wait = self.wait_registry.active(&state.run_id, now).is_some();
-            let tool_completed = self.live_worker_states.tool_completed_since_prompt(state.slot_id);
-            let mut signals = boss_engine_runtime::hung_worker::HungSignals {
-                held,
-                has_active_wait,
-                has_blocking_tool_poll: false,
-                tool_completed_since_prompt: tool_completed,
-            };
-            signals.has_blocking_tool_poll = has_live_background_task(&state.run_id);
-            state.hung_since =
-                boss_engine_runtime::hung_worker::hung_since(state, checkpoint.as_ref(), fidelity, signals, now);
+            state.hung_since = self.worker_hung_since(state, has_live_background_task(&state.run_id), now);
         }
         states
+    }
+
+    /// Shared by snapshot rendering and ingress deduplication: progress can
+    /// clear this derived warning without changing any raw display field.
+    pub(super) fn worker_hung_since(
+        &self,
+        state: &boss_protocol::LiveWorkerState,
+        has_live_background_task: bool,
+        now: i64,
+    ) -> Option<String> {
+        let checkpoint = self.live_worker_states.semantic_progress_for_slot(state.slot_id);
+        let fidelity = self.live_worker_states.progress_fidelity_for_slot(state.slot_id);
+        let signals = boss_engine_runtime::hung_worker::HungSignals {
+            held: self.hold_registry.is_held(&state.run_id),
+            has_active_wait: self.wait_registry.active(&state.run_id, now).is_some(),
+            has_blocking_tool_poll: has_live_background_task,
+            tool_completed_since_prompt: self.live_worker_states.tool_completed_since_prompt(state.slot_id),
+        };
+        boss_engine_runtime::hung_worker::hung_since(state, checkpoint.as_ref(), fidelity, signals, now)
     }
 
     /// Recompute which runs have a live `agy` background task and publish the
