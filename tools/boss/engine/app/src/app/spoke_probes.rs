@@ -41,10 +41,14 @@ pub(super) async fn dispatch(state: &Arc<ServerState>, run: &str) -> Option<Prob
     match outcome {
         Ok(ControlOutcome::NotSubmitted(reason) | ControlOutcome::Rejected { reason, .. }) => {
             state.set_probe_lifecycle_detail(&probe.probe_id, ProbeDeliveryState::Queued, Some(reason));
-            Some(if state.release_probe_reservation(run, probe) {
-                ProbeDispatchOutcome::RequeuedAfterFailure
-            } else {
-                ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Abandoned)
+            Some(match state.release_probe_reservation(run, probe).outcome {
+                super::probes::ProbeRequeueOutcome::Requeued => ProbeDispatchOutcome::RequeuedAfterFailure,
+                super::probes::ProbeRequeueOutcome::Withdrawn => {
+                    ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Dropped)
+                }
+                super::probes::ProbeRequeueOutcome::Abandoned => {
+                    ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Abandoned)
+                }
             })
         }
         // A successful host write does not prove consumption. Keep the

@@ -1268,8 +1268,12 @@ fn release_probe_reservation_abandons_instead_of_requeuing_against_a_released_ru
     // slot mapping disappears out from under the claim.
     assert_eq!(server_state.worker_registry.take_slot_for_run(run_id), Some(7));
 
-    let requeued = server_state.release_probe_reservation(run_id, claimed);
-    assert!(!requeued, "a released run must refuse the requeue");
+    let released = server_state.release_probe_reservation(run_id, claimed);
+    assert_eq!(
+        released.outcome,
+        crate::app::probes::ProbeRequeueOutcome::Abandoned,
+        "a released run must refuse the requeue",
+    );
     assert_eq!(
         server_state.probe_lifecycle_state(&probe_id),
         Some(ProbeDeliveryState::Abandoned),
