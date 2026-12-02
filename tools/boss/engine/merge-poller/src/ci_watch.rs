@@ -1178,6 +1178,13 @@ async fn fetch_and_store_log_excerpt(
             tracing::debug!(?err, "ci_watch: failed to store pre-spawn log excerpt");
         }
     }
+    if let Err(err) = work_db.set_ci_remediation_failure_detail(&attempt.id, &collected.json) {
+        tracing::debug!(
+            attempt_id = %attempt.id,
+            ?err,
+            "ci_watch: failed to store failure detail; treatment will fall back",
+        );
+    }
 }
 
 /// Entry point for merge-queue rebounce detection.
