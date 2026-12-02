@@ -405,7 +405,19 @@ final class TokenUsageExperimentTests: XCTestCase {
                     reviewFindingsPerPr: -0.5,
                     postMergeFollowupsPerMergedPr: -0.1,
                     tokensPerMergedFamily: -120_000.0
-                )
+                ),
+                byDriver: [
+                    DriverComparison(
+                        driver: "claude",
+                        comparable: true,
+                        deltas: ExperimentOutcomeDeltas(mergeRate: 0.0667, tokensPerMergedFamily: 0.0)
+                    ),
+                    DriverComparison(
+                        driver: "codex",
+                        comparable: false,
+                        notComparableReason: "treatment has 1 family and control has 0 families; need 15 per arm"
+                    ),
+                ]
             )
         )
 
@@ -424,14 +436,81 @@ final class TokenUsageExperimentTests: XCTestCase {
         let mergeDelta = snapshot.outcomeRows.first { $0.id == "outcome-merge-rate" }?.delta
         XCTAssertEqual(mergeDelta?.text, "+7.5 pp")
 
-        // Per-driver split includes union of drivers sorted alphabetically, with no deltas.
+        XCTAssertEqual(snapshot.outcomeRows.first { $0.id == "outcome-tokens-per-family" }?.displayedDeltaTone, .better)
+        XCTAssertEqual(snapshot.outcomeRows.first { $0.id == "outcome-merge-rate" }?.displayedDeltaTone, .better)
+        XCTAssertEqual(snapshot.outcomeRows.first { $0.id == "outcome-first-ci" }?.displayedDeltaTone, .better)
+        XCTAssertEqual(snapshot.outcomeRows.first { $0.id == "outcome-review-batches" }?.displayedDeltaTone, .neutral)
+        XCTAssertEqual(snapshot.outcomeRows.first { $0.id == "outcome-time-to-merge" }?.displayedDeltaTone, .better)
+
+        // Per-driver split includes union of drivers sorted alphabetically, with
+        // the engine-computed deltas and better/worse colouring where the engine found the cohort comparable.
         XCTAssertEqual(snapshot.driverBreakdowns.map(\.driver), ["claude", "codex"])
         XCTAssertEqual(snapshot.driverBreakdowns[0].label, "Claude")
         XCTAssertEqual(snapshot.driverBreakdowns[0].treatmentFamilies, 15)
         XCTAssertEqual(snapshot.driverBreakdowns[0].controlFamilies, 15)
+        let claudeMerge = snapshot.driverBreakdowns[0].rows.first { $0.id == "outcome-merge-rate" }
+        XCTAssertEqual(claudeMerge?.delta?.text, "+6.7 pp")
+        XCTAssertEqual(claudeMerge?.displayedDeltaTone, .better)
+        let claudeTokens = snapshot.driverBreakdowns[0].rows.first { $0.id == "outcome-tokens-per-family" }
+        XCTAssertEqual(claudeTokens?.delta?.text, "0")
+        XCTAssertEqual(claudeTokens?.displayedDeltaTone, .neutral)
         XCTAssertEqual(snapshot.driverBreakdowns[1].label, "Codex")
         XCTAssertEqual(snapshot.driverBreakdowns[1].controlFamilies, 0)
-        XCTAssertTrue(snapshot.driverBreakdowns[1].rows.allSatisfy { $0.control.isUnknown && $0.delta == nil })
+        // The engine withheld deltas for the thin codex cohort, so no delta or
+        // colour is shown even though the arms have figures.
+        XCTAssertTrue(snapshot.driverBreakdowns[1].rows.allSatisfy { $0.control.isUnknown })
+        XCTAssertTrue(snapshot.driverBreakdowns[1].rows.allSatisfy { $0.delta == nil })
+        XCTAssertTrue(snapshot.driverBreakdowns[1].rows.allSatisfy { $0.displayedDeltaTone == .neutral })
+    }
+
+    func testOutcomeMetricCatalogDeclaresADirectionForEveryRow() {
+        XCTAssertEqual(FamilyOutcomeMetric.allCases.count, 10)
+        for metric in FamilyOutcomeMetric.allCases {
+            _ = metric.betterWhen
+            _ = metric.title
+        }
+        XCTAssertEqual(FamilyOutcomeMetric.mergeRate.betterWhen, .higher)
+        XCTAssertEqual(FamilyOutcomeMetric.firstAttemptCiPassRate.betterWhen, .higher)
+        for metric in [
+            FamilyOutcomeMetric.tokensPerFinishedFamily,
+            .revisionsPerFamily,
+            .revisionsPerMergedPr,
+            .reviewFindingsPerPr,
+            .reviewBatchesPerPr,
+            .ciFixLoopsPerFamily,
+            .medianTimeToMerge,
+            .postMergeFollowupsPerMergedPr,
+        ] {
+            XCTAssertEqual(metric.betterWhen, .lower, metric.rowId)
+        }
+    }
+
+    func testDisplayedDeltaToneUsesSignedNumberNotMagnitude() {
+        XCTAssertEqual(
+            OutcomeMetricBetterWhen.lower.tone(displayedDelta: TokenUsageFormatter.signedTokenDelta(-120_000)),
+            .better
+        )
+        XCTAssertEqual(
+            OutcomeMetricBetterWhen.lower.tone(displayedDelta: TokenUsageFormatter.signedTokenDelta(1_500)),
+            .worse
+        )
+        XCTAssertEqual(
+            OutcomeMetricBetterWhen.higher.tone(displayedDelta: TokenUsageFormatter.signedPercentagePointDelta(0.075)),
+            .better
+        )
+        XCTAssertEqual(
+            OutcomeMetricBetterWhen.higher.tone(displayedDelta: TokenUsageFormatter.signedPercentagePointDelta(-0.05)),
+            .worse
+        )
+        XCTAssertEqual(
+            OutcomeMetricBetterWhen.lower.tone(displayedDelta: TokenUsageFormatter.signedAverageDelta(0.0)),
+            .neutral
+        )
+        XCTAssertEqual(
+            OutcomeMetricBetterWhen.higher.tone(displayedDelta: TokenUsageFormatter.Figure.unknown("unknown")),
+            .neutral
+        )
+        XCTAssertEqual(OutcomeMetricBetterWhen.lower.tone(displayedDelta: nil), .neutral)
     }
 
     func testSolAdapterMapsArmsAndLeavesUntrackedFieldsUnknown() {
@@ -644,6 +723,29 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertEqual(
             TokenUsageCapture.parseScene(from: ["Boss", "--capture-token-usage-scene=experiments-sol"]),
             .experimentsSol
+        )
+        XCTAssertEqual(
+            TokenUsageCapture.parseScene(from: ["Boss", "--capture-token-usage-scene=experiments-delta-colors"]),
+            .experimentsDeltaColors
+        )
+    }
+
+    func testCaptureAppearanceParsesLightAndDark() {
+        XCTAssertEqual(
+            TokenUsageCapture.parseAppearance(from: ["Boss", "--capture-appearance=dark"]).name,
+            .darkAqua
+        )
+        XCTAssertEqual(
+            TokenUsageCapture.parseAppearance(from: ["Boss", "--capture-appearance=light"]).name,
+            .aqua
+        )
+        XCTAssertEqual(
+            TokenUsageCapture.parseAppearance(from: ["Boss", "--capture-appearance", "dark"]).name,
+            .darkAqua
+        )
+        XCTAssertEqual(
+            TokenUsageCapture.parseAppearance(from: ["Boss"]).name,
+            .aqua
         )
     }
 

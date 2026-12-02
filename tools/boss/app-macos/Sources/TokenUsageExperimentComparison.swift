@@ -60,6 +60,12 @@ struct ExperimentComparisonRow: Identifiable, Equatable, Sendable {
     var delta: TokenUsageFormatter.Figure?
     var treatmentDrillDownArm: String?
     var controlDrillDownArm: String?
+    /// Present on PR-family outcome rows. Usage rows leave this `nil`.
+    var betterWhen: OutcomeMetricBetterWhen? = nil
+
+    var displayedDeltaTone: OutcomeDeltaTone {
+        betterWhen?.tone(displayedDelta: delta) ?? .neutral
+    }
 }
 
 struct ExperimentDriverComparison: Identifiable, Equatable, Sendable {
@@ -345,7 +351,9 @@ enum ExperimentComparisonBuilder {
 
     /// Build a comparison view model for a registered or historical experiment
     /// from the engine's arm-grouped `TokenUsageRowsReport` and
-    /// `ExperimentOutcomesReport`. Never computes ratios or deltas in Swift.
+    /// `ExperimentOutcomesReport`. Every figure, including overall and
+    /// per-driver deltas, comes from the engine. Never computes ratios or deltas
+    /// in Swift.
     static func buildExperiment(
         key: String,
         usageReport: TokenUsageRowsReport?,
@@ -382,7 +390,8 @@ enum ExperimentComparisonBuilder {
 
         let driverBreakdowns = buildDriverBreakdowns(
             treatment: treatmentOutcomeArm?.byDriver ?? [],
-            control: controlOutcomeArm?.byDriver ?? []
+            control: controlOutcomeArm?.byDriver ?? [],
+            comparisons: matchedOutcomes?.byDriver ?? []
         )
 
         let excluded: ExperimentExcludedCounts? = matchedOutcomes.map {
@@ -516,8 +525,8 @@ enum ExperimentComparisonBuilder {
 
         let outcomeRows: [ExperimentComparisonRow] = [
             ExperimentComparisonRow(
-                id: "outcome-tokens-per-family",
-                metric: "Tokens per finished family",
+                id: FamilyOutcomeMetric.tokensPerFinishedFamily.rowId,
+                metric: FamilyOutcomeMetric.tokensPerFinishedFamily.title,
                 detail: "Mean tokens over fully measured merged PR families (revisions included)",
                 treatment: TokenUsageFormatter.tokensPerFamily(
                     sol?.tokensPerMergedPr,
@@ -528,11 +537,12 @@ enum ExperimentComparisonBuilder {
                     astra?.tokensPerMergedPr,
                     unmeasuredMerged: astra?.mergedPrsTokensUnmeasured ?? 0,
                     unknownReason: "no fully measured merged PRs"
-                )
+                ),
+                betterWhen: FamilyOutcomeMetric.tokensPerFinishedFamily.betterWhen
             ),
             ExperimentComparisonRow(
-                id: "outcome-merge-rate",
-                metric: "Merge rate",
+                id: FamilyOutcomeMetric.mergeRate.rowId,
+                metric: FamilyOutcomeMetric.mergeRate.title,
                 treatment: TokenUsageFormatter.ratePercent(
                     sol?.mergeRate,
                     numerator: sol?.mergedPrs,
@@ -544,17 +554,19 @@ enum ExperimentComparisonBuilder {
                     numerator: astra?.mergedPrs,
                     denominator: astra?.prs,
                     unknownReason: "no PRs"
-                )
+                ),
+                betterWhen: FamilyOutcomeMetric.mergeRate.betterWhen
             ),
             ExperimentComparisonRow(
-                id: "outcome-revisions-per-family",
-                metric: "Revisions per family",
+                id: FamilyOutcomeMetric.revisionsPerFamily.rowId,
+                metric: FamilyOutcomeMetric.revisionsPerFamily.title,
                 treatment: TokenUsageFormatter.averageRatio(sol?.outcomes?.revisionsPerFamily),
-                control: TokenUsageFormatter.averageRatio(astra?.outcomes?.revisionsPerFamily)
+                control: TokenUsageFormatter.averageRatio(astra?.outcomes?.revisionsPerFamily),
+                betterWhen: FamilyOutcomeMetric.revisionsPerFamily.betterWhen
             ),
             ExperimentComparisonRow(
-                id: "outcome-revisions-per-merged",
-                metric: "Revisions per merged PR",
+                id: FamilyOutcomeMetric.revisionsPerMergedPr.rowId,
+                metric: FamilyOutcomeMetric.revisionsPerMergedPr.title,
                 treatment: TokenUsageFormatter.averageRatio(
                     sol?.revisionsPerMergedPr,
                     annotation: sol.map { "\($0.revisionsBeforeMerge) rev" },
@@ -564,11 +576,12 @@ enum ExperimentComparisonBuilder {
                     astra?.revisionsPerMergedPr,
                     annotation: astra.map { "\($0.revisionsBeforeMerge) rev" },
                     unknownReason: "no merged PRs"
-                )
+                ),
+                betterWhen: FamilyOutcomeMetric.revisionsPerMergedPr.betterWhen
             ),
             ExperimentComparisonRow(
-                id: "outcome-review-findings",
-                metric: "Review findings per PR",
+                id: FamilyOutcomeMetric.reviewFindingsPerPr.rowId,
+                metric: FamilyOutcomeMetric.reviewFindingsPerPr.title,
                 treatment: TokenUsageFormatter.averageRatio(
                     sol?.findingsPerPr,
                     annotation: sol.map { "\($0.reviewFindings) total" },
@@ -578,17 +591,19 @@ enum ExperimentComparisonBuilder {
                     astra?.findingsPerPr,
                     annotation: astra.map { "\($0.reviewFindings) total" },
                     unknownReason: "no PRs"
-                )
+                ),
+                betterWhen: FamilyOutcomeMetric.reviewFindingsPerPr.betterWhen
             ),
             ExperimentComparisonRow(
-                id: "outcome-ci-fix-loops",
-                metric: "CI-fix loops per family",
+                id: FamilyOutcomeMetric.ciFixLoopsPerFamily.rowId,
+                metric: FamilyOutcomeMetric.ciFixLoopsPerFamily.title,
                 treatment: TokenUsageFormatter.ciFixLoops(mean: sol?.outcomes?.ciFixLoopsPerFamily, median: sol?.outcomes?.medianCiFixLoopsPerFamily),
-                control: TokenUsageFormatter.ciFixLoops(mean: astra?.outcomes?.ciFixLoopsPerFamily, median: astra?.outcomes?.medianCiFixLoopsPerFamily)
+                control: TokenUsageFormatter.ciFixLoops(mean: astra?.outcomes?.ciFixLoopsPerFamily, median: astra?.outcomes?.medianCiFixLoopsPerFamily),
+                betterWhen: FamilyOutcomeMetric.ciFixLoopsPerFamily.betterWhen
             ),
             ExperimentComparisonRow(
-                id: "outcome-first-ci",
-                metric: "First-attempt CI pass rate",
+                id: FamilyOutcomeMetric.firstAttemptCiPassRate.rowId,
+                metric: FamilyOutcomeMetric.firstAttemptCiPassRate.title,
                 treatment: TokenUsageFormatter.ratePercent(
                     sol?.firstAttemptCiPassRate,
                     numerator: sol?.firstAttemptCiPasses,
@@ -600,13 +615,15 @@ enum ExperimentComparisonBuilder {
                     numerator: astra?.firstAttemptCiPasses,
                     denominator: astra?.ciObservedPrs,
                     unknownReason: "no CI observed"
-                )
+                ),
+                betterWhen: FamilyOutcomeMetric.firstAttemptCiPassRate.betterWhen
             ),
             ExperimentComparisonRow(
-                id: "outcome-time-to-merge",
-                metric: "Median time to merge",
+                id: FamilyOutcomeMetric.medianTimeToMerge.rowId,
+                metric: FamilyOutcomeMetric.medianTimeToMerge.title,
                 treatment: TokenUsageFormatter.durationSeconds(sol?.outcomes?.medianTimeToMergeSecs),
-                control: TokenUsageFormatter.durationSeconds(astra?.outcomes?.medianTimeToMergeSecs)
+                control: TokenUsageFormatter.durationSeconds(astra?.outcomes?.medianTimeToMergeSecs),
+                betterWhen: FamilyOutcomeMetric.medianTimeToMerge.betterWhen
             ),
         ]
 
@@ -615,7 +632,8 @@ enum ExperimentComparisonBuilder {
         ]
         let driverBreakdowns = buildDriverBreakdowns(
             treatment: sol?.byDriver ?? [],
-            control: astra?.byDriver ?? []
+            control: astra?.byDriver ?? [],
+            comparisons: []
         )
         let usageSubtitle = isAllTime
             ? "Merged PR family runs and tokens across all time from the Sol ledger."
@@ -875,186 +893,128 @@ enum ExperimentComparisonBuilder {
         deltas: ExperimentOutcomeDeltas?
     ) -> [ExperimentComparisonRow] {
         let hasDeltas = deltas != nil
-        let noData = "no families"
-        let noMerged = "no merged families"
-        let noCi = "no CI observed"
-
-        return [
+        let reasons = OutcomeUnknownReasons.experiment
+        return FamilyOutcomeMetric.allCases.map { metric in
             ExperimentComparisonRow(
-                id: "outcome-tokens-per-family",
-                metric: "Tokens per finished family",
-                detail: "Mean tokens over fully measured merged families (revisions included)",
-                treatment: TokenUsageFormatter.tokensPerFamily(
-                    treatment?.tokensPerMergedFamily,
-                    unmeasuredMerged: treatment?.mergedFamiliesTokensUnmeasured ?? 0,
-                    unknownReason: noMerged
-                ),
-                control: TokenUsageFormatter.tokensPerFamily(
-                    control?.tokensPerMergedFamily,
-                    unmeasuredMerged: control?.mergedFamiliesTokensUnmeasured ?? 0,
-                    unknownReason: noMerged
-                ),
-                delta: hasDeltas ? TokenUsageFormatter.signedTokenDelta(deltas?.tokensPerMergedFamily) : nil
-            ),
-            ExperimentComparisonRow(
-                id: "outcome-merge-rate",
-                metric: "Merge rate",
-                treatment: TokenUsageFormatter.ratePercent(
-                    treatment?.mergeRate,
-                    numerator: treatment?.mergedFamilies,
-                    denominator: treatment?.families,
-                    unknownReason: noData
-                ),
-                control: TokenUsageFormatter.ratePercent(
-                    control?.mergeRate,
-                    numerator: control?.mergedFamilies,
-                    denominator: control?.families,
-                    unknownReason: noData
-                ),
-                delta: hasDeltas ? TokenUsageFormatter.signedPercentagePointDelta(deltas?.mergeRate) : nil
-            ),
-            ExperimentComparisonRow(
-                id: "outcome-revisions-per-family",
-                metric: "Revisions per family",
-                detail: "Mean revisions across all families (open and merged)",
-                treatment: TokenUsageFormatter.averageRatio(
-                    treatment?.revisionsPerFamily,
-                    annotation: treatment.map { "\($0.revisions) rev" },
-                    unknownReason: noData
-                ),
-                control: TokenUsageFormatter.averageRatio(
-                    control?.revisionsPerFamily,
-                    annotation: control.map { "\($0.revisions) rev" },
-                    unknownReason: noData
-                ),
-                delta: hasDeltas ? TokenUsageFormatter.signedAverageDelta(deltas?.revisionsPerFamily) : nil
-            ),
-            ExperimentComparisonRow(
-                id: "outcome-revisions-per-merged",
-                metric: "Revisions per merged PR",
-                treatment: TokenUsageFormatter.averageRatio(
-                    treatment?.revisionsPerMergedPr,
-                    annotation: treatment.map { "\($0.revisionsBeforeMerge) rev" },
-                    unknownReason: noMerged
-                ),
-                control: TokenUsageFormatter.averageRatio(
-                    control?.revisionsPerMergedPr,
-                    annotation: control.map { "\($0.revisionsBeforeMerge) rev" },
-                    unknownReason: noMerged
-                ),
-                delta: hasDeltas ? TokenUsageFormatter.signedAverageDelta(deltas?.revisionsPerMergedPr) : nil
-            ),
-            ExperimentComparisonRow(
-                id: "outcome-review-findings",
-                metric: "Review findings per PR",
-                treatment: TokenUsageFormatter.averageRatio(
-                    treatment?.reviewFindingsPerPr,
-                    annotation: treatment.map { "\($0.reviewFindings) total" },
-                    unknownReason: noData
-                ),
-                control: TokenUsageFormatter.averageRatio(
-                    control?.reviewFindingsPerPr,
-                    annotation: control.map { "\($0.reviewFindings) total" },
-                    unknownReason: noData
-                ),
-                delta: hasDeltas ? TokenUsageFormatter.signedAverageDelta(deltas?.reviewFindingsPerPr) : nil
-            ),
-            ExperimentComparisonRow(
-                id: "outcome-review-batches",
-                metric: "Review batches per PR",
-                treatment: TokenUsageFormatter.averageRatio(
-                    treatment?.reviewBatchesPerPr,
-                    annotation: treatment.map { "\($0.reviewBatches) total" },
-                    unknownReason: noData
-                ),
-                control: TokenUsageFormatter.averageRatio(
-                    control?.reviewBatchesPerPr,
-                    annotation: control.map { "\($0.reviewBatches) total" },
-                    unknownReason: noData
-                ),
-                delta: hasDeltas ? TokenUsageFormatter.signedAverageDelta(deltas?.reviewBatchesPerPr) : nil
-            ),
-            ExperimentComparisonRow(
-                id: "outcome-ci-fix-loops",
-                metric: "CI-fix loops per family",
-                treatment: TokenUsageFormatter.ciFixLoops(
-                    mean: treatment?.ciFixLoopsPerFamily,
-                    median: treatment?.medianCiFixLoopsPerFamily,
-                    unknownReason: noData
-                ),
-                control: TokenUsageFormatter.ciFixLoops(
-                    mean: control?.ciFixLoopsPerFamily,
-                    median: control?.medianCiFixLoopsPerFamily,
-                    unknownReason: noData
-                ),
-                delta: hasDeltas ? TokenUsageFormatter.signedAverageDelta(deltas?.ciFixLoopsPerFamily) : nil
-            ),
-            ExperimentComparisonRow(
-                id: "outcome-first-ci",
-                metric: "First-attempt CI pass rate",
-                treatment: TokenUsageFormatter.ratePercent(
-                    treatment?.firstAttemptCiPassRate,
-                    numerator: treatment?.firstAttemptCiPasses,
-                    denominator: treatment?.ciObservedFamilies,
-                    unknownReason: noCi
-                ),
-                control: TokenUsageFormatter.ratePercent(
-                    control?.firstAttemptCiPassRate,
-                    numerator: control?.firstAttemptCiPasses,
-                    denominator: control?.ciObservedFamilies,
-                    unknownReason: noCi
-                ),
-                delta: hasDeltas ? TokenUsageFormatter.signedPercentagePointDelta(deltas?.firstAttemptCiPassRate) : nil
-            ),
-            ExperimentComparisonRow(
-                id: "outcome-time-to-merge",
-                metric: "Median time to merge",
-                detail: "First launch to merge over merged families",
-                treatment: TokenUsageFormatter.durationSeconds(
-                    treatment?.medianTimeToMergeSecs,
-                    unknownReason: noMerged
-                ),
-                control: TokenUsageFormatter.durationSeconds(
-                    control?.medianTimeToMergeSecs,
-                    unknownReason: noMerged
-                ),
-                delta: hasDeltas ? TokenUsageFormatter.signedDurationSecondsDelta(deltas?.medianTimeToMergeSecs) : nil
-            ),
-            ExperimentComparisonRow(
-                id: "outcome-post-merge-followups",
-                metric: "Post-merge follow-ups / merged PR",
-                treatment: TokenUsageFormatter.averageRatio(
-                    treatment?.postMergeFollowupsPerMergedPr,
-                    annotation: treatment.map { "\($0.postMergeFollowups) total" },
-                    unknownReason: noMerged
-                ),
-                control: TokenUsageFormatter.averageRatio(
-                    control?.postMergeFollowupsPerMergedPr,
-                    annotation: control.map { "\($0.postMergeFollowups) total" },
-                    unknownReason: noMerged
-                ),
-                delta: hasDeltas ? TokenUsageFormatter.signedAverageDelta(deltas?.postMergeFollowupsPerMergedPr) : nil
-            ),
-        ]
+                id: metric.rowId,
+                metric: metric.title,
+                detail: metric.detail,
+                treatment: metric.figure(from: treatment, reasons: reasons),
+                control: metric.figure(from: control, reasons: reasons),
+                delta: hasDeltas ? metric.deltaFigure(from: deltas) : nil,
+                betterWhen: metric.betterWhen
+            )
+        }
     }
 
     private static func buildDriverBreakdowns(
         treatment: [DriverOutcomes],
-        control: [DriverOutcomes]
+        control: [DriverOutcomes],
+        comparisons: [DriverComparison]
     ) -> [ExperimentDriverComparison] {
         let treatmentByDriver = Dictionary(uniqueKeysWithValues: treatment.map { ($0.driver, $0.outcomes) })
         let controlByDriver = Dictionary(uniqueKeysWithValues: control.map { ($0.driver, $0.outcomes) })
+        let comparisonByDriver = Dictionary(uniqueKeysWithValues: comparisons.map { ($0.driver, $0) })
         let drivers = Set(treatmentByDriver.keys).union(controlByDriver.keys).sorted()
         return drivers.map { driver in
             let t = treatmentByDriver[driver]
             let c = controlByDriver[driver]
+            let deltas = comparisonByDriver[driver].flatMap { $0.comparable ? $0.deltas : nil }
             return ExperimentDriverComparison(
                 driver: driver,
                 label: TokenUsageFormatter.experimentDriverLabel(driver),
                 treatmentFamilies: t?.families ?? 0,
                 controlFamilies: c?.families ?? 0,
-                rows: buildOutcomeRows(treatment: t, control: c, deltas: nil)
+                rows: buildOutcomeRows(treatment: t, control: c, deltas: deltas)
             )
         }
+    }
+
+    /// Fixture snapshot with mixed better / worse / zero deltas for capture
+    /// and render tests. Figures are invented; they only need to format.
+    static func previewSnapshotForDeltaColors() -> ExperimentComparisonSnapshot {
+        func metrics(families: UInt64, merged: UInt64) -> FamilyOutcomeMetrics {
+            FamilyOutcomeMetrics(
+                families: families,
+                mergedFamilies: merged,
+                mergeRate: families > 0 ? Double(merged) / Double(families) : nil,
+                ciObservedFamilies: families,
+                firstAttemptCiPasses: merged,
+                ciFixLoops: 2,
+                revisionsBeforeMerge: 3,
+                revisions: 4,
+                reviewBatches: families,
+                reviewFindings: 5,
+                postMergeFollowups: 1,
+                mergedCost: .empty,
+                firstAttemptCiPassRate: families > 0 ? Double(merged) / Double(families) : nil,
+                ciFixLoopsPerFamily: 0.5,
+                medianCiFixLoopsPerFamily: 0.0,
+                medianTimeToMergeSecs: 3_600.0,
+                revisionsPerFamily: 0.5,
+                revisionsPerMergedPr: 0.4,
+                reviewBatchesPerPr: 1.0,
+                reviewFindingsPerPr: 0.6,
+                postMergeFollowupsPerMergedPr: 0.1,
+                tokensPerMergedFamily: 500_000.0,
+                mergedFamiliesTokensUnmeasured: 0
+            )
+        }
+        let outcomes = ExperimentOutcomesReport(
+            masterSwitchOn: true,
+            experiments: [
+                ExperimentListEntry(key: "batched_search", state: "split", lane: "worker_prompt", splits: true),
+            ],
+            outcomes: ExperimentOutcomes(
+                experiment: "batched_search",
+                arms: [
+                    ArmOutcomes(
+                        arm: "treatment",
+                        outcomes: metrics(families: 20, merged: 16),
+                        byDriver: [
+                            DriverOutcomes(driver: "claude", outcomes: metrics(families: 12, merged: 10)),
+                            DriverOutcomes(driver: "codex", outcomes: metrics(families: 8, merged: 6)),
+                        ]
+                    ),
+                    ArmOutcomes(
+                        arm: "control",
+                        outcomes: metrics(families: 18, merged: 12),
+                        byDriver: [
+                            DriverOutcomes(driver: "claude", outcomes: metrics(families: 10, merged: 7)),
+                            DriverOutcomes(driver: "codex", outcomes: metrics(families: 8, merged: 5)),
+                        ]
+                    ),
+                ],
+                comparable: true,
+                minComparableFamilies: 15,
+                deltas: ExperimentOutcomeDeltas(
+                    mergeRate: 0.133,
+                    firstAttemptCiPassRate: -0.08,
+                    ciFixLoopsPerFamily: -0.4,
+                    medianCiFixLoopsPerFamily: 0.0,
+                    medianTimeToMergeSecs: 900.0,
+                    revisionsPerFamily: -0.3,
+                    revisionsPerMergedPr: 0.2,
+                    reviewBatchesPerPr: 0.0,
+                    reviewFindingsPerPr: -0.5,
+                    postMergeFollowupsPerMergedPr: 0.15,
+                    tokensPerMergedFamily: 80_000.0
+                ),
+                byDriver: [
+                    DriverComparison(
+                        driver: "claude",
+                        comparable: true,
+                        deltas: ExperimentOutcomeDeltas(mergeRate: 0.1, ciFixLoopsPerFamily: -0.2)
+                    ),
+                    DriverComparison(driver: "codex", comparable: false, notComparableReason: "fixture"),
+                ]
+            )
+        )
+        return buildExperiment(
+            key: "batched_search",
+            usageReport: nil,
+            outcomesReport: outcomes,
+            estimateUsd: false
+        )
     }
 }

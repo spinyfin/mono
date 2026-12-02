@@ -495,6 +495,25 @@ pub struct DriverOutcomes {
     pub outcomes: FamilyOutcomeMetrics,
 }
 
+/// Treatment-versus-control comparability and deltas for the families whose
+/// first launched execution ran on one driver. Applies the same
+/// [`ExperimentOutcomes::min_comparable_families`] gate per driver cohort as
+/// the overall comparison, so a thin cohort carries no deltas.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DriverComparison {
+    /// The driver slug, or `unknown` when the launch recorded none.
+    pub driver: String,
+    /// Whether both arms of this driver cohort meet the minimum family count.
+    #[serde(default)]
+    pub comparable: bool,
+    /// Why `comparable` is `false`; `None` when comparable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_comparable_reason: Option<String>,
+    /// Treatment-minus-control deltas; present only when `comparable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deltas: Option<ExperimentOutcomeDeltas>,
+}
+
 /// One arm of an experiment, overall and by the driver of each family's first
 /// launched execution.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -564,6 +583,11 @@ pub struct ExperimentOutcomes {
     /// [`Self::comparable`] is `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deltas: Option<ExperimentOutcomeDeltas>,
+    /// Per-driver comparability and deltas, sorted by driver slug. Empty when
+    /// no experiment is selected.
+    #[serde(default)]
+    #[builder(default)]
+    pub by_driver: Vec<DriverComparison>,
     #[builder(default)]
     pub notes: Vec<String>,
 }

@@ -1,0 +1,204 @@
+import Foundation
+
+/// Whether a smaller or larger value is an improvement for a PR-family
+/// outcome metric. Declared next to each metric in ``FamilyOutcomeMetric``
+/// so a new row cannot ship without a direction.
+enum OutcomeMetricBetterWhen: Equatable, Sendable {
+    case lower
+    case higher
+
+    /// Classify a *displayed* signed delta. Unknown, omitted, and exactly
+    /// zero (no leading `+`/`-` on the formatted text) stay neutral so the
+    /// colour always agrees with the displayed number.
+    func tone(displayedDelta: TokenUsageFormatter.Figure?) -> OutcomeDeltaTone {
+        guard let displayedDelta, !displayedDelta.isUnknown else {
+            return .neutral
+        }
+        if displayedDelta.text.hasPrefix("+") {
+            return self == .higher ? .better : .worse
+        }
+        if displayedDelta.text.hasPrefix("-") {
+            return self == .lower ? .better : .worse
+        }
+        return .neutral
+    }
+}
+
+/// Visual and spoken evaluation of a treatment-minus-control delta.
+enum OutcomeDeltaTone: Equatable, Sendable {
+    case better
+    case worse
+    case neutral
+
+    /// Spoken cue paired with the signed number. `nil` when colour is not applied.
+    var accessibilityWord: String? {
+        switch self {
+        case .better: return "better"
+        case .worse: return "worse"
+        case .neutral: return nil
+        }
+    }
+}
+
+/// One PR-family outcome row. The exhaustive `betterWhen` switch is the
+/// single place a new metric must declare whether lower or higher is better.
+enum FamilyOutcomeMetric: String, CaseIterable, Equatable, Sendable {
+    case tokensPerFinishedFamily = "outcome-tokens-per-family"
+    case mergeRate = "outcome-merge-rate"
+    case revisionsPerFamily = "outcome-revisions-per-family"
+    case revisionsPerMergedPr = "outcome-revisions-per-merged"
+    case reviewFindingsPerPr = "outcome-review-findings"
+    case reviewBatchesPerPr = "outcome-review-batches"
+    case ciFixLoopsPerFamily = "outcome-ci-fix-loops"
+    case firstAttemptCiPassRate = "outcome-first-ci"
+    case medianTimeToMerge = "outcome-time-to-merge"
+    case postMergeFollowupsPerMergedPr = "outcome-post-merge-followups"
+
+    var rowId: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .tokensPerFinishedFamily: return "Tokens per finished family"
+        case .mergeRate: return "Merge rate"
+        case .revisionsPerFamily: return "Revisions per family"
+        case .revisionsPerMergedPr: return "Revisions per merged PR"
+        case .reviewFindingsPerPr: return "Review findings per PR"
+        case .reviewBatchesPerPr: return "Review batches per PR"
+        case .ciFixLoopsPerFamily: return "CI-fix loops per family"
+        case .firstAttemptCiPassRate: return "First-attempt CI pass rate"
+        case .medianTimeToMerge: return "Median time to merge"
+        case .postMergeFollowupsPerMergedPr: return "Post-merge follow-ups / merged PR"
+        }
+    }
+
+    var detail: String? {
+        switch self {
+        case .tokensPerFinishedFamily:
+            return "Mean tokens over fully measured merged families (revisions included)"
+        case .revisionsPerFamily:
+            return "Mean revisions across all families (open and merged)"
+        case .medianTimeToMerge:
+            return "First launch to merge over merged families"
+        case .mergeRate, .revisionsPerMergedPr, .reviewFindingsPerPr, .reviewBatchesPerPr,
+             .ciFixLoopsPerFamily, .firstAttemptCiPassRate, .postMergeFollowupsPerMergedPr:
+            return nil
+        }
+    }
+
+    var betterWhen: OutcomeMetricBetterWhen {
+        switch self {
+        case .mergeRate, .firstAttemptCiPassRate:
+            return .higher
+        case .tokensPerFinishedFamily, .revisionsPerFamily, .revisionsPerMergedPr,
+             .reviewFindingsPerPr, .reviewBatchesPerPr, .ciFixLoopsPerFamily,
+             .medianTimeToMerge, .postMergeFollowupsPerMergedPr:
+            return .lower
+        }
+    }
+
+    func figure(
+        from metrics: FamilyOutcomeMetrics?,
+        reasons: OutcomeUnknownReasons
+    ) -> TokenUsageFormatter.Figure {
+        switch self {
+        case .tokensPerFinishedFamily:
+            return TokenUsageFormatter.tokensPerFamily(
+                metrics?.tokensPerMergedFamily,
+                unmeasuredMerged: metrics?.mergedFamiliesTokensUnmeasured ?? 0,
+                unknownReason: reasons.noMerged
+            )
+        case .mergeRate:
+            return TokenUsageFormatter.ratePercent(
+                metrics?.mergeRate,
+                numerator: metrics?.mergedFamilies,
+                denominator: metrics?.families,
+                unknownReason: reasons.noFamilies
+            )
+        case .revisionsPerFamily:
+            return TokenUsageFormatter.averageRatio(
+                metrics?.revisionsPerFamily,
+                annotation: metrics.map { "\($0.revisions) rev" },
+                unknownReason: reasons.noFamilies
+            )
+        case .revisionsPerMergedPr:
+            return TokenUsageFormatter.averageRatio(
+                metrics?.revisionsPerMergedPr,
+                annotation: metrics.map { "\($0.revisionsBeforeMerge) rev" },
+                unknownReason: reasons.noMerged
+            )
+        case .reviewFindingsPerPr:
+            return TokenUsageFormatter.averageRatio(
+                metrics?.reviewFindingsPerPr,
+                annotation: metrics.map { "\($0.reviewFindings) total" },
+                unknownReason: reasons.noFamilies
+            )
+        case .reviewBatchesPerPr:
+            return TokenUsageFormatter.averageRatio(
+                metrics?.reviewBatchesPerPr,
+                annotation: metrics.map { "\($0.reviewBatches) total" },
+                unknownReason: reasons.noFamilies
+            )
+        case .ciFixLoopsPerFamily:
+            return TokenUsageFormatter.ciFixLoops(
+                mean: metrics?.ciFixLoopsPerFamily,
+                median: metrics?.medianCiFixLoopsPerFamily,
+                unknownReason: reasons.noFamilies
+            )
+        case .firstAttemptCiPassRate:
+            return TokenUsageFormatter.ratePercent(
+                metrics?.firstAttemptCiPassRate,
+                numerator: metrics?.firstAttemptCiPasses,
+                denominator: metrics?.ciObservedFamilies,
+                unknownReason: reasons.noCi
+            )
+        case .medianTimeToMerge:
+            return TokenUsageFormatter.durationSeconds(
+                metrics?.medianTimeToMergeSecs,
+                unknownReason: reasons.noMerged
+            )
+        case .postMergeFollowupsPerMergedPr:
+            return TokenUsageFormatter.averageRatio(
+                metrics?.postMergeFollowupsPerMergedPr,
+                annotation: metrics.map { "\($0.postMergeFollowups) total" },
+                unknownReason: reasons.noMerged
+            )
+        }
+    }
+
+    func deltaFigure(from deltas: ExperimentOutcomeDeltas?) -> TokenUsageFormatter.Figure {
+        switch self {
+        case .tokensPerFinishedFamily:
+            return TokenUsageFormatter.signedTokenDelta(deltas?.tokensPerMergedFamily)
+        case .mergeRate:
+            return TokenUsageFormatter.signedPercentagePointDelta(deltas?.mergeRate)
+        case .revisionsPerFamily:
+            return TokenUsageFormatter.signedAverageDelta(deltas?.revisionsPerFamily)
+        case .revisionsPerMergedPr:
+            return TokenUsageFormatter.signedAverageDelta(deltas?.revisionsPerMergedPr)
+        case .reviewFindingsPerPr:
+            return TokenUsageFormatter.signedAverageDelta(deltas?.reviewFindingsPerPr)
+        case .reviewBatchesPerPr:
+            return TokenUsageFormatter.signedAverageDelta(deltas?.reviewBatchesPerPr)
+        case .ciFixLoopsPerFamily:
+            return TokenUsageFormatter.signedAverageDelta(deltas?.ciFixLoopsPerFamily)
+        case .firstAttemptCiPassRate:
+            return TokenUsageFormatter.signedPercentagePointDelta(deltas?.firstAttemptCiPassRate)
+        case .medianTimeToMerge:
+            return TokenUsageFormatter.signedDurationSecondsDelta(deltas?.medianTimeToMergeSecs)
+        case .postMergeFollowupsPerMergedPr:
+            return TokenUsageFormatter.signedAverageDelta(deltas?.postMergeFollowupsPerMergedPr)
+        }
+    }
+}
+
+struct OutcomeUnknownReasons: Equatable, Sendable {
+    var noFamilies: String
+    var noMerged: String
+    var noCi: String
+
+    static let experiment = OutcomeUnknownReasons(
+        noFamilies: "no families",
+        noMerged: "no merged families",
+        noCi: "no CI observed"
+    )
+}
