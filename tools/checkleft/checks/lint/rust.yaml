@@ -34,6 +34,9 @@ include:
 #     warnings, leaving checkleft to decide pass/fail from the diagnostics.
 # Inherit compilation mode and pipelining from the workspace/CI flags. Forcing
 # either here discards analysis and makes dependencies differ from normal builds.
+# A workspace that enables pipelined_compilation gets metadata-only dependency
+# builds for Clippy via third_party/patches/rules_rust-0.70.0-clippy-metadata.patch;
+# this repository's CI checks step passes it in the flags checkleft forwards.
 #
 # Scope note: clippy diagnoses the whole owning crate, so artifacts may carry
 # findings for files that did not change. The runner's change-scope filter

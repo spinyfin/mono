@@ -210,8 +210,8 @@ fn clippy_manifest_preserves_ci_configuration_for_build_and_lookup() {
     let InvocationKind::BazelAspect(spec) = &package.invocations[0].kind else {
         panic!("expected Clippy aspect");
     };
-    // Tool provisioning, linting, and artifact lookup must share CI's mode and
-    // cache settings, so switching commands preserves the analysis cache.
+    // Linting and artifact lookup must receive CI's step flags unmodified, so
+    // the manifest never adds a configuration change of its own.
     let ci_flags = vec![
         "--compilation_mode=opt".to_owned(),
         "--experimental_disk_cache_gc_max_size=29G".to_owned(),
@@ -226,7 +226,7 @@ fn clippy_manifest_preserves_ci_configuration_for_build_and_lookup() {
         assert_eq!(
             args.iter().rev().find(|arg| arg.starts_with("--compilation_mode=")),
             Some(&"--compilation_mode=opt".to_owned()),
-            "linting and artifact lookup must retain the tool-build configuration"
+            "linting and artifact lookup must retain the step's configuration"
         );
     }
 }

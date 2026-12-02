@@ -17,15 +17,24 @@ set -euo pipefail
 #
 # Build bin/checkleft in opt rather than fastbuild: a fastbuild checkleft is
 # much slower because its embedded wasmtime/Cranelift JIT runs unoptimized
-# (~17x slower per docs/investigations/checkleft-lib-test-wasm-compile-timeout.md),
-# which costs more than the re-analysis a shared fastbuild config would save.
-# checkleft's own bazel invocations read CI_BAZEL_FLAGS, including lint/rust's
-# aspect build and artifact query. They retain this mode and the shared Clippy
-# diagnostic settings in .bazelrc so switching commands preserves analysis.
+# (~17x slower per docs/investigations/checkleft-lib-test-wasm-compile-timeout.md).
 # Do not set CI_BAZEL_VERIFY_ONLY: ci-strip is not used here.
 CI_BAZEL_STEP_FLAGS="--compilation_mode=opt"
 CI_REMOTE_EXECUTION_ALLOWED=1
 source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"
+
+# checkleft's own bazel invocations (lint/rust's aspect build and artifact
+# query) read CI_BAZEL_FLAGS. Run those in fastbuild with pipelined Rust
+# compilation so Clippy needs only unoptimized dependency metadata (see
+# third_party/patches/rules_rust-0.70.0-clippy-metadata.patch); optimized,
+# non-pipelined dependency objects made lint/rust time out in CI. These flags
+# come last, so they win over the opt above, and they apply to both the aspect
+# build and the artifact query, so the manifest needs no per-invocation
+# compilation_mode or pipelining override. Only the checkleft executable
+# (REPOBIN_BAZEL_BUILD_FLAGS) stays opt; pipelining is kept identical there.
+CI_CHECKLEFT_LINT_FLAGS="--compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true"
+export CI_BAZEL_FLAGS="$CI_BAZEL_FLAGS $CI_CHECKLEFT_LINT_FLAGS"
+export REPOBIN_BAZEL_BUILD_FLAGS="$REPOBIN_BAZEL_BUILD_FLAGS --@rules_rust//rust/settings:pipelined_compilation=true"
 
 echo "--- [checks] running checks"
 # checkleft already defaults --show-progress off outside an interactive
