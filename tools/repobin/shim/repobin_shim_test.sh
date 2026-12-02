@@ -616,11 +616,24 @@ kill "$bg_pid" 2>/dev/null || true
 pass "bazel child processes do not inherit flock fds 9 or 8"
 
 # 22. shim-repobin/ prunes by last-used time (LRU) and respects the grace window.
+# Force every entry onto the same last-used second so this does not depend on
+# wall-clock spacing between the five builds. The active key must occupy one
+# of the max slots rather than surviving as an extra directory.
 prune_cache="$tmp/prune-shim-cache"
 for rev in 1 2 3 4 5; do
   printf '%s\n' "fn main() { /* prune-rev-$rev */ }" > "$cached_ws_a/tools/repobin/src/main.rs"
   run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$prune_cache" REPOBIN_SHIM_MAX_CACHE_ENTRIES=3 REPOBIN_SHIM_PRUNE_GRACE_SECS=0 bin/checkleft run
   [[ $rc -eq 0 ]] || fail "prune rev $rev failed ($rc): $(cat "$tmp/stderr")"
+  perl -e '
+    my $dir = $ARGV[0];
+    opendir(my $dh, $dir) or exit 0;
+    my $t = time();
+    for my $e (readdir($dh)) {
+      next if $e =~ /^\./;
+      next unless -d "$dir/$e";
+      utime($t, $t, "$dir/$e/.last-used", "$dir/$e");
+    }
+  ' "$prune_cache/shim-repobin"
 done
 kept_count="$(find "$prune_cache/shim-repobin" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d '[:space:]')"
 [[ "$kept_count" -eq 3 ]] || fail "expected shim-repobin to be pruned to 3 entries, got $kept_count"
