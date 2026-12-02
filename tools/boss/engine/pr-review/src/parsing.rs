@@ -1710,5 +1710,4 @@ mod tests {
         // A critical regression passes on severity, not on the category rule.
         assert_eq!(gate_basis([(&Critical, &Regression)]), GateBasis::CriticalOrHigh);
     }
-
 }

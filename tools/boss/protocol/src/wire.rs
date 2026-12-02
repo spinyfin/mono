@@ -11,6 +11,9 @@ pub use topics::*;
 mod envelope;
 pub use envelope::{FrontendEventEnvelope, FrontendRequestEnvelope, TaskListQuery, UnpopulatePreservedTask};
 
+mod serde_defaults;
+use serde_defaults::{default_pool_size, default_probe_interrupt};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FrontendRequest {
