@@ -981,3 +981,190 @@ async fn compose_worker_spawn_records_not_applicable_for_driver_scoped_experimen
         Some(r#"{"claude_lean_environment":"treatment"}"#)
     );
 }
+
+#[tokio::test]
+async fn no_evidence_ci_fix_applicability_driver_matches_launched_driver_in_both_arms() {
+    use crate::feature_flags::{
+        CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG, CI_FIX_STANDARD_TIER_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG,
+        CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, FeatureFlagsStore,
+    };
+    use boss_protocol::{
+        CREATED_VIA_CI_FIX_PREFIX, CreateExecutionInput, CreateProjectInput, CreateTaskInput, EffortLevel,
+        ExecutionKind, ReasoningMode,
+    };
+
+    let workspace = tempfile::tempdir().unwrap();
+    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let product = crate::test_support::create_test_product(&db);
+    db.update_product(
+        &product.id,
+        crate::work::WorkItemPatch::builder().default_driver("grok").build(),
+        "human",
+    )
+    .unwrap();
+    let project = db
+        .create_project(
+            CreateProjectInput::builder()
+                .product_id(&product.id)
+                .name("CI fix project")
+                .build(),
+        )
+        .unwrap();
+
+    // Case 1: `ci_fix_standard_tier` is OFF -> no-evidence CI-fix revision stays on
+    // Investigation tier, so the product's `grok` default yields to `claude` (grok does
+    // not support design/investigation tier). Experiment applicability must see `claude`
+    // and enroll `claude_lean_environment` as treatment, matching `spawn_config.driver`.
+    let flags_off_dir = tempfile::tempdir().unwrap();
+    let flags_off = std::sync::Arc::new(FeatureFlagsStore::new(flags_off_dir.path().join("feature-flags.toml")));
+    flags_off.load().unwrap();
+    flags_off.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
+    flags_off.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
+    flags_off.set(CI_FIX_STANDARD_TIER_EXPERIMENT, false).unwrap();
+
+    let task_yielded = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(&product.id)
+                .project_id(&project.id)
+                .name("CI fix without step-down")
+                .created_via(format!("{CREATED_VIA_CI_FIX_PREFIX}attempt-1"))
+                .effort_level(EffortLevel::Large)
+                .reasoning(ReasoningMode::Investigation)
+                .build(),
+        )
+        .unwrap();
+    let exec_yielded = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&task_yielded.id)
+                .kind(ExecutionKind::RevisionImplementation)
+                .repo_remote_url("git@github.com:org/repo.git")
+                .build(),
+        )
+        .unwrap();
+    let composed_yielded = compose_worker_spawn(
+        &db,
+        "worker-1",
+        &exec_yielded,
+        &WorkItem::Task(task_yielded),
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .feature_flags(flags_off)
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(composed_yielded.spawn_config.driver, "claude");
+    assert_eq!(
+        composed_yielded.spawn_config.experiment_arms.as_deref(),
+        Some(r#"{"claude_lean_environment":"treatment"}"#)
+    );
+
+    // Case 2: `ci_fix_standard_tier` is ON (100% treatment) -> no-evidence CI-fix
+    // revision steps down to Standard tier + Medium effort, so the `grok` pin is
+    // honoured. Experiment applicability must see `grok` (matching `spawn_config.driver`)
+    // and record `claude_lean_environment` as `not_applicable`.
+    let flags_on_dir = tempfile::tempdir().unwrap();
+    let flags_on = std::sync::Arc::new(FeatureFlagsStore::new(flags_on_dir.path().join("feature-flags.toml")));
+    flags_on.load().unwrap();
+    flags_on.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
+    flags_on.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
+    flags_on.set(CI_FIX_STANDARD_TIER_EXPERIMENT, true).unwrap();
+    flags_on.set(CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG, false).unwrap();
+
+    let task_stepped = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(&product.id)
+                .project_id(&project.id)
+                .name("CI fix with step-down")
+                .created_via(format!("{CREATED_VIA_CI_FIX_PREFIX}attempt-1"))
+                .effort_level(EffortLevel::Large)
+                .reasoning(ReasoningMode::Investigation)
+                .build(),
+        )
+        .unwrap();
+    let exec_stepped = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&task_stepped.id)
+                .kind(ExecutionKind::RevisionImplementation)
+                .repo_remote_url("git@github.com:org/repo.git")
+                .build(),
+        )
+        .unwrap();
+    let composed_stepped = compose_worker_spawn(
+        &db,
+        "worker-1",
+        &exec_stepped,
+        &WorkItem::Task(task_stepped),
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .feature_flags(flags_on)
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(composed_stepped.spawn_config.driver, "grok");
+    assert_eq!(
+        composed_stepped.spawn_config.experiment_arms.as_deref(),
+        Some(r#"{"ci_fix_standard_tier":"treatment","claude_lean_environment":"not_applicable"}"#)
+    );
+}
+
+#[tokio::test]
+async fn compose_worker_spawn_with_feature_flags_fails_closed_on_unknown_driver() {
+    use crate::feature_flags::{CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, FeatureFlagsStore};
+    use boss_protocol::{CreateChoreInput, CreateExecutionInput, ExecutionKind};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let flags_dir = tempfile::tempdir().unwrap();
+    let flags = std::sync::Arc::new(FeatureFlagsStore::new(flags_dir.path().join("feature-flags.toml")));
+    flags.load().unwrap();
+    flags.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
+
+    let product = crate::test_support::create_test_product(&db);
+    let task = db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Unknown driver")
+                .driver("nonexistent-driver")
+                .build(),
+        )
+        .unwrap();
+    let exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&task.id)
+                .kind(ExecutionKind::ChoreImplementation)
+                .repo_remote_url("git@github.com:org/repo.git")
+                .build(),
+        )
+        .unwrap();
+    let err = compose_worker_spawn(
+        &db,
+        "worker-1",
+        &exec,
+        &WorkItem::Chore(task),
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .feature_flags(flags)
+            .build(),
+    )
+    .await
+    .err()
+    .expect("expected unknown driver to fail closed");
+    assert!(
+        err.to_string().contains("effort/model resolution:"),
+        "expected effort/model resolution error, got: {err:#}"
+    );
+}

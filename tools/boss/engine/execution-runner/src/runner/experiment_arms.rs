@@ -53,12 +53,36 @@ use crate::work::{StoredExperimentArms, WorkDb, WorkExecution, experiment_bucket
 /// records [`ExperimentArm::NotApplicable`] instead of drawing an arm, and
 /// later executions in that family inherit the same applicability so mixed
 /// multi-driver families stay consistent.
+#[cfg(test)]
 pub(crate) fn resolve_launch_experiment_arms(
     flags: &FeatureFlagsStore,
     work_db: &WorkDb,
     execution: &WorkExecution,
     launch_driver: &str,
 ) -> ExperimentArmSet {
+    resolve_launch_experiment_arms_with_driver(flags, work_db, execution, |_| {
+        Ok::<_, std::convert::Infallible>(launch_driver.to_owned())
+    })
+    .unwrap_or_else(|never| match never {})
+}
+
+/// Like [`resolve_launch_experiment_arms`], but resolves the launch driver
+/// lazily — only when this execution has not launched before and its PR family
+/// does not already have a recorded `first_driver`.
+///
+/// The `resolve_launch_driver` closure receives whether this family is treated
+/// under `ci_fix_standard_tier` (which applies to all drivers, so its arm is
+/// driver-independent) so no-evidence CI-fix revisions can resolve their driver
+/// through the same spawn-config pipeline without a second DB lookup.
+pub(crate) fn resolve_launch_experiment_arms_with_driver<F, E>(
+    flags: &FeatureFlagsStore,
+    work_db: &WorkDb,
+    execution: &WorkExecution,
+    resolve_launch_driver: F,
+) -> Result<ExperimentArmSet, E>
+where
+    F: FnOnce(bool) -> Result<String, E>,
+{
     let stored = match work_db.stored_experiment_arms(&execution.id) {
         Ok(stored) => stored,
         Err(error) => {
@@ -67,21 +91,21 @@ pub(crate) fn resolve_launch_experiment_arms(
                 error = %format!("{error:#}"),
                 "could not read the execution's experiment arms; launching without experiments",
             );
-            return ExperimentArmSet::new();
+            return Ok(ExperimentArmSet::new());
         }
     };
     match stored {
         StoredExperimentArms::NotLaunched => {
-            let mut arms = draw_arms(flags, work_db, execution, launch_driver);
+            let mut arms = draw_arms(flags, work_db, execution, resolve_launch_driver)?;
             align_delta_rereview_arm(work_db, execution, &mut arms);
-            arms
+            Ok(arms)
         }
-        StoredExperimentArms::Unrecorded => ExperimentArmSet::new(),
+        StoredExperimentArms::Unrecorded => Ok(ExperimentArmSet::new()),
         StoredExperimentArms::Recorded(text) => match ExperimentArmSet::decode(&text) {
             Ok(mut arms) => {
                 flags.stop_experiments_not_running(&mut arms);
                 align_delta_rereview_arm(work_db, execution, &mut arms);
-                arms
+                Ok(arms)
             }
             Err(error) => {
                 tracing::warn!(
@@ -90,7 +114,7 @@ pub(crate) fn resolve_launch_experiment_arms(
                     error = %format!("{error:#}"),
                     "the execution's recorded experiment arms are unreadable; launching without experiments",
                 );
-                ExperimentArmSet::new()
+                Ok(ExperimentArmSet::new())
             }
         },
     }
@@ -126,17 +150,29 @@ fn align_delta_rereview_arm(work_db: &WorkDb, execution: &WorkExecution, arms: &
     }
 }
 
-fn draw_arms(
+fn draw_arms<F, E>(
     flags: &FeatureFlagsStore,
     work_db: &WorkDb,
     execution: &WorkExecution,
-    launch_driver: &str,
-) -> ExperimentArmSet {
+    resolve_launch_driver: F,
+) -> Result<ExperimentArmSet, E>
+where
+    F: FnOnce(bool) -> Result<String, E>,
+{
     match work_db.experiment_family_root(execution) {
         Ok(family) => {
+            let mut ci_fix_treated_hint = None;
             let family_driver = match work_db.experiment_family_first_driver(&family) {
                 Ok(Some(driver)) => driver,
-                Ok(None) => launch_driver.to_owned(),
+                Ok(None) => {
+                    let ci_fix_treated = flags
+                        .resolve_experiment_arms_for_driver(boss_engine_effort::ENGINE_DEFAULT_DRIVER, |key| {
+                            experiment_bucket(&family, key)
+                        })
+                        .is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT);
+                    ci_fix_treated_hint = Some(ci_fix_treated);
+                    resolve_launch_driver(ci_fix_treated)?
+                }
                 Err(error) => {
                     tracing::warn!(
                         execution_id = %execution.id,
@@ -144,10 +180,24 @@ fn draw_arms(
                         error = %format!("{error:#}"),
                         "could not read the PR family's first launch driver; using this launch's driver",
                     );
-                    launch_driver.to_owned()
+                    let ci_fix_treated = flags
+                        .resolve_experiment_arms_for_driver(boss_engine_effort::ENGINE_DEFAULT_DRIVER, |key| {
+                            experiment_bucket(&family, key)
+                        })
+                        .is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT);
+                    ci_fix_treated_hint = Some(ci_fix_treated);
+                    resolve_launch_driver(ci_fix_treated)?
                 }
             };
-            flags.resolve_experiment_arms_for_driver(&family_driver, |key| experiment_bucket(&family, key))
+            let arms = flags.resolve_experiment_arms_for_driver(&family_driver, |key| experiment_bucket(&family, key));
+            if let Some(ci_fix_treated) = ci_fix_treated_hint {
+                debug_assert_eq!(
+                    arms.is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT),
+                    ci_fix_treated,
+                    "ci_fix_standard_tier arm must be driver-independent"
+                );
+            }
+            Ok(arms)
         }
         Err(error) => {
             tracing::warn!(
@@ -156,7 +206,7 @@ fn draw_arms(
                 error = %format!("{error:#}"),
                 "could not resolve the execution's PR family; launching without experiments",
             );
-            ExperimentArmSet::new()
+            Ok(ExperimentArmSet::new())
         }
     }
 }

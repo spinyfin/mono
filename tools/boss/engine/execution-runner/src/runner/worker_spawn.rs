@@ -21,7 +21,7 @@ use boss_gh_telemetry::{callers, scope as gh_scope};
 use crate::effort::{PoolModelTier, SpawnConfig, SpawnResolutionInput, resolve_spawn_config_in};
 use crate::structured_output::StructuredOutputKind;
 use crate::work::{REASON_ALLOCATION, REASON_LEGACY_PERCENTAGE, WorkDb, WorkExecution, WorkItem, pin_is_honourable};
-use boss_execution_contracts::{REVIEW_GUIDE_DRIVER, pool_dispatch_policy_for_worker_id};
+use boss_execution_contracts::{PoolDispatchPolicy, REVIEW_GUIDE_DRIVER, pool_dispatch_policy_for_worker_id};
 use boss_protocol::{
     EffortLevel, ExecutionKind, ProposalKind, ProposalState, ReasoningMode, ReviewBatchMember, ReviewBatchMemberRole,
     ReviewBatchMemberStatus, ReviewBatchPhase, ReviewBatchStatus, ReviewModelTier, ReviewReportProposalPayload,
@@ -669,6 +669,103 @@ fn resolve_batch_reviewer_spawn(
         .map_err(|error| anyhow::anyhow!("review batch effort/model resolution: {error}"))
 }
 
+/// Shared inputs for the main-pool (and legacy review/automation pool) spawn
+/// resolution pipeline in [`compose_worker_spawn`].
+#[derive(bon::Builder)]
+struct MainPoolSpawnParams<'a> {
+    execution: &'a WorkExecution,
+    work_item: &'a WorkItem,
+    work_item_kind: Option<&'a TaskKind>,
+    pool_policy: Option<PoolDispatchPolicy>,
+    row_effort: Option<EffortLevel>,
+    row_model_override: Option<&'a str>,
+    row_driver: Option<&'a str>,
+    row_reasoning: Option<ReasoningMode>,
+    #[builder(default)]
+    row_design_reasoning_effort_xhigh: bool,
+    product_default_model: Option<&'a str>,
+    product_default_driver: Option<&'a str>,
+    allocated_driver: Option<&'a str>,
+}
+
+/// Single main-pool spawn-config resolution pipeline used both to determine
+/// the launch driver for experiment applicability and to produce the final
+/// [`SpawnConfig`], ensuring the two can never drift apart.
+fn resolve_main_pool_spawn_config(
+    registry: &crate::driver::DriverRegistry,
+    params: &MainPoolSpawnParams<'_>,
+    ci_fix_standard_tier: bool,
+    investigation_routing: bool,
+) -> anyhow::Result<SpawnConfig> {
+    // The `ci_fix_standard_tier` treatment: a no-evidence CI-fix revision is
+    // minted with `ReasoningMode::Investigation` (whereas a CI-fix revision
+    // with attached failure evidence is minted with `ReasoningMode::Standard`).
+    // Applying the step-down here, from the arm this same launch records, keeps
+    // the launch record and the executed tier in lockstep across flag flips and
+    // kill-switch stops on retry — the same invariant `supervisor_standard_tier`
+    // upholds.
+    let (effective_reasoning, effective_effort) = if ci_fix_standard_tier
+        && params.execution.kind == ExecutionKind::RevisionImplementation
+        && work_item_created_via(params.work_item)
+            .is_some_and(|cv| cv.starts_with(boss_protocol::CREATED_VIA_CI_FIX_PREFIX))
+        && params.row_reasoning == Some(ReasoningMode::Investigation)
+    {
+        (Some(ReasoningMode::Standard), Some(EffortLevel::Medium))
+    } else {
+        (params.row_reasoning, params.row_effort)
+    };
+    let model_inputs = model_selection_inputs(
+        &params.execution.kind,
+        params.pool_policy.map(|p| p.model_tier),
+        params.row_model_override,
+        params.work_item_kind,
+        effective_reasoning,
+    );
+    // Main-pool only: a live pin that the capability gate will refuse for
+    // this execution kind yields to allocation / the engine default rather
+    // than hard-failing `compose_worker_spawn`. Pool workers already ignore
+    // row pins via `pool_policy_driver`, so they skip this yield.
+    let (effective_task_driver, effective_product_default_driver) = if params.pool_policy.is_some() {
+        (params.row_driver, params.product_default_driver)
+    } else {
+        yield_pins_that_fail_capability_gate(
+            &params.execution.id,
+            &params.execution.kind,
+            params.work_item_kind,
+            params.row_driver,
+            params.product_default_driver,
+            boss_engine_effort::is_design_or_investigation_tier(model_inputs.kind, model_inputs.reasoning),
+        )
+    };
+    let spawn_input = SpawnResolutionInput::builder()
+        .execution_kind(&params.execution.kind)
+        .maybe_created_via(work_item_created_via(params.work_item))
+        // Effort always comes from the owning row, for pool and main-pool workers alike.
+        // For review/automation pools this is deliberate: capability comes from the pool's
+        // strong model tier below, while effort stays proportional to the likely material to
+        // inspect instead of raising every small review's spend. The automated-reviewer
+        // design §5 defines that override; §10 keeps production effort/model selection unchanged.
+        // `resolve_spawn_config` documents their independent precedence, and
+        // `pool_override_does_not_change_effort_or_addendum` pins the separation.
+        // For PR reviews this is only a size proxy, not a claim that small
+        // diffs are low risk: the rubric applies the same correctness bar at
+        // every level.
+        .maybe_effort_level(effective_effort)
+        .maybe_model_override(model_inputs.model_override)
+        .maybe_pool_model_override(model_inputs.pool_model_tier)
+        .maybe_product_default_model(params.product_default_model)
+        .maybe_task_driver(effective_task_driver)
+        .maybe_product_default_driver(effective_product_default_driver)
+        .maybe_pool_policy_driver(params.pool_policy.map(|policy| policy.driver))
+        .maybe_allocated_driver(params.allocated_driver)
+        .maybe_kind(model_inputs.kind)
+        .maybe_reasoning(model_inputs.reasoning)
+        .design_reasoning_effort_xhigh(params.row_design_reasoning_effort_xhigh)
+        .investigation_routing(investigation_routing)
+        .build();
+    resolve_spawn_config_in(registry, &spawn_input).map_err(|error| anyhow::anyhow!("effort/model resolution: {error}"))
+}
+
 /// The enforced-fixed Astra profile for every `pr_review_guide` execution:
 /// driver `codex`, model `gpt-6-astra`, `EffortLevel::Medium` (which
 /// `codex_effort_value_for_level` maps to provider `"high"`). Bypasses task/
@@ -992,74 +1089,66 @@ pub async fn compose_worker_spawn(
         .is_none()
         .then(|| pool_dispatch_policy_for_worker_id(worker_id))
         .flatten();
-    let experiment_arms = if let Some(flags) = feature_flags.as_deref() {
-        let is_no_evidence_ci_fix = execution.kind == ExecutionKind::RevisionImplementation
-            && work_item_created_via(work_item)
-                .is_some_and(|cv| cv.starts_with(boss_protocol::CREATED_VIA_CI_FIX_PREFIX))
-            && row_reasoning == Some(ReasoningMode::Investigation);
-        let launch_driver = if execution.kind == ExecutionKind::PrReviewGuide {
-            REVIEW_GUIDE_DRIVER.to_owned()
-        } else if let Some(member) = batch_member.as_ref() {
-            member.requested_driver.clone()
-        } else {
-            // `ci_fix_standard_tier` applies to all drivers, so its arm does
-            // not depend on the driver; resolve it first for no-evidence CI-fix
-            // revisions so driver tier-eligibility matches
-            // `resolve_spawn_config_in`.
-            let preliminary_reasoning = if is_no_evidence_ci_fix
-                && super::experiment_arms::resolve_launch_experiment_arms(
-                    flags,
-                    work_db,
-                    execution,
-                    boss_engine_effort::ENGINE_DEFAULT_DRIVER,
-                )
-                .is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT)
-            {
-                Some(ReasoningMode::Standard)
-            } else {
-                row_reasoning
-            };
-            let preliminary_model_inputs = model_selection_inputs(
-                &execution.kind,
-                pool_policy.map(|p| p.model_tier),
-                row_model_override.as_deref(),
-                work_item_kind,
-                preliminary_reasoning,
+    // Fail closed when persisted batch ownership and this execution disagree.
+    // Legacy admission rejects live batches transactionally, but retain this
+    // last safety check for older inconsistent rows or another producer that
+    // violates that contract. Genuine legacy reviews without a live batch
+    // still resolve their pool policy below.
+    if review_batch_fanout_enabled && execution.kind == ExecutionKind::PrReview && batch_member.is_none() {
+        let live_batch_exists = work_db
+            .review_batches_for_cycle_root(&execution.work_item_id)
+            .map_err(|error| anyhow::anyhow!("checking for a live review batch before spawn: {error}"))?
+            .into_iter()
+            .any(|batch| {
+                batch.phase == ReviewBatchPhase::PreMerge
+                    && !matches!(batch.status, ReviewBatchStatus::Completed | ReviewBatchStatus::Failed)
+            });
+        if live_batch_exists {
+            anyhow::bail!(
+                "review_batch_fanout is enabled and a live pre_merge batch already exists for work item {} \
+                 but execution {} (pr_review) has no review batch member row; refusing to spawn rather than \
+                 silently falling back to the legacy Claude pool",
+                execution.work_item_id,
+                execution.id
             );
-            let (eff_task_driver, eff_product_driver) = if pool_policy.is_some() {
-                (row_driver.as_deref(), product_default_driver.as_deref())
-            } else {
-                yield_pins_that_fail_capability_gate(
-                    &execution.id,
-                    &execution.kind,
-                    work_item_kind,
-                    row_driver.as_deref(),
-                    product_default_driver.as_deref(),
-                    boss_engine_effort::is_design_or_investigation_tier(
-                        preliminary_model_inputs.kind,
-                        preliminary_model_inputs.reasoning,
-                    ),
-                )
-            };
-            let driver_input = SpawnResolutionInput::builder()
-                .execution_kind(&execution.kind)
-                .maybe_created_via(work_item_created_via(work_item))
-                .maybe_effort_level(row_effort)
-                .maybe_model_override(preliminary_model_inputs.model_override)
-                .maybe_pool_model_override(preliminary_model_inputs.pool_model_tier)
-                .maybe_product_default_model(product_default_model.as_deref())
-                .maybe_task_driver(eff_task_driver)
-                .maybe_product_default_driver(eff_product_driver)
-                .maybe_pool_policy_driver(pool_policy.map(|policy| policy.driver))
-                .maybe_allocated_driver(allocated_driver.as_deref())
-                .maybe_kind(preliminary_model_inputs.kind)
-                .maybe_reasoning(preliminary_model_inputs.reasoning)
-                .build();
-            resolve_spawn_config_in(&registry, &driver_input)
-                .map(|cfg| cfg.driver)
-                .unwrap_or_else(|_| boss_engine_effort::ENGINE_DEFAULT_DRIVER.to_owned())
-        };
-        super::experiment_arms::resolve_launch_experiment_arms(flags, work_db, execution, &launch_driver)
+        }
+    }
+    let main_pool_params = MainPoolSpawnParams::builder()
+        .execution(execution)
+        .work_item(work_item)
+        .maybe_work_item_kind(work_item_kind)
+        .maybe_pool_policy(pool_policy)
+        .maybe_row_effort(row_effort)
+        .maybe_row_model_override(row_model_override.as_deref())
+        .maybe_row_driver(row_driver.as_deref())
+        .maybe_row_reasoning(row_reasoning)
+        .row_design_reasoning_effort_xhigh(row_design_reasoning_effort_xhigh)
+        .maybe_product_default_model(product_default_model.as_deref())
+        .maybe_product_default_driver(product_default_driver.as_deref())
+        .maybe_allocated_driver(allocated_driver.as_deref())
+        .build();
+    let mut applicability_driver: Option<String> = None;
+    let mut preliminary_main_pool_spawn: Option<(bool, SpawnConfig)> = None;
+    let experiment_arms = if let Some(flags) = feature_flags.as_deref() {
+        super::experiment_arms::resolve_launch_experiment_arms_with_driver(
+            flags,
+            work_db,
+            execution,
+            |ci_fix_treated| {
+                let driver = if execution.kind == ExecutionKind::PrReviewGuide {
+                    REVIEW_GUIDE_DRIVER.to_owned()
+                } else if let Some(member) = batch_member.as_ref() {
+                    member.requested_driver.clone()
+                } else {
+                    let config = resolve_main_pool_spawn_config(&registry, &main_pool_params, ci_fix_treated, false)?;
+                    let driver = config.driver.clone();
+                    preliminary_main_pool_spawn = Some((ci_fix_treated, config));
+                    driver
+                };
+                applicability_driver = Some(driver.clone());
+                Ok::<_, anyhow::Error>(driver)
+            },
+        )?
     } else {
         experiment_arms
     };
@@ -1634,69 +1723,6 @@ pub async fn compose_worker_spawn(
         ),
         None => prompt_text,
     };
-    // Fail closed when persisted batch ownership and this execution disagree.
-    // Legacy admission rejects live batches transactionally, but retain this
-    // last safety check for older inconsistent rows or another producer that
-    // violates that contract. Genuine legacy reviews without a live batch
-    // still resolve their pool policy below.
-    if review_batch_fanout_enabled && execution.kind == ExecutionKind::PrReview && batch_member.is_none() {
-        let live_batch_exists = work_db
-            .review_batches_for_cycle_root(&execution.work_item_id)
-            .map_err(|error| anyhow::anyhow!("checking for a live review batch before spawn: {error}"))?
-            .into_iter()
-            .any(|batch| {
-                batch.phase == ReviewBatchPhase::PreMerge
-                    && !matches!(batch.status, ReviewBatchStatus::Completed | ReviewBatchStatus::Failed)
-            });
-        if live_batch_exists {
-            anyhow::bail!(
-                "review_batch_fanout is enabled and a live pre_merge batch already exists for work item {} \
-                 but execution {} (pr_review) has no review batch member row; refusing to spawn rather than \
-                 silently falling back to the legacy Claude pool",
-                execution.work_item_id,
-                execution.id
-            );
-        }
-    }
-    // The `ci_fix_standard_tier` treatment: a no-evidence CI-fix revision is
-    // minted with `ReasoningMode::Investigation` (whereas a CI-fix revision
-    // with attached failure evidence is minted with `ReasoningMode::Standard`).
-    // Applying the step-down here, from the arm this same launch records, keeps
-    // the launch record and the executed tier in lockstep across flag flips and
-    // kill-switch stops on retry — the same invariant `supervisor_standard_tier`
-    // upholds.
-    let (effective_reasoning, effective_effort) = if ci_fix_standard_tier
-        && execution.kind == ExecutionKind::RevisionImplementation
-        && work_item_created_via(work_item).is_some_and(|cv| cv.starts_with(boss_protocol::CREATED_VIA_CI_FIX_PREFIX))
-        && row_reasoning == Some(ReasoningMode::Investigation)
-    {
-        (Some(ReasoningMode::Standard), Some(EffortLevel::Medium))
-    } else {
-        (row_reasoning, row_effort)
-    };
-    let model_inputs = model_selection_inputs(
-        &execution.kind,
-        pool_policy.map(|p| p.model_tier),
-        row_model_override.as_deref(),
-        work_item_kind,
-        effective_reasoning,
-    );
-    // Main-pool only: a live pin that the capability gate will refuse for
-    // this execution kind yields to allocation / the engine default rather
-    // than hard-failing `compose_worker_spawn`. Pool workers already ignore
-    // row pins via `pool_policy_driver`, so they skip this yield.
-    let (effective_task_driver, effective_product_default_driver) = if pool_policy.is_some() {
-        (row_driver.as_deref(), product_default_driver.as_deref())
-    } else {
-        yield_pins_that_fail_capability_gate(
-            &execution.id,
-            &execution.kind,
-            work_item_kind,
-            row_driver.as_deref(),
-            product_default_driver.as_deref(),
-            boss_engine_effort::is_design_or_investigation_tier(model_inputs.kind, model_inputs.reasoning),
-        )
-    };
     let mut spawn_config = if execution.kind == ExecutionKind::PrReviewGuide {
         let config = resolve_review_guide_spawn_config(&registry, review_guide_profile(&experiment_arms))?;
         if let Ok(Some(attempt)) = work_db.pr_review_guide_attempt_for_execution(&execution.id)
@@ -1724,38 +1750,26 @@ pub async fn compose_worker_spawn(
                 supervisor_standard_tier,
                 slim_post_merge,
             )?,
-            None => {
-                let spawn_input = SpawnResolutionInput::builder()
-                    .execution_kind(&execution.kind)
-                    .maybe_created_via(work_item_created_via(work_item))
-                    // Effort always comes from the owning row, for pool and main-pool workers alike.
-                    // For review/automation pools this is deliberate: capability comes from the pool's
-                    // strong model tier below, while effort stays proportional to the likely material to
-                    // inspect instead of raising every small review's spend. The automated-reviewer
-                    // design §5 defines that override; §10 keeps production effort/model selection unchanged.
-                    // `resolve_spawn_config` documents their independent precedence, and
-                    // `pool_override_does_not_change_effort_or_addendum` pins the separation.
-                    // For PR reviews this is only a size proxy, not a claim that small
-                    // diffs are low risk: the rubric applies the same correctness bar at
-                    // every level.
-                    .maybe_effort_level(effective_effort)
-                    .maybe_model_override(model_inputs.model_override)
-                    .maybe_pool_model_override(model_inputs.pool_model_tier)
-                    .maybe_product_default_model(product_default_model.as_deref())
-                    .maybe_task_driver(effective_task_driver)
-                    .maybe_product_default_driver(effective_product_default_driver)
-                    .maybe_pool_policy_driver(pool_policy.map(|policy| policy.driver))
-                    .maybe_allocated_driver(allocated_driver.as_deref())
-                    .maybe_kind(model_inputs.kind)
-                    .maybe_reasoning(model_inputs.reasoning)
-                    .design_reasoning_effort_xhigh(row_design_reasoning_effort_xhigh)
-                    .investigation_routing(investigation_routing)
-                    .build();
-                resolve_spawn_config_in(&registry, &spawn_input)
-                    .map_err(|error| anyhow::anyhow!("effort/model resolution: {error}"))?
-            }
+            None => match preliminary_main_pool_spawn {
+                Some((prelim_ci_fix, config)) if prelim_ci_fix == ci_fix_standard_tier && !investigation_routing => {
+                    config
+                }
+                _ => resolve_main_pool_spawn_config(
+                    &registry,
+                    &main_pool_params,
+                    ci_fix_standard_tier,
+                    investigation_routing,
+                )?,
+            },
         }
     };
+    if let Some(applicability_driver) = applicability_driver.as_deref() {
+        debug_assert_eq!(
+            applicability_driver,
+            spawn_config.driver.as_str(),
+            "driver used for experiment applicability must match the launched spawn_config.driver"
+        );
+    }
 
     // Carried to the dispatch site that stamps the launch record and the
     // `pane_spawned` event, so what is recorded is what was just composed.
