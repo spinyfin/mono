@@ -226,7 +226,10 @@ fn golden_spawn_line_opus_with_lean_environment() {
             permission_mode_override: None,
             run_id: None,
         },
-        &LaunchOptions { lean_environment: true },
+        &LaunchOptions {
+            lean_environment: true,
+            ..LaunchOptions::default()
+        },
     );
     assert_eq!(
         plan.env,
@@ -254,7 +257,10 @@ fn golden_spawn_line_opus_with_lean_environment_and_autocompact() {
             permission_mode_override: None,
             run_id: None,
         },
-        &LaunchOptions { lean_environment: true },
+        &LaunchOptions {
+            lean_environment: true,
+            ..LaunchOptions::default()
+        },
     );
     assert_eq!(
         plan.command,
@@ -269,7 +275,10 @@ fn golden_lean_environment_still_passes_hook_settings_file() {
     let rendered = render_settings_json_with_options(
         &input,
         &ClaudeDriver as &dyn AgentDriver,
-        &LaunchOptions { lean_environment: true },
+        &LaunchOptions {
+            lean_environment: true,
+            ..LaunchOptions::default()
+        },
     );
     let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
     let hooks = parsed["hooks"].as_object().expect("rendered settings must carry hooks");
@@ -295,7 +304,10 @@ fn golden_lean_environment_still_passes_hook_settings_file() {
             permission_mode_override: None,
             run_id: None,
         },
-        &LaunchOptions { lean_environment: true },
+        &LaunchOptions {
+            lean_environment: true,
+            ..LaunchOptions::default()
+        },
     );
     assert!(
         plan.command

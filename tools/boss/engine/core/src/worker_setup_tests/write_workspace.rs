@@ -141,7 +141,10 @@ fn write_workspace_files_with_lean_environment_writes_permission_acknowledgement
     let treated = write_workspace_files_with_options(
         &input,
         &ClaudeDriver,
-        &crate::driver::LaunchOptions { lean_environment: true },
+        &crate::driver::LaunchOptions {
+            lean_environment: true,
+            ..crate::driver::LaunchOptions::default()
+        },
     )
     .unwrap();
     let treated_settings: serde_json::Value =

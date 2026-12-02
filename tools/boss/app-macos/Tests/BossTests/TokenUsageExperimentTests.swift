@@ -760,10 +760,10 @@ final class TokenUsageExperimentTests: XCTestCase {
         )
         XCTAssertEqual(
             options.map(\.target),
-            [.experiment("batched_search"), .experiment("claude_lean_environment"), .experiment("worker_autocompact"), .experiment("retired_exp"), .sol]
+            [.experiment("batched_search"), .experiment("claude_lean_environment"), .experiment("retired_exp"), .experiment("worker_autocompact"), .sol]
         )
-        XCTAssertEqual(options[2].label, "worker_autocompact (historical)")
-        XCTAssertEqual(options[3].label, "retired_exp (historical)")
+        XCTAssertEqual(options[2].label, "retired_exp (historical)")
+        XCTAssertEqual(options[3].label, "worker_autocompact (historical)")
         XCTAssertEqual(options[4].label, "Sol vs Astra (Codex)")
     }
 

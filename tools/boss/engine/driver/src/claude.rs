@@ -2690,7 +2690,13 @@ mod tests {
         assert!(!control.command.contains("--strict-mcp-config"));
         assert!(!control.command.contains("--setting-sources"));
 
-        let treated = ClaudeDriver.spawn_invocation_with_options(req, &LaunchOptions { lean_environment: true });
+        let treated = ClaudeDriver.spawn_invocation_with_options(
+            req,
+            &LaunchOptions {
+                lean_environment: true,
+                ..LaunchOptions::default()
+            },
+        );
         assert!(
             treated.command.contains(
                 "--disallowedTools=AskUserQuestion,Artifact,Workflow,ScheduleWakeup,SendFeedback,ReportFindings"

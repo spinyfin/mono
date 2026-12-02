@@ -933,7 +933,10 @@ fn claude_lean_spawn_satisfies_flag_contract() {
         permission_mode_override: None,
         run_id: None,
     };
-    let options = LaunchOptions { lean_environment: true };
+    let options = LaunchOptions {
+        lean_environment: true,
+        ..LaunchOptions::default()
+    };
     let args = claude_spawn_args(req, &options);
     let plan = ClaudeDriver.spawn_invocation_with_options(req, &options);
 
@@ -1089,7 +1092,10 @@ fn installed_claude_accepts_lean_launch_flags_when_present() {
                 permission_mode_override: None,
                 run_id: None,
             },
-            LaunchOptions { lean_environment: true },
+            LaunchOptions {
+                lean_environment: true,
+                ..LaunchOptions::default()
+            },
         ),
         (
             "lean_and_autocompact_sonnet_bypass",
@@ -1101,7 +1107,10 @@ fn installed_claude_accepts_lean_launch_flags_when_present() {
                 permission_mode_override: None,
                 run_id: None,
             },
-            LaunchOptions { lean_environment: true },
+            LaunchOptions {
+                lean_environment: true,
+                ..LaunchOptions::default()
+            },
         ),
     ];
 
@@ -1293,7 +1302,13 @@ fn installed_claude_lean_flags_exclude_user_env_and_keep_hooks_when_present() {
 
     write_settings(&treated_hook_marker);
     write_mcp(&treated_mcp_marker);
-    let treated_args = claude_spawn_args(spawn_req, &LaunchOptions { lean_environment: true });
+    let treated_args = claude_spawn_args(
+        spawn_req,
+        &LaunchOptions {
+            lean_environment: true,
+            ..LaunchOptions::default()
+        },
+    );
     let out = spawn_print_claude(&claude_bin, &ws, &fake_home, tmp.path(), addr, &treated_args);
 
     assert!(
@@ -1549,7 +1564,10 @@ sys.stdout.buffer.write(buf)
                 permission_mode_override: None,
                 run_id: None,
             },
-            &LaunchOptions { lean_environment: true },
+            &LaunchOptions {
+                lean_environment: true,
+                ..LaunchOptions::default()
+            },
         );
         let mut cmd = Command::new("python3");
         cmd.arg(&pty_script)
