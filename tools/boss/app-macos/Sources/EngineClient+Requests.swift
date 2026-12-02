@@ -347,7 +347,8 @@ extension EngineClient {
     /// `feature-flags.toml`, updates the in-memory store, and replies
     /// with `feature_flag_set` once consumer-side `is_enabled` calls
     /// see the new value.
-    func sendSetFeatureFlag(name: String, enabled: Bool) {
+    @discardableResult
+    func sendSetFeatureFlag(name: String, enabled: Bool) -> String? {
         sendLine([
             "type": "set_feature_flag",
             "name": name,
@@ -1428,8 +1429,8 @@ extension EngineClient {
         ], queueIfDisconnected: false, reportIfDisconnected: false)
     }
 
-    /// Ask the engine to resolve `id` (a short-form work-item id such as `T42`
-    /// or `P7`, or a canonical id) using the engine's selected-product rules
+    /// Ask the engine to resolve `id` (a short-form id (`T` or `P` followed by
+    /// a positive integer) or a canonical id) using the engine's selected-product rules
     /// and reveal that work item in the app.
     @discardableResult
     func sendRevealWorkItem(id: String) -> String? {

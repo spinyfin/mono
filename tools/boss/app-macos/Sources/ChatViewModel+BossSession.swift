@@ -106,6 +106,11 @@ extension ChatViewModel {
     /// engine's `reset_handoff.rs`).
     static let coordinatorHandoffDeliveryFailedPrefix = "coordinator did not receive the handoff request"
 
+    /// The engine's rejection when the coordinator session moved on between the
+    /// request and its confirmation (see `reset_handoff.rs` and
+    /// `coordinator_tmux.rs` in the engine).
+    static let coordinatorChangedBeforeConfirmationMessage = "coordinator changed before confirmation"
+
     /// Returns true only when the reset UI owns the delivery failure.
     func handleCoordinatorResetError(_ message: String) -> Bool {
         guard message.hasPrefix("recreate_coordinator:"), pendingCoordinatorReset != nil else { return false }
@@ -117,7 +122,7 @@ extension ChatViewModel {
         }
         clearCoordinatorReset()
         if coordinatorChat.isSwitchingToTerminal {
-            if message.contains("coordinator changed before confirmation") {
+            if message.contains(Self.coordinatorChangedBeforeConfirmationMessage) {
                 // Disabling `coordinator_native_chat` already triggered
                 // engine-side terminal recovery when the DB token moved on.
                 return true

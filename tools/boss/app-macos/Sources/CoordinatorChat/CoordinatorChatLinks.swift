@@ -77,6 +77,12 @@ enum CoordinatorChatLinks {
         var atLineStart = true
         var openFenceChar: Character?
         var openFenceLength = 0
+        // Indented (CommonMark) code block tracking: such a block starts after
+        // a blank line (or the document start) outside a list, and continues
+        // through blank and further indented lines.
+        var previousLineBlank = true
+        var inIndentedCode = false
+        var inList = false
 
         func emit(_ slice: Substring) {
             if rewrite {
@@ -112,10 +118,32 @@ enum CoordinatorChatLinks {
                     emit(markdown[idx..<nextLineStart])
                     openFenceChar = fence.char
                     openFenceLength = fence.length
+                    previousLineBlank = false
+                    inIndentedCode = false
                     idx = nextLineStart
                     atLineStart = true
                     continue
                 }
+
+                if trimmedCR.allSatisfy({ $0 == " " || $0 == "\t" }) {
+                    emit(markdown[idx..<nextLineStart])
+                    previousLineBlank = true
+                    idx = nextLineStart
+                    atLineStart = true
+                    continue
+                }
+                let indented = hasCodeIndent(trimmedCR)
+                if indented, inIndentedCode || (previousLineBlank && !inList) {
+                    emit(markdown[idx..<nextLineStart])
+                    inIndentedCode = true
+                    previousLineBlank = false
+                    idx = nextLineStart
+                    atLineStart = true
+                    continue
+                }
+                inIndentedCode = false
+                previousLineBlank = false
+                if !indented { inList = startsListItem(trimmedCR) }
 
                 if isLinkReferenceDefinition(trimmedCR) {
                     emit(markdown[idx..<nextLineStart])
@@ -412,6 +440,28 @@ enum CoordinatorChatLinks {
             }
         }
         return line[idx...]
+    }
+
+    /// True when the line is indented far enough (a tab or four spaces) to be
+    /// part of an indented code block.
+    private static func hasCodeIndent(_ line: Substring) -> Bool {
+        line.hasPrefix("\t") || line.hasPrefix("    ")
+    }
+
+    /// True when the line opens a bullet or ordered list item.
+    private static func startsListItem(_ line: Substring) -> Bool {
+        let content = line.drop(while: { $0 == " " })
+        guard let first = content.first else { return false }
+        if first == "-" || first == "*" || first == "+" {
+            let rest = content.dropFirst()
+            return rest.first == " " || rest.first == "\t"
+        }
+        let digits = content.prefix(while: { $0.isASCII && $0.isNumber })
+        guard (1...9).contains(digits.count) else { return false }
+        let rest = content.dropFirst(digits.count)
+        guard let delimiter = rest.first, delimiter == "." || delimiter == ")" else { return false }
+        let after = rest.dropFirst().first
+        return after == " " || after == "\t"
     }
 
     private static func openingFence(_ line: Substring) -> (char: Character, length: Int)? {

@@ -379,7 +379,7 @@ struct CoordinatorChatTopicEvent: Equatable, Sendable {
     let update: CoordinatorChatTopicUpdate
 }
 
-// MARK: - Streaming Block Splitting (Spike S14)
+// MARK: - Streaming Block Splitting
 
 /// One completed top-level markdown block split out of an in-progress reply
 /// so SwiftUI does not re-parse earlier blocks as new deltas arrive.
@@ -510,7 +510,8 @@ final class CoordinatorChatModel: ObservableObject {
     /// Default engine answer when no chat service and no recorded startup error
     /// exist (`NOT_RUNNING` in `engine/app/src/app/coordinator_chat.rs`).
     static let defaultNotRunningReason = "the chat backend is not running"
-    /// Middle of the 100–150 ms range from the coordinator ACP spike (S14).
+    /// Publish cadence for the streaming tail: slow enough that markdown
+    /// re-rendering stays cheap, fast enough that streaming still feels live.
     static let defaultPublishInterval: Duration = .milliseconds(125)
 
     @Published private(set) var generation: String?
@@ -531,7 +532,8 @@ final class CoordinatorChatModel: ObservableObject {
 
     /// Coordinator message item ids belonging to an agent-initiated turn whose
     /// `TurnBoundary` has reported `origin == .peer`. Computed as items arrive
-    /// so a peer turn's label appears once its origin lands at turn end (S10/S14).
+    /// so a peer turn's label appears once its origin lands at turn end (the origin
+    /// is only known then).
     @Published private(set) var peerTurnMessageIDs: Set<String> = []
 
     /// Wired to `EngineClient` / `ChatViewModel`.
@@ -539,7 +541,9 @@ final class CoordinatorChatModel: ObservableObject {
     var unsubscribe: ([String]) -> Void = { _ in }
     var fetch: (UInt64) -> String? = { _ in nil }
     var revealWorkItem: (String) -> String? = { _ in nil }
-    var switchToTerminalCoordinator: () -> Void = {}
+    /// Returns the request id of the feature-flag change that starts the
+    /// switch (when one was sent) so its error can be routed back here.
+    var switchToTerminalCoordinator: () -> String? = { nil }
 
     /// True when `workBossPanel` should mount `CoordinatorChatPanel` instead of
     /// the terminal pane — either because the chat backend is live or because
@@ -565,6 +569,12 @@ final class CoordinatorChatModel: ObservableObject {
     private var needsFollowUpFetch = false
     private var supersededFetchRequestIds: Set<String> = []
     private var pendingRevealRequestIds: Set<String> = []
+    private var pendingSwitchRequestId: String?
+    /// Backend of the latest `AttachCoordinatorPane`, if any.
+    private var attachedBackend: CoordinatorBackend?
+    /// Set when a state push is applied while a fetch is in flight, so the
+    /// older fetch snapshot does not overwrite the newer pushed state.
+    private var statePushedSinceFetchRequest = false
 
     /// Authoritative unthrottled streaming buffer used for exact UTF-8 byte
     /// offset checks even while `streamingDisplay` waits for the next publish tick.
@@ -607,6 +617,8 @@ final class CoordinatorChatModel: ObservableObject {
     /// Called when the engine sends `AttachCoordinatorPane`.
     func coordinatorAttached(backend: CoordinatorBackend) {
         isSwitchingToTerminal = false
+        pendingSwitchRequestId = nil
+        attachedBackend = backend
         switch backend {
         case .chat:
             let wasActive = isBackendActive
@@ -638,6 +650,8 @@ final class CoordinatorChatModel: ObservableObject {
         isAppRegistered = false
         isSubscribed = false
         isSwitchingToTerminal = false
+        pendingSwitchRequestId = nil
+        attachedBackend = nil
         isLoadingBacklog = false
         supersedePendingFetch()
         needsFollowUpFetch = false
@@ -659,13 +673,14 @@ final class CoordinatorChatModel: ObservableObject {
     func requestSwitchToTerminalCoordinator() {
         guard !isSwitchingToTerminal else { return }
         isSwitchingToTerminal = true
-        switchToTerminalCoordinator()
+        pendingSwitchRequestId = switchToTerminalCoordinator()
     }
 
     /// Clears the in-flight switch spinner if the engine rejects the fallback
     /// recreation so the user can retry.
     func noteSwitchToTerminalFailed(_ message: String) {
         isSwitchingToTerminal = false
+        pendingSwitchRequestId = nil
         if !message.isEmpty {
             failureReason = message
         }
@@ -694,6 +709,10 @@ final class CoordinatorChatModel: ObservableObject {
     /// Claims errors belonging to this model's own reveal or chat fetch requests.
     @discardableResult
     func handleRequestError(_ message: String, requestId: String?) -> Bool {
+        if let requestId, pendingSwitchRequestId == requestId {
+            noteSwitchToTerminalFailed(message)
+            return true
+        }
         if let requestId, pendingRevealRequestIds.remove(requestId) != nil {
             revealErrorMessage = Self.cleanRevealError(message)
             return true
@@ -735,7 +754,10 @@ final class CoordinatorChatModel: ObservableObject {
             if generation == nil, !event.generation.isEmpty {
                 generation = event.generation
             }
-            if isBackendActive || !event.generation.isEmpty {
+            // Unlike a delta (only ever sent by a live chat backend), an item can
+            // be replayed without a generation, so it only proves the chat
+            // backend is live when it carries one.
+            if !event.generation.isEmpty {
                 isBackendActive = true
             }
             applyItem(item)
@@ -775,7 +797,9 @@ final class CoordinatorChatModel: ObservableObject {
             // A plain default "not running" reply when on the terminal backend
             // is expected; surface a failure only when the chat backend is active
             // or the engine recorded a specific startup/runtime error reason.
-            if isBackendActive || reason != Self.defaultNotRunningReason {
+            // The terminal backend being attached means chat is not intended, so a
+            // stale reason must not replace the terminal coordinator.
+            if attachedBackend != .terminal, isBackendActive || reason != Self.defaultNotRunningReason {
                 failureReason = reason
             }
         case .sent, .cancelled, .permissionAnswered:
@@ -844,6 +868,7 @@ final class CoordinatorChatModel: ObservableObject {
             return
         }
         pendingFetchAfterSeq = afterSeq
+        statePushedSinceFetchRequest = false
         if afterSeq == 0 && items.isEmpty {
             isLoadingBacklog = true
         }
@@ -871,8 +896,11 @@ final class CoordinatorChatModel: ObservableObject {
             generation = eventGeneration
         }
         connectionState = state
+        if pendingFetchRequestId != nil { statePushedSinceFetchRequest = true }
         if let reason = state.phase.failedReason {
             failureReason = reason
+            isSwitchingToTerminal = false
+            pendingSwitchRequestId = nil
             clearStreaming()
         } else {
             failureReason = nil
@@ -993,15 +1021,25 @@ final class CoordinatorChatModel: ObservableObject {
 
         generation = snapshot.generation
         isBackendActive = true
-        connectionState = snapshot.state
-        if let reason = snapshot.state.phase.failedReason {
-            failureReason = reason
-        } else {
-            failureReason = nil
+        // A state pushed while this fetch was in flight is newer than the
+        // snapshot's; keep it.
+        let keepPushedState = statePushedSinceFetchRequest && !generationChanged
+        statePushedSinceFetchRequest = false
+        if !keepPushedState {
+            connectionState = snapshot.state
+            failureReason = snapshot.state.phase.failedReason
+        }
+
+        var snapshotWatermark = snapshot.lastSeq
+        for item in snapshot.items {
+            snapshotWatermark = max(snapshotWatermark, item.updatedSeq)
         }
 
         if requestedAfterSeq == 0 || generationChanged {
-            items = Self.sortedDeduplicated(snapshot.items)
+            // Keep items pushed after the snapshot was taken; everything the
+            // snapshot covers is replaced by it.
+            let pushedLater = generationChanged ? [] : items.filter { $0.updatedSeq > snapshotWatermark }
+            items = Self.sortedDeduplicated(snapshot.items + pushedLater)
         } else if !snapshot.items.isEmpty {
             var byId: [String: CoordinatorChatItem] = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
             for incoming in snapshot.items {
@@ -1014,20 +1052,25 @@ final class CoordinatorChatModel: ObservableObject {
         }
         peerTurnMessageIDs = Self.computePeerTurnMessageIDs(items)
 
-        var snapshotWatermark = snapshot.lastSeq
-        for item in snapshot.items {
-            snapshotWatermark = max(snapshotWatermark, item.updatedSeq)
-        }
         lastFetchedSeq = generationChanged ? snapshotWatermark : max(lastFetchedSeq, snapshotWatermark)
         lastSeq = max(generationChanged ? 0 : lastSeq, lastFetchedSeq)
         hasCompletedInitialFetch = true
 
-        if let inProgress = snapshot.inProgress {
+        let pushedStreamingIsNewer = !generationChanged && (rawStreaming.map { raw in
+            guard let inProgress = snapshot.inProgress else { return raw.updatedSeq > snapshotWatermark }
+            return raw.itemId == inProgress.itemId
+                ? raw.updatedSeq >= inProgress.updatedSeq
+                : raw.updatedSeq > inProgress.updatedSeq
+        } ?? false)
+        if pushedStreamingIsNewer {
+            // The pushed deltas already cover the snapshot's in-progress text.
+        } else if let inProgress = snapshot.inProgress, !items.contains(where: { $0.id == inProgress.itemId }) {
             rawStreaming = inProgress
             streamingFlushTask?.cancel()
             streamingFlushTask = nil
             flushStreamingDisplayNow()
         } else {
+            // No in-progress message, or it was already finalized by a push.
             clearStreaming()
         }
         bumpScrollVersion()

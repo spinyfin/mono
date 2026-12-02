@@ -2,101 +2,16 @@ import Foundation
 import XCTest
 @testable import Boss
 
-/// Deterministic `RefetchClock` for `CoordinatorChatModel`'s streaming publish
-/// timer. Mirrors `ManualRefetchClock` without depending on `ChatViewModel`.
-private final class CoordinatorChatTestClock: @unchecked Sendable {
-    private struct Sleeper {
-        let id: Int
-        let deadline: ContinuousClock.Instant
-        let continuation: CheckedContinuation<Void, any Error>
-    }
-
-    private let lock = NSLock()
-    private var instant = ContinuousClock.now
-    private var sleepers: [Sleeper] = []
-    private var nextId = 0
-
-    var refetchClock: RefetchClock {
-        RefetchClock(
-            now: { self.now },
-            sleep: { try await self.sleep(for: $0) }
-        )
-    }
-
-    var now: ContinuousClock.Instant {
-        lock.withLock { instant }
-    }
-
-    var sleepersCount: Int {
-        lock.withLock { sleepers.count }
-    }
-
-    @MainActor
-    func advance(
-        by duration: Duration,
-        driving model: CoordinatorChatModel,
-        file: StaticString = #filePath,
-        line: UInt = #line
-    ) async {
-        let target = now + duration
-        await waitUntilAtRest(model: model, file: file, line: line)
-        while let sleeper = takeDueSleeper(by: target) {
-            sleeper.continuation.resume()
-            await waitUntilAtRest(model: model, file: file, line: line)
-        }
-        lock.withLock { instant = target }
-    }
-
-    @MainActor
-    private func waitUntilAtRest(model: CoordinatorChatModel, file: StaticString, line: UInt) async {
-        let deadline = ContinuousClock.now + .seconds(5)
-        while sleepersCount != (model.hasPendingStreamingFlushForTesting ? 1 : 0) {
-            if ContinuousClock.now >= deadline {
-                XCTFail("streaming flush timer did not come to rest", file: file, line: line)
-                return
-            }
-            await Task.yield()
-        }
-    }
-
-    private func takeDueSleeper(by target: ContinuousClock.Instant) -> Sleeper? {
-        lock.withLock {
-            guard let next = sleepers.min(by: { ($0.deadline, $0.id) < ($1.deadline, $1.id) }),
-                  next.deadline <= target
-            else { return nil }
-            sleepers.removeAll { $0.id == next.id }
-            instant = max(instant, next.deadline)
-            return next
-        }
-    }
-
-    @MainActor
-    private func sleep(for duration: Duration) async throws {
-        guard duration > .zero else { return try Task.checkCancellation() }
-        let id = lock.withLock { () -> Int in
-            nextId += 1
-            return nextId
-        }
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-                let asleep = lock.withLock { () -> Bool in
-                    guard !Task.isCancelled else { return false }
-                    sleepers.append(Sleeper(id: id, deadline: instant + duration, continuation: continuation))
-                    return true
-                }
-                if !asleep { continuation.resume(throwing: CancellationError()) }
-            }
-        } onCancel: {
-            let cancelled = lock.withLock { () -> Sleeper? in
-                guard let idx = sleepers.firstIndex(where: { $0.id == id }) else { return nil }
-                return sleepers.remove(at: idx)
-            }
-            cancelled?.continuation.resume(throwing: CancellationError())
-        }
-    }
-}
-
 final class CoordinatorChatModelTests: XCTestCase {
+    /// A model whose streaming publish timer runs on a manual clock.
+    @MainActor
+    private func makeClockedModel(publishInterval: Duration) -> (ManualRefetchClock, CoordinatorChatModel) {
+        let clock = ManualRefetchClock()
+        let model = CoordinatorChatModel(clock: clock.refetchClock, publishInterval: publishInterval)
+        clock.timersHeld = { [weak model] in model?.hasPendingStreamingFlushForTesting == true ? 1 : 0 }
+        return (clock, model)
+    }
+
     private func makeMessageItem(
         id: String,
         seq: UInt64,
@@ -237,8 +152,7 @@ final class CoordinatorChatModelTests: XCTestCase {
 
     @MainActor
     func testDeltaApplicationUTF8OffsetsDuplicateOverlapAndGapResync() {
-        let clock = CoordinatorChatTestClock()
-        let model = CoordinatorChatModel(clock: clock.refetchClock, publishInterval: .zero)
+        let (_, model) = makeClockedModel(publishInterval: .zero)
         var fetchCalls: [UInt64] = []
         var reqCounter = 0
         model.fetch = { afterSeq in
@@ -343,8 +257,7 @@ final class CoordinatorChatModelTests: XCTestCase {
 
     @MainActor
     func testMisalignedMultiByteOverlapTriggersResync() {
-        let clock = CoordinatorChatTestClock()
-        let model = CoordinatorChatModel(clock: clock.refetchClock, publishInterval: .zero)
+        let (_, model) = makeClockedModel(publishInterval: .zero)
         var fetchCalls: [UInt64] = []
         model.fetch = { afterSeq in
             fetchCalls.append(afterSeq)
@@ -379,8 +292,7 @@ final class CoordinatorChatModelTests: XCTestCase {
 
     @MainActor
     func testStreamingPublishIsRateBoundedAndSplitsSettledBlocksFromTail() async {
-        let clock = CoordinatorChatTestClock()
-        let model = CoordinatorChatModel(clock: clock.refetchClock, publishInterval: .milliseconds(125))
+        let (clock, model) = makeClockedModel(publishInterval: .milliseconds(125))
 
         // First delta publishes immediately.
         model.apply(CoordinatorChatTopicEvent(
@@ -404,10 +316,10 @@ final class CoordinatorChatModelTests: XCTestCase {
         ))
         XCTAssertEqual(model.streamingDisplay?.activeTail, "First paragraph.", "display must stay throttled inside 125 ms")
 
-        await clock.advance(by: .milliseconds(100), driving: model)
+        await clock.advance(by: .milliseconds(100))
         XCTAssertEqual(model.streamingDisplay?.activeTail, "First paragraph.")
 
-        await clock.advance(by: .milliseconds(25), driving: model)
+        await clock.advance(by: .milliseconds(25))
         XCTAssertEqual(
             model.streamingDisplay?.settledBlocks,
             [CoordinatorChatStreamingBlock(index: 0, markdown: "First paragraph.")]
@@ -572,7 +484,10 @@ final class CoordinatorChatModelTests: XCTestCase {
         let model = CoordinatorChatModel()
         var switchCount = 0
         var revealedIDs: [String] = []
-        model.switchToTerminalCoordinator = { switchCount += 1 }
+        model.switchToTerminalCoordinator = {
+            switchCount += 1
+            return "flag-\(switchCount)"
+        }
         model.revealWorkItem = { id in
             revealedIDs.append(id)
             return "rev-\(revealedIDs.count)"
@@ -648,5 +563,173 @@ final class CoordinatorChatModelTests: XCTestCase {
         XCTAssertEqual(sent[1]["type"] as? String, "recreate_coordinator")
         XCTAssertEqual(sent[1]["expected_spawn_token"] as? String, "tok-chat-live")
         XCTAssertEqual(sent[1]["force_without_handoff"] as? Bool, true)
+    }
+
+    // MARK: - Fetch snapshots versus newer pushes
+
+    @MainActor
+    private func makeFetchingModel() -> (CoordinatorChatModel, requests: () -> [UInt64]) {
+        let model = CoordinatorChatModel()
+        var calls: [UInt64] = []
+        model.fetch = { afterSeq in
+            calls.append(afterSeq)
+            return "fetch-\(calls.count)"
+        }
+        model.appSessionRegistered()
+        return (model, { calls })
+    }
+
+    @MainActor
+    func testFullFetchKeepsItemsAndFinalizedReplyPushedAfterSnapshot() {
+        let (model, _) = makeFetchingModel()
+        // The snapshot was taken while "reply" was still streaming...
+        let snapshotInProgress = CoordinatorChatInProgressMessage(
+            itemId: "reply", startedSeq: 6, updatedSeq: 6, role: .coordinator, text: "Hel"
+        )
+        // ...but the final item is pushed before the response arrives.
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-1",
+            update: .item(makeMessageItem(id: "reply", seq: 6, updatedSeq: 9, role: .coordinator, text: "Hello"))
+        ))
+        model.apply(
+            .fetch(CoordinatorChatFetchOutcome(
+                generation: "gen-1",
+                items: [makeMessageItem(id: "q", seq: 5, role: .operator, text: "Hi")],
+                lastSeq: 6,
+                state: makeState(phase: .idle, lastSeq: 6),
+                inProgress: snapshotInProgress
+            )),
+            requestId: "fetch-1"
+        )
+        XCTAssertEqual(model.items.map(\.id), ["q", "reply"])
+        XCTAssertNil(model.streamingDisplay, "a finalized reply must not reappear as a streaming tail")
+    }
+
+    @MainActor
+    func testFetchDoesNotOverwriteNewerStreamingDeltaOrState() {
+        let (model, _) = makeFetchingModel()
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-1",
+            update: .delta(CoordinatorChatMessageDelta(itemId: "reply", seq: 8, offset: 0, text: "Hello there"))
+        ))
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-1",
+            update: .state(makeState(phase: .failed(reason: "adapter exited"), lastSeq: 9))
+        ))
+        model.apply(
+            .fetch(CoordinatorChatFetchOutcome(
+                generation: "gen-1",
+                items: [],
+                lastSeq: 6,
+                state: makeState(phase: .idle, lastSeq: 6),
+                inProgress: CoordinatorChatInProgressMessage(
+                    itemId: "reply", startedSeq: 6, updatedSeq: 7, role: .coordinator, text: "Hel"
+                )
+            )),
+            requestId: "fetch-1"
+        )
+        XCTAssertEqual(model.connectionState.lastSeq, 9, "older snapshot state must not replace a newer pushed state")
+        XCTAssertEqual(model.failureReason, "adapter exited")
+    }
+
+    @MainActor
+    func testFetchWithoutInProgressKeepsNewerStreamingTail() {
+        let (model, _) = makeFetchingModel()
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-1",
+            update: .delta(CoordinatorChatMessageDelta(itemId: "reply", seq: 8, offset: 0, text: "Newer"))
+        ))
+        model.apply(
+            .fetch(CoordinatorChatFetchOutcome(
+                generation: "gen-1",
+                items: [],
+                lastSeq: 6,
+                state: makeState(phase: .idle, lastSeq: 6),
+                inProgress: nil
+            )),
+            requestId: "fetch-1"
+        )
+        XCTAssertEqual(model.streamingDisplay?.itemId, "reply")
+    }
+
+    @MainActor
+    func testIncrementalFetchDoesNotResurrectFinalizedStreamingReply() {
+        let (model, _) = makeFetchingModel()
+        model.apply(
+            .fetch(CoordinatorChatFetchOutcome(
+                generation: "gen-1",
+                items: [makeMessageItem(id: "q", seq: 5, role: .operator, text: "Hi")],
+                lastSeq: 5,
+                state: makeState(phase: .idle, lastSeq: 5),
+                inProgress: nil
+            )),
+            requestId: "fetch-1"
+        )
+        model.handleResyncRequired()
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-1",
+            update: .item(makeMessageItem(id: "reply", seq: 6, updatedSeq: 9, role: .coordinator, text: "Done"))
+        ))
+        model.apply(
+            .fetch(CoordinatorChatFetchOutcome(
+                generation: "gen-1",
+                items: [],
+                lastSeq: 7,
+                state: makeState(phase: .idle, lastSeq: 7),
+                inProgress: CoordinatorChatInProgressMessage(
+                    itemId: "reply", startedSeq: 6, updatedSeq: 7, role: .coordinator, text: "Do"
+                )
+            )),
+            requestId: "fetch-2"
+        )
+        XCTAssertEqual(model.items.map(\.id), ["q", "reply"])
+        XCTAssertNil(model.streamingDisplay)
+    }
+
+    // MARK: - Switching to the terminal coordinator
+
+    @MainActor
+    func testFailedStatePushEndsSwitchingToTerminal() {
+        let model = CoordinatorChatModel()
+        model.switchToTerminalCoordinator = { "flag-1" }
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "",
+            update: .state(makeState(phase: .failed(reason: "adapter missing"), authState: .unauthenticated))
+        ))
+        model.requestSwitchToTerminalCoordinator()
+        XCTAssertTrue(model.isSwitchingToTerminal)
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "",
+            update: .state(makeState(phase: .failed(reason: "terminal attach failed"), authState: .unauthenticated))
+        ))
+        XCTAssertFalse(model.isSwitchingToTerminal)
+        XCTAssertEqual(model.failureReason, "terminal attach failed")
+    }
+
+    @MainActor
+    func testFeatureFlagErrorEndsSwitchingToTerminal() {
+        let vm = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        vm.engine.simulateConnectedForTesting = true
+        let bound = vm.coordinatorChat.switchToTerminalCoordinator
+        var flagRequestId: String?
+        vm.coordinatorChat.switchToTerminalCoordinator = {
+            flagRequestId = bound()
+            return flagRequestId
+        }
+        vm.coordinatorChat.requestSwitchToTerminalCoordinator()
+        XCTAssertTrue(vm.coordinatorChat.isSwitchingToTerminal)
+        XCTAssertNotNil(flagRequestId)
+
+        vm.applyEventForTest(.workError(message: "set_feature_flag: disk full", requestId: flagRequestId))
+        XCTAssertFalse(vm.coordinatorChat.isSwitchingToTerminal)
+        XCTAssertEqual(vm.coordinatorChat.failureReason, "set_feature_flag: disk full")
+    }
+
+    @MainActor
+    func testStaleBackendNotRunningReasonDoesNotReplaceTerminalCoordinator() {
+        let model = CoordinatorChatModel()
+        model.coordinatorAttached(backend: .terminal)
+        model.apply(.backendNotRunning(reason: "adapter crashed earlier"), requestId: nil)
+        XCTAssertFalse(model.shouldShowInWorkPanel)
     }
 }

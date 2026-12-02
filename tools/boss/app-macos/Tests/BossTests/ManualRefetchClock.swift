@@ -26,13 +26,30 @@ final class ManualRefetchClock: @unchecked Sendable {
     private var instant = ContinuousClock.now
     private var sleepers: [Sleeper] = []
     private var sleepsStarted = 0
-    @MainActor private weak var model: ChatViewModel?
+
+    /// How many timers the driven model expects to be asleep on this clock
+    /// when it is at rest. `advance(by:)` waits for that count to match.
+    @MainActor var timersHeld: () -> Int
+
+    /// A clock for a model that is handed `refetchClock` at construction;
+    /// set `timersHeld` once the model exists.
+    @MainActor
+    init(timersHeld: @escaping () -> Int = { 0 }) {
+        self.timersHeld = timersHeld
+    }
 
     /// Puts `model`'s refetch timers on a new manual clock.
     @MainActor
-    init(driving model: ChatViewModel) {
-        self.model = model
-        model.refetchClock = RefetchClock(
+    convenience init(driving model: ChatViewModel) {
+        self.init(timersHeld: { [weak model] in
+            guard let model else { return 0 }
+            return model.pendingWorkTreeRefetchTasks.count + (model.pendingResyncRefetchTask == nil ? 0 : 1)
+        })
+        model.refetchClock = refetchClock
+    }
+
+    var refetchClock: RefetchClock {
+        RefetchClock(
             now: { self.now },
             sleep: { try await self.sleep(for: $0) }
         )
@@ -66,19 +83,13 @@ final class ManualRefetchClock: @unchecked Sendable {
     @MainActor
     private func rest(file: StaticString, line: UInt) async {
         let giveUp = ContinuousClock.now + .seconds(10)
-        while timersAsleep != timersHeldByModel {
+        while timersAsleep != timersHeld() {
             guard ContinuousClock.now < giveUp else {
-                XCTFail("the model's refetch timers did not come to rest on the manual clock", file: file, line: line)
+                XCTFail("the model's timers did not come to rest on the manual clock", file: file, line: line)
                 return
             }
             await Task.yield()
         }
-    }
-
-    @MainActor
-    private var timersHeldByModel: Int {
-        guard let model else { return 0 }
-        return model.pendingWorkTreeRefetchTasks.count + (model.pendingResyncRefetchTask == nil ? 0 : 1)
     }
 
     private func takeSleeper(dueBy target: ContinuousClock.Instant) -> Sleeper? {

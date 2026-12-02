@@ -26,10 +26,12 @@ extension ChatViewModel {
     /// When the chat backend failed before attaching (cold start or a failed
     /// terminal -> chat reset), flipping the flag off triggers engine-side
     /// attach recovery automatically without racing a stale spawn token.
-    func switchCoordinatorToTerminalBackend() {
-        setFeatureFlag(name: "coordinator_native_chat", enabled: false)
+    @discardableResult
+    func switchCoordinatorToTerminalBackend() -> String? {
+        let flagRequestId = setFeatureFlag(name: "coordinator_native_chat", enabled: false)
         if attachedCoordinatorBackend == .chat, let token = attachedCoordinatorSpawnToken {
             resetCoordinatorForBackendSwitch(token: token)
         }
+        return flagRequestId
     }
 }

@@ -74,6 +74,18 @@ final class CoordinatorChatLinksTests: XCTestCase {
         XCTAssertTrue(linked.contains("Back outside [P7](boss-work-item://reveal/P7)."))
     }
 
+    func testSkipsIndentedCodeBlocks() {
+        let input = "Intro T1.\n\n    let a = \"T2\"\n\n\tP3 after tab and blank\n\nAfter T4.\n\n- item T5\n\n    continuation T6\nwrapped T7"
+        XCTAssertEqual(CoordinatorChatLinks.detectIDs(in: input), ["T1", "T4", "T5", "T6", "T7"])
+        let linked = CoordinatorChatLinks.linkify(input)
+        XCTAssertTrue(linked.contains("    let a = \"T2\"\n"))
+        XCTAssertTrue(linked.contains("\tP3 after tab and blank"))
+        XCTAssertTrue(linked.contains("After [T4](boss-work-item://reveal/T4)."))
+        XCTAssertTrue(linked.contains("continuation [T6](boss-work-item://reveal/T6)"))
+        // A paragraph continuation indented four spaces is not code.
+        XCTAssertEqual(CoordinatorChatLinks.detectIDs(in: "text\n    T8 continues"), ["T8"])
+    }
+
     func testSkipsExistingLinksImagesReferenceDefsAutolinksBareURLsAndEscapes() {
         let input = """
         Existing [T10](https://example.com/T10), ref [T11][ref-1], image ![P3](https://example.com/P3.png),

@@ -280,7 +280,7 @@ private struct CoordinatorChatMessageCard: View {
 ///
 /// Already-complete top-level markdown blocks live in `settledBlocks` as
 /// individually `Equatable` views so only `activeTail` is re-parsed on each
-/// rate-bounded publish tick (Spike S14).
+/// rate-bounded publish tick.
 struct CoordinatorChatStreamingRow: View, @MainActor Equatable {
     let display: CoordinatorChatStreamingDisplay
 
