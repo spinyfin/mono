@@ -146,12 +146,11 @@ impl ReviewBatchEnqueuer for MetadataUnreadable {
     }
 }
 
-fn fanout_flags(path: &std::path::Path) -> Arc<crate::feature_flags::FeatureFlagsStore> {
+fn test_flags(path: &std::path::Path) -> Arc<crate::feature_flags::FeatureFlagsStore> {
     let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
         path.join("feature-flags.toml"),
     ));
     flags.load().unwrap();
-    flags.set("review_batch_fanout", true).unwrap();
     flags
 }
 
@@ -176,7 +175,7 @@ fn scene(workspace: &std::path::Path) -> Scene {
         )
         .unwrap();
     let flags_dir = tempdir().unwrap();
-    let flags = fanout_flags(flags_dir.path());
+    let flags = test_flags(flags_dir.path());
     Scene {
         _dirs: (dir, flags_dir),
         db,
@@ -868,53 +867,4 @@ async fn a_stop_completion_settles_a_batch_decided_between_admission_and_the_wri
         assert_eq!(pending.len(), 1, "{status}: {runs:?}");
         assert_eq!(pending[0].status, ExecutionStatus::Ready, "{status}");
     }
-}
-
-/// Without batch fanout the hold is released by the legacy reviewer's own
-/// verdict and needs no head, so a delivery whose head cannot be read is
-/// still held rather than failed.
-#[tokio::test]
-async fn without_fanout_an_unreadable_head_still_holds_for_the_legacy_reviewer() {
-    let workspace = tempdir().unwrap();
-    let scene = scene(workspace.path());
-    scene.flags.set("review_batch_fanout", false).unwrap();
-    let handler = scene.handler(
-        Err("gh api: 502 Bad Gateway"),
-        HeadProbe(None),
-        Arc::new(MetadataUnreadable),
-    );
-
-    let outcome = handler
-        .finalize_declared_run_done(&scene.execution_id, boss_protocol::RunDoneOutcome::Delivered)
-        .await;
-
-    assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
-    assert_eq!(scene.run().status, ExecutionStatus::Completed);
-    assert_eq!(scene.status(), TaskStatus::Active, "held, not blocked");
-}
-
-/// The same holds at the Stop boundary.
-#[tokio::test]
-async fn without_fanout_a_stop_completion_with_an_unreadable_head_still_holds() {
-    let workspace = tempdir().unwrap();
-    let scene = scene(workspace.path());
-    scene.flags.set("review_batch_fanout", false).unwrap();
-    let handler = scene.handler(
-        Err("gh api: 502 Bad Gateway"),
-        HeadProbe(None),
-        Arc::new(MetadataUnreadable),
-    );
-
-    let outcome = handler
-        .finalize_pr_transition(
-            &scene.execution_id,
-            PR.into(),
-            WorkerPrCompletionTarget::InReview,
-            "stop_sha_delta",
-        )
-        .await;
-
-    assert_eq!(outcome, StopOutcome::ReviewerEnqueued { pr_url: PR.into() });
-    assert_eq!(scene.run().status, ExecutionStatus::Completed);
-    assert_eq!(scene.status(), TaskStatus::Active, "held, not blocked");
 }

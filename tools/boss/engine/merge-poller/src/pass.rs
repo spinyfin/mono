@@ -862,9 +862,7 @@ pub async fn run_one_pass_tracked(
         PostTerminalGroup::LateFamilies,
     ];
     groups.rotate_left((turn % 3) as usize);
-    let skip_unbatched_review_holds = completion_handler
-        .map(|handler| handler.review_batch_fanout_enabled())
-        .unwrap_or(false);
+    let skip_unbatched_review_holds = completion_handler.is_some();
 
     // Groups that still read the probe snapshot and have not started: a
     // re-probe must cover them, or it would replace results they are about

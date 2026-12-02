@@ -509,11 +509,6 @@ impl WorkerCompletionHandler {
         self
     }
 
-    /// Whether each eligible PR is dispatched as a two-leaf review batch.
-    pub fn review_batch_fanout_enabled(&self) -> bool {
-        self.feature_flags.is_enabled("review_batch_fanout")
-    }
-
     /// Configured review-pool size used as weighted-admission capacity.
     pub fn review_pool_size(&self) -> usize {
         self.review_pool_size
@@ -631,10 +626,6 @@ impl CompletionRequests for WorkerCompletionHandler {
 
     async fn recheck_background_nudge(&self, execution_id: &str) -> Option<StopOutcome> {
         WorkerCompletionHandler::recheck_background_nudge(self, execution_id).await
-    }
-
-    fn review_batch_fanout_enabled(&self) -> bool {
-        WorkerCompletionHandler::review_batch_fanout_enabled(self)
     }
 
     fn review_pool_size(&self) -> usize {

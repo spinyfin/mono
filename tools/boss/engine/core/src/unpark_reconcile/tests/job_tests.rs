@@ -88,7 +88,10 @@ fn an_unpark_that_released_nothing_reruns_the_item_but_not_a_project() {
 
 #[tokio::test]
 async fn a_project_unpark_reconciles_each_child_with_progress_events() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
+    // Twenty-five children cannot all hold review-pool reservations. A zero
+    // cycle bound makes step 4 skip admission, which this test is not about.
+    f.env.max_review_cycles = 0;
     let (project, children) = f.project_with_open_prs(25);
     for child in &children {
         f.probe.set_with_base_head(
