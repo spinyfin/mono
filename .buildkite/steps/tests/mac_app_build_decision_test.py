@@ -605,5 +605,103 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(built, set(decision.ROOT_PATTERNS))
 
 
+class AssemblySelectionTest(unittest.TestCase):
+    def commands(self, script_name="mac-app-build.sh", **metadata):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = BUILDKITE / 'steps' / script_name
+            (root / script.name).write_text(script.read_text())
+            (root / 'ci-env.sh').write_text(
+                'bazel_verify_only() { printf "%s\\t" "$@" >> "$COMMANDS"; '
+                'printf "\\n" >> "$COMMANDS"; }\n')
+            stub = root / 'tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh'
+            stub.parent.mkdir(parents=True)
+            stub.write_text('#!/bin/bash\nexit 0\n')
+            stub.chmod(0o755)
+            log = root / 'commands'
+            env = {key: value for key, value in os.environ.items()
+                   if not key.startswith('BUILDKITE_')}
+            env.update(metadata, COMMANDS=str(log))
+            subprocess.run(['bash', str(root / script.name)], cwd=root,
+                           env=env, check=True, capture_output=True, text=True)
+            return [line.rstrip('\t').split('\t') for line in log.read_text().splitlines()]
+
+    def assert_selection(self, assemble, **metadata):
+        commands = self.commands(**metadata)
+        self.assertEqual([command[0] for command in commands], ['build', 'test', 'test'])
+        self.assertIn('--build_tests_only', commands[1])
+        self.assertIn('--build_tests_only', commands[2])
+        self.assertIn('//tools/boss/app-macos/...', commands[0])
+        self.assertIn('//tools/boss/installer/...', commands[0])
+        self.assertIn('//tools/boss/app-macos/...', commands[1])
+        self.assertIn('//tools/boss/installer/...', commands[2])
+        excluded = {word[1:] for word in commands[0] if word.startswith('-//')}
+        assembly = {'//tools/boss/app-macos:Boss',
+                    '//tools/boss/installer:boss_pkg_payload',
+                    '//tools/boss/installer:boss_pkg_unsigned',
+                    '//tools/boss/installer:release',
+                    '//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test'}
+        self.assertEqual(excluded, set() if assemble else assembly)
+        payload_test = '-//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test'
+        self.assertEqual(payload_test in commands[2], not assemble)
+        if not assemble:
+            self.assert_installer_closure(excluded)
+
+    def assert_installer_closure(self, excluded):
+        # Read the real rule dependencies, so adding another local consumer of
+        # the payload also requires updating the skip selection.
+        build = (WORKSPACE / 'tools/boss/installer/BUILD.bazel').read_text()
+        graph = {}
+        prefix = '//tools/boss/installer:'
+        for block in re.findall(r'^\w+\(\n(.*?)^\)', build, re.M | re.S):
+            name = re.search(r'^    name = "([^"]+)"', block, re.M)
+            if name:
+                graph[prefix + name[1]] = {
+                    prefix + label[1:] if label.startswith(':') else label
+                    for label in re.findall(r'"((?::|//)[^"]+)"', block)}
+        self.assertIn(prefix + "boss_pkg_payload", graph)
+        self.assertIn(prefix + "release", graph)
+
+        def reaches_app(label, seen):
+            if label == '//tools/boss/app-macos:Boss':
+                return True
+            if label in seen:
+                return False
+            return any(reaches_app(dep, seen | {label}) for dep in graph.get(label, ()))
+        for target in graph.keys() - excluded:
+            self.assertFalse(reaches_app(target, set()), target)
+        self.assertIn(prefix + 'build_info_stamp_test', graph.keys() - excluded)
+
+    def test_integrity_pipeline_dry_run_keeps_full_assembly(self):
+        commands = self.commands(script_name='integrity-bazel.sh',
+                                 BUILDKITE_BRANCH='feature', BUILDKITE_PULL_REQUEST='4082')
+        self.assertEqual([command[0] for command in commands], ['build', 'test'])
+        for command in commands:
+            self.assertIn('//...', command)
+            self.assertFalse(any(word.startswith('-//') for word in command))
+            self.assertNotIn('--build_tests_only', command)
+
+    def test_pr_and_queue_skip(self):
+        for metadata in [
+            {'BUILDKITE_BRANCH': 'feature', 'BUILDKITE_PULL_REQUEST': '4082'},
+            {'BUILDKITE_BRANCH': 'gh-readonly-queue/main/pr-4082', 'BUILDKITE_PULL_REQUEST': 'false'},
+            {'BUILDKITE_BRANCH': 'gh-readonly-queue/main/pr-4082'},
+        ]:
+            with self.subTest(metadata=metadata):
+                self.assert_selection(False, **metadata)
+
+    def test_main_release_tags_and_unknown_metadata_assemble(self):
+        for metadata in [
+            {}, {'BUILDKITE_BRANCH': 'feature'},
+            {'BUILDKITE_BRANCH': 'feature', 'BUILDKITE_PULL_REQUEST': 'false'},
+            {'BUILDKITE_BRANCH': 'main', 'BUILDKITE_PULL_REQUEST': '4082'},
+            {'BUILDKITE_BRANCH': 'release-next', 'BUILDKITE_PULL_REQUEST': '4082'},
+            {'BUILDKITE_BRANCH': 'feature', 'BUILDKITE_PULL_REQUEST': '4082', 'BUILDKITE_TAG': 'boss-v1.0.1'},
+            {'BUILDKITE_BRANCH': 'gh-readonly-queue/main/pr-4082', 'BUILDKITE_TAG': 'boss-v1.0.1'},
+        ]:
+            with self.subTest(metadata=metadata):
+                self.assert_selection(True, **metadata)
+
+
 if __name__ == '__main__':
     unittest.main()

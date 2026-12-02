@@ -22,8 +22,8 @@ echo "--- [mac-app-build] building"
 tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh
 
 # Boss.app assembly (the macos_application bundle, the staged .pkg payload, the
-# unsigned .pkg, and the test that inspects the payload) is the slowest stage
-# and almost never fails when everything else here passes. A pull-request build
+# unsigned .pkg, the release driver, and the test that inspects the payload)
+# is the slowest stage and almost never fails when everything else here passes. A pull-request build
 # or a merge-queue build (`gh-readonly-queue/*`) therefore builds and tests
 # everything except those targets. Builds of main, release branches and tags,
 # and the mono-integrity pipeline (integrity-bazel.sh builds //...), still
@@ -31,29 +31,32 @@ tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh
 # there is nothing to remember to set; anything not clearly a PR or queue build
 # assembles.
 assemble_app=1
-case "${BUILDKITE_BRANCH:-}" in
-  main | release*) ;;
-  gh-readonly-queue/*) assemble_app=0 ;;
-  *)
-    if [[ -z "${BUILDKITE_TAG:-}" && -n "${BUILDKITE_PULL_REQUEST:-}" && "${BUILDKITE_PULL_REQUEST}" != "false" ]]; then
-      assemble_app=0
-    fi
-    ;;
-esac
+if [[ -z "${BUILDKITE_TAG:-}" ]]; then
+  case "${BUILDKITE_BRANCH:-}" in
+    main | release*) ;;
+    gh-readonly-queue/*) assemble_app=0 ;;
+    *)
+      if [[ -n "${BUILDKITE_PULL_REQUEST:-}" && "${BUILDKITE_PULL_REQUEST}" != "false" ]]; then
+        assemble_app=0
+      fi
+      ;;
+  esac
+fi
 
 if ((assemble_app)); then
   echo "[mac-app-build] assembling Boss.app and the installer payload"
   bazel_verify_only build //tools/boss/app-macos/... //tools/boss/installer/...
 else
   echo "[mac-app-build] skipping Boss.app assembly (PR / merge-queue build); mono-integrity and release builds assemble it"
-  bazel_verify_only build -- //tools/boss/app-macos/... //tools/boss/installer/... -//tools/boss/app-macos:Boss -//tools/boss/installer:boss_pkg_payload -//tools/boss/installer:boss_pkg_unsigned
+  bazel_verify_only build -- //tools/boss/app-macos/... //tools/boss/installer/... -//tools/boss/app-macos:Boss -//tools/boss/installer:boss_pkg_payload -//tools/boss/installer:boss_pkg_unsigned -//tools/boss/installer:release -//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test
 fi
 # Run every macOS Swift test target, not just BossTests, so the UpdateCore
 # module's tests (UpdateChecker / UpdateDownloader — the self-update download,
-# verification, quarantine-strip, and staging logic) gate merges too. The `...`
+# verification, quarantine-strip, and staging logic) gate merges too.
+# --build_tests_only prevents the wildcard from also building Boss.app. The
 # wildcard picks up both //tools/boss/app-macos:BossTests and
 # //tools/boss/app-macos/Tests/UpdateCore:UpdateTests.
-bazel_verify_only test --test_output=errors //tools/boss/app-macos/...
+bazel_verify_only test --build_tests_only --test_output=errors //tools/boss/app-macos/...
 
 # Gate the bundled-engine layout: boss_pkg_payload_contains_engine_binary_test
 # asserts the packaged .pkg payload actually contains the engine binary at the
@@ -62,9 +65,9 @@ bazel_verify_only test --test_output=errors //tools/boss/app-macos/...
 # Swift/macOS toolchain this step provides), so this is the only CI step that
 # can run it.
 if ((assemble_app)); then
-  bazel_verify_only test --test_output=errors //tools/boss/installer/...
+  bazel_verify_only test --build_tests_only --test_output=errors //tools/boss/installer/...
 else
-  bazel_verify_only test --test_output=errors -- //tools/boss/installer/... -//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test
+  bazel_verify_only test --build_tests_only --test_output=errors -- //tools/boss/installer/... -//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test
 fi
 
 echo "[mac-app-build] ok"

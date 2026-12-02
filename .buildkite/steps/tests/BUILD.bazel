@@ -112,9 +112,11 @@ sh_test(
     data = [
         "mac_app_build_decision_test.py",
         "//.buildkite:pipeline_ymls",
+        "//.buildkite/steps:integrity-bazel.sh",
         "//.buildkite/steps:mac-app-build.sh",
         "//.buildkite/steps:mac-app-build-decide.sh",
         "//.buildkite/steps:mac_app_build_decision.py",
+        "//tools/boss/installer:BUILD.bazel",
     ],
 )
 
