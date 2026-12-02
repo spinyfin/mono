@@ -543,7 +543,12 @@ fn lease_command(database: &Path, runner: &dyn CommandRunner, dirty: bool) -> Re
     if dirty {
         args.push("--allow-dirty");
     }
-    run_with_dependencies(Cli::parse_from(args), Some(database), runner)
+    super::support::run_fixture_workspace(
+        Cli::parse_from(args),
+        Some(database),
+        runner,
+        &super::support::unrelated_unreadable_process(),
+    )
 }
 
 #[test]

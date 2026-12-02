@@ -1108,6 +1108,7 @@ fn expired_live_holder_is_quarantined_without_signals_or_reset() {
     use crate::store::WorkspaceListFilter;
     use clap::Parser;
 
+    let _config = ConfigGuard::new("[pool]\n");
     struct Holder(std::process::Child);
     impl Drop for Holder {
         fn drop(&mut self) {

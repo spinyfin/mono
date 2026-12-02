@@ -29,6 +29,7 @@
 //! them is a `jj debug reindex` of the live store, which is a manual step, not
 //! part of this pass.
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -52,14 +53,13 @@ pub(super) fn require_supported_collector(version: (u64, u64)) -> Result<()> {
     Ok(())
 }
 
-/// Whether `version` rewrites the operation log through the prepared, staged
-/// path. The in-place abandon holds every reader out for the whole rewrite,
-/// which newer jj makes too slow to bound; and only the staged path refreshes
-/// the primary working copy afterwards, which newer jj requires before a new
-/// workspace can be added. Every collector newer than the oldest shared client
-/// (0.26) therefore stages, not just the newest tested one.
-pub(super) fn uses_staged_rewrite(version: (u64, u64)) -> bool {
-    version > OLDEST_SHARED_CLIENT_JJ
+/// Large logs must be rewritten without excluding leases, even on jj 0.26:
+/// a 16,800-operation rewrite exceeded 180s under parallel load. Stage from
+/// 10,000 operations to leave room before that measured size. Small 0.26
+/// stores retain the existing in-place path. Every newer client stages at
+/// any size because it also needs the primary working-copy refresh.
+pub(super) fn uses_staged_rewrite(version: (u64, u64), operations: u64) -> bool {
+    version > OLDEST_SHARED_CLIENT_JJ || (version == OLDEST_SHARED_CLIENT_JJ && operations >= 10_000)
 }
 
 #[cfg(test)]
@@ -190,6 +190,14 @@ impl GcIndex {
         }
         std::os::unix::fs::symlink(source.join(".jj/working_copy"), result.scratch.join(".jj/working_copy"))
             .map_err(CubeError::Io)?;
+        // Older jj invokes `git` on PATH; newer jj has an executable setting.
+        // Give only its Git child a directory view that permits object
+        // pruning without removing a concurrent writer's fan-out directory.
+        let bin = result.scratch.join("bin");
+        fs::create_dir(&bin).map_err(CubeError::Io)?;
+        let proxy = bin.join("git");
+        fs::write(&proxy, GIT_COLLECTION_PROXY).map_err(CubeError::Io)?;
+        fs::set_permissions(&proxy, fs::Permissions::from_mode(0o700)).map_err(CubeError::Io)?;
         Ok(result)
     }
 
@@ -227,6 +235,28 @@ impl GcIndex {
             for name in ["HOME", "XDG_CONFIG_HOME"] {
                 invocation.env.push((name.into(), path.to_string()));
             }
+        } else {
+            // jj's collector launches `git gc`. Packing refs races imports;
+            // pruning removes empty object directories between a writer's
+            // mkdir and rename. The shared collection gate permits writers,
+            // so collect through symlinked fan-out directories: Git can
+            // unlink objects but its rmdir cannot remove the real directories.
+            // Scope the proxy to this process and its Git child, leaving
+            // the repository configuration and manual Git GC unchanged.
+            let bin = self.scratch.join("bin");
+            let proxy = bin.join("git");
+            let config = format!(
+                "git.executable-path={}",
+                toml::Value::String(proxy.display().to_string())
+            );
+            invocation.args.extend(["--config".into(), config]);
+            let path = std::env::var("PATH").unwrap_or_default();
+            let collector_path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))
+                .map_err(|error| CubeError::InvalidArgument(format!("cannot configure Git collector PATH: {error}")))?;
+            invocation
+                .env
+                .push(("PATH".into(), collector_path.to_string_lossy().into_owned()));
+            invocation.env.push(("CUBE_GC_GIT_PATH".into(), path));
         }
         invocation.env.push((JJ_GATE_HELD_ENV.to_owned(), "1".to_owned()));
         runner.run_with_timeout(&invocation, timeout)?;
@@ -245,6 +275,59 @@ impl GcIndex {
             })
     }
 }
+
+// Git prune and prune-packed finish each fan-out directory with rmdir. A
+// symlink view lets them prune the real files while rmdir fails harmlessly
+// on the symlink. Keep the view beside `objects`: relative alternates retain
+// their meaning, and all object entries (including info/pack) are shared.
+// Git retains recently written objects even before their writer publishes a
+// ref. jj's --expire now must not turn off that concurrent-writer protection.
+// Parse expiry with Git itself and preserve any longer configured retention.
+const GIT_COLLECTION_PROXY: &str = r#"#!/bin/sh
+set -eu
+PATH="${CUBE_GC_GIT_PATH:?}"
+export PATH
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ] || [ "$1" != "--git-dir=." ] || [ "$2" != "gc" ]; then
+    echo 'cube: unexpected Git command during concurrent collection' >&2
+    exit 64
+fi
+expiry=$(git --git-dir=. -c gc.pruneExpire=2.weeks.ago config --type=expiry-date --get gc.pruneExpire)
+keep_older() {
+    # Git represents "now" as UINT64_MAX, beyond signed shell arithmetic.
+    if [ "${#1}" -lt "${#expiry}" ] ||
+        { [ "${#1}" -eq "${#expiry}" ] && [ "$1" -lt "$expiry" ]; }; then
+        expiry=$1
+    fi
+}
+if configured=$(git --git-dir=. config --type=expiry-date --get gc.pruneExpire); then
+    keep_older "$configured"
+else
+    status=$?
+    if [ "$status" -ne 1 ]; then exit "$status"; fi
+fi
+if [ "$#" -eq 3 ]; then
+    case "$3" in
+        --prune=*) requested=$(git --git-dir=. -c "gc.pruneExpire=${3#--prune=}" config --type=expiry-date --get gc.pruneExpire) ;;
+        *) echo 'cube: unexpected Git GC argument' >&2; exit 64 ;;
+    esac
+    keep_older "$requested"
+fi
+objects=$(git --git-dir=. rev-parse --path-format=absolute --git-path objects)
+view=$(mktemp -d "${objects%/*}/cube-gc-objects.XXXXXX")
+trap 'rm -rf "$view"' 0
+prepare_view() {
+    set --
+    for high in 0 1 2 3 4 5 6 7 8 9 a b c d e f; do
+        for low in 0 1 2 3 4 5 6 7 8 9 a b c d e f; do
+            set -- "$@" "$objects/$high$low"
+        done
+    done
+    mkdir -p "$@" "$objects/info" "$objects/pack"
+    ln -s "$objects"/* "$view/"
+}
+prepare_view
+GIT_OBJECT_DIRECTORY="$view" git -c gc.packRefs=false "$@" --prune="@$expiry +0000"
+"#;
 
 impl Drop for GcIndex {
     fn drop(&mut self) {

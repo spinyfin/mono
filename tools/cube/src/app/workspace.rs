@@ -144,7 +144,11 @@ const LEASE_HEALTH_SCAN_BUDGET: Duration = Duration::from_secs(5);
 
 /// Leave room to try another candidate when an op-log rewrite makes one
 /// working copy expensive to inspect. A timed-out probe never authorizes reuse.
-const LEASE_HEALTH_PROBE_BUDGET: Duration = Duration::from_secs(2);
+/// Under 20 parallel stress actions, 1,368 successful probes took up to
+/// 1.877s (p99 0.916s), leaving only 0.123s of the old two-second budget;
+/// four more were killed. Three seconds adds 1.123s over that observed max
+/// while preserving the whole scan's five-second bound.
+const LEASE_HEALTH_PROBE_BUDGET: Duration = Duration::from_secs(3);
 
 /// Wall-clock budget for the quarantine-reclaim scan that runs after the
 /// health scan when nothing usable was found. Its probes each include a

@@ -341,12 +341,12 @@ fn the_oldest_client_declaration_is_stored_per_repo() {
 #[test]
 fn every_collector_newer_than_the_oldest_client_stages_its_rewrite() {
     use crate::app::store_gc_integrity::uses_staged_rewrite;
-    // The in-place abandon is only measured and bounded on 0.26; any newer
-    // jj, tested or not, takes the staged path that also refreshes the
-    // primary working copy.
-    assert!(!uses_staged_rewrite((0, 26)));
+    // Small 0.26 stores keep the in-place path; large stores must not exclude
+    // leases for the rewrite. Newer jj also needs the working-copy refresh.
+    assert!(!uses_staged_rewrite((0, 26), 9_999));
+    assert!(uses_staged_rewrite((0, 26), 10_000));
     for minor in [27, 32, 36, 40, 45, 46] {
-        assert!(uses_staged_rewrite((0, minor)), "0.{minor}");
+        assert!(uses_staged_rewrite((0, minor), 0), "0.{minor}");
     }
 }
 

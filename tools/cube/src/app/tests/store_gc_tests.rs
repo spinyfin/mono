@@ -1264,6 +1264,13 @@ pub(super) fn gc_index_command(source: &std::path::Path, args: &[&str]) -> Expec
     };
     let mut command = vec!["--ignore-working-copy", "--repository", repo.to_str().unwrap()];
     command.extend_from_slice(args);
+    let config = format!(
+        "git.executable-path={}",
+        toml::Value::String(scratch.join("bin/git").display().to_string())
+    );
+    if args.contains(&"gc") {
+        command.extend(["--config", &config]);
+    }
     ExpectedCommand::ok(repo.to_path_buf(), "jj", &command, "")
 }
 

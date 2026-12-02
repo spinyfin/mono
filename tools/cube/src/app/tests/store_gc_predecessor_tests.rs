@@ -515,6 +515,13 @@ fn store_gc_predecessor_unreferenced_commits_are_still_collected() {
     f.jj(&f.root, &["new", "root()", "-m", "discarded branch"]);
     let discarded = f.jj(&f.root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
     f.jj(&f.root, &["abandon", &discarded]);
+    // Model old garbage with its actual mtime: concurrent collection must
+    // retain recent objects whose writers may not have published refs yet.
+    let (prefix, suffix) = discarded.split_at(2);
+    std::fs::File::open(f.root.join(".git/objects").join(prefix).join(suffix))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(16 * 24 * 60 * 60))
+        .unwrap();
     let report = collect(&f, Duration::ZERO).unwrap();
     assert_eq!(report.collection, Collection::Immediate);
     assert!(report.before.operations > report.after.operations);
