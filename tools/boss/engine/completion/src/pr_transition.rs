@@ -395,9 +395,8 @@ impl WorkerCompletionHandler {
         // cannot say which review the push would be held for, and a hold
         // taken anyway is one nothing releases. It fails here, before
         // anything is admitted, the way a declared delivery does. Every
-        // other kind keeps the fail-open behaviour described above. Only
-        // batch mode keys the hold on a head; the legacy single-reviewer
-        // hold is released by that reviewer's own verdict.
+        // other kind keeps the fail-open behaviour described above. The
+        // hold is keyed on the head.
         if !merged
             && matches!(target, WorkerPrCompletionTarget::InReview)
             && pr_head_after.is_none()

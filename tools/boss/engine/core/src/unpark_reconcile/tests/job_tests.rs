@@ -152,6 +152,36 @@ async fn a_project_unpark_reconciles_each_child_with_progress_events() {
 }
 
 #[tokio::test]
+async fn a_project_unpark_admits_a_review_batch_for_each_open_child() {
+    let f = Fixture::new();
+    let (project, children) = f.project_with_open_prs(3);
+    for child in &children {
+        f.probe.set_with_base_head(
+            &f.pr_url(child),
+            PrLifecycleState::Open(OpenPrStatus::clean()),
+            "base-1",
+            "head-1",
+        );
+    }
+    f.db.park_work_item_as_actor(&project, true, None, HUMAN).unwrap();
+    let (_item, report) = f.db.park_work_item_reporting(&project, false, None, HUMAN).unwrap();
+
+    let summary = UnparkReconciler::new(fast_limits())
+        .run(&f.env, UnparkJob::for_report(&project, &report))
+        .await;
+
+    assert_eq!((summary.completed, summary.with_errors), (3, 0));
+    for child in &children {
+        let reviews = f
+            .executions(child)
+            .iter()
+            .filter(|e| e.kind == boss_protocol::ExecutionKind::PrReview)
+            .count();
+        assert_eq!(reviews, 2, "{child} has its review batch queued");
+    }
+}
+
+#[tokio::test]
 async fn a_failing_child_is_counted_and_does_not_stop_the_job() {
     let f = Fixture::new();
     let (project, children) = f.project_with_open_prs(3);

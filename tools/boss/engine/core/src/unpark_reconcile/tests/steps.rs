@@ -301,7 +301,7 @@ async fn a_clean_open_pr_is_left_alone_and_gets_an_ai_review_it_missed() {
             .into_iter()
             .filter(|e| e.kind == boss_protocol::ExecutionKind::PrReview && !e.status.is_terminal())
             .collect();
-    assert!(!reviews.is_empty(), "the review batch of the current head is queued");
+    assert_eq!(reviews.len(), 2, "the review batch of the current head is queued");
     assert_eq!(f.task(&chore).status, TaskStatus::InReview);
 }
 
