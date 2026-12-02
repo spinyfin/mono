@@ -18,12 +18,16 @@ if grep -q 'old:' "$report"; then
   echo 'included a discard from before the measurement' >&2
   exit 1
 fi
-# A missing log must be reported as unavailable, never as zero discards
-# without saying the log was missing.
+# A missing log must be reported as unavailable, never as zero discards.
 CI_CHECKLEFT_JAVA_LOG="${TEST_TMPDIR}/missing.log"
 ci_checkleft_analysis_finish > "${TEST_TMPDIR}/unavailable.txt"
 grep -q 'java.log unavailable' "${TEST_TMPDIR}/unavailable.txt"
+grep -q 'discard_events=unavailable' "${TEST_TMPDIR}/unavailable.txt"
 grep -q 'server_restarted=0' "${TEST_TMPDIR}/unavailable.txt"
+if grep -q 'discard_events=0' "${TEST_TMPDIR}/unavailable.txt"; then
+  echo 'unreadable log reported as zero discards' >&2
+  exit 1
+fi
 
 # --- server restart: stale byte offset must not be applied -----------------
 ci_set_exit_trap() { :; }

@@ -66,7 +66,7 @@ ci_checkleft_analysis_finish() {
     fi
     if [[ ! -r "${CI_CHECKLEFT_JAVA_LOG:-}" ]]; then
       printf '[checkleft-analysis] java.log unavailable: %s\n' "${CI_CHECKLEFT_JAVA_LOG:-unset}"
-      printf '[checkleft-analysis] post-bootstrap discard_events=0 server_restarted=%d\n' "$restarted"
+      printf '[checkleft-analysis] post-bootstrap discard_events=unavailable server_restarted=%d\n' "$restarted"
     else
       tail -c "+$((offset + 1))" "$CI_CHECKLEFT_JAVA_LOG" |
         awk -v restarted="$restarted" '

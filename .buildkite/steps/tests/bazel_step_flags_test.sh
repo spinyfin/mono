@@ -121,8 +121,12 @@ assert_before_source() {
 
 assert_absent() {
   local script="$1" pattern="$2" what="$3"
-  if grep -qE "$pattern" "${steps}/${script}"; then
+  local rc=0
+  grep -qE -e "$pattern" -- "${steps}/${script}" || rc=$?
+  if (( rc == 0 )); then
     fail "${what}: ${script} must not contain '${pattern}'"
+  elif (( rc >= 2 )); then
+    fail "${what}: grep error (exit ${rc}) checking ${script} for '${pattern}'"
   fi
 }
 
