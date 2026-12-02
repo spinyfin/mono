@@ -101,42 +101,64 @@ pub struct FeatureFlagSpec {
 /// Selects the ACP chat backend for the next coordinator session start or reset.
 pub const COORDINATOR_NATIVE_CHAT_FLAG: &str = "coordinator_native_chat";
 
-/// Rank of the first flag still in [`LEGACY_REGISTRY`]. The migrated flags
-/// carry ranks 10, 20, … (ten per original position), so the remaining
-/// central entries continue the same sequence: entry `i` of
-/// [`LEGACY_REGISTRY`] has rank `LEGACY_RANK_BASE + 10 * i`. Moving one into
-/// its own file means giving it exactly that rank.
-const LEGACY_RANK_BASE: u32 = 210;
-
 /// Per-file flags: one module per `src/flags/<name>.rs`, collected into
-/// `GENERATED` by the build (Bazel genrule, or `build.rs` under Cargo).
+/// `GENERATED` (and `GENERATED_COMPANIONS` / `GENERATED_EXPERIMENTS`) by the
+/// build (Bazel genrule, or `build.rs` under Cargo).
 mod generated_flags {
     include!(env!("BOSS_FEATURE_FLAGS_GENERATED_RS"));
 }
 
-/// Every registered flag, in debug-pane order: per-file flags (see
-/// `src/flags/`) merged with [`LEGACY_REGISTRY`] by rank, ties broken by
-/// name. Read them at the consumer site with
-/// [`FeatureFlagsStore::is_enabled`]. Derefs to a slice, so
-/// `REGISTRY.iter()` / `.len()` work as they did when this was a `const`.
+/// Every registered flag, in debug-pane order: per-file flags (including
+/// companion flags declared by experiment files) merged with
+/// [`LEGACY_REGISTRY`] by rank, ties broken by name. Read them at the consumer
+/// site with [`FeatureFlagsStore::is_enabled`]. Derefs to `[FeatureFlagSpec]`,
+/// so callers use it as a slice (`REGISTRY.iter()`, `.len()`).
 pub static REGISTRY: std::sync::LazyLock<Vec<FeatureFlagSpec>> = std::sync::LazyLock::new(|| {
     let mut ranked: Vec<(u32, FeatureFlagSpec)> = generated_flags::GENERATED.to_vec();
-    ranked.extend(
-        LEGACY_REGISTRY
-            .iter()
-            .enumerate()
-            .map(|(index, spec)| (LEGACY_RANK_BASE + 10 * index as u32, spec.clone())),
-    );
+    for companions in generated_flags::GENERATED_COMPANIONS {
+        ranked.extend(companions.iter().cloned());
+    }
+    ranked.extend(LEGACY_REGISTRY.iter().cloned());
     ranked.sort_by(|(rank_a, a), (rank_b, b)| rank_a.cmp(rank_b).then_with(|| a.name.cmp(b.name)));
     ranked.into_iter().map(|(_, spec)| spec).collect()
 });
 
-/// Flags not yet migrated to their own file. Do not add to this list: a new
-/// flag is a new file under `src/flags/`.
-const LEGACY_REGISTRY: &[FeatureFlagSpec] = &[
-    FeatureFlagSpec {
-        name: "automation_outcome_proposals_seam",
-        description: "Read the automation_outcome worker_proposals row before falling back to the legacy \
+/// Priority of the first entry of the central [`EXPERIMENTS`] list; entry `i`
+/// has priority `CENTRAL_EXPERIMENT_PRIORITY_BASE + 10 * i`. Per-file
+/// experiments pick an explicit priority relative to these.
+const CENTRAL_EXPERIMENT_PRIORITY_BASE: u32 = 10;
+
+/// Every experiment, ordered by lane priority: when two experiments in one lane
+/// are switched on, the one with the lower priority runs and the other is
+/// held. Merges the central [`EXPERIMENTS`] list with per-file experiments
+/// (`pub const EXPERIMENT` and `EXPERIMENT_PRIORITY` in a `src/flags/` file);
+/// ties break by key.
+pub static EXPERIMENT_REGISTRY: std::sync::LazyLock<Vec<ExperimentSpec>> =
+    std::sync::LazyLock::new(|| rank_experiments(generated_flags::GENERATED_EXPERIMENTS, EXPERIMENTS));
+
+/// Orders `generated` (explicit priority) and `central` (priority by position)
+/// experiments by priority, ties by key.
+fn rank_experiments(generated: &[(u32, ExperimentSpec)], central: &[ExperimentSpec]) -> Vec<ExperimentSpec> {
+    let mut ranked: Vec<(u32, ExperimentSpec)> = generated.to_vec();
+    ranked.extend(
+        central
+            .iter()
+            .enumerate()
+            .map(|(index, spec)| (CENTRAL_EXPERIMENT_PRIORITY_BASE + 10 * index as u32, *spec)),
+    );
+    ranked.sort_by(|(a, spec_a), (b, spec_b)| a.cmp(b).then_with(|| spec_a.key.cmp(spec_b.key)));
+    ranked.into_iter().map(|(_, spec)| spec).collect()
+}
+
+/// Flags not yet migrated to their own file, each with its written-out rank
+/// (the last is 500). Ranks are explicit so removing an entry never shifts the
+/// rest. Do not add to this list: a new flag is a new file under `src/flags/`.
+const LEGACY_REGISTRY: &[(u32, FeatureFlagSpec)] = &[
+    (
+        210,
+        FeatureFlagSpec {
+            name: "automation_outcome_proposals_seam",
+            description: "Read the automation_outcome worker_proposals row before falling back to the legacy \
              automation: task/skip marker parser, recover_skip_reason, and the \
              find_most_recent_open_task_for_automation open-task recovery heuristic in \
              finalize_automation_triage (design: worker-proposal-api-replace-fragile-worker-to-engine-seams.md) — \
@@ -158,13 +180,16 @@ const LEGACY_REGISTRY: &[FeatureFlagSpec] = &[
              run produced. DEFAULT OFF: enable per \
              operator once the proposal path is validated in staging. Kill switch: set false to restore the \
              pre-migration marker/recovery-only behavior exactly, prompt included.",
-        category: "completion",
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: "pr_created_proposals_seam",
-        description: "Read the pr_created worker_proposals row before falling back to the legacy \
+            category: "completion",
+            default_enabled: false,
+            capability_id: None,
+        },
+    ),
+    (
+        220,
+        FeatureFlagSpec {
+            name: "pr_created_proposals_seam",
+            description: "Read the pr_created worker_proposals row before falling back to the legacy \
              hook-observed StagedPrUrlCache / driver-final-message-prose / cold gh pr list --head \
              reconstruction ladder in on_stop_inner / recheck_for_pr. When on, an execution that already \
              carries an Applied pr_created proposal (submitted via `boss propose pr-created --url ...`, \
@@ -181,13 +206,16 @@ const LEGACY_REGISTRY: &[FeatureFlagSpec] = &[
              handles \"no PR exists at all\", which no declaration can fix. DEFAULT OFF: enable after the \
              proposal path is validated in staging. Kill switch: set false to restore \
              the pre-migration staging-cache/cold-reconstruction-only behavior exactly, prompt included.",
-        category: "completion",
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: "worker_rpc_tier",
-        description: "Enforce the worker RPC tier on the engine's frontend socket (design: \
+            category: "completion",
+            default_enabled: false,
+            capability_id: None,
+        },
+    ),
+    (
+        230,
+        FeatureFlagSpec {
+            name: "worker_rpc_tier",
+            description: "Enforce the worker RPC tier on the engine's frontend socket (design: \
              worker-proposal-api-replace-fragile-worker-to-engine-seams.md, task 3). A connection whose \
              socket peer descends from a registered worker pane shell is classified `RpcTier::Worker` and \
              confined to the worker verb policy: taxonomy reads, `SubmitProposal`/`ListProposals`, and the \
@@ -200,13 +228,16 @@ const LEGACY_REGISTRY: &[FeatureFlagSpec] = &[
              worker pane. Kill switch: set false to return ordinary worker connections to `RpcTier::User` \
              without a rebuild. Progression connections always enforce their tier policy and sanitization, \
              regardless of this flag.",
-        category: "worker-isolation",
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: "progression_agents",
-        description: "Let the engine spend an administrative `progression` agent on any non-parked work item \
+            category: "worker-isolation",
+            default_enabled: false,
+            capability_id: None,
+        },
+    ),
+    (
+        240,
+        FeatureFlagSpec {
+            name: "progression_agents",
+            description: "Let the engine spend an administrative `progression` agent on any non-parked work item \
              that is stuck, has no live work, and is not waiting on a human (design: \
              task-persistence-parking-and-autonomous-progression.md, section 2). When on, the \
              `progression_sweep` reads the `progression_candidates` view every \
@@ -219,13 +250,16 @@ const LEGACY_REGISTRY: &[FeatureFlagSpec] = &[
              and cannot spawn. The stuck report and `bossctl dispatch diagnose` read the same candidate view \
              whether or not this flag is on. Kill switch: set false to stop minting; rows already minted \
              stay `ready` until they are cancelled.",
-        category: "progression",
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: CONFLICT_RESOLUTION_DEFERRAL_FLAG,
-        description: "Resolve merge conflicts just in time (tools/boss/docs/conflict-resolution-deferral.md; \
+            category: "progression",
+            default_enabled: false,
+            capability_id: None,
+        },
+    ),
+    (
+        250,
+        FeatureFlagSpec {
+            name: CONFLICT_RESOLUTION_DEFERRAL_FLAG,
+            description: "Resolve merge conflicts just in time (tools/boss/docs/conflict-resolution-deferral.md; \
              investigation: docs/investigations/merge-conflict-sources-and-remedies.md, idea E4). When on, a \
              conflict detected on a PR nobody has asked to merge is recorded in the `conflict_resolutions` ledger \
              as `deferred` and shown on the card as conflicted with its resolution waiting for a merge request, \
@@ -235,51 +269,66 @@ const LEGACY_REGISTRY: &[FeatureFlagSpec] = &[
              by `conflict_resolution_deferral_ab_split`. DEFAULT OFF: every conflict is resolved on detection. \
              Kill switch: set false and every deferred conflict is released to the normal resolution path on the \
              next merge-poller pass.",
-        category: "conflict",
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: CONFLICT_RESOLUTION_DEFERRAL_AB_SPLIT_FLAG,
-        description: "Run `conflict_resolution_deferral` as an A/B experiment split by PR-number parity \
+            category: "conflict",
+            default_enabled: false,
+            capability_id: None,
+        },
+    ),
+    (
+        260,
+        FeatureFlagSpec {
+            name: CONFLICT_RESOLUTION_DEFERRAL_AB_SPLIT_FLAG,
+            description: "Run `conflict_resolution_deferral` as an A/B experiment split by PR-number parity \
              (investigation: docs/investigations/merge-conflict-sources-and-remedies.md, experiment 5). When on, \
              only odd-numbered PRs are deferred (treatment arm); even-numbered PRs, and PRs whose number cannot \
              be read, are resolved on detection (control arm). Each ledger row records the arm it was assigned, \
              so the arms can be compared on resolutions per merged PR, time from merge request to merge, and \
              how often a deferred conflict needed a human. Has no effect while `conflict_resolution_deferral` \
              is off. DEFAULT ON, so enabling deferral starts the experiment; set false to defer every PR.",
-        category: "conflict",
-        default_enabled: true,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: TOKEN_EXPERIMENTS_FLAG,
-        description: "Master switch for the token-consumption experiments (tools/boss/docs/token-experiments.md). \
+            category: "conflict",
+            default_enabled: true,
+            capability_id: None,
+        },
+    ),
+    (
+        270,
+        FeatureFlagSpec {
+            name: TOKEN_EXPERIMENTS_FLAG,
+            description: "Master switch for the token-consumption experiments (tools/boss/docs/token-experiments.md). \
              Each experiment is its own pair of flags in this category: `<key>` starts it (off by default) and \
              `<key>_ab_split` chooses between half of PR families (on, the default) and all of them. While this \
              switch is off every experiment resolves to off at once: new launches get the behaviour they had before \
              the experiments existed and nothing is recorded for them. A worker that is already running keeps the \
              brief and launch options it started with. DEFAULT ON, which changes nothing by itself because every \
              experiment ships off; set false to stop all of them with one click.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: true,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: POST_MERGE_REVIEW_SLIM_EXPERIMENT,
-        description: "Slim post-merge reviews: medium effort, embedded landed diff without lockfiles, and no recursive post-merge review of review-minted follow-ups. Requires review_batch_fanout. Ships inert; turn off to stop the treatment on subsequent launches and admission decisions.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: POST_MERGE_REVIEW_SLIM_AB_SPLIT_FLAG,
-        description: "Split post_merge_review_slim across half of PR families. Turn off to treat every family while the experiment is enabled.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: true,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: true,
+            capability_id: None,
+        },
+    ),
+    (
+        280,
+        FeatureFlagSpec {
+            name: POST_MERGE_REVIEW_SLIM_EXPERIMENT,
+            description: "Slim post-merge reviews: medium effort, embedded landed diff without lockfiles, and no recursive post-merge review of review-minted follow-ups. Requires review_batch_fanout. Ships inert; turn off to stop the treatment on subsequent launches and admission decisions.",
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: false,
+            capability_id: None,
+        },
+    ),
+    (
+        290,
+        FeatureFlagSpec {
+            name: POST_MERGE_REVIEW_SLIM_AB_SPLIT_FLAG,
+            description: "Split post_merge_review_slim across half of PR families. Turn off to treat every family while the experiment is enabled.",
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: true,
+            capability_id: None,
+        },
+    ),
+    (
+        300,
+        FeatureFlagSpec {
         name: TERSE_WORKER_OUTPUT_EXPERIMENT,
         description: "Experiment `terse_worker_output` (lane `worker_prompt`, held behind \
              `blocking_waits`). Treated Standard workers on every driver are told not to narrate, announce next \
@@ -295,7 +344,10 @@ const LEGACY_REGISTRY: &[FeatureFlagSpec] = &[
         default_enabled: false,
         capability_id: None,
     },
-    FeatureFlagSpec {
+    ),
+    (
+        310,
+        FeatureFlagSpec {
         name: TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG,
         description: "Run `terse_worker_output` as an A/B experiment on half of PR families, chosen by a stable hash \
              of the PR family and the experiment key. A work item and all of its revisions, reviews and guides share \
@@ -306,9 +358,12 @@ const LEGACY_REGISTRY: &[FeatureFlagSpec] = &[
         default_enabled: true,
         capability_id: None,
     },
-    FeatureFlagSpec {
-        name: DELTA_REREVIEW_EXPERIMENT,
-        description: "Experiment `delta_rereview` (token-consumption investigation R2 step 1; lane \
+    ),
+    (
+        340,
+        FeatureFlagSpec {
+            name: DELTA_REREVIEW_EXPERIMENT,
+            description: "Experiment `delta_rereview` (token-consumption investigation R2 step 1; lane \
              `pre_merge_review`, requires `review_batch_fanout`). For treated PR families, pre-merge review \
              rounds after the first use one Light-tier reviewer with no consolidating supervisor and a delta \
              brief carrying the prior round's findings, the diff since the last reviewed commit, the PR \
@@ -318,24 +373,30 @@ const LEGACY_REGISTRY: &[FeatureFlagSpec] = &[
              record. Has no effect while `token_experiments` or `review_batch_fanout` is off, and is held back \
              while another experiment in the `pre_merge_review` lane is also on. DEFAULT OFF: ships inert. \
              Kill switch: set false and the next repeat-review admission uses the full fan-out batch.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: DELTA_REREVIEW_AB_SPLIT_FLAG,
-        description: "Run `delta_rereview` as an A/B experiment on half of PR families, chosen by a stable hash of \
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: false,
+            capability_id: None,
+        },
+    ),
+    (
+        350,
+        FeatureFlagSpec {
+            name: DELTA_REREVIEW_AB_SPLIT_FLAG,
+            description: "Run `delta_rereview` as an A/B experiment on half of PR families, chosen by a stable hash of \
              the PR family and the experiment key. A work item and all of its revisions, reviews and guides share \
              one arm. On: half of families are treated and the rest are control. Off: every family is treated. Has \
              no effect while `delta_rereview` or `review_batch_fanout` is off. DEFAULT ON, so switching \
              `delta_rereview` on starts the split; turn this off to treat every family.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: true,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
-        description: "Experiment `claude_lean_environment` (token-consumption investigation R3 step 1; no lane). \
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: true,
+            capability_id: None,
+        },
+    ),
+    (
+        360,
+        FeatureFlagSpec {
+            name: CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
+            description: "Experiment `claude_lean_environment` (token-consumption investigation R3 step 1; no lane). \
              Treated Claude workers of every kind launch with skills and slash commands disabled \
              (`--disable-slash-commands`), no inherited MCP servers (`--strict-mcp-config`), setting sources \
              restricted to `project,local` (excluding the user-level `CLAUDE.md` while keeping project rules and \
@@ -346,24 +407,30 @@ const LEGACY_REGISTRY: &[FeatureFlagSpec] = &[
              Usage window. Has no effect while `token_experiments` is off. DEFAULT OFF: ships inert. Kill switch: \
              set false and the next launch gets today's launch line; a worker already running keeps the one it \
              started with.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG,
-        description: "Run `claude_lean_environment` as an A/B experiment on half of PR families, chosen by a stable \
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: false,
+            capability_id: None,
+        },
+    ),
+    (
+        370,
+        FeatureFlagSpec {
+            name: CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG,
+            description: "Run `claude_lean_environment` as an A/B experiment on half of PR families, chosen by a stable \
              hash of the PR family and the experiment key. A work item and all of its revisions, reviews and guides \
              share one arm. On: half of families are treated and the rest are control. Off: every family is \
              treated. Has no effect while `claude_lean_environment` is off. DEFAULT ON, so switching \
              `claude_lean_environment` on starts the split; turn this off to treat every family.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: true,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: REVIEW_GUIDE_WHEN_READY_EXPERIMENT,
-        description: "Experiment `review_guide_when_ready` (token-consumption investigation R6; no lane). For a \
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: true,
+            capability_id: None,
+        },
+    ),
+    (
+        380,
+        FeatureFlagSpec {
+            name: REVIEW_GUIDE_WHEN_READY_EXPERIMENT,
+            description: "Experiment `review_guide_when_ready` (token-consumption investigation R6; no lane). For a \
              treated PR family a new source capture no longer starts a review guide. One guide is generated when \
              the PR is ready for a person (no live review batch or revision, required checks green as the merge \
              poller sees them) or when someone opens the PR's guide and none exists for its current comparison, \
@@ -372,76 +439,103 @@ const LEGACY_REGISTRY: &[FeatureFlagSpec] = &[
              family's arm. Has no effect while `token_experiments` is off. DEFAULT \
              OFF: ships inert. Kill switch: set false and the next capture and the next guide launch behave as \
              before; a guide already running keeps the effort it started with.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: REVIEW_GUIDE_WHEN_READY_AB_SPLIT_FLAG,
-        description: "Run `review_guide_when_ready` as an A/B experiment on half of PR families, chosen by a stable \
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: false,
+            capability_id: None,
+        },
+    ),
+    (
+        390,
+        FeatureFlagSpec {
+            name: REVIEW_GUIDE_WHEN_READY_AB_SPLIT_FLAG,
+            description: "Run `review_guide_when_ready` as an A/B experiment on half of PR families, chosen by a stable \
              hash of the PR family and the experiment key. On: half of families are treated and the rest are \
              control. Off: every family is treated. Has no effect while `review_guide_when_ready` is off. DEFAULT \
              ON, so switching `review_guide_when_ready` on starts the split; turn this off to treat every family.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: true,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: SUPERVISOR_STANDARD_TIER_EXPERIMENT,
-        description: "Experiment `supervisor_standard_tier` (token-consumption investigation R9; no lane). The consolidating review supervisor of a treated PR family runs on the Balanced model tier (Sonnet on Claude) whatever the batch's review profile; control supervisors keep the profile's tier. First-round reviewers are never changed. Which families are treated is decided by `supervisor_standard_tier_ab_split`, and every launch records its family's arm so the arms can be compared in the Token Usage window by model. Has no effect while `token_experiments` is off. DEFAULT OFF: ships inert. Kill switch: set false and the next supervisor launch gets the profile's tier; a supervisor already running keeps its model.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: SUPERVISOR_STANDARD_TIER_AB_SPLIT_FLAG,
-        description: "Run `supervisor_standard_tier` as an A/B experiment on half of PR families, chosen by a stable hash of the PR family and the experiment key. A work item and all of its revisions, reviews and guides share one arm. On: half of families are treated and the rest are control. Off: every family is treated. Has no effect while `supervisor_standard_tier` is off. DEFAULT ON, so switching `supervisor_standard_tier` on starts the split; turn this off to treat every family.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: true,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: CI_FIX_STANDARD_TIER_EXPERIMENT,
-        description: "Experiment `ci_fix_standard_tier` (token-consumption investigation R9; no lane). A CI-fix revision minted with no failure evidence (a queue rejection with no failing check attached, pinned to investigation reasoning on the row) launches with standard reasoning at `medium` effort for a treated PR family instead of the investigation tier. A CI-fix revision with a failed check attached is already standard and is not changed. Which families are treated is decided by `ci_fix_standard_tier_ab_split`, and every launch records its family's arm so the arms can be compared in the Token Usage window. Has no effect while `token_experiments` is off. DEFAULT OFF: ships inert. Kill switch: set false and the next launch (including a retry) gets the revision's investigation tier; a worker already running keeps the model and effort it started with.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG,
-        description: "Run `ci_fix_standard_tier` as an A/B experiment on half of PR families, chosen by a stable hash of the PR family and the experiment key. A work item and all of its revisions, reviews and guides share one arm. On: half of families are treated and the rest are control. Off: every family is treated. Has no effect while `ci_fix_standard_tier` is off. DEFAULT ON, so switching `ci_fix_standard_tier` on starts the split; turn this off to treat every family.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: true,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: INVESTIGATION_ROUTING_EXPERIMENT,
-        description: "Experiment `investigation_routing` (token-consumption investigation R9; no lane). For a treated PR family on the Claude driver, a design or investigation run at `large` effort launches at Claude `high` instead of `xhigh`, and one at `small` or `medium` effort launches on the investigation model (Opus) instead of the design model (Fable). An explicit design `xhigh` setting, a model pin and every other effort level are unchanged, and first-round Deep reviewers stay on Opus. Which families are treated is decided by `investigation_routing_ab_split`, and every launch records its family's arm so the arms can be compared in the Token Usage window by effort and model. Has no effect while `token_experiments` is off. DEFAULT OFF: ships inert. Kill switch: set false and the next launch gets today's routing; a worker already running keeps the model and effort it started with.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: INVESTIGATION_ROUTING_AB_SPLIT_FLAG,
-        description: "Run `investigation_routing` as an A/B experiment on half of PR families, chosen by a stable hash of the PR family and the experiment key. A work item and all of its revisions, reviews and guides share one arm. On: half of families are treated and the rest are control. Off: every family is treated. Has no effect while `investigation_routing` is off. DEFAULT ON, so switching `investigation_routing` on starts the split; turn this off to treat every family.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: true,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: COORDINATOR_NATIVE_CHAT_FLAG,
-        description: "Run the coordinator session on the ACP chat backend (`boss-agent-host` + Claude ACP adapter) \
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: true,
+            capability_id: None,
+        },
+    ),
+    (
+        400,
+        FeatureFlagSpec {
+            name: SUPERVISOR_STANDARD_TIER_EXPERIMENT,
+            description: "Experiment `supervisor_standard_tier` (token-consumption investigation R9; no lane). The consolidating review supervisor of a treated PR family runs on the Balanced model tier (Sonnet on Claude) whatever the batch's review profile; control supervisors keep the profile's tier. First-round reviewers are never changed. Which families are treated is decided by `supervisor_standard_tier_ab_split`, and every launch records its family's arm so the arms can be compared in the Token Usage window by model. Has no effect while `token_experiments` is off. DEFAULT OFF: ships inert. Kill switch: set false and the next supervisor launch gets the profile's tier; a supervisor already running keeps its model.",
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: false,
+            capability_id: None,
+        },
+    ),
+    (
+        410,
+        FeatureFlagSpec {
+            name: SUPERVISOR_STANDARD_TIER_AB_SPLIT_FLAG,
+            description: "Run `supervisor_standard_tier` as an A/B experiment on half of PR families, chosen by a stable hash of the PR family and the experiment key. A work item and all of its revisions, reviews and guides share one arm. On: half of families are treated and the rest are control. Off: every family is treated. Has no effect while `supervisor_standard_tier` is off. DEFAULT ON, so switching `supervisor_standard_tier` on starts the split; turn this off to treat every family.",
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: true,
+            capability_id: None,
+        },
+    ),
+    (
+        420,
+        FeatureFlagSpec {
+            name: CI_FIX_STANDARD_TIER_EXPERIMENT,
+            description: "Experiment `ci_fix_standard_tier` (token-consumption investigation R9; no lane). A CI-fix revision minted with no failure evidence (a queue rejection with no failing check attached, pinned to investigation reasoning on the row) launches with standard reasoning at `medium` effort for a treated PR family instead of the investigation tier. A CI-fix revision with a failed check attached is already standard and is not changed. Which families are treated is decided by `ci_fix_standard_tier_ab_split`, and every launch records its family's arm so the arms can be compared in the Token Usage window. Has no effect while `token_experiments` is off. DEFAULT OFF: ships inert. Kill switch: set false and the next launch (including a retry) gets the revision's investigation tier; a worker already running keeps the model and effort it started with.",
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: false,
+            capability_id: None,
+        },
+    ),
+    (
+        430,
+        FeatureFlagSpec {
+            name: CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG,
+            description: "Run `ci_fix_standard_tier` as an A/B experiment on half of PR families, chosen by a stable hash of the PR family and the experiment key. A work item and all of its revisions, reviews and guides share one arm. On: half of families are treated and the rest are control. Off: every family is treated. Has no effect while `ci_fix_standard_tier` is off. DEFAULT ON, so switching `ci_fix_standard_tier` on starts the split; turn this off to treat every family.",
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: true,
+            capability_id: None,
+        },
+    ),
+    (
+        440,
+        FeatureFlagSpec {
+            name: INVESTIGATION_ROUTING_EXPERIMENT,
+            description: "Experiment `investigation_routing` (token-consumption investigation R9; no lane). For a treated PR family on the Claude driver, a design or investigation run at `large` effort launches at Claude `high` instead of `xhigh`, and one at `small` or `medium` effort launches on the investigation model (Opus) instead of the design model (Fable). An explicit design `xhigh` setting, a model pin and every other effort level are unchanged, and first-round Deep reviewers stay on Opus. Which families are treated is decided by `investigation_routing_ab_split`, and every launch records its family's arm so the arms can be compared in the Token Usage window by effort and model. Has no effect while `token_experiments` is off. DEFAULT OFF: ships inert. Kill switch: set false and the next launch gets today's routing; a worker already running keeps the model and effort it started with.",
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: false,
+            capability_id: None,
+        },
+    ),
+    (
+        450,
+        FeatureFlagSpec {
+            name: INVESTIGATION_ROUTING_AB_SPLIT_FLAG,
+            description: "Run `investigation_routing` as an A/B experiment on half of PR families, chosen by a stable hash of the PR family and the experiment key. A work item and all of its revisions, reviews and guides share one arm. On: half of families are treated and the rest are control. Off: every family is treated. Has no effect while `investigation_routing` is off. DEFAULT ON, so switching `investigation_routing` on starts the split; turn this off to treat every family.",
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: true,
+            capability_id: None,
+        },
+    ),
+    (
+        460,
+        FeatureFlagSpec {
+            name: COORDINATOR_NATIVE_CHAT_FLAG,
+            description: "Run the coordinator session on the ACP chat backend (`boss-agent-host` + Claude ACP adapter) \
              instead of an interactive terminal pane on the next coordinator start or reset (does not kill a running \
              coordinator). DEFAULT OFF. The backend is usable: the native chat panel sends messages, shows tool \
              activity and answers permission requests. It stays off by default while the panel is rolled out. \
              Disable and reset the coordinator to return to the terminal backend.",
-        category: "coordinator",
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: REVISION_GATE_BAR_EXPERIMENT,
-        description: "Experiment `revision_gate_bar` (token-consumption investigation R2 step 3; lane \
+            category: "coordinator",
+            default_enabled: false,
+            capability_id: None,
+        },
+    ),
+    (
+        470,
+        FeatureFlagSpec {
+            name: REVISION_GATE_BAR_EXPERIMENT,
+            description: "Experiment `revision_gate_bar` (token-consumption investigation R2 step 3; lane \
              `pre_merge_review`). For treated PR families, a pre-merge review finding in one of the four \
              always-on categories (regression, duplication, deferred scope, agent-isms) mints a revision only \
              at medium severity or above. Critical and high findings always mint one. Findings below the bar \
@@ -450,24 +544,30 @@ const LEGACY_REGISTRY: &[FeatureFlagSpec] = &[
              record. Has no effect while `token_experiments` is off, and is held back while another experiment \
              in the `pre_merge_review` lane is also on. DEFAULT OFF: ships inert. Kill switch: set false and \
              the next verdict uses today's gate.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: REVISION_GATE_BAR_AB_SPLIT_FLAG,
-        description: "Run `revision_gate_bar` as an A/B experiment on half of PR families, chosen by a stable hash \
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: false,
+            capability_id: None,
+        },
+    ),
+    (
+        480,
+        FeatureFlagSpec {
+            name: REVISION_GATE_BAR_AB_SPLIT_FLAG,
+            description: "Run `revision_gate_bar` as an A/B experiment on half of PR families, chosen by a stable hash \
              of the PR family and the experiment key. A work item and all of its revisions, reviews and guides \
              share one arm. On: half of families are treated and the rest are control. Off: every family is \
              treated. Has no effect while `revision_gate_bar` is off. DEFAULT ON, so switching \
              `revision_gate_bar` on starts the split; turn this off to treat every family.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: true,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: MIN_REVIEW_CHANGED_LINES_EXPERIMENT,
-        description: "Experiment `min_review_changed_lines` (token-consumption investigation R2 step 2; lane \
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: true,
+            capability_id: None,
+        },
+    ),
+    (
+        490,
+        FeatureFlagSpec {
+            name: MIN_REVIEW_CHANGED_LINES_EXPERIMENT,
+            description: "Experiment `min_review_changed_lines` (token-consumption investigation R2 step 2; lane \
              `pre_merge_review`). For treated PR families, a revision push that changes fewer than 10 lines \
              since the last reviewed commit does not trigger a re-review, and is recorded with the existing \
              no-op skip outcome. A PR's first review is never skipped. A larger `BOSS_MIN_REVIEW_CHANGED_LINES` \
@@ -476,22 +576,28 @@ const LEGACY_REGISTRY: &[FeatureFlagSpec] = &[
              its family's arm in the execution's launch record. Has no effect while `token_experiments` is \
              off, and is held back while another experiment in the `pre_merge_review` lane is also on. \
              DEFAULT OFF: ships inert. Kill switch: set false and the next push uses today's threshold.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG,
-        description: "Run `min_review_changed_lines` as an A/B experiment on half of PR families, chosen by a \
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: false,
+            capability_id: None,
+        },
+    ),
+    (
+        500,
+        FeatureFlagSpec {
+            name: MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG,
+            description: "Run `min_review_changed_lines` as an A/B experiment on half of PR families, chosen by a \
              stable hash of the PR family and the experiment key. A work item and all of its revisions, reviews \
              and guides share one arm. On: half of families are treated and the rest are control. Off: every \
              family is treated. Has no effect while `min_review_changed_lines` is off. DEFAULT ON, so \
              switching `min_review_changed_lines` on starts the split; turn this off to treat every family.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: true,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: true,
+            capability_id: None,
+        },
+    ),
+    (
+        510,
+        FeatureFlagSpec {
         name: BLOCKING_WAITS_EXPERIMENT,
         description: "Experiment `blocking_waits` (token-consumption investigation R4 steps 1 and 3; lane \
              `worker_prompt`). Treated Claude Standard workers are told that a command expected to outlast the \
@@ -508,17 +614,21 @@ const LEGACY_REGISTRY: &[FeatureFlagSpec] = &[
         default_enabled: false,
         capability_id: None,
     },
-    FeatureFlagSpec {
-        name: BLOCKING_WAITS_AB_SPLIT_FLAG,
-        description: "Run `blocking_waits` as an A/B experiment on half of PR families, chosen by a stable hash of \
-             the PR family and the experiment key. A work item and all of its revisions, reviews and guides share \
-             one arm. On: half of families are treated and the rest are control. Off: every family is treated. Has \
-             no effect while `blocking_waits` is off. DEFAULT ON, so switching `blocking_waits` on starts the \
-             split; turn this off to treat every family.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: true,
-        capability_id: None,
-    },
+    ),
+    (
+        520,
+        FeatureFlagSpec {
+            name: BLOCKING_WAITS_AB_SPLIT_FLAG,
+            description: "Run `blocking_waits` as an A/B experiment on half of PR families, chosen by a stable hash of \
+                 the PR family and the experiment key. A work item and all of its revisions, reviews and guides share \
+                 one arm. On: half of families are treated and the rest are control. Off: every family is treated. Has \
+                 no effect while `blocking_waits` is off. DEFAULT ON, so switching `blocking_waits` on starts the \
+                 split; turn this off to treat every family.",
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: true,
+            capability_id: None,
+        },
+    ),
 ];
 
 /// Master switch for just-in-time merge-conflict resolution. See the
@@ -903,7 +1013,13 @@ mod tests {
         let all = generated_flags::GENERATED
             .iter()
             .map(|(_, spec)| spec.name)
-            .chain(LEGACY_REGISTRY.iter().map(|spec| spec.name));
+            .chain(
+                generated_flags::GENERATED_COMPANIONS
+                    .iter()
+                    .flat_map(|c| c.iter())
+                    .map(|(_, spec)| spec.name),
+            )
+            .chain(LEGACY_REGISTRY.iter().map(|(_, spec)| spec.name));
         for name in all {
             assert!(seen.insert(name), "duplicate feature flag key: {name}");
         }
@@ -914,12 +1030,112 @@ mod tests {
     fn per_file_flags_keep_their_original_order_ahead_of_legacy_flags() {
         let names: Vec<&str> = REGISTRY.iter().map(|spec| spec.name).collect();
         assert_eq!(&names[..MIGRATED_ORDER.len()], &MIGRATED_ORDER);
-        assert_eq!(names[MIGRATED_ORDER.len()], LEGACY_REGISTRY[0].name);
+        assert_eq!(names[MIGRATED_ORDER.len()], LEGACY_REGISTRY[0].1.name);
+    }
+
+    #[test]
+    fn registry_order_is_pinned_in_full() {
+        let expected: Vec<&str> = MIGRATED_ORDER
+            .iter()
+            .copied()
+            .chain([
+                "automation_outcome_proposals_seam",
+                "pr_created_proposals_seam",
+                "worker_rpc_tier",
+                "progression_agents",
+                CONFLICT_RESOLUTION_DEFERRAL_FLAG,
+                CONFLICT_RESOLUTION_DEFERRAL_AB_SPLIT_FLAG,
+                TOKEN_EXPERIMENTS_FLAG,
+                POST_MERGE_REVIEW_SLIM_EXPERIMENT,
+                POST_MERGE_REVIEW_SLIM_AB_SPLIT_FLAG,
+                BATCHED_SEARCH_EXPERIMENT,
+                BATCHED_SEARCH_AB_SPLIT_FLAG,
+                WORKER_AUTOCOMPACT_EXPERIMENT,
+                WORKER_AUTOCOMPACT_AB_SPLIT_FLAG,
+                DELTA_REREVIEW_EXPERIMENT,
+                DELTA_REREVIEW_AB_SPLIT_FLAG,
+                CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
+                CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG,
+                REVIEW_GUIDE_WHEN_READY_EXPERIMENT,
+                REVIEW_GUIDE_WHEN_READY_AB_SPLIT_FLAG,
+                SUPERVISOR_STANDARD_TIER_EXPERIMENT,
+                SUPERVISOR_STANDARD_TIER_AB_SPLIT_FLAG,
+                CI_FIX_STANDARD_TIER_EXPERIMENT,
+                CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG,
+                INVESTIGATION_ROUTING_EXPERIMENT,
+                INVESTIGATION_ROUTING_AB_SPLIT_FLAG,
+                COORDINATOR_NATIVE_CHAT_FLAG,
+                REVISION_GATE_BAR_EXPERIMENT,
+                REVISION_GATE_BAR_AB_SPLIT_FLAG,
+                MIN_REVIEW_CHANGED_LINES_EXPERIMENT,
+                MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG,
+            ])
+            .collect();
+        let names: Vec<&str> = REGISTRY.iter().map(|spec| spec.name).collect();
+        assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn legacy_ranks_are_strictly_increasing_and_above_migrated_ranks() {
+        let ranks: Vec<u32> = LEGACY_REGISTRY.iter().map(|(rank, _)| *rank).collect();
+        assert!(
+            ranks.windows(2).all(|w| w[0] < w[1]),
+            "legacy ranks must increase: {ranks:?}"
+        );
+        let highest_migrated = generated_flags::GENERATED
+            .iter()
+            .map(|(rank, _)| *rank)
+            .max()
+            .unwrap_or(0);
+        assert!(ranks[0] > highest_migrated || highest_migrated <= 200);
+    }
+
+    fn experiment(key: &'static str, lane: Option<ExperimentLane>) -> ExperimentSpec {
+        ExperimentSpec {
+            key,
+            lane,
+            requires: &[],
+            splits: true,
+        }
+    }
+
+    #[test]
+    fn central_experiments_keep_their_order_when_no_experiment_files_exist() {
+        let ranked = rank_experiments(&[], EXPERIMENTS);
+        assert_eq!(ranked, EXPERIMENTS);
+    }
+
+    #[test]
+    fn per_file_experiment_priority_decides_lane_precedence_against_central_entries() {
+        let central = [
+            experiment("first", Some(ExperimentLane::WorkerPrompt)),
+            experiment("second", Some(ExperimentLane::WorkerPrompt)),
+        ];
+        let ahead = experiment("ahead", Some(ExperimentLane::WorkerPrompt));
+        let between = experiment("between", Some(ExperimentLane::WorkerPrompt));
+        let behind = experiment("behind", Some(ExperimentLane::WorkerPrompt));
+        let generated = [
+            (CENTRAL_EXPERIMENT_PRIORITY_BASE + 5, between),
+            (1, ahead),
+            (1000, behind),
+        ];
+        let keys: Vec<&str> = rank_experiments(&generated, &central)
+            .iter()
+            .map(|spec| spec.key)
+            .collect();
+        assert_eq!(keys, ["ahead", "first", "between", "second", "behind"]);
+    }
+
+    #[test]
+    fn experiment_priority_ties_break_by_key() {
+        let generated = [(7, experiment("zeta", None)), (7, experiment("alpha", None))];
+        let keys: Vec<&str> = rank_experiments(&generated, &[]).iter().map(|spec| spec.key).collect();
+        assert_eq!(keys, ["alpha", "zeta"]);
     }
 
     #[test]
     fn every_experiment_has_its_flag_and_ab_split_companion() {
-        for experiment in EXPERIMENTS {
+        for experiment in EXPERIMENT_REGISTRY.iter() {
             assert!(
                 REGISTRY.iter().any(|spec| spec.name == experiment.key),
                 "experiment `{}` has no flag",

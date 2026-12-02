@@ -66,9 +66,33 @@ under Cargo), so neither `lib.rs` nor `BUILD.bazel` names the flag and two
 PRs adding flags never conflict. The file name is the module name, so use
 the flag name. Each file is spliced into a module, so use `//` comments, not
 `//!`. `REGISTRY` is the per-file flags merged with the older central list
-by `RANK` (ties by name); pick a rank at or above the current highest to
-append at the end. Do not add to `LEGACY_REGISTRY` in `src/lib.rs`: it holds
-flags not yet moved to their own file, which keep rank `210 + 10 * index`.
+by `RANK` (ties by name). The highest rank in use is `500`, the last entry of
+`LEGACY_REGISTRY`; pick a rank above it to append at the end. Do not add to
+`LEGACY_REGISTRY` in `src/lib.rs`: it holds flags not yet moved to their own
+file, each with a written-out rank (210, 220, …), so moving one into its own
+file means copying that rank and never shifts the others. `registry_order_is_pinned_in_full`
+fails if the pane order changes.
+
+**Experiments and companion flags.** A `src/flags/` file may also declare,
+alongside or instead of `SPEC`:
+
+```rust
+use crate::{ExperimentLane, ExperimentSpec, FeatureFlagSpec};
+
+pub const EXPERIMENT_PRIORITY: u32 = 15; // lower wins a lane first
+pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
+    key: "your_experiment",
+    lane: Some(ExperimentLane::WorkerPrompt),
+    requires: &[],
+    splits: true,
+};
+// Companion flags (e.g. the `_ab_split` flag), each with a rank.
+pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[/* ... */];
+```
+
+The build collects them into `EXPERIMENT_REGISTRY` (ordered by priority, ties
+by key; the central `EXPERIMENTS` list holds priorities 10, 20, …) and
+`REGISTRY`. Lane precedence is the priority order, not file order.
 
 **2. Check it at the consumer site.** Anywhere the engine wants to
 gate optional behaviour:

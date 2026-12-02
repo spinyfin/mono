@@ -28,6 +28,8 @@ use std::collections::BTreeMap;
 
 use anyhow::{Result, bail};
 
+use crate::EXPERIMENT_REGISTRY;
+
 use crate::FeatureFlagsStore;
 
 /// Master switch for every experiment. Off resolves every experiment to
@@ -732,13 +734,13 @@ impl<K: Into<String>> FromIterator<(K, ExperimentArm)> for ExperimentArmSet {
 impl FeatureFlagsStore {
     /// What `key` is doing right now, from the live flag values.
     pub fn experiment_state(&self, key: &str) -> ExperimentState {
-        experiment_state(EXPERIMENTS, key, &|name| self.is_enabled(name))
+        experiment_state(&EXPERIMENT_REGISTRY, key, &|name| self.is_enabled(name))
     }
 
     /// Every registered experiment and where it stands right now, from the
     /// live flag values.
     pub fn list_experiments(&self) -> Vec<ExperimentListing> {
-        list_experiments(EXPERIMENTS, &|name| self.is_enabled(name))
+        list_experiments(&EXPERIMENT_REGISTRY, &|name| self.is_enabled(name))
     }
 
     /// Whether a family whose bucket for `key` is `bucket` is treated by `key`
@@ -753,14 +755,14 @@ impl FeatureFlagsStore {
     /// The arm set a family launches under right now. `bucket_for_key` is the
     /// family's bucket for one experiment key.
     pub fn resolve_experiment_arms(&self, bucket_for_key: impl Fn(&str) -> u8) -> ExperimentArmSet {
-        resolve_arms(EXPERIMENTS, &|name| self.is_enabled(name), &bucket_for_key)
+        resolve_arms(&EXPERIMENT_REGISTRY, &|name| self.is_enabled(name), &bucket_for_key)
     }
 
     /// The arm set the coordinator session launches under right now.
     /// Coordinator-lane experiments only; all-or-nothing (treatment or off).
     /// See [`resolve_coordinator_arms`].
     pub fn resolve_coordinator_experiment_arms(&self) -> ExperimentArmSet {
-        resolve_coordinator_arms(EXPERIMENTS, &|name| self.is_enabled(name))
+        resolve_coordinator_arms(&EXPERIMENT_REGISTRY, &|name| self.is_enabled(name))
     }
 
     /// Rewrite every key of `arms` whose experiment is not running now to
@@ -1358,10 +1360,10 @@ mod tests {
         assert_eq!(retired.on, "2026-12-01");
         assert_eq!(retired.outcome, RetiredExperimentOutcome::Adopted);
         assert_eq!(
-            experiment_state(EXPERIMENTS, WORKER_AUTOCOMPACT_EXPERIMENT, &|_| true),
+            experiment_state(&EXPERIMENT_REGISTRY, WORKER_AUTOCOMPACT_EXPERIMENT, &|_| true),
             ExperimentState::Off
         );
-        let resolved = resolve_arms(EXPERIMENTS, &|_| true, &|_| 0);
+        let resolved = resolve_arms(&EXPERIMENT_REGISTRY, &|_| true, &|_| 0);
         assert!(!resolved.is_treated(WORKER_AUTOCOMPACT_EXPERIMENT));
         assert_eq!(resolved.get(WORKER_AUTOCOMPACT_EXPERIMENT), None);
     }
@@ -1486,9 +1488,9 @@ mod tests {
         ];
         let flag = |name: &str| on.contains(&name);
         for key in [REVIEW_GUIDE_WHEN_READY_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT] {
-            assert_eq!(experiment_state(EXPERIMENTS, key, &flag), ExperimentState::All, "{key}");
+            assert_eq!(experiment_state(&EXPERIMENT_REGISTRY, key, &flag), ExperimentState::All, "{key}");
         }
-        let resolved = resolve_arms(EXPERIMENTS, &flag, &|_| 0);
+        let resolved = resolve_arms(&EXPERIMENT_REGISTRY, &flag, &|_| 0);
         assert!(resolved.is_treated(REVIEW_GUIDE_WHEN_READY_EXPERIMENT));
         assert!(resolved.is_treated(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT));
         assert!(!resolved.is_treated(BATCHED_SEARCH_EXPERIMENT));

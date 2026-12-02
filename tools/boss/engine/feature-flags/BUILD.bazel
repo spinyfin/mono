@@ -26,7 +26,19 @@ files=$$(for f in $(SRCS); do echo "$$f"; done | sort)
   echo 'pub(crate) const GENERATED: &[(u32, crate::FeatureFlagSpec)] = &['
   for f in $$files; do
     m=$$(basename "$$f" .rs)
-    echo "    ($$m::RANK, $$m::SPEC),"
+    if grep -q '^pub const SPEC:' "$$f"; then echo "    ($$m::RANK, $$m::SPEC),"; fi
+  done
+  echo '];'
+  echo 'pub(crate) const GENERATED_COMPANIONS: &[&[(u32, crate::FeatureFlagSpec)]] = &['
+  for f in $$files; do
+    m=$$(basename "$$f" .rs)
+    if grep -q '^pub const COMPANIONS:' "$$f"; then echo "    $$m::COMPANIONS,"; fi
+  done
+  echo '];'
+  echo 'pub(crate) const GENERATED_EXPERIMENTS: &[(u32, crate::ExperimentSpec)] = &['
+  for f in $$files; do
+    m=$$(basename "$$f" .rs)
+    if grep -q '^pub const EXPERIMENT:' "$$f"; then echo "    ($$m::EXPERIMENT_PRIORITY, $$m::EXPERIMENT),"; fi
   done
   echo '];'
 } > $@
