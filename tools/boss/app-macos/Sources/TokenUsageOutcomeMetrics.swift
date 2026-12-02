@@ -125,9 +125,17 @@ enum FamilyOutcomeMetric: String, CaseIterable, Equatable, Sendable {
                 unknownReason: reasons.noMerged
             )
         case .medianTokensPerFinishedFamily:
-            return TokenUsageFormatter.tokensPerFamily(metrics?.medianTokensPerMergedFamily, unknownReason: reasons.noMerged)
+            return TokenUsageFormatter.tokensPerFamily(
+                metrics?.medianTokensPerMergedFamily,
+                unmeasuredMerged: metrics?.mergedFamiliesTokensUnmeasured ?? 0,
+                unknownReason: reasons.noMerged
+            )
         case .trimmedMeanTokensPerFinishedFamily:
-            return TokenUsageFormatter.tokensPerFamily(metrics?.trimmedMeanTokensPerMergedFamily, unknownReason: reasons.noMerged)
+            return TokenUsageFormatter.tokensPerFamily(
+                metrics?.trimmedMeanTokensPerMergedFamily,
+                unmeasuredMerged: metrics?.mergedFamiliesTokensUnmeasured ?? 0,
+                unknownReason: reasons.noMerged
+            )
         case .outputTokensPerFinishedFamily:
             return TokenUsageFormatter.tokensPerFamily(
                 metrics?.outputTokensPerMergedFamily,

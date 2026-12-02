@@ -532,7 +532,7 @@ final class TokenUsageExperimentTests: XCTestCase {
     }
 
     func testOutcomeMetricCatalogDeclaresADirectionForEveryRow() {
-        XCTAssertEqual(FamilyOutcomeMetric.allCases.count, 12)
+        XCTAssertEqual(FamilyOutcomeMetric.allCases.count, 14)
         for metric in FamilyOutcomeMetric.allCases {
             _ = metric.betterWhen
             _ = metric.title
@@ -541,6 +541,8 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertEqual(FamilyOutcomeMetric.firstAttemptCiPassRate.betterWhen, .higher)
         for metric in [
             FamilyOutcomeMetric.tokensPerFinishedFamily,
+            .medianTokensPerFinishedFamily,
+            .trimmedMeanTokensPerFinishedFamily,
             .outputTokensPerFinishedFamily,
             .cacheReadTokensPerFinishedFamily,
             .revisionsPerFamily,

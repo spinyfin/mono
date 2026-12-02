@@ -199,7 +199,7 @@ pub fn build_experiment_outcomes_in_window(
         (false, None, None)
     };
     let by_driver = if experiment.is_some() {
-        driver_comparisons(&arms[0].by_driver, &arms[1].by_driver)
+        driver_comparisons(&arms[0].by_driver, &arms[1].by_driver, primary_stage)
     } else {
         Vec::new()
     };
@@ -321,7 +321,11 @@ fn compute_deltas(
 /// Per-driver comparability and deltas, applying the same gate and delta rule
 /// as the overall comparison to each driver cohort. A driver present in only
 /// one arm has zero families in the other and so is not comparable.
-fn driver_comparisons(treatment: &[DriverOutcomes], control: &[DriverOutcomes]) -> Vec<DriverComparison> {
+fn driver_comparisons(
+    treatment: &[DriverOutcomes],
+    control: &[DriverOutcomes],
+    primary_stage: Option<&str>,
+) -> Vec<DriverComparison> {
     let treatment: BTreeMap<&str, &FamilyOutcomeMetrics> =
         treatment.iter().map(|d| (d.driver.as_str(), &d.outcomes)).collect();
     let control: BTreeMap<&str, &FamilyOutcomeMetrics> =
@@ -334,7 +338,7 @@ fn driver_comparisons(treatment: &[DriverOutcomes], control: &[DriverOutcomes]) 
             let c = control.get(driver).copied();
             let shortfall = comparability_shortfall(t.map_or(0, |m| m.families), c.map_or(0, |m| m.families));
             let deltas = match (shortfall.as_ref(), t, c) {
-                (None, Some(t), Some(c)) => Some(compute_deltas(t, c, None)),
+                (None, Some(t), Some(c)) => Some(compute_deltas(t, c, primary_stage)),
                 _ => None,
             };
             DriverComparison {
