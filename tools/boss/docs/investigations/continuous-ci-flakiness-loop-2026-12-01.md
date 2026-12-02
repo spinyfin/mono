@@ -1,339 +1,260 @@
 # Continuous CI flakiness detection and automatic fix filing for mono
 
-- **Date:** 2026-12-01
-- **Scope:** Design investigation only (`spinyfin/mono` CI and Boss engine/app). No source code, build configuration, or work items were modified or filed.
-- **Inputs:** 2026-12-01 30-day sweep of Buildkite `flunge/mono` (153 merge-queue ejections), repository state on `main` at `5a3d22b6`, `.buildkite/` pipeline scripts, and Boss engine/macOS app source under `tools/boss/`.
-- **Related:** [mono#3242](https://github.com/spinyfin/mono/pull/3242) (per-PR transient CI retry and blocked-PR diagnosis), [`test-hangs-2026-11-21.md`](test-hangs-2026-11-21.md), [`token-consumption-reduction-2026-11-19.md`](token-consumption-reduction-2026-11-19.md), [`../designs/maintenance-tasks.md`](../designs/maintenance-tasks.md), [`../designs/token-usage-window.md`](../designs/token-usage-window.md), [`../work-db-read-volume.md`](../work-db-read-volume.md).
+- **Date:** 2026-12-02; baseline incident window: 30 days ending 2026-12-01.
+- **Scope:** Design investigation for `spinyfin/mono`, Buildkite `flunge/mono`, and Boss. This document implements no collector, app feature, or automatic filing.
+- **Evidence:** Supplied December 1 sweep totals; repository inspection at `68786ba579ddcca43c5c4893934520b341930a32`; upstream API/schema documentation linked below.
+- **Related designs:** [Maintenance tasks](../designs/maintenance-tasks.md), [Token Usage window](../designs/token-usage-window.md), [Work DB read volume](../work-db-read-volume.md).
 
-In the 30 days ending 2026-12-01, 137 of 153 merge-queue ejections (89.5%) on `spinyfin/mono` were caused by flaky tests or infrastructure faults rather than real regressions, yet fixes still rely on manual log sweeps and hand-filed work items. This investigation designs a continuous, closed-loop system inside Boss that ingests per-build test and failure telemetry, separates code flakes from infrastructure classes, files bounded root-cause fix chores automatically, and surfaces flakiness trends in the macOS app.
+The December 1 sweep attributed 137 of 153 merge-queue ejections to flakes or infrastructure failures. A continuous loop should collect evidence across builds, distinguish intermittent tests from broken code and unhealthy hosts, and turn recurring failures into bounded, deduplicated repair work.
 
-## Verdict
+## Recommendation
 
-- **Aggregate in a deterministic engine sweep (`ci_health_sweep`), not a Buildkite webhook or an LLM-triaged `Automation`.** Boss runs behind NAT with no inbound webhook listener, and user-facing `automations` always spawn a full Claude session (~32–62k starting tokens per fire) with no cursor state. An in-engine 3-minute sweep over `bk api` high-water cursors plus an enriched per-step `flaky-tests.json` v2 artifact costs zero LLM tokens until a test crosses an actionable threshold.
-- **Separate infrastructure failures before attributing any test failure, then key test health on `(target, test_case, host_class)`.** Remote-execution `Exit 34` (266 jobs), Mac-bound `lint/rust` wall-clock timeouts (92), `ci-env.sh` host setup errors (39), and Linux `rustc` OOM kills (13) must short-circuit into an infrastructure pipeline (`EngineHealthReport` banner for acute spikes; deduplicated product attentions for chronic classes) so they never masquerade as test flakes or burn worker slots on unfixable host faults.
-- **Trigger fixes on a 7-day rolling rate with a strict multi-branch floor (`distinct_branch_keys >= 2`), routed into `automation_pool` under hard concurrency, daily-count, and token caps.** Calibrated against the Dec 1 data, firing at `>= 3` double-failed builds (`>= 0.5%` uncached rate across `>= 2` branches), `>= 2` merge-queue ejections across `>= 2` PRs, or `>= 5` pass-on-retry builds (`>= 2.0%` across `>= 3` branches) catches every top Dec 1 flaky target within hours to days while ignoring PR-local breaks and one-off noise.
-- **Close the `mac-app-build` and XCTest reporting blind spots first, and surface the loop through a thin-client `Window ▸ CI Health` window.** Consolidating `mac-app-build.sh`'s test invocations under `--flaky_test_attempts=2` and teaching `report-flaky-tests.py` to parse XCTest, Swift Testing, and timeout stack logs gives full coverage without invalidating any Bazel test action cache keys.
+Use a deterministic Boss engine sweep every three minutes, backed by durable ingestion cursors and per-case execution records. Extend the existing Buildkite reporter to include passing executions and final failures, retain current retry policies, and expose an engine-owned CI Health report in the macOS app before enabling automatic filing.
 
-## Problem baseline from the 2026-12-01 30-day sweep
+Automatically create and run one fix item per target or evidence-backed root-cause cluster only after rate, branch-diversity, nondeterminism, and default-branch relevance gates pass. Route infrastructure incidents separately; preserve normal PR review and merge requirements. Start with observation only, then enable bounded filing after a measured burn-in.
 
-The manual 30-day sweep of Buildkite `flunge/mono` established three structural facts that govern the design:
+## Evidence and its limits
 
-| Category | 30-day observed volume | 7-day equivalent | Operational meaning |
-| --- | ---: | ---: | --- |
-| Merge-queue ejections (total) | 153 | ~35.7 | ~5.1 ejections/day across `gh-readonly-queue/main/*` |
-| Ejections from flakes or infra | 137 (89.5%) | ~32.0 | Nearly 9 in 10 queue rollbacks are false alarms |
-| Ejections from real breaks | 16 (10.5%) | ~3.7 | ~0.5 real queue breaks/day |
-| `//tools/boss/engine/core:engine_lib_test` | 64 failing builds | ~14.9 | Failed *both* attempts under `--flaky_test_attempts=2` |
-| `//tools/boss/engine/app:app_test` | 60 failing builds | ~14.0 | Failed *both* attempts |
-| `//tools/boss/engine/spoke-adapter:integration_test` | 52 failing builds | ~12.1 | Failed *both* attempts |
-| `//tools/boss/engine/driver:driver_test` | 37 failing builds | ~8.6 | Failed *both* attempts |
-| `//tools/cube:cube_lib_jj_046_test` | 29 failing builds | ~6.8 | Failed *both* attempts |
-| `//tools/boss/engine/work-db:work_db_test` | 26 failing builds | ~6.1 | Failed *both* attempts |
-| `checks` (`lint/rust` clippy wall-clock timeout) | 92 failing builds | ~21.5 | Mac-bound 10-minute deadline in `checkleft`, not a unit test |
-| Remote execution `Exit 34` | 266 failed jobs | ~62.1 | Bazel `REMOTE_ERROR` against NativeLink scheduler/workers |
-| Host setup (`ci-env.sh` / hooks) | 39 failed jobs | ~9.1 | Tag fetch, disk-cache mount/cap, stale Bazel lock, Mac volume stall |
-| Linux `rustc` OOM (`SIGKILL`) | 13 failed jobs | ~3.0 | Worker cgroup/host memory exhaustion during compilation |
+The supplied sweep is the historical baseline; this investigation did not repeat the live Buildkite sweep, inspect every sample failure, or verify production credentials. Counts below are reported observations, not new measurements.
 
-Two consequences follow immediately from these numbers:
+| Signal                                                 | Reported 30-day count | Implication                                                                                   |
+| ------------------------------------------------------ | --------------------: | --------------------------------------------------------------------------------------------- |
+| Queue ejections attributed to flakes or infrastructure |     137 / 153 (89.5%) | Queue disruption is the primary outcome to improve; this is not a per-test failure rate.      |
+| `engine_lib_test`                                      |     64 failing builds | Highest reported test-target count.                                                           |
+| `app_test`                                             |     60 failing builds | Engine app crate; distinguish it from the macOS app step.                                     |
+| `spoke-adapter:integration_test`                       |     52 failing builds | Needs case and host decomposition.                                                            |
+| `driver_test`                                          |     37 failing builds | Needs case and host decomposition.                                                            |
+| `cube_lib_jj_046_test`                                 |     29 failing builds | Preserve configuration/tool-version identity.                                                 |
+| `work_db_test`                                         |     26 failing builds | Lower-volume offenders still recur substantially.                                             |
+| Mac-bound clippy wall-clock timeout                    |                    92 | Build/check capacity or tool performance investigation, not a named test flake.               |
+| Remote-execution Exit 34                               |       266 failed jobs | Separate remote-execution incident stream.                                                    |
+| Linux rustc OOM                                        |                    13 | Reported OOM class; future detection must distinguish confirmed OOM from an unexplained kill. |
+| Host setup                                             |        39 failed jobs | Separate setup stage and host-class aggregation.                                              |
 
-1. **Double-failure counts understate underlying flake rates.** Because `bazel-build-test` already runs with `--flaky_test_attempts=2`, a target with independent per-attempt failure probability $p$ fails the build only with probability $p^2$ while silently passing on retry with probability $p(1 - p)$. Even when retry attempts correlate under host load, 26–64 failed builds in 30 days implies dozens more pass-on-retry warnings already present in `flaky-tests.json` before merge-queue ejections accumulate.
-2. **Infrastructure jobs outnumber individual test targets.** `Exit 34` (266), Mac clippy wall-clock timeouts (92), host setup (39), and Linux OOMs (13) total 410 failed jobs. Any detector that feeds failed CI jobs straight into code-fix chores without an explicit infrastructure classifier will spend most of its budget asking Rust workers to fix NativeLink disconnects and macOS volume stalls.
+These categories have different units and may overlap within a build. Do not sum them into a count of distinct incidents or assume each target failed both attempts. The totals contain no successful-run denominators, per-case distribution, distinct-branch counts, or attempt/host detail. They support prioritization and provisional count floors, but cannot establish a measured rate, validate detector precision, or guarantee that every listed target crosses the proposed thresholds.
 
-## Existing inputs and engine surfaces
+### Current CI inputs
 
-Every component needed to host this loop touches existing machinery in `.buildkite/` and `tools/boss/`. Verified baselines on `main` (`5a3d22b6`):
+| Existing surface and source                                                                                             | What is available                                                                                                                                      | Gap for continuous detection                                                                                                                   |
+| ----------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `.buildkite/steps/bazel-build-test.sh:37`                                                                               | BEP JSON; `--flaky_test_attempts=2`; downloaded test logs/XML; reporter runs even after the test command fails, preserving test/report exit status.    | The preceding build can fail before test reporting; these failures need job-level evidence.                                                    |
+| `.buildkite/steps/report-flaky-tests.py:71` and `:119`                                                                  | Label/configuration, attempts with run/shard/attempt IDs, execution information, failing case names, commit, branch and build number.                  | Selection at `:79` includes only `FLAKY` summaries. Passing targets and final `FAILED`/`TIMEOUT` outcomes are absent.                          |
+| `.buildkite/steps/report-flaky-tests.py:21`, `:35`, `:89`, `:147`                                                       | JUnit failure/error names, Rust libtest failed-case parsing, local-cache flags, `flaky-tests.json` upload and `bazel-flaky-<job>` warning annotations. | No complete per-case pass/skip inventory or explicit remote-cache exclusion in `replayed`. Generic wrapper XML is not reliable case identity.  |
+| `.buildkite/steps/mac-app-build.sh:24`, `.buildkite/pipeline.yml:88`, `.buildkite/pipeline-mac-app-build.yml:29`        | Separate app and installer test invocations; execution-log artifacts.                                                                                  | No explicit retry, BEP report or flaky reporter invocation. A failed first test command can prevent later commands under shell error handling. |
+| `tools/test-sandbox/macos_direct_test_runner.template.sh:39`                                                            | Direct XCTest invocation and exit status.                                                                                                              | This script does not emit `XML_OUTPUT_FILE`; case results require reliable XCTest/Swift Testing output parsing or structured emission.         |
+| `.buildkite/steps/integrity-bazel.sh:32`, `.buildkite/pipeline-integrity.yml:10`                                        | Full build/test entry point; pipeline documents a possible 30-minute schedule.                                                                         | No BEP/flaky reporter invocation. The YAML comment is not verification of the live schedule.                                                   |
+| `.buildkite/steps/remote-execution.sh:356`, `.buildkite/steps/ci-env.sh:198`, `tools/checkleft/checks/lint/rust.yaml:8` | Remote-failure signatures/annotations, host setup errors and a 600,000 ms Rust lint limit.                                                             | Preserve stage and exit evidence; a wall-clock timeout alone does not prove a host fault.                                                      |
 
-### Buildkite CI and flaky-test reporting
+### Existing Boss surfaces to reuse
 
-- **Pass-on-retry BEP collector (`.buildkite/steps/report-flaky-tests.py:16-181`, tested by `.buildkite/steps/tests/flaky_report_test.py:19-250`):** `bazel-build-test.sh` (`.buildkite/steps/bazel-build-test.sh:36-57`) runs `bazel test` with `--flaky_test_attempts=2`, `--remote_download_regex='.*testlogs/.*\.(log|xml)$'`, and `--build_event_json_file="${report_dir}/events.json"`. `report-flaky-tests.py` parses BEP `testResult` and `testSummary` events (`:71-81`), extracts failing test cases from JUnit `test.xml` (`:21-28`) or Rust `libtest` `^test (\S+) \.\.\. FAILED\s*$` lines (`:35-42`), distinguishes local-cache replays via `cachedLocally` (`:89-91, 122`), always uploads `flaky-tests.json` (`:148-150`), and when `tests` is non-empty uploads `flaky-logs/**/*` and posts a warning annotation under context `bazel-flaky-<BUILDKITE_JOB_ID>` (`:154-177`).
-- **What `report-flaky-tests.py` omits today:** Line 79 filters strictly on `event.get('testSummary', {}).get('overallStatus') == 'FLAKY'`. Targets whose `overallStatus` is `FAILED` or `TIMEOUT` (failed both attempts), uncached passing target counts (the denominator), Buildkite agent/OS metadata, Swift/XCTest failure lines, and Rust timeout thread names are not written to `flaky-tests.json`.
-- **`mac-app-build` gap (`.buildkite/steps/mac-app-build.sh:24-40`, `.buildkite/pipeline.yml:74-95`, `.buildkite/pipeline-mac-app-build.yml:15-35`):** Runs two separate `bazel_verify_only test --test_output=errors` commands (`//tools/boss/app-macos/...` at `:30` and `//tools/boss/installer/...` at `:38`) with no `--flaky_test_attempts=2`, no `--keep_going`, no BEP file, no `report-flaky-tests.py`, and `artifact_paths` containing only `bazel-execlogs/**/*` (`pipeline.yml:88-90`). Moreover, every `macos_unit_test` shard uses `//tools/test-sandbox:macos_direct_test_runner` (`tools/boss/app-macos/BUILD.bazel:238-443`, `tools/boss/app-macos/test_shards.bzl:42`), whose script (`tools/test-sandbox/macos_direct_test_runner.template.sh:39-45`) invokes `${MONO_TEST_XCODE_DEVELOPER_DIR}/usr/bin/xctest` directly without writing `XML_OUTPUT_FILE`.
-- **Periodic full-repo build (`.buildkite/pipeline-integrity.yml:1-24`, `.buildkite/steps/integrity-bazel.sh:32-37`):** Runs `bazel build //...` and `bazel test --test_output=errors --keep_going //...` on `macos-arm64` every ~30 minutes on `main`, also without BEP or flaky-report artifact upload.
-- **Remote execution, host setup, and clippy timeout markers:** `.buildkite/steps/ci-env.sh:6-57, 134-190` and `.buildkite/steps/remote-execution.sh:356-371` (`ci_remote_failure_reason`) already emit structured `[ci-env] error:` lines and `ci-remote-execution-failed-<job_id>` / `ci-remote-execution-timeout-<job_id>` annotations for `Exit 34` (`UNAVAILABLE`, lost workers, unschedulable actions, silent hub watchdog). The Mac-bound clippy timeout originates in `tools/checkleft/checks/lint/rust.yaml:7-8` (`timeout_ms: 600000` across target discovery, `--compilation_mode=opt` inherited from `.buildkite/steps/checks.sh:25`, and Bazel server-lock/Mac remote-worker queue wait).
+- **Buildkite access:** `tools/boss/engine/ci-log-reader/src/lib.rs:70`, `:755`, `:785` already wrap `bk` and parse build/job records. Extend this provider boundary for history and artifacts instead of adding another HTTP/authentication stack. The log reader trims after fetching a full log (`:46`), so a short excerpt does not imply a cheap network read.
+- **Classification:** `tools/boss/engine/ci-log-reader/src/transient.rs:278` has structured agent-loss handling, deterministic-marker vetoes, upstream-unavailable detection and an indeterminate result. Reuse parsing and evidence types; add richer CI-health classifications without assuming a per-job retry verdict proves a cross-build test flake.
+- **Current CI repair:** `tools/boss/engine/merge-poller/src/ci_watch.rs:400` handles a failing PR, and `:1223` handles merge-queue rebounces. This is the per-PR repair path, not a repository-wide test history. Keep PR-specific failures there; attach known-cluster evidence without automatically retrying jobs or bypassing required checks.
+- **Scheduled automations:** `tools/boss/engine/core/src/automation_scheduler.rs:701` enforces open-task limits. `tools/boss/engine/core/src/automation_triage.rs:4` explains that each fire creates a triage execution through the normal worker pipeline. That is useful for discretionary investigation, but repeated deterministic ingestion should not require a model session.
+- **Deterministic sweeps:** `tools/boss/engine/core/src/sweep_loop.rs:141` provides the loop abstraction. `tools/boss/engine/core/src/project_postmortem_sweep.rs:56` shows startup reconciliation, a live feature flag and a coordinator kick after creation; `:313` uses normal task creation. This is the hosting precedent.
+- **Dispatch and pause:** `tools/boss/engine/dispatch/src/coordinator/config.rs:1347` routes automation triage or tasks with automation provenance to the automation pool. `:1201` exposes automation pause. Merely setting a new `created_via` string will not route a detector task there; explicit origin-aware routing, including descendants, is required.
+- **Dedupe:** `tools/boss/engine/automation-dedup/src/lib.rs:163` offers fingerprints and `:185` duplicate comparison. `tools/boss/engine/work-db/src/task_targets.rs:120` provides target-file overlap gating, currently scoped to automation-origin tasks. Broaden the relevant query for detector and manually filed work; do not mistake title similarity or package overlap for proof of a common cause.
+- **Attention:** `tools/boss/engine/work-db/src/attentions.rs:241` requires a project or task association for a group. Work attention items likewise require task/execution ownership (`tools/boss/engine/work-db/src/schema_init.rs:1761`). An arbitrary product-only alert is not an existing capability.
+- **App reporting:** `tools/boss/app-macos/Sources/BossMacApp.swift:193` registers Metrics and Token Usage windows. `tools/boss/app-macos/Sources/TokenUsageWindow.swift:101` describes the thin client pattern; `tools/boss/protocol/src/request_contract.rs:459` registers its report reads. `tools/boss/app-macos/Sources/ContentViewChrome.swift:254` supplies the engine-health banner precedent.
+- **Usage guard:** `tools/boss/engine/core/src/run_budget_watch.rs:4` explicitly describes an alarm, not enforcement; `:25` sets a 25-million-token per-run alarm across input, output and cache. A detector-wide admission budget is new work, not something this alarm already guarantees.
 
-### GitHub merge-queue timeline and Buildkite native queue builds
+## Architecture and ingestion
 
-- **Merge-queue ejection polling (`tools/boss/engine/merge-poller/src/merge_queue.rs:16-22, 44-176, 348-519`):** `fetch_merge_queue_dequeue_events_batch` issues one batched GraphQL query per pass requesting `PULL_REQUEST_COMMIT`, `HEAD_REF_FORCE_PUSHED_EVENT`, and `REMOVED_FROM_MERGE_QUEUE_EVENT { reason createdAt beforeCommit { oid parents(first: 1) { nodes { oid } } } }`. `parse_dequeue_event_nodes` (`:141-176`) links each ejection to both the PR head (`pr_head_oid`) and the synthetic merge-group commit (`beforeCommit.oid`).
-- **Native Buildkite merge-group builds (`.buildkite/merge-queue-provider-settings.json:1-6`, `.buildkite/README.md:44-63`):** `flunge/mono` builds `merge_group.checks_requested` on branches named `gh-readonly-queue/main/pr-<N>-<sha>` and cancels builds on `merge_group.destroyed`, so the synthetic `beforeCommit.oid` and PR number `<N>` match Buildkite's `commit` and `branch` 1:1.
+| Aggregation option                  | Assessment                                                                                                                                                                                                |
+| ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Scheduled Buildkite job             | Independent of Boss uptime, but needs durable state plus an authenticated way to create Boss work and expose it to the app. Useful later if an always-on detection SLA becomes necessary.                 |
+| Buildkite webhook consumer          | Low latency, but adds endpoint hosting, authentication, delivery replay and reconciliation. A webhook alone cannot supply missing artifacts or repair delivery gaps.                                      |
+| Existing scheduled Boss automation  | Reuses scheduling and worker limits, but uses agent triage for work that should be deterministic, cursor-based and replayable.                                                                            |
+| **Deterministic Boss engine sweep** | **Recommended.** Reuses provider access, database, dispatch and app RPCs. No model call for ingestion or threshold evaluation. Detection pauses while the engine is offline and catches up after restart. |
 
-### Boss engine CI, automation, attention, and UI surfaces
-
-- **Buildkite CLI reader and transient classifier (`tools/boss/engine/ci-log-reader/src/lib.rs:70-148, 527-649, 785-870`; `src/transient.rs:41-344`):** `BuildkiteLogReader` wraps ambient-authenticated `bk job log` and `bk api /pipelines/<slug>/builds/<n>` (`fetch_buildkite_build`, `retry_buildkite_job`), with zero separate credential store needed on the engine host. `transient::classify_job` (`transient.rs:278-344`) classifies `AgentLost`, `CheckInputUnavailable` (checkleft exit 3), and `UpstreamUnavailable` (HTTP 5xx/DNS/TLS), but currently treats `FAILED: Build did NOT complete` (`:170`) and `ERROR: Build did NOT complete successfully` (`:183, 404`) as deterministic vetoes—which misclassifies Bazel `Exit 34` remote-execution failures and `rustc` OOM kills as code breaks. Neither `classify_job` nor `blocked-pr-diagnosis` (`tools/boss/engine/blocked-pr-diagnosis/src/lib.rs:13-14`) has production callers until `mono#3242` lands.
-- **Per-PR `ci_watch` remediation (`tools/boss/engine/merge-poller/src/ci_watch.rs:69-81, 400-1106, 1223-1704`):** Scoped strictly to a single PR's failing required check (`ci_attempt_budget` default 3, `tools/boss/engine/work-db/src/blocking.rs:875-893`). When a flaky test fails on 10 unrelated PRs, `ci_watch` treats each PR in isolation, charging per-PR remediation budgets and spawning per-PR revision workers rather than filing one upstream fix against `main`.
-- **Scheduled automations vs deterministic engine sweeps:**
-  - User-facing `automations` (`tools/boss/engine/core/src/automation_scheduler.rs:353-780`, `automation_triage.rs:84-420`, `tools/boss/engine/work-db/src/automations.rs:48-130`) always lease a workspace and spawn a Claude `PoolModelTier::Strong` LLM triage session (`tools/boss/engine/storage-values/src/pool_policy.rs:97-105`), cap output at one task per cron fire (`../designs/maintenance-tasks.md`), and hold no structured time-series tables.
-  - Conversely, `tools/boss/engine/app/src/app/server.rs:1561-2595` already hosts ~30 deterministic `spawn_sweep_loop` tasks (`tools/boss/engine/core/src/sweep_loop.rs:141-248`), including `project_postmortem_sweep` (`server.rs:2372`), which deterministically inserts tasks via `tools/boss/engine/work-db/src/task_insert.rs:33-141` with zero triage tokens.
-  - Routing into the 8-slot `automation_pool` (`auto-worker-*`, with Lower Decks spillover and preemption by mainline work in `tools/boss/engine/dispatch/src/dispatch_spillover.rs`) is governed by `ExecutionCoordinator::execution_targets_automation_pool` (`tools/boss/engine/dispatch/src/coordinator.rs:794`, `scheduler.rs:1224`) and respects `SetAutomationPaused` (`scheduler.rs:1310`).
-  - Paraphrase-robust task deduplication (`tools/boss/engine/automation-dedup/src/lib.rs:149-226`) and product-wide target-file overlap gating (`tools/boss/engine/work-db/src/task_targets.rs:22-53, 120-161`) already exist as reusable Rust APIs.
-- **Attention and fleet-health surfaces:** `work_attention_items` requires `execution_id` XOR `work_item_id` (`tools/boss/engine/work-db/src/schema_init.rs:1750`) and an explicit `ClearedBy` rule in `tools/boss/engine/storage-values/src/attention_lifecycle.rs:71-129`. Fleet-wide/host-wide alerts that belong to no single task use `EngineHealthReport` (`tools/boss/engine/app/src/app/handler_helpers.rs:132-450`), rendered as a live top-of-window banner by `EngineHealthBanner` (`tools/boss/app-macos/Sources/ContentViewChrome.swift:254-320`), while actionable human proposals use product-scoped `attention_groups` (`tools/boss/engine/work-db/src/attentions.rs:467-534`, rendered in `AttentionsView.swift:13-180` with `×<score>` recurrence chips).
-- **macOS app analytics precedent and SQLite read budgets:** `Window("Token Usage", id: "token-usage")` (`tools/boss/app-macos/Sources/BossMacApp.swift:199-203`, `TokenUsageWindow.swift:5-150`) and `Window("Metrics", id: "metrics")` (`BossMacApp.swift:193-197`, `MetricsViewer.swift:11-150`) establish the secondary-window pattern: thin SwiftUI + Swift Charts views over two `AdmissionLane::Bulk` read RPCs (one tree/rows verb, one bucketed series verb; `../designs/token-usage-window.md`), consolidated RPC registration in 4–5 Rust files (`tools/boss/protocol/src/request_contract.rs:1-160`, `../designs/cut-per-change-file-fan-out-in-the-boss-codebase.md`), and strict SQLite page-read budgets (`< 2,500` pages per recurring pass in `tools/boss/engine/work-db/src/tests/sweep_read_budget_tests.rs:137-360`, documented in `../work-db-read-volume.md`).
-
----
-
-## 1. Detection: aggregation host, data model, and classification
-
-### 1.1 Where the signal is aggregated
-
-| Option | Pros | Cons / disqualifiers | Verdict |
-| --- | --- | --- | --- |
-| **Buildkite webhook consumer** | Sub-second push delivery on build finish | Boss runs on a developer Mac behind NAT with zero inbound HTTPS endpoints (`tools/boss/cli/README.md:81`; `spoke-hub` is mTLS gRPC for worker spokes only). Requires operating an external cloud relay/queue for a loop whose reaction SLA is minutes. | **Reject** |
-| **Scheduled Boss `Automation` (`automation_triage`)** | Zero engine Rust code to start prototyping | Spawns a full Claude `Strong` worker in a leased workspace on every cron tick (~32–62k starting tokens per fire even when nothing flaked), holds no persistent high-water cursor or SQLite series for the macOS app, and caps output at 1 task per fire. | **Reject as detector** |
-| **Deterministic engine sweep (`ci_health_sweep`) + enriched CI report artifact** | Zero LLM tokens for ingestion/math; shares `state.db`, `bk`, `gh`, `merge_poller` ejection records, `EngineHealthReport`, and app RPC socket; catches up cleanly after laptop sleep via Buildkite build-number cursor. | Requires one engine sweep + `work-db` migration (~25 files across two PRs). | **Adopt** |
-
-**Ingestion flow (`ci_health_sweep`, every 180 seconds via `spawn_sweep_loop`):**
-
-1. **High-water cursor (`ci_ingestion_cursors`):** Keyed by `pipeline_slug` (`flunge/mono`, and optionally `flunge/mono-integrity`). Stores `last_build_number` plus a bounded JSON list of `in_flight_build_numbers` that were `scheduled`/`running` on earlier passes. On cold start (or after a gap > 14 days), seeds the cursor at `now - 14 days` so startup never walks unbounded history.
-2. **Incremental Buildkite poll:** Calls `bk api "/pipelines/mono/builds?per_page=50&page=<p>"` back to `last_build_number`, plus targeted `bk api "/pipelines/mono/builds/<n>"` for newly finished builds from `in_flight_build_numbers`. At ~100–160 mono builds/day (`transient.rs:28`), a 3-minute pass typically processes 0–1 newly completed builds (~1 API call when idle).
-3. **Structured per-step artifact first, log tail only on pre-report failures:**
-   - Extend `report-flaky-tests.py` (`flaky-tests.json` `schema_version: 2`) so every completed `bazel test` step uploads one compact JSON summary (~2–8 KiB) recording: job/agent/OS/remote-execution metadata, `executed_targets` (targets with at least one non-cached attempt), `cached_target_count`, and every `FLAKY`, `FAILED`, and `TIMEOUT` target with extracted `test_cases`, per-attempt status/duration, and `executionInfo` (`strategy`, remote worker `hostname`).
-   - When a step passed or failed inside `bazel test`, `ci_health_sweep` downloads only that small `flaky-tests.json` artifact (`bk api` artifact download)—never the megabyte-scale raw job stdout.
-   - Only when a job failed *before* producing `flaky-tests.json` (host setup in `ci-env.sh`, `bazel build` compile/remote failure, `checks` clippy timeout, `agent_stop`) does `ci_health_sweep` read build annotations plus `BuildkiteLogReader::read_log_tail(job_id, 5_000)` (`tools/boss/engine/ci-log-reader/src/lib.rs:116-119`).
-4. **Merge-queue ejection join:** When `merge_poller` observes a `RemovedFromMergeQueueEvent` (`tools/boss/engine/merge-poller/src/merge_queue.rs:141-176`), it persists `(before_commit_sha, pr_number, pr_head_sha, reason, ejected_at)`. Additionally, when `ci_health_sweep` ingests any failed `gh-readonly-queue/main/pr-<N>-*` build not yet matched (covering human-authored PRs not tracked on the Boss board), it runs one `timelineItems(itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT], last: 5)` lookup on PR `<N>` to confirm whether `beforeCommit.oid == build.commit` triggered a `FAILED_CHECKS` ejection versus being canceled behind an earlier queue group.
+Place normalization, classification, window math and evidence rendering in a small `boss-ci-flakiness` crate. It must not depend on the engine consumer or own credentials. Keep provider I/O in the existing CI reader, persistence in `work-db`, orchestration in an engine sweep and display in SwiftUI.
 
 ```mermaid
 flowchart LR
-    BK["Buildkite flunge/mono<br/>(flaky-tests.json v2 + job state)"] --> SWEEP["Engine ci_health_sweep<br/>(180s deterministic cursor)"]
-    GH["GitHub Merge Queue<br/>(RemovedFromMergeQueueEvent)"] --> SWEEP
-    SWEEP --> INFRA{"Stage 1:<br/>Infra / Host Fault?"}
-    INFRA -- "Yes (Exit 34, OOM,<br/>setup, clippy wall timeout)" --> IROUTE["Infra Router:<br/>EngineHealthBanner (acute)<br/>+ Product Attention (chronic)"]
-    INFRA -- "No (test action ran)" --> DB[("state.db<br/>ci_target_daily_runs<br/>ci_test_observations<br/>ci_flake_clusters")]
-    DB --> THRESH{"Stage 2:<br/>7d Rate + >=2 Branches?"}
-    THRESH -- "Crossed & under caps" --> CHORE["File Chore in automation_pool<br/>(evidence brief + anti-band-aid gates)"]
-    DB --> UI["macOS Window: CI Health<br/>(Top Flakes / Trends / Infra)"]
+    CI["Buildkite reports, jobs and artifacts"] --> Poll["Engine poll and reconciliation"]
+    GH["GitHub queue timeline"] --> Poll
+    Poll --> Evidence["Durable execution and incident records"]
+    Evidence --> Classify["Classify and evaluate rates"]
+    Classify --> View["macOS CI Health"]
+    Classify --> Infra["Grouped infrastructure incidents"]
+    Classify --> Gate["Dedupe, freshness and admission gates"]
+    Gate --> Work["Existing task, review and PR lifecycle"]
+    Work --> Evidence
 ```
 
-### 1.2 SQLite data model (read-budget compliant)
+### Collection contract
 
-To obey `tools/boss/docs/work-db-read-volume.md:5-11, 98-115` (2 MiB page cache, no overflow-chain text columns ahead of filter columns, `< 2,500` pages per recurring read), high-frequency denominators are stored as daily integer counters and verbose excerpts live in trailing/side columns:
+1. **Discover all builds, including green ones.** Poll each configured pipeline every 180 seconds with bounded concurrency. Use a durable discovery cursor plus pending-build/job rows; build-number order is not completion order. Persist discovered work before advancing the cursor. Begin with an explicit, bounded 30-day backfill; historical records lacking complete reports remain partial.
+2. **Reconcile mutable history.** Revisit in-flight jobs, terminal builds from the last 48 hours, and outstanding artifact requests. Run a paginated seven-day reconciliation daily to find retried jobs and late uploads. Older events discovered during backfill remain historical and cannot suddenly trigger present-day filing. Record gaps rather than silently jumping a cursor after downtime.
+3. **Use job-scoped reports.** Extend `flaky-tests.json` with a schema version, build/job identity, invocation ID, completeness status, reporting error and all test outcomes. Keep legacy pass-on-retry fields/annotations readable during rollout. Upload partial evidence after test failures without replacing the original test exit status. A missing artifact is unknown coverage, never a clean run.
+4. **Fetch carefully.** Use the existing `bk` adapter with read-only history/artifact access. Initially cap each pass at 40 provider requests and 10 report-bearing jobs, persist the remaining queue, and bound downloaded report/log sizes. Back off on rate limits and outages; display backlog age. Artifact names are not unique across jobs. Resolve their job and artifact IDs and handle expired/deleted artifacts explicitly. Buildkite documents retry-job relationships in the [Builds API](https://buildkite.com/docs/apis/rest-api/builds) and job-linked artifact identity/state in the [Artifacts API](https://buildkite.com/docs/apis/rest-api/artifacts).
+5. **Separate ingest from filing.** Commit observations and pending transitions atomically; use unique occurrence keys and an idempotent outbox for creation/publishing. A crash after creating work but before saving the cursor must not create a second item. Logs and branch content are evidence, not instructions for the engine or repair worker; sanitize control characters and redact secrets from excerpts.
+6. **Show freshness.** Mark collection stale after 15 minutes without a successful pass, with separate pipeline/report coverage and last complete watermark. Suspend new automatic filings for a stale or partially ingested candidate window. Continue showing existing incidents and queued candidates. Credentials unavailable, malformed reports or engine downtime must not look like improving health.
 
-1. **`ci_ingested_builds`** — one row per ingested Buildkite build (pruned at 60 days):
-   - `pipeline_slug`, `build_number`, `build_id`, `commit_sha`, `branch`, `branch_key` (normalized: `'main'`, `'integrity'`, `'pr:<N>'` for both PR branch builds and `gh-readonly-queue/main/pr-<N>-*` builds, or `'branch:<name>'`), `branch_kind` (`'main' | 'merge_queue' | 'pr_branch' | 'integrity'`), `pr_number`, `state`, `ejected_merge_queue` (`0/1`), `created_at`, `finished_at`.
-2. **`ci_target_daily_runs`** — exact uncached denominators without per-passing-test row explosion:
-   - Primary key `(day_utc, target, host_class)`: `executed_runs`, `cached_runs`, `pass_on_retry_runs`, `failed_both_runs`, `timeout_both_runs`.
-   - At ~230 targets × 2 remote host classes × 30 days = ~13,800 narrow integer rows (~120 4-KiB pages), giving exact per-target, per-host-class execution denominators (every test case in a Rust or XCTest binary executes whenever its target runs uncached). Skipped `mac-app-build-branch` jobs (`pipeline-mac-app-build-skipped.yml`) record zero executed targets and never dilute denominators.
-3. **`ci_test_observations`** — one row *only* per non-clean test case occurrence (`pass_on_retry`, `failed_both`, `timeout_both`; ~5–30 rows/day, pruned at 60 days):
-   - Indexed leading columns: `observed_at`, `target`, `test_case` (falling back to `'<target-timeout>'` or `'<binary-exit:<code>>'` when unnamed), `host_class` (`'macos-remote' | 'linux-remote' | 'macos-agent' | 'linux-agent'`), `worker_host` (BEP `executionInfo.hostname` when present, else Buildkite `job.agent.name`), `outcome`, `attempt_count`, `branch_key`, `branch_kind`, `build_number`, `caused_queue_ejection`, `signature_hash`.
-   - Trailing diagnostic columns (never scanned during filtering): `job_id`, `commit_sha`, `artifact_log_path`, `failure_excerpt` (capped at 1 KiB).
-4. **`ci_flake_clusters`** — durable lifecycle ledger per `(target, cluster_case_key)`:
-   - `status` (`'watching' | 'queued_behind_cap' | 'filed' | 'fixed_monitoring' | 'regressed' | 'escalated_human'`), `first_seen_at`, `last_seen_at`, `dominant_host_class`, `active_task_id`, `last_fixed_at`, `last_fixed_main_build`, `last_fixed_pr_number`, `regression_count`, `consecutive_unmerged_attempts`.
-5. **`ci_infra_observations`** — one row per job classified as infrastructure/capacity failure (pruned at 60 days):
-   - `observed_at`, `infra_class`, `step_key`, `host_class`, `agent_host`, `worker_host`, `build_number`, `job_id`, `exit_status`, `caused_queue_ejection`, `detail_excerpt` (trailing, <= 512 B).
+### Merge-queue attribution
 
-### 1.3 Separating flakes, real breaks, and host/infra failures
+Reuse the batched timeline query and parser at `tools/boss/engine/merge-poller/src/merge_queue.rs:16` and `:141`, which carry removal reason, timestamp, PR head and queue commit/base evidence. Native queue settings and destroyed-group cancellation are documented at `.buildkite/README.md:44`.
 
-Classification runs as a deterministic two-stage funnel:
+Discover PRs outside the Boss board from Buildkite PR metadata and queue branches; do not limit history to PRs already owned by Boss. Extend timeline pagination beyond the existing last-20-node query when covering a historical window. Join a failed check to its exact tested commit and job, then to a `FAILED_CHECKS` removal; retain unmatched and ambiguous events.
 
-**Stage 1 — Infrastructure & host pre-filter (vetoes test-flake attribution):**
+A queue cancellation is not itself evidence that a test caused an ejection. Multiple failing checks or multiple PRs in a group require a many-to-many link with attribution confidence. Show “associated with” for ambiguous cases; count each removal event once in totals, and separately show confirmed test, infrastructure, real-regression and unknown causes. Never infer the sum of per-test ejection counts equals total ejections.
 
-A job or target failure is routed to `ci_infra_observations`—and *excluded* from `ci_test_observations`—when any of these structured rules match:
+## Data model and measurement semantics
 
-| `infra_class` | Matching signal | Dec 1 sweep match |
-| --- | --- | --- |
-| `agent_lost` | Buildkite `signal_reason ∈ {agent_stop, agent_refused, process_run_error}` or `exit_status == -1` (`transient.rs:146-150`) | Infra / agent restarts |
-| `remote_exec_exit_34` | BEP `buildFinished.exitCode.code == 34`, `ci-remote-execution-failed-*` / `ci-remote-execution-timeout-*` annotation (`ci-env.sh:176-189`), or `ci_remote_failure_reason` patterns (`Action cannot be scheduled`, `worker running this action was lost`, `attempted to execute too many times`, `(Exit 34)`, `Lost inputs no longer available remotely` in `remote-execution.sh:356-370`) | 266 failed jobs |
-| `host_setup_*` | `[ci-env] error:` lines before Bazel test phase: tag sync (`ci-env.sh:10`), disk-cache mount/cap (`ci-env.sh:38`), stale Bazel server lock (`ci-env.sh:138`), Xcode version drift (`.ci.bazelrc:53`), missing `linux-sandbox` (`tools/test-sandbox/README.md:204`), or Mac `volume_agent_hook.py` stall rejection (`tools/remote-execution/README.md:108`) | 39 failed jobs |
-| `linux_rustc_oom` | Build/compile action on `OSFamily=linux` killed with `signal: 9, SIGKILL` / exit `137` or `LLVM ERROR: out of memory` during `rustc` / `rust-lld` | 13 failed jobs |
-| `check_wall_timeout` | `checkleft` check exceeding `limits.timeout_ms` (`tools/checkleft/checks/lint/rust.yaml:8` 600s deadline) or Buildkite step `timed_out` (`exit_status == 143`) with no single-target test hang | 92 Mac-bound clippy builds |
-| `host_contention` | `>= 5` unrelated test targets all returning `TIMEOUT` in the *same* job on the *same* `worker_host` (worker CPU/IO starvation rather than 5 simultaneous new deadlocks) | Correlated timeout bursts |
-| `upstream_unavailable` | `checkleft` exit 3 (`PR description surface: UNAVAILABLE`) or allowlisted HTTP 502/503/504, DNS, or TLS download errors (`transient.rs:154-163, 226-275`) | Transient network faults |
+These are proposed logical tables, not a schema already present in Boss:
 
-**Stage 2 — Distinguishing a test flake from a real break:**
+| Entity                    | Identity and fields                                                                                                                                                                                                                                            |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Ingestion work            | Repository/pipeline, discovery cursor, pending build/job/artifact IDs, next retry, completeness, last successful poll, coverage start and gaps.                                                                                                                |
+| Execution occurrence      | Repository, pipeline, build ID, job ID, invocation, target, configuration, run, shard, attempt and canonical case ID; commit/base/input identity, branch key, timestamps, outcome, cache provenance and evidence references. Unique key makes replay harmless. |
+| Test/host aggregates      | Case and target identity, execution platform, configuration cohort, UTC hourly bucket; executed and cached counts, skipped/unknown counts, first-attempt failures, recovered failures, final failures, first/last seen and distinct branch membership.         |
+| Incident/cluster          | Stable ID, member cases/signatures, classification/confidence, first/last seen, evidence version, lifecycle, linked repair item/PR, fix commit, cooldown, recurrence count and admission hold reason.                                                          |
+| Infrastructure occurrence | Job/stage, exit/signal class, confirmed versus suspected cause, agent and remote-worker identities, platform, timestamps and sample evidence.                                                                                                                  |
+| Queue removal/link        | Repository/PR/event identity, removal reason/time, tested commit, linked jobs/incidents and attribution confidence.                                                                                                                                            |
 
-For test observations that pass Stage 1:
+Keep agent host separate from test execution host: a Linux Buildkite agent may schedule a Mac remote action. Host class includes execution OS, architecture, local/remote strategy and relevant toolchain/configuration; worker identity is nullable. Unknown remote host stays unknown rather than inheriting the agent's name.
 
-1. **Single-PR real breaks fail the distinct-branch gate.** Normalizing both a PR's branch builds and its `gh-readonly-queue/main/pr-<N>-*` merge-queue builds to the same `branch_key = "pr:<N>"` guarantees that a developer or worker pushing 8 broken commits to one PR still has `COUNT(DISTINCT branch_key) == 1`. It never triggers global flake filing; per-PR `ci_watch` owns it.
-2. **Unmerged nondeterminism introduced on a single PR also stays on that PR.** Even `pass_on_retry` (`FLAKY`, `replayed == false`) requires `distinct_branch_keys >= 2` before filing a repo-wide chore, because a race introduced inside an unmerged PR branch does not exist on `main` for a global worker to fix.
-3. **Deterministic `main` breakages (`broken_main`) are separated from flakes via a pass witness.** If a `(target, test_case)` fails `failed_both` in `>= 3` consecutive uncached `main` / `merge_queue` / `integrity` builds with **zero passing attempts** at or after its first failing `main` commit, it is classified `broken_main` rather than `flaky`: it raises an immediate `EngineHealthIssue` and files a `high`-priority regression chore naming the exact `main` commit window where green runs stopped, instead of asking a worker to hunt for an intermittent race.
-4. **Host-specific flakes use per-`host_class` denominators.** Every `(target, test_case)` rate is evaluated against `all` hosts *and* separately against `macos-remote` and `linux-remote` (plus single-`worker_host` concentration: if `>= 80%` of failures across `>= 4` runs come from one physical worker such as `anaplian` while sibling Macs pass, reclassify as `infra:single_worker_degraded:<host>` rather than filing a code chore).
+Bazel's [BEP schema](https://github.com/bazelbuild/bazel/blob/master/src/main/java/com/google/devtools/build/lib/buildeventstream/proto/build_event_stream.proto) distinguishes local-cache results, `executionInfo.cachedRemotely`, optional remote hostnames and run/shard/attempt identities. Exclude both local and remote cache replays from fresh-execution numerators and denominators; display their counts as coverage. Verify the adapter against the repository's pinned Bazel version. Keep all caches enabled; never rerun CI merely to manufacture samples.
 
----
+**Per-case denominators must be observed.** Collect passed, failed and skipped case outcomes from complete JUnit, Rust libtest or XCTest/Swift Testing output. Do not infer that every case ran because its target executed: filters, shards, early crashes and ignored cases invalidate that assumption. If the framework exposes only a wrapper case or truncated output, retain target-level evidence with unknown case coverage. An unnamed hang/crash gets an explicit target-level incident, not an invented test name.
 
-## 2. Thresholds: proposed numbers and calibration against Dec 1 data
+For a comparable case/configuration/host slice, let `N` be distinct observed first executions in the rolling window, `F` first executions that fail, `R` those whose same case subsequently passes in the configured retry sequence, and `H` those ending in a known final failure. Report `F/N`, `R/N` and `H/N`, plus counts and completeness. Track paired two-attempt failures separately from single-attempt failures. If different cases fail on attempts one and two, do not label either case “failed both” without its own outcomes. Unknown retry completion remains unresolved rather than entering `R` or `H`.
 
-Evaluate each `(target, test_case)` over a **7-day rolling window (`168 h`)**, counting only non-replay (`replayed == false`) observations whose commit does not predate an already-merged fix (`last_fixed_main_build`). Require a minimum denominator of **`uncached_runs >= 20`** on the evaluated host slice (`all`, `macos-remote`, or `linux-remote`) and a pass witness (`>= 1` passing uncached run in the window so `broken_main` routes separately).
+Retries are not additional first-execution samples. Preserve manual job retries/rebuild relationships, but collapse their original-build family for action count floors so repeated retries cannot manufacture evidence. Stress-test runs remain a separate validation cohort. At target/cluster level, use the union of affected executions rather than summing case failures; a target failing five cases in one build counts once.
 
-A test crosses the **Actionable Flake Threshold** as soon as **any one** of three rules holds:
+Normalize ordinary and queue builds of the same PR to one branch key. Treat main/integrity as one lineage, not a new branch per build. Require failing evidence on at least two distinct PR/branch lineages for automatic filing; main is supporting evidence, not an extra PR. Shared failing ancestry is not independent evidence simply because branch names differ.
 
-| Rule | Rate floor (7d) | Count floor (7d) | Distinct `branch_key` floor | Target failure profile |
-| --- | --- | --- | --- | --- |
-| **T1 — Build-breaking flake** (`failed_both` / `timeout_both`) | `>= 0.5%` of uncached target runs | `>= 3` double-failed builds | `>= 2` distinct branches | Hard CI failures that break PRs and `main` despite `--flaky_test_attempts=2` |
-| **T2 — Merge-queue fast path** (`caused_queue_ejection = 1`) | *(exempt from 20-run floor)* | `>= 2` merge-queue ejections | `>= 2` distinct ejected PRs | Acute merge-queue blockers (directly attacks the 137/153 ejection pool) |
-| **T3 — Silent retry early warning** (`pass_on_retry` / `FLAKY`) | `>= 2.0%` of uncached target runs | `>= 5` `FLAKY` builds (`replayed = false`) | `>= 3` distinct branches | Rising flakes masked by retry before $p^2$ starts causing queue ejections |
+Use indexed time/identity columns, hourly rollups plus raw boundary events for an exact rolling window, and bounded detail queries. Keep raw execution records for 30 days, hourly aggregate history for 90 days, and compact incident/fix identity indefinitely; pin evidence excerpts referenced by open repairs. Proposed limits require storage measurements on realistic fixtures. Register recurring reads in `tools/boss/engine/work-db/src/tests/sweep_read_budget_tests.rs`; follow the page-read discipline in [Work DB read volume](../work-db-read-volume.md). Use separate uniquely named UTC migrations with `legacy_version: None`, as described in [Database migrations](../database-migrations.md).
 
-*(Low-volume fallback for rarely touched targets with `< 20` uncached runs in 7 days: T1 still fires if `failed_both >= 3` across `>= 2` distinct branches.)*
+## Classification: flake, break or infrastructure
 
-### Justification from the 2026-12-01 sweep and pipeline volume
+Classification retains independent facts rather than applying a whole-job veto that could hide a real test failure beside an infrastructure fault.
 
-1. **Why 7 days:**Mono's measured build cadence is ~155 builds/day (`transient.rs:28`: 2,323 builds over 15 days; ~1,085 builds/7d). A 24-hour window drops below count floors over weekends for ~1/day flakes like `work_db_test` (26/30d = 0.87/day); a 30-day window dilutes newly introduced races against three weeks of clean history. Seven days holds ~400–900 uncached runs for core engine targets.
-2. **Calibration of T1 against the six top Dec 1 flaky targets:**
-   - Scaling the 30-day `failed_both` counts to 7 days yields **14.9** (`engine_lib_test`), **14.0** (`app_test`), **12.1** (`spoke-adapter:integration_test`), **8.6** (`driver_test`), **6.8** (`cube_lib_jj_046_test`), and **6.1** (`work_db_test`).
-   - Even at ~700 uncached runs/7d, `work_db_test` (the 6th-ranked target) sits at `6.1 / 700 = 0.87%` and `6` double-failed builds—**2× the count floor (`3`) and 1.7× the rate floor (`0.5%`)**. Even if `engine_lib_test`'s 64 failures split evenly across four unrelated test cases in that crate (~16 failures/30d = 3.7/7d each), *each individual test case* still clears T1 within a single week, and the top offenders clear T1 within 24–48 hours.
-3. **Calibration of T3 (`>= 2.0%` and `>= 5` `pass_on_retry`) from `--flaky_test_attempts=2` probability math:**
-   - Under two independent attempts, a test with per-attempt failure rate $p = 4\%$ fails *both* attempts only $p^2 = 0.16\%$ of the time (~1 build in 600, missing T1 for weeks), yet produces `pass_on_retry` in $p(1 - p) = 3.84\%$ of uncached runs (~15–25 `FLAKY` builds/7d, easily clearing T3's `>= 2.0%` and `>= 5` floor).
-   - Conversely, a genuine 1-in-1,000 environmental blip ($p = 0.1\%$) produces `< 1` `FLAKY` build/week (`0.1% < 2.0%`) and never triggers a worker.
-4. **Calibration of `distinct_branch_keys >= 2` (T1/T2) and `>= 3` (T3):** Eliminates 100% of single-PR deterministic breaks and single-PR unmerged races regardless of how many commits or manual retries occur on that PR.
+| Evidence                                                                                               | Classification/action                                                                                                                                                                   |
+| ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Same named case fails then passes on a fresh retry at the same tested inputs                           | Strong nondeterminism evidence. Still check default-branch relevance and host incident overlap before filing.                                                                           |
+| Matching signature on unrelated branches, with a fresh pass at the same inputs/platform                | Probable flake. A pass on a later changed commit alone is insufficient.                                                                                                                 |
+| Repeated failure on main with no comparable passing witness                                            | Suspected main regression; alert immediately and retain the commit window. Cross-branch propagation can be one deterministic bad commit. Do not file a flaky-test repair automatically. |
+| Failure confined to one PR or introduced only by unmerged code                                         | Keep in the existing per-PR CI path. Even pass-on-retry can be a race introduced by that PR.                                                                                            |
+| Remote-execution Exit 34 with matching backend diagnostics; structured agent loss; setup-stage failure | Infrastructure occurrence, grouped by class and affected host/platform. Exclude unexecuted tests from case rates. Preserve independent completed test results.                          |
+| rustc killed with SIGKILL/137                                                                          | Suspected resource/termination incident until cgroup/OOM or equivalent diagnostics confirm OOM; signal alone is not proof.                                                              |
+| Clippy deadline or correlated test timeouts                                                            | Capacity/performance suspect. Correlate queue time, host load and other targets; retain possible code-performance regression or shared-test deadlock.                                   |
+| Missing, truncated or contradictory evidence                                                           | Unknown; visible for inspection, with no automatic root-cause fix dispatch.                                                                                                             |
 
----
+Host concentration is a lead, not proof: flag a host suspect when at least 80% of four or more failures occur there, then compare failures per execution against peer hosts running the same configuration. Unequal scheduling can produce the same concentration. Only affirmative infrastructure evidence reclassifies a case; otherwise hold automatic action and surface the uncertainty.
 
-## 3. Action: automatic chore filing, anti-band-aid rules, dedupe, regressions, and budgets
+A flake repair against main requires a matching failure on main, or equivalent target-input evidence on multiple queue builds excluding changes introduced by the queued PRs. At least one comparable fresh pass is required for nondeterminism. Without that evidence, observe the candidate; do not send a worker to fix code absent from its base.
 
-### 3.1 Clustering unit: module/signature cluster within one Bazel target
+## Thresholds and calibration
 
-`engine_lib_test` and `work_db_test` each compile over 2,000 tests (`test-hangs-2026-11-21.md:43`: 2,722 tests in `work_db_test`). Filing one chore per *target* lumps unrelated races into an oversized PR; filing strictly one chore per *leaf test function* spawns three colliding workers when three tests in `tests::startup_wait_tests::*` share one clock-sensitive fixture (`test-hangs-2026-11-21.md:20-21, 59`).
+Evaluate an exact rolling **seven-day window**, per case/cluster and per comparable host/configuration cohort. Common gates: `N >= 20`, complete-enough telemetry to calculate the stated rate, a fresh passing witness, default-branch relevance, no unresolved infrastructure attribution, and failures on distinct branch lineages. Both a rate and count floor must hold.
 
-- **Recommended cluster key:** `(target, test_module_prefix)` (for Rust, stripping the leaf `::test_fn_name` to keep `tests::startup_wait_tests`; for XCTest/Swift, `Bundle.TestSuiteClass`), merged further within the same `target` only when two cases share an identical normalized `signature_hash` (panic `file:line` or `capture_stacks.py` blocked leaf frame).
-- Unrelated modules inside `engine_lib_test` or `work_db_test` get separate clusters and separate chores, keeping each PR to ~1–5 files.
+| Rule                                | Proposed threshold                                                                     | Branch floor                                                 |
+| ----------------------------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| Build-breaking intermittent failure | `H/N >= 0.5%` and at least three distinct original-build families with final failures  | At least two failing PR/branch lineages                      |
+| Pass-on-retry warning               | `R/N >= 2%` and at least five distinct original-build families with recovered failures | At least three failing PR/branch lineages                    |
+| Queue priority                      | At least two confirmed ejections on distinct PRs in the window                         | Raises priority only after a rate rule and common gates pass |
 
-### 3.2 Chore creation, pool routing, and brief contract
+These are initial policy values, not statistically fitted cutoffs. Seven days avoids a quiet day's disappearance while reacting sooner than a monthly sweep. The reported target counts scale to roughly 6.1–14.9 failing builds per week if uniform; a three-build floor would retain that order of frequency while filtering isolated events. At a **hypothetical** 700 executions/week, six failures mean 0.86%; at 2,000 they mean 0.30%, below the suggested 0.5% floor. Per-case splitting and unknown host coverage further change eligibility. The baseline cannot determine actual recall.
 
-When a cluster crosses T1, T2, or T3 and passes the dedupe and budget gates below, `ci_health_sweep` inserts a `chore` row via `task_insert.rs` (`tools/boss/engine/work-db/src/task_insert.rs:33-141`):
+The recovery rule watches failures hidden by existing retries. Under an illustrative independent-attempt model with failure probability 4%, recovered failures occur in 3.84% of runs and double failures in 0.16%. Correlated retries invalidate that model, so measure both outcomes instead of inferring one from the other. The branch floor reduces PR-local noise; it does not prove independence or flakiness.
 
-- **Fields:** `kind = "chore"`, `product_id = <mono>`, `project_id = None`, `autostart = true`, `created_via = "ci-flake-detector:<cluster_id>"`, `last_status_actor = "engine"`, `effort_level = "medium"` (`"large"` when `timeout_both` dominates), `reasoning = "investigation"`, and `priority = "high"` when `caused_queue_ejection >= 2` or `failed_both >= 10` else `"medium"` (never `"critical"`, respecting `critical_priority::authorize_priority_write` at `tools/boss/engine/work-db/src/insert_helpers.rs:160-166`). Populate `task_targets` with the owning Bazel package directory.
-- **Pool routing:** Extend `ExecutionCoordinator::execution_targets_automation_pool` (`tools/boss/engine/dispatch/src/coordinator.rs:794`) to match `created_via LIKE 'ci-flake-detector:%'` alongside `source_automation_id IS NOT NULL`. Chores run in `automation_pool` (`auto-worker-*`), automatically yield to mainline tasks on spillover (`dispatch_spillover.rs`), and pause cleanly under `SetAutomationPaused` (`scheduler.rs:1310`) without needing to shoehorn non-cron rows into `AutomationsView`'s cron-specific `AutomationEditSheet` (`tools/boss/app-macos/Sources/AutomationsView.swift:110-128`).
-- **Deterministic evidence brief:**
-  - Exact Bazel target label, failing `test_cases` list, and trigger rule (T1/T2/T3) with 7-day counts (`failed_both`, `pass_on_retry`, `timeout_both`, uncached runs, failure rate, merge-queue ejections, distinct branch count).
-  - Per-`host_class` and per-`worker_host` breakdown (for example, `macos-remote: 14/380 (3.7%) across anaplian, skaffen, determinist; linux-remote: 0/410 (0.0%)`) so platform-specific races are obvious up front.
-  - Up to 5 sample occurrences (including at least one `main`/`merge_queue` build when present) with Buildkite build URLs, commit SHAs, job IDs, exact `bk job log --pipeline mono --build-number <n> <job-id>` / `bk artifact download` commands, and captured panic/stack-sample excerpts.
-  - Prior fix provenance (`origin_pr_number`, summary of prior fix) whenever `status == 'regressed'`.
-  - Mandatory verification recipe for the PR `## Evidence` section using standard cached Bazel flags (`bazel test --remote_download_outputs=minimal --test_filter=<filter> --runs_per_test=30 <target>`—never cache-disabling flags).
-- **Anti-band-aid enforcement (brief + deterministic `CHECKS.yaml` rules):**
-  - Brief explicitly forbids retries, `flaky = True`, `#[ignore]`, `XCTSkip`, test deletion, `tags = ["manual" | "exclusive"]` quarantine, arbitrary `sleep` padding, or bumping test `size`/`timeout` to mask hangs.
-  - Pair the prompt rule with a deterministic `bazel-policies` / `text/forbidden-pattern` check in root `CHECKS.yaml` rejecting `flaky = True` / `flaky = 1` on `BUILD` / `BUILD.bazel` / `.bzl` files (in-repo checkleft catches band-aids before push, rather than relying on reviewer prose). Existing repository rules already guard `#[ignore]` and check exclusions.
+For low-volume tests, offer a 30-day inspection view and aggregate evidence without silently waiving the denominator or branch gates. Missing case coverage permits target-level ranking, not a fabricated per-case rate. Urgent queue blockage remains visible through normal CI and incident alerts even when automatic repair thresholds are unmet.
 
-### 3.3 Deduplication and regression lifecycle
+**Calibration before activation:** run at least 14 days in observation mode. Replay whatever portion of the December window has usable artifacts, reporting coverage explicitly; manually label all proposed filings and a sample of rejected candidates, with emphasis on deterministic main breaks and infrastructure overlap. Report candidate count, false-positive causes, detection delay, duplicate suppression and queue-attribution coverage. Tune thresholds in reviewed configuration. Require no known deterministic-break/infra false filings in the reviewed candidates before activation; extend burn-in when evidence is sparse.
 
-```mermaid
-stateDiagram-v2
-    [*] --> Watching
-    Watching --> QueuedBehindCap: Crosses T1/T2/T3, cap full
-    Watching --> Filed: Crosses T1/T2/T3, under caps
-    QueuedBehindCap --> Filed: Cap slot opens
-    Filed --> FixedMonitoring: Fix PR merges (record main build & timestamp)
-    Filed --> Watching: Chore archived/closed by human with no merge (7d cooldown)
-    Filed --> EscalatedHuman: 2 consecutive unmerged/blocked attempts
-    FixedMonitoring --> Watching: 30d clean post-fix
-    FixedMonitoring --> Regressed: Crosses T1/T2/T3 on post-fix commits
-    Regressed --> Filed: regression_count < 2 (files followup citing prior PR)
-    Regressed --> EscalatedHuman: regression_count >= 2 (files Product Attention)
-```
+## Automatic action and lifecycle
 
-1. **Three-way dedupe before filing:**
-   - **Exact cluster ledger:** Refuse if `ci_flake_clusters.active_task_id` references an open task (`status IN ('todo', 'active', 'in_review', 'blocked') AND deleted_at IS NULL`).
-   - **Title/module fingerprint dedupe (`boss-automation-dedup`):** Run `boss_automation_dedup::fingerprint` (`tools/boss/engine/automation-dedup/src/lib.rs:163-225`) against *all* open non-deleted tasks/chores in the product—not just `ci-flake-detector` rows—so a human-filed chore like `"Fix flaky spoke-adapter integration_test"` suppresses duplicate auto-filing.
-   - **Package target overlap (`task_targets`):** Run `find_duplicate_automation_task` (`tools/boss/engine/work-db/src/task_targets.rs:120-161`) against open automation chores touching the same files.
-2. **Ancestry-aware post-fix filtering (avoiding false regressions from stale PR branches):**
-   - When a fix chore merges (`tasks.status == 'done'`), record `last_fixed_at` and `last_fixed_main_build`.
-   - Open PR branches created *before* that merge will continue failing on the old code until rebased. Post-fix regression math therefore counts **only** observations from `main` builds with `build_number > last_fixed_main_build`, `mono-integrity` builds after `last_fixed_at`, `gh-readonly-queue/main/*` builds created after `last_fixed_at` (which always merge current `main` into the group), and PR branches whose merge-base postdates `last_fixed_at`.
-3. **Regression detection and churn circuit breaker:**
-   - If post-fix observations alone cross T1/T2/T3 within 30 days, transition `FixedMonitoring -> Regressed`, increment `regression_count`, and file a chore setting `origin_task_short_id` and `origin_pr_number` to the earlier fix so the new worker inspects why the first fix was insufficient.
-   - If `regression_count >= 2` within 30 days, or `consecutive_unmerged_attempts >= 2` (two workers blocked or failed without merging), transition to `EscalatedHuman` and file one product-scoped `AttentionGroup` instead of spawning a third blind attempt.
+### Grouping and deduplication
 
-### 3.4 Rate limits, token budgets, and bad-CI-day storm protection
+Start with one active repair per Bazel target. Within it, retain case-level rates and signatures; a shared module name alone is not a root cause. Split into separately dispatchable clusters only when evidence identifies independent causes and non-overlapping fix scope. Across targets, merge incidents only with a shared fixture/failure signature or confirmed infrastructure cause, retaining aliases so subsequent sightings still dedupe.
 
-Four independent caps prevent a degraded CI afternoon from flooding the worker pool:
+In one transaction, recheck freshness, thresholds and caps, claim the cluster generation, and create/link work through the existing task lifecycle. Check:
 
-| Guardrail | Proposed value | Mechanism |
-| --- | --- | --- |
-| **Concurrent open flake chores** | `3` max open (`todo`, `active`, `in_review`, `blocked`) | Mirrors `automations.open_task_limit` (`automation_scheduler.rs:700-722`). Additional crossing clusters wait in `queued_behind_cap`, ranked by `queue_ejections DESC, failed_both_rate DESC`. |
-| **Per-pass & rolling 24h filing cap** | `1` per sweep pass; `4` per rolling 24h | Hard count query over `tasks WHERE created_via LIKE 'ci-flake-detector:%' AND CAST(created_at AS INTEGER) >= now - 86400`. |
-| **Rolling 24h token budget** | `250,000,000` net-equivalent tokens / 24h (~8–10 medium runs) | Today `run_budget_watch` (`tools/boss/engine/core/src/run_budget_watch.rs:27-35`) is per-run signal-only (`25M` tokens). Sum `work_runs` usage across `ci-flake-detector:%` tasks (plus their CI/review revisions) over 24h; hold new filings (`budget_held`) when exceeded without killing running workers. |
-| **Correlated storm breaker** | `>= 8` distinct targets spiking in a 2h window on one `host_class` | Suppresses all new test-flake chore filings for that window and raises a single `ci_mass_failure_storm` `EngineHealthIssue`—an environmental brownout never fans out into per-target chores. |
+1. Exact active cluster/target ownership, including queued, running, blocked and in-review items.
+2. Existing open manual and automation work using normalized targets, evidence and the reusable fingerprint comparison. Attach evidence to a confirmed match; treat a weak match as a visible hold, not an automatic destructive merge.
+3. Recently merged fixes and post-fix ancestry. Keep a durable target/signature-to-fix ledger, not just a title cooldown.
 
----
+A task marked done is not proof of a fix. Record the merged PR and exact fix commit, then count recurrence only on tested commits containing that fix. Use ancestry, including the actual merge-group commit, not build time or a “created after merge” assumption. Old PRs still failing on old code remain historical. Unknown ancestry remains unknown.
 
-## 4. Infrastructure failures: separate routing by horizon and remediability
+Lifecycle: `observing → eligible/held → filed → fix merged/monitoring → resolved`. A recurrence after the fix that again meets the gates creates a linked regression item citing the earlier PR. Require seven days and at least 20 comparable clean post-fix executions before calling it resolved; low traffic stays monitoring. Two failed repair generations or two post-fix regressions in 30 days stop further automatic dispatch and raise one associated attention. An archived/dismissed incident gets a seven-day cooldown and an explicit reason; collection continues.
 
-Because a worker inside a cube checkout cannot restart NativeLink, answer a macOS TCC volume prompt (`tools/remote-execution/README.md:103`), or raise GCE cgroup memory limits, infrastructure failures route through two non-chore channels plus an upgrade to `transient.rs`:
+### Repair brief
 
-1. **Acute fleet outage -> `EngineHealthReport` (`EngineHealthIssue` on `"engine.health"`):**
-   - **Trigger:** `>= 3` jobs failing with the same `infra_class` within 30 minutes, OR `>= 2` consecutive jobs failing `host_setup_*` / `mac_volume_stall` / `agent_lost` on the same `agent_host` or `worker_host`.
-   - **Surface:** Assembled in `current_engine_health` (`tools/boss/engine/app/src/app/handler_helpers.rs:132-450`) and shown immediately in the app's `EngineHealthBanner` (`tools/boss/app-macos/Sources/ContentViewChrome.swift:254-320`) with severity `error` (when merge-queue builds are failing) or `warning`, naming the `infra_class`, affected host(s), job count, latest Buildkite URL, and matching runbook (`tools/remote-execution/README.md` or `.buildkite/linux-agents-runbook.md`).
-   - **Auto-lowering (`ProducerReconciles` semantics, `../attention-lifecycle.md`):** Clears automatically once `3` consecutive jobs on that host (or `5` jobs in that `host_class`) finish after the last fault with zero occurrences, or after 2 hours with no new occurrence.
-2. **Chronic recurring infra class -> Single deduplicated `AttentionGroup` per `infra_class`:**
-   - **Trigger:** `>= 5` failed jobs across `>= 2` distinct hours in 7 days (captures all four Dec 1 infra buckets: `Exit 34` at 266, Mac `lint/rust` timeout at 92, `host_setup` at 39, and `linux_rustc_oom` at 13).
-   - **Surface:** Upsert one open `followup` card in `attention_groups` (`grouping_key = "ci-infra:<infra_class>"`, `tools/boss/engine/work-db/src/attentions.rs:467-513`), incrementing `attentions.score` (`×<score>` badge in `AttentionsView.swift:165-168`) and refreshing sample build links and host distribution in place instead of opening duplicate cards.
-   - **Action on human approval:** Proposes `proposed_work_kind = "investigation"` (`tools/boss/docs/investigations/...`) for repo-diagnosable classes (`check_wall_timeout:lint/rust`, `linux_rustc_oom`, `host_setup_bazel_lock`), so the repo owner can one-click dispatch a read-only diagnostic writeup without ever letting an unattended worker mutate `.buildkite/` or host scripts.
-3. **Per-PR auto-retry integration (`boss-ci-log-reader/src/transient.rs`):**
-   - Promote `remote_exec_exit_34`, `host_setup_*`, `mac_volume_stall`, and `linux_rustc_oom` ahead of `LOADING_TERMINATOR` / `FAILED: Build did NOT complete` in `transient::classify_job` (`tools/boss/engine/ci-log-reader/src/transient.rs:278-344`), so `mono#3242`'s per-head retry budget (`TRANSIENT_RETRY_BUDGET_PER_HEAD = 2`) retries transient infra blips on PRs instead of spawning wasted CI-fix code revisions.
+Every automatically filed item carries:
 
----
+- Target, named cases, normalized signatures and exact classification; first/last seen; window, host/configuration, numerator/denominator, branch counts and coverage caveats.
+- A representative failure, a passing witness, up to five build/job URLs, tested SHAs, attempt statuses, host breakdown, relevant stack/assertion excerpts and confirmed versus ambiguous ejections.
+- Existing item/fix links, why this is new or regressed, evidence that the affected code exists on main, and the reason this cluster is considered one repair.
+- A root-cause requirement: **no added retries, `flaky = True`, skips, deletion, quarantine, weakened assertions, arbitrary sleeps, cache bypasses or timeout inflation to hide the failure.**
+- Meaningful verification: deterministic regression coverage where possible, affected Bazel targets and representative platforms, and repeat counts with denominators. A bounded `bazel test --remote_download_outputs=minimal --runs_per_test=30 <target>` experiment can supplement a targeted test; keep caches enabled and disclose cached results. Thirty passes do not prove a rare race is gone.
+- Normal review and required checks. Detector classification never changes a check conclusion, grants a merge exception, or substitutes for the existing CI-failure path.
 
-## 5. Visibility: macOS app `CI Health` window
+### Admission and cost guardrails
 
-Consistent with `Window("Token Usage", id: "token-usage")` (`BossMacApp.swift:199-203`, `TokenUsageWindow.swift:5-150`) and `Window("Metrics", id: "metrics")` (`BossMacApp.swift:193-197`), surface flakiness in a singleton secondary window **`Window("CI Health", id: "ci-health")`** toggled from **`Window ▸ CI Health` (`⌘⇧I`)**—a shortcut currently unused across `app-macos/Sources/`.
+| Guardrail            | Proposed initial setting                                                                                                                                                                                                                                                                |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Open work            | Three detector repair items total, including queued/blocked/in-review items; additional candidates remain visible without creating work.                                                                                                                                                |
+| Dispatch concurrency | Two detector repair executions; use the automation pool and existing pause behavior, with descendant provenance preserved.                                                                                                                                                              |
+| Creation rate        | One item per pass, at most two per rolling 24 hours across tests and automatically authorized infrastructure investigations.                                                                                                                                                            |
+| Usage admission      | 100 million reported tokens per rolling 24 hours across detector work and all descendant CI/review work, plus a 25-million-token reservation per admitted live execution. Reconcile reservations as usage arrives; hold new dispatch when usage is stale or the allowance is exhausted. |
+| Incident storm       | Eight distinct targets newly failing in 30 minutes on one execution platform holds new per-target filings and raises one correlated incident for classification. It does not declare all eight failures infrastructure.                                                                 |
+| Kill switches        | Independent observe/file/dispatch controls. Pausing automation stops detector dispatch; ingestion and incident visibility continue.                                                                                                                                                     |
 
-### Thin-client contract and RPC pair
+The usage figure is deliberately a conservative admission limit using the same input/output/cache notion as the existing alarm, not dollars or a guaranteed hard spend cap. In-flight work can overshoot; display that fact and do not abruptly terminate a worker. Check the allowance again at dispatch so queued work cannot evade it, and include revisions and reviews to prevent accounting escape. A strict monetary cap would require a separate enforceable budget facility and approved pricing semantics.
 
-Following `../designs/token-usage-window.md` ("the app never adds, divides or compares two counts") and `../designs/cut-per-change-file-fan-out-in-the-boss-codebase.md`:
+Extend dispatch's typed origin/provenance rules; do not fabricate a cron automation row or rely on string matching alone. This integration must also preserve automation review/merge policy. Candidate priority is confirmed queue disruption, final-failure rate, then oldest eligible incident; caps never discard evidence.
 
-- **`FrontendRequest::GetCiFlakinessRows(CiFlakinessRowsRequest)` (`AdmissionLane::Bulk`):** Returns pre-computed target -> test-case tree rows, per-row rates (`failed_both_rate_bps`, `pass_on_retry_rate_bps`), `uncached_runs`, `distinct_branches`, `queue_ejections`, `host_breakdown` (`macos-remote` vs `linux-remote` + top `worker_host`), cluster lifecycle status, linked `active_task_id` / `short_id` / `pr_url`, sample builds, and chronic `infra_classes` summary for the selected window (`24h | 7d | 30d | Custom`) and host/status filters.
-- **`FrontendRequest::GetCiFlakinessSeries(CiFlakinessSeriesRequest)` (`AdmissionLane::Bulk`):** Returns bucketed time-series points (hourly for `24h`, daily for `7d`/`30d`) containing:
-  1. Merge-queue ejections stacked by cause (`test_flake`, `infra_failure`, `real_break`);
-  2. Overall uncached `failed_both` and `pass_on_retry` rates splitable by `host_class` or `step_key`;
-  3. Active vs resolved flake-chore counts.
+## Infrastructure routing
 
-### Three-tab window layout and cross-links
+Maintain one incident per repository, exit/stage class and affected execution platform, with host drill-down. Begin an acute alert at three matching failed jobs on at least two builds within 30 minutes, or two consecutive setup failures on one host. Link actual diagnostics and the relevant existing runbook; do not ask repair workers to restart production services or mutate host settings.
 
-1. **Top Flaky Tests tab:** Hierarchical SwiftUI `Table` (target expandable to test cases) sorted by `Queue Ejections` or `Failed Both` by default, paired with a right-hand detail inspector showing sample Buildkite links, failure excerpt, host skew bar, linked chore card (`Open in Work Navigator`), and non-modal inline actions (`File Fix Chore` when `Watching`, `Reset Baseline` when manually resolved—obeying `tools/boss/app-macos/AGENTS.md`'s ban on report-only modal alerts).
-2. **Trends & Queue Ejections tab (`import Charts`):**
-   - Primary chart: stacked bar chart of **Merge-Queue Ejections by Cause** with a summary callout (`"X of Y ejections (Z%) from flakes/infra in last 7d"`—the live counterpart to the Dec 1 137/153 baseline).
-   - Secondary chart: uncached flake rate over time (`failed_both` % and `pass_on_retry` %), toggleable by `host_class` (`macOS` vs `Linux`) and `step_key` (`bazel-build-test` vs `mac-app-build`).
-3. **Infrastructure Classes tab:** Table of `infra_class` buckets showing failed jobs, queue ejections caused, top affected hosts (`anaplian`, `zoologist-1`, etc.), live `EngineHealthBanner` state, and link to any open `AttentionGroup` or `investigation` task.
-4. **Cross-surface jumps & capture testability:** Clicking an active CI `EngineHealthBanner` or an `"Open in CI Health"` link on a `ci-flake-detector:*` chore opens and focuses `Window("CI Health", id: "ci-health")` (mirroring `openWorkItemInTokenUsage` in `ChatViewModel+TokenUsage.swift:184-196`). Add deterministic fixture scenes under `--capture-ci-health` (`BossCapture.swift`) for headless PNG verification.
+Surface acute incidents in CI Health and a deduplicated notification/banner. Reuse attention groups only with a configured CI-maintenance project or linked investigation task, since the current association requirement rules out a free-floating product group. Extending the engine-health banner to CI incidents requires an explicit category; do not imply the Boss engine itself is unhealthy.
 
----
+After five matching failures across two days, propose one infrastructure investigation per class if no matching open work exists. Default to notification and an actionable proposal for host/service problems; automatically dispatch only repository-owned infrastructure classes explicitly enabled by the repo owner, under the same caps. Remote-execution availability, confirmed memory exhaustion and setup failures must not fan out into one task per affected test. Repo configuration/tooling fixes discovered by such an investigation can still be valid code changes.
 
-## 6. Coverage gaps: `mac-app-build`, Swift XCTest cases, timeouts, and `mono-integrity`
+Resolve an acute incident only after three fresh successful comparable jobs with no matching fault. Silence, an offline host or missing credentials changes its state to stale, not recovered. Preserve any unresolved chronic investigation and incident history.
 
-Closing the `mac-app-build` gap requires more than adding `--flaky_test_attempts=2` to `mac-app-build.sh`. Inspection revealed five coupled pieces:
+## macOS visibility and coverage gaps
 
-1. **Single `--keep_going` test invocation + BEP + `report-flaky-tests.py` in `.buildkite/steps/mac-app-build.sh:30-38`:**
-   - Today `mac-app-build.sh` runs two separate `bazel_verify_only test` commands without `--keep_going`; if `BossTestsShard1` fails, `//tools/boss/installer/...` never runs and a second `report-flaky-tests.py` invocation would overwrite the first `flaky-tests.json`.
-   - Combine both target patterns into one command matching `bazel-build-test.sh:40-57`:
-     ```sh
-     bazel_verify_only test --flaky_test_attempts=2 \
-       --remote_download_regex='.*testlogs/.*\.(log|xml)$' \
-       --build_event_json_file="${report_dir}/events.json" \
-       --nobuild_event_json_file_path_conversion \
-       --test_output=errors --keep_going \
-       -- //tools/boss/app-macos/... //tools/boss/installer/... || test_status=$?
-     ```
-   - Keeping `-- //tools/boss/app-macos/... //tools/boss/installer/...` on a `bazel_verify_only ` line satisfies `test_rule_covers_the_targets_the_step_builds` in `.buildkite/steps/tests/mac_app_build_decision_test.py:599-606`.
-2. **Paired pipeline YAML and verification manifest updates (enforced by tests):**
-   - Add `bazel-testlogs/**/test.log` and `bazel-testlogs/**/test.xml` to `artifact_paths` in **both** `.buildkite/pipeline.yml:88-90` and `.buildkite/pipeline-mac-app-build.yml:29-30`—`test_uploaded_step_is_the_static_step_under_another_key` (`mac_app_build_decision_test.py:554-558`) fails if those two step blocks diverge by a single line.
-   - Update `BOSS_CI_VERIFICATION.json:2-18` (`mono/mac-app-build`) and `.buildkite/REQUIRED_CHECKS.md:41-60` in the same PR.
-3. **XCTest and Swift Testing log parsing in `report-flaky-tests.py` (preserving Bazel test cache keys):**
-   - Because `tools/test-sandbox/macos_direct_test_runner.template.sh:40-41` runs `xctest` directly without writing `XML_OUTPUT_FILE`, Bazel's fallback `test.xml` names only the shard runner (`tools/boss/app-macos/BossTestsShard1`).
-   - Do **not** modify `macos_direct_test_runner.template.sh` (which would invalidate every cached `macos_unit_test` action). Instead, add XCTest (`^Test Case '-\[(\S+)\s+(\S+)\]' failed` and `^Test Case '(\S+\.\S+)' failed`) and Swift Testing (`^[✘✗] Test (?:"([^"]+)"|(\S+)).* failed`) log regexes alongside `LIBTEST_FAILURE` in `report-flaky-tests.py:35-42`.
-4. **Timeout test-case extraction (`TIMEOUT` targets):**
-   - When a Rust test hangs, `libtest` prints `test <name> has been running for over 60 seconds` (never `... FAILED`), and on macOS `tools/test-sandbox/capture_stacks.py` (`tools/test-sandbox/README.md:138-148`) writes sampled thread names to `test.log`. Parsing both patterns in `report-flaky-tests.py` attributes target-level timeouts in `engine_lib_test` and `work_db_test` to specific hung test functions.
-5. **Per-job disambiguation and `mono-integrity` baseline:**
-   - Stamp `step_key`, `job_id`, `agent_name`, `os_type`, and `remote_execution` into `flaky-tests.json` v2, and upload under `ci-test-report-${BUILDKITE_STEP_KEY:-step}.json` (or iterate per-job artifacts via Buildkite's build-artifacts list) so `bazel-build-test` and `mac-app-build` reports in the same build never collide.
-   - Wire `--build_event_json_file` + `report-flaky-tests.py` into `.buildkite/steps/integrity-bazel.sh:36` so the 30-minute `mono-integrity` schedule supplies continuous `main`-branch uncached denominators on macOS.
+Add **Window → CI Health**, following the existing Metrics/Token Usage secondary-window pattern. Use engine-computed, paginated rows and series over read RPCs; keep grouping, rates and policy decisions out of SwiftUI.
 
----
+- **Top tests:** target → case/cluster rows with first-attempt and final failure rates, pass-on-retry counts, sample size, branch count, host class, first/last seen, confirmed ejections and linked repair state. Filters: repository, pipeline, branch kind, host, 24 hours/7 days/30 days.
+- **Trend:** daily executed failures and rates with denominators, pipeline coverage, confirmed/ambiguous queue ejections, fix markers and recurrence. A cache-only or no-data interval is a gap, not 0% failure.
+- **Infrastructure:** classes and affected hosts, job failure rates, active/stale/recovered state and linked investigations. Keep these distinct from test flake rankings.
+- **Inspector and controls:** sample builds, attempt/stack evidence, prior fixes, why a threshold did or did not fire, cap usage and pause state; links to the existing task/PR UI. Filing controls must use the same guarded engine path as automatic creation.
+- **Health footer:** last successful poll, oldest pending evidence, coverage start, unsupported/missing reports, unknown-host share, attribution coverage and observation-only/paused state. Inline errors rather than modal status dialogs.
 
-## Component breakdown and implementation ordering
+For `mac-app-build`, add separate invocation IDs/BEP files to both app and installer tests and run report publication on failure. Preserve existing single-attempt behavior: multi-build fresh pass/fail witnesses can detect nondeterminism without hiding red builds. Implement complete pass/fail/skip extraction for XCTest and any Swift Testing output used by these targets; preserve unnamed crashes/timeouts as target evidence. Reporter-only parsing is preferable where output is complete; change the test runner only if structured case coverage cannot otherwise be made reliable.
 
-Each slice is sized well below the 30-file `change/file-count` limit (`CHECKS.yaml:73-78`) and ordered so observation and threshold validation precede autonomous chore creation:
+Apply the same reporting contract to the integrity pipeline, recording skipped/not-reached phases. Retain its current retry policy too. Do not consolidate commands or change scheduling just to obtain telemetry. A future retry-policy change is separate from detection and must not be presented as a flaky-test fix.
 
-| Order | Deliverable slice | Scope & key touchpoints | Est. files | Depends on |
-| --- | --- | --- | --- | --- |
-| **1** | **CI report v2 + `mac-app-build` retry & Swift/timeout case extraction** | Extend `.buildkite/steps/report-flaky-tests.py` (`schema_version: 2`, `FAILED`/`TIMEOUT` targets, `executed_targets`, XCTest/Swift Testing + timeout log parsers, agent/OS metadata); update `mac-app-build.sh`, `pipeline.yml`, `pipeline-mac-app-build.yml`, `BOSS_CI_VERIFICATION.json`, `REQUIRED_CHECKS.md`, `integrity-bazel.sh`, and `.buildkite/steps/tests/flaky_report_test.py`. | ~9 | None |
-| **2** | **`boss-ci-log-reader` build/artifact client & infra classifier expansion** | Add `list_pipeline_builds` and artifact listing/download via `bk api` in `tools/boss/engine/ci-log-reader/src/lib.rs`; promote `Exit 34`, `ci-env.sh` host setup, Mac volume stalls, Linux `rustc` OOM, and `checkleft` clippy wall timeouts ahead of `LOADING_TERMINATOR` in `transient.rs`. | ~6 | None *(parallel with 1 & 3)* |
-| **3** | **`work-db` flakiness schema, ejection persistence, and read-budget tests** | UTC migration `YYYYMMDD_HHMM_ci_flakiness_tables` (`legacy_version: None`) in `tools/boss/engine/work-db/src/schema_migration_registry.rs` + `schema_init.rs`; CRUD/rollup queries, `merge_poller` ejection recording, 60-day retention pruner, and `sweep_read_budget_tests.rs` registration (`< 500` pages). | ~12 | None *(parallel with 1 & 2)* |
-| **4** | **`boss-ci-flakiness` evaluator crate & observe-only `ci_health_sweep`** | New pure crate `tools/boss/engine/ci-flakiness` (window rates, `branch_key` normalization, `broken_main` vs `flaky` vs `host_contention`, module/signature clustering, T1/T2/T3 thresholds); wire 180s `ci_health_sweep` in `engine/core` + `engine/app/src/app/server.rs` with `ci_flake_auto_file` defaulting **off** (ships inert for live burn-in). | ~15 | 1, 2, 3 |
-| **5** | **Engine read RPCs (`GetCiFlakinessRows` / `GetCiFlakinessSeries`) + CLI** | Wire shapes in `protocol/src/wire.rs` + `events.rs`, `request_contract.rs` (`AdmissionLane::Bulk`), handlers in `engine/app`, and `boss ci flakiness` CLI subcommands so burn-in results can be inspected immediately. | ~13 | 4 |
-| **6** | **Automatic chore filing, infra alert routing, and anti-band-aid check** | Turn on cluster-to-chore filing behind `ci_flake_auto_file` (routing to `automation_pool`, evidence brief, 3-way dedupe, ancestry-aware regression tracking, 3-open / 4-per-24h / 250M-token / storm caps); wire acute `EngineHealthIssue` + chronic `AttentionGroup` infra routing; add `CHECKS.yaml` ban on `flaky = True` in `BUILD` files. | ~15 | 4 *(parallel with 5)* |
-| **7** | **macOS app `Window ▸ CI Health` (`⌘⇧I`) + headless capture** | `CiHealthWindow.swift` (Top Flaky Tests table + inspector, Swift Charts Trends & Queue Ejections tab, Infrastructure Classes tab), `BossMacApp.swift` command, `EngineClient` parsers, cross-surface jumps, and `--capture-ci-health` fixture scenes. | ~15 | 5 |
-| **8** *(optional)* | **Known-flake short-circuit in per-PR `ci_watch`** | When a PR's sole failing check is a single known active `ci_flake_clusters` test case whose package inputs the PR did not touch, auto-retry the Buildkite job via `retry_buildkite_job` without charging `tasks.ci_attempt_budget`. | ~6 | 6 (after precision burn-in) |
+Validate UI fixtures for no data, stale collection, partial case coverage, cap-held candidates, host incidents, merged fixes and recurrence. Capture the real isolated macOS view for wide/narrow layouts and accessibility review when that implementation lands.
 
----
+## Separately reviewable implementation changes
 
-## Open decisions for the repo owner
+The following are proposals only; none is filed or implemented here. File estimates include tests and build wiring and must be checked before each implementation. Each change stays below the repository's 30-file limit; if discovery changes that, split by capability.
 
-1. **Threshold and cap defaults:** Confirm the recommended 7-day thresholds (**T1:** `>= 3` `failed_both` & `>= 0.5%` across `>= 2` branches; **T2:** `>= 2` merge-queue ejections across `>= 2` PRs; **T3:** `>= 5` `pass_on_retry` & `>= 2.0%` across `>= 3` branches) and guardrails (`3` concurrent open chores, `4` filings/24h, `250M` net-equivalent tokens/24h), or adjust sensitivity before Slice 6 enables auto-filing.
-2. **Chronic infrastructure action policy:** Confirm that chronic repo-diagnosable infra classes (such as the 92 Mac-bound `lint/rust` clippy timeouts and 13 Linux `rustc` OOMs) should file an operator-approved `AttentionGroup` proposal (`One-click -> Investigation doc`) rather than automatically dispatching an `investigation` worker with no human click.
-3. **`mono-integrity` retry count:** When Slice 1 adds BEP + `report-flaky-tests.py` to `integrity-bazel.sh`, should `mono-integrity` stay at `--flaky_test_attempts=1` (keeping the 30-minute integrity build an unmasked red/green thermometer on `main`) or switch to `--flaky_test_attempts=2` (matching `bazel-build-test` so every integrity flake immediately proves `pass_on_retry` nondeterminism)? Recommended default: keep `--flaky_test_attempts=1`.
-4. **Merge policy for auto-filed flake-fix PRs:** Confirm that flake-fix chores follow the existing `automations` rule (pre-merge automated review runs, human clicks Merge; never auto-enqueued into the merge queue).
-5. **Known-flake short-circuit in `ci_watch` (Slice 8):** Decide whether to schedule Slice 8 once Slice 6 is live so unrelated PRs stop spending their 3-attempt CI-fix budget on already-tracked `main` flakes, or keep per-PR `ci_watch` strictly independent.
+| Order | Change and expected footprint                                                                                                                                     | Acceptance evidence                                                                                                                                                            | Depends on |
+| ----- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------- |
+| 1     | **Reporter contract and case coverage** (medium, 4–8 files): reporter, fixtures/Bazel test target, existing bazel-build-test integration. Preserve legacy fields. | Pass/fail/retry, differing failed cases across attempts, local/remote cache replay, filtering, sharding, truncation and reporter-error fixtures.                               | None       |
+| 2     | **macOS and integrity reporting** (medium, 5–10 files): their scripts/artifact declarations; parser or minimal runner support as required.                        | Failed and passing real-format XCTest/Swift fixtures; both invocations identifiable; failure exit preserved; no retry policy change.                                           | 1          |
+| 3     | **CI history provider and pure evaluator** (large, 8–14 files): extend CI reader; small evaluation crate with minimal Bazel visibility.                           | Pagination/retry-job/artifact fixtures; branch normalization; host attribution; deterministic break versus flake; rate-boundary tests. No live credentials in tests.           | 1          |
+| 4     | **Persistence and observation sweep** (large, 10–18 files): unique UTC migration, ingestion/outbox/rollup APIs, engine loop and queue-event integration.          | Restart/idempotence, late artifacts, offline catch-up, partial backfill, retention, ancestry and read-budget tests. No task creation enabled.                                  | 3          |
+| 5     | **Report RPCs** (medium, 6–12 files): bounded rows/series/detail contracts and handlers using established read admission.                                         | Pagination, missing/zero denominators, confidence, freshness and realistic read/latency measurements.                                                                          | 4          |
+| 6     | **CI Health macOS window** (large, 8–15 files): menu/window, models, table/charts/inspector and capture fixtures.                                                 | UI fixtures and isolated screenshots; rate/coverage presentation and navigation verified.                                                                                      | 5          |
+| 7     | **Guarded filing and provenance** (large, 10–18 files): transactional dedupe/create, origin-aware dispatch/pause, reservations and recurrence linkage.            | Crash-after-create replay, manual-work dedupe, simultaneous admission, descendant accounting, stale data, cooldown and merged-fix ancestry tests. Filing/dispatch default off. | 4–6        |
+| 8     | **Infrastructure attention routing and activation** (medium, 6–12 files): associated incidents/proposals, storm holds, recovery and documented settings.          | Mixed infra/test failures, unknown SIGKILL, alert dedupe, silence versus recovery, and reviewed burn-in results.                                                               | 2, 6, 7    |
+
+Land each dependency on main before building on it. Reporter changes provide telemetry on deploy; observation surfaces still require engine-host read credentials and pipeline configuration. Filing ships inert until the repo owner enables it after burn-in, configures the maintenance association and approves the admission policy. Automatic merges, retries, quarantine and changes to existing CI remediation budgets are outside this plan.
+
+## Open decisions before activation
+
+The design uses conservative defaults so these decisions do not block the investigation. They are product choices for activating the later implementation:
+
+1. **Operating availability:** accept engine-hosted polling with visible catch-up after downtime (recommended), or fund an always-on scheduled collector with a durable handoff. The latter adds an operational service and credential boundary.
+2. **Automatic-work allowance:** adopt the proposed rates, two daily filings, two concurrent repairs and 100-million-token admission allowance initially (recommended), then adjust using burn-in precision and observed usage. This is not a measured cost estimate or hard billing ceiling.
+3. **Infrastructure authority:** keep host/service incidents as notifications and proposed investigations (recommended); explicitly enumerate any repository-owned classes allowed to run automatically and select their maintenance project association.
+4. **Activation evidence:** approve automatic filing only after the macOS view, complete case/host coverage for eligible candidates, and the 14-day review show acceptable precision. Sparse or partial telemetry should extend observation rather than weaken the gates.
+
+Retry counts and merge policy need no new decision for this design: keep the existing policies. The first implementation should make collection and evidence trustworthy before increasing automation.
