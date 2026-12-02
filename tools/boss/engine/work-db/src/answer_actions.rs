@@ -866,9 +866,8 @@ fn text_mentions_task(haystack: &str, task_id: &str, short_id: Option<i64>, prod
     let Some(n) = short_id else {
         return false;
     };
-    if contains_bounded_token(haystack, &format!("T{n}"), false)
-        || contains_bounded_token(haystack, &format!("P{n}"), false)
-    {
+    // `P<n>` names a project, never a task, so only the task forms match.
+    if contains_bounded_token(haystack, &format!("T{n}"), false) {
         return true;
     }
     !product_slug.is_empty() && contains_bounded_token(haystack, &format!("{product_slug}/{n}"), false)
@@ -1007,7 +1006,6 @@ fn capture_pr_premise(
         )
         .optional()?
         .unwrap_or((None, None, None));
-    let head_sha = raw_head_sha.filter(|s| !s.is_empty());
     let ci_relevant = is_ci_classification(stuck_classification)
         || episode_stuck_kind.as_deref().is_some_and(is_ci_classification)
         || matches!(
@@ -1015,15 +1013,22 @@ fn capture_pr_premise(
             Some("ci_failure" | "ci_failure_exhausted" | "ci_flaky_retriggered")
         )
         || referenced_rows_have_prefix(conn, referenced_rows, CREATED_VIA_CI_FIX_PREFIX)?;
+    let conflict_relevant = is_conflict_classification(stuck_classification)
+        || episode_stuck_kind.as_deref().is_some_and(is_conflict_classification)
+        || task.blocked_reason.as_deref() == Some("merge_conflict")
+        || referenced_rows_have_prefix(conn, referenced_rows, CREATED_VIA_MERGE_CONFLICT_PREFIX)?;
+    // The head only matters to a question about PR state; a product decision
+    // survives a push or rebase, so it records no head.
+    let head_sha = if ci_relevant || conflict_relevant {
+        raw_head_sha.filter(|s| !s.is_empty())
+    } else {
+        None
+    };
     let expected_ci_state = if ci_relevant {
         raw_ci_state.filter(|s| !s.is_empty())
     } else {
         None
     };
-    let conflict_relevant = is_conflict_classification(stuck_classification)
-        || episode_stuck_kind.as_deref().is_some_and(is_conflict_classification)
-        || task.blocked_reason.as_deref() == Some("merge_conflict")
-        || referenced_rows_have_prefix(conn, referenced_rows, CREATED_VIA_MERGE_CONFLICT_PREFIX)?;
     let expected_mergeable_state = if conflict_relevant {
         raw_mergeable_state.filter(|s| !s.is_empty() && s != "unknown")
     } else {
@@ -1235,7 +1240,9 @@ fn broken_premise_reason(
         }
     }
     for actual in &current_edges {
-        if !premises.blocking_edges.contains(actual) {
+        // Only a change to the stuck item's own prerequisites breaks the
+        // premise; a new dependent queued behind a referenced row does not.
+        if actual.dependent_id == work_item_id && !premises.blocking_edges.contains(actual) {
             return Ok(Some(format!(
                 "withdrawn: blocking edge {} -> {} was added",
                 actual.dependent_id, actual.prerequisite_id
@@ -1387,6 +1394,22 @@ fn sqlite_missing_premises_schema(err: &rusqlite::Error) -> bool {
         || msg.contains("no such index: operator_questions_one_open_per_item")
 }
 
+thread_local! {
+    /// Set when this thread staged a withdrawal in `temp.pending_question_withdrawals`.
+    /// The connection is a mutex guard held by one thread for the whole write, so
+    /// the thread that stages is the thread that releases the connection.
+    static WITHDRAWALS_STAGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Publish withdrawals staged by a status write that had no event queue of its
+/// own. Called when the connection guard is released, after any transaction
+/// opened on it has committed or rolled back.
+pub(crate) fn publish_staged_question_withdrawals(conn: &Connection, bus: &boss_event_bus::EventBus) {
+    if WITHDRAWALS_STAGED.with(|flag| flag.replace(false)) {
+        drain_withdrawn_question_events_on_conn(conn, bus);
+    }
+}
+
 fn drain_temp_withdrawals(conn: &Connection) -> Vec<(String, String)> {
     let exists: bool = conn
         .query_row(
@@ -1462,6 +1485,18 @@ fn recheck_open_progression_questions_inner(
         Err(err) if sqlite_missing_premises_schema(&err) => return Ok(Vec::new()),
         Err(err) => return Err(err.into()),
     };
+    // Premises live only while their question is open.
+    match conn.execute(
+        "DELETE FROM metadata
+         WHERE key >= 'operator_question.premises.' AND key < 'operator_question.premises/'
+           AND substr(key, length('operator_question.premises.') + 1) NOT IN
+               (SELECT id FROM operator_questions WHERE status = 'open')",
+        [],
+    ) {
+        Ok(_) => {}
+        Err(err) if sqlite_missing_premises_schema(&err) => return Ok(Vec::new()),
+        Err(err) => return Err(err.into()),
+    }
     if open.is_empty() {
         return Ok(Vec::new());
     }
@@ -1505,6 +1540,7 @@ fn recheck_open_progression_questions_inner(
                              task_id TEXT NOT NULL
                          )",
                     )?;
+                    WITHDRAWALS_STAGED.with(|flag| flag.set(true));
                     for event in local_pending.into_events() {
                         if let boss_event_bus::Event::WorkItemChanged { product_id, task_id } = event {
                             conn.execute(
@@ -1514,6 +1550,10 @@ fn recheck_open_progression_questions_inner(
                         }
                     }
                 }
+                conn.execute(
+                    "DELETE FROM metadata WHERE key = ?1",
+                    [question_premises_metadata_key(&question_id)],
+                )?;
                 tracing::info!(
                     work_item_id = %work_item_id,
                     question_id = %question_id,
@@ -1575,6 +1615,10 @@ impl WorkDb {
         if changed == 0 {
             return Ok(false);
         }
+        tx.execute(
+            "DELETE FROM metadata WHERE key = ?1",
+            [question_premises_metadata_key(&question_id)],
+        )?;
         let mut pending = PendingEvents::new();
         restore_item_after_premise_withdrawn(&tx, &mut pending, work_item_id, premises.prior_state.as_ref())?;
         stage_task_board_change(&mut pending, &tx, work_item_id)?;

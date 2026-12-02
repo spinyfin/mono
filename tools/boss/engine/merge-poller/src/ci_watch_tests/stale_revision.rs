@@ -473,7 +473,7 @@ async fn sweep_retires_a_cancelled_fix_while_an_owner_question_is_open() {
         "the question's hold must keep the parent off the in-review list"
     );
     assert!(
-        db.list_chores_awaiting_operator_answer_with_active_ci_fix()
+        db.list_items_awaiting_answer_for_pr_observation()
             .unwrap()
             .iter()
             .any(|row| row.work_item_id == chore),

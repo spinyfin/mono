@@ -689,7 +689,7 @@ const NOT_UPKEEP: &[(&str, &str)] = &[
         "a set of ids the merge poller reads to choose how deeply to probe a PR; it nominates and mints nothing",
     ),
     (
-        "list_chores_awaiting_operator_answer_with_active_ci_fix",
+        "list_items_awaiting_answer_for_pr_observation",
         "observation-only for the merge poller's moot CI-fix retire and progression-question premise recheck; it never nominates or mints, and the question hold is not a parked row",
     ),
 ];

@@ -567,7 +567,7 @@ pub async fn run_one_pass_tracked(
     // Items held for an owner question with an active CI-fix. Probed only to
     // retire a moot fix; never admitted to `sweep_one` (no merge, no new
     // remediation). Included in `total` so an otherwise empty pass still runs.
-    let awaiting_answer = match work_db.list_chores_awaiting_operator_answer_with_active_ci_fix() {
+    let awaiting_answer = match work_db.list_items_awaiting_answer_for_pr_observation() {
         Ok(items) => items,
         Err(err) => {
             tracing::warn!(
@@ -771,7 +771,7 @@ pub async fn run_one_pass_tracked(
         if unwalked.contains(&candidate.pr_url) {
             continue;
         }
-        super::sweep::observe_awaiting_answer_for_moot_ci_fix(
+        super::sweep::observe_awaiting_answer_pr_state(
             work_db,
             publisher,
             host,
