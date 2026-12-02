@@ -58,10 +58,23 @@ echo "--- [ci-env] remote execution ${CI_REMOTE_EXECUTION}: ${CI_REMOTE_EXECUTIO
 if [[ "$CI_REMOTE_EXECUTION" == "on" && "$OS_TYPE" == "linux" ]]; then
   # Observe every installed entrypoint before even the repobin bootstrap.
   # This is host state, so it must not be answered by an action-cache hit.
-  if ! python3 "$(dirname "${BASH_SOURCE[0]}")/linux-sandbox-drift.py"; then
+  _ci_sandbox_urls="${CI_LINUX_SANDBOX_STATUS_URLS:-}"
+  if [[ -z "${_ci_sandbox_urls//[[:space:]]/}" ]]; then
+    echo "^^^ +++"
+    if ! python3 "$(dirname "${BASH_SOURCE[0]}")/linux-sandbox-drift.py"; then
+      echo "[ci-env] Linux worker sandbox drift gate FAILED; refusing remote builds." >&2
+      exit 1
+    fi
+    if command -v buildkite-agent > /dev/null 2>&1; then
+      buildkite-agent annotate --style warning --context "ci-linux-sandbox-drift-${BUILDKITE_JOB_ID:-unset}" \
+        "${BUILDKITE_LABEL:-A step} skipped the Linux worker sandbox drift gate because \`CI_LINUX_SANDBOX_STATUS_URLS\` is unset or empty. See \`.buildkite/linux-agents-runbook.md\`, \"Automatic Linux sandbox sync and drift reporting\"." || true
+    fi
+  elif ! python3 "$(dirname "${BASH_SOURCE[0]}")/linux-sandbox-drift.py"; then
+    echo "^^^ +++"
     echo "[ci-env] Linux worker sandbox drift gate FAILED; refusing remote builds." >&2
     exit 1
   fi
+  unset _ci_sandbox_urls
 fi
 if [[ "$CI_REMOTE_EXECUTION" == "on" ]]; then
   # Buildkite sends SIGTERM when timeout_in_minutes hits, then SIGKILL a few

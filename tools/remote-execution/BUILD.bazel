@@ -20,6 +20,7 @@ sh_test(
         "tests/sandbox_sync_test.py",
         "//.buildkite/steps:ci-env.sh",
         "//.buildkite/steps:linux-sandbox-drift.py",
+        "//tools/test-sandbox:linux_remote_action_sandbox.sh",
     ],
 )
 

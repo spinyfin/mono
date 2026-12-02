@@ -24,12 +24,31 @@ def download():
     return content
 
 
+PROBE_SCRIPT = r'''set -eu
+test "$(/usr/bin/readlink /proc/self/ns/net)" != "$1"
+test "$(/usr/bin/readlink /proc/self/ns/pid)" != "$2"
+# Under /home, bwrap mounts a fresh writable tmpfs and creates parent dirs for
+# the action bind inside it: the host sentinel must be hidden, while writes to
+# that path land only on the private tmpfs. Outside /home, the host filesystem
+# is mounted read-only and the write itself must be denied.
+case "$3" in
+  /home/*) test ! -e "$3" ;;
+  *) if (echo changed > "$3") 2>/dev/null; then exit 1; fi ;;
+esac
+test ! -S /run/dbus/system_bus_socket
+echo ok > /tmp/probe-output
+test "$(umask)" = 0022
+echo ok > probe-output
+'''
+
+
 def validate(candidate):
     subprocess.run(["/bin/bash", "-n", str(candidate)], check=True, timeout=10)
     if not os.access("/usr/bin/bwrap", os.X_OK):
         raise RuntimeError("/usr/bin/bwrap is missing or not executable")
     # Exercise both build and test /tmp modes through the candidate itself.
-    # The sibling sentinel must be read-only; the action directory must work.
+    # The sibling sentinel must stay hidden (/home tmpfs) or read-only; the
+    # action directory must work.
     with tempfile.TemporaryDirectory(dir=candidate.parent) as temporary:
         root = Path(temporary)
         action = root / "action"
@@ -37,18 +56,6 @@ def validate(candidate):
         work.mkdir(parents=True)
         sentinel = root / "readonly"
         sentinel.write_text("keep\n")
-        probe = r'''set -eu
-test "$(/usr/bin/readlink /proc/self/ns/net)" != "$1"
-test "$(/usr/bin/readlink /proc/self/ns/pid)" != "$2"
-# The action bind creates its own parent directories under /home. Its
-# sibling sentinel must still be hidden, even though /home is not empty.
-case "$3" in /home/*) test ! -e "$3" ;; esac
-test ! -S /run/dbus/system_bus_socket
-if (echo changed > "$3") 2>/dev/null; then exit 1; fi
-echo ok > /tmp/probe-output
-test "$(umask)" = 0022
-echo ok > probe-output
-'''
         for test_mode in (False, True):
             output = work / "probe-output"
             output.unlink(missing_ok=True)
@@ -56,7 +63,7 @@ echo ok > probe-output
             if test_mode:
                 env["TEST_TMPDIR"] = "/tmp/probe-test"
             subprocess.run(
-                ["/bin/bash", str(candidate), "/bin/bash", "-c", probe,
+                ["/bin/bash", str(candidate), "/bin/bash", "-c", PROBE_SCRIPT,
                  "sandbox-self-test", os.readlink("/proc/self/ns/net"),
                  os.readlink("/proc/self/ns/pid"), str(sentinel)],
                 cwd=work, env=env, check=True, timeout=30,

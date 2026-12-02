@@ -192,3 +192,20 @@ sh_test(
         "//.buildkite/steps:step_scripts",
     ],
 )
+
+# End-to-end shell test for the Linux sandbox drift gate block in ci-env.sh:
+# runs the real linux-sandbox-drift.py through the extracted ci-env.sh block.
+# Verifies unset/empty warns loudly (with ^^^ +++ expander and warning
+# annotation) and continues, set-but-incomplete or invalid JSON expands the
+# group and fails before the repobin bootstrap, and non-Linux / non-remote
+# steps skip the gate.
+sh_test(
+    name = "linux_sandbox_drift_gate_test",
+    size = "small",
+    srcs = ["linux_sandbox_drift_gate_test.sh"],
+    data = [
+        "//.buildkite/steps:ci-env.sh",
+        "//.buildkite/steps:linux-sandbox-drift.py",
+        "//tools/test-sandbox:linux_remote_action_sandbox.sh",
+    ],
+)

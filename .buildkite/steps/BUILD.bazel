@@ -39,7 +39,10 @@ filegroup(
 
 exports_files(
     ["linux-sandbox-drift.py"],
-    visibility = ["//tools/remote-execution:__pkg__"],
+    visibility = [
+        "//.buildkite/steps/tests:__pkg__",
+        "//tools/remote-execution:__pkg__",
+    ],
 )
 
 exports_files(
