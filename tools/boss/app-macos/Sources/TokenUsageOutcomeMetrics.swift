@@ -9,7 +9,7 @@ enum OutcomeMetricBetterWhen: Equatable, Sendable {
 
     /// Classify a *displayed* signed delta. Unknown, omitted, and exactly
     /// zero (no leading `+`/`-` on the formatted text) stay neutral so the
-    /// colour matches the number the operator sees.
+    /// colour always agrees with the displayed number.
     func tone(displayedDelta: TokenUsageFormatter.Figure?) -> OutcomeDeltaTone {
         guard let displayedDelta, !displayedDelta.isUnknown else {
             return .neutral

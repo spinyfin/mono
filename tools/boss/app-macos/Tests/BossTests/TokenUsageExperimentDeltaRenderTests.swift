@@ -28,12 +28,10 @@ final class TokenUsageExperimentDeltaRenderTests: XCTestCase {
                 return
             }
             try data.write(to: url)
-            try? data.write(to: URL(fileURLWithPath: "/tmp/\(name)"))
             guard !isUniformlyBlank(rep) else {
                 throw XCTSkip("render came back uniformly blank; host does not support offscreen SwiftUI rendering")
             }
         }
-        print("PR_FAMILY_OUTCOMES_DELTA_FIXTURES=\(destinations.path)")
     }
 
     private func render(
