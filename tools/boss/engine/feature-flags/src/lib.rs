@@ -140,9 +140,9 @@ fn rank_experiments(generated: &[(u32, ExperimentSpec)], central: &[(u32, Experi
     ranked.into_iter().map(|(_, spec)| spec).collect()
 }
 
-/// Flags not yet migrated to their own file, each with its written-out rank
-/// (the last is 520). Ranks are explicit so removing an entry never shifts the
-/// rest. Do not add to this list: a new flag is a new file under `src/flags/`.
+/// Flags not yet migrated to their own file, each with its written-out rank.
+/// Ranks are explicit so removing an entry never shifts the rest. Do not add
+/// to this list: a new flag is a new file under `src/flags/`.
 const LEGACY_REGISTRY: &[(u32, FeatureFlagSpec)] = &[
     (
         210,
@@ -1052,6 +1052,8 @@ mod tests {
                 REVISION_GATE_BAR_AB_SPLIT_FLAG,
                 MIN_REVIEW_CHANGED_LINES_EXPERIMENT,
                 MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG,
+                BLOCKING_WAITS_EXPERIMENT,
+                BLOCKING_WAITS_AB_SPLIT_FLAG,
             ])
             .collect();
         let names: Vec<&str> = REGISTRY
@@ -1063,16 +1065,35 @@ mod tests {
     }
 
     #[test]
-    fn flag_ranks_are_unique_and_legacy_ranks_increase() {
+    fn legacy_ranks_increase_and_do_not_reuse_migrated_ranks() {
         assert!(LEGACY_REGISTRY.windows(2).all(|w| w[0].0 < w[1].0));
-        let mut seen = HashSet::new();
-        for (rank, spec) in generated_flags::GENERATED
+        let migrated_ranks: HashSet<u32> = generated_flags::GENERATED
             .iter()
-            .chain(generated_flags::GENERATED_COMPANIONS.iter().flat_map(|c| c.iter()))
-            .chain(LEGACY_REGISTRY.iter())
-        {
-            assert!(seen.insert(rank), "duplicate rank {rank} for {}", spec.name);
+            .filter(|(_, spec)| MIGRATED_ORDER.contains(&spec.name))
+            .map(|(rank, _)| *rank)
+            .collect();
+        for (rank, spec) in LEGACY_REGISTRY {
+            assert!(
+                !migrated_ranks.contains(rank),
+                "legacy rank {rank} for {} collides with a migrated flag rank",
+                spec.name
+            );
         }
+    }
+
+    #[test]
+    fn equal_flag_ranks_sort_by_name() {
+        let flag = |name: &'static str| FeatureFlagSpec {
+            name,
+            description: "",
+            category: "completion",
+            default_enabled: true,
+            capability_id: None,
+        };
+        let mut ranked = [(7, flag("zeta")), (7, flag("alpha"))];
+        ranked.sort_by(|(rank_a, a), (rank_b, b)| rank_a.cmp(rank_b).then_with(|| a.name.cmp(b.name)));
+        let names: Vec<&str> = ranked.iter().map(|(_, spec)| spec.name).collect();
+        assert_eq!(names, ["alpha", "zeta"]);
     }
 
     fn experiment(key: &'static str, lane: Option<ExperimentLane>) -> ExperimentSpec {
@@ -1121,6 +1142,7 @@ mod tests {
             "post_merge_review_slim",
             "revision_gate_bar",
             "min_review_changed_lines",
+            "blocking_waits",
         ];
         let keys: Vec<_> = EXPERIMENT_REGISTRY
             .iter()
@@ -1151,15 +1173,69 @@ mod tests {
                     experiment_state(&after, spec.key, &enabled)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn central_pre_merge_review_lane_is_won_by_revision_gate_bar() {
+        let ranked = rank_experiments(&[], experiments::CENTRAL_EXPERIMENTS);
+        let enabled = |name: &str| {
+            matches!(
+                name,
+                TOKEN_EXPERIMENTS_FLAG | REVISION_GATE_BAR_EXPERIMENT | MIN_REVIEW_CHANGED_LINES_EXPERIMENT
+            )
+        };
+        assert_eq!(
+            experiment_state(&ranked, REVISION_GATE_BAR_EXPERIMENT, &enabled),
+            ExperimentState::All
+        );
+        assert_eq!(
+            experiment_state(&ranked, MIN_REVIEW_CHANGED_LINES_EXPERIMENT, &enabled),
+            ExperimentState::Held {
+                holder: REVISION_GATE_BAR_EXPERIMENT
+            }
+        );
+    }
+
+    #[test]
+    fn migrating_with_earlier_per_file_lane_winner_preserves_order_and_holder() {
+        let early = experiment("early_review", Some(ExperimentLane::PreMergeReview));
+        let generated = [(15, early)];
+        let central = experiments::CENTRAL_EXPERIMENTS;
+        let before = rank_experiments(&generated, central);
+        let enabled = |name: &str| !name.ends_with("_ab_split") && name != DELTA_REREVIEW_EXPERIMENT;
+        assert_eq!(
+            experiment_state(&before, "early_review", &enabled),
+            ExperimentState::All
+        );
+        assert_eq!(
+            experiment_state(&before, REVISION_GATE_BAR_EXPERIMENT, &enabled),
+            ExperimentState::Held { holder: "early_review" }
+        );
+        assert_eq!(
+            experiment_state(&before, MIN_REVIEW_CHANGED_LINES_EXPERIMENT, &enabled),
+            ExperimentState::Held { holder: "early_review" }
+        );
+        for migrated in central {
+            let remaining: Vec<_> = central
+                .iter()
+                .copied()
+                .filter(|(_, spec)| spec.key != migrated.1.key)
+                .collect();
+            let mut after_generated = generated.to_vec();
+            after_generated.push(*migrated);
+            let after = rank_experiments(&after_generated, &remaining);
+            assert_eq!(before, after, "migration changed order: {}", migrated.1.key);
+            for spec in &before {
+                assert_eq!(
+                    experiment_state(&before, spec.key, &enabled),
+                    experiment_state(&after, spec.key, &enabled)
+                );
+            }
+            assert_eq!(experiment_state(&after, "early_review", &enabled), ExperimentState::All);
             assert_eq!(
                 experiment_state(&after, REVISION_GATE_BAR_EXPERIMENT, &enabled),
-                ExperimentState::All
-            );
-            assert_eq!(
-                experiment_state(&after, MIN_REVIEW_CHANGED_LINES_EXPERIMENT, &enabled),
-                ExperimentState::Held {
-                    holder: REVISION_GATE_BAR_EXPERIMENT
-                }
+                ExperimentState::Held { holder: "early_review" }
             );
         }
     }

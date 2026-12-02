@@ -66,8 +66,9 @@ under Cargo), so neither `lib.rs` nor `BUILD.bazel` names the flag and two
 PRs adding flags never conflict. The file name is the module name, so use
 the flag name. Each file is spliced into a module, so use `//` comments, not
 `//!`. `REGISTRY` is the per-file flags merged with the older central list
-by `RANK` (ties by name). The highest rank in use is `520`, the last entry of
-`LEGACY_REGISTRY`; pick a rank above it to append at the end. Do not add to
+by `RANK` (ties by name). Per-file ranks may share a value; two flags that
+pick the same rank sort by name. To appear after every remaining central
+flag, pick a rank above the last `LEGACY_REGISTRY` entry. Do not add to
 `LEGACY_REGISTRY` in `src/lib.rs`: it holds flags not yet moved to their own
 file, each with a written-out rank (210, 220, …), so moving one into its own
 file means copying that rank and never shifts the others. `registry_baseline_order_is_pinned`
