@@ -107,6 +107,18 @@ pub enum AccessScope {
     ExplicitFiles(Vec<PathBuf>),
 }
 
+impl AccessScope {
+    /// Stable name for logs; matches the scope names a check declares.
+    pub(super) fn label(&self) -> &'static str {
+        match self {
+            AccessScope::ModifiedOnly => "modified-only",
+            AccessScope::WholeRepo => "whole-repo",
+            AccessScope::Globs(_) => "globs",
+            AccessScope::ExplicitFiles(_) => "declared-files",
+        }
+    }
+}
+
 /// The on-disk path of the repository root, used as the source location for
 /// the hardlink optimisation when populating the sandbox.
 ///
@@ -152,6 +164,13 @@ pub struct SandboxResult {
 /// hardlink when the sandbox is on the same filesystem as the ceiling; otherwise
 /// they are materialized via `source_tree.read_file`.
 ///
+/// A materialised sandbox costs one inode operation per allowlisted file to
+/// build and another to delete. Read-only component checks therefore do not
+/// call this for a disk-backed checkout: `fs_view` exposes the same allowlist
+/// straight from the checkout and only falls back to materialisation for a
+/// [`SourceTree`] whose content does not live on disk. The writable `fix`
+/// sandbox always materialises.
+///
 /// Path normalization and `..` traversal rejection are applied to all paths
 /// (changeset and glob-derived). Any path that would escape the sandbox fails
 /// the entire call. Symlink entries are always materialized via the SourceTree
@@ -188,13 +207,21 @@ pub fn create_sandbox_with_mode(
     ceiling: &HostCeiling,
     copy_mode: CopyMode,
 ) -> Result<SandboxResult> {
-    let scope_str = match &scope {
-        AccessScope::ModifiedOnly => "modified-only",
-        AccessScope::WholeRepo => "whole-repo",
-        AccessScope::Globs(_) => "globs",
-        AccessScope::ExplicitFiles(_) => "declared-files",
-    };
     let allowlist = resolve_allowlist(changeset, &scope, source_tree)?;
+    materialize_allowlist(&allowlist, scope.label(), source_tree, ceiling, copy_mode)
+}
+
+/// Materialise an already-resolved `allowlist` into a fresh sandbox directory.
+///
+/// `allowlist` must come from [`resolve_allowlist`]; `scope_str` only labels the
+/// log lines.
+pub(super) fn materialize_allowlist(
+    allowlist: &[PathBuf],
+    scope_str: &'static str,
+    source_tree: &dyn SourceTree,
+    ceiling: &HostCeiling,
+    copy_mode: CopyMode,
+) -> Result<SandboxResult> {
     debug!(scope = scope_str, files = allowlist.len(), "populating sandbox");
 
     let base = sandbox_base_dir();
@@ -259,7 +286,17 @@ pub fn create_sandbox_with_mode(
     })
 }
 
-fn resolve_allowlist(changeset: &ChangeSet, scope: &AccessScope, source_tree: &dyn SourceTree) -> Result<Vec<PathBuf>> {
+/// Resolve `scope` to the sorted list of repo-relative paths a check may read.
+///
+/// This is the single definition of the file set a check sees, whichever way the
+/// files are then exposed: every path comes from the changeset or from the
+/// [`SourceTree`] (whose `glob` honours gitignore and never descends into `.jj`
+/// or `.git`), and every path is validated as a plain relative path.
+pub(super) fn resolve_allowlist(
+    changeset: &ChangeSet,
+    scope: &AccessScope,
+    source_tree: &dyn SourceTree,
+) -> Result<Vec<PathBuf>> {
     let mut paths = match scope {
         AccessScope::ModifiedOnly => {
             let mut paths = Vec::new();
@@ -343,7 +380,7 @@ fn resolve_allowlist(changeset: &ChangeSet, scope: &AccessScope, source_tree: &d
 
 /// Returns true when `err` (or any cause in its chain) is an I/O "not found"
 /// error — i.e. the source file disappeared between enumeration and the link/read.
-fn source_file_not_found(err: &anyhow::Error) -> bool {
+pub(super) fn source_file_not_found(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause
             .downcast_ref::<std::io::Error>()

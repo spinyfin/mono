@@ -1279,6 +1279,91 @@ fn component_check_never_sees_excluded_files() {
     );
 }
 
+/// A whole-repo check runs against the checkout itself, through the filtered
+/// view, rather than against a copy. Proven with the real `md/link-integrity`
+/// component, whose verdict depends on which unchanged files it can see: a link
+/// to an unchanged tracked file resolves, while links to a gitignored file and
+/// to a file inside `.jj` are reported exactly like a link to nothing, because
+/// neither exists for the check even though both are on disk.
+#[test]
+fn whole_repo_check_sees_the_tracked_checkout_and_nothing_else() {
+    let temp = tempdir().expect("temp dir");
+    // `.git` makes the tree a repository, so the gitignore rules apply.
+    write_file(temp.path(), ".git/HEAD", "ref: refs/heads/main\n");
+    write_file(temp.path(), ".gitignore", "/ignored/\n");
+    write_file(temp.path(), "README.md", "# readme\n");
+    write_file(temp.path(), "docs/other.md", "# other\n");
+    write_file(temp.path(), "ignored/secret.md", "# ignored\n");
+    write_file(temp.path(), ".jj/notes.md", "# vcs internals\n");
+    write_file(
+        temp.path(),
+        "docs/guide.md",
+        "[sibling](other.md)\n[root](/README.md)\n[missing](missing.md)\n[ignored](../ignored/secret.md)\n[vcs](../.jj/notes.md)\n",
+    );
+    let before = files_under(temp.path());
+
+    let tree = LocalSourceTree::new(temp.path()).expect("source tree");
+    let changeset = ChangeSet::new(vec![ChangedFile {
+        path: PathBuf::from("docs/guide.md"),
+        kind: ChangeKind::Modified,
+        old_path: None,
+    }]);
+    let executor = crate::external::test_support::executor_with_precompiled_cache(temp.path());
+    let result = executor
+        .execute(
+            &bundled_package("md/link-integrity"),
+            &changeset,
+            &tree,
+            &toml::Value::Table(Default::default()),
+            std::path::Path::new(""),
+            None,
+            &crate::path_scope::PathScope::default(),
+        )
+        .expect("execute");
+
+    let mut reported: Vec<(Option<u32>, &str)> = result
+        .findings
+        .iter()
+        .map(|finding| {
+            (
+                finding.location.as_ref().and_then(|location| location.line),
+                finding.message.as_str(),
+            )
+        })
+        .collect();
+    reported.sort();
+    assert_eq!(
+        reported,
+        [
+            (Some(3), "broken internal markdown link target `missing.md`"),
+            (Some(4), "broken internal markdown link target `../ignored/secret.md`"),
+            (Some(5), "broken internal markdown link target `../.jj/notes.md`"),
+        ]
+    );
+    assert_eq!(
+        files_under(temp.path()),
+        before,
+        "running a check must leave the checkout as it was"
+    );
+}
+
+/// Every file under `root` with its bytes.
+fn files_under(root: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).expect("read dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.insert(path.clone(), fs::read(&path).expect("read file"));
+            }
+        }
+    }
+    files
+}
+
 // --- Host-side exclusion mock tests ---
 //
 // These test the host exclusion functions directly, without spinning up the real
