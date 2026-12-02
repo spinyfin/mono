@@ -110,6 +110,7 @@ pub(super) fn revise(
         subject: String::new(),
         result_ref: Some(revision.id),
         signal_retirement: None,
+        accounting_item: None,
     })
 }
 
@@ -179,6 +180,7 @@ pub(super) fn precursor(
         subject: String::new(),
         result_ref: Some(chore.id),
         signal_retirement: None,
+        accounting_item: None,
     })
 }
 
@@ -219,6 +221,7 @@ pub(super) fn depend(
         result_ref: Some(on.clone()),
         subject: on,
         signal_retirement: None,
+        accounting_item: None,
     })
 }
 
@@ -300,6 +303,7 @@ pub(super) fn undepend(
         result_ref: Some(on.clone()),
         subject: on,
         signal_retirement: None,
+        accounting_item: None,
     })
 }
 
@@ -396,6 +400,7 @@ pub(super) fn redispatch(
         subject: String::new(),
         result_ref: Some(execution.id),
         signal_retirement: None,
+        accounting_item: None,
     })
 }
 
@@ -633,6 +638,7 @@ pub(super) fn clear_signal(
         subject: reason.to_owned(),
         result_ref: Some(item.id.clone()),
         signal_retirement: Some(retirement),
+        accounting_item: None,
     })
 }
 
@@ -710,6 +716,7 @@ pub(super) fn archive_revision(
         result_ref: Some(revision.id),
         subject: target,
         signal_retirement: None,
+        accounting_item: None,
     })
 }
 
@@ -819,5 +826,6 @@ pub(super) fn unblock(conn: &Connection, pending: &mut PendingEvents, ctx: &Verb
         subject: String::new(),
         result_ref: Some(item.id.clone()),
         signal_retirement: None,
+        accounting_item: None,
     })
 }

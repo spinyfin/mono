@@ -433,6 +433,16 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
+            id: "20261202_1800_execution_owner_started_at".into(),
+            legacy_version: None,
+            apply: |conn| {
+                if !table_has_column(conn, "work_executions", "owner_started_at")? {
+                    conn.execute_batch("ALTER TABLE work_executions ADD COLUMN owner_started_at TEXT")?;
+                }
+                Ok(())
+            },
+        },
+        Migration {
             id: cost_report_db::OWNER_TASK_MIGRATION_ID.into(),
             legacy_version: None,
             apply: cost_report_db::migrate_execution_owner_task,

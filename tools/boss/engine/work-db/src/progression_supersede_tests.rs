@@ -487,6 +487,149 @@ Keep the original fix' WHERE id = '{revision}'"
 }
 
 #[test]
+fn owner_start_of_a_reused_progression_row_refuses_supersede() {
+    let (f, _, revision, execution, run) = setup(ExecutionStatus::WaitingDependency);
+    f.sql(&format!(
+        "UPDATE work_executions SET created_via = 'progression:exec_prior' WHERE id = '{execution}'"
+    ));
+    let conn = f.db.connect().unwrap();
+    crate::dispatch_helpers::request_execution_in_tx_with_pr_checker(
+        &mut PendingEvents::new(),
+        &conn,
+        RequestExecutionInput::builder()
+            .work_item_id(&revision)
+            .explicit_start(true)
+            .build(),
+        |_| false,
+        "human",
+        &f.checker,
+    )
+    .unwrap();
+    let (stamp, owner_started): (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT created_via, owner_started_at FROM work_executions WHERE id = ?1",
+            [&execution],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    drop(conn);
+    assert_eq!(stamp.as_deref(), Some("progression:exec_prior"));
+    assert!(owner_started.is_some());
+    assert!(
+        f.refused(&run, ProposalKind::SupersedeRevision, proposal(&revision))
+            .contains("execution history")
+    );
+    assert_eq!(f.task(&revision).status, TaskStatus::Todo);
+    assert_eq!(f.db.get_execution(&execution).unwrap().status, ExecutionStatus::Ready);
+}
+
+#[test]
+fn owner_start_of_a_reused_progression_sibling_refuses_rebase_ordering() {
+    let (f, root, revision, _, _) = setup(ExecutionStatus::WaitingDependency);
+    let sibling = f.revision_of(&root, "Owner's queued writer", "todo");
+    f.sql(&format!(
+        "UPDATE tasks SET created_via = 'progression:old', last_status_actor = 'progression' WHERE id = '{sibling}'"
+    ));
+    let writer =
+        f.db.create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&sibling)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    f.sql(&format!(
+        "UPDATE work_executions SET created_via = 'progression:exec_prior' WHERE id = '{}'",
+        writer.id
+    ));
+    let conn = f.db.connect().unwrap();
+    crate::dispatch_helpers::request_execution_in_tx_with_pr_checker(
+        &mut PendingEvents::new(),
+        &conn,
+        RequestExecutionInput::builder()
+            .work_item_id(&sibling)
+            .explicit_start(true)
+            .build(),
+        |_| false,
+        "human",
+        &f.checker,
+    )
+    .unwrap();
+    drop(conn);
+    let run = f.run(&root, FINGERPRINT, STUCK);
+    assert!(
+        f.refused(&run, ProposalKind::SupersedeRevision, proposal(&revision))
+            .contains("rebase ordering")
+    );
+    assert_eq!(f.db.get_execution(&writer.id).unwrap().status, ExecutionStatus::Ready);
+    assert_eq!(f.task(&revision).status, TaskStatus::Todo);
+}
+
+#[test]
+fn self_supersede_charges_the_chain_root_after_the_target_is_archived() {
+    let (f, root, revision, _, _) = setup(ExecutionStatus::WaitingDependency);
+    let on_revision = f.run(&revision, FINGERPRINT, STUCK);
+    let replacement = f.applied(&on_revision, ProposalKind::SupersedeRevision, proposal(&revision));
+    assert_eq!(f.actions(&root)[0].0, "supersede_revision");
+    assert!(f.actions(&revision).is_empty());
+    f.sql(&format!(
+        "UPDATE tasks SET status = 'archived', deleted_at = '1' WHERE id = '{replacement}'"
+    ));
+    let next = f.revision_of(&root, "Later automatic revision", "todo");
+    f.sql(&format!(
+        "UPDATE tasks SET created_via = 'progression:old', last_status_actor = 'progression' WHERE id = '{next}'"
+    ));
+    let next_execution =
+        f.db.create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&next)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::WaitingDependency)
+                .build(),
+        )
+        .unwrap();
+    f.sql(&format!(
+        "UPDATE work_executions SET created_via = '{}' WHERE id = '{}'",
+        boss_protocol::CREATED_VIA_ENGINE_REVISION_RECONCILE,
+        next_execution.id
+    ));
+    let same_fp = f.run(&next, FINGERPRINT, STUCK);
+    assert!(
+        f.refused(&same_fp, ProposalKind::SupersedeRevision, proposal(&next))
+            .contains("already applied")
+    );
+    f.sql(&format!(
+        "UPDATE tasks SET status = 'archived', deleted_at = '1' WHERE id = '{next}'"
+    ));
+    f.db.set_metadata("progression.max_creates_per_item_window", "1")
+        .unwrap();
+    let other = f.revision_of(&root, "Third automatic revision", "todo");
+    f.sql(&format!(
+        "UPDATE tasks SET created_via = 'merge-conflict:attempt', last_status_actor = 'progression' WHERE id = '{other}'"
+    ));
+    let other_execution =
+        f.db.create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&other)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::WaitingDependency)
+                .build(),
+        )
+        .unwrap();
+    f.sql(&format!(
+        "UPDATE work_executions SET created_via = '{}' WHERE id = '{}'",
+        boss_protocol::CREATED_VIA_ENGINE_REVISION_RECONCILE,
+        other_execution.id
+    ));
+    let other_run = f.run(&other, "other-fingerprint", STUCK);
+    assert!(
+        f.refused(&other_run, ProposalKind::SupersedeRevision, proposal(&other))
+            .contains("budget")
+    );
+}
+
+#[test]
 fn replacement_keeps_effort_model_driver_and_reasoning() {
     let (f, _, revision, _, run) = setup(ExecutionStatus::WaitingDependency);
     f.sql(&format!(

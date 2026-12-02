@@ -263,6 +263,11 @@ pub(crate) struct Applied {
     /// (lease release, typed success events) after this transaction commits.
     /// Replay leaves this `None` so those effects are not duplicated.
     pub signal_retirement: Option<crate::SignalRetirement>,
+    /// Item the fingerprint and create-budget records are charged to.
+    /// `None` means the run's stuck item. Supersede charges the chain root
+    /// when it replaces that stuck item, so archiving the target cannot
+    /// reset the bound.
+    pub accounting_item: Option<String>,
 }
 
 /// The run a verb was submitted from, loaded and checked once per submission.
@@ -330,7 +335,8 @@ impl VerbContext {
 
     /// Same as [`Self::refuse_repeat`], keyed on `item` rather than the run's
     /// stuck item. Supersede charges the chain root when the target is the
-    /// stuck item itself, so archiving that item cannot reset the bound.
+    /// stuck item itself, and writes `progression_actions` under that same
+    /// key so archiving that item cannot reset the bound.
     pub(crate) fn refuse_repeat_on(
         &self,
         conn: &Connection,
@@ -711,6 +717,7 @@ impl WorkDb {
                 now,
             ],
         )?;
+        let accounting_item = applied.accounting_item.as_deref().unwrap_or(ctx.item.id.as_str());
         tx.execute(
             "INSERT INTO progression_actions
                  (id, work_item_id, execution_id, proposal_id, fingerprint, stuck_kind, verb, subject, result_ref,
@@ -718,7 +725,7 @@ impl WorkDb {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 next_id("pact"),
-                ctx.item.id,
+                accounting_item,
                 ctx.execution_id,
                 id,
                 ctx.fingerprint,

@@ -464,6 +464,8 @@ pub const CREATED_VIA_ENGINE_REVISION_RECONCILE: &str = "engine:revision-reconci
 /// the row has no provenance or still carries
 /// [`CREATED_VIA_ENGINE_REVISION_RECONCILE`], so a reused progression-stamped
 /// pending row keeps the stamp the redispatch bound and churn guard count by.
+/// That owner start is also recorded on `work_executions.owner_started_at` so
+/// progression supersede can refuse it without overwriting the stamp.
 pub const CREATED_VIA_EXPLICIT_START: &str = "explicit-start";
 /// Task-provenance prefixes the engine and progression may supersede: never
 /// owner-started work, including `attention` and `attention_conflict_recovery:`.

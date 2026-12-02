@@ -189,15 +189,8 @@ impl WorkDb {
             )?;
             // Keep a reused progression stamp: the redispatch bound and churn
             // guard count by it. Overwrite only unattributed or reconcile rows.
-            tx.execute(
-                "UPDATE work_executions SET created_via = ?2 WHERE id = ?1
-                 AND (created_via IS NULL OR created_via = ?3)",
-                rusqlite::params![
-                    execution.id,
-                    boss_protocol::CREATED_VIA_EXPLICIT_START,
-                    boss_protocol::CREATED_VIA_ENGINE_REVISION_RECONCILE
-                ],
-            )?;
+            // Record the board start so supersede can see it on that stamp.
+            stamp_owner_or_board_start(tx, &execution.id)?;
             let mut allocation_refusal = None;
             let claimed = if execution.status == ExecutionStatus::Ready {
                 match super::dispatch_claim::claim_execution_in_tx(tx, pending, &execution.id) {

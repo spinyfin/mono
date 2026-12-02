@@ -1732,6 +1732,27 @@ pub(crate) fn request_execution_in_tx_as_actor<F: FnOnce(&str) -> bool>(
     request_execution_in_tx_with_pr_checker(pending, conn, input, is_live, actor, &GhPrStateChecker)
 }
 
+/// Record that an owner or board launch started this execution. A reused
+/// progression-stamped pending row keeps `created_via` for the redispatch
+/// bound and churn window; `owner_started_at` is what supersede reads so
+/// that start cannot be abandoned as automatic work.
+pub(crate) fn stamp_owner_or_board_start(conn: &Connection, execution_id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE work_executions SET owner_started_at = COALESCE(owner_started_at, ?2) WHERE id = ?1",
+        params![execution_id, now_string()],
+    )?;
+    conn.execute(
+        "UPDATE work_executions SET created_via = ?2 WHERE id = ?1
+         AND (created_via IS NULL OR created_via = ?3)",
+        params![
+            execution_id,
+            boss_protocol::CREATED_VIA_EXPLICIT_START,
+            boss_protocol::CREATED_VIA_ENGINE_REVISION_RECONCILE
+        ],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn request_execution_in_tx_with_pr_checker<F: FnOnce(&str) -> bool>(
     pending: &mut PendingEvents,
     conn: &Connection,
@@ -1752,15 +1773,9 @@ pub(crate) fn request_execution_in_tx_with_pr_checker<F: FnOnce(&str) -> bool>(
         // An owner or board start labels only rows with no provenance or a
         // reconcile stamp. A reused pending row already stamped
         // `progression:<exec>` keeps that stamp, matching restart_item.
-        conn.execute(
-            "UPDATE work_executions SET created_via = ?2 WHERE id = ?1
-             AND (created_via IS NULL OR created_via = ?3)",
-            params![
-                execution.id,
-                boss_protocol::CREATED_VIA_EXPLICIT_START,
-                boss_protocol::CREATED_VIA_ENGINE_REVISION_RECONCILE
-            ],
-        )?;
+        // `owner_started_at` still records the human start so supersede
+        // can refuse even while the progression stamp stays.
+        stamp_owner_or_board_start(conn, &execution.id)?;
     }
     if restore_review && execution.kind == ExecutionKind::PrReview {
         super::dispatch_review_recovery::restore_review_in(conn, &work_item_id, actor)?;

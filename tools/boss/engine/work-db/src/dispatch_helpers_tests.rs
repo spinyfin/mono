@@ -1599,7 +1599,18 @@ fn explicit_start_keeps_progression_provenance_on_a_reused_row() {
             })
             .unwrap()
     };
+    let owner_started = |id: &str| {
+        db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT owner_started_at FROM work_executions WHERE id = ?1",
+                [id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .unwrap()
+    };
     assert_eq!(stamp(&started.id).as_deref(), Some("progression:exec_prior"));
+    assert!(owner_started(&started.id).is_some());
 
     db.connect()
         .unwrap()
@@ -1661,4 +1672,14 @@ fn board_launch_does_not_overwrite_a_progression_stamp() {
         )
         .unwrap();
     assert_eq!(stamp.as_deref(), Some("progression:exec_prior"));
+    let owner_started: Option<String> = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT owner_started_at FROM work_executions WHERE id = ?1",
+            [&prepared.execution.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(owner_started.is_some());
 }

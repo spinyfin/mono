@@ -40,13 +40,13 @@ pub(super) fn apply(
     {
         return Err(ProgressionVerbRefusal::OpenProgressionRevision { revision: open }.into());
     }
-    let bound_item = if target == ctx.item.id {
-        root.as_str()
+    let accounting_item = if target == ctx.item.id {
+        root.clone()
     } else {
-        ctx.item.id.as_str()
+        ctx.item.id.clone()
     };
-    ctx.refuse_repeat_on(conn, verb, &target, bound_item)?;
-    refuse_over_create_budget(conn, bound_item)?;
+    ctx.refuse_repeat_on(conn, verb, &target, &accounting_item)?;
+    refuse_over_create_budget(conn, &accounting_item)?;
     let revision = query_task(conn, &target)?
         .filter(|t| t.kind == TaskKind::Revision && t.deleted_at.is_none() && !t.status.is_terminal())
         .ok_or_else(|| refuse("target must be an open revision"))?;
@@ -85,8 +85,10 @@ pub(super) fn apply(
         return Err(refuse("the PR must have an observed merge conflict to need a rebase").into());
     }
     // No run, lease, workspace, or prior implementation may be discarded. An
-    // explicit start stamps even a reused pending row; legacy NULL provenance
-    // cannot prove that the owner did not start it and therefore fails closed.
+    // owner or board start records `owner_started_at` even when a reused
+    // pending row keeps its `progression:<exec>` stamp for churn counting.
+    // Legacy NULL provenance cannot prove that the owner did not start it
+    // and therefore fails closed.
     let execution_ok = automatic_execution_created_via_sql("e.created_via");
     let unsafe_history: bool = conn.query_row(
         &format!(
@@ -96,6 +98,7 @@ pub(super) fn apply(
              OR e.started_at IS NOT NULL OR e.cube_lease_id IS NOT NULL
              OR e.workspace_path IS NOT NULL OR e.cube_workspace_id IS NOT NULL
              OR e.pr_head_after IS NOT NULL
+             OR e.owner_started_at IS NOT NULL
              OR EXISTS(SELECT 1 FROM work_runs r WHERE r.execution_id = e.id)
              OR NOT {execution_ok}))"
         ),
@@ -117,7 +120,7 @@ pub(super) fn apply(
          WHERE c.root_id = ?1 AND e.work_item_id <> ?2
            AND e.kind = 'revision_implementation'
            AND e.status IN ('queued','ready','waiting_dependency')
-           AND NOT ({execution_ok} AND ({task_ok})))"
+           AND (e.owner_started_at IS NOT NULL OR NOT ({execution_ok} AND ({task_ok}))))"
         ),
         params![root, target],
         |row| row.get(0),
@@ -236,5 +239,6 @@ pub(super) fn apply(
         subject: target,
         result_ref: Some(replacement.id),
         signal_retirement: None,
+        accounting_item: Some(accounting_item),
     })
 }
