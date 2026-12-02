@@ -230,6 +230,7 @@ pub(crate) fn review_show(json: bool, state_root: Option<PathBuf>, work_item: St
             println!("latest informative verdict:");
             println!("  outcome:            {}", v.gate_outcome);
             println!("  findings:           {}", v.findings_count);
+            println!("  held back on re-raise: {}", v.held_back_finding_ids.join(", "));
             println!("  revision warranted: {}", v.revision_warranted);
             println!(
                 "  revision task:      {}",
@@ -258,11 +259,12 @@ pub(crate) fn review_show(json: bool, state_root: Option<PathBuf>, work_item: St
                 "skipped    "
             };
             println!(
-                "  [{tag}] {:<26} findings={:<3} head={:<10} {}",
+                "  [{tag}] {:<26} findings={:<3} head={:<10} {} held back on re-raise: {}",
                 v.gate_outcome,
                 v.findings_count,
                 v.head_sha.as_deref().unwrap_or("-"),
                 v.created_at,
+                v.held_back_finding_ids.join(", "),
             );
         }
     }
@@ -678,6 +680,7 @@ fn verdict_json(v: &ReviewVerdict) -> serde_json::Value {
         "work_item_id": v.work_item_id,
         "head_sha": v.head_sha,
         "findings_count": v.findings_count,
+        "held_back_finding_ids": v.held_back_finding_ids,
         "revision_warranted": v.revision_warranted,
         "gate_outcome": v.gate_outcome,
         "revision_task_id": v.revision_task_id,
@@ -874,6 +877,7 @@ mod tests {
             gate_outcome: gate_outcome.to_owned(),
             revision_task_id: None,
             created_at: "2026-01-01T00:00:00Z".to_owned(),
+            held_back_finding_ids: vec!["C1".into()],
         }
     }
 
@@ -881,6 +885,7 @@ mod tests {
     fn verdict_json_marks_informative_outcome() {
         let json = verdict_json_with_informative_flag(&verdict(REVIEW_GATE_OUTCOME_COMPLETED_CLEAN));
         assert_eq!(json["informative"], serde_json::json!(true));
+        assert_eq!(json["held_back_finding_ids"], serde_json::json!(["C1"]));
     }
 
     #[test]

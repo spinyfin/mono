@@ -193,6 +193,12 @@ impl WorkDb {
             reason = %reason,
             "execution terminalized: orphan reap",
         );
+        super::finding_confirmation::raise_engine_decision_in_tx(
+            &tx,
+            execution_id,
+            "engine:finding_confirmation",
+            None,
+        )?;
         let mut pending = PendingEvents::new();
         stage_execution_terminal(&mut pending, &tx, execution_id, &updated.work_item_id)?;
         commit_and_publish(tx, pending, &self.event_bus)?;
@@ -2269,6 +2275,12 @@ impl WorkDb {
             reason = %error_text,
             "execution terminalized: driver-reported fatal error",
         );
+        super::finding_confirmation::raise_engine_decision_in_tx(
+            &tx,
+            execution_id,
+            "engine:finding_confirmation",
+            None,
+        )?;
         let mut pending = PendingEvents::new();
         stage_execution_terminal(&mut pending, &tx, execution_id, &updated.work_item_id)?;
         commit_and_publish(tx, pending, &self.event_bus)?;

@@ -36,6 +36,11 @@ pub struct FindingDispositionFilter {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[builder(default)]
     pub include_chain_revisions: bool,
+    /// Skip the sent-finding scan and rejection statistics. `boss task show`
+    /// only needs the disposition rows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[builder(default)]
+    pub rows_only: bool,
 }
 
 /// One recorded disposition, with the work item it came from.
@@ -87,7 +92,7 @@ pub struct FindingRejectionGroup {
 /// The decisions raised for the repo owner to confirm or overturn rejections.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct FindingConfirmationStats {
-    /// Work items for which a decision was raised.
+    /// Decisions raised (distinct linked operator questions).
     pub raised: i64,
     pub confirmed: i64,
     pub overturned: i64,

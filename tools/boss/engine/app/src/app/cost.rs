@@ -92,7 +92,12 @@ pub(super) async fn handle_finding_disposition_report(ctx: Dispatch, req: Fronte
     let FrontendRequest::GetFindingDispositionReport { filter } = req else {
         unreachable!()
     };
-    match ctx.work_db.finding_disposition_report(&filter) {
+    let result = if filter.rows_only {
+        ctx.work_db.finding_disposition_rows(&filter)
+    } else {
+        ctx.work_db.finding_disposition_report(&filter)
+    };
+    match result {
         Ok(report) => send_response(
             &ctx.sink,
             &ctx.request_id,

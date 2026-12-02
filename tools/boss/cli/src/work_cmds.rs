@@ -1570,6 +1570,7 @@ pub(crate) async fn run_show_leaf(
             boss_protocol::FindingDispositionFilter {
                 work_item_id: Some(item.id.clone()),
                 include_chain_revisions: true,
+                rows_only: true,
                 ..Default::default()
             },
         )

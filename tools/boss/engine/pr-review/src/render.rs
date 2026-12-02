@@ -284,40 +284,47 @@ pub struct ParsedRevisionFinding {
     pub sources: Vec<String>,
     /// The finding's title, from its `### [<severity>] <title>` heading.
     pub title: String,
+    /// The finding's file path, from its `**File:**` line. Empty when the
+    /// heading had no file line.
+    pub file: String,
 }
 
-/// Parse finding ids, severities, and reviewer sources from a revision
-/// description rendered by [`render_revision_instructions`].
+/// Parse finding ids, severities, reviewer sources, and file paths from a
+/// revision description rendered by [`render_revision_instructions`].
 ///
 /// Only finding sections that carry a `**Finding id:** \`<id>\`` line are
 /// returned. Severity is read from the enclosing `### [<severity>] ...`
-/// heading, and optional `**Sources:** \`a\`, \`b\`` lines are collected as
-/// reviewer source names.
+/// heading, optional `**Sources:** \`a\`, \`b\`` lines are collected as
+/// reviewer source names, and `**File:** \`path\`` is the file identity.
 pub fn parse_revision_findings(description: &str) -> Vec<ParsedRevisionFinding> {
     let mut findings = Vec::new();
     let mut current_severity: Option<ReviewFindingSeverity> = None;
     let mut current_id: Option<String> = None;
     let mut current_sources: Vec<String> = Vec::new();
     let mut current_title = String::new();
+    let mut current_file = String::new();
     let mut in_header = false;
 
     let flush = |findings: &mut Vec<ParsedRevisionFinding>,
                  severity: &mut Option<ReviewFindingSeverity>,
                  id: &mut Option<String>,
                  sources: &mut Vec<String>,
-                 title: &mut String| {
+                 title: &mut String,
+                 file: &mut String| {
         if let (Some(sev), Some(finding_id)) = (severity.take(), id.take()) {
             findings.push(ParsedRevisionFinding {
                 id: finding_id,
                 severity: sev,
                 sources: std::mem::take(sources),
                 title: std::mem::take(title),
+                file: std::mem::take(file),
             });
         } else {
             *severity = None;
             *id = None;
             sources.clear();
             title.clear();
+            file.clear();
         }
     };
 
@@ -330,6 +337,7 @@ pub fn parse_revision_findings(description: &str) -> Vec<ParsedRevisionFinding> 
                 &mut current_id,
                 &mut current_sources,
                 &mut current_title,
+                &mut current_file,
             );
             if let Some(end) = rest.find(']') {
                 current_title = rest[end + 1..].trim().to_owned();
@@ -375,6 +383,11 @@ pub fn parse_revision_findings(description: &str) -> Vec<ParsedRevisionFinding> 
                         .map(str::to_owned)
                 })
                 .collect();
+        } else if let Some(rest) = line.strip_prefix("**File:**")
+            && let Some(start) = rest.find('`')
+            && let Some(end) = rest[start + 1..].find('`')
+        {
+            current_file = rest[start + 1..start + 1 + end].trim().to_owned();
         }
     }
 
@@ -384,6 +397,7 @@ pub fn parse_revision_findings(description: &str) -> Vec<ParsedRevisionFinding> 
         &mut current_id,
         &mut current_sources,
         &mut current_title,
+        &mut current_file,
     );
     findings
 }
@@ -954,7 +968,7 @@ pub fn render_batch_reviewer_initial_prompt(
                \"file\": \"path/to/file.rs\",\n\
                \"location\": \"fn foo, ~L42\",\n\
                \"title\": \"<short scannable title>\",\n\
-               \"problem\": \"<concrete defect>\",\n\
+               \"problem\": \"<concrete defect; for a re-raise, start problem with New evidence: and its evidence block>\",\n\
                \"impact\": \"<why the defect matters>\",\n\
                \"suggested_fix\": \"<specific repair>\",\n\
                \"static_evidence\": \"<file and code-path evidence>\",\n\
@@ -2529,12 +2543,14 @@ mod tests {
                     severity: ReviewFindingSeverity::Critical,
                     sources: vec!["claude_reviewer".into(), "codex_reviewer".into()],
                     title: "Critical bug".into(),
+                    file: "b.rs".into(),
                 },
                 ParsedRevisionFinding {
                     id: "f_low".into(),
                     severity: ReviewFindingSeverity::Low,
                     sources: vec!["grok_reviewer".into()],
                     title: "Minor style".into(),
+                    file: "a.rs".into(),
                 },
             ]
         );

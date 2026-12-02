@@ -329,8 +329,8 @@ pub(crate) mod tests {
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at)
-                 VALUES (?1, ?2, 'revision_implementation', 'running', 'https://github.com/org/repo', ?3)",
+                "INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at, started_at)
+                 VALUES (?1, ?2, 'revision_implementation', 'running', 'https://github.com/org/repo', ?3, ?3)",
                 params![&execution_id, &revision_id, &now],
             )
             .unwrap();

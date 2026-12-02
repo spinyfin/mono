@@ -430,6 +430,12 @@ pub const PR_REVIEW_REPORTED_MEMBER_LIVE_ATTENTION_KIND: &str = "pr_review_repor
 /// lands the verdict.
 pub const REVIEW_VERDICT_BATCH_NOT_APPLYING_ATTENTION_KIND: &str = "pr_review_verdict_batch_not_applying";
 
+/// Filed when a later review round re-raises standing rejections without a
+/// labelled `New evidence:` line, the engine holds them back, and nothing
+/// else mints a revision. The row is the visible trace of that disagreement
+/// (held-back ids and stored evidence) so it cannot vanish silently.
+pub const REVIEW_HELD_BACK_REJECTIONS_ATTENTION_KIND: &str = "pr_review_held_back_rejections";
+
 /// `work_attention_items.kind` filed when `pr_review_recovery`
 /// trips its churn guard and parks a work item instead of
 /// auto-redispatching it. `orphan_sweep` records
