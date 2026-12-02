@@ -20,19 +20,19 @@ Every figure below comes from `boss cost experiment <key>`. Its definitions are 
 
 ## Summary
 
-| Experiment                 | Status (2026-12-01)      | Decision                            | One-line outcome                                                                                                    |
-| -------------------------- | ------------------------ | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `worker_autocompact`       | `all`                    | Adopted: on for all, 2026-12-01     | About −40% tokens per merged family at the decision (−30% now), quality neutral to better.                          |
-| `batched_search`           | `off`                    | Failed, 2026-12-01; flag turned off | Tokens per merged family +11% (+3.0M); the rule barely changed behaviour and the excess was Codex polling outliers. |
-| `delta_rereview`           | `off`                    | Failed, 2026-12-01; flag turned off | Tokens per merged family +41% (+9.2M), and post-merge follow-ups per merged PR doubled.                             |
-| `supervisor_standard_tier` | `split`                  | None yet                            | Split turned on 2026-12-01; 12 and 13 families, too few for a delta.                                                |
-| `claude_lean_environment`  | `split`                  | None yet                            | Split turned on 2026-12-01; no outcome yet.                                                                         |
-| `ci_fix_standard_tier`     | `split`                  | None yet                            | Split turned on 2026-12-01; no outcome yet.                                                                         |
-| `investigation_routing`    | `off`                    | None                                | Never enabled; no family has recorded an arm.                                                                       |
-| `post_merge_review_slim`   | `off`                    | None                                | Never enabled; its guardrail report has not landed.                                                                 |
-| `revision_gate_bar`        | Not in the running build | None                                | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                            |
-| `min_review_changed_lines` | Not in the running build | None                                | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                            |
-| Others                     | Open PR or proposed      | None                                | See [Not yet registered](#not-yet-registered).                                                                      |
+| Experiment                 | Status (2026-12-01)      | Decision                                                                                | One-line outcome                                                                                                            |
+| -------------------------- | ------------------------ | --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `worker_autocompact`       | `all`                    | Adopted: on for all, 2026-12-01                                                         | About −40% tokens per merged family at the decision (−30% now), quality neutral to better.                                  |
+| `batched_search`           | `off`                    | Failed, 2026-12-01; flag turned off                                                     | Tokens per merged family +11% (+3.0M); the rule barely changed behaviour and the excess was Codex polling outliers.         |
+| `delta_rereview`           | `off`                    | Failed, 2026-12-01; flag turned off (postmortem contradicts the call; may be revisited) | +41% tokens per merged family on the mean, but review-stage tokens fell as designed; the excess is outliers outside review. |
+| `supervisor_standard_tier` | `split`                  | None yet                                                                                | Split turned on 2026-12-01; 12 and 13 families, too few for a delta.                                                        |
+| `claude_lean_environment`  | `split`                  | None yet                                                                                | Split turned on 2026-12-01; no outcome yet.                                                                                 |
+| `ci_fix_standard_tier`     | `split`                  | None yet                                                                                | Split turned on 2026-12-01; no outcome yet.                                                                                 |
+| `investigation_routing`    | `off`                    | None                                                                                    | Never enabled; no family has recorded an arm.                                                                               |
+| `post_merge_review_slim`   | `off`                    | None                                                                                    | Never enabled; its guardrail report has not landed.                                                                         |
+| `revision_gate_bar`        | Not in the running build | None                                                                                    | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                    |
+| `min_review_changed_lines` | Not in the running build | None                                                                                    | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                    |
+| Others                     | Open PR or proposed      | None                                                                                    | See [Not yet registered](#not-yet-registered).                                                                              |
 
 ## Registered experiments
 
@@ -116,11 +116,38 @@ Every figure below comes from `boss cost experiment <key>`. Its definitions are 
 
 Comparable (both arms over 15 families), but the treatment arm is well short of the 40 families its guardrail needs, and only 20 and 26 merged families back the token and time figures. Fewer findings per PR is the treatment working as designed (a lighter repeat round), not evidence of quality. Its guardrail, post-merge critical and high findings per merged PR, is read with `boss cost review-yield`, which is not in the CLI yet (open in mono#3963).
 
-- **Decision:** **Failed**, declared 2026-12-01 (about 20:05 CT) by the repo owner, and its flag turned off. The treatment spent 41% more tokens per merged family (31.6M against 22.5M), the opposite of the intended saving, and post-merge follow-ups per merged PR doubled (0.30 against 0.15, about 6 against 4 follow-ups), an escaped-defect signal. Dropping it in code (design section 11) is still to be done.
+- **Decision:** **Failed**, declared 2026-12-01 (about 20:05 CT) by the repo owner, and its flag turned off. The treatment spent 41% more tokens per merged family (31.6M against 22.5M), the opposite of the intended saving, and post-merge follow-ups per merged PR doubled (0.30 against 0.15, about 6 against 4 follow-ups), an escaped-defect signal. Dropping it in code (design section 11) is still to be done. **The postmortem below contradicts this call; the decision stands, but may be revisited.**
 
 #### Why it likely failed
 
-Analysis in progress.
+> **Note: the postmortem below contradicts the failure call.** It finds that the review change cut review-stage tokens as designed, and that the per-family excess comes from outliers in runs the treatment does not touch. The decision stands as recorded above, but the repo owner may revisit it.
+
+**What it changed.** Only pre-merge review rounds after the first. Instead of two reviewers plus a supervisor, one Light-tier Claude reviewer (Sonnet) runs, with no supervisor. It verifies the prior round's findings, reviews only the delta, and runs one whole-PR duplication check (`tools/boss/engine/pr-review/src/delta_render.rs:176-206`; "Do not re-review unchanged parts…" at line 193; design at `tools/boss/docs/designs/token-consumption-reduction-experiments.md:974-989`). The hypothesis was that repeat reviews drop from about 2.1M to 0.6M tokens per batch, with no more post-merge findings.
+
+**What happened.** The review change worked as designed. Treatment single-reviewer batches had a median of 0.48M tokens, against 1.5–1.8M for full batches. Pre-merge review cost per merged family fell from 3.1M to 2.0M, and supervisor cost from 0.3M to 0.2M. The +9.2M per family is a mean driven by outliers outside review:
+
+- The treatment median family was 11.9M, against 23.3M for control.
+- One treatment family cost 150M, including a single 128M Codex revision triggered by a first-round full review, which the treatment does not touch.
+- Without that family, the means are 25.5M against 25.6M.
+
+**Likely reasons for the apparent failure, ranked:**
+
+1. **Outliers in runs the treatment cannot affect** (confirmed): implementation, revision, CI-fix and progression runs. Review is only about 12% of a family's tokens, so the best possible saving (about 1.1M per family) is lost in single-run noise of 50–130M.
+2. **Codex tokens are double-counted** (confirmed). Codex's reported input already includes cache reads, and the total adds cache reads again (documented at `tools/boss/docs/designs/token-usage-window.md:61`). Corrected, the means are 23.4M against 20.9M and the medians 11.2M against 16.5M.
+3. **More post-merge follow-ups** (about 7 against 4; partly hypothesis). 4 of the 7 came from families that were themselves follow-ups. Some are whole-PR issues a delta-only review can miss (duplication on #219, #4035 and #4045; unfulfilled-requirement highs on isse #221). But on isse #221 the delta reviewers carried the high finding forward correctly, and the PR merged with it still open. Most are low severity.
+4. **Slower merges** (4h 46m against 3h 2m): hypothesis; nothing ties it to the treatment.
+
+**Confounders and confidence.** Small, unbalanced arms (24 against 41, with 27 mixed families excluded). The driver mix differs. It overlapped `worker_autocompact` (79% against 68% of families) and `batched_search`. Follow-ups were matched by PR number, so isse and mono numbers could collide. Confidence that the treatment increased tokens: low. Confidence that it cut review-stage tokens: moderate to high.
+
+**What a redesigned test would do:**
+
+- Measure review-stage tokens per round, not tokens per merged family.
+- Use medians or trimmed means, with Codex cache reads counted once.
+- Run at least 40 families per arm with no overlapping experiments, or stratify by driver.
+- Keep the post-merge guardrail, broken down by severity and category, counting a follow-up chain as one.
+- Consider adding a whole-PR unfulfilled-requirements check.
+
+The guardrail source the experiments reference names, `boss cost review-yield`, does not exist in the CLI yet (it is open in mono#3963).
 
 ### `supervisor_standard_tier`
 
