@@ -42,11 +42,27 @@ manifests, and toolchain config (`MODULE.bazel`, `MODULE.bazel.lock`,
 warm hit it runs the cached binary directly without spawning Bazel at all, and
 workspaces on identical tool sources share one cached binary. On a miss outside
 CI, repobin builds inside a per-repo dedicated output base
-(`$REPOBIN_CACHE_DIR/bazel-output-base/<repo-id>`) behind a per-repo
-cross-process `flock` (`$REPOBIN_CACHE_DIR/locks/build-<repo-id>.lock`) so
-concurrent workspaces share a single build and never queue behind or flip the
-analysis cache of a workspace's own `bazel test` server. Evicted manifest
-entries are pruned from `$REPOBIN_CACHE_DIR/binaries/` under a short global
+(`$REPOBIN_CACHE_DIR/bazel-output-base/<repo-id>`). Concurrent misses for the
+same tool inputs single-flight behind a per-`(env-key, checkout)` `flock`
+(`$REPOBIN_CACHE_DIR/locks/build-<id>.lock`). The env key covers the target,
+flags and workspace-level inputs but not the tool's own sources, so the lock
+is also scoped to the checkout: different targets and different checkouts never
+wait on each other here, while concurrent misses from one checkout share one
+build. If the inputs change while waiting, the lock is released and re-taken for
+the recomputed key. A second `flock`
+(`$REPOBIN_CACHE_DIR/locks/output-base-<sha256 of output base path>.lock`) is
+held across build, executable lookup and copy into the cache whenever the build
+uses a Bazel output base that other checkouts share (the dedicated per-repo base
+used outside CI): Bazel only serialises individual commands, and a sibling
+building a different revision into the same `bazel-out` tree between our build
+and our copy would otherwise get its binary published under our content key. CI
+agents each run their own daemon and output base, so they take no such lock and
+do not wait on each other. The bootstrap shim takes the same output-base lock.
+Lock files are empty, one per distinct key, and are not pruned (unlinking a file
+another process already opened would let two holders lock different inodes).
+Builds stay off the workspace `bazel test` server so neither flips the other's
+analysis cache between `fastbuild` and `opt`. Evicted manifest entries are pruned
+from `$REPOBIN_CACHE_DIR/binaries/` under a short global
 index lock (`$REPOBIN_CACHE_DIR/locks/cache-index.lock`), and targets with
 non-trivial `.runfiles` are cached in place with executable and runfiles
 SHA-256 verification so warm runs still skip Bazel. A _repo cache_
@@ -56,6 +72,24 @@ invocations serialise on a per-cache `flock`.
 
 This crate is standalone — it is not part of the Boss system, though Boss's
 own CLIs (`boss`, `cube`) are typical tools dispatched through it.
+
+## Lock-wait verification
+
+[Buildkite build 30937](https://buildkite.com/flunge/mono/builds/30937)
+ran commit `4788374e3080d857993497e1f9468d19426d1a66`. The pipeline,
+`bazel-build-test`, and `checks` job logs retrieved while the build was running
+contain no repobin `waiting for ... lock` lines, including no `build-mono.lock`
+wait. The build/test job installed repobin on the shared Mac
+`skaffen-local-1-any`; the checks job installed it on `headcrash-2`. This is an
+observation of those log snapshots, not a measured zero-second wait or proof
+that concurrent cold misses occurred.
+
+The `boss-release` step does not run on this PR. After merge, inspect its log on
+a shared CI Mac during a repobin miss: there must be no `build-mono.lock` wait,
+and any per-key or output-base wait must last only seconds. Use timestamped
+wait messages and the following build/cache-hit messages to bound each wait;
+if there is no wait message, report that explicitly. Keep build execution time
+separate from lock-wait time.
 
 ## Install
 
