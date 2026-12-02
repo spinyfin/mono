@@ -532,26 +532,39 @@ fn name_of(task: &Task) -> String {
 /// is not recorded either.
 ///
 /// Must run after the answer has restored the item's own state, in the same
-/// transaction, so a change that starts the item itself sees it restored. The
-/// caller's board publication reconciles the product and wakes the scheduler,
-/// which is what dispatches work the change released or started. A bound
-/// change is refused unless `actor` is the owner.
+/// Per-item inputs for [`apply_bound_in_tx`].
+pub(crate) struct BoundAnswerInput<'a> {
+    pub task: &'a Task,
+    pub question: &'a OperatorQuestionRecord,
+    pub proposal_id: &'a str,
+    pub answer: &'a OperatorAnswer,
+    pub actor: &'a str,
+}
+
+/// Apply any board change bound to `input.answer` on `input.proposal_id` inside
+/// the answer transaction, so a change that starts the item itself sees it
+/// restored. The caller's board publication reconciles the product and wakes
+/// the scheduler, which is what dispatches work the change released or started.
+/// A bound change is refused unless `input.actor` is the owner.
 pub(crate) fn apply_bound_in_tx(
     db: &WorkDb,
     pending: &mut PendingEvents,
     tx: &rusqlite::Transaction<'_>,
-    task: &Task,
-    question: &OperatorQuestionRecord,
-    answer: &OperatorAnswer,
-    actor: &str,
+    input: BoundAnswerInput<'_>,
 ) -> Result<BoundApplication> {
+    let BoundAnswerInput {
+        task,
+        question,
+        proposal_id,
+        answer,
+        actor,
+    } = input;
     let conn: &Connection = tx;
     let payload: Option<String> = conn
         .query_row(
-            "SELECT p.payload_json FROM operator_questions q
-             JOIN worker_proposals p ON p.id = q.proposal_id
-             WHERE q.id = ?1 AND p.kind = 'run_done'",
-            [&question.question.id],
+            "SELECT payload_json FROM worker_proposals
+             WHERE id = ?1 AND kind = 'run_done'",
+            [proposal_id],
             |row| row.get(0),
         )
         .optional()?;

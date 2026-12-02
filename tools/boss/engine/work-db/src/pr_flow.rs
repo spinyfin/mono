@@ -9,8 +9,8 @@ pub(super) mod question_dismissal;
 #[path = "question_restart.rs"]
 pub(super) mod question_restart;
 use boss_protocol::{
-    OperatorAnswer, OperatorAnswerType, OperatorQuestion, OperatorQuestionError, OperatorQuestionRecord,
-    OperatorQuestionStatus, OperatorQuestionView,
+    OperatorAnswer, OperatorQuestion, OperatorQuestionError, OperatorQuestionRecord, OperatorQuestionStatus,
+    OperatorQuestionView,
 };
 #[cfg(test)]
 pub(crate) use question_restart::restart_after_answer;
@@ -42,9 +42,19 @@ pub(crate) fn park_task_for_worker_failure_basis(
     let Some(task) = query_task(tx, work_item_id)?.filter(|task| task.deleted_at.is_none()) else {
         return Ok(());
     };
+    let linked_detail = if question.is_some() {
+        crate::question_dedup::linked_blocked_detail_for_item(tx, work_item_id)?
+    } else {
+        None
+    };
     let trimmed = diagnostic.trim();
     match task.status {
         TaskStatus::Active | TaskStatus::Todo => {
+            let detail_text = match (linked_detail.as_deref(), question) {
+                (Some(detail), _) => detail,
+                (None, Some(q)) => q.text.as_str(),
+                (None, None) => trimmed,
+            };
             crate::task_status_audit::execute(
                 tx,
                 basis.as_str(),
@@ -57,7 +67,7 @@ pub(crate) fn park_task_for_worker_failure_basis(
                  WHERE id = ?1 AND deleted_at IS NULL AND status IN ('active', 'todo')",
                 params![
                     work_item_id,
-                    question.map_or(trimmed, |q| q.text.as_str()),
+                    detail_text,
                     now,
                     if question.is_some() {
                         "awaiting_operator_answer"
@@ -2475,7 +2485,7 @@ pub fn insert_question(
     proposal_id: &str,
     question: &OperatorQuestion,
 ) -> Result<()> {
-    let _ = insert_question_with_liveness(conn, execution_id, proposal_id, question, None)?;
+    let _ = insert_question_with_liveness(conn, execution_id, proposal_id, question, None, true)?;
     Ok(())
 }
 
@@ -2498,16 +2508,32 @@ pub(super) fn question_parkable(task: &Task, execution_kind: ExecutionKind) -> b
         || (task.status == TaskStatus::Blocked && task.blocked_reason.as_deref() == Some("awaiting_operator_answer"))
 }
 
+/// Outcome of [`insert_question_with_liveness`].
+pub(super) enum QuestionInsertOutcome {
+    /// A new open `operator_questions` row was inserted with this id.
+    Opened(String),
+    /// The item was linked to an existing open canonical question with this id.
+    Linked(String),
+    /// The item could not park on the question (a withdrawn audit row may have
+    /// been recorded when the task exists).
+    NotParkable,
+}
+
 /// Persist the pre-transaction observation, rechecking durable eligibility.
-/// Returns the inserted question id when the row was opened (parkable), or
-/// `None` when the task could not park on it.
+///
+/// Returns [`QuestionInsertOutcome::Opened`] with the inserted question id when
+/// a new open row was created, [`QuestionInsertOutcome::Linked`] with the
+/// canonical question id when `allow_dedup` is true and a matching open
+/// question already exists on the same PR or parent chain, or
+/// [`QuestionInsertOutcome::NotParkable`] when the task could not park on it.
 pub(super) fn insert_question_with_liveness(
     conn: &Connection,
     execution_id: &str,
     proposal_id: &str,
     question: &OperatorQuestion,
     worker: Option<&super::stuck_report::QuestionWorkerObservation>,
-) -> Result<Option<String>> {
+    allow_dedup: bool,
+) -> Result<QuestionInsertOutcome> {
     question
         .answer_type
         .validate_for_creation()
@@ -2519,14 +2545,24 @@ pub(super) fn insert_question_with_liveness(
     // surface where this decision can be answered. The row is `open` only when
     // the item can actually park on it (see `record_worker_failure_or_question`).
     let Some(task) = query_task(conn, &execution.work_item_id)? else {
-        return Ok(None);
+        return Ok(QuestionInsertOutcome::NotParkable);
     };
     // Open only when the item can actually park on the question. Shared with
     // over-limit auto-split so a helper execution cannot wipe a domain hold.
     let parkable = question_parkable(&task, execution.kind);
-    if parkable && let Some(canonical_id) = crate::question_dedup::find_matching_open_question(conn, &task, question)? {
-        crate::question_dedup::link_to_existing_question(conn, &canonical_id, &task.id, execution_id, proposal_id)?;
-        return Ok(None);
+    if parkable
+        && allow_dedup
+        && let Some(canonical_id) = crate::question_dedup::find_matching_open_question(conn, &task, question)?
+    {
+        crate::question_dedup::link_to_existing_question(
+            conn,
+            &canonical_id,
+            &task.id,
+            execution_id,
+            proposal_id,
+            question,
+        )?;
+        return Ok(QuestionInsertOutcome::Linked(canonical_id));
     }
     let stuck_classification = if task.blocked_reason.is_some() || task.dispatch_failed_reason.is_some() {
         let durable = super::stuck_report::classification(conn, &task, None)?;
@@ -2557,7 +2593,11 @@ pub(super) fn insert_question_with_liveness(
             stuck_classification
         ],
     )?;
-    Ok(parkable.then_some(question_id))
+    Ok(if parkable {
+        QuestionInsertOutcome::Opened(question_id)
+    } else {
+        QuestionInsertOutcome::NotParkable
+    })
 }
 
 pub(super) use crate::mappers::{OPERATOR_QUESTION_RECORD_SELECT, map_question};
@@ -2735,14 +2775,12 @@ impl WorkDb {
         if let OperatorAnswer::MultipleChoice { value } = &answer {
             super::finding_confirmation::record_answer(&tx, &question.question.id, value, &now)?;
         }
+        let canonical_proposal_id: String = tx.query_row(
+            "SELECT proposal_id FROM operator_questions WHERE id = ?1",
+            [&question.question.id],
+            |row| row.get(0),
+        )?;
         let mut pending = PendingEvents::new();
-        let mut minted_execution = false;
-        let mut prerequisite_work_item_id = None;
-        let mut touched_work_item_ids = Vec::new();
-        let mut dispatch_work_item_id = None;
-        let mut archive_reason = None;
-        let ladder_question = crate::progression_ladder::is_ladder_question(&tx, &question.question.id)?;
-        let mismatch_attempt = super::conflict_mismatch::attempt_for_question(&tx, &question.question.id)?;
         // Only the owner's choice of a structured item-local disposition acts on
         // the item; non-owner answerers and `resume` options resume as normal,
         // and label wording never affects which branch runs.
@@ -2752,254 +2790,53 @@ impl WorkDb {
             }
             _ => None,
         };
-        let chosen = answer.clone();
-        match (answer, &question.question.answer_type) {
-            // The engine's own question when progression ran out of attempts.
-            (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
-                if ladder_question =>
-            {
-                let effect = crate::progression_ladder::answer_in_tx(
-                    &mut pending,
-                    &tx,
-                    &task,
-                    &question.question,
-                    &value,
-                    &now,
-                    crate::task_status_audit::WriteAttribution { actor, provenance },
-                )?;
-                archive_reason = effect.archive.then(|| value.clone());
-            }
-            (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
-                if mismatch_attempt.is_some() =>
-            {
-                let effect = super::conflict_mismatch::answer_in_tx(
-                    &mut pending,
-                    &tx,
-                    &task,
-                    &question.question,
-                    &super::conflict_mismatch::Answer {
-                        attempt_id: mismatch_attempt.as_deref().unwrap_or_default(),
-                        choice: &value,
-                        pr_checker,
-                        answered_at,
-                        restart: RestartOptions::new(&now, suppress_start),
-                    },
-                    crate::task_status_audit::WriteAttribution { actor, provenance },
-                )?;
-                minted_execution = effect.minted_execution;
-                touched_work_item_ids = effect.touched;
-                dispatch_work_item_id = effect.dispatch;
-            }
-            (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::CreatePrerequisiteTask { .. })
-                if question.question.answer_type.no_coherent_split().is_some() =>
-            {
-                let spec = question.question.answer_type.no_coherent_split().expect("guarded");
-                let timestamp = answered_at.format("%Y-%m-%d %H:%M UTC").to_string();
-                let block = file_count_bypass_authorization_block(&question.question, spec, &timestamp);
-                let restart = restart_after_answer_from(
-                    &mut pending,
-                    &tx,
-                    &task,
-                    &question.question,
-                    &block,
-                    RestartOptions::new(&now, suppress_start),
-                    crate::task_status_audit::WriteAttribution { actor, provenance },
-                )?;
-                minted_execution = restart.minted;
-                dispatch_work_item_id = restart.dispatch_work_item_id;
-            }
-            (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::CreatePrerequisiteTask { name, brief, .. }) => {
-                let linked = super::prerequisite_question::approve_in_tx(
-                    &mut pending,
-                    &tx,
-                    &task,
-                    super::prerequisite_question::Approval::builder()
-                        .question(&question.question)
-                        .proposed((name, brief))
-                        .answered_at(answered_at)
-                        .now(&now)
-                        .build(),
-                    crate::task_status_audit::WriteAttribution { actor, provenance },
-                )?;
-                prerequisite_work_item_id = Some(linked.id);
-            }
-            (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::LinkPrerequisiteTask { work_item_id, .. }) => {
-                let linked = super::prerequisite_question::approve_existing_in_tx(
-                    &mut pending,
-                    &tx,
-                    &task,
-                    super::prerequisite_question::ExistingApproval {
-                        question: &question.question,
-                        existing_id: work_item_id,
-                        answered_at,
-                        now: &now,
-                    },
-                    crate::task_status_audit::WriteAttribution { actor, provenance },
-                )?;
-                prerequisite_work_item_id = Some(linked.id);
-            }
-            (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::YesNo) => {
-                let timestamp = answered_at.format("%Y-%m-%d %H:%M UTC").to_string();
-                let block = authorization_block(&question.question, &timestamp);
-                let restart = restart_after_answer_from(
-                    &mut pending,
-                    &tx,
-                    &task,
-                    &question.question,
-                    &block,
-                    RestartOptions::new(&now, suppress_start),
-                    crate::task_status_audit::WriteAttribution { actor, provenance },
-                )?;
-                minted_execution = restart.minted;
-                dispatch_work_item_id = restart.dispatch_work_item_id;
-            }
-            (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
-                if disposition == Some(boss_protocol::ChoiceDisposition::Archive) =>
-            {
-                archive_reason = Some(value);
-            }
-            (OperatorAnswer::PerItemChoice { choices }, OperatorAnswerType::PerItemChoice { .. })
-                if crate::review_scope_gate::is_scope_gate_item(&task) =>
-            {
-                self.answer_review_scope_gate_in_tx(
-                    &mut crate::review_scope_gate::ScopeGateTx {
-                        pending: &mut pending,
-                        tx: &tx,
-                        pr_checker,
-                        attribution: crate::task_status_audit::WriteAttribution { actor, provenance },
-                    },
-                    &task,
-                    &question.question,
-                    &choices,
-                    &now,
-                    answered_at,
-                )?;
-                archive_reason = Some("review scope-gate decision recorded".to_owned());
-            }
-            (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
-                if disposition == Some(boss_protocol::ChoiceDisposition::Park) =>
-            {
-                let timestamp = answered_at.format("%Y-%m-%d %H:%M UTC").to_string();
-                let block = choice_block(&question.question, &value, &timestamp);
-                touched_work_item_ids = crate::operator_disposition::park_answer_in_tx(
-                    &tx,
-                    &mut pending,
-                    &task,
-                    &question.question,
-                    &block,
-                    &now,
-                    crate::task_status_audit::WriteAttribution { actor, provenance },
-                )?;
-            }
-            (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. }) => {
-                let timestamp = answered_at.format("%Y-%m-%d %H:%M UTC").to_string();
-                let block = choice_block(&question.question, &value, &timestamp);
-                let restart = restart_after_answer_from(
-                    &mut pending,
-                    &tx,
-                    &task,
-                    &question.question,
-                    &block,
-                    RestartOptions::new(&now, suppress_start),
-                    crate::task_status_audit::WriteAttribution { actor, provenance },
-                )?;
-                minted_execution = restart.minted;
-                dispatch_work_item_id = restart.dispatch_work_item_id;
-            }
-            (
-                OperatorAnswer::YesNo { value: false },
-                OperatorAnswerType::CreatePrerequisiteTask {
-                    file_count_bypass: Some(spec),
-                    ..
-                },
-            ) if question.question.answer_type.no_authorizes_file_count_bypass() => {
-                let timestamp = answered_at.format("%Y-%m-%d %H:%M UTC").to_string();
-                let block = file_count_bypass_authorization_block(&question.question, spec, &timestamp);
-                let restart = restart_after_answer_from(
-                    &mut pending,
-                    &tx,
-                    &task,
-                    &question.question,
-                    &block,
-                    RestartOptions::new(&now, suppress_start),
-                    crate::task_status_audit::WriteAttribution { actor, provenance },
-                )?;
-                minted_execution = restart.minted;
-                dispatch_work_item_id = restart.dispatch_work_item_id;
-            }
-            (OperatorAnswer::YesNo { value: false }, _) => {
-                let timestamp = answered_at.format("%Y-%m-%d %H:%M UTC").to_string();
-                let block = declined_block(&question.question, &timestamp);
-                let restart = restart_after_answer_from(
-                    &mut pending,
-                    &tx,
-                    &task,
-                    &question.question,
-                    &block,
-                    RestartOptions::new(&now, suppress_start),
-                    crate::task_status_audit::WriteAttribution { actor, provenance },
-                )?;
-                minted_execution = restart.minted;
-                dispatch_work_item_id = restart.dispatch_work_item_id;
-            }
-            // `check_answer` above refuses every other pairing.
-            (answer, answer_type) => anyhow::bail!("unhandled operator answer {answer:?} for {answer_type:?}"),
-        }
-        // A board change bound to the chosen answer is made here, or the answer is refused.
-        let bound =
-            crate::answer_actions::apply_bound_in_tx(self, &mut pending, &tx, &task, &question, &chosen, actor)?;
-        touched_work_item_ids.extend(bound.touched);
-        let stopped_execution_ids = bound.stopped_executions;
-
-        if let Some(reason) = archive_reason {
-            anyhow::ensure!(
-                actor == LAST_STATUS_ACTOR_HUMAN,
-                "only the owner can choose to archive an item"
-            );
-            self.update_task_in_tx(
-                &tx,
-                &mut pending,
-                &task.id,
-                WorkItemPatch::builder()
-                    .status("archived")
-                    .archived_reason(reason)
-                    .build(),
-                crate::task_status_audit::WriteAttribution {
-                    actor,
-                    provenance: Some(provenance.unwrap_or("operator_question_archive")),
-                },
-            )?;
-        }
-        crate::progression_events::waive_grace_after_answer(&tx, &task.id, &question.question.execution_id)?;
-        let linked = crate::question_dedup::apply_answer_to_linked_items_in_tx(
+        let ctx = crate::question_dedup::ItemAnswerContext::builder()
+            .pr_checker(pr_checker)
+            .chosen(&answer)
+            .maybe_disposition(disposition)
+            .answered_at(answered_at)
+            .now(&now)
+            .actor(actor)
+            .maybe_provenance(provenance)
+            .suppress_start(suppress_start)
+            .is_canonical(true)
+            .build();
+        let mut effect = crate::question_dedup::apply_item_answer_in_tx(
             self,
             &mut pending,
             &tx,
-            &question.question,
-            &chosen,
-            disposition,
-            prerequisite_work_item_id.as_deref(),
-            answered_at,
-            &now,
-            actor,
-            provenance,
-            suppress_start,
+            crate::question_dedup::ItemAnswerTarget {
+                task: &task,
+                question: &question,
+                proposal_id: &canonical_proposal_id,
+            },
+            &ctx,
         )?;
-        touched_work_item_ids.extend(linked.touched);
-        minted_execution |= linked.minted_execution;
-        if dispatch_work_item_id.is_none() {
-            dispatch_work_item_id = linked.dispatch_work_item_id;
-        }
+        let linked_ctx = crate::question_dedup::ItemAnswerContext::builder()
+            .pr_checker(pr_checker)
+            .chosen(&answer)
+            .maybe_disposition(disposition)
+            .maybe_existing_prerequisite_id(effect.prerequisite_work_item_id.as_deref())
+            .answered_at(answered_at)
+            .now(&now)
+            .actor(actor)
+            .maybe_provenance(provenance)
+            .suppress_start(suppress_start)
+            .is_canonical(false)
+            .build();
+        let linked =
+            crate::question_dedup::apply_answer_to_linked_items_in_tx(self, &mut pending, &tx, &question, &linked_ctx)?;
+        effect.merge(linked);
         let mut updated = query_task(&tx, &task.id).require("task", &task.id)?;
         project_for_work_item_updated(&tx, &mut updated, "answer_operator_question");
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(OperatorAnswerOutcome::builder()
             .item(task_to_item(updated))
-            .minted_execution(minted_execution)
-            .maybe_prerequisite_work_item_id(prerequisite_work_item_id)
-            .touched_work_item_ids(touched_work_item_ids)
-            .maybe_dispatch_work_item_id(dispatch_work_item_id)
-            .stopped_execution_ids(stopped_execution_ids)
+            .minted_execution(effect.minted_execution)
+            .maybe_prerequisite_work_item_id(effect.prerequisite_work_item_id)
+            .touched_work_item_ids(effect.touched_work_item_ids)
+            .maybe_dispatch_work_item_id(effect.dispatch_work_item_id)
+            .stopped_execution_ids(effect.stopped_execution_ids)
             .build())
     }
 }

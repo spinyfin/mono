@@ -1266,20 +1266,29 @@ fn apply_run_done(
     supersede_prior_run_done_declarations(tx, execution_id, proposal_id)?;
     super::queue_ci_evidence::record_delivery(tx, execution_id, &payload)?;
     if let Some(question) = &stored_question {
-        // An over-limit split is applied after this execution is terminal
-        // (`record_worker_failure_or_question`). Storing an open question
-        // would offer a file-count bypass, which is not a real choice.
+        // Over-limit splits are applied after the execution becomes terminal.
         if question.answer_type.over_limit_split().is_none() {
-            let question_id = super::pr_flow::insert_question_with_liveness(
-                tx,
-                execution_id,
-                proposal_id,
-                question,
-                question_worker,
-            )?;
-            if let Some(question_id) = question_id.as_deref() {
-                super::finding_confirmation::link_question(tx, execution_id, question_id, question)?;
+        let allow_dedup = !super::finding_confirmation::is_confirmation_decision(question);
+        match super::pr_flow::insert_question_with_liveness(
+            tx,
+            execution_id,
+            proposal_id,
+            question,
+            question_worker,
+            allow_dedup,
+        )? {
+            super::pr_flow::QuestionInsertOutcome::Opened(question_id) => {
+                super::finding_confirmation::link_question(tx, execution_id, &question_id, question)?;
             }
+            super::pr_flow::QuestionInsertOutcome::Linked(canonical_id) => {
+                tracing::debug!(
+                    execution_id,
+                    canonical_question_id = %canonical_id,
+                    "deduplicated operator question onto existing canonical question",
+                );
+            }
+            super::pr_flow::QuestionInsertOutcome::NotParkable => {}
+        }
         }
     } else if payload.outcome == boss_protocol::RunDoneOutcome::Blocked
         && !preserve_mismatch_question
@@ -1291,7 +1300,7 @@ fn apply_run_done(
         // Shared parkability: a task already blocked awaiting this answer
         // can still park; any other status, a deleted task, or a changed
         // blocked reason withdraws the row as `task_not_parkable`.
-        let _ = super::pr_flow::insert_question_with_liveness(tx, execution_id, proposal_id, &question, None)?;
+        let _ = super::pr_flow::insert_question_with_liveness(tx, execution_id, proposal_id, &question, None, false)?;
         super::conflict_mismatch::link_question(tx, execution_id, proposal_id, &attempt_id)?;
     }
 

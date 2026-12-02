@@ -140,6 +140,11 @@ fn park_item_on_question(conn: &Connection, execution: &WorkExecution) -> Result
              WHERE execution_id = ?1 AND status = 'open'",
             [&execution.id],
         )?;
+        conn.execute(
+            "UPDATE operator_question_links SET status = 'withdrawn', withdrawn_reason = 'work_resumed'
+             WHERE execution_id = ?1 AND status = 'open'",
+            [&execution.id],
+        )?;
         return Ok(true);
     }
     let question: Option<String> = match conn

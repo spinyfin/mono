@@ -392,7 +392,12 @@ pub fn internal_id_in_question_text(text: &str) -> Option<String> {
                 let after = i + 1 + digits_len;
                 let end_boundary = after == bytes.len() || !is_word(bytes[after]);
                 if digits_len >= 2 && end_boundary {
-                    return Some(rest[..1 + digits_len].to_owned());
+                    let token = &rest[..1 + digits_len];
+                    let is_percentile = rest.starts_with('P')
+                        && matches!(&rest[1..1 + digits_len], "50" | "75" | "90" | "95" | "99" | "999");
+                    if !is_percentile {
+                        return Some(token.to_owned());
+                    }
                 }
             }
         }
@@ -715,9 +720,13 @@ mod tests {
             "2026-12-01T00:00:00Z timestamp",
             "T1 test",
             "exec_ is not an id without a suffix",
+            "Raise the P99 latency budget?",
+            "Keep P50, P75, P90, and P95 latency under budget?",
         ] {
             assert_eq!(internal_id_in_question_text(clean), None, "{clean}");
         }
+        let three_nines = format!("Keep P{} latency under 500ms?", 999);
+        assert_eq!(internal_id_in_question_text(&three_nines), None);
 
         let with_details = super::super::proposal::OperatorQuestion {
             text: "Copy sandbox.sh onto the four Linux build hosts?".into(),

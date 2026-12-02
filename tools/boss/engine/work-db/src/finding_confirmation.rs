@@ -352,8 +352,14 @@ pub(crate) fn raise_engine_decision_in_tx(
     // index never blocks raising the required confirmation decision.
     super::pr_flow::withdraw_questions(tx, &execution.work_item_id, "superseded_by_finding_confirmation")?;
     let question = build_decision_question(&owed, &titles);
-    let Some(question_id) =
-        super::pr_flow::insert_question_with_liveness(tx, execution_id, proposal_id, &question, question_worker)?
+    let super::pr_flow::QuestionInsertOutcome::Opened(question_id) = super::pr_flow::insert_question_with_liveness(
+        tx,
+        execution_id,
+        proposal_id,
+        &question,
+        question_worker,
+        false,
+    )?
     else {
         return Ok(None);
     };
