@@ -69,6 +69,17 @@ pub(crate) fn refresh_execution_driver_decision_conn(
                 return Err(err);
             }
         };
+    if previous.as_ref() == Some(&decision) && decision.reason != REASON_ALLOCATION_WAIT {
+        return Ok(Some(decision));
+    }
+    conn.execute(
+        "UPDATE work_executions SET dispatch_not_before=NULL, dispatch_not_before_source=NULL, dispatch_wait_reason=NULL
+         WHERE id=?1 AND dispatch_not_before_source=?2",
+        params![
+            execution_id,
+            boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_QUOTA
+        ],
+    )?;
     record_execution_driver_decision(conn, execution_id, &execution.work_item_id, &decision, &now_string())?;
     tracing::info!(
         execution_id,

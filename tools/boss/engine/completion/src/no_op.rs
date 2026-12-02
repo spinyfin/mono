@@ -429,10 +429,10 @@ impl WorkerCompletionHandler {
         .await
     }
 
-    /// Requeue a provider-limited Stop while preserving the provider message
-    /// and reset on the ended run. Other fatal errors keep
-    /// [`Self::finalize_driver_terminal_error`].
-    pub(super) async fn finalize_driver_quota_exhausted(
+    /// Requeue a provider-limited Stop (quota exhaustion or a short rate
+    /// limit) while preserving the provider message and reset on the ended
+    /// run. Other fatal errors keep [`Self::finalize_driver_terminal_error`].
+    pub(super) async fn finalize_provider_limited(
         &self,
         execution: &crate::work::WorkExecution,
         recovered: &crate::stop::RecoveredFatalDriverDetail,
@@ -440,7 +440,9 @@ impl WorkerCompletionHandler {
         let Some(signal) = &recovered.signal else {
             return self.finalize_driver_terminal_error(execution, &recovered.raw).await;
         };
-        let driver = recovered.driver_name.as_deref().unwrap_or("worker");
+        let Some(driver) = recovered.driver_name.as_deref() else {
+            return self.finalize_driver_terminal_error(execution, &recovered.raw).await;
+        };
         let detail = format!("Requeued after {driver} provider limit: {}", recovered.detail);
         let teardown = self.begin_teardown(&execution.id);
         match self

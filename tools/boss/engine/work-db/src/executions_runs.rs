@@ -535,12 +535,12 @@ impl WorkDb {
             new_count = dead.transient_failure_count;
             if signal.worker_error_class(now) == boss_engine_driver::WorkerErrorClass::QuotaExhausted {
                 super::driver_exhaustion::record_exhaustion(&tx, driver, dead_execution_id, signal, now)?;
-                source = "driver_quota";
+                source = boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_QUOTA;
             } else {
                 super::driver_exhaustion::clear_own_probe(&tx, driver, dead_execution_id)?;
                 dispatch_not_before_epoch =
                     now.saturating_add(i64::try_from(signal.wait_secs(now).unwrap_or(60)).unwrap_or(60));
-                source = "provider_rate_limit";
+                source = boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT;
             }
             tx.execute(
                 "UPDATE work_executions SET terminal_cause='provider_limit', last_error=?2 WHERE id=?1",
@@ -600,7 +600,7 @@ impl WorkDb {
         // Batch retries must preserve the role and its bounded attempt
         // policy. The generic resume INSERT has no member row; orphan the
         // stopped predecessor and let review recovery retry it instead.
-        if provider.is_none() && dead.kind == ExecutionKind::PrReview {
+        if dead.kind == ExecutionKind::PrReview {
             let cycle_root = super::chain_helpers::chain_root(&tx, &dead.work_item_id)?;
             if super::review_batches::member_for_execution_in(&tx, dead_execution_id)?.is_some()
                 || super::review_batches::has_live_pre_merge_review_batch_in(&tx, &cycle_root)?

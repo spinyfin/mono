@@ -644,6 +644,8 @@ pub(super) struct FakeExecutionRunner {
     /// `WaitingDependency` outcome to drive the coordinator down the
     /// workspace-release path.
     pub(super) wait_state: Option<RunWaitState>,
+    /// Fail spawn with a typed launch-time provider wait.
+    pub(super) fail_driver_wait: bool,
 }
 
 impl Default for FakeExecutionRunner {
@@ -665,6 +667,7 @@ impl Default for FakeExecutionRunner {
             cancelled_during_spawn: false,
             work_db: None,
             wait_state: None,
+            fail_driver_wait: false,
         }
     }
 }
@@ -741,6 +744,13 @@ impl ExecutionRunner for FakeExecutionRunner {
         if let Some(detail) = &self.progress_ingress_failure {
             let root = crate::spawn_flow::StartWorkerError::ProgressIngress(detail.clone());
             return Err(anyhow::Error::new(root).context(format!("spawning worker pane for run {}", execution.id)));
+        }
+        if self.fail_driver_wait {
+            return Err(anyhow::Error::new(boss_work_db::DriverAllocationWait {
+                drivers: vec!["claude".to_owned()],
+                until_epoch_s: boss_engine_utils::epoch_time::now_epoch_secs() + 3600,
+                split: None,
+            }));
         }
         if self.fail {
             let err = anyhow!("{}", self.fail_message.as_deref().unwrap_or("worker prompt failed"));

@@ -578,8 +578,16 @@ impl WorkerCompletionHandler {
         if execution.kind == ExecutionKind::Progression {
             let driver_error = if turn_end.map(|end| end.reason) == Some(boss_protocol::StopReason::Other) {
                 let recovered = on_heap(|| self.recover_fatal_driver_detail(execution_id)).await;
-                if recovered.signal.is_some() {
-                    return on_heap(|| self.finalize_driver_quota_exhausted(&execution, &recovered)).await;
+                if let (Some(signal), Some(driver)) = (&recovered.signal, recovered.driver_name.as_deref())
+                    && let Err(err) =
+                        self.work_db
+                            .record_driver_exhaustion(driver, &execution.id, signal, recovered.now_epoch_s)
+                {
+                    tracing::warn!(
+                        execution_id,
+                        ?err,
+                        "could not record driver exhaustion for a failed progression run"
+                    );
                 }
                 Some(recovered.detail_for_progression())
             } else {
@@ -604,7 +612,7 @@ impl WorkerCompletionHandler {
         if turn_end.map(|end| end.reason) == Some(boss_protocol::StopReason::Other) {
             let recovered = on_heap(|| self.recover_fatal_driver_detail(execution_id)).await;
             if recovered.signal.is_some() {
-                return on_heap(|| self.finalize_driver_quota_exhausted(&execution, &recovered)).await;
+                return on_heap(|| self.finalize_provider_limited(&execution, &recovered)).await;
             }
             let detail = recovered.detail.clone();
             tracing::error!(

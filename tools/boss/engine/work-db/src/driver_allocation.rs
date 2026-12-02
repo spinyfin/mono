@@ -46,11 +46,11 @@
 //!
 //! **An execution whose driver is pinned by the pool it will run on** is
 //! decided before allocation ever runs (`pr_review` and `automation_triage`):
-//! those dispatch on
+//! unbound reviewers and automation triage dispatch on
 //! [`boss_engine_storage_values::pool_policy::pool_dispatch_policy_for_worker_id`]'s fixed
-//! driver, so `decide_execution_driver` records that pool driver with
-//! reason `pool` up front, rather than an allocation or a row/product pin.
-//! See [`decide_execution_driver`] for the full reasoning.
+//! driver, while a bound review-batch member records that member's
+//! `requested_driver` with reason `pool`. See [`decide_execution_driver`]
+//! for the full reasoning.
 //!
 //! One thing allocation itself still declines, and it is not a claim about
 //! capability:
@@ -200,10 +200,10 @@ impl DriverDecision {
         }
     }
 
-    fn pool(driver: &'static str) -> Self {
+    fn pool(driver: impl Into<String>) -> Self {
         Self {
             model: None,
-            driver: Some(driver.to_owned()),
+            driver: Some(driver.into()),
             reason: REASON_POOL,
             split_at_decision: None,
         }
@@ -560,12 +560,18 @@ pub fn pin_is_honourable(
 pub fn decide_execution_driver(conn: &Connection, work_item_id: &str, kind: ExecutionKind) -> Result<DriverDecision> {
     decide_execution_driver_for_probe(conn, work_item_id, kind, None)
 }
-fn decide_execution_driver_for_probe(
+pub(crate) fn decide_execution_driver_for_probe(
     conn: &Connection,
     work_item_id: &str,
     kind: ExecutionKind,
     probe: Option<&str>,
 ) -> Result<DriverDecision> {
+    if let Some(execution_id) = probe
+        && let Some(member) = crate::review_batches::member_for_execution_in(conn, execution_id)?
+    {
+        super::driver_exhaustion::available_drivers(conn, &[member.requested_driver.as_str()], probe)?;
+        return Ok(DriverDecision::pool(member.requested_driver));
+    }
     if let Some(pool_driver) = boss_engine_storage_values::pool_policy::pool_driver_slug_for_execution_kind(&kind) {
         super::driver_exhaustion::available_drivers(conn, &[pool_driver], probe)?;
         return Ok(DriverDecision::pool(pool_driver));
@@ -724,6 +730,63 @@ fn allocate_among(
         })
 }
 
+fn exhaustion_exclusion_drivers(
+    conn: &Connection,
+    work_item_id: &str,
+    execution_id: &str,
+    decision: &DriverDecision,
+    split: &DriverTrafficSplit,
+) -> Vec<String> {
+    if let Some(driver) = decision
+        .driver
+        .as_ref()
+        .filter(|_| decision.reason != REASON_ALLOCATION)
+    {
+        return vec![driver.clone()];
+    }
+    let Ok(Some(execution)) = query_execution(conn, execution_id) else {
+        return split_funded_drivers(split);
+    };
+    let row = conn.query_row(
+        "SELECT t.kind, t.model_override, t.reasoning FROM tasks t WHERE t.id = ?1",
+        [work_item_id],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        },
+    );
+    let Ok((task_kind_raw, model_override, reasoning)) = row else {
+        return split_funded_drivers(split);
+    };
+    let Ok(task_kind) = task_kind_raw.parse::<TaskKind>() else {
+        return split_funded_drivers(split);
+    };
+    let reasoning: Option<ReasoningMode> = reasoning
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse().ok());
+    let design_or_investigation_tier = boss_engine_effort::is_design_or_investigation_tier(Some(&task_kind), reasoning);
+    let model = model_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty());
+    eligible_drivers_for(&task_kind, &execution.kind, model, design_or_investigation_tier)
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn split_funded_drivers(split: &DriverTrafficSplit) -> Vec<String> {
+    DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER
+        .into_iter()
+        .filter(|driver| split.share_for(driver).is_some_and(|share| share > 0))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Persist `decision` in the transaction that inserts or claims the
 /// execution, and refresh it if launch composition finds changed inputs.
 /// This durable record also routes subsequent worker hook events.
@@ -740,9 +803,13 @@ pub(crate) fn record_execution_driver_decision(
             let mut snapshot = serde_json::to_value(split)?;
             let mut exclusions = split.zero_share_exclusions();
             let now = boss_engine_utils::epoch_time::now_epoch_secs();
+            let eligible = exhaustion_exclusion_drivers(conn, work_item_id, execution_id, decision, &split);
             for (driver, entry) in super::driver_exhaustion::load_exhaustion(conn)? {
-                if entry.until_epoch_s > now {
-                    exclusions.push(format!("{driver}: quota exhausted until {}", entry.until_epoch_s));
+                if entry.until_epoch_s > now && eligible.iter().any(|slug| slug == &driver) {
+                    exclusions.push(format!(
+                        "{driver}: quota exhausted until {}",
+                        boss_engine_utils::iso8601::format_epoch_iso8601(entry.until_epoch_s)
+                    ));
                 }
             }
             snapshot["exclusions"] = serde_json::to_value(exclusions)?;

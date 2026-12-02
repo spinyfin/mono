@@ -325,3 +325,35 @@ async fn a_failed_progression_spawn_fails_the_run_but_not_the_item_and_removes_t
         }
     }
 }
+
+#[tokio::test]
+async fn a_progression_launch_quota_wait_returns_ready_without_pre_start_failure() {
+    let f = fixture();
+    let (item_id, run) = f.stuck_item_with_progression_run();
+    let before = item_snapshot(&f.db, &item_id);
+    let (coordinator, cube, _runner) = f.coordinator(FakeExecutionRunner {
+        fail_driver_wait: true,
+        ..FakeExecutionRunner::default()
+    });
+
+    coordinator.drain_ready_queue_for_test().await;
+    for _ in 0..3000 {
+        let execution = f.db.get_execution(&run.id).unwrap();
+        if execution.status == ExecutionStatus::Ready && execution.dispatch_wait_reason.is_some() {
+            assert_eq!(execution.pre_start_failure_count, 0);
+            assert!(execution.dispatch_wait_reason.unwrap().contains("claude"));
+            assert_eq!(item_snapshot(&f.db, &item_id), before);
+            assert!(f.db.list_attention_items(&run.id).unwrap().is_empty());
+            assert_no_cube_call(&cube).await;
+            assert!(coordinator.pre_start_streaks().active_alerts().is_empty());
+            let _ = boss_execution_contracts::progression_scratch::remove_scratch_dir(&run.id);
+            return;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "progression execution {} never returned to ready with a provider wait: {:?}",
+        run.id,
+        f.db.get_execution(&run.id).unwrap()
+    );
+}

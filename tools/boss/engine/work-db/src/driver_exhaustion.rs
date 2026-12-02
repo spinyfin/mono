@@ -1,6 +1,8 @@
-//! Durable provider availability, independent of the operator's traffic split.
+//! Durable provider availability, independent of the configured traffic split.
 use super::*;
 use std::collections::BTreeMap;
+
+use boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_QUOTA;
 
 /// Unknown resets are retried after fifteen minutes, never disabled indefinitely.
 pub const DRIVER_REPROBE_SECS: i64 = 15 * 60;
@@ -65,7 +67,8 @@ pub(crate) fn record_exhaustion(
     let mut entries = load_exhaustion(conn)?;
     let until = signal
         .reset_epoch_s
-        .unwrap_or_else(|| now.saturating_add(DRIVER_REPROBE_SECS));
+        .unwrap_or_else(|| now.saturating_add(DRIVER_REPROBE_SECS))
+        .max(now.saturating_add(DRIVER_PROBE_HOLD_SECS));
     let until = entries.get(driver).map_or(until, |old| old.until_epoch_s.max(until));
     entries.insert(
         driver.to_owned(),
@@ -81,19 +84,79 @@ pub(crate) fn record_exhaustion(
     );
     store(conn, &entries)
 }
+enum ProbeOwnerState {
+    Preparing,
+    Launched,
+    Abandoned,
+}
+
+fn probe_owner_state(conn: &Connection, execution_id: &str) -> Result<ProbeOwnerState> {
+    let Some(execution) = query_execution(conn, execution_id)? else {
+        return Ok(ProbeOwnerState::Abandoned);
+    };
+    if execution.started_at.is_some()
+        || matches!(
+            execution.status,
+            ExecutionStatus::Running | ExecutionStatus::WaitingHuman
+        )
+    {
+        return Ok(ProbeOwnerState::Launched);
+    }
+    Ok(match execution.status {
+        ExecutionStatus::Claimed => ProbeOwnerState::Preparing,
+        _ => ProbeOwnerState::Abandoned,
+    })
+}
+
+fn load_and_reconcile_exhaustion(conn: &Connection) -> Result<BTreeMap<String, DriverExhaustion>> {
+    let mut entries = load_exhaustion(conn)?;
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let mut changed = false;
+    let mut clear = Vec::new();
+    for (driver, entry) in entries.iter_mut() {
+        if entry.until_epoch_s > now {
+            continue;
+        }
+        let Some(probe_id) = entry.probe_execution_id.as_deref() else {
+            continue;
+        };
+        match probe_owner_state(conn, probe_id)? {
+            ProbeOwnerState::Preparing => {
+                entry.until_epoch_s = now.saturating_add(DRIVER_PROBE_HOLD_SECS);
+                changed = true;
+            }
+            ProbeOwnerState::Launched => {
+                clear.push(driver.clone());
+                changed = true;
+            }
+            ProbeOwnerState::Abandoned => {
+                entry.probe_execution_id = None;
+                changed = true;
+            }
+        }
+    }
+    for driver in clear {
+        entries.remove(&driver);
+    }
+    if changed {
+        store(conn, &entries)?;
+    }
+    Ok(entries)
+}
+
 pub(crate) fn available_drivers<'a>(
     conn: &Connection,
     drivers: &[&'a str],
     probe: Option<&str>,
 ) -> Result<Vec<&'a str>> {
-    let entries = load_exhaustion(conn)?;
+    let entries = load_and_reconcile_exhaustion(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let available: Vec<_> = drivers
         .iter()
         .copied()
         .filter(|driver| {
             entries.get(*driver).is_none_or(|entry| {
-                entry.until_epoch_s <= now || probe.is_some_and(|id| entry.probe_execution_id.as_deref() == Some(id))
+                probe.is_some_and(|id| entry.probe_execution_id.as_deref() == Some(id)) || entry.until_epoch_s <= now
             })
         })
         .collect();
@@ -112,20 +175,41 @@ pub(crate) fn available_drivers<'a>(
     Ok(available)
 }
 pub(crate) fn reserve_probe(conn: &Connection, execution_id: &str, driver: &str) -> Result<()> {
-    let mut entries = load_exhaustion(conn)?;
+    let mut entries = load_and_reconcile_exhaustion(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    if let Some(entry) = entries.get_mut(driver)
-        && entry.until_epoch_s <= now
-    {
-        if entry.probe_execution_id.is_some() {
-            // No new quota report during the hold: restore normal traffic.
-            entries.remove(driver);
-        } else {
-            entry.until_epoch_s = now + DRIVER_PROBE_HOLD_SECS;
+    let Some(entry) = entries.get_mut(driver) else {
+        return Ok(());
+    };
+    if entry.until_epoch_s > now {
+        return Ok(());
+    }
+    match entry.probe_execution_id.as_deref() {
+        Some(owner) if owner == execution_id => match probe_owner_state(conn, execution_id)? {
+            ProbeOwnerState::Launched => {
+                entries.remove(driver);
+            }
+            _ => {
+                entry.until_epoch_s = now.saturating_add(DRIVER_PROBE_HOLD_SECS);
+            }
+        },
+        Some(owner) => match probe_owner_state(conn, owner)? {
+            ProbeOwnerState::Preparing => {
+                entry.until_epoch_s = now.saturating_add(DRIVER_PROBE_HOLD_SECS);
+            }
+            ProbeOwnerState::Launched => {
+                entries.remove(driver);
+            }
+            ProbeOwnerState::Abandoned => {
+                entry.until_epoch_s = now.saturating_add(DRIVER_PROBE_HOLD_SECS);
+                entry.probe_execution_id = Some(execution_id.to_owned());
+            }
+        },
+        None => {
+            entry.until_epoch_s = now.saturating_add(DRIVER_PROBE_HOLD_SECS);
             entry.probe_execution_id = Some(execution_id.to_owned());
         }
-        store(conn, &entries)?;
     }
+    store(conn, &entries)?;
     Ok(())
 }
 pub(crate) fn clear_own_probe(conn: &Connection, driver: &str, execution_id: &str) -> Result<()> {
@@ -150,7 +234,7 @@ pub(crate) fn link_provider_resume(
     deadline: i64,
     driver: &str,
 ) -> Result<()> {
-    let label = if source == "driver_quota" {
+    let label = if source == DISPATCH_WAIT_REASON_DRIVER_QUOTA {
         format!("Rerouted after {driver} quota exhaustion")
     } else {
         format!(
@@ -203,8 +287,13 @@ pub(crate) fn link_provider_resume(
 pub(crate) fn park_allocation(conn: &Connection, id: &str, wait: &DriverAllocationWait) -> Result<()> {
     conn.execute(
         "UPDATE work_executions SET status=CASE WHEN status='claimed' THEN 'ready' ELSE status END,
-        dispatch_not_before=?2, dispatch_not_before_source='driver_quota', dispatch_wait_reason=?3 WHERE id=?1",
-        params![id, wait.until_epoch_s.to_string(), wait.to_string()],
+        dispatch_not_before=?2, dispatch_not_before_source=?4, dispatch_wait_reason=?3 WHERE id=?1",
+        params![
+            id,
+            wait.until_epoch_s.to_string(),
+            wait.to_string(),
+            DISPATCH_WAIT_REASON_DRIVER_QUOTA
+        ],
     )?;
     Ok(())
 }
@@ -235,19 +324,37 @@ impl WorkDb {
         }
     }
 
+    /// Record that `driver` is exhausted without creating a successor.
+    pub fn record_driver_exhaustion(
+        &self,
+        driver: &str,
+        execution_id: &str,
+        signal: &boss_engine_driver::ProviderLimitSignal,
+        now: i64,
+    ) -> Result<()> {
+        let conn = self.connect()?;
+        record_exhaustion(&conn, driver, execution_id, signal, now)
+    }
+
     /// A launch-time availability change happened before worker spawn. Keep
     /// the same execution ready and close only its unstarted run.
     pub fn defer_provider_launch(&self, execution_id: &str, wait: &DriverAllocationWait) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut pending = PendingEvents::new();
         tx.execute("UPDATE work_runs SET status='cancelled', finished_at=?2, error_text=?3 WHERE execution_id=?1 AND finished_at IS NULL",
             params![execution_id, now_string(), wait.to_string()])?;
         tx.execute(
-            "UPDATE work_executions SET status='ready', started_at=NULL WHERE id=?1 AND status='running'",
+            "UPDATE work_executions SET status='ready', started_at=NULL,
+             cube_lease_id=NULL, cube_workspace_id=NULL, workspace_path=NULL
+             WHERE id=?1 AND status='running'",
             [execution_id],
         )?;
         park_allocation(&tx, execution_id, wait)?;
-        tx.commit()?;
+        if let Some(execution) = query_execution(&tx, execution_id)? {
+            stage_execution_status_changed(&mut pending, &execution);
+        }
+        commit_and_publish(tx, pending, self.event_bus())?;
         Ok(())
     }
     pub fn park_driver_allocation(&self, execution_id: &str, wait: &DriverAllocationWait) -> Result<()> {

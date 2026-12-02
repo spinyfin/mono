@@ -1,6 +1,8 @@
 use super::driver_exhaustion::*;
 use super::*;
-use crate::test_support::{create_ready_chore_execution, create_test_chore, create_test_product, open_db};
+use crate::test_support::{
+    create_ready_chore_execution, create_test_chore, create_test_chore_manual, create_test_product, open_db,
+};
 use boss_engine_driver::{ProviderLimitKind, ProviderLimitSignal};
 
 fn quota(reset: Option<i64>) -> ProviderLimitSignal {
@@ -97,11 +99,70 @@ fn exhaustion_renormalizes_without_editing_split_and_probes_once() {
     }
     assert_eq!(
         db.claim_execution_for_dispatch(&second.id).unwrap(),
+        DispatchClaimOutcome::Rejected,
+        "an expired hold still belongs to the claimed probe until it launches or is abandoned"
+    );
+    assert_eq!(
+        db.list_driver_exhaustion().unwrap()["agy"]
+            .probe_execution_id
+            .as_deref(),
+        Some(first.id.as_str())
+    );
+    db.connect()
+        .unwrap()
+        .execute("UPDATE work_executions SET status='ready' WHERE id=?1", [&first.id])
+        .unwrap();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE metadata SET value=json_set(value, '$.agy.until_epoch_s', ?1) WHERE key='driver_exhaustion'",
+            [now() - 1],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE work_executions SET dispatch_not_before=?2 WHERE id=?1",
+            params![second.id, now() - 1],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        db.claim_execution_for_dispatch(&second.id).unwrap(),
+        DispatchClaimOutcome::Won,
+        "an abandoned reservation transfers to one replacement probe"
+    );
+    let third_task = create_test_chore(&db, &product.id, "probe three");
+    let third = create_ready_chore_execution(&db, &third_task.id);
+    assert_eq!(
+        db.claim_execution_for_dispatch(&third.id).unwrap(),
+        DispatchClaimOutcome::Rejected
+    );
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status='running', started_at=?2 WHERE id=?1",
+            params![second.id, now_string()],
+        )
+        .unwrap();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE metadata SET value=json_set(value, '$.agy.until_epoch_s', ?1) WHERE key='driver_exhaustion'",
+            [now() - 1],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE work_executions SET dispatch_not_before=?2 WHERE id=?1",
+            params![third.id, now() - 1],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        db.claim_execution_for_dispatch(&third.id).unwrap(),
         DispatchClaimOutcome::Won
     );
     assert!(
         db.list_driver_exhaustion().unwrap().is_empty(),
-        "a successful probe restores unrestricted traffic"
+        "a launched probe restores unrestricted traffic"
     );
     assert_eq!(db.get_metadata("driver_traffic_split").unwrap(), probe_split);
 }
@@ -318,7 +379,10 @@ fn board_launch_preserves_a_new_quota_wait() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(source, "driver_quota");
+    assert_eq!(
+        source,
+        boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_QUOTA
+    );
 }
 
 #[test]
@@ -401,9 +465,250 @@ fn late_quota_report_restores_the_budget_of_an_adopted_resume() {
     assert_eq!(resumed.id, generic.id);
     assert_eq!(resumed.transient_failure_count, 2);
     assert_eq!(resumed.pre_start_failure_count, 1);
-    assert!(resumed.dispatch_not_before.unwrap().parse::<i64>().unwrap() <= now());
+    match resumed.dispatch_not_before.as_deref() {
+        None => {}
+        Some(raw) => assert!(
+            raw.parse::<i64>().unwrap() <= now(),
+            "an adopted quota resume must be claimable immediately when another driver is available"
+        ),
+    }
     assert_eq!(
         db.get_execution(&execution.id).unwrap().last_error.as_deref(),
         Some("429 quota exhausted")
     );
+}
+
+fn review_batch_input(cycle_root_id: &str) -> ReviewBatchCreateInput {
+    ReviewBatchCreateInput::builder()
+        .cycle_root_id(cycle_root_id)
+        .base_sha("base-sha")
+        .classification(
+            boss_protocol::ReviewClassification::builder()
+                .changed_files(vec!["tools/boss/engine/work-db/src/driver_exhaustion.rs".to_owned()])
+                .complexity_flags(vec![])
+                .has_production_code(true)
+                .metadata_missing(vec![])
+                .production_languages(vec![boss_protocol::ReviewLanguageBucket::Rust])
+                .profile(boss_protocol::ReviewProfile::Light)
+                .subsystem_buckets(vec!["tools/boss/engine".to_owned()])
+                .additions(8)
+                .deletions(1)
+                .build(),
+        )
+        .phase(boss_protocol::ReviewBatchPhase::PreMerge)
+        .pr_number(42)
+        .pr_url("https://github.com/example/repo/pull/42")
+        .target_sha("head-sha")
+        .build()
+}
+
+#[test]
+fn past_reset_still_holds_the_driver_for_the_minimum_probe_window() {
+    let (_dir, db) = open_db();
+    let conn = db.connect().unwrap();
+    let observed = now();
+    record_exhaustion(&conn, "agy", "failed", &quota(Some(observed - 60)), observed).unwrap();
+    let until = load_exhaustion(&conn).unwrap()["agy"].until_epoch_s;
+    assert!(
+        until >= observed + DRIVER_PROBE_HOLD_SECS,
+        "a past reset must still exclude the driver for the probe hold; until={until} observed={observed}"
+    );
+}
+
+#[test]
+fn a_codex_batch_member_stays_claimable_when_claude_is_exhausted() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let root = create_test_chore_manual(&db, &product.id, "review quota members");
+    record_exhaustion(
+        &db.connect().unwrap(),
+        "claude",
+        "failed",
+        &quota(Some(now() + 3600)),
+        now(),
+    )
+    .unwrap();
+    let ReviewBatchDispatch::Created { batch, .. } = db
+        .create_pre_merge_review_batch(review_batch_input(&root.id), "https://github.com/example/repo")
+        .unwrap()
+    else {
+        panic!("expected a new review batch");
+    };
+    let members = db.review_batch_members(&batch.id).unwrap();
+    let claude = members
+        .iter()
+        .find(|member| member.requested_driver == "claude")
+        .unwrap();
+    let codex = members
+        .iter()
+        .find(|member| member.requested_driver == "codex")
+        .unwrap();
+    let claude_exec = db.get_execution(claude.execution_id.as_deref().unwrap()).unwrap();
+    let codex_exec = db.get_execution(codex.execution_id.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        db.claim_execution_for_dispatch(&claude_exec.id).unwrap(),
+        DispatchClaimOutcome::Rejected
+    );
+    assert!(claude_exec.dispatch_wait_reason.unwrap().contains("claude"));
+    assert_eq!(
+        db.get_execution_driver_decision(&codex_exec.id)
+            .unwrap()
+            .unwrap()
+            .driver
+            .as_deref(),
+        Some("codex")
+    );
+    assert_eq!(
+        db.claim_execution_for_dispatch(&codex_exec.id).unwrap(),
+        DispatchClaimOutcome::Won
+    );
+}
+
+#[test]
+fn a_codex_batch_member_waits_on_codex_when_codex_is_exhausted() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let root = create_test_chore_manual(&db, &product.id, "codex reviewer wait");
+    let reset = now() + 7200;
+    record_exhaustion(&db.connect().unwrap(), "codex", "failed", &quota(Some(reset)), now()).unwrap();
+    let ReviewBatchDispatch::Created { batch, .. } = db
+        .create_pre_merge_review_batch(review_batch_input(&root.id), "https://github.com/example/repo")
+        .unwrap()
+    else {
+        panic!("expected a new review batch");
+    };
+    let members = db.review_batch_members(&batch.id).unwrap();
+    let claude = members
+        .iter()
+        .find(|member| member.requested_driver == "claude")
+        .unwrap();
+    let codex = members
+        .iter()
+        .find(|member| member.requested_driver == "codex")
+        .unwrap();
+    let claude_exec = db.get_execution(claude.execution_id.as_deref().unwrap()).unwrap();
+    let codex_exec = db.get_execution(codex.execution_id.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        db.claim_execution_for_dispatch(&claude_exec.id).unwrap(),
+        DispatchClaimOutcome::Won
+    );
+    assert_eq!(
+        db.claim_execution_for_dispatch(&codex_exec.id).unwrap(),
+        DispatchClaimOutcome::Rejected
+    );
+    assert!(codex_exec.dispatch_wait_reason.unwrap().contains("codex"));
+    assert_eq!(
+        codex_exec.dispatch_not_before.as_deref(),
+        Some(reset.to_string().as_str())
+    );
+}
+
+#[test]
+fn provider_limit_on_a_batch_member_keeps_role_scoped_recovery() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let root = create_test_chore_manual(&db, &product.id, "batch provider requeue");
+    let ReviewBatchDispatch::Created { batch, .. } = db
+        .create_pre_merge_review_batch(review_batch_input(&root.id), "https://github.com/example/repo")
+        .unwrap()
+    else {
+        panic!("expected a new review batch");
+    };
+    let member = db
+        .review_batch_members(&batch.id)
+        .unwrap()
+        .into_iter()
+        .find(|member| member.requested_driver == "codex")
+        .unwrap();
+    let execution_id = member.execution_id.clone().unwrap();
+    let ready_before = db
+        .list_executions(Some(&root.id))
+        .unwrap()
+        .into_iter()
+        .filter(|execution| execution.kind == ExecutionKind::PrReview && execution.status == ExecutionStatus::Ready)
+        .count();
+    assert!(
+        db.requeue_provider_limit(&execution_id, "codex", &quota(None), now(), "codex quota")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        db.get_execution(&execution_id).unwrap().status,
+        ExecutionStatus::Orphaned
+    );
+    let rebound = db.review_batch_member_for_execution(&execution_id).unwrap().unwrap();
+    assert_eq!(rebound.id, member.id);
+    let ready_after = db
+        .list_executions(Some(&root.id))
+        .unwrap()
+        .into_iter()
+        .filter(|execution| execution.kind == ExecutionKind::PrReview && execution.status == ExecutionStatus::Ready)
+        .count();
+    assert_eq!(ready_after, ready_before - 1);
+    assert!(db.list_driver_exhaustion().unwrap().contains_key("codex"));
+    let RetryDeadReviewBatchMember::Retried(retry) = db.retry_dead_review_batch_member(&execution_id).unwrap() else {
+        panic!("expected a role-scoped retry");
+    };
+    let retry_member = db.review_batch_member_for_execution(&retry.id).unwrap().unwrap();
+    assert_eq!(retry_member.requested_driver, "codex");
+    assert_eq!(
+        db.get_execution_driver_decision(&retry.id)
+            .unwrap()
+            .unwrap()
+            .driver
+            .as_deref(),
+        None
+    );
+    assert!(
+        db.get_execution(&retry.id)
+            .unwrap()
+            .dispatch_wait_reason
+            .unwrap()
+            .contains("codex")
+    );
+}
+
+#[tokio::test]
+async fn launch_deferral_clears_workspace_bindings_and_publishes_ready() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let task = create_test_chore(&db, &product.id, "launch quota race bindings");
+    let execution = create_ready_chore_execution(&db, &task.id);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status='running', cube_lease_id='lease-1',
+             cube_workspace_id='ws-1', workspace_path='/tmp/ws-1' WHERE id=?1",
+            [&execution.id],
+        )
+        .unwrap();
+    record_exhaustion(
+        &db.connect().unwrap(),
+        "claude",
+        "other run",
+        &quota(Some(now() + 3600)),
+        now(),
+    )
+    .unwrap();
+    let mut sub = db.event_bus().subscribe(boss_event_bus::TopicFilter::kind(
+        boss_event_bus::EventKind::ExecutionStatusChanged,
+    ));
+    let err = db.check_provider_before_launch(&execution.id, "claude").unwrap_err();
+    let wait = err.downcast_ref::<DriverAllocationWait>().unwrap();
+    db.defer_provider_launch(&execution.id, wait).unwrap();
+    let execution = db.get_execution(&execution.id).unwrap();
+    assert_eq!(execution.status, ExecutionStatus::Ready);
+    assert_eq!(execution.cube_lease_id, None);
+    assert_eq!(execution.cube_workspace_id, None);
+    assert_eq!(execution.workspace_path, None);
+    let event = sub.recv().await.expect("running to ready is published");
+    match event {
+        boss_event_bus::Event::ExecutionStatusChanged {
+            execution_id, status, ..
+        } => {
+            assert_eq!(execution_id, execution.id);
+            assert_eq!(status, "ready");
+        }
+        other => panic!("expected ExecutionStatusChanged, got {other:?}"),
+    }
 }

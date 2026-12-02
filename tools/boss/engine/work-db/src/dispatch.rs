@@ -230,8 +230,11 @@ impl WorkDb {
                 && allocation_refusal.is_none()
                 && !tx
                     .query_row(
-                        "SELECT dispatch_not_before_source='driver_quota' FROM work_executions WHERE id=?1",
-                        [&execution.id],
+                        "SELECT dispatch_not_before_source=?2 FROM work_executions WHERE id=?1",
+                        params![
+                            execution.id,
+                            boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_QUOTA
+                        ],
                         |row| row.get::<_, Option<bool>>(0),
                     )?
                     .unwrap_or(false)
@@ -1593,7 +1596,7 @@ impl WorkDb {
                    AND kind <> 'progression'
                    AND id NOT IN (SELECT execution_id FROM pr_review_batch_members WHERE execution_id IS NOT NULL)
                    AND terminal_cause IS NULL
-                AND status IN ('orphaned', 'abandoned', 'failed', 'cancelled')
+                   AND status IN ('orphaned', 'abandoned', 'failed', 'cancelled')
                    AND CAST(created_at AS INTEGER) >= ?2)"
             ),
             params![work_item_id, since_epoch_secs],

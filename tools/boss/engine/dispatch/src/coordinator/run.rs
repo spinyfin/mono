@@ -527,6 +527,12 @@ impl ExecutionCoordinator {
                 // Allocation was rechecked before any worker was spawned. Close
                 // this run and release its lease, preserving both retry budgets.
                 let wait = err.downcast_ref::<boss_work_db::DriverAllocationWait>().unwrap();
+                tracing::info!(
+                    execution_id = %execution.id,
+                    work_item_id = %execution.work_item_id,
+                    wait = %wait,
+                    "launch-time provider wait; returning execution to ready"
+                );
                 self.lifecycle
                     .teardown_driver_workspace(&execution.id, Some(&lease.workspace_path), TeardownReason::SpawnFailed)
                     .await;
