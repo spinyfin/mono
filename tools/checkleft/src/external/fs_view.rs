@@ -2,20 +2,15 @@
 //! checks.
 //!
 //! A component check reads files through plain `std::fs`, and the host decides
-//! which files exist for it. The host used to answer that by building a private
-//! directory per check invocation: every allowlisted file was hardlinked (or
-//! copied) into a fresh `clsandbox-*` directory, the directory was preopened as
-//! the guest's `/`, and the whole population was deleted again a few
-//! milliseconds later. For a `whole-repo` check that is one link, one unlink
-//! and one filesystem event per repository file, per run, per concurrently
-//! running checkleft — thousands of inode operations wrapped around a check
-//! that executes in single-digit milliseconds.
+//! which files exist for it. Materialising a per-invocation sandbox directory
+//! would cost one link, one unlink and one filesystem event per allowlisted
+//! file on every run; this module serves the same allowlist without creating
+//! anything on disk.
 //!
-//! This module answers the same question without creating anything on disk.
 //! [`RepoView`] is an in-memory index of exactly the files the allowlist grants,
 //! and the WASI filesystem host in [`host`] resolves every guest path against
-//! that index before the real checkout is touched. The guarantees the
-//! materialised sandbox gave are kept, by different means:
+//! that index before the real checkout is touched. The guarantees a
+//! materialised sandbox gives are kept, by different means:
 //!
 //! - **Same file set.** The allowlist comes from the same
 //!   [`resolve_allowlist`] the sandbox uses (gitignore-honouring glob, `.jj` and
@@ -26,15 +21,16 @@
 //!   refused before it reaches the host filesystem, and the checkout is
 //!   additionally preopened with read-only permissions, so the denial does not
 //!   depend on either layer alone.
-//! - **No escape.** Guest paths are resolved lexically against the index and
-//!   only ever reach the host as symlink-free, root-relative paths opened
-//!   beneath a capability handle on the checkout root.
+//! - **No escape.** Guest paths are resolved lexically against the index. The
+//!   host then walks the stored root-relative path one component at a time
+//!   without following symlinks, from a capability handle on the checkout root
+//!   the guest never holds. A directory replaced by a symlink after the index
+//!   is built is refused rather than traversed.
 //!
 //! A view can only describe files that exist under the checkout root. A
 //! [`SourceTree`] that serves content from somewhere else (an in-memory or
-//! VCS-backed tree) is detected while the index is built and takes the
-//! materialised sandbox instead, exactly as before; see
-//! [`prepare_check_filesystem`].
+//! VCS-backed tree) is detected while the index is built and gets a
+//! materialised sandbox; see [`prepare_check_filesystem`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -126,8 +122,9 @@ pub(super) enum ViewBuild {
 ///
 /// The index is a tree keyed by guest-visible path. Each node records the path
 /// the real object has under the checkout root with every symlink already
-/// resolved, so serving a guest request never follows a link on the guest's
-/// behalf.
+/// resolved. Serving a guest request walks that stored path one component at a
+/// time without following links, so a later swap of an ancestor for a symlink
+/// cannot change which file is read.
 pub(super) struct RepoView {
     /// Canonical checkout root; the only directory the WASI host preopens.
     root: PathBuf,
@@ -225,9 +222,9 @@ impl RepoView {
 
         let dirs = resolve_dirs(&root, &guest_paths);
 
-        // One lstat per file, independent of every other file, so the pass is
-        // parallel like sandbox population was. Once a single path proves the
-        // tree is not disk-backed the rest of the pass is moot.
+        // One lstat per file, independent of every other file, so the pass runs
+        // in parallel. Once a single path proves the tree is not disk-backed
+        // the rest of the pass is moot.
         let not_on_disk = AtomicBool::new(false);
         let states: Vec<Result<FileState>> = allowlist
             .par_iter()

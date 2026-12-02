@@ -721,6 +721,44 @@ fn symlinks_leaving_the_checkout_are_never_served() {
     );
 }
 
+/// After the index is built, replacing an indexed ancestor with an in-tree
+/// symlink to an excluded directory must not let open, stat or metadata-hash
+/// reach the excluded file. The materialised sandbox froze the link population
+/// before execution; the checkout view has to refuse the follow instead.
+#[cfg(unix)]
+#[test]
+fn a_symlink_swapped_in_for_an_indexed_directory_is_not_followed() {
+    use std::os::unix::fs::symlink;
+
+    let (dir, tree) = checkout();
+    write(dir.path(), "ignored/lib.rs", "must stay hidden: ignored/lib.rs\n");
+    let view = view_for(&dir, &tree, &["src/lib.rs"], AccessScope::ModifiedOnly);
+
+    fs::rename(dir.path().join("src"), dir.path().join("src-real")).expect("move src aside");
+    symlink("ignored", dir.path().join("src")).expect("src -> ignored");
+
+    let mut guest = Guest::over(view);
+    let root = guest.root();
+
+    if let Ok(bytes) = guest.read("src/lib.rs") {
+        panic!(
+            "open/read followed the swapped-in symlink and returned {} bytes",
+            bytes.len()
+        );
+    }
+    assert!(
+        guest.stat_type(&root, "src/lib.rs").is_err(),
+        "stat must not follow the swapped-in symlink"
+    );
+    let (dir_fd, path) = (guest.root(), "src/lib.rs".to_owned());
+    let hash = guest.call(|fs| wasi_fs::HostDescriptor::metadata_hash_at(fs, dir_fd, PathFlags::empty(), path));
+    assert!(hash.is_err(), "metadata-hash must not follow the swapped-in symlink");
+    assert_eq!(
+        fs::read(dir.path().join("ignored/lib.rs")).expect("excluded file still on disk"),
+        b"must stay hidden: ignored/lib.rs\n"
+    );
+}
+
 // --- Paths that cannot be exposed ---
 
 #[test]

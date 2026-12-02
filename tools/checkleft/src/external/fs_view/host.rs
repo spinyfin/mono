@@ -8,9 +8,10 @@
 //! - With a [`RepoView`] attached, every call is answered from the view's index.
 //!   Guest descriptors are mapped to index nodes, guest paths are resolved
 //!   against the index, and only then is wasmtime's host asked to act — always
-//!   relative to a root descriptor the guest never holds, always with a
-//!   symlink-free path, never following links. Calls that would modify anything
-//!   are refused outright.
+//!   relative to a root descriptor the guest never holds. Each stored path is
+//!   walked one component at a time with no symlink following, so a directory
+//!   swapped for a link after indexing cannot be used to reach a file outside
+//!   the allowlist. Calls that would modify anything are refused outright.
 //! - With no view attached (no preopens at all, or a materialised sandbox
 //!   directory), calls pass straight through to wasmtime's host.
 //!
@@ -217,8 +218,8 @@ pub(in crate::external) fn shadow_wasi_filesystem<T: Send + 'static>(
 
 impl FilteredFsView<'_> {
     /// Refuse a call that would modify the filesystem when it targets the
-    /// checkout. A materialised sandbox is left to wasmtime's own read-only
-    /// preopen, as before.
+    /// checkout. A materialised sandbox relies on wasmtime's own read-only
+    /// preopen.
     fn deny_mutation(&self) -> FsResult<()> {
         if self.session.is_some() {
             return Err(ErrorCode::NotPermitted.into());
@@ -232,6 +233,52 @@ impl FilteredFsView<'_> {
             session.node(fd)?;
         }
         Ok(())
+    }
+}
+
+/// Walk `host_path` from `root` one component at a time, never following a
+/// symlink. `last` receives the parent directory and the final component, or
+/// `root` and the whole path when there is only one component.
+fn with_unfollowed_host_path<T>(
+    host: &mut WasiFilesystemCtxView<'_>,
+    root: Resource<Descriptor>,
+    host_path: &str,
+    last: impl FnOnce(&mut WasiFilesystemCtxView<'_>, Resource<Descriptor>, String) -> FsResult<T>,
+) -> FsResult<T> {
+    let Some((parent_path, name)) = host_path.rsplit_once('/') else {
+        return last(host, root, host_path.to_owned());
+    };
+
+    let mut intermediates = Vec::new();
+    let mut dir = root;
+    for component in parent_path.split('/') {
+        match wasi_fs::HostDescriptor::open_at(
+            host,
+            dir,
+            wasi_fs::PathFlags::empty(),
+            component.to_owned(),
+            wasi_fs::OpenFlags::DIRECTORY,
+            wasi_fs::DescriptorFlags::READ,
+        ) {
+            Ok(opened) => {
+                dir = Resource::new_borrow(opened.rep());
+                intermediates.push(opened);
+            }
+            Err(err) => {
+                close_descriptors(host, intermediates);
+                return Err(err);
+            }
+        }
+    }
+
+    let result = last(host, dir, name.to_owned());
+    close_descriptors(host, intermediates);
+    result
+}
+
+fn close_descriptors(host: &mut WasiFilesystemCtxView<'_>, fds: Vec<Resource<Descriptor>>) {
+    for fd in fds {
+        let _ = wasi_fs::HostDescriptor::drop(host, fd);
     }
 }
 
@@ -260,7 +307,8 @@ impl wasi_fs::Host for FilteredFsView<'_> {
 
 impl wasi_fs::HostDescriptor for FilteredFsView<'_> {
     // --- Path-based reads: resolved against the view, then served by the host
-    // --- relative to the private root, with links never followed.
+    // --- relative to the private root, walking each stored path without
+    // --- following a symlink in any component.
 
     fn open_at(
         &mut self,
@@ -280,14 +328,11 @@ impl wasi_fs::HostDescriptor for FilteredFsView<'_> {
             return Err(ErrorCode::NotPermitted.into());
         }
         let node = session.resolve(&fd, &path)?;
-        let opened = wasi_fs::HostDescriptor::open_at(
-            &mut self.host,
-            session.host_root(),
-            wasi_fs::PathFlags::empty(),
-            session.host_path(node),
-            open_flags,
-            flags,
-        )?;
+        let host_path = session.host_path(node);
+        let root = session.host_root();
+        let opened = with_unfollowed_host_path(&mut self.host, root, &host_path, |host, dir, name| {
+            wasi_fs::HostDescriptor::open_at(host, dir, wasi_fs::PathFlags::empty(), name, open_flags, flags)
+        })?;
         session.descriptors.insert(opened.rep(), node);
         Ok(opened)
     }
@@ -302,12 +347,11 @@ impl wasi_fs::HostDescriptor for FilteredFsView<'_> {
             return wasi_fs::HostDescriptor::stat_at(&mut self.host, fd, path_flags, path);
         };
         let node = session.resolve(&fd, &path)?;
-        wasi_fs::HostDescriptor::stat_at(
-            &mut self.host,
-            session.host_root(),
-            wasi_fs::PathFlags::empty(),
-            session.host_path(node),
-        )
+        let host_path = session.host_path(node);
+        let root = session.host_root();
+        with_unfollowed_host_path(&mut self.host, root, &host_path, |host, dir, name| {
+            wasi_fs::HostDescriptor::stat_at(host, dir, wasi_fs::PathFlags::empty(), name)
+        })
     }
 
     fn metadata_hash_at(
@@ -320,12 +364,11 @@ impl wasi_fs::HostDescriptor for FilteredFsView<'_> {
             return wasi_fs::HostDescriptor::metadata_hash_at(&mut self.host, fd, path_flags, path);
         };
         let node = session.resolve(&fd, &path)?;
-        wasi_fs::HostDescriptor::metadata_hash_at(
-            &mut self.host,
-            session.host_root(),
-            wasi_fs::PathFlags::empty(),
-            session.host_path(node),
-        )
+        let host_path = session.host_path(node);
+        let root = session.host_root();
+        with_unfollowed_host_path(&mut self.host, root, &host_path, |host, dir, name| {
+            wasi_fs::HostDescriptor::metadata_hash_at(host, dir, wasi_fs::PathFlags::empty(), name)
+        })
     }
 
     fn readlink_at(&mut self, fd: Resource<Descriptor>, path: String) -> FsResult<String> {
