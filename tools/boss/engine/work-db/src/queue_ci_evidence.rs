@@ -319,7 +319,19 @@ pub struct QueueCiAuditInput {
     pub delivered: bool,
 }
 
+/// The queue-side CI attempt whose evidence gate governs `execution_id`'s
+/// declaration, or `None` when the gate does not apply to that execution.
+///
+/// The gate demands rebased build evidence, which only a run holding a
+/// checkout can produce. A `progression` run holds none (it is a scratch-dir
+/// diagnostician that acts through `propose` verbs), so it is outside the gate
+/// even though it is bound to the same work item as the CI-fix revision: every
+/// `done` outcome would otherwise be refused and the run could never record a
+/// disposition. Code-pushing runs (implementation, revision, CI-fix) stay gated.
 pub(crate) fn attempt_for_execution(conn: &Connection, execution_id: &str) -> Result<Option<CiRemediation>> {
+    if query_execution(conn, execution_id)?.is_some_and(|execution| !execution.kind.holds_cube_lease()) {
+        return Ok(None);
+    }
     // Include terminal attempts: calling mark-failed first must not remove the
     // declaration gate. Legacy remediation executions bind through worker_id.
     let id: Option<String> = conn

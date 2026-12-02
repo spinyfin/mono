@@ -22,6 +22,9 @@ mod finished_revisions;
 #[path = "progression_answer_action_tests.rs"]
 mod answer_actions;
 
+#[path = "progression_queue_ci_gate_tests.rs"]
+mod queue_ci_gate;
+
 struct Fx {
     db: WorkDb,
     product: String,
