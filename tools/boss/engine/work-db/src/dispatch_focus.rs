@@ -384,6 +384,20 @@ impl WorkDb {
         record_explicit_launch_on(&conn, work_item_id)
     }
 
+    /// Whether the owner explicitly launched `work_item_id` (a manual review
+    /// start, a forced work start, ...). A missing item reads as not launched.
+    pub fn is_explicitly_launched(&self, work_item_id: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        Ok(conn
+            .query_row(
+                "SELECT explicitly_launched FROM tasks WHERE id = ?1",
+                [work_item_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
     /// Persist the focus set. An inactive (empty) set is stored as such
     /// rather than deleted, so a clear is a durable write like any other.
     pub fn save_dispatch_focus(&self, focus: &DispatchFocus) -> Result<()> {

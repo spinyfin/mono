@@ -141,6 +141,16 @@ async fn legacy_pass(
     severity: &str,
     category: &str,
 ) -> (StopOutcome, Vec<(String, String)>) {
+    legacy_pass_with_launch(running, treated, severity, category, false).await
+}
+
+async fn legacy_pass_with_launch(
+    running: bool,
+    treated: bool,
+    severity: &str,
+    category: &str,
+    explicit: bool,
+) -> (StopOutcome, Vec<(String, String)>) {
     for _ in 0..200 {
         let workspace = tempdir().unwrap();
         let pr_url = "https://github.com/spinyfin/mono/pull/88";
@@ -154,6 +164,9 @@ async fn legacy_pass(
         } else {
             flags_in(dir.path(), None)
         };
+        if explicit {
+            db.record_explicit_launch(&chore_id).unwrap();
+        }
         let verifier = StubBranchVerifier::ok("unused");
         let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
             .handler
@@ -186,6 +199,16 @@ async fn legacy_pass_for_a_treated_family_still_mints_a_revision_at_medium_sever
     assert!(
         matches!(outcome, StopOutcome::ReviewPassRevisionCreated { .. }),
         "got {outcome:?}"
+    );
+    assert!(comments.is_empty());
+}
+
+#[tokio::test]
+async fn legacy_pass_for_an_explicitly_launched_treated_family_keeps_todays_gate() {
+    let (outcome, comments) = legacy_pass_with_launch(true, true, "low", "regression", true).await;
+    assert!(
+        matches!(outcome, StopOutcome::ReviewPassRevisionCreated { .. }),
+        "a manual review is exempt from the raised bar; got {outcome:?}"
     );
     assert!(comments.is_empty());
 }
