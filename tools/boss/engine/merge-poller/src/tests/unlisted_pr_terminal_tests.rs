@@ -21,14 +21,14 @@ impl ReviewBatchEnqueuer for RefusingEnqueuer {
     }
 }
 
-/// Completion requests with review-batch fan-out on, so the pass runs the
-/// deferred-admission subphase, recording which executions it released.
-struct FanoutHandler {
+/// A completion handler, so the pass runs the deferred-admission subphase,
+/// recording which executions it released.
+struct AdmissionHandler {
     released: std::sync::Mutex<Vec<String>>,
     enqueuer: RefusingEnqueuer,
 }
 
-impl FanoutHandler {
+impl AdmissionHandler {
     fn new() -> Self {
         Self {
             released: std::sync::Mutex::new(Vec::new()),
@@ -38,7 +38,7 @@ impl FanoutHandler {
 }
 
 #[async_trait]
-impl CompletionRequests for FanoutHandler {
+impl CompletionRequests for AdmissionHandler {
     fn pending_background_nudge_execution_ids(&self) -> Vec<String> {
         Vec::new()
     }
@@ -188,7 +188,7 @@ fn open_deferred_markers(db: &WorkDb) -> usize {
         .len()
 }
 
-async fn pass(db: &WorkDb, probe: &dyn MergeProbe, handler: &FanoutHandler) -> SweepOutcome {
+async fn pass(db: &WorkDb, probe: &dyn MergeProbe, handler: &AdmissionHandler) -> SweepOutcome {
     run_one_pass(db, probe, &RecordingPublisher::default(), None, Some(handler), None).await
 }
 
@@ -213,7 +213,7 @@ async fn merged_pr_finalizes_a_chore_held_for_a_review_that_focus_deferred() {
     })
     .unwrap();
     assert_eq!(open_followups(&db, &product_id, &chore_id), 1);
-    let handler = FanoutHandler::new();
+    let handler = AdmissionHandler::new();
     let probe = CountingProbe::new();
 
     // While the PR is open the hold stands, and the row is watched.
@@ -357,7 +357,7 @@ async fn closed_pr_retires_a_chore_held_for_review() {
     let (_dir, db) = open_db();
     let (_product_id, chore_id, _) = chore_held_for_review(&db, "held-closed", PR);
     focus_on_another_project(&db);
-    let handler = FanoutHandler::new();
+    let handler = AdmissionHandler::new();
     let probe = CountingProbe::new();
     probe.inner.set(PR, PrLifecycleState::ClosedUnmerged);
 
@@ -747,7 +747,7 @@ async fn merged_pr_settles_in_review_revisions_whose_root_is_gone() {
     );
 }
 
-/// The legacy single-reviewer pipeline (fan-out off): a held row whose
+/// A pass with no completion handler (so no batch admission): a held row whose
 /// `pr_review` is still queued, because focus is on another project, goes to
 /// `done` when the PR ends. The queued review is cancelled with the reason
 /// rather than left to spawn against a PR that is gone.

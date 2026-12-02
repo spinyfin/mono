@@ -1104,7 +1104,6 @@ pub async fn run_one_pass_tracked(
                         UpkeepPhase::ReviewAdmission => {
                             trace.enter(PassPhase::ReviewAdmission, 0);
                             if !clock.should_yield(false)
-                                && skip_unbatched_review_holds
                                 && let Some(handler) = completion_handler
                             {
                                 let pool_size = handler.review_pool_size();

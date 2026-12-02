@@ -331,7 +331,7 @@ async fn the_sequence_is_idempotent() {
 
     assert_eq!(first.get(Step::AiReview).unwrap().code, "scheduled");
     assert_eq!(second.get(Step::AiReview).unwrap().code, "in_flight");
-    assert!(!after_first.is_empty(), "the first run queued the batch's reviewers");
+    assert_eq!(after_first.len(), 2, "the first run queued the batch's reviewers");
     assert_eq!(
         reviews(&f),
         after_first,

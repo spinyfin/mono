@@ -310,7 +310,7 @@ pub async fn reconcile_batch(
         }
         Err(err) => tracing::warn!(?err, "merge poller: failed to list stalled reviewer tasks"),
     }
-    if skip_unbatched_review_holds && let Some(handler) = completion_handler {
+    if let Some(handler) = completion_handler {
         let pool_size = handler.review_pool_size();
         sweep_deferred_review_admission_with(
             work_db,
@@ -2608,13 +2608,13 @@ pub use crate::work::stored_pr_number;
 /// Argument bundle for [`sweep_stalled_reviewer`]; `review_result_written`
 /// says the latest review execution recorded an informative `ReviewResult`.
 /// A live pre-merge batch retains the hold even when this is true, regardless
-/// of the fan-out flag; its consolidated verdict owns advancement.
+/// of any other setting; its consolidated verdict owns advancement.
 pub struct StalledReview<'a> {
     pub task_id: &'a str,
     pub product_id: &'a str,
     pub pr_url: &'a str,
     pub review_result_written: bool,
-    /// When true (review-batch fan-out), a hold with no live pre-merge batch
+    /// True when a completion handler is present: a hold with no live pre-merge batch
     /// and no non-terminal `pr_review` is owned by
     /// [`sweep_deferred_review_admission`] so a previous cycle's verdict
     /// cannot skip review of a new head.
