@@ -771,43 +771,101 @@ bazel_bin="$(command -v bazel || command -v bazelisk || true)"
 quiet_flags=(--color=no --curses=no --noshow_progress --ui_event_filters=-info)
 repobin_target='//tools/repobin:repobin'
 
-# Single-flight the bootstrap Bazel build per shim content key so concurrent
-# workspaces with identical //tools/repobin:repobin inputs share one build,
-# without serialising unrelated tool builds on the same host.
-lock_held=0
-lock_path=""
-if [[ -n "$cache_root" && "$cache_eligible" -eq 1 && -n "$shim_key" ]] && command -v perl >/dev/null 2>&1; then
-  mkdir -p "$cache_root/locks"
-  lock_path="$cache_root/locks/build-shim-$shim_key.lock"
-  exec 9>>"$lock_path"
-  if perl -MFcntl=:flock -e '
-      my ($target, $path) = @ARGV;
-      open(my $fh, "<&=", 9) or exit 1;
+# Take an exclusive flock on an already-opened fd, announcing contention.
+# $1 = fd, $2 = lock path, $3 = label.
+flock_fd() {
+  perl -MFcntl=:flock -e '
+      my ($fd, $label, $path) = @ARGV;
+      open(my $fh, "<&=", $fd) or exit 1;
       if (!flock($fh, LOCK_EX | LOCK_NB)) {
-        print STDERR "repobin-shim: waiting for build lock ($target) at $path\n";
+        print STDERR "repobin-shim: waiting for build lock ($label) at $path\n";
         flock($fh, LOCK_EX) or exit 1;
       }
-    ' "$repobin_target" "$lock_path"; then
-    lock_held=1
-  fi
-fi
+    ' "$1" "$3" "$2"
+}
 
+# fd 9: per-key build single-flight. fd 8: shared Bazel output base.
+lock_held=0
+ob_lock_held=0
 release_lock() {
   if [[ "$lock_held" -eq 1 ]]; then
     exec 9>&- || true
     lock_held=0
   fi
+  if [[ "$ob_lock_held" -eq 1 ]]; then
+    exec 8>&- || true
+    ob_lock_held=0
+  fi
 }
 
-# Recompute the key *after* acquiring the single-flight lock (inputs may have
-# changed while waiting) and re-check the cache in case a sibling workspace
-# just finished building //tools/repobin:repobin.
+# (Re)take the fd-9 lock for `build-shim-<name>.lock`, dropping any previous one.
+take_key_lock() {
+  if [[ "$lock_held" -eq 1 ]]; then
+    exec 9>&- || true
+    lock_held=0
+  fi
+  mkdir -p "$cache_root/locks"
+  local path="$cache_root/locks/build-shim-$1.lock"
+  exec 9>>"$path"
+  if flock_fd 9 "$path" "$repobin_target"; then
+    lock_held=1
+  fi
+}
+
+# Single-flight the bootstrap Bazel build per shim content key so concurrent
+# workspaces with identical //tools/repobin:repobin inputs share one build,
+# without serialising unrelated tool builds on the same host. When no content
+# key exists (cache ineligible) fall back to one coarse lock rather than
+# building unlocked. The key is recomputed after the lock is acquired because
+# inputs may have changed while waiting; if it moved, release and lock the new
+# key so the held lock always guards the key we build under.
 shim_key_pre=""
 cached_repobin=""
-if [[ "$cache_eligible" -eq 1 ]]; then
+if [[ -n "$cache_root" ]] && command -v perl >/dev/null 2>&1; then
+  lock_key="$shim_key"
+  attempts=0
+  while :; do
+    take_key_lock "${lock_key:-ineligible}"
+    [[ "$cache_eligible" -eq 1 ]] || break
+    shim_key_pre="$(compute_shim_key)"
+    [[ "$shim_key_pre" == "$lock_key" ]] && break
+    if [[ "$attempts" -ge 4 ]]; then
+      # Inputs keep moving: build, but never publish under an unlocked key.
+      shim_key_pre=""
+      break
+    fi
+    attempts=$((attempts + 1))
+    lock_key="$shim_key_pre"
+  done
+elif [[ "$cache_eligible" -eq 1 ]]; then
   shim_key_pre="$(compute_shim_key)"
+fi
+
+# Re-check the cache in case a sibling workspace just finished building
+# //tools/repobin:repobin.
+if [[ -n "$shim_key_pre" ]]; then
   cached_repobin="$cache_root/shim-repobin/$shim_key_pre/repobin"
   if [[ -x "$cached_repobin" ]]; then
+    touch_shim_last_used "$(dirname -- "$cached_repobin")"
+    release_lock
+    emit_provenance_and_exec "$cached_repobin" "$cached_repobin" "$@"
+  fi
+fi
+
+# A dedicated output base is shared by every checkout of this repo (and by
+# repobin's own tool builds), and its bazel-out tree is overwritten by whichever
+# checkout built last. Hold an output-base lock across build + cquery + copy so
+# no sibling can swap the binary out from under us. The file name matches the
+# one repobin derives (sha256 of the output base path).
+if [[ -n "$dedicated_output_base" && -n "$cache_root" && ${#hash_cmd[@]} -gt 0 ]] && command -v perl >/dev/null 2>&1; then
+  ob_hash="$(printf '%s' "$dedicated_output_base" | "${hash_cmd[@]}" | awk '{ print $1 }')"
+  mkdir -p "$cache_root/locks"
+  ob_lock_path="$cache_root/locks/output-base-$ob_hash.lock"
+  exec 8>>"$ob_lock_path"
+  if flock_fd 8 "$ob_lock_path" "shared Bazel output base"; then
+    ob_lock_held=1
+  fi
+  if [[ -n "$cached_repobin" && -x "$cached_repobin" ]]; then
     touch_shim_last_used "$(dirname -- "$cached_repobin")"
     release_lock
     emit_provenance_and_exec "$cached_repobin" "$cached_repobin" "$@"
@@ -821,14 +879,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Close fd 9 (`9>&-`) on every bazel invocation so a daemonized Bazel server
+# Close fds 9 and 8 (`9>&- 8>&-`) on every bazel invocation so a daemonized Bazel server
 # never inherits the flock descriptor and holds build.lock after the shim exits.
 if ! (
   cd -- "$root" &&
     "$bazel_bin" ${effective_startup_flags[@]+"${effective_startup_flags[@]}"} build \
       "${quiet_flags[@]}" --show_result=0 \
       ${extra_isolated_build_flags[@]+"${extra_isolated_build_flags[@]}"} \
-      ${build_flags[@]+"${build_flags[@]}"} -- "$repobin_target" 9>&-
+      ${build_flags[@]+"${build_flags[@]}"} -- "$repobin_target" 9>&- 8>&-
 ) >"$log" 2>&1; then
   cat "$log" >&2
   die "bazel build $repobin_target failed in $root (bazel output above)" \
@@ -844,7 +902,7 @@ exe_rel="$(
         "${quiet_flags[@]}" \
         ${extra_isolated_build_flags[@]+"${extra_isolated_build_flags[@]}"} \
         ${build_flags[@]+"${build_flags[@]}"} \
-        --output=files -- "$repobin_target" 9>&-
+        --output=files -- "$repobin_target" 9>&- 8>&-
   ) 2>>"$log" | grep -m1 '^bazel-out/' || true
 )"
 [[ -n "$exe_rel" ]] || {
@@ -858,7 +916,7 @@ if [[ -n "$dedicated_output_base" ]]; then
     repobin="$dedicated_output_base/execroot/_main/$exe_rel"
   else
     output_path="$(
-      (cd -- "$root" && "$bazel_bin" ${effective_startup_flags[@]+"${effective_startup_flags[@]}"} info output_path 9>&-) 2>>"$log" || true
+      (cd -- "$root" && "$bazel_bin" ${effective_startup_flags[@]+"${effective_startup_flags[@]}"} info output_path 9>&- 8>&-) 2>>"$log" || true
     )"
     if [[ -n "$output_path" && -x "${output_path}/${exe_rel#bazel-out/}" ]]; then
       repobin="${output_path}/${exe_rel#bazel-out/}"
@@ -869,7 +927,7 @@ if [[ -z "$repobin" ]]; then
   repobin="$root/$exe_rel"
   if [[ ! -x "$repobin" ]]; then
     output_path="$(
-      (cd -- "$root" && "$bazel_bin" ${effective_startup_flags[@]+"${effective_startup_flags[@]}"} info output_path 9>&-) 2>>"$log" || true
+      (cd -- "$root" && "$bazel_bin" ${effective_startup_flags[@]+"${effective_startup_flags[@]}"} info output_path 9>&- 8>&-) 2>>"$log" || true
     )"
     repobin="${output_path}/${exe_rel#bazel-out/}"
   fi

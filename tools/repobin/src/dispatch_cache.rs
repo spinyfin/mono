@@ -54,18 +54,58 @@ pub struct BuildLock {
     _file: File,
 }
 
-/// Acquire an exclusive cross-process lock for one dispatch-cache env_key.
+/// Identity of one build single-flight: the workspace-level `env_key` plus the
+/// checkout it is built from.
 ///
-/// Concurrent cold misses with the same env_key (same target and workspace-level
-/// inputs) share a single Bazel build. Misses for a different env_key do not
-/// wait: Bazel already serialises commands against a shared output base, and CI
-/// agents each run their own daemon, so a host-wide per-repo lock would only
-/// queue unrelated tool builds.
-pub fn acquire_build_lock(cache_root: &Path, env_key: &str, target: &str) -> Result<BuildLock, RepobinError> {
+/// `env_key` deliberately excludes the tool's own sources (those are folded into
+/// the content key only after a Bazel source query), so keying the lock on it
+/// alone would serialise two checkouts of the same target that cannot share a
+/// build anyway. Adding the checkout path keeps different checkouts parallel;
+/// concurrent misses from the *same* checkout still share one build.
+pub fn build_lock_id(env_key: &str, repo_root: &Path) -> String {
+    let mut hasher = Sha256::new();
+    update_framed(&mut hasher, "env_key", env_key.as_bytes());
+    update_framed(&mut hasher, "repo_root", repo_root.as_os_str().as_encoded_bytes());
+    hex_digest(hasher)
+}
+
+/// Acquire an exclusive cross-process lock for one [`build_lock_id`].
+///
+/// Misses with a different id do not wait on each other here. Whether their
+/// Bazel invocations may overlap is decided separately by
+/// [`acquire_output_base_lock`].
+///
+/// Lock files are empty and one is created per distinct id; they are not
+/// pruned. Unlinking a lock file another process has already opened would let
+/// two holders lock different inodes, so the (tiny) growth is accepted instead.
+pub fn acquire_build_lock(cache_root: &Path, lock_id: &str, target: &str) -> Result<BuildLock, RepobinError> {
     let locks_dir = cache_root.join(LOCKS_SUBDIR);
-    let lock_file_name = format!("build-{env_key}.lock");
+    let lock_file_name = format!("build-{lock_id}.lock");
     let label = format!("build of {target}");
     let file = lock_exclusive_file(&locks_dir, &lock_file_name, Some(&label))?;
+    Ok(BuildLock { _file: file })
+}
+
+/// Acquire an exclusive lock scoped to one Bazel output base.
+///
+/// A shared output base is bound to a single workspace path and its
+/// `bazel-out` tree is overwritten by whichever checkout built last. The
+/// sequence build -> resolve executable -> copy into the content-addressed
+/// cache is therefore only correct if no other checkout builds into the same
+/// output base in between. Hold this lock across that whole sequence. Builds
+/// that use distinct output bases (CI's per-agent daemons) never contend.
+pub fn acquire_output_base_lock(
+    cache_root: &Path,
+    output_base: &Path,
+    target: &str,
+) -> Result<BuildLock, RepobinError> {
+    let mut hasher = Sha256::new();
+    // Plain SHA-256 of the path bytes: the bootstrap shim derives the same file
+    // name with `printf %s <path> | sha256sum`, so both share one lock.
+    hasher.update(output_base.as_os_str().as_encoded_bytes());
+    let lock_file_name = format!("output-base-{}.lock", hex_digest(hasher));
+    let label = format!("shared Bazel output base for {target}");
+    let file = lock_exclusive_file(&cache_root.join(LOCKS_SUBDIR), &lock_file_name, Some(&label))?;
     Ok(BuildLock { _file: file })
 }
 

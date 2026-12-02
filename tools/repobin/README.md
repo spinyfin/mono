@@ -43,12 +43,24 @@ warm hit it runs the cached binary directly without spawning Bazel at all, and
 workspaces on identical tool sources share one cached binary. On a miss outside
 CI, repobin builds inside a per-repo dedicated output base
 (`$REPOBIN_CACHE_DIR/bazel-output-base/<repo-id>`). Concurrent misses for the
-same tool inputs single-flight behind a per-env-key `flock`
-(`$REPOBIN_CACHE_DIR/locks/build-<env-key>.lock`); unrelated binaries and
-checkouts do not wait on each other. Bazel already serialises commands against
-that dedicated output base, so the flock is only cache single-flight, not a
-host-wide build lock. Builds stay off the workspace `bazel test` server so
-neither flips the other's analysis cache between `fastbuild` and `opt`.
+same tool inputs single-flight behind a per-`(env-key, checkout)` `flock`
+(`$REPOBIN_CACHE_DIR/locks/build-<id>.lock`). The env key covers the target,
+flags and workspace-level inputs but not the tool's own sources, so the lock
+is also scoped to the checkout: different targets and different checkouts never
+wait on each other here, while concurrent misses from one checkout share one
+build. If the inputs change while waiting, the lock is released and re-taken for
+the recomputed key. A second `flock`
+(`$REPOBIN_CACHE_DIR/locks/output-base-<sha256 of output base path>.lock`) is
+held across build, executable lookup and copy into the cache whenever the build
+uses a Bazel output base that other checkouts share (the dedicated per-repo base
+used outside CI): Bazel only serialises individual commands, and a sibling
+building a different revision into the same `bazel-out` tree between our build
+and our copy would otherwise get its binary published under our content key. CI
+agents each run their own daemon and output base, so they take no such lock and
+do not wait on each other. The bootstrap shim takes the same output-base lock.
+Lock files are empty, one per distinct key, and are not pruned (unlinking a file
+another process already opened would let two holders lock different inodes).
+Builds stay off the workspace `bazel test` server so neither flips the other's analysis cache between `fastbuild` and `opt`.
 Evicted manifest entries are pruned from `$REPOBIN_CACHE_DIR/binaries/` under a short global
 index lock (`$REPOBIN_CACHE_DIR/locks/cache-index.lock`), and targets with
 non-trivial `.runfiles` are cached in place with executable and runfiles

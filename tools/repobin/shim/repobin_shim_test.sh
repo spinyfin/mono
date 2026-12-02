@@ -451,15 +451,16 @@ if ! grep -q 'waiting for build lock (//tools/repobin:repobin)' "$tmp/conc-a.err
 fi
 pass "concurrent workspaces share a single shim bazel build and report lock contention"
 
-# 17b. Concurrent workspaces with different shim content keys build in parallel
-#      and do not wait on a host-wide per-repo lock.
+# 17b. Concurrent workspaces with different shim content keys and private Bazel
+#      output bases (CI's per-agent daemons) build in parallel and do not wait
+#      on a host-wide per-repo lock.
 printf '%s\n' 'fn main() { /* concurrent-diff-a */ }' > "$cached_ws_a/tools/repobin/src/main.rs"
 printf '%s\n' 'fn main() { /* concurrent-diff-b */ }' > "$cached_ws_b/tools/repobin/src/main.rs"
 rm -f "$slow_build_count"
 diff_cache="$tmp/concurrent-diff-shim-cache"
-(cd "$cached_ws_a" && env PATH="$slow_dir:$decoy_dir:/usr/bin:/bin" REPOBIN_CACHE_DIR="$diff_cache" FAKE_REPOBIN_LOG="$tmp/diff-a.log" bin/checkleft run) > "$tmp/diff-a.out" 2> "$tmp/diff-a.err" &
+(cd "$cached_ws_a" && env PATH="$slow_dir:$decoy_dir:/usr/bin:/bin" REPOBIN_NO_DEDICATED_OUTPUT_BASE=1 REPOBIN_CACHE_DIR="$diff_cache" FAKE_REPOBIN_LOG="$tmp/diff-a.log" bin/checkleft run) > "$tmp/diff-a.out" 2> "$tmp/diff-a.err" &
 pid_diff_a=$!
-(cd "$cached_ws_b" && env PATH="$slow_dir:$decoy_dir:/usr/bin:/bin" REPOBIN_CACHE_DIR="$diff_cache" FAKE_REPOBIN_LOG="$tmp/diff-b.log" bin/checkleft run) > "$tmp/diff-b.out" 2> "$tmp/diff-b.err" &
+(cd "$cached_ws_b" && env PATH="$slow_dir:$decoy_dir:/usr/bin:/bin" REPOBIN_NO_DEDICATED_OUTPUT_BASE=1 REPOBIN_CACHE_DIR="$diff_cache" FAKE_REPOBIN_LOG="$tmp/diff-b.log" bin/checkleft run) > "$tmp/diff-b.out" 2> "$tmp/diff-b.err" &
 pid_diff_b=$!
 wait "$pid_diff_a" || fail "concurrent-diff ws_a failed: $(cat "$tmp/diff-a.err")"
 wait "$pid_diff_b" || fail "concurrent-diff ws_b failed: $(cat "$tmp/diff-b.err")"
@@ -468,7 +469,27 @@ diff_builds="$(wc -l < "$slow_build_count" | tr -d '[:space:]')"
 if grep -q 'waiting for build lock' "$tmp/diff-a.err" "$tmp/diff-b.err"; then
   fail "different shim content keys must not wait on a shared lock; a=$(cat "$tmp/diff-a.err") b=$(cat "$tmp/diff-b.err")"
 fi
-pass "concurrent workspaces with different shim keys build in parallel"
+pass "concurrent workspaces with different shim keys and private output bases build in parallel"
+
+# 17c. Different shim keys that share one dedicated output base must NOT overlap:
+#      the build -> cquery -> copy sequence is exclusive per output base, and each
+#      workspace must publish a binary from its own build.
+printf '%s\n' 'fn main() { /* shared-ob-a */ }' > "$cached_ws_a/tools/repobin/src/main.rs"
+printf '%s\n' 'fn main() { /* shared-ob-b */ }' > "$cached_ws_b/tools/repobin/src/main.rs"
+rm -f "$slow_build_count"
+ob_cache="$tmp/shared-ob-shim-cache"
+ob_base="$tmp/shared-ob-base"
+(cd "$cached_ws_a" && env PATH="$slow_dir:$decoy_dir:/usr/bin:/bin" REPOBIN_OUTPUT_BASE="$ob_base" REPOBIN_CACHE_DIR="$ob_cache" FAKE_REPOBIN_LOG="$tmp/ob-a.log" bin/checkleft run) > "$tmp/ob-a.out" 2> "$tmp/ob-a.err" &
+pid_ob_a=$!
+(cd "$cached_ws_b" && env PATH="$slow_dir:$decoy_dir:/usr/bin:/bin" REPOBIN_OUTPUT_BASE="$ob_base" REPOBIN_CACHE_DIR="$ob_cache" FAKE_REPOBIN_LOG="$tmp/ob-b.log" bin/checkleft run) > "$tmp/ob-b.out" 2> "$tmp/ob-b.err" &
+pid_ob_b=$!
+wait "$pid_ob_a" || fail "shared-ob ws_a failed: $(cat "$tmp/ob-a.err")"
+wait "$pid_ob_b" || fail "shared-ob ws_b failed: $(cat "$tmp/ob-b.err")"
+[[ "$(wc -l < "$slow_build_count" | tr -d '[:space:]')" == "2" ]] || fail "expected 2 shim builds for different keys sharing an output base"
+if ! grep -q 'waiting for build lock (shared Bazel output base)' "$tmp/ob-a.err" "$tmp/ob-b.err"; then
+  fail "builds sharing an output base must serialise and report the wait; a=$(cat "$tmp/ob-a.err") b=$(cat "$tmp/ob-b.err")"
+fi
+pass "shim builds sharing one output base serialise and report the wait"
 
 # 18. Editing a sibling Cargo workspace member's Cargo.toml invalidates shim cache
 #     even when Cargo.lock and MODULE.bazel.lock are unchanged.
@@ -584,8 +605,13 @@ if ! perl -MFcntl=:flock -e 'open(my $fh, ">>", $ARGV[0]) or exit 2; flock($fh, 
   kill "$bg_pid" 2>/dev/null || true
   fail "backgrounded bazel child inherited fd 9 and kept build.lock held"
 fi
+bg_ob_lock="$(find "$bg_cache/locks" -name 'output-base-*.lock' | head -n 1)"
+if [[ -n "$bg_ob_lock" ]] && ! perl -MFcntl=:flock -e 'open(my $fh, ">>", $ARGV[0]) or exit 2; flock($fh, LOCK_EX | LOCK_NB) or exit 1;' "$bg_ob_lock"; then
+  kill "$bg_pid" 2>/dev/null || true
+  fail "backgrounded bazel child inherited fd 8 and kept the output-base lock held"
+fi
 kill "$bg_pid" 2>/dev/null || true
-pass "bazel child processes do not inherit flock fd 9"
+pass "bazel child processes do not inherit flock fds 9 or 8"
 
 # 22. shim-repobin/ prunes by last-used time (LRU) and respects the grace window.
 prune_cache="$tmp/prune-shim-cache"

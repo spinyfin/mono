@@ -11,6 +11,8 @@ use crate::config::RepoConfig;
 use crate::dispatch_cache::{self, CACHE_VERSION};
 
 const TRACE_ENV: &str = "REPOBIN_TRACE";
+/// Bound on lock/recompute rounds when inputs change while waiting for a lock.
+const MAX_LOCK_KEY_RETRIES: usize = 4;
 const NO_CACHE_ENV: &str = "REPOBIN_NO_DISPATCH_CACHE";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,56 +64,79 @@ pub(crate) fn plan_from_target<B: BazelAdapter>(
 ) -> Result<DispatchPlan, RepobinError> {
     let build_flags = bazel.build_flags();
     let startup_flags = bazel.startup_flags();
-    let pre_lock_env_key =
-        cache_root.and_then(|_| compute_env_key(CACHE_VERSION, repo_root, target, &build_flags, &startup_flags));
-
-    if let (Some(root), Some(key)) = (cache_root, pre_lock_env_key.as_deref())
-        && let Some(executable_path) = dispatch_cache::lookup_in(root, repo_root, target, key)
-    {
+    let compute_key =
+        || cache_root.and_then(|_| compute_env_key(CACHE_VERSION, repo_root, target, &build_flags, &startup_flags));
+    let hit = |key: Option<&str>, stage: &str| -> Option<DispatchPlan> {
+        let (root, key) = (cache_root?, key?);
+        let executable_path = dispatch_cache::lookup_in(root, repo_root, target, key)?;
         trace(format_args!(
-            "dispatch-cache hit target={target} repo_root={}",
+            "dispatch-cache {stage} target={target} repo_root={}",
             repo_root.display()
         ));
-        return Ok(DispatchPlan {
+        Some(DispatchPlan {
             repo_root: repo_root.to_path_buf(),
             tool_name: tool_name.to_string(),
             target: target.to_string(),
             executable_path,
             original_cwd: cwd.to_path_buf(),
             forwarded_args: forwarded_args.to_vec(),
-        });
-    }
-
-    // Single-flight cold misses for this env_key so concurrent workspaces
-    // share one Bazel build. Different env_keys do not wait on each other:
-    // Bazel already serialises commands against a shared output base, and CI
-    // agents each have their own daemon.
-    let _build_lock = match (cache_root, pre_lock_env_key.as_deref()) {
-        (Some(root), Some(key)) => Some(dispatch_cache::acquire_build_lock(root, key, target)?),
-        _ => None,
+        })
     };
 
-    // Recompute env_key *after* acquiring the lock so any edits that occurred
-    // while waiting behind a sibling build are reflected before lookup/build.
-    let env_key_pre =
-        cache_root.and_then(|_| compute_env_key(CACHE_VERSION, repo_root, target, &build_flags, &startup_flags));
-
-    if let (Some(root), Some(key)) = (cache_root, env_key_pre.as_deref())
-        && let Some(executable_path) = dispatch_cache::lookup_in(root, repo_root, target, key)
-    {
-        trace(format_args!(
-            "dispatch-cache hit-after-lock target={target} repo_root={}",
-            repo_root.display()
-        ));
-        return Ok(DispatchPlan {
-            repo_root: repo_root.to_path_buf(),
-            tool_name: tool_name.to_string(),
-            target: target.to_string(),
-            executable_path,
-            original_cwd: cwd.to_path_buf(),
-            forwarded_args: forwarded_args.to_vec(),
-        });
+    let mut env_key_pre = compute_key();
+    if let Some(plan) = hit(env_key_pre.as_deref(), "hit") {
+        return Ok(plan);
     }
+
+    // Single-flight cold misses per (env_key, checkout) so concurrent
+    // invocations from one checkout share one Bazel build, while different
+    // targets and different checkouts never wait on each other here. The key
+    // is recomputed after the lock is acquired because inputs may have changed
+    // while waiting; if it moved, the held lock no longer guards the key we
+    // would build under, so release it and lock the new key instead.
+    let mut _build_lock = None;
+    for attempt in 0..=MAX_LOCK_KEY_RETRIES {
+        let Some(root) = cache_root else { break };
+        let Some(key) = env_key_pre.clone() else { break };
+        _build_lock = Some(dispatch_cache::acquire_build_lock(
+            root,
+            &dispatch_cache::build_lock_id(&key, repo_root),
+            target,
+        )?);
+        let key_after_lock = compute_key();
+        if key_after_lock.as_deref() == Some(key.as_str()) {
+            break;
+        }
+        trace(format_args!(
+            "dispatch-cache env key changed while waiting for build lock of {target} (attempt {attempt})"
+        ));
+        _build_lock = None;
+        env_key_pre = key_after_lock;
+        if attempt == MAX_LOCK_KEY_RETRIES {
+            // Inputs keep moving: build, but never publish under an unlocked key.
+            env_key_pre = None;
+        } else if let Some(plan) = hit(env_key_pre.as_deref(), "hit-after-lock") {
+            return Ok(plan);
+        }
+    }
+    if let Some(plan) = hit(env_key_pre.as_deref(), "hit-after-lock") {
+        return Ok(plan);
+    }
+
+    // Outside CI every checkout builds into one shared per-repo output base, so
+    // the build -> resolve -> publish sequence must be exclusive per output
+    // base (Bazel only serialises its own commands, not that sequence). A
+    // sibling that held it may have just published our content key.
+    let _output_base_lock = match (cache_root, bazel.shared_output_base(repo_root)) {
+        (Some(root), Some(output_base)) => {
+            let lock = dispatch_cache::acquire_output_base_lock(root, &output_base, target)?;
+            if let Some(plan) = hit(env_key_pre.as_deref(), "hit-after-output-base-lock") {
+                return Ok(plan);
+            }
+            Some(lock)
+        }
+        _ => None,
+    };
 
     // Snapshot the full input set (normalized source closure, witness hashes,
     // and glob directory listings) *before* invoking Bazel so we can re-query
@@ -513,6 +538,11 @@ mod tests {
                 Ok(())
             }
 
+            fn shared_output_base(&self, _repo_root: &Path) -> Option<PathBuf> {
+                // Non-CI: all workspaces build in one shared per-repo output base.
+                Some(PathBuf::from("/shared/output-base"))
+            }
+
             fn resolve_executable(&self, repo_root: &Path, _target: &str) -> Result<PathBuf, crate::app::RepobinError> {
                 self.queries.fetch_add(1, Ordering::SeqCst);
                 Ok(repo_root.join("bazel-bin/tools/checkleft/checkleft"))
@@ -681,6 +711,152 @@ mod tests {
             assert!(plan.executable_path.starts_with(&cache_root));
         }
         assert_ne!(plans[0].executable_path, plans[1].executable_path);
+    }
+
+    #[test]
+    fn same_target_in_different_checkouts_builds_in_parallel_with_private_output_bases() {
+        struct SlowBazel {
+            in_flight: Arc<AtomicUsize>,
+            max_in_flight: Arc<AtomicUsize>,
+        }
+
+        impl BazelAdapter for SlowBazel {
+            fn build(&self, repo_root: &Path, _target: &str) -> Result<(), crate::app::RepobinError> {
+                let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(current, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(250));
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                fs::write(repo_root.join("out-bin"), fs::read(repo_root.join("main.rs")).unwrap()).unwrap();
+                Ok(())
+            }
+
+            fn resolve_executable(&self, repo_root: &Path, _target: &str) -> Result<PathBuf, crate::app::RepobinError> {
+                Ok(repo_root.join("out-bin"))
+            }
+
+            fn resolve_source_files(
+                &self,
+                repo_root: &Path,
+                _target: &str,
+            ) -> Result<Vec<PathBuf>, crate::app::RepobinError> {
+                Ok(vec![repo_root.join("main.rs")])
+            }
+        }
+
+        let temp = TempDir::new().unwrap();
+        let cache_root = temp.path().join("cache");
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+        let handles: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|name| {
+                // Identical flags, lockfile and toolchain => identical env_key.
+                let ws = temp.path().join(format!("ws-{name}"));
+                fs::create_dir_all(&ws).unwrap();
+                fs::write(ws.join("Cargo.lock"), b"version = 4\n").unwrap();
+                fs::write(ws.join(".bazelversion"), b"9.3.3\n").unwrap();
+                fs::write(ws.join("main.rs"), format!("source-{name}")).unwrap();
+                let (cache_root, barrier) = (cache_root.clone(), Arc::clone(&barrier));
+                let bazel = SlowBazel {
+                    in_flight: Arc::clone(&in_flight),
+                    max_in_flight: Arc::clone(&max_in_flight),
+                };
+                thread::spawn(move || {
+                    barrier.wait();
+                    plan_from_target(&bazel, Some(&cache_root), &ws, "tool", "//t:t", &ws, &[]).unwrap()
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 2,
+            "checkouts with different sources and the same env_key must not share a build lock"
+        );
+    }
+
+    #[test]
+    fn shared_output_base_builds_publish_their_own_binary() {
+        /// Models the non-CI configuration: every checkout builds into the same
+        /// output tree, so the executable path is shared and a concurrent
+        /// build by another checkout overwrites it.
+        struct SharedOutputBazel {
+            output_base: PathBuf,
+            exe: PathBuf,
+        }
+
+        impl BazelAdapter for SharedOutputBazel {
+            fn build(&self, repo_root: &Path, _target: &str) -> Result<(), crate::app::RepobinError> {
+                let src = fs::read(repo_root.join("tools/checkleft/src/main.rs")).unwrap();
+                fs::write(&self.exe, src).unwrap();
+                // Widen the window in which a sibling can overwrite the output.
+                thread::sleep(Duration::from_millis(200));
+                Ok(())
+            }
+
+            fn resolve_executable(
+                &self,
+                _repo_root: &Path,
+                _target: &str,
+            ) -> Result<PathBuf, crate::app::RepobinError> {
+                Ok(self.exe.clone())
+            }
+
+            fn resolve_source_files(
+                &self,
+                repo_root: &Path,
+                _target: &str,
+            ) -> Result<Vec<PathBuf>, crate::app::RepobinError> {
+                Ok(vec![repo_root.join("tools/checkleft/src/main.rs")])
+            }
+
+            fn build_flags(&self) -> Vec<String> {
+                vec!["--compilation_mode=opt".to_string()]
+            }
+
+            fn shared_output_base(&self, _repo_root: &Path) -> Option<PathBuf> {
+                Some(self.output_base.clone())
+            }
+        }
+
+        let temp = TempDir::new().unwrap();
+        let cache_root = temp.path().join("cache");
+        let output_base = temp.path().join("output-base");
+        let exe = temp.path().join("shared-out-checkleft");
+        let target = "//tools/checkleft:checkleft";
+        let barrier = Arc::new(Barrier::new(2));
+
+        let handles: Vec<_> = ["rev-a", "rev-b"]
+            .into_iter()
+            .map(|rev| {
+                let ws = temp.path().join(format!("ws-{rev}"));
+                fs::create_dir_all(ws.join("tools/checkleft/src")).unwrap();
+                fs::write(ws.join("Cargo.lock"), b"version = 4\n").unwrap();
+                fs::write(ws.join(".bazelversion"), b"9.3.3\n").unwrap();
+                fs::write(ws.join("tools/checkleft/BUILD.bazel"), b"rust_binary(...)\n").unwrap();
+                fs::write(ws.join("tools/checkleft/src/main.rs"), format!("source-{rev}")).unwrap();
+                let (cache_root, output_base, exe) = (cache_root.clone(), output_base.clone(), exe.clone());
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    let bazel = SharedOutputBazel { output_base, exe };
+                    barrier.wait();
+                    let plan = plan_from_target(&bazel, Some(&cache_root), &ws, "checkleft", target, &ws, &[]).unwrap();
+                    (rev, plan)
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            let (rev, plan) = handle.join().unwrap();
+            assert!(plan.executable_path.starts_with(&cache_root), "{rev} must be cached");
+            assert_eq!(
+                fs::read_to_string(&plan.executable_path).unwrap(),
+                format!("source-{rev}"),
+                "binary published for {rev} must come from its own checkout, not a sibling's build"
+            );
+        }
     }
 
     #[test]
@@ -855,7 +1031,12 @@ mod tests {
             &[],
         )
         .unwrap();
-        let held_lock = crate::dispatch_cache::acquire_build_lock(&cache_root, &key_v1, target).unwrap();
+        let held_lock = crate::dispatch_cache::acquire_build_lock(
+            &cache_root,
+            &crate::dispatch_cache::build_lock_id(&key_v1, &repo_root),
+            target,
+        )
+        .unwrap();
         let cache_for_thread = cache_root.clone();
         let repo_for_thread = repo_root.clone();
         let exe_for_thread = exe.clone();
@@ -883,7 +1064,32 @@ mod tests {
         // then mutate Cargo.lock to v2 before releasing the lock.
         thread::sleep(Duration::from_millis(60));
         fs::write(&lockfile, b"version = 4\n# lock-v2\n").unwrap();
+        // Another caller already owns the lock for the *new* key.
+        let key_v2 = crate::build_env::compute_env_key(
+            crate::dispatch_cache::CACHE_VERSION,
+            &repo_root,
+            target,
+            &["--compilation_mode=opt".to_string()],
+            &[],
+        )
+        .unwrap();
+        assert_ne!(key_v1, key_v2);
+        let held_v2 = crate::dispatch_cache::acquire_build_lock(
+            &cache_root,
+            &crate::dispatch_cache::build_lock_id(&key_v2, &repo_root),
+            target,
+        )
+        .unwrap();
         drop(held_lock);
+
+        // The worker must not build under the stale lock: it has to move to the
+        // new key's lock and wait for its holder.
+        thread::sleep(Duration::from_millis(200));
+        assert!(
+            !worker.is_finished(),
+            "worker must wait for the lock of the recomputed key, not build under the stale one"
+        );
+        drop(held_v2);
 
         let plan = worker.join().unwrap();
         assert!(plan.executable_path.starts_with(&cache_root));

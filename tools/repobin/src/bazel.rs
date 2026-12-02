@@ -123,6 +123,14 @@ pub trait BazelAdapter {
     fn startup_flags(&self) -> Vec<String> {
         extra_bazel_startup_flags()
     }
+
+    /// The Bazel output base shared by every build this adapter runs for
+    /// `repo_root`, if any. Builds that share one are not independent: the
+    /// caller must hold an output-base lock across build, resolve and publish.
+    /// `None` means the output base is private to this invocation's daemon (CI).
+    fn shared_output_base(&self, _repo_root: &Path) -> Option<PathBuf> {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -387,6 +395,10 @@ impl BazelAdapter for RealBazel {
             }
         }
         Ok(repo_candidate)
+    }
+
+    fn shared_output_base(&self, repo_root: &Path) -> Option<PathBuf> {
+        self.output_base_for(repo_root)
     }
 
     fn resolve_source_files(&self, repo_root: &Path, target: &str) -> Result<Vec<PathBuf>, RepobinError> {
