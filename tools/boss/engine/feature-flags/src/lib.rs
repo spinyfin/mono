@@ -71,6 +71,7 @@ pub use experiments::{
     experiment_applicable_drivers, experiment_run_predicate, experiment_spec, experiment_state, is_retired_experiment,
     is_valid_key, list_experiments, resolve_arms, resolve_arms_for_driver, resolve_coordinator_arms,
     retired_experiment,
+    CI_FIX_DETAILED_BRIEF_AB_SPLIT_FLAG, CI_FIX_DETAILED_BRIEF_EXPERIMENT,
 };
 
 /// One feature flag entry in the registry. The registry is the
@@ -496,6 +497,20 @@ const LEGACY_REGISTRY: &[(u32, FeatureFlagSpec)] = &[
             capability_id: None,
         },
     ),
+    (435, FeatureFlagSpec {
+        name: CI_FIX_DETAILED_BRIEF_EXPERIMENT,
+        description: "Experiment `ci_fix_detailed_brief` (token-consumption investigation; no lane). A CI-fix revision for a treated PR family launches with a detailed failure brief built at mint from Buildkite and GitHub (failing jobs with URL, host/agent and OS; Bazel target labels and FAIL/TIMEOUT/build-error/flaky status; a capped decisive-error excerpt; a cheap local flakiness signal) plus guardrails against raising budgets, timeouts, retries, skips or cache bypasses. Control keeps today's short CI-fix brief. If gathering detail fails, that run falls back to the control brief and records the fallback; the revision still mints. Which families are treated is decided by `ci_fix_detailed_brief_ab_split`, and every launch records its family's arm so the arms can be compared in the Token Usage window. Has no effect while `token_experiments` is off. DEFAULT OFF: ships inert. Kill switch: set false and the next launch (including a retry) gets today's brief; a worker already running keeps the brief it started with.",
+        category: EXPERIMENT_FLAG_CATEGORY,
+        default_enabled: false,
+        capability_id: None,
+    }),
+    (436, FeatureFlagSpec {
+        name: CI_FIX_DETAILED_BRIEF_AB_SPLIT_FLAG,
+        description: "Run `ci_fix_detailed_brief` as an A/B experiment on half of PR families, chosen by a stable hash of the PR family and the experiment key. A work item and all of its revisions, reviews and guides share one arm. On: half of families are treated and the rest are control. Off: every family is treated. Has no effect while `ci_fix_detailed_brief` is off. DEFAULT ON, so switching `ci_fix_detailed_brief` on starts the split; turn this off to treat every family.",
+        category: EXPERIMENT_FLAG_CATEGORY,
+        default_enabled: true,
+        capability_id: None,
+    }),
     (
         440,
         FeatureFlagSpec {

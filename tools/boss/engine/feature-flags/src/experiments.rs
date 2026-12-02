@@ -99,6 +99,14 @@ pub const CI_FIX_STANDARD_TIER_EXPERIMENT: &str = "ci_fix_standard_tier";
 /// Splits [`CI_FIX_STANDARD_TIER_EXPERIMENT`] between half of families and all.
 pub const CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG: &str = "ci_fix_standard_tier_ab_split";
 
+/// Key of the experiment that gives a treated family's CI-fix revision a
+/// detailed failure brief (failing jobs, Bazel targets, capped error excerpt,
+/// cheap flakiness) instead of today's short "Fix failing CI: …" context.
+pub const CI_FIX_DETAILED_BRIEF_EXPERIMENT: &str = "ci_fix_detailed_brief";
+
+/// Splits [`CI_FIX_DETAILED_BRIEF_EXPERIMENT`] between half of families and all.
+pub const CI_FIX_DETAILED_BRIEF_AB_SPLIT_FLAG: &str = "ci_fix_detailed_brief_ab_split";
+
 /// Key of the experiment that routes a treated family's Claude design and
 /// investigation runs one step down: `large` effort at `high`, and `small` or
 /// `medium` effort on the investigation model instead of the design model.
@@ -397,6 +405,13 @@ central_experiments! {
             applicable_drivers: ApplicableDrivers::All,
             run_predicate: Some(ExperimentRunPredicate::CiFixNoFailingCheck),
         },
+    }),
+    (75, ExperimentSpec {
+        key: CI_FIX_DETAILED_BRIEF_EXPERIMENT,
+        lane: None,
+        requires: &[],
+        splits: true,
+        primary_stage: "ci_fix_revision",
     }),
     (80, ExperimentSpec {
         key: INVESTIGATION_ROUTING_EXPERIMENT,
@@ -1806,6 +1821,7 @@ mod tests {
         for key in [
             SUPERVISOR_STANDARD_TIER_EXPERIMENT,
             CI_FIX_STANDARD_TIER_EXPERIMENT,
+            CI_FIX_DETAILED_BRIEF_EXPERIMENT,
             INVESTIGATION_ROUTING_EXPERIMENT,
         ] {
             let spec = EXPERIMENT_REGISTRY.iter().find(|spec| spec.key == key).expect(key);
@@ -1820,6 +1836,10 @@ mod tests {
         assert_eq!(
             ab_split_flag_name(CI_FIX_STANDARD_TIER_EXPERIMENT),
             CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG
+        );
+        assert_eq!(
+            ab_split_flag_name(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
+            CI_FIX_DETAILED_BRIEF_AB_SPLIT_FLAG
         );
         assert_eq!(
             ab_split_flag_name(INVESTIGATION_ROUTING_EXPERIMENT),
@@ -1858,6 +1878,34 @@ mod tests {
                 "{key} stops with the master switch"
             );
         }
+    }
+
+    #[test]
+    fn ci_fix_detailed_brief_holds_no_lane_and_splits() {
+        let spec = EXPERIMENTS
+            .iter()
+            .find(|spec| spec.key == CI_FIX_DETAILED_BRIEF_EXPERIMENT)
+            .expect("ci_fix_detailed_brief is registered");
+        assert_eq!(spec.lane, None);
+        assert!(spec.splits);
+        assert!(spec.requires.is_empty());
+        let (_tmp, store) = store();
+        assert!(!store.is_experiment_treated(CI_FIX_DETAILED_BRIEF_EXPERIMENT, 0));
+        store.set(CI_FIX_DETAILED_BRIEF_EXPERIMENT, true).unwrap();
+        assert_eq!(
+            store.experiment_state(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
+            ExperimentState::Split
+        );
+        assert!(store.is_experiment_treated(CI_FIX_DETAILED_BRIEF_EXPERIMENT, 49));
+        assert!(!store.is_experiment_treated(CI_FIX_DETAILED_BRIEF_EXPERIMENT, 50));
+        store.set(BATCHED_SEARCH_EXPERIMENT, true).unwrap();
+        assert_eq!(
+            store.experiment_state(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
+            ExperimentState::Split,
+            "no lane, so it still runs while a prompt-lane experiment is on"
+        );
+        store.set(CI_FIX_DETAILED_BRIEF_EXPERIMENT, false).unwrap();
+        assert!(!store.is_experiment_treated(CI_FIX_DETAILED_BRIEF_EXPERIMENT, 0));
     }
 
     fn store() -> (tempfile::TempDir, FeatureFlagsStore) {

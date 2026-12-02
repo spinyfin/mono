@@ -1155,52 +1155,52 @@ pub(crate) mod ci_log_reader_hooks {
     }
 }
 
-/// Best-effort: fetch the tail of the first failing job's log and store it
-/// on the `ci_remediations` row so the worker revision directive can embed
-/// a concrete excerpt. Skips silently when no job id is available or the
-/// log fetch fails — the worker can always fetch the full log manually.
+/// Best-effort: fetch failing-job logs, store the first job's 100-line tail
+/// as `log_excerpt` (today's control brief), and store a parsed JSON
+/// snapshot as `failure_detail` for the `ci_fix_detailed_brief` treatment.
+/// A fetch miss records a fallback JSON and never blocks the revision.
 ///
 /// `make_reader` is the injectable factory (production:
 /// [`crate::ci_log_reader::reader_for`]; tests: no-op or a recording fake).
-/// Callers must not hardcode CLI binary paths here — the factory owns
-/// provider dispatch and any test doubles.
 async fn fetch_and_store_log_excerpt(
     work_db: &WorkDb,
     attempt: &CiRemediation,
     failures: &[RequiredCheckFailure],
     make_reader: crate::ci_log_reader::CiLogReaderFactory,
 ) {
-    let Some((first_with_job, job_id)) = failures
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let since = now.saturating_sub(7 * 24 * 3600);
+    let recent_json = work_db
+        .recent_ci_remediation_failed_checks(&attempt.id, since, 50)
+        .unwrap_or_default();
+    let names: Vec<&str> = failures
         .iter()
-        .find_map(|f| f.provider_job_id.as_deref().map(|id| (f, id)))
-    else {
-        return;
-    };
-    // `BuildkiteLogReader` needs pipeline + build number to avoid `bk`
-    // resolving its pipeline from cwd (which fails outside a repo
-    // checkout — the engine never runs with cwd inside one). The factory
-    // (`reader_for` in production) parses both out of `target_url`
-    // internally and falls back to a reader that errors cleanly if either
-    // is unparseable.
-    let reader = make_reader(first_with_job.provider, &first_with_job.target_url);
-    match reader.read_log_tail(job_id, 100).await {
-        Ok(log) if !log.is_empty() => {
-            if let Err(err) = work_db.set_ci_remediation_log_excerpt(&attempt.id, &log) {
-                tracing::debug!(
-                    attempt_id = %attempt.id,
-                    ?err,
-                    "ci_watch: failed to store pre-spawn log excerpt",
-                );
-            }
-        }
-        Ok(_) => {}
-        Err(err) => {
+        .map(|f| f.name.as_str())
+        .filter(|n| !n.is_empty())
+        .collect();
+    let recent = crate::ci_log_reader::count_recent_same_checks(&names, &recent_json);
+    let collected = crate::ci_log_reader::collect_failure_detail(failures, make_reader, recent).await;
+    if let Some(full) = collected.first_full_log.as_deref() {
+        let excerpt = crate::ci_log_reader::control_excerpt(full);
+        if !excerpt.is_empty()
+            && let Err(err) = work_db.set_ci_remediation_log_excerpt(&attempt.id, &excerpt)
+        {
             tracing::debug!(
                 attempt_id = %attempt.id,
                 ?err,
-                "ci_watch: pre-spawn log fetch failed; excerpt will be absent",
+                "ci_watch: failed to store pre-spawn log excerpt",
             );
         }
+    }
+    if let Err(err) = work_db.set_ci_remediation_failure_detail(&attempt.id, &collected.json) {
+        tracing::debug!(
+            attempt_id = %attempt.id,
+            ?err,
+            "ci_watch: failed to store failure detail; treatment will fall back",
+        );
     }
 }
 

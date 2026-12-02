@@ -1205,6 +1205,7 @@ pub async fn compose_worker_spawn(
     let terse_worker_output = experiment_arms.is_treated(crate::feature_flags::TERSE_WORKER_OUTPUT_EXPERIMENT);
     let ci_as_build = experiment_arms.is_treated(crate::feature_flags::CI_AS_BUILD_EXPERIMENT);
     let ci_fix_standard_tier = experiment_arms.is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT);
+    let ci_fix_detailed_brief = experiment_arms.is_treated(crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT);
     let investigation_routing = experiment_arms.is_treated(crate::feature_flags::INVESTIGATION_ROUTING_EXPERIMENT);
     let supervisor_standard_tier =
         experiment_arms.is_treated(crate::feature_flags::SUPERVISOR_STANDARD_TIER_EXPERIMENT);
@@ -1740,6 +1741,7 @@ pub async fn compose_worker_spawn(
                 .remote_workspace(remote_workspace)
                 .terse_worker_output(terse_worker_output)
                 .ci_as_build(ci_as_build)
+                .ci_fix_detailed_brief(ci_fix_detailed_brief)
                 .build(),
         )
     };

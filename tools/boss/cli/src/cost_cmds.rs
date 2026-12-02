@@ -1649,7 +1649,7 @@ fn family_outcome_line(
         _ => format!("{} families", metrics.families),
     };
     format!(
-        "{label}: {family_counts}, {} merged ({}); first CI passes {}/{} ({}); CI-fix loops/family {} (median {}); median time to merge {}; median time to ready {}; revisions/family {}; revisions/merged PR {}; review batches/PR {}; findings/PR {}; post-merge follow-ups/merged PR {}; tokens/merged family {tokens} (median {}, trimmed mean {}); output tokens/merged family {output_tokens}; cache-read tokens/merged family {cache_read_tokens}",
+        "{label}: {family_counts}, {} merged ({}); first CI passes {}/{} ({}); CI-fix loops/family {} (median {}); median time to merge {}; median time to ready {}; revisions/family {}; revisions/merged PR {}; review batches/PR {}; findings/PR {}; post-merge follow-ups/merged PR {}; tokens/merged family {tokens} (median {}, trimmed mean {}); output tokens/merged family {output_tokens}; cache-read tokens/merged family {cache_read_tokens}; tokens/CI-fix run {}; median CI-fix wall {}; next-CI green {}; band-aid {}",
         metrics.merged_families,
         format_optional_share(metrics.merge_rate),
         metrics.first_attempt_ci_passes,
@@ -1666,6 +1666,10 @@ fn family_outcome_line(
         format_optional_average(metrics.post_merge_followups_per_merged_pr),
         format_optional_tokens_f64(metrics.median_tokens_per_merged_family),
         format_optional_tokens_f64(metrics.trimmed_mean_tokens_per_merged_family),
+        format_optional_average(metrics.tokens_per_ci_fix_run),
+        format_optional_duration_secs(metrics.median_ci_fix_wall_secs),
+        format_optional_share(metrics.next_ci_green_rate),
+        format_optional_share(metrics.ci_fix_bandaid_rate),
     )
 }
 
@@ -1757,7 +1761,7 @@ fn stage_deltas_line(deltas: &boss_protocol::ExperimentOutcomeDeltas) -> Option<
 
 fn experiment_delta_line(deltas: &boss_protocol::ExperimentOutcomeDeltas) -> String {
     format!(
-        "Delta (treatment - control): merge rate {}; first CI {}; CI-fix loops/family {} (median {}); median time to merge {}; median time to ready {}; revisions/family {}; revisions/merged PR {}; review batches/PR {}; findings/PR {}; post-merge follow-ups/merged PR {}; tokens/merged family {} (median {}, trimmed mean {}); output tokens/merged family {}; cache-read tokens/merged family {}",
+        "Delta (treatment - control): merge rate {}; first CI {}; CI-fix loops/family {} (median {}); median time to merge {}; median time to ready {}; revisions/family {}; revisions/merged PR {}; review batches/PR {}; findings/PR {}; post-merge follow-ups/merged PR {}; tokens/merged family {} (median {}, trimmed mean {}); output tokens/merged family {}; cache-read tokens/merged family {}; tokens/CI-fix run {}; median CI-fix wall {}; next-CI green {}; band-aid {}",
         format_optional_pp_delta(deltas.merge_rate),
         format_optional_pp_delta(deltas.first_attempt_ci_pass_rate),
         format_optional_signed_average(deltas.ci_fix_loops_per_family),
@@ -1774,6 +1778,10 @@ fn experiment_delta_line(deltas: &boss_protocol::ExperimentOutcomeDeltas) -> Str
         format_optional_signed_tokens(deltas.trimmed_mean_tokens_per_merged_family),
         format_optional_signed_tokens(deltas.output_tokens_per_merged_family),
         format_optional_signed_tokens(deltas.cache_read_tokens_per_merged_family),
+        format_optional_signed_tokens(deltas.tokens_per_ci_fix_run),
+        format_optional_signed_duration_secs(deltas.median_ci_fix_wall_secs),
+        format_optional_pp_delta(deltas.next_ci_green_rate),
+        format_optional_pp_delta(deltas.ci_fix_bandaid_rate),
     )
 }
 

@@ -46,6 +46,11 @@ async fn default_factory_is_noop_so_excerpt_stays_absent() {
         attempt.log_excerpt, None,
         "default test factory must not store an excerpt (and must not shell out)"
     );
+    let detail = attempt.failure_detail.as_deref().unwrap_or("");
+    assert!(
+        detail.contains("\"ok\":false") && detail.contains("log_fetch_failed"),
+        "noop fetch must record a fallback snapshot, not block: {detail}"
+    );
 }
 
 #[tokio::test]
@@ -80,6 +85,63 @@ async fn injected_factory_stores_log_excerpt_on_attempt() {
         attempt.log_excerpt.as_deref(),
         Some("ERROR: canned fixture failure at line 42"),
         "injected factory content must be stored on the remediation row"
+    );
+    let detail = attempt.failure_detail.as_deref().unwrap_or("");
+    assert!(
+        detail.contains("\"ok\":true"),
+        "parsed snapshot must be stored for the treatment brief: {detail}"
+    );
+    assert!(
+        detail.contains("ci/test"),
+        "snapshot must name the failing check: {detail}"
+    );
+
+    ci_log_reader_hooks::reset();
+}
+
+#[tokio::test]
+async fn injected_factory_parses_bazel_targets_into_failure_detail() {
+    fn bazel_reader(_provider: crate::ci_log_reader::CiProvider, _target_url: &str) -> Box<dyn CiLogReader> {
+        Box::new(FixedContentLogReader::new(
+            "Agent: bk-agent-7\nRunner OS: macos\nFAIL: //tools/boss/engine/core:memory_budget_test (Exit 1)\nassertion failed: rss < budget\n",
+        ))
+    }
+    ci_log_reader_hooks::set_factory(Some(bazel_reader));
+
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/9003";
+    let (product, chore) = make_in_review(&db, "C-log-bazel", pr);
+    let pub_ = Arc::new(RecordingPublisher::default());
+
+    let flipped = on_ci_failure_detected(
+        &db,
+        pub_.as_ref(),
+        &fix_checker(),
+        &candidate(&product, &chore, pr),
+        &probe(pr, "head-log-3"),
+        &one_failure(),
+    )
+    .await;
+    assert!(flipped);
+
+    let attempt = db
+        .active_ci_remediation_for_work_item(&chore)
+        .unwrap()
+        .expect("pending attempt");
+    let detail = attempt.failure_detail.as_deref().unwrap_or("");
+    assert!(detail.contains("\"ok\":true"), "{detail}");
+    assert!(
+        detail.contains("//tools/boss/engine/core:memory_budget_test"),
+        "{detail}"
+    );
+    assert!(detail.contains("FAIL"), "{detail}");
+    assert!(detail.contains("bk-agent-7"), "{detail}");
+    assert!(detail.contains("macos"), "{detail}");
+    assert!(
+        attempt.log_excerpt.as_deref().is_some_and(|t| t.contains("FAIL:")),
+        "control excerpt stays the 100-line tail of the same log: {:?}",
+        attempt.log_excerpt
     );
 
     ci_log_reader_hooks::reset();

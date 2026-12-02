@@ -1313,7 +1313,7 @@ impl WorkDb {
                     triage_class, log_excerpt, status, failure_reason,
                     cube_lease_id, cube_workspace_id, worker_id,
                     created_at, started_at, finished_at,
-                    failure_kind, before_commit_sha, revision_task_id, queue_base_sha
+                    failure_kind, before_commit_sha, revision_task_id, queue_base_sha, failure_detail
              FROM ci_remediations WHERE 1=1",
         )
         .filter_product_id(product_id)
@@ -1655,7 +1655,7 @@ impl WorkDb {
                     triage_class, log_excerpt, status, failure_reason,
                     cube_lease_id, cube_workspace_id, worker_id,
                     created_at, started_at, finished_at,
-                    failure_kind, before_commit_sha, revision_task_id, queue_base_sha
+                    failure_kind, before_commit_sha, revision_task_id, queue_base_sha, failure_detail
              FROM ci_remediations
              WHERE work_item_id = ?1
                AND status IN ('pending', 'running')
@@ -2227,6 +2227,49 @@ impl WorkDb {
             params![attempt_id, log_excerpt],
         )?;
         finish_attempt_update(tx, rows, attempt_id, query_ci_remediation)
+    }
+
+    /// Store the mint-time failure-detail JSON on a `ci_remediations` row.
+    /// Best-effort: overwriting is fine while the row is `pending`. `Ok(None)`
+    /// when the id is missing.
+    pub fn set_ci_remediation_failure_detail(
+        &self,
+        attempt_id: &str,
+        failure_detail: &str,
+    ) -> Result<Option<CiRemediation>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let rows = tx.execute(
+            "UPDATE ci_remediations
+                SET failure_detail = ?2
+              WHERE id = ?1",
+            params![attempt_id, failure_detail],
+        )?;
+        finish_attempt_update(tx, rows, attempt_id, query_ci_remediation)
+    }
+
+    /// Recent `failed_checks` JSON blobs on other `ci_remediations` rows,
+    /// newest first, used as a cheap same-check flakiness signal. Caps the
+    /// scan so mint never issues a heavy query.
+    pub fn recent_ci_remediation_failed_checks(
+        &self,
+        exclude_id: &str,
+        since_epoch: i64,
+        limit: u32,
+    ) -> Result<Vec<String>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT failed_checks FROM ci_remediations
+             WHERE id != ?1 AND CAST(created_at AS INTEGER) >= ?2
+             ORDER BY CAST(created_at AS INTEGER) DESC, id DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![exclude_id, since_epoch, limit], |row| row.get(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     /// Record the worker's post-log triage decision on a `running`

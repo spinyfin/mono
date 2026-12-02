@@ -409,6 +409,8 @@ fn read_family_outcomes_for_ledger(
         mut runs,
         mut post_merge_runs,
         mut run_experiment_matches,
+        mut ci_fix_run_metrics,
+        mut ci_fix_terminals,
     ) = (
         HashMap::new(),
         HashMap::new(),
@@ -516,6 +518,8 @@ fn read_family_outcomes_for_ledger(
             post_merge_runs = loaded.post_merge_runs;
             run_experiment_matches = loaded.run_experiment_matches;
         }
+        ci_fix_run_metrics = read_ci_fix_run_metrics(conn, &ids, &ci_fix_pattern)?;
+        ci_fix_terminals = read_ci_fix_terminals(conn, &ids)?;
     }
 
     Ok(families
@@ -526,6 +530,8 @@ fn read_family_outcomes_for_ledger(
             let merged_at_epoch_s = family.merged_at.as_deref().and_then(|s| s.parse::<i64>().ok());
             let ci_fix_loops =
                 ci_fix_revisions.remove(&root).unwrap_or(0) + ci_remediation_execs.remove(&root).unwrap_or(0);
+            let (ci_fix_run_tokens, ci_fix_run_wall_ms) = ci_fix_run_metrics.remove(&root).unwrap_or_default();
+            let (ci_fix_succeeded, ci_fix_attempts) = ci_fix_terminals.remove(&root).unwrap_or((0, 0));
             FamilyOutcomeRecord::builder()
                 .family_root(&root)
                 .maybe_opened_at_epoch_s(family.opened_at_epoch_s)
@@ -543,6 +549,10 @@ fn read_family_outcomes_for_ledger(
                 .runs(runs.remove(&root).unwrap_or_default())
                 .post_merge_runs(post_merge_runs.remove(&root).unwrap_or_default())
                 .run_experiment_matches(run_experiment_matches.remove(&root).unwrap_or_default())
+                .ci_fix_run_tokens(ci_fix_run_tokens)
+                .ci_fix_run_wall_ms(ci_fix_run_wall_ms)
+                .ci_fix_succeeded(ci_fix_succeeded)
+                .ci_fix_attempts(ci_fix_attempts)
                 .build()
         })
         .collect())
@@ -728,6 +738,86 @@ fn read_family_runs(conn: &Connection, ids: &str, include_open_and_post_merge: b
         post_merge_runs,
         run_experiment_matches,
     })
+}
+
+/// Per-family CI-fix run token totals and wall-clock milliseconds.
+type CiFixRunMetrics = HashMap<String, (Vec<i64>, Vec<i64>)>;
+
+/// Measured token totals and wall-clock milliseconds of CI-fix revision runs
+/// and `ci_remediation` executions, up to merge (or now for an open PR).
+fn read_ci_fix_run_metrics(conn: &Connection, ids: &str, ci_fix_pattern: &str) -> Result<CiFixRunMetrics> {
+    let mut metrics: CiFixRunMetrics = HashMap::new();
+    let queries = [
+        format!(
+            "{} SELECT roots.cycle_root_id, wr.input_tokens, wr.output_tokens,
+                    wr.cache_creation_tokens, wr.cache_read_tokens, wr.agent_active_ms
+             FROM roots
+             JOIN pr_family_outcomes o ON o.work_item_id = roots.cycle_root_id
+             JOIN tasks t ON t.id = roots.task_id AND t.kind = 'revision' AND t.created_via LIKE ?2
+             JOIN work_executions e ON e.work_item_id = t.id
+             JOIN work_runs wr ON wr.execution_id = e.id
+             WHERE {LAUNCHED} AND {BEFORE_MERGE}",
+            family_cte_of_bound_roots()
+        ),
+        format!(
+            "{} SELECT roots.cycle_root_id, wr.input_tokens, wr.output_tokens,
+                    wr.cache_creation_tokens, wr.cache_read_tokens, wr.agent_active_ms
+             FROM roots
+             JOIN pr_family_outcomes o ON o.work_item_id = roots.cycle_root_id
+             JOIN tasks t ON t.id = roots.task_id
+             JOIN work_executions e ON e.work_item_id = roots.task_id
+             JOIN work_runs wr ON wr.execution_id = e.id
+             WHERE e.kind = 'ci_remediation'
+               AND NOT (t.kind = 'revision' AND COALESCE(t.created_via, '') LIKE ?2)
+               AND {LAUNCHED} AND {BEFORE_MERGE}",
+            family_cte_of_bound_roots()
+        ),
+    ];
+    for sql in queries {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![ids, ci_fix_pattern], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+            ))
+        })?;
+        for row in rows {
+            let (root, input, output, cache_write, cache_read, wall_ms) = row?;
+            let entry = metrics.entry(root).or_default();
+            if input.is_some() || output.is_some() || cache_write.is_some() || cache_read.is_some() {
+                entry.0.push(
+                    input.unwrap_or(0) + output.unwrap_or(0) + cache_write.unwrap_or(0) + cache_read.unwrap_or(0),
+                );
+            }
+            if let Some(ms) = wall_ms {
+                entry.1.push(ms);
+            }
+        }
+    }
+    Ok(metrics)
+}
+
+/// Terminal CI-fix remediations (`succeeded` / `failed` / `retriggered`) and
+/// how many of those succeeded, up to merge (or now for an open PR).
+fn read_ci_fix_terminals(conn: &Connection, ids: &str) -> Result<HashMap<String, (u64, u64)>> {
+    Ok(conn
+        .prepare(&format!(
+            "{} SELECT roots.cycle_root_id,
+                    COUNT(DISTINCT CASE WHEN r.status = 'succeeded' THEN r.id END),
+                    COUNT(DISTINCT CASE WHEN r.status IN ('succeeded', 'failed', 'retriggered') THEN r.id END)
+             FROM roots
+             JOIN pr_family_outcomes o ON o.work_item_id = roots.cycle_root_id
+             JOIN ci_remediations r ON r.work_item_id = roots.task_id
+             WHERE (o.merged_at IS NULL OR CAST(r.created_at AS INTEGER) <= CAST(o.merged_at AS INTEGER))
+             GROUP BY roots.cycle_root_id",
+            family_cte_of_bound_roots()
+        ))?
+        .query_map([ids], |row| Ok((row.get::<_, String>(0)?, (row.get(1)?, row.get(2)?))))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 #[cfg(test)]

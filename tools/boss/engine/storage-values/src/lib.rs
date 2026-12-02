@@ -300,6 +300,20 @@ pub struct FamilyOutcomeRecord {
     /// evaluated at launch and none matched.
     #[builder(default)]
     pub run_experiment_matches: std::collections::BTreeMap<String, Vec<String>>,
+    /// Measured token totals of CI-fix revision runs and `ci_remediation`
+    /// executions up to the merge (or to now for an open PR).
+    #[builder(default)]
+    pub ci_fix_run_tokens: Vec<i64>,
+    /// Wall-clock milliseconds of those CI-fix runs that recorded
+    /// `agent_active_ms`.
+    #[builder(default)]
+    pub ci_fix_run_wall_ms: Vec<i64>,
+    /// Terminal CI-fix remediations whose status is `succeeded`.
+    #[builder(default)]
+    pub ci_fix_succeeded: u64,
+    /// Terminal CI-fix remediations (`succeeded` / `failed` / `retriggered`).
+    #[builder(default)]
+    pub ci_fix_attempts: u64,
 }
 
 #[derive(Debug, Clone, bon::Builder)]

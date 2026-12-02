@@ -760,6 +760,106 @@ fn ci_fix_loops_count_launched_ci_fix_revisions_and_ci_remediation_executions_up
 }
 
 #[test]
+fn ci_fix_run_metrics_and_next_ci_green_are_read_up_to_merge() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let (root, first) = family(&db, &product, "root", Some(ALPHA_TREATED));
+    set_times(&db, &first.id, 10);
+
+    let rev = make_revision(&db, &product, &root.id, "ci fix tokens");
+    sql(
+        &db,
+        "UPDATE tasks SET created_via = ?2 WHERE id = ?1",
+        params![rev.id, format!("{CREATED_VIA_CI_FIX_PREFIX}cir_tokens")],
+    );
+    let exec = create_ready_chore_execution(&db, &rev.id);
+    launch(&db, &exec, "claude", Some(ALPHA_TREATED));
+    set_times(&db, &exec.id, 20);
+    add_run(&db, &exec, 21, Some(100));
+    sql(
+        &db,
+        "UPDATE work_runs SET agent_active_ms = 5000 WHERE execution_id = ?1",
+        [&exec.id],
+    );
+
+    let attempt = db
+        .insert_ci_remediation(
+            CiRemediationInsertInput::builder()
+                .product_id(&product)
+                .work_item_id(&root.id)
+                .pr_url(PR)
+                .pr_number(1)
+                .head_branch("feature")
+                .head_sha_at_trigger("sha-green")
+                .attempt_kind("fix")
+                .consumes_budget(1)
+                .failed_checks("[]")
+                .failure_kind("pr_branch_ci")
+                .build(),
+        )
+        .unwrap()
+        .expect("remediation row");
+    sql(
+        &db,
+        "UPDATE ci_remediations SET status = 'succeeded', created_at = '30' WHERE id = ?1",
+        [&attempt.id],
+    );
+    let failed = db
+        .insert_ci_remediation(
+            CiRemediationInsertInput::builder()
+                .product_id(&product)
+                .work_item_id(&root.id)
+                .pr_url(PR)
+                .pr_number(1)
+                .head_branch("feature")
+                .head_sha_at_trigger("sha-red")
+                .attempt_kind("fix")
+                .consumes_budget(1)
+                .failed_checks("[]")
+                .failure_kind("pr_branch_ci")
+                .build(),
+        )
+        .unwrap()
+        .expect("failed remediation row");
+    sql(
+        &db,
+        "UPDATE ci_remediations SET status = 'failed', created_at = '35' WHERE id = ?1",
+        [&failed.id],
+    );
+    let late = db
+        .insert_ci_remediation(
+            CiRemediationInsertInput::builder()
+                .product_id(&product)
+                .work_item_id(&root.id)
+                .pr_url(PR)
+                .pr_number(1)
+                .head_branch("feature")
+                .head_sha_at_trigger("sha-late")
+                .attempt_kind("fix")
+                .consumes_budget(1)
+                .failed_checks("[]")
+                .failure_kind("pr_branch_ci")
+                .build(),
+        )
+        .unwrap()
+        .expect("late remediation row");
+    sql(
+        &db,
+        "UPDATE ci_remediations SET status = 'succeeded', created_at = '90' WHERE id = ?1",
+        [&late.id],
+    );
+
+    merge(&db, &root.id, 50);
+
+    let records = db.family_outcome_records(Some("alpha"), None, None).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].ci_fix_run_tokens, vec![100]);
+    assert_eq!(records[0].ci_fix_run_wall_ms, vec![5000]);
+    assert_eq!(records[0].ci_fix_succeeded, 1, "the post-merge success is excluded");
+    assert_eq!(records[0].ci_fix_attempts, 2, "succeeded + failed before merge");
+}
+
+#[test]
 fn window_bounds_filter_families_by_half_open_opened_at() {
     let (_dir, db) = open_db();
     let product = create_product(&db);

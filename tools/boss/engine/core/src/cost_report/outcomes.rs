@@ -481,6 +481,13 @@ fn compute_deltas(
             treatment.cache_read_tokens_per_merged_family,
             control.cache_read_tokens_per_merged_family,
         ))
+        .maybe_tokens_per_ci_fix_run(delta(treatment.tokens_per_ci_fix_run, control.tokens_per_ci_fix_run))
+        .maybe_median_ci_fix_wall_secs(delta(
+            treatment.median_ci_fix_wall_secs,
+            control.median_ci_fix_wall_secs,
+        ))
+        .maybe_next_ci_green_rate(delta(treatment.next_ci_green_rate, control.next_ci_green_rate))
+        .maybe_ci_fix_bandaid_rate(delta(treatment.ci_fix_bandaid_rate, control.ci_fix_bandaid_rate))
         .build()
 }
 
@@ -738,6 +745,27 @@ fn metrics_scoped(
         .merged_families_output_tokens_unmeasured(merged_families - measured_output_families)
         .maybe_cache_read_tokens_per_merged_family(ratio(measured_cache_read_tokens, measured_cache_read_families))
         .merged_families_cache_read_tokens_unmeasured(merged_families - measured_cache_read_families)
+        .maybe_tokens_per_ci_fix_run({
+            let tokens: u64 = cohort
+                .iter()
+                .flat_map(|family| family.ci_fix_run_tokens.iter())
+                .map(|&t| t as u64)
+                .sum();
+            let runs = cohort.iter().map(|family| family.ci_fix_run_tokens.len() as u64).sum();
+            ratio(tokens, runs)
+        })
+        .maybe_median_ci_fix_wall_secs({
+            let mut walls: Vec<i64> = cohort
+                .iter()
+                .flat_map(|family| family.ci_fix_run_wall_ms.iter().copied())
+                .collect();
+            median(&mut walls).map(|ms| ms / 1000.0)
+        })
+        .maybe_next_ci_green_rate({
+            let succeeded: u64 = cohort.iter().map(|family| family.ci_fix_succeeded).sum();
+            let attempts: u64 = cohort.iter().map(|family| family.ci_fix_attempts).sum();
+            ratio(succeeded, attempts)
+        })
         .build()
 }
 
@@ -1398,6 +1426,38 @@ mod tests {
         approx(deltas.review_findings_per_pr, -2.0);
         approx(deltas.post_merge_followups_per_merged_pr, -1.0);
         approx(deltas.tokens_per_merged_family, -300.0);
+        assert_eq!(deltas.tokens_per_ci_fix_run, None);
+        assert_eq!(deltas.median_ci_fix_wall_secs, None);
+        assert_eq!(deltas.next_ci_green_rate, None);
+        assert_eq!(deltas.ci_fix_bandaid_rate, None);
+    }
+
+    #[test]
+    fn ci_fix_run_metrics_fold_tokens_wall_and_next_ci_green() {
+        let mut treated = family(&[arm_val("treatment")]);
+        treated.ci_fix_run_tokens = vec![100, 300];
+        treated.ci_fix_run_wall_ms = vec![4_000, 6_000];
+        treated.ci_fix_succeeded = 1;
+        treated.ci_fix_attempts = 2;
+        let mut control = family(&[arm_val("control")]);
+        control.ci_fix_run_tokens = vec![200];
+        control.ci_fix_run_wall_ms = vec![10_000];
+        control.ci_fix_succeeded = 0;
+        control.ci_fix_attempts = 1;
+        let treatment = metrics(&[&treated]);
+        let control_m = metrics(&[&control]);
+        assert_eq!(treatment.tokens_per_ci_fix_run, Some(200.0));
+        assert_eq!(treatment.median_ci_fix_wall_secs, Some(5.0));
+        assert_eq!(treatment.next_ci_green_rate, Some(0.5));
+        assert_eq!(treatment.ci_fix_bandaid_rate, None);
+        assert_eq!(control_m.tokens_per_ci_fix_run, Some(200.0));
+        assert_eq!(control_m.median_ci_fix_wall_secs, Some(10.0));
+        assert_eq!(control_m.next_ci_green_rate, Some(0.0));
+        let deltas = compute_deltas(&treatment, &control_m);
+        assert_eq!(deltas.tokens_per_ci_fix_run, Some(0.0));
+        assert_eq!(deltas.median_ci_fix_wall_secs, Some(-5.0));
+        assert_eq!(deltas.next_ci_green_rate, Some(0.5));
+        assert_eq!(deltas.ci_fix_bandaid_rate, None);
     }
 
     #[test]

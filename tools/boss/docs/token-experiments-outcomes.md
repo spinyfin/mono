@@ -29,6 +29,7 @@ Every figure below comes from `boss cost experiment <key>`. Its definitions are 
 | `claude_lean_environment`    | Retired (restarted)             | Closed 2026-12-03; no outcome decision                                                    | Driver mix and arm imbalance; replaced by a fresh Claude-only window.                                                       |
 | `claude_lean_environment_v2` | `off`                           | None                                                                                      | Same treatment, Claude-only enrollment; ships inert.                                                                        |
 | `ci_fix_standard_tier`       | `split`                         | None yet                                                                                  | Split turned on 2026-12-01; no outcome yet.                                                                                 |
+| `ci_fix_detailed_brief`      | `off`                           | None                                                                                      | Ships inert; no family has recorded an arm.                                                                                 |
 | `investigation_routing`      | `off`                           | None                                                                                      | Never enabled; no family has recorded an arm.                                                                               |
 | `post_merge_review_slim`     | `off`                           | None                                                                                      | Never enabled; its guardrail report has not landed.                                                                         |
 | `revision_gate_bar`          | Not in the running build        | None                                                                                      | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                    |
@@ -201,6 +202,14 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 - **Status:** `split`, turned on 2026-12-01 (about 20:12 CT) by the repo owner. Merged inert in mono#3954 on 2026-11-30 (late evening CT), with the other two routing experiments.
 - **Outcome so far:** none yet; the split started at 20:12 CT. Its effect is read per CI-fix revision run (`boss cost rows`, stage `ci_fix_revision`, by model), with repeat CI-fix revisions per PR as the guardrail.
 - **Decision:** none yet. Running.
+
+### `ci_fix_detailed_brief`
+
+- **Lane:** none.
+- **What it is:** a CI-fix revision for a treated family launches with a detailed failure brief built at mint from Buildkite and GitHub (failing jobs, Bazel targets, a capped error excerpt, a cheap flakiness signal) instead of today's short check list and log tail. Gathering failure falls back to the control brief for that run. See [`token-experiments.md`](token-experiments.md#ci_fix_detailed_brief).
+- **Status:** `off`. Ships inert; no family has recorded either arm.
+- **Outcome so far:** none.
+- **Decision:** none.
 
 ### `investigation_routing`
 

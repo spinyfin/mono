@@ -1,0 +1,125 @@
+//! Treated CI-fix brief: detailed failure section vs today's control excerpt.
+
+use super::*;
+
+fn treated_prompt(attempt: &crate::work::CiRemediation) -> String {
+    let work_item = revision_task_with_created_via(None, "ci-fix:crm_frag_01");
+    compose_execution_prompt(
+        ExecutionPromptParams::builder()
+            .review_signal_checks(|_| &[])
+            .execution(&revision_execution("https://github.com/org/repo/pull/77"))
+            .work_item(&work_item)
+            .workspace_path(std::path::Path::new("/tmp/workspace"))
+            .ci_attempt(attempt)
+            .ci_fix_detailed_brief(true)
+            .pr_template_set(&crate::pr_template::PrTemplateSet::default())
+            .build(),
+    )
+}
+
+fn ok_detail_json() -> String {
+    crate::ci_log_reader::FailureDetail {
+        ok: true,
+        reason: None,
+        jobs: vec![crate::ci_log_reader::JobDetail {
+            name: "buildkite/flunge-ci".into(),
+            conclusion: "FAILURE".into(),
+            url: "https://buildkite.com/flunge/mono/builds/42".into(),
+            job_id: Some("job-1".into()),
+            provider: "buildkite".into(),
+            agent: Some("bk-agent-7".into()),
+            os: Some("macos".into()),
+            targets: vec![crate::ci_log_reader::TargetDetail {
+                label: "//tools/boss/engine/core:memory_budget_test".into(),
+                status: "FAIL".into(),
+                error: Some(
+                    "FAIL: //tools/boss/engine/core:memory_budget_test (Exit 1)\nassertion failed: rss < budget".into(),
+                ),
+            }],
+        }],
+        recent_same_check: vec![crate::ci_log_reader::RecentCheckFailure {
+            name: "buildkite/flunge-ci".into(),
+            prior_failures: 2,
+        }],
+    }
+    .to_json()
+}
+
+#[test]
+fn treated_ci_fix_brief_renders_jobs_targets_and_guardrails() {
+    let mut attempt = sample_ci_attempt();
+    attempt.failure_detail = Some(ok_detail_json());
+    let prompt = treated_prompt(&attempt);
+    for required in [
+        "### Detailed failure",
+        "`buildkite/flunge-ci`",
+        "https://buildkite.com/flunge/mono/builds/42",
+        "host/agent: `bk-agent-7`",
+        "OS: `macos`",
+        "`//tools/boss/engine/core:memory_budget_test` **FAIL**",
+        "assertion failed: rss < budget",
+        "failed 2 time(s) recently",
+        "### Guardrails",
+        "Do not raise budgets, thresholds or timeouts",
+        "stop and report the evidence",
+        "The mint-time failure detail is in **Detailed failure** above",
+    ] {
+        assert!(prompt.contains(required), "missing {required}:\n{prompt}");
+    }
+    assert!(
+        !prompt.contains("ERROR: test failed at line 42"),
+        "treated brief must not dump the control 100-line tail:\n{prompt}",
+    );
+    assert!(
+        !prompt.contains("### Failing required checks"),
+        "treated brief replaces the check list:\n{prompt}",
+    );
+    assert!(
+        prompt.contains("A revision never opens a new PR."),
+        "playbook spine must remain:\n{prompt}",
+    );
+    for hidden in ["treatment", "control arm", "ci_fix_detailed_brief"] {
+        assert!(!prompt.contains(hidden), "prompt must not name {hidden}:\n{prompt}",);
+    }
+}
+
+#[test]
+fn treated_ci_fix_brief_falls_back_to_control_when_detail_is_not_ok() {
+    let mut attempt = sample_ci_attempt();
+    attempt.failure_detail = Some(r#"{"ok":false,"reason":"log_fetch_failed"}"#.into());
+    let prompt = treated_prompt(&attempt);
+    assert!(
+        prompt.contains("### Failing required checks"),
+        "fallback must keep today's check list:\n{prompt}",
+    );
+    assert!(
+        prompt.contains("ERROR: test failed at line 42"),
+        "fallback must keep today's log tail:\n{prompt}",
+    );
+    assert!(
+        !prompt.contains("### Detailed failure"),
+        "fallback must not render a detailed section:\n{prompt}",
+    );
+}
+
+#[test]
+fn untreated_ci_fix_brief_keeps_control_even_when_detail_json_is_present() {
+    let mut attempt = sample_ci_attempt();
+    attempt.failure_detail = Some(ok_detail_json());
+    let work_item = revision_task_with_created_via(None, "ci-fix:crm_frag_01");
+    let prompt = compose_execution_prompt(
+        ExecutionPromptParams::builder()
+            .review_signal_checks(|_| &[])
+            .execution(&revision_execution("https://github.com/org/repo/pull/77"))
+            .work_item(&work_item)
+            .workspace_path(std::path::Path::new("/tmp/workspace"))
+            .ci_attempt(&attempt)
+            .ci_fix_detailed_brief(false)
+            .pr_template_set(&crate::pr_template::PrTemplateSet::default())
+            .build(),
+    );
+    assert!(prompt.contains("### Failing required checks"));
+    assert!(prompt.contains("ERROR: test failed at line 42"));
+    assert!(!prompt.contains("### Detailed failure"));
+    assert!(!prompt.contains("### Guardrails"));
+}

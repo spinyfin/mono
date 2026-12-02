@@ -32,9 +32,14 @@ use async_trait::async_trait;
 use tokio::process::Command;
 
 pub mod bandaid;
+pub mod failure_detail;
 pub mod transient;
 
 pub use boss_github::CiProvider;
+pub use failure_detail::{
+    CONTROL_EXCERPT_LINES, CollectedFailureDetail, FailureDetail, JobDetail, RecentCheckFailure, TargetDetail,
+    collect_failure_detail, control_excerpt, count_recent_same_checks, format_detailed_brief, is_bandaid_change,
+};
 
 /// Reader + retrigger surface for one CI provider's failing-job
 /// signals. The engine implements one reader per known provider; an

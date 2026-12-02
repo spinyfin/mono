@@ -597,6 +597,22 @@ pub struct FamilyOutcomeMetrics {
     #[serde(default)]
     #[builder(default)]
     pub merged_families_cache_read_tokens_unmeasured: u64,
+    /// Mean tokens per measured CI-fix run (CI-fix revision runs and
+    /// `ci_remediation` executions); `None` when no such run is measured.
+    #[serde(default)]
+    pub tokens_per_ci_fix_run: Option<f64>,
+    /// Median wall-clock seconds of those CI-fix runs (`agent_active_ms`);
+    /// `None` when none recorded a duration.
+    #[serde(default)]
+    pub median_ci_fix_wall_secs: Option<f64>,
+    /// Share of terminal CI-fix remediations whose next CI went green
+    /// (`succeeded` / terminal attempts); `None` when none finished.
+    #[serde(default)]
+    pub next_ci_green_rate: Option<f64>,
+    /// Share of completed CI-fix diffs that only touched timeouts, budgets,
+    /// or test tags. `None` until a completion hook records the rate.
+    #[serde(default)]
+    pub ci_fix_bandaid_rate: Option<f64>,
 }
 
 /// Treatment-minus-control deltas for each metric on [`FamilyOutcomeMetrics`].
@@ -653,6 +669,14 @@ pub struct ExperimentOutcomeDeltas {
     /// stage/predicate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub affected_stage_runs: Option<AffectedStageRunDeltas>,
+    #[serde(default)]
+    pub tokens_per_ci_fix_run: Option<f64>,
+    #[serde(default)]
+    pub median_ci_fix_wall_secs: Option<f64>,
+    #[serde(default)]
+    pub next_ci_green_rate: Option<f64>,
+    #[serde(default)]
+    pub ci_fix_bandaid_rate: Option<f64>,
 }
 
 /// Treatment-minus-control tokens per merged family for one pipeline stage.

@@ -360,6 +360,64 @@ fn set_ci_remediation_log_excerpt_no_ops_on_unknown_id() {
     assert!(result.is_none(), "unknown id returns Ok(None)");
 }
 
+#[test]
+fn set_ci_remediation_failure_detail_stores_and_overwrites() {
+    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let product = make_product(&db, "cir-detail");
+    let chore = create_test_chore(&db, product.clone(), "detail").id;
+    let attempt = seed_pending_remediation(&db, &product, &chore, "sha-detail-1");
+
+    let first = db
+        .set_ci_remediation_failure_detail(&attempt, r#"{"ok":true}"#)
+        .unwrap()
+        .expect("detail lands on a known attempt");
+    assert_eq!(first.failure_detail.as_deref(), Some(r#"{"ok":true}"#));
+
+    let second = db
+        .set_ci_remediation_failure_detail(&attempt, r#"{"ok":false,"reason":"log_fetch_failed"}"#)
+        .unwrap()
+        .expect("overwrite lands");
+    assert_eq!(
+        second.failure_detail.as_deref(),
+        Some(r#"{"ok":false,"reason":"log_fetch_failed"}"#),
+        "a second call overwrites the snapshot"
+    );
+}
+
+#[test]
+fn set_ci_remediation_failure_detail_no_ops_on_unknown_id() {
+    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let result = db
+        .set_ci_remediation_failure_detail("cir-nope", r#"{"ok":false}"#)
+        .unwrap();
+    assert!(result.is_none(), "unknown id returns Ok(None)");
+}
+
+#[test]
+fn recent_ci_remediation_failed_checks_skips_self_and_caps() {
+    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let product = make_product(&db, "cir-recent");
+    let chore = create_test_chore(&db, product.clone(), "recent").id;
+    let older = seed_pending_remediation(&db, &product, &chore, "sha-recent-1");
+    let newer = seed_pending_remediation(&db, &product, &chore, "sha-recent-2");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE ci_remediations SET failed_checks = ?2, created_at = ?3 WHERE id = ?1",
+            params![older, r#"[{"name":"ci/old"}]"#, "100"],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE ci_remediations SET failed_checks = ?2, created_at = ?3 WHERE id = ?1",
+            params![newer, r#"[{"name":"ci/new"}]"#, "200"],
+        )
+        .unwrap();
+    let recent = db.recent_ci_remediation_failed_checks(&newer, 50, 10).unwrap();
+    assert_eq!(recent, vec![r#"[{"name":"ci/old"}]"#]);
+}
+
 // ── set_ci_remediation_triage_class ────────────────────────────────────────
 
 /// Happy path + overwrite: the triage class is recorded and a later call

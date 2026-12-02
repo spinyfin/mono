@@ -18,6 +18,8 @@ use super::work_item::{project_details, work_item_details, work_item_name, work_
 mod block_boundary;
 #[path = "prompt/ci_as_build.rs"]
 mod ci_as_build;
+#[path = "prompt/ci_fix_detailed.rs"]
+mod ci_fix_detailed;
 #[path = "prompt/ci_monitoring.rs"]
 mod ci_monitoring;
 #[path = "prompt/conflict_ground_truth.rs"]
@@ -146,6 +148,11 @@ pub(super) struct ExecutionPromptParams<'a> {
     /// that runs Buildkite CI; anywhere else it is ignored.
     #[builder(default)]
     ci_as_build: bool,
+    /// When true, a CI-fix revision prompt uses the mint-time detailed
+    /// failure brief instead of today's check list and log tail. Set from
+    /// the `ci_fix_detailed_brief` arm recorded at launch.
+    #[builder(default)]
+    ci_fix_detailed_brief: bool,
 }
 
 /// The structured-output payload this execution's prompt is built around —
@@ -270,6 +277,7 @@ fn compose_execution_prompt_body(params: ExecutionPromptParams<'_>) -> String {
         remote_workspace,
         terse_worker_output: _,
         ci_as_build,
+        ci_fix_detailed_brief,
     } = params;
     let bazel_workspace = if remote_workspace {
         bazel_workspace
@@ -420,6 +428,7 @@ fn compose_execution_prompt_body(params: ExecutionPromptParams<'_>) -> String {
                     bazel_workspace,
                     remote_workspace,
                     ci_as_build,
+                    ci_fix_detailed_brief,
                 ),
             ));
         }
@@ -1763,7 +1772,7 @@ fn compose_revision_directive(
     merge_order_preservation: &[String],
     // (recovered_work, worker_signal_proposals_seam_enabled,
     //  deferred_scope_proposals_seam_enabled, run_done_proposals_seam_enabled,
-    //  bazel_workspace, remote_workspace, ci_as_build)
+    //  bazel_workspace, remote_workspace, ci_as_build, ci_fix_detailed_brief)
     // — bundled to keep the parameter count under clippy::too_many_arguments.
     recovery_and_proposals: (bool, bool, bool, bool, Option<bool>, bool, bool),
 ) -> String {
@@ -1775,6 +1784,7 @@ fn compose_revision_directive(
         bazel_workspace,
         remote_workspace,
         ci_as_build,
+        ci_fix_detailed_brief,
     ) = recovery_and_proposals;
     let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
     let parent_pr_url = execution.pr_url.as_deref().unwrap_or("(unknown)");
@@ -2020,7 +2030,11 @@ fn compose_revision_directive(
         out.push_str(&compose_merge_order_preservation_fragment(merge_order_preservation));
     }
     if let Some(attempt) = ci_attempt {
-        out.push_str(&compose_ci_remediation_fragment(attempt, bazel_workspace));
+        out.push_str(&compose_ci_remediation_fragment(
+            attempt,
+            bazel_workspace,
+            ci_fix_detailed_brief,
+        ));
     }
     out
 }
@@ -2464,11 +2478,16 @@ fn compose_conflict_resolution_fragment(
 /// that the worker needs to fix the failing CI — identical in content to the
 /// bespoke `compose_ci_remediation_prompt` except that the branch/push spine
 /// is already covered by the shared revision directive.
-fn compose_ci_remediation_fragment(attempt: &CiRemediation, bazel_workspace: Option<bool>) -> String {
+fn compose_ci_remediation_fragment(attempt: &CiRemediation, bazel_workspace: Option<bool>, detailed: bool) -> String {
     if crate::work::queue_ci_evidence::queue_ci_verification_required(attempt) {
         return compose_queue_ci_fragment(attempt, bazel_workspace);
     }
     let is_trunk_eviction = attempt.failure_kind.as_deref() == Some("trunk_queue_eviction");
+    let detailed_section = if detailed {
+        ci_fix_detailed::try_render_detailed_failure(attempt)
+    } else {
+        None
+    };
     let mut out = String::new();
     out.push_str("\n---\n\n");
 
@@ -2498,7 +2517,6 @@ fn compose_ci_remediation_fragment(attempt: &CiRemediation, bazel_workspace: Opt
     ));
     out.push_str(&format!("**Attempt id**: `{}`\n\n", attempt.id));
 
-    out.push_str("### Failing required checks\n\n");
     let captured_checks = render_failed_checks_markdown(&attempt.failed_checks);
     // A Trunk eviction with nothing captured is the shape that destroyed
     // flunge#1137: the engine could not name a failing build, the prompt
@@ -2509,12 +2527,16 @@ fn compose_ci_remediation_fragment(attempt: &CiRemediation, bazel_workspace: Opt
     // *may* land with empty checks when evidence enrichment misses; that
     // path returns early into the queue CI fragment, never the Trunk bail-out.
     let trunk_eviction_without_evidence = is_trunk_eviction && captured_checks.is_none();
-    match captured_checks {
-        Some(md) => out.push_str(&md),
-        None => {
-            if is_trunk_eviction {
-                out.push_str(&format!(
-                    "_The engine did not capture the failing checks for this Trunk queue eviction. \
+    if let Some(md) = detailed_section.as_deref() {
+        out.push_str(md);
+    } else {
+        out.push_str("### Failing required checks\n\n");
+        match captured_checks {
+            Some(md) => out.push_str(&md),
+            None => {
+                if is_trunk_eviction {
+                    out.push_str(&format!(
+                        "_The engine did not capture the failing checks for this Trunk queue eviction. \
                      Do NOT use `gh pr checks` — it shows the PR-head checks, which are green. \
                      Instead, discover the failing build directly on Buildkite (org-wide, since more \
                      than one pipeline may build the episode branch): \
@@ -2525,17 +2547,18 @@ fn compose_ci_remediation_fragment(attempt: &CiRemediation, bazel_workspace: Opt
                      especially an empty or truncated one — is not proof no such build exists.** Page \
                      with `&page=N` until a page comes back with fewer than `per_page` results, or state \
                      explicitly how many pages you searched, before concluding there is none._\n",
-                    pr_num = attempt.pr_number,
-                ));
-            } else {
-                out.push_str(
-                    "_The engine did not record a parseable `failed_checks` blob for this attempt. \
+                        pr_num = attempt.pr_number,
+                    ));
+                } else {
+                    out.push_str(
+                        "_The engine did not record a parseable `failed_checks` blob for this attempt. \
                      Read `gh pr checks` to enumerate the failing required checks before deciding the fix._\n",
-                );
+                    );
+                }
             }
         }
+        out.push('\n');
     }
-    out.push('\n');
 
     if let Some(bk_cmds) = render_bk_log_commands(&attempt.failed_checks) {
         out.push_str(&bk_cmds);
@@ -2684,19 +2707,26 @@ fn compose_ci_remediation_fragment(attempt: &CiRemediation, bazel_workspace: Opt
         );
 
         out.push_str("**Step 2 — Read the log, classify, fix, push.**\n\n");
-        out.push_str("Engine-collected log excerpt (failing job tail):\n\n");
-        match attempt.log_excerpt.as_deref().map(str::trim) {
-            Some(tail) if !tail.is_empty() => {
-                out.push_str("```\n");
-                out.push_str(tail);
-                out.push_str("\n```\n\n");
-            }
-            _ => {
-                out.push_str(
-                    "_The engine's pre-spawn log fetch did not produce an excerpt for this attempt. \
+        if detailed_section.is_some() {
+            out.push_str(
+                "The mint-time failure detail is in **Detailed failure** above. Classify from that \
+                 evidence; fetch a fuller log only if the excerpt is not decisive.\n\n",
+            );
+        } else {
+            out.push_str("Engine-collected log excerpt (failing job tail):\n\n");
+            match attempt.log_excerpt.as_deref().map(str::trim) {
+                Some(tail) if !tail.is_empty() => {
+                    out.push_str("```\n");
+                    out.push_str(tail);
+                    out.push_str("\n```\n\n");
+                }
+                _ => {
+                    out.push_str(
+                        "_The engine's pre-spawn log fetch did not produce an excerpt for this attempt. \
                      Use the ready-to-run commands above (`bk job log --pipeline …`) or \
                      `gh run view --log-failed --job <job-id>` (job id from the failing check URL)._\n\n",
-                );
+                    );
+                }
             }
         }
         out.push_str(
