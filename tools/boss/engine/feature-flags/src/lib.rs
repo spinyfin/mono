@@ -62,8 +62,8 @@ pub use experiments::{
     POST_MERGE_REVIEW_SLIM_EXPERIMENT, REVIEW_GUIDE_WHEN_READY_AB_SPLIT_FLAG, REVIEW_GUIDE_WHEN_READY_EXPERIMENT,
     REVISION_GATE_BAR_AB_SPLIT_FLAG, REVISION_GATE_BAR_EXPERIMENT, SUPERVISOR_STANDARD_TIER_AB_SPLIT_FLAG,
     SUPERVISOR_STANDARD_TIER_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG, TREATMENT_BUCKET_LIMIT,
-    WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, WORKER_AUTOCOMPACT_EXPERIMENT, ab_split_flag_name, assign_arm,
-    experiment_state, is_valid_key, list_experiments, resolve_arms, resolve_coordinator_arms,
+    WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, WORKER_AUTOCOMPACT_EXPERIMENT, ab_split_flag_name, assign_arm, experiment_state,
+    is_valid_key, list_experiments, resolve_arms, resolve_coordinator_arms,
 };
 
 /// One feature flag entry in the registry. The registry is the
