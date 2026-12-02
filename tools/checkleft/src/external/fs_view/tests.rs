@@ -8,6 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Once;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
@@ -21,12 +23,15 @@ use wasmtime_wasi::p2::bindings::sync::filesystem::types::{
 };
 
 use crate::external::sandbox::{
-    AccessScope, CopyMode, HostCeiling, create_sandbox, materialize_allowlist, sandbox_base_dir,
+    AccessScope, CopyMode, HostCeiling, create_sandbox, materialize_allowlist, sweep_stale_sandbox_cache_with,
 };
 use crate::input::{ChangeKind, ChangeSet, ChangedFile, SourceTree};
 use crate::source_tree::LocalSourceTree;
 
-use super::{CheckFilesystem, FilteredFsView, GuestWasi, RepoView, ViewBuild, prepare_check_filesystem};
+use super::{
+    CheckFilesystem, FileState, FilteredFsView, GuestWasi, RepoView, ViewBuild, classify_one, prepare_check_filesystem,
+    prepare_check_filesystem_with_sweep,
+};
 
 type Fd = Resource<wasi_fs::Descriptor>;
 
@@ -810,35 +815,57 @@ fn files_that_vanish_before_indexing_are_skipped() {
 // --- Stale sandbox sweep on the view path ---
 
 #[test]
-fn a_view_run_sweeps_stale_sandbox_directories() {
-    let Some(base) = sandbox_base_dir() else {
-        // No platform cache dir (minimal container): nothing to sweep.
-        return;
-    };
-
-    let unique = format!("clsandbox-view-sweep-{}", std::process::id());
-    let stale = base.join(format!("{unique}-stale"));
-    let fresh = base.join(format!("{unique}-fresh"));
-    fs::create_dir(&stale).expect("create stale sandbox dir");
+fn a_view_run_sweeps_stale_sandbox_directories_once() {
+    let base = tempdir().expect("create cache dir");
+    let stale_first = base.path().join("clsandbox-stale-first");
+    let fresh = base.path().join("clsandbox-fresh");
+    fs::create_dir(&stale_first).expect("create stale sandbox dir");
     fs::create_dir(&fresh).expect("create fresh sandbox dir");
-    struct Cleanup(Vec<PathBuf>);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            for path in &self.0 {
-                let _ = fs::remove_dir_all(path);
-            }
-        }
-    }
-    let _cleanup = Cleanup(vec![stale.clone(), fresh.clone()]);
 
     let old_time = filetime::FileTime::from_system_time(SystemTime::now() - Duration::from_secs(48 * 60 * 60));
-    filetime::set_file_mtime(&stale, old_time).expect("age the stale sandbox");
+    filetime::set_file_mtime(&stale_first, old_time).expect("age the stale sandbox");
 
     let (dir, tree) = checkout();
-    let _view = view_for(&dir, &tree, &["README.md"], AccessScope::ModifiedOnly);
+    let ceiling = HostCeiling::new(dir.path());
+    let cs = changeset(&["README.md"]);
+    let gate = Once::new();
+    let sweep_lookups = AtomicUsize::new(0);
 
-    assert!(!stale.exists(), "a view run must sweep stale clsandbox directories");
+    let first = prepare_check_filesystem_with_sweep(&cs, AccessScope::ModifiedOnly, &tree, &ceiling, || {
+        sweep_stale_sandbox_cache_with(&gate, || {
+            sweep_lookups.fetch_add(1, Ordering::Relaxed);
+            Some(base.path().to_path_buf())
+        });
+    })
+    .expect("first view preparation");
+    assert!(matches!(first, CheckFilesystem::View(_)));
+    assert_eq!(sweep_lookups.load(Ordering::Relaxed), 1);
+    assert!(
+        !stale_first.exists(),
+        "first view run must sweep stale clsandbox directories"
+    );
     assert!(fresh.exists(), "a view run must keep fresh clsandbox directories");
+
+    // A second stale directory appearing after the initial sweep must not be
+    // touched by subsequent view preparations sharing the same Once gate.
+    let stale_second = base.path().join("clsandbox-stale-second");
+    fs::create_dir(&stale_second).expect("create second stale sandbox dir");
+    filetime::set_file_mtime(&stale_second, old_time).expect("age the second stale sandbox");
+
+    let second = prepare_check_filesystem_with_sweep(&cs, AccessScope::ModifiedOnly, &tree, &ceiling, || {
+        sweep_stale_sandbox_cache_with(&gate, || {
+            sweep_lookups.fetch_add(1, Ordering::Relaxed);
+            Some(base.path().to_path_buf())
+        });
+    })
+    .expect("second view preparation");
+    assert!(matches!(second, CheckFilesystem::View(_)));
+    assert_eq!(
+        sweep_lookups.load(Ordering::Relaxed),
+        1,
+        "subsequent view runs must not repeat the stale-sandbox sweep"
+    );
+    assert!(stale_second.exists(), "second view run must not re-sweep the cache dir");
 }
 
 // --- Source trees that are not the checkout on disk ---
@@ -934,9 +961,10 @@ impl SourceTree for OverlayTree {
 #[test]
 fn not_on_disk_fallback_reason_names_the_offending_path() {
     let (dir, disk) = checkout();
-    // `zz-virtual.rs` sorts after every on-disk tracked path. If skipped
-    // files were reported as `NotOnDisk`, the reason would name `README.md`
-    // (first in allowlist order) instead of the file that is actually missing.
+    // `zz-virtual.rs` sorts after every on-disk tracked path. Drive the
+    // classifier in reverse order so `zz-virtual.rs` trips `not_on_disk` first
+    // and every earlier on-disk entry deterministically lands in
+    // `FileState::Skipped` (without relying on rayon thread scheduling).
     let tree = OverlayTree {
         disk,
         extra: BTreeMap::from([(PathBuf::from("zz-virtual.rs"), b"fn virtual() {}".to_vec())]),
@@ -944,7 +972,28 @@ fn not_on_disk_fallback_reason_names_the_offending_path() {
     let mut allowlist: Vec<PathBuf> = TRACKED.iter().map(PathBuf::from).collect();
     allowlist.push(PathBuf::from("zz-virtual.rs"));
 
-    let built = RepoView::build(&allowlist, dir.path(), &tree).expect("build");
+    let mut saw_earlier_skipped = false;
+    let built = RepoView::build_with_classifier(&allowlist, dir.path(), |root, paths, guest_paths, dirs| {
+        let not_on_disk = AtomicBool::new(false);
+        let mut states: Vec<Result<FileState>> = paths
+            .iter()
+            .zip(guest_paths.iter())
+            .rev()
+            .map(|(path, guest_path)| classify_one(root, path, guest_path, dirs, &tree, &not_on_disk))
+            .collect();
+        states.reverse();
+        saw_earlier_skipped = matches!(states.first(), Some(Ok(FileState::Skipped)));
+        assert!(
+            matches!(states.last(), Some(Ok(FileState::NotOnDisk))),
+            "the virtual entry must be classified as NotOnDisk"
+        );
+        states
+    })
+    .expect("build with deterministic classifier");
+    assert!(
+        saw_earlier_skipped,
+        "an earlier on-disk entry must have been skipped after NotOnDisk"
+    );
     let ViewBuild::NotDiskBacked(reason) = built else {
         panic!("a tree with content not in the checkout must fall back, not build a view");
     };
@@ -953,8 +1002,22 @@ fn not_on_disk_fallback_reason_names_the_offending_path() {
         "reason must name the file that is not on disk, got: {reason}"
     );
     assert!(
-        !reason.contains("README.md"),
-        "reason must not name an on-disk file skipped by the parallel pass, got: {reason}"
+        !reason.contains(TRACKED[0]),
+        "reason must not name an earlier skipped on-disk file, got: {reason}"
+    );
+
+    // Also exercise the real parallel `RepoView::build` path end-to-end.
+    let parallel_built = RepoView::build(&allowlist, dir.path(), &tree).expect("parallel build");
+    let ViewBuild::NotDiskBacked(parallel_reason) = parallel_built else {
+        panic!("a tree with content not in the checkout must fall back, not build a view");
+    };
+    assert!(
+        parallel_reason.contains("zz-virtual.rs"),
+        "parallel reason must name the file that is not on disk, got: {parallel_reason}"
+    );
+    assert!(
+        !parallel_reason.contains("README.md"),
+        "parallel reason must not name an on-disk file, got: {parallel_reason}"
     );
 }
 
