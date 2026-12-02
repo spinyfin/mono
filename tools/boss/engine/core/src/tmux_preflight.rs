@@ -50,7 +50,10 @@ impl TmuxPreflight {
         };
         match Tmux::from_path_with_socket(program, "/unused-version-probe.sock") {
             Ok(tmux) => crate::tmux_health::installed_warning(&tmux).await,
-            Err(error) => crate::tmux_health::version_warning("Installed tmux", &error.to_string()),
+            Err(error) => Some(crate::tmux_health::check_failed_issue(
+                "Installed tmux",
+                &format!("version probe failed: {error}"),
+            )),
         }
     }
 

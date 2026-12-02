@@ -29,21 +29,27 @@ impl ServerState {
     }
 
     async fn refresh_tmux_health(self: &Arc<Self>, servers: &mut Vec<boss_tmux::Tmux>) {
+        use boss_engine_runtime::tmux_health::{SUSTAINED_FAILURE_REFRESHES as N, VersionProbe};
         let mut issues = Vec::new();
+        let mut tracker = self.tmux_probe_tracker.lock().await;
         match boss_tmux::Tmux::resolve(&self.tmux_socket_path) {
             Ok(tmux) => {
-                issues.extend(boss_engine_runtime::tmux_health::installed_warning(&tmux).await);
+                let probe = boss_engine_runtime::tmux_health::probe_installed(&tmux).await;
+                issues.extend(tracker.evaluate("Installed tmux", probe, N));
                 servers.retain(|old| old.socket_path() != tmux.socket_path());
                 servers.push(tmux);
             }
-            Err(error) => issues.extend(boss_engine_runtime::tmux_health::version_warning(
+            Err(error) => issues.extend(tracker.evaluate(
                 "Installed tmux",
-                &error.to_string(),
+                VersionProbe::Failed(format!("version probe failed: {error}")),
+                N,
             )),
         }
         for server in servers.iter() {
-            issues.extend(boss_engine_runtime::tmux_health::server_warning(server).await);
+            let probe = boss_engine_runtime::tmux_health::probe_server(server).await;
+            issues.extend(tracker.evaluate("Running tmux server", probe, N));
         }
+        drop(tracker);
         let issues = merge_warnings(issues);
         let changed = {
             let mut current = self.tmux_health_issues.write().expect("tmux health lock poisoned");
@@ -60,17 +66,19 @@ impl ServerState {
     }
 }
 
-// The app identifies issues by kind; retain evidence from every source in one entry.
+// The app identifies issues by kind; retain evidence from every source of a kind in one entry.
 fn merge_warnings(issues: Vec<boss_protocol::EngineHealthIssue>) -> Vec<boss_protocol::EngineHealthIssue> {
-    issues
-        .into_iter()
-        .reduce(|mut combined, issue| {
-            combined.body.push_str("\n\n");
-            combined.body.push_str(&issue.body);
-            combined
-        })
-        .into_iter()
-        .collect()
+    let mut merged: Vec<boss_protocol::EngineHealthIssue> = Vec::new();
+    for issue in issues {
+        match merged.iter_mut().find(|existing| existing.kind == issue.kind) {
+            Some(existing) => {
+                existing.body.push_str("\n\n");
+                existing.body.push_str(&issue.body);
+            }
+            None => merged.push(issue),
+        }
+    }
+    merged
 }
 
 #[cfg(test)]

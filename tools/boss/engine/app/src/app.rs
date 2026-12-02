@@ -753,6 +753,9 @@ struct ServerState {
     tmux_preflight: Arc<std::sync::RwLock<boss_engine_runtime::tmux_preflight::TmuxPreflight>>,
     #[builder(default)]
     tmux_health_issues: std::sync::RwLock<Vec<boss_protocol::EngineHealthIssue>>,
+    /// Consecutive tmux version-probe failures, so transient ones raise nothing.
+    #[builder(default)]
+    tmux_probe_tracker: tokio::sync::Mutex<boss_engine_runtime::tmux_health::ProbeTracker>,
     /// Progression's launch backoff, published by the progression sweep.
     #[builder(default = boss_engine_runtime::progression_sweep::launch_backoff_signal())]
     progression_launch_backoff: Arc<boss_engine_runtime::progression_sweep::LaunchBackoffSignal>,
