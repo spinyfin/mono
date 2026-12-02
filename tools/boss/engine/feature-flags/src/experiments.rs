@@ -622,7 +622,11 @@ impl ExperimentArmSet {
     /// Control is rewritten as well as treatment so both arms lose such
     /// executions alike. A key that is already stopped stays stopped, even if
     /// the experiment has been turned back on since: a later start is not
-    /// picked up by an execution that has already launched.
+    /// picked up by an execution that has already launched. A retired
+    /// (adopted or dropped) experiment's key keeps its recorded arm because
+    /// that arm is history, not a stopped experiment:
+    /// [`FeatureFlagsStore::stop_experiments_not_running`] treats those keys
+    /// as still running.
     pub fn stop_where_not_running(&mut self, mut is_running: impl FnMut(&str) -> bool) {
         for (key, arm) in &mut self.0 {
             if *arm != ExperimentArm::Stopped && !is_running(key) {
@@ -760,7 +764,9 @@ impl FeatureFlagsStore {
     }
 
     /// Rewrite every key of `arms` whose experiment is not running now to
-    /// [`ExperimentArm::Stopped`]. See [`ExperimentArmSet::stop_where_not_running`].
+    /// [`ExperimentArm::Stopped`]. A retired (adopted or dropped) experiment's
+    /// key keeps its recorded arm because that arm is history, not a stopped
+    /// experiment. See [`ExperimentArmSet::stop_where_not_running`].
     pub fn stop_experiments_not_running(&self, arms: &mut ExperimentArmSet) {
         // A retired key's recorded arm is history, not a stopped experiment.
         arms.stop_where_not_running(|key| retired_experiment(key).is_some() || self.experiment_state(key).is_running());

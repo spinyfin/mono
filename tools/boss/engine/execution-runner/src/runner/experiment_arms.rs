@@ -11,7 +11,9 @@
 //! - **Later run of an execution that recorded arms.** The stored set is reused,
 //!   so the record stays true across a retry, with one change: a key whose
 //!   experiment is no longer running becomes `stopped`, whichever arm it held,
-//!   and is not treated. A key that started after the first launch is not added.
+//!   and is not treated. A retired (adopted or dropped) experiment's key keeps
+//!   its recorded arm because that arm is history, not a stopped experiment.
+//!   A key that started after the first launch is not added.
 //! - **Later run of an execution that recorded no arms** (it launched before the
 //!   column existed). Nothing is treated and nothing is added: a run that cannot
 //!   be recorded must not be changed.
