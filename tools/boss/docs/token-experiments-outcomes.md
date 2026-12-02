@@ -23,7 +23,7 @@ Every figure below comes from `boss cost experiment <key>`. Its definitions are 
 | Experiment                 | Status (2026-12-01)             | Decision                                                                                  | One-line outcome                                                                                                            |
 | -------------------------- | ------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | `worker_autocompact`       | `all`                           | Adopted: on for all, 2026-12-01                                                           | About −40% tokens per merged family at the decision (−30% now), quality neutral to better.                                  |
-| `batched_search`           | `off`                           | Failed, 2026-12-01; flag turned off                                                       | Tokens per merged family +11% (+3.0M); the rule barely changed behaviour and the excess was Codex polling outliers.         |
+| `batched_search`           | retired                         | Failed, 2026-12-01; dropped from the registry                                             | Tokens per merged family +11% (+3.0M); the rule barely changed behaviour and the excess was Codex polling outliers.         |
 | `delta_rereview`           | `split` (re-enabled 2026-12-01) | Failure call withdrawn after postmortem; re-running until the token-measurement fix lands | +41% tokens per merged family on the mean, but review-stage tokens fell as designed; the excess is outliers outside review. |
 | `supervisor_standard_tier` | `split`                         | None yet                                                                                  | Split turned on 2026-12-01; 12 and 13 families, too few for a delta.                                                        |
 | `claude_lean_environment`  | `split`                         | None yet                                                                                  | Split turned on 2026-12-01; no outcome yet.                                                                                 |
@@ -59,9 +59,9 @@ Every figure below comes from `boss cost experiment <key>`. Its definitions are 
 
 ### `batched_search`
 
-- **Lane:** `worker_prompt`.
-- **What it is:** one rule added to the Standard worker brief: issue independent searches, listings and file reads as parallel tool calls in one turn, and sequence calls only when one needs another's result. Applies to every driver; reviewers and other non-Standard runs are never treated. From R7 step 2; see design section 9 and [`token-experiments.md`](token-experiments.md#batched_search).
-- **Status:** `off`.
+- **Lane:** none. It held `worker_prompt` while it ran; that lane is now free.
+- **What it is:** one rule added to the Standard worker brief: issue independent searches, listings and file reads as parallel tool calls in one turn, and sequence calls only when one needs another's result. Applies to every driver; reviewers and other non-Standard runs are never treated. From R7 step 2; see design section 9 and [`token-experiments.md`](token-experiments.md#retired-batched_search).
+- **Status:** retired. Not in the running registry; recorded arms still read.
 - **Outcome at the decision** (2026-12-01 evening, as read for the decision): treatment 39 families / 27 merged, control 41 / 30. Tokens per merged family +3.0M (+11%, 30.2M against 27.2M). Merge rate −3.9 pp. Median time to merge −16 min. Review findings per PR +0.41.
 - **Latest readout** (2026-12-01 20:25 CT, after the flag went off):
 
@@ -76,7 +76,7 @@ Every figure below comes from `boss cost experiment <key>`. Its definitions are 
 
 4 treatment and 6 control merged families were unmeasured; 24 families were mixed and 19 not enrolled.
 
-- **Decision:** **Failed**, declared 2026-12-01 (evening) by the repo owner, and its flag turned off. Dropping it in code (design section 11: remove the treated path, the flags and the registry entry) is still to be done.
+- **Decision:** **Failed**, declared 2026-12-01 (evening) by the repo owner, and its flag turned off. Dropped in code: the treatment, flags, registry entry, and `worker_prompt` lane claim are gone. `boss cost experiment batched_search` still reports the arms executions recorded while it ran, and says it is retired. Postmortem: [Why it likely failed](#why-it-likely-failed).
 
 #### Why it likely failed
 

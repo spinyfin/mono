@@ -1,5 +1,5 @@
 //! How a worker is taught to use its tools: declaring a wait on a long-running
-//! job, and (for one arm of an experiment) batching independent lookups.
+//! job.
 
 /// Teach the worker the structured wait verb so a legitimate background
 /// build/test wait is declared instead of narrated in prose. The produce-a-PR
@@ -23,18 +23,6 @@ pub(super) fn worker_wait_protocol_directive() -> String {
      wait-extension per execution is also capped.\n"
         .to_string()
 }
-
-/// Worker rule telling a worker to issue independent searches and reads in one
-/// turn. It states the habit and the one exception, and names nothing about why
-/// it is there: a worker has no use for the experiment it happens to be in.
-const BATCHED_SEARCH_DIRECTIVE: &str = "\n**Batch independent tool calls.** When you need several independent searches, listings or file reads, issue them together as parallel tool calls in a single turn rather than one per turn. Locate with a few searches issued together, then read the files they point to in one batch. Sequence calls only when a later call needs the result of an earlier one.\n";
-
-/// Insert [`BATCHED_SEARCH_DIRECTIVE`] directly under the prompt's opening
-/// line, where the other rules every worker inherits sit.
-pub(super) fn with_batched_search_directive(prompt: String) -> String {
-    super::insert_under_opening_line(prompt, BATCHED_SEARCH_DIRECTIVE)
-}
-
 /// Worker rule for a command expected to outlast the foreground limit: start
 /// it in the background, declare the wait, and end the turn, so the session
 /// is resumed when the command exits instead of polling it. The wait wording

@@ -170,26 +170,21 @@ async fn a_caller_that_resolves_no_arms_records_an_empty_set_and_is_never_treate
 }
 
 #[tokio::test]
-async fn treatment_changes_the_brief_and_is_recorded() {
-    let workspace = tempfile::tempdir().unwrap();
-    let composed = compose_with(Some(set(ExperimentArm::Treatment)), workspace.path()).await;
-    assert_eq!(composed.prompt_text.matches(RULE).count(), 1);
-    assert_eq!(
-        composed.spawn_config.experiment_arms.as_deref(),
-        Some(r#"{"batched_search":"treatment"}"#)
-    );
-}
-
-#[tokio::test]
-async fn control_and_stopped_keep_todays_brief_and_are_recorded() {
+async fn a_recorded_batched_search_arm_does_not_change_the_brief() {
     let workspace = tempfile::tempdir().unwrap();
     let untreated = compose_with(None, workspace.path()).await;
+    assert!(!untreated.prompt_text.contains(RULE));
     for (arm, recorded) in [
+        (ExperimentArm::Treatment, r#"{"batched_search":"treatment"}"#),
         (ExperimentArm::Control, r#"{"batched_search":"control"}"#),
         (ExperimentArm::Stopped, r#"{"batched_search":"stopped"}"#),
     ] {
         let composed = compose_with(Some(set(arm)), workspace.path()).await;
         assert_eq!(composed.prompt_text, untreated.prompt_text, "{arm:?}");
+        assert!(
+            !composed.prompt_text.contains(RULE),
+            "{arm:?} must not revive the dropped batching rule"
+        );
         assert_eq!(
             composed.spawn_config.experiment_arms.as_deref(),
             Some(recorded),
@@ -794,7 +789,7 @@ async fn terse_worker_output_injects_into_every_registered_driver_prompt_only_wh
 #[tokio::test]
 async fn terse_worker_output_arm_assignment_lane_priority_and_kill_switch_reach_compose() {
     use crate::feature_flags::{
-        BATCHED_SEARCH_EXPERIMENT, FeatureFlagsStore, TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG,
+        BLOCKING_WAITS_EXPERIMENT, FeatureFlagsStore, TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG,
         TERSE_WORKER_OUTPUT_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG,
     };
     use crate::runner::experiment_arms::resolve_launch_experiment_arms;
@@ -816,16 +811,16 @@ async fn terse_worker_output_arm_assignment_lane_priority_and_kill_switch_reach_
     let off_arms = resolve_launch_experiment_arms(&flags, &db, &execution);
     assert!(off_arms.is_empty());
 
-    // Held behind batched_search in the worker_prompt lane when both are on.
+    // Held behind blocking_waits in the worker_prompt lane when both are on.
     flags.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
-    flags.set(BATCHED_SEARCH_EXPERIMENT, true).unwrap();
+    flags.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
     flags.set(TERSE_WORKER_OUTPUT_EXPERIMENT, true).unwrap();
     let held_arms = resolve_launch_experiment_arms(&flags, &db, &execution);
     assert_eq!(held_arms.get(TERSE_WORKER_OUTPUT_EXPERIMENT), None);
-    assert!(held_arms.get(BATCHED_SEARCH_EXPERIMENT).is_some());
+    assert!(held_arms.get(BLOCKING_WAITS_EXPERIMENT).is_some());
 
-    // Turning batched_search off lets terse_worker_output split 50/50 by family bucket.
-    flags.set(BATCHED_SEARCH_EXPERIMENT, false).unwrap();
+    // Turning blocking_waits off lets terse_worker_output split 50/50 by family bucket.
+    flags.set(BLOCKING_WAITS_EXPERIMENT, false).unwrap();
     let split_arms = resolve_launch_experiment_arms(&flags, &db, &execution);
     let expected_arm = if experiment_bucket(&task.id, TERSE_WORKER_OUTPUT_EXPERIMENT) < 50 {
         ExperimentArm::Treatment

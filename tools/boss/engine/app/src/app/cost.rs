@@ -295,10 +295,14 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
     {
         // An experiment that was adopted or dropped leaves its recorded arms
         // behind, so the key still reads; a typo reads as an empty experiment.
-        outcomes.notes.insert(
-            0,
-            format!("`{key}` is not a registered experiment. The figures are what executions recorded under that key, which is nothing if it is misspelled."),
-        );
+        let note = if boss_feature_flags::is_retired_experiment(key) {
+            format!("`{key}` is retired. The figures are what executions recorded while it ran.")
+        } else {
+            format!(
+                "`{key}` is not a registered experiment. The figures are what executions recorded under that key, which is nothing if it is misspelled."
+            )
+        };
+        outcomes.notes.insert(0, note);
     }
     let report = boss_protocol::ExperimentOutcomesReport {
         master_switch_on: server_state
@@ -913,27 +917,65 @@ mod tests {
 
         // The listing names every registered experiment and its state, from the flags.
         assert!(report.master_switch_on);
+        assert!(
+            report.experiments.iter().all(|entry| entry.key != "batched_search"),
+            "batched_search is retired and must not hold a lane"
+        );
+        let worker_prompt_holders: Vec<&str> = report
+            .experiments
+            .iter()
+            .filter(|entry| entry.lane.as_deref() == Some("worker_prompt"))
+            .map(|entry| entry.key.as_str())
+            .collect();
+        assert_eq!(
+            worker_prompt_holders,
+            ["blocking_waits"],
+            "batched_search must not hold worker_prompt; only blocking_waits should, got {:?}",
+            report.experiments
+        );
+        assert!(
+            report
+                .outcomes
+                .notes
+                .iter()
+                .any(|note| note.contains("`batched_search` is retired")),
+            "{:?}",
+            report.outcomes.notes
+        );
         let listed = report
             .experiments
             .iter()
-            .find(|entry| entry.key == "batched_search")
-            .expect("batched_search is listed");
+            .find(|entry| entry.key == "worker_autocompact")
+            .expect("worker_autocompact is listed");
         assert_eq!(listed.state, "off", "experiments ship inert");
-        assert_eq!(listed.lane.as_deref(), Some("worker_prompt"));
-        state.feature_flags.set("batched_search", true).unwrap();
+        state.feature_flags.set("worker_autocompact", true).unwrap();
         let (_, payload) = ask_experiment(&state, Some("batched_search"), "req-experiment-2").await;
         let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
             panic!("expected ExperimentOutcomesReport, got {payload:?}");
         };
-        assert_eq!(report.experiments[0].state, "split");
-        // Switching it on changes the listing, not what the families recorded.
+        assert_eq!(
+            report
+                .experiments
+                .iter()
+                .find(|entry| entry.key == "worker_autocompact")
+                .map(|entry| entry.state.as_str()),
+            Some("split")
+        );
+        // Switching a live experiment on changes the listing, not what the families recorded.
         assert_eq!(report.outcomes.arms[0].outcomes.families, 2);
-        state.feature_flags.set("batched_search", false).unwrap();
+        state.feature_flags.set("worker_autocompact", false).unwrap();
         let (_, payload) = ask_experiment(&state, Some("batched_search"), "req-experiment-3").await;
         let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
             panic!("expected ExperimentOutcomesReport, got {payload:?}");
         };
-        assert_eq!(report.experiments[0].state, "off");
+        assert_eq!(
+            report
+                .experiments
+                .iter()
+                .find(|entry| entry.key == "worker_autocompact")
+                .map(|entry| entry.state.as_str()),
+            Some("off")
+        );
         assert_eq!(report.outcomes.arms[0].outcomes.families, 2);
     }
 

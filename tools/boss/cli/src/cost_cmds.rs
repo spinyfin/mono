@@ -75,10 +75,10 @@ pub(crate) fn parse_usage_filter(input: &str) -> Result<boss_protocol::UsageFilt
 
 #[derive(Debug, Clone, Args)]
 pub(crate) struct CostExperimentArgs {
-    /// The experiment to read, by key (for example `batched_search`). A key
-    /// that is no longer registered still reads, from what its executions
-    /// recorded. Omit it to list the experiments and read every PR family
-    /// as one arm.
+    /// The experiment to read, by key (for example `worker_autocompact`). A
+    /// key that is no longer registered, including a retired one such as
+    /// `batched_search`, still reads from what its executions recorded. Omit
+    /// it to list the experiments and read every PR family as one arm.
     #[arg(value_name = "EXPERIMENT")]
     pub(crate) key: Option<String>,
 

@@ -43,12 +43,19 @@ pub const EXPERIMENT_FLAG_CATEGORY: &str = "experiments";
 /// recorded with every arm.
 pub const TREATMENT_BUCKET_LIMIT: u8 = 50;
 
-/// Key of the first experiment: tell Standard workers to issue independent
-/// searches and file reads together in one turn.
+/// Key of the dropped `batched_search` experiment. Its flags and treatment
+/// are gone and it holds no lane. Recorded arms still read through
+/// `boss cost experiment batched_search`.
 pub const BATCHED_SEARCH_EXPERIMENT: &str = "batched_search";
 
-/// Splits [`BATCHED_SEARCH_EXPERIMENT`] between half of families and all.
-pub const BATCHED_SEARCH_AB_SPLIT_FLAG: &str = "batched_search_ab_split";
+/// Experiments that ran and were dropped. They are not in [`EXPERIMENTS`],
+/// hold no lane, and have no flags. Their recorded arms still read.
+pub const RETIRED_EXPERIMENTS: &[&str] = &[BATCHED_SEARCH_EXPERIMENT];
+
+/// Whether `key` names a dropped experiment whose recorded arms still read.
+pub fn is_retired_experiment(key: &str) -> bool {
+    RETIRED_EXPERIMENTS.contains(&key)
+}
 
 /// Key of the Claude auto-compact experiment: a 200k window and compact
 /// instructions in the worker rules. No lane; it may overlap any other
@@ -140,7 +147,7 @@ pub const BLOCKING_WAITS_AB_SPLIT_FLAG: &str = "blocking_waits_ab_split";
 /// Key of the terse worker output experiment: tell Standard workers on every
 /// driver not to narrate between tool calls while preserving deliverables and
 /// required structured outputs. Shares the `worker_prompt` lane with
-/// `batched_search` and `blocking_waits` (registered after both).
+/// `blocking_waits` (registered after it).
 pub const TERSE_WORKER_OUTPUT_EXPERIMENT: &str = "terse_worker_output";
 /// Splits [`TERSE_WORKER_OUTPUT_EXPERIMENT`] between half of families and all.
 pub const TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG: &str = "terse_worker_output_ab_split";
@@ -209,12 +216,6 @@ pub fn ab_split_flag_name(key: &str) -> String {
 /// revision with no failure evidence, a Claude design or investigation run), so
 /// no run can receive two of them and independent assignment is enough.
 pub const EXPERIMENTS: &[ExperimentSpec] = &[
-    ExperimentSpec {
-        key: BATCHED_SEARCH_EXPERIMENT,
-        lane: Some(ExperimentLane::WorkerPrompt),
-        requires: &[],
-        splits: true,
-    },
     ExperimentSpec {
         key: WORKER_AUTOCOMPACT_EXPERIMENT,
         lane: None,
@@ -994,17 +995,17 @@ mod tests {
     }
 
     #[test]
-    fn the_store_lists_batched_search_as_off_then_split() {
+    fn the_store_lists_worker_autocompact_as_off_then_split() {
         let (_tmp, store) = store();
         let listing = || {
             store
                 .list_experiments()
                 .into_iter()
-                .find(|listing| listing.key == BATCHED_SEARCH_EXPERIMENT)
-                .expect("batched_search is registered")
+                .find(|listing| listing.key == WORKER_AUTOCOMPACT_EXPERIMENT)
+                .expect("worker_autocompact is registered")
         };
         assert_eq!(listing().state, ExperimentListState::Off);
-        store.set(BATCHED_SEARCH_EXPERIMENT, true).unwrap();
+        store.set(WORKER_AUTOCOMPACT_EXPERIMENT, true).unwrap();
         assert_eq!(listing().state, ExperimentListState::Split);
     }
 
@@ -1203,20 +1204,33 @@ mod tests {
     }
 
     #[test]
-    fn batched_search_is_the_first_experiment_in_the_prompt_lane() {
-        let spec = EXPERIMENTS.first().expect("the registry has an experiment");
-        assert_eq!(spec.key, BATCHED_SEARCH_EXPERIMENT);
-        assert_eq!(spec.lane, Some(ExperimentLane::WorkerPrompt));
+    fn batched_search_is_retired_and_does_not_hold_worker_prompt() {
         assert_eq!(ExperimentLane::WorkerPrompt.as_str(), "worker_prompt");
-        assert!(spec.splits);
-        assert!(spec.requires.is_empty());
-        assert_eq!(ab_split_flag_name(spec.key), BATCHED_SEARCH_AB_SPLIT_FLAG);
+        let holders: Vec<&str> = EXPERIMENTS
+            .iter()
+            .filter(|spec| spec.lane == Some(ExperimentLane::WorkerPrompt))
+            .map(|spec| spec.key)
+            .collect();
+        assert_eq!(holders, [BLOCKING_WAITS_EXPERIMENT]);
+        assert!(
+            !EXPERIMENTS.iter().any(|spec| spec.key == BATCHED_SEARCH_EXPERIMENT),
+            "batched_search must not remain registered"
+        );
+        assert!(is_retired_experiment(BATCHED_SEARCH_EXPERIMENT));
+        assert_eq!(RETIRED_EXPERIMENTS, [BATCHED_SEARCH_EXPERIMENT]);
+        assert_eq!(
+            experiment_state(EXPERIMENTS, BATCHED_SEARCH_EXPERIMENT, &|_| true),
+            ExperimentState::Off
+        );
+        assert!(
+            list_experiments(EXPERIMENTS, &|_| true)
+                .iter()
+                .all(|listing| listing.key != BATCHED_SEARCH_EXPERIMENT)
+        );
     }
 
     #[test]
-    fn blocking_waits_is_a_prompt_lane_split_registered_after_batched_search() {
-        let position = |key: &str| EXPERIMENTS.iter().position(|spec| spec.key == key).unwrap();
-        assert!(position(BATCHED_SEARCH_EXPERIMENT) < position(BLOCKING_WAITS_EXPERIMENT));
+    fn blocking_waits_is_a_prompt_lane_split() {
         let spec = EXPERIMENTS
             .iter()
             .find(|spec| spec.key == BLOCKING_WAITS_EXPERIMENT)
@@ -1228,7 +1242,7 @@ mod tests {
     }
 
     #[test]
-    fn blocking_waits_is_held_while_batched_search_is_on() {
+    fn blocking_waits_is_not_held_by_retired_batched_search() {
         let on = [
             TOKEN_EXPERIMENTS_FLAG,
             BATCHED_SEARCH_EXPERIMENT,
@@ -1237,12 +1251,10 @@ mod tests {
         let flag = |name: &str| on.contains(&name);
         assert_eq!(
             experiment_state(EXPERIMENTS, BLOCKING_WAITS_EXPERIMENT, &flag),
-            ExperimentState::Held {
-                holder: BATCHED_SEARCH_EXPERIMENT
-            }
+            ExperimentState::All
         );
-        let alone = [TOKEN_EXPERIMENTS_FLAG, BLOCKING_WAITS_EXPERIMENT];
-        let flag = |name: &str| alone.contains(&name) || name == BLOCKING_WAITS_AB_SPLIT_FLAG;
+        let split = [TOKEN_EXPERIMENTS_FLAG, BLOCKING_WAITS_EXPERIMENT];
+        let flag = |name: &str| split.contains(&name) || name == BLOCKING_WAITS_AB_SPLIT_FLAG;
         assert_eq!(
             experiment_state(EXPERIMENTS, BLOCKING_WAITS_EXPERIMENT, &flag),
             ExperimentState::Split
@@ -1262,24 +1274,25 @@ mod tests {
     }
 
     #[test]
-    fn worker_autocompact_runs_alongside_batched_search() {
+    fn worker_autocompact_runs_alongside_claude_lean_environment() {
         let on = [
             TOKEN_EXPERIMENTS_FLAG,
-            BATCHED_SEARCH_EXPERIMENT,
             WORKER_AUTOCOMPACT_EXPERIMENT,
+            CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
         ];
         let flag = |name: &str| on.contains(&name);
-        assert_eq!(
-            experiment_state(EXPERIMENTS, BATCHED_SEARCH_EXPERIMENT, &flag),
-            ExperimentState::All
-        );
         assert_eq!(
             experiment_state(EXPERIMENTS, WORKER_AUTOCOMPACT_EXPERIMENT, &flag),
             ExperimentState::All
         );
+        assert_eq!(
+            experiment_state(EXPERIMENTS, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, &flag),
+            ExperimentState::All
+        );
         let resolved = resolve_arms(EXPERIMENTS, &flag, &|_| 0);
-        assert!(resolved.is_treated(BATCHED_SEARCH_EXPERIMENT));
         assert!(resolved.is_treated(WORKER_AUTOCOMPACT_EXPERIMENT));
+        assert!(resolved.is_treated(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT));
+        assert!(!resolved.is_treated(BATCHED_SEARCH_EXPERIMENT));
     }
 
     const COORD_ALPHA: ExperimentSpec = ExperimentSpec {
@@ -1394,20 +1407,14 @@ mod tests {
     fn claude_lean_environment_runs_alongside_other_experiments() {
         let on = [
             TOKEN_EXPERIMENTS_FLAG,
-            BATCHED_SEARCH_EXPERIMENT,
             WORKER_AUTOCOMPACT_EXPERIMENT,
             CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
         ];
         let flag = |name: &str| on.contains(&name);
-        for key in [
-            BATCHED_SEARCH_EXPERIMENT,
-            WORKER_AUTOCOMPACT_EXPERIMENT,
-            CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
-        ] {
+        for key in [WORKER_AUTOCOMPACT_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT] {
             assert_eq!(experiment_state(EXPERIMENTS, key, &flag), ExperimentState::All, "{key}");
         }
         let resolved = resolve_arms(EXPERIMENTS, &flag, &|_| 0);
-        assert!(resolved.is_treated(BATCHED_SEARCH_EXPERIMENT));
         assert!(resolved.is_treated(WORKER_AUTOCOMPACT_EXPERIMENT));
         assert!(resolved.is_treated(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT));
     }
@@ -1516,41 +1523,47 @@ mod tests {
     #[test]
     fn the_store_ships_every_experiment_inert() {
         let (_tmp, store) = store();
-        assert_eq!(store.experiment_state(BATCHED_SEARCH_EXPERIMENT), ExperimentState::Off);
+        assert_eq!(
+            store.experiment_state(WORKER_AUTOCOMPACT_EXPERIMENT),
+            ExperimentState::Off
+        );
         for bucket in [0, 50, 99] {
             assert!(store.resolve_experiment_arms(|_| bucket).is_empty());
         }
     }
 
     #[test]
-    fn the_store_starts_splits_and_stops_batched_search_from_its_flags() {
+    fn the_store_starts_splits_and_stops_worker_autocompact_from_its_flags() {
         let (_tmp, store) = store();
-        store.set(BATCHED_SEARCH_EXPERIMENT, true).unwrap();
+        store.set(WORKER_AUTOCOMPACT_EXPERIMENT, true).unwrap();
         assert_eq!(
-            store.experiment_state(BATCHED_SEARCH_EXPERIMENT),
+            store.experiment_state(WORKER_AUTOCOMPACT_EXPERIMENT),
             ExperimentState::Split
         );
         assert_eq!(
-            store.resolve_experiment_arms(|_| 10).get(BATCHED_SEARCH_EXPERIMENT),
+            store.resolve_experiment_arms(|_| 10).get(WORKER_AUTOCOMPACT_EXPERIMENT),
             Some(ExperimentArm::Treatment)
         );
         assert_eq!(
-            store.resolve_experiment_arms(|_| 90).get(BATCHED_SEARCH_EXPERIMENT),
+            store.resolve_experiment_arms(|_| 90).get(WORKER_AUTOCOMPACT_EXPERIMENT),
             Some(ExperimentArm::Control)
         );
 
-        store.set(BATCHED_SEARCH_AB_SPLIT_FLAG, false).unwrap();
-        assert_eq!(store.experiment_state(BATCHED_SEARCH_EXPERIMENT), ExperimentState::All);
+        store.set(WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, false).unwrap();
+        assert_eq!(
+            store.experiment_state(WORKER_AUTOCOMPACT_EXPERIMENT),
+            ExperimentState::All
+        );
         assert!(
             store
                 .resolve_experiment_arms(|_| 90)
-                .is_treated(BATCHED_SEARCH_EXPERIMENT)
+                .is_treated(WORKER_AUTOCOMPACT_EXPERIMENT)
         );
 
         store.set(TOKEN_EXPERIMENTS_FLAG, false).unwrap();
         assert!(store.resolve_experiment_arms(|_| 10).is_empty());
         store.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
-        store.set(BATCHED_SEARCH_EXPERIMENT, false).unwrap();
+        store.set(WORKER_AUTOCOMPACT_EXPERIMENT, false).unwrap();
         assert!(store.resolve_experiment_arms(|_| 10).is_empty());
     }
 
@@ -1561,11 +1574,11 @@ mod tests {
             store.resolve_coordinator_experiment_arms().is_empty(),
             "no coordinator-lane experiment is registered yet"
         );
-        store.set(BATCHED_SEARCH_EXPERIMENT, true).unwrap();
-        store.set(BATCHED_SEARCH_AB_SPLIT_FLAG, false).unwrap();
+        store.set(WORKER_AUTOCOMPACT_EXPERIMENT, true).unwrap();
+        store.set(WORKER_AUTOCOMPACT_AB_SPLIT_FLAG, false).unwrap();
         assert!(
             store.resolve_coordinator_experiment_arms().is_empty(),
-            "worker-lane experiments do not appear on the coordinator arm set"
+            "laneless experiments do not appear on the coordinator arm set"
         );
         assert_eq!(store.resolve_coordinator_experiment_arms().encode(), "{}");
     }
@@ -1602,18 +1615,35 @@ mod tests {
     #[test]
     fn the_store_stops_a_recorded_experiment_that_has_been_turned_off() {
         let (_tmp, store) = store();
-        store.set(BATCHED_SEARCH_EXPERIMENT, true).unwrap();
+        store.set(WORKER_AUTOCOMPACT_EXPERIMENT, true).unwrap();
         let mut recorded = store.resolve_experiment_arms(|_| 90);
-        assert_eq!(recorded.get(BATCHED_SEARCH_EXPERIMENT), Some(ExperimentArm::Control));
+        assert_eq!(
+            recorded.get(WORKER_AUTOCOMPACT_EXPERIMENT),
+            Some(ExperimentArm::Control)
+        );
 
         // Still running: the record is untouched, whichever arm the family drew.
         let mut still_running = recorded.clone();
         store.stop_experiments_not_running(&mut still_running);
         assert_eq!(still_running, recorded);
 
-        store.set(BATCHED_SEARCH_EXPERIMENT, false).unwrap();
+        store.set(WORKER_AUTOCOMPACT_EXPERIMENT, false).unwrap();
+        store.stop_experiments_not_running(&mut recorded);
+        assert_eq!(
+            recorded.get(WORKER_AUTOCOMPACT_EXPERIMENT),
+            Some(ExperimentArm::Stopped)
+        );
+    }
+
+    #[test]
+    fn a_retired_recorded_arm_is_stopped_because_it_is_no_longer_running() {
+        let (_tmp, store) = store();
+        let mut recorded: ExperimentArmSet = [(BATCHED_SEARCH_EXPERIMENT, ExperimentArm::Treatment)]
+            .into_iter()
+            .collect();
         store.stop_experiments_not_running(&mut recorded);
         assert_eq!(recorded.get(BATCHED_SEARCH_EXPERIMENT), Some(ExperimentArm::Stopped));
+        assert!(!store.is_experiment_treated(BATCHED_SEARCH_EXPERIMENT, 0));
     }
 
     #[test]
@@ -1743,9 +1773,8 @@ mod tests {
     }
 
     #[test]
-    fn terse_worker_output_shares_the_worker_prompt_lane_behind_batched_search() {
+    fn terse_worker_output_shares_the_worker_prompt_lane_behind_blocking_waits() {
         let position = |key: &str| EXPERIMENTS.iter().position(|spec| spec.key == key).unwrap();
-        assert!(position(BATCHED_SEARCH_EXPERIMENT) < position(BLOCKING_WAITS_EXPERIMENT));
         assert!(position(BLOCKING_WAITS_EXPERIMENT) < position(TERSE_WORKER_OUTPUT_EXPERIMENT));
         let spec = EXPERIMENTS
             .iter()
@@ -1762,27 +1791,9 @@ mod tests {
             ExperimentState::Off
         );
 
-        // Switching both worker_prompt experiments on holds terse_worker_output behind batched_search.
-        store.set(BATCHED_SEARCH_EXPERIMENT, true).unwrap();
-        store.set(TERSE_WORKER_OUTPUT_EXPERIMENT, true).unwrap();
-        assert_eq!(
-            store.experiment_state(BATCHED_SEARCH_EXPERIMENT),
-            ExperimentState::Split
-        );
-        assert_eq!(
-            store.experiment_state(TERSE_WORKER_OUTPUT_EXPERIMENT),
-            ExperimentState::Held {
-                holder: BATCHED_SEARCH_EXPERIMENT,
-            }
-        );
-        let held_arms = store.resolve_experiment_arms(|_| 10);
-        assert!(held_arms.is_treated(BATCHED_SEARCH_EXPERIMENT));
-        assert_eq!(held_arms.get(TERSE_WORKER_OUTPUT_EXPERIMENT), None);
-
-        // blocking_waits is registered after batched_search and before terse_worker_output,
-        // so it holds terse when batched_search is off.
-        store.set(BATCHED_SEARCH_EXPERIMENT, false).unwrap();
+        // blocking_waits is registered before terse_worker_output, so it holds terse.
         store.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
+        store.set(TERSE_WORKER_OUTPUT_EXPERIMENT, true).unwrap();
         assert_eq!(
             store.experiment_state(TERSE_WORKER_OUTPUT_EXPERIMENT),
             ExperimentState::Held {
@@ -1791,7 +1802,7 @@ mod tests {
         );
         store.set(BLOCKING_WAITS_EXPERIMENT, false).unwrap();
 
-        // Turning batched_search off lets terse_worker_output run its 50/50 split.
+        // With blocking_waits off, terse_worker_output runs its 50/50 split.
         assert_eq!(
             store.experiment_state(TERSE_WORKER_OUTPUT_EXPERIMENT),
             ExperimentState::Split
