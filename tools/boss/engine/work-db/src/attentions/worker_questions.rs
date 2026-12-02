@@ -216,7 +216,7 @@ pub(super) fn apply_owner_disposition_in_tx(
                 &task.id,
                 WorkItemPatch::builder()
                     .status("archived")
-                    .archived_reason("the owner chose to archive this item in an operator question")
+                    .archived_reason(choice)
                     .build(),
                 crate::task_status_audit::WriteAttribution {
                     actor,
