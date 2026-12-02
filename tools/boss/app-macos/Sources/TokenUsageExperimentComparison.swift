@@ -392,7 +392,8 @@ enum ExperimentComparisonBuilder {
         let driverBreakdowns = buildDriverBreakdowns(
             treatment: treatmentOutcomeArm?.byDriver ?? [],
             control: controlOutcomeArm?.byDriver ?? [],
-            comparisons: matchedOutcomes?.byDriver ?? []
+            comparisons: matchedOutcomes?.byDriver ?? [],
+            primaryStage: matchedOutcomes?.primaryStage
         )
 
         let excluded: ExperimentExcludedCounts? = matchedOutcomes.map {
@@ -944,7 +945,8 @@ enum ExperimentComparisonBuilder {
     private static func buildDriverBreakdowns(
         treatment: [DriverOutcomes],
         control: [DriverOutcomes],
-        comparisons: [DriverComparison]
+        comparisons: [DriverComparison],
+        primaryStage: String? = nil
     ) -> [ExperimentDriverComparison] {
         let treatmentByDriver = Dictionary(uniqueKeysWithValues: treatment.map { ($0.driver, $0.outcomes) })
         let controlByDriver = Dictionary(uniqueKeysWithValues: control.map { ($0.driver, $0.outcomes) })
@@ -959,7 +961,7 @@ enum ExperimentComparisonBuilder {
                 label: TokenUsageFormatter.experimentDriverLabel(driver),
                 treatmentFamilies: t?.families ?? 0,
                 controlFamilies: c?.families ?? 0,
-                rows: buildOutcomeRows(treatment: t, control: c, deltas: deltas)
+                rows: buildOutcomeRows(treatment: t, control: c, deltas: deltas, primaryStage: primaryStage)
             )
         }
     }

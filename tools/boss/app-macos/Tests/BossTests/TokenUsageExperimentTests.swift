@@ -78,6 +78,7 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertEqual(snapshot.outcomeRows[0].treatment.text, "40")
         XCTAssertEqual(snapshot.outcomeRows[0].control.text, "60")
         XCTAssertEqual(snapshot.outcomeRows[0].delta?.text, "-20")
+        XCTAssertEqual(snapshot.outcomeRows[0].displayedDeltaTone, .better)
 
         var legacy = try XCTUnwrap(wire as? [String: Any])
         legacy["outcomes"] = ["deltas": [:]]
