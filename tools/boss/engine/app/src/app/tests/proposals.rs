@@ -235,6 +235,7 @@ The repo owner recorded this answer. It is explicit, human-granted approval for 
 
 mod answer_latency;
 mod chore_questions;
+mod ci_clear_answer;
 mod dismissal;
 mod force_launched_resume;
 mod multiple_choice;

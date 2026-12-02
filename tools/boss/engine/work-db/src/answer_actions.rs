@@ -27,6 +27,7 @@
 //! a human answerer may make a bound change.
 
 use super::*;
+use crate::moot_ci_fix::retire_attempts_of_closed_revision_in_tx;
 use crate::progression_scope::check_progression_scope_on;
 use crate::progression_verbs::resolve_target;
 use crate::task_status_audit::abandon_cause;
@@ -34,6 +35,7 @@ use boss_protocol::{
     AnswerAction, ChoiceDisposition, LAST_STATUS_ACTOR_HUMAN, OperatorAnswer, OperatorAnswerType, OperatorQuestion,
     OperatorQuestionError, OperatorQuestionRecord, OwnerAction, ProgressionQuestionCriterion, RunDoneProposalPayload,
 };
+use serde::{Deserialize, Serialize};
 
 /// `tasks.archived_by` for a revision the owner's answer closed.
 pub(crate) const ARCHIVE_MECHANISM_OWNER_ANSWER: &str = "operator_answer_archive_revision";
@@ -420,6 +422,7 @@ pub(crate) struct BoundApplication {
     /// Executions the change cancelled while a worker was on them. Their pane
     /// and workspace lease are released by the caller once the answer commits.
     pub stopped_executions: Vec<String>,
+    pub retired_attempts: Vec<CiRemediation>,
 }
 
 /// Why the question a `run_done` declaration carries may not be asked as it
@@ -618,13 +621,19 @@ pub(crate) fn apply_bound_in_tx(
             anyhow::ensure!(archived == 1, "revision {} changed underneath the answer", revision.id);
             // Whatever was queued behind the revision is released.
             cascade_dependents_after_prereq_status_change(pending, conn, &revision.id, "archived", &now)?;
+            let retired =
+                retire_attempts_of_closed_revision_in_tx(conn, pending, &revision.id, "revision_archived_by_owner")?;
             stage_task_board_change(pending, conn, &revision.id)?;
             let mut made = format!("closed revision {}", name_of(&revision));
             if !waiting.is_empty() {
                 made.push_str(&format!("; {} no longer waits on it", waiting.join(", ")));
             }
+            if !retired.is_empty() {
+                made.push_str("; the CI attempt that created it was retired");
+            }
             application.touched.push(revision.id);
             application.touched.extend(waiting);
+            application.retired_attempts = retired;
             made
         }
         Plan::Start(target) => {
@@ -750,6 +759,878 @@ pub(crate) fn apply_bound_in_tx(
         "operator answer: made the board change bound to the chosen answer",
     );
     Ok(application)
+}
+
+/// Prefix of the `metadata` key holding the serialized [`ProgressionQuestionPremises`]
+/// of an `operator_questions` row (`operator_question.premises.<question_id>`).
+pub(crate) const QUESTION_PREMISES_METADATA_PREFIX: &str = "operator_question.premises.";
+
+pub(crate) fn question_premises_metadata_key(question_id: &str) -> String {
+    format!("{QUESTION_PREMISES_METADATA_PREFIX}{question_id}")
+}
+
+pub(crate) fn store_question_premises(
+    conn: &Connection,
+    question_id: &str,
+    premises: &ProgressionQuestionPremises,
+) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO metadata (key, value) VALUES (?1, ?2)",
+        params![
+            question_premises_metadata_key(question_id),
+            serde_json::to_string(premises)?
+        ],
+    )?;
+    Ok(())
+}
+
+/// Expected state of a neighbour row referenced by a progression question.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct RowPremise {
+    pub id: String,
+    pub status: String,
+    pub deleted: bool,
+}
+
+/// Expected `blocks` edge relevant to a progression question.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct EdgePremise {
+    pub dependent_id: String,
+    pub prerequisite_id: String,
+}
+
+/// Expected pull-request facts on the chain root when the question depends on them.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct PrPremise {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_ci_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_mergeable_state: Option<String>,
+}
+
+/// Checkable facts recorded on a progression question at the moment it is
+/// raised. Re-evaluated whenever rows, blocking edges, or pull-request state
+/// change; when any fact no longer holds, the card is withdrawn and the item's
+/// pre-question state is restored without waiting for the owner.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct ProgressionQuestionPremises {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub referenced_rows: Vec<RowPremise>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocking_edges: Vec<EdgePremise>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<(String, PrPremise)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_state: Option<crate::progression_ladder::PriorState>,
+}
+
+fn is_ci_classification(kind: &str) -> bool {
+    kind.starts_with("S6_ci_failure")
+        || kind.starts_with("S10_retired_attempt")
+        || kind.starts_with("S13_revision_chain")
+        || kind.starts_with("S17_merge_queue")
+}
+
+fn is_conflict_classification(kind: &str) -> bool {
+    kind.starts_with("S5_merge_conflict") || kind.contains("conflict_deferred")
+}
+
+fn contains_bounded_token(haystack: &str, needle: &str, allow_colon_after: bool) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let is_id_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    for (idx, _) in haystack.match_indices(needle) {
+        let before = haystack[..idx].chars().next_back();
+        let after = haystack[idx + needle.len()..].chars().next();
+        if before.is_some_and(is_id_char) {
+            continue;
+        }
+        if after.is_some_and(is_id_char) {
+            continue;
+        }
+        if !allow_colon_after && after == Some(':') {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+fn text_mentions_task(haystack: &str, task_id: &str, short_id: Option<i64>, product_slug: &str) -> bool {
+    if contains_bounded_token(haystack, task_id, true) {
+        return true;
+    }
+    let Some(n) = short_id else {
+        return false;
+    };
+    // `P<n>` names a project, never a task, so only the task forms match.
+    if contains_bounded_token(haystack, &format!("T{n}"), false) {
+        return true;
+    }
+    !product_slug.is_empty() && contains_bounded_token(haystack, &format!("{product_slug}/{n}"), false)
+}
+
+fn extract_canonical_task_tokens(haystack: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let is_id_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    for (idx, _) in haystack.match_indices("task_") {
+        if haystack[..idx].chars().next_back().is_some_and(is_id_char) {
+            continue;
+        }
+        let token: String = haystack[idx..].chars().take_while(|c| is_id_char(*c)).collect();
+        if token.len() > "task_".len() {
+            out.push(token);
+        }
+    }
+    out
+}
+
+fn question_search_text(question: &OperatorQuestion) -> String {
+    let mut buf = format!("{}\n{}", question.text, question.explanation);
+    match &question.answer_type {
+        OperatorAnswerType::PerItemChoice { items, choices } => {
+            for item in items {
+                buf.push('\n');
+                buf.push_str(&item.label);
+            }
+            for choice in choices {
+                buf.push('\n');
+                buf.push_str(choice);
+            }
+        }
+        OperatorAnswerType::MultipleChoice { choices, options } => {
+            for choice in choices {
+                buf.push('\n');
+                buf.push_str(choice);
+            }
+            for opt in options {
+                if let Some(addendum) = &opt.addendum {
+                    buf.push('\n');
+                    buf.push_str(addendum);
+                }
+            }
+        }
+        OperatorAnswerType::CreatePrerequisiteTask { name, brief, .. } => {
+            buf.push('\n');
+            buf.push_str(name);
+            buf.push('\n');
+            buf.push_str(brief);
+        }
+        OperatorAnswerType::LinkPrerequisiteTask { name, .. } => {
+            buf.push('\n');
+            buf.push_str(name);
+        }
+        OperatorAnswerType::YesNo => {}
+    }
+    buf
+}
+
+fn query_relevant_blocking_edges(
+    conn: &Connection,
+    work_item_id: &str,
+    referenced_rows: &[RowPremise],
+) -> rusqlite::Result<Vec<EdgePremise>> {
+    let mut edges = std::collections::BTreeSet::new();
+    let mut stmt = conn.prepare(
+        "SELECT dependent_id, prerequisite_id FROM work_item_dependencies
+         WHERE dependent_id = ?1 AND relation = ?2",
+    )?;
+    for row in stmt.query_map(params![work_item_id, RELATION_BLOCKS], |row| {
+        Ok(EdgePremise {
+            dependent_id: row.get(0)?,
+            prerequisite_id: row.get(1)?,
+        })
+    })? {
+        edges.insert(row?);
+    }
+    if !referenced_rows.is_empty() {
+        let mut by_ref = conn.prepare(
+            "SELECT dependent_id, prerequisite_id FROM work_item_dependencies
+             WHERE (dependent_id = ?1 OR prerequisite_id = ?1) AND relation = ?2",
+        )?;
+        for row_premise in referenced_rows {
+            for edge in by_ref.query_map(params![&row_premise.id, RELATION_BLOCKS], |row| {
+                Ok(EdgePremise {
+                    dependent_id: row.get(0)?,
+                    prerequisite_id: row.get(1)?,
+                })
+            })? {
+                edges.insert(edge?);
+            }
+        }
+    }
+    Ok(edges.into_iter().collect())
+}
+
+fn referenced_rows_have_prefix(conn: &Connection, rows: &[RowPremise], prefix: &str) -> Result<bool> {
+    for row in rows {
+        let via: Option<String> = conn
+            .query_row("SELECT created_via FROM tasks WHERE id = ?1", [&row.id], |r| r.get(0))
+            .optional()?;
+        if via.as_deref().is_some_and(|v| v.starts_with(prefix)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn capture_pr_premise(
+    conn: &Connection,
+    task: &Task,
+    execution_id: Option<&str>,
+    stuck_classification: &str,
+    referenced_rows: &[RowPremise],
+) -> Result<Option<(String, PrPremise)>> {
+    let root = get_chain_root_task(conn, &task.id)?.unwrap_or_else(|| task.clone());
+    if root.pr_url.is_none() {
+        return Ok(None);
+    }
+    let episode_stuck_kind: Option<String> = match execution_id {
+        Some(exec_id) => conn
+            .query_row(
+                "SELECT value FROM metadata WHERE key = 'progression.stuck_kind.' || ?1",
+                [exec_id],
+                |row| row.get(0),
+            )
+            .optional()?,
+        None => None,
+    };
+    let (raw_head_sha, raw_ci_state, raw_mergeable_state): (Option<String>, Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT pr_head_sha, ci_required_state, pr_mergeable_state FROM tasks WHERE id = ?1",
+            [&root.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+        .unwrap_or((None, None, None));
+    let ci_relevant = is_ci_classification(stuck_classification)
+        || episode_stuck_kind.as_deref().is_some_and(is_ci_classification)
+        || matches!(
+            task.blocked_reason.as_deref(),
+            Some("ci_failure" | "ci_failure_exhausted" | "ci_flaky_retriggered")
+        )
+        || referenced_rows_have_prefix(conn, referenced_rows, CREATED_VIA_CI_FIX_PREFIX)?;
+    let conflict_relevant = is_conflict_classification(stuck_classification)
+        || episode_stuck_kind.as_deref().is_some_and(is_conflict_classification)
+        || task.blocked_reason.as_deref() == Some("merge_conflict")
+        || referenced_rows_have_prefix(conn, referenced_rows, CREATED_VIA_MERGE_CONFLICT_PREFIX)?;
+    // The head only matters to a question about PR state; a product decision
+    // survives a push or rebase, so it records no head.
+    let head_sha = if ci_relevant || conflict_relevant {
+        raw_head_sha.filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let expected_ci_state = if ci_relevant {
+        raw_ci_state.filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let expected_mergeable_state = if conflict_relevant {
+        raw_mergeable_state.filter(|s| !s.is_empty() && s != "unknown")
+    } else {
+        None
+    };
+    Ok(Some((
+        root.id,
+        PrPremise {
+            head_sha,
+            expected_ci_state,
+            expected_mergeable_state,
+        },
+    )))
+}
+
+/// Capture the checkable premises of a question raised by a progression run.
+pub(crate) fn capture_for_progression_run(
+    conn: &Connection,
+    execution: &WorkExecution,
+    task: &Task,
+    question: &OperatorQuestion,
+    stuck_classification: &str,
+    payload_json: Option<&str>,
+) -> Result<ProgressionQuestionPremises> {
+    let mut target_ids = std::collections::BTreeSet::new();
+    if let Some(raw) = payload_json
+        && let Ok(actions) = boss_protocol::run_done_answer_actions(raw)
+    {
+        for bound in &actions {
+            for target in bound.action.targets() {
+                if let Ok(resolved) = resolve_target(conn, target)
+                    && resolved != task.id
+                {
+                    target_ids.insert(resolved);
+                }
+            }
+        }
+    }
+    if let OperatorAnswerType::LinkPrerequisiteTask {
+        work_item_id,
+        existing_id,
+        ..
+    } = &question.answer_type
+    {
+        if !work_item_id.trim().is_empty() {
+            if let Ok(resolved) = resolve_target(conn, work_item_id)
+                && resolved != task.id
+            {
+                target_ids.insert(resolved);
+            }
+        } else if let Some(existing) = existing_id.as_deref().filter(|s| !s.trim().is_empty())
+            && let Ok(resolved) = resolve_target(conn, existing)
+            && resolved != task.id
+        {
+            target_ids.insert(resolved);
+        }
+    }
+
+    let haystack = question_search_text(question);
+    let mut candidate_ids = std::collections::BTreeSet::new();
+    let raw_scope: Option<String> = conn
+        .query_row(
+            "SELECT progression_neighbourhood FROM work_executions WHERE id = ?1",
+            [&execution.id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(raw_scope) = raw_scope
+        && let Ok(ids) = serde_json::from_str::<Vec<String>>(&raw_scope)
+    {
+        candidate_ids.extend(ids);
+    }
+    let root_id = chain_root(conn, &task.id)?;
+    candidate_ids.extend(collect_chain_revision_ids_including_deleted(conn, &root_id)?);
+    {
+        let mut stmt = conn.prepare(
+            "SELECT prerequisite_id FROM work_item_dependencies WHERE dependent_id = ?1
+             UNION SELECT dependent_id FROM work_item_dependencies WHERE prerequisite_id = ?1",
+        )?;
+        for row in stmt.query_map([&task.id], |r| r.get::<_, String>(0))? {
+            candidate_ids.insert(row?);
+        }
+    }
+    for token in extract_canonical_task_tokens(&haystack) {
+        let same_product: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND product_id = ?2)",
+                params![&token, &task.product_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if same_product {
+            candidate_ids.insert(token);
+        }
+    }
+    let product_slug: String = conn
+        .query_row("SELECT slug FROM products WHERE id = ?1", [&task.product_id], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .unwrap_or_default();
+    for cand_id in candidate_ids {
+        if cand_id == task.id || target_ids.contains(&cand_id) {
+            continue;
+        }
+        let short_id: Option<i64> = conn
+            .query_row("SELECT short_id FROM tasks WHERE id = ?1", [&cand_id], |r| r.get(0))
+            .optional()?
+            .flatten();
+        if text_mentions_task(&haystack, &cand_id, short_id, &product_slug) {
+            target_ids.insert(cand_id);
+        }
+    }
+
+    let mut referenced_rows = Vec::with_capacity(target_ids.len());
+    for id in target_ids {
+        if let Some((status, deleted)) = conn
+            .query_row(
+                "SELECT status, deleted_at IS NOT NULL FROM tasks WHERE id = ?1",
+                [&id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .optional()?
+        {
+            referenced_rows.push(RowPremise { id, status, deleted });
+        }
+    }
+    let blocking_edges = query_relevant_blocking_edges(conn, &task.id, &referenced_rows)?;
+    let pr = capture_pr_premise(conn, task, Some(&execution.id), stuck_classification, &referenced_rows)?;
+    let prior_state = Some(crate::progression_ladder::capture_prior(conn, &task.id)?);
+    Ok(ProgressionQuestionPremises {
+        referenced_rows,
+        blocking_edges,
+        pr,
+        prior_state,
+    })
+}
+
+/// Capture the checkable premises of an escalation-ladder question.
+pub(crate) fn capture_for_ladder_question(
+    conn: &Connection,
+    task: &Task,
+    prior: &crate::progression_ladder::PriorState,
+    stuck_classification: &str,
+) -> Result<ProgressionQuestionPremises> {
+    let blocking_edges = query_relevant_blocking_edges(conn, &task.id, &[])?;
+    let pr = capture_pr_premise(conn, task, None, stuck_classification, &[])?;
+    Ok(ProgressionQuestionPremises {
+        referenced_rows: Vec::new(),
+        blocking_edges,
+        pr,
+        prior_state: Some(prior.clone()),
+    })
+}
+
+fn broken_premise_reason(
+    conn: &Connection,
+    work_item_id: &str,
+    premises: &ProgressionQuestionPremises,
+) -> rusqlite::Result<Option<String>> {
+    for expected in &premises.referenced_rows {
+        let current: Option<(String, bool)> = conn
+            .query_row(
+                "SELECT status, deleted_at IS NOT NULL FROM tasks WHERE id = ?1",
+                [&expected.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((status, deleted)) = current else {
+            return Ok(Some(format!(
+                "withdrawn: the row it asked about ({}) was deleted",
+                expected.id
+            )));
+        };
+        if !expected.deleted && deleted {
+            if status == "archived" && expected.status != "archived" {
+                return Ok(Some(format!(
+                    "withdrawn: the row it asked about ({}) was archived",
+                    expected.id
+                )));
+            }
+            return Ok(Some(format!(
+                "withdrawn: the row it asked about ({}) was deleted",
+                expected.id
+            )));
+        }
+        if status != expected.status {
+            if status == "archived" {
+                return Ok(Some(format!(
+                    "withdrawn: the row it asked about ({}) was archived",
+                    expected.id
+                )));
+            }
+            return Ok(Some(format!(
+                "withdrawn: referenced row {} changed status ({} -> {})",
+                expected.id, expected.status, status
+            )));
+        }
+    }
+
+    let current_edges = query_relevant_blocking_edges(conn, work_item_id, &premises.referenced_rows)?;
+    for expected in &premises.blocking_edges {
+        if !current_edges.contains(expected) {
+            return Ok(Some(format!(
+                "withdrawn: blocking edge {} -> {} was removed",
+                expected.dependent_id, expected.prerequisite_id
+            )));
+        }
+    }
+    for actual in &current_edges {
+        // Only a change to the stuck item's own prerequisites breaks the
+        // premise; a new dependent queued behind a referenced row does not.
+        if actual.dependent_id == work_item_id && !premises.blocking_edges.contains(actual) {
+            return Ok(Some(format!(
+                "withdrawn: blocking edge {} -> {} was added",
+                actual.dependent_id, actual.prerequisite_id
+            )));
+        }
+    }
+
+    if let Some((root_id, pr_premise)) = &premises.pr {
+        struct RootPrSnapshot {
+            status: String,
+            deleted: bool,
+            head_sha: Option<String>,
+            ci_state: Option<String>,
+            mergeable_state: Option<String>,
+        }
+        let current_root: Option<RootPrSnapshot> = conn
+            .query_row(
+                "SELECT status, deleted_at IS NOT NULL, pr_head_sha, ci_required_state, pr_mergeable_state
+                 FROM tasks WHERE id = ?1",
+                [root_id],
+                |row| {
+                    Ok(RootPrSnapshot {
+                        status: row.get(0)?,
+                        deleted: row.get(1)?,
+                        head_sha: row.get(2)?,
+                        ci_state: row.get(3)?,
+                        mergeable_state: row.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(RootPrSnapshot {
+            status: root_status,
+            deleted: root_deleted,
+            head_sha: cur_sha,
+            ci_state: cur_ci,
+            mergeable_state: cur_mergeable,
+        }) = current_root
+        else {
+            return Ok(Some(format!("withdrawn: pull request item {root_id} was deleted")));
+        };
+        if root_id != work_item_id && (root_deleted || matches!(root_status.as_str(), "done" | "archived")) {
+            let state = if root_deleted && root_status != "archived" {
+                "deleted"
+            } else {
+                root_status.as_str()
+            };
+            return Ok(Some(format!("withdrawn: pull request item {root_id} is now {state}")));
+        }
+        if let Some(expected_sha) = &pr_premise.head_sha
+            && let Some(actual_sha) = cur_sha.as_deref().filter(|s| !s.is_empty())
+            && actual_sha != expected_sha
+        {
+            return Ok(Some(format!(
+                "withdrawn: pull request head moved ({expected_sha} -> {actual_sha})"
+            )));
+        }
+        if let Some(expected_ci) = &pr_premise.expected_ci_state
+            && let Some(actual_ci) = cur_ci.as_deref().filter(|s| !s.is_empty())
+            && actual_ci != expected_ci
+        {
+            return Ok(Some(format!(
+                "withdrawn: pull request checks changed ({expected_ci} -> {actual_ci})"
+            )));
+        }
+        if let Some(expected_mergeable) = &pr_premise.expected_mergeable_state
+            && let Some(actual_mergeable) = cur_mergeable.as_deref().filter(|s| !s.is_empty() && *s != "unknown")
+            && actual_mergeable != expected_mergeable
+        {
+            return Ok(Some(format!(
+                "withdrawn: pull request mergeability changed ({expected_mergeable} -> {actual_mergeable})"
+            )));
+        }
+    }
+
+    Ok(None)
+}
+
+fn restore_item_after_premise_withdrawn(
+    conn: &Connection,
+    pending: &mut PendingEvents,
+    item_id: &str,
+    prior: Option<&crate::progression_ladder::PriorState>,
+) -> Result<()> {
+    let still_parked_on_question: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND deleted_at IS NULL
+                       AND status = 'blocked' AND blocked_reason = 'awaiting_operator_answer')",
+        [item_id],
+        |r| r.get(0),
+    )?;
+    if !still_parked_on_question {
+        return Ok(());
+    }
+    let now = now_string();
+    if crate::dispatch_admission::primary_pr_awaits_review(conn, item_id)? {
+        let autostart = prior.is_some_and(|p| p.autostart);
+        let actor = prior
+            .map(|p| p.last_status_actor.as_str())
+            .unwrap_or(boss_protocol::LAST_STATUS_ACTOR_ENGINE);
+        crate::task_status_audit::execute(
+            conn,
+            "progression_question_premise_withdrawn",
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            "UPDATE tasks
+             SET status = 'in_review', blocked_reason = NULL, blocked_detail = NULL,
+                 blocked_attempt_id = NULL, autostart = ?2, last_status_actor = ?3, updated_at = ?4
+             WHERE id = ?1 AND deleted_at IS NULL
+               AND status = 'blocked' AND blocked_reason = 'awaiting_operator_answer'",
+            params![item_id, autostart, actor, now],
+        )?;
+        return Ok(());
+    }
+    if prior.is_some() {
+        crate::progression_ladder::restore_prior(
+            conn,
+            item_id,
+            prior,
+            true,
+            crate::task_status_audit::WriteAttribution {
+                actor: boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+                provenance: None,
+            },
+        )?;
+        if prior.is_some_and(|p| p.status == "blocked" && p.blocked_reason.as_deref() == Some("dependency"))
+            && deps::gating_prereqs_for(conn, item_id)?.is_empty()
+        {
+            maybe_engine_unblock_dependent(pending, conn, item_id, &now)?;
+        }
+    } else {
+        crate::task_status_audit::execute(
+            conn,
+            "progression_question_premise_withdrawn",
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            "UPDATE tasks
+             SET status = 'todo', blocked_reason = NULL, blocked_detail = NULL,
+                 blocked_attempt_id = NULL, updated_at = ?2
+             WHERE id = ?1 AND deleted_at IS NULL
+               AND status = 'blocked' AND blocked_reason = 'awaiting_operator_answer'",
+            params![item_id, now],
+        )?;
+    }
+    Ok(())
+}
+
+fn sqlite_missing_premises_schema(err: &rusqlite::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("no such table: operator_questions")
+        || msg.contains("no such table: metadata")
+        || msg.contains("no such index: operator_questions_one_open_per_item")
+}
+
+thread_local! {
+    /// Set when this thread staged a withdrawal in `temp.pending_question_withdrawals`.
+    /// The connection is a mutex guard held by one thread for the whole write, so
+    /// the thread that stages is the thread that releases the connection.
+    static WITHDRAWALS_STAGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Publish withdrawals staged by a status write that had no event queue of its
+/// own. Called when the connection guard is released, after any transaction
+/// opened on it has committed or rolled back.
+pub(crate) fn publish_staged_question_withdrawals(conn: &Connection, bus: &boss_event_bus::EventBus) {
+    if WITHDRAWALS_STAGED.with(|flag| flag.replace(false)) {
+        drain_withdrawn_question_events_on_conn(conn, bus);
+    }
+}
+
+fn drain_temp_withdrawals(conn: &Connection) -> Vec<(String, String)> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type = 'table' AND name = 'pending_question_withdrawals')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !exists {
+        return Vec::new();
+    }
+    let rows: Vec<(String, String)> = conn
+        .prepare("SELECT product_id, task_id FROM temp.pending_question_withdrawals")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap_or_default();
+    let _ = conn.execute("DELETE FROM temp.pending_question_withdrawals", []);
+    rows
+}
+
+/// Publish any `WorkItemChanged` events staged in `temp.pending_question_withdrawals`
+/// by [`recheck_open_progression_questions_on_conn`] once the caller's transaction commits.
+pub(crate) fn drain_withdrawn_question_events_on_conn(conn: &Connection, bus: &boss_event_bus::EventBus) {
+    for (product_id, task_id) in drain_temp_withdrawals(conn) {
+        bus.publish(boss_event_bus::Event::WorkItemChanged { product_id, task_id });
+    }
+}
+
+/// Re-evaluate every open progression question's recorded premises inside an
+/// existing transaction and withdraw any whose premise no longer holds.
+pub(crate) fn recheck_open_progression_questions(
+    conn: &Connection,
+    pending: &mut PendingEvents,
+) -> Result<Vec<String>> {
+    for (product_id, task_id) in drain_temp_withdrawals(conn) {
+        pending.push(boss_event_bus::Event::WorkItemChanged { product_id, task_id });
+    }
+    recheck_open_progression_questions_inner(conn, Some(pending))
+}
+
+/// [`recheck_open_progression_questions`] for `task_status_audit::execute`,
+/// which holds a SQLite savepoint on `conn` without a `&mut PendingEvents`.
+/// Staged `WorkItemChanged` notifications live in a SQLite temp table so a
+/// transaction rollback discards them automatically.
+pub(crate) fn recheck_open_progression_questions_on_conn(conn: &Connection) -> rusqlite::Result<()> {
+    match recheck_open_progression_questions_inner(conn, None) {
+        Ok(_) => Ok(()),
+        Err(error) => match error.downcast::<rusqlite::Error>() {
+            Ok(sql_err) => Err(sql_err),
+            Err(other) => Err(rusqlite::Error::ToSqlConversionFailure(other.into())),
+        },
+    }
+}
+
+fn recheck_open_progression_questions_inner(
+    conn: &Connection,
+    mut pending: Option<&mut PendingEvents>,
+) -> Result<Vec<String>> {
+    let open: Vec<(String, String, String)> = match conn.prepare(
+        "SELECT q.id, q.work_item_id, m.value
+         FROM operator_questions q INDEXED BY operator_questions_one_open_per_item
+         CROSS JOIN metadata m ON m.key = 'operator_question.premises.' || q.id
+         WHERE q.status = 'open'
+         ORDER BY q.work_item_id",
+    ) {
+        Ok(mut stmt) => match stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))) {
+            Ok(mapped) => mapped.collect::<rusqlite::Result<Vec<_>>>()?,
+            Err(err) if sqlite_missing_premises_schema(&err) => return Ok(Vec::new()),
+            Err(err) => return Err(err.into()),
+        },
+        Err(err) if sqlite_missing_premises_schema(&err) => return Ok(Vec::new()),
+        Err(err) => return Err(err.into()),
+    };
+    // Premises live only while their question is open.
+    match conn.execute(
+        "DELETE FROM metadata
+         WHERE key >= 'operator_question.premises.' AND key < 'operator_question.premises/'
+           AND substr(key, length('operator_question.premises.') + 1) NOT IN
+               (SELECT id FROM operator_questions WHERE status = 'open')",
+        [],
+    ) {
+        Ok(_) => {}
+        Err(err) if sqlite_missing_premises_schema(&err) => return Ok(Vec::new()),
+        Err(err) => return Err(err.into()),
+    }
+    if open.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut withdrawn = Vec::new();
+    for (question_id, work_item_id, premises_json) in open {
+        let Ok(premises) = serde_json::from_str::<ProgressionQuestionPremises>(&premises_json) else {
+            continue;
+        };
+        let Some(reason) = broken_premise_reason(conn, &work_item_id, &premises)? else {
+            continue;
+        };
+        conn.execute_batch("SAVEPOINT withdraw_stale_progression_question")?;
+        let mut local_pending = PendingEvents::new();
+        let outcome = (|| -> Result<bool> {
+            let changed = conn.execute(
+                "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = ?2
+                 WHERE id = ?1 AND status = 'open'",
+                params![question_id, reason],
+            )?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            restore_item_after_premise_withdrawn(
+                conn,
+                &mut local_pending,
+                &work_item_id,
+                premises.prior_state.as_ref(),
+            )?;
+            stage_task_board_change(&mut local_pending, conn, &work_item_id)?;
+            Ok(true)
+        })();
+        match outcome {
+            Ok(true) => {
+                conn.execute_batch("RELEASE withdraw_stale_progression_question")?;
+                if let Some(caller_pending) = pending.as_deref_mut() {
+                    caller_pending.append(local_pending);
+                } else {
+                    conn.execute_batch(
+                        "CREATE TEMP TABLE IF NOT EXISTS pending_question_withdrawals (
+                             product_id TEXT NOT NULL,
+                             task_id TEXT NOT NULL
+                         )",
+                    )?;
+                    WITHDRAWALS_STAGED.with(|flag| flag.set(true));
+                    for event in local_pending.into_events() {
+                        if let boss_event_bus::Event::WorkItemChanged { product_id, task_id } = event {
+                            conn.execute(
+                                "INSERT INTO temp.pending_question_withdrawals (product_id, task_id) VALUES (?1, ?2)",
+                                params![product_id, task_id],
+                            )?;
+                        }
+                    }
+                }
+                conn.execute(
+                    "DELETE FROM metadata WHERE key = ?1",
+                    [question_premises_metadata_key(&question_id)],
+                )?;
+                tracing::info!(
+                    work_item_id = %work_item_id,
+                    question_id = %question_id,
+                    withdrawn_reason = %reason,
+                    "progression question withdrawn because a premise no longer holds",
+                );
+                withdrawn.push(work_item_id);
+            }
+            Ok(false) => {
+                conn.execute_batch("RELEASE withdraw_stale_progression_question")?;
+            }
+            Err(error) => {
+                conn.execute_batch(
+                    "ROLLBACK TO withdraw_stale_progression_question; RELEASE withdraw_stale_progression_question",
+                )?;
+                tracing::warn!(
+                    work_item_id = %work_item_id,
+                    question_id = %question_id,
+                    ?error,
+                    "failed to withdraw stale progression question",
+                );
+            }
+        }
+    }
+    Ok(withdrawn)
+}
+
+#[work_db_boundary::instrument]
+impl WorkDb {
+    /// Withdraw an open progression question on `work_item_id` when its pull
+    /// request has merged or closed on GitHub, returning `true` if withdrawn.
+    pub fn withdraw_progression_question_for_terminal_pr(
+        &self,
+        work_item_id: &str,
+        terminal_state: &str,
+    ) -> Result<bool> {
+        let mut conn = self.connect()?;
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT q.id, m.value
+                 FROM operator_questions q INDEXED BY operator_questions_one_open_per_item
+                 CROSS JOIN metadata m ON m.key = 'operator_question.premises.' || q.id
+                 WHERE q.work_item_id = ?1 AND q.status = 'open'",
+                [work_item_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((question_id, premises_json)) = row else {
+            return Ok(false);
+        };
+        let premises: ProgressionQuestionPremises = serde_json::from_str(&premises_json)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let reason = format!("withdrawn: pull request {terminal_state}");
+        let changed = tx.execute(
+            "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = ?2
+             WHERE id = ?1 AND status = 'open'",
+            params![question_id, reason],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "DELETE FROM metadata WHERE key = ?1",
+            [question_premises_metadata_key(&question_id)],
+        )?;
+        let mut pending = PendingEvents::new();
+        restore_item_after_premise_withdrawn(&tx, &mut pending, work_item_id, premises.prior_state.as_ref())?;
+        stage_task_board_change(&mut pending, &tx, work_item_id)?;
+        commit_and_publish(tx, pending, self.event_bus())?;
+        tracing::info!(
+            work_item_id,
+            %question_id,
+            withdrawn_reason = %reason,
+            "progression question withdrawn because pull request ended",
+        );
+        Ok(true)
+    }
 }
 
 #[cfg(test)]

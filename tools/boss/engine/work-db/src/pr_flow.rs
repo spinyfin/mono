@@ -2030,7 +2030,9 @@ impl WorkDb {
                 input.pr_updated_at,
             ],
         )?;
-        tx.commit()?;
+        let mut pending = PendingEvents::new();
+        let withdrawn = crate::answer_actions::recheck_open_progression_questions(&tx, &mut pending)?;
+        commit_and_publish(tx, pending, self.event_bus())?;
         if changed > 0
             && (prior_ci_state.as_deref() != Some(input.ci_required_state)
                 || prior_mergeable != Some(mergeable)
@@ -2050,7 +2052,7 @@ impl WorkDb {
             );
         }
         Ok(PrPollStateOutcome {
-            changed: changed > 0,
+            changed: changed > 0 || !withdrawn.is_empty(),
             prior_ci_state,
             prior_merge_queue_state,
         })
@@ -2150,8 +2152,10 @@ impl WorkDb {
             params![work_item_id, mergeable_state, merge_state_status, head_sha, observed_at],
         )?;
         let after = read_pr_observation_columns(&tx, work_item_id)?;
-        tx.commit()?;
-        Ok(before != after)
+        let mut pending = PendingEvents::new();
+        let withdrawn = crate::answer_actions::recheck_open_progression_questions(&tx, &mut pending)?;
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(before != after || !withdrawn.is_empty())
     }
 
     /// Write the Merging-UI columns for `work_item_id` directly — the
@@ -2438,88 +2442,9 @@ pub(super) fn withdraw_questions(conn: &Connection, work_item_id: &str, reason: 
     Ok(())
 }
 
-/// Insert a question without host observations in storage-only tests.
 #[cfg(any(test, feature = "test-support"))]
-pub fn insert_question(
-    conn: &Connection,
-    execution_id: &str,
-    proposal_id: &str,
-    question: &OperatorQuestion,
-) -> Result<()> {
-    let _ = insert_question_with_liveness(conn, execution_id, proposal_id, question, None)?;
-    Ok(())
-}
-
-/// Persist the pre-transaction observation, rechecking durable eligibility.
-/// Returns the inserted question id when the row was opened (parkable), or
-/// `None` when the task could not park on it.
-pub(super) fn insert_question_with_liveness(
-    conn: &Connection,
-    execution_id: &str,
-    proposal_id: &str,
-    question: &OperatorQuestion,
-    worker: Option<&super::stuck_report::QuestionWorkerObservation>,
-) -> Result<Option<String>> {
-    question
-        .answer_type
-        .validate_for_creation()
-        .map_err(anyhow::Error::msg)?;
-    let execution = query_execution(conn, execution_id).require("execution", execution_id)?;
-    // Every work-item kind that can run a worker gets a question row: a
-    // chore or followup that stops on a human decision is waiting on that
-    // decision exactly like a task is, and the kanban card is the only
-    // surface where this decision can be answered. The row is `open` only when
-    // the item can actually park on it (see `record_worker_failure_or_question`).
-    let Some(task) = query_task(conn, &execution.work_item_id)? else {
-        return Ok(None);
-    };
-    // Open only when the item can actually park on the question. Active and
-    // Todo can. A task already blocked awaiting this same operator answer
-    // can too: the engine may re-raise after a withdrawal while the task is
-    // still waiting on the human. Any other blocked reason, an archived or
-    // deleted item, or a work item that is not a task, is withdrawn as
-    // `task_not_parkable`.
-    // A progression run is sent to an item that is already stuck, so it is
-    // rarely `active` or `todo` (a `blocked` or `in_review` item is the usual
-    // case). Its question is the one human hold for that item, so any open item
-    // can park on it; `progression_done` moves the item when the run ends.
-    let progression_ask = execution.kind == ExecutionKind::Progression && !task.status.is_terminal();
-    let parkable = task.deleted_at.is_none()
-        && (progression_ask
-            || matches!(task.status, TaskStatus::Active | TaskStatus::Todo)
-            || (task.status == TaskStatus::Blocked
-                && task.blocked_reason.as_deref() == Some("awaiting_operator_answer")));
-    let stuck_classification = if task.blocked_reason.is_some() || task.dispatch_failed_reason.is_some() {
-        let durable = super::stuck_report::classification(conn, &task, None)?;
-        if let Some(worker) = worker
-            && worker.still_eligible(conn, &task, &durable)?
-        {
-            "S15_orphan_live_pid".to_owned()
-        } else {
-            durable
-        }
-    } else {
-        "S8_operator_question".to_owned()
-    };
-    let question_id = next_id("oq");
-    conn.execute(
-        "INSERT INTO operator_questions
-         (id, work_item_id, execution_id, proposal_id, question_json, status, withdrawn_reason, created_at, stuck_classification)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![
-            question_id,
-            task.id,
-            execution_id,
-            proposal_id,
-            serde_json::to_string(question)?,
-            if parkable { "open" } else { "withdrawn" },
-            if parkable { None } else { Some("task_not_parkable") },
-            now_string(),
-            stuck_classification
-        ],
-    )?;
-    Ok(parkable.then_some(question_id))
-}
+pub use crate::question_creation::insert_question;
+pub(super) use crate::question_creation::{insert_question_with_liveness, insert_question_with_liveness_and_payload};
 
 pub(super) use crate::mappers::{OPERATOR_QUESTION_RECORD_SELECT, map_question};
 
@@ -2878,6 +2803,7 @@ impl WorkDb {
             crate::answer_actions::apply_bound_in_tx(self, &mut pending, &tx, &task, &question, &chosen, actor)?;
         touched_work_item_ids.extend(bound.touched);
         let stopped_execution_ids = bound.stopped_executions;
+        let retired_ci_attempts = bound.retired_attempts;
 
         if let Some(reason) = archive_reason {
             anyhow::ensure!(
@@ -2909,6 +2835,7 @@ impl WorkDb {
             .touched_work_item_ids(touched_work_item_ids)
             .maybe_dispatch_work_item_id(dispatch_work_item_id)
             .stopped_execution_ids(stopped_execution_ids)
+            .retired_ci_attempts(retired_ci_attempts)
             .build())
     }
 }

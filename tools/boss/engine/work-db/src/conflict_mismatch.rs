@@ -347,16 +347,7 @@ pub(super) fn attempt_for_question(conn: &Connection, question_id: &str) -> Resu
 }
 
 fn question_for(pr_number: i64, evidence: &ArchitecturalMismatchEvidence) -> OperatorQuestion {
-    let options = vec![
-        boss_protocol::OperatorChoiceOption::new(
-            CONFLICT_MISMATCH_CHOICE_REWRITE,
-            boss_protocol::ChoiceDisposition::RewriteOntoBase,
-        ),
-        boss_protocol::OperatorChoiceOption::new(
-            CONFLICT_MISMATCH_CHOICE_FORCE_MERGE,
-            boss_protocol::ChoiceDisposition::ForceMerge,
-        ),
-    ];
+    let options = boss_protocol::conflict_mismatch_choices();
     let explanation = format!(
         "Context:\n\
 A worker tried to resolve the merge conflict on PR #{pr_number} and stopped after studying main's new layout and attempting the port. Its finding: {} ({}).\n\

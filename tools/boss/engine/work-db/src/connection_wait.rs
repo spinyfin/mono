@@ -68,7 +68,9 @@ impl super::WorkDb {
     /// call sites rather than waiting on a lock this thread cannot release.
     #[track_caller]
     pub fn connect(&self) -> Result<PooledConnection<'_>> {
-        super::connection_wait::acquire(&self.conn, &self.persona_metrics)
+        let mut guard = super::connection_wait::acquire(&self.conn, &self.persona_metrics)?;
+        guard.bus = Some(self.event_bus.clone());
+        Ok(guard)
     }
 }
 
@@ -82,6 +84,10 @@ pub struct ConnectionGuard<'a> {
     waited: std::time::Duration,
     observation: std::rc::Rc<super::db_diagnostics::Observation>,
     connection_id: usize,
+    /// Bus on which board events staged during this hold (for example question
+    /// withdrawals written by a status write that has no event queue of its
+    /// own) are published once the connection is released.
+    bus: Option<std::sync::Arc<boss_event_bus::EventBus>>,
 }
 
 impl<'a> ConnectionGuard<'a> {
@@ -121,6 +127,11 @@ impl std::ops::DerefMut for ConnectionGuard<'_> {
 impl Drop for ConnectionGuard<'_> {
     fn drop(&mut self) {
         let held = self.acquired.elapsed();
+        if let (Some(bus), Some(conn)) = (self.bus.as_ref(), self.guard.as_deref()) {
+            // The guard outlives any transaction opened on it, so a rolled-back
+            // write has already discarded its staged rows.
+            super::answer_actions::publish_staged_question_withdrawals(conn, bus);
+        }
         // Logging must not extend the critical section being measured.
         let query_ms = self.observation.query_time().as_secs_f64() * 1000.0;
         let reads = self

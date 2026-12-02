@@ -19,7 +19,7 @@ boss propose done --outcome blocked --summary "A cancelled build-fix blocks the 
 
 | Change                                      | What the engine does when the answer is picked                                                                                                                                         |
 | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `archive-revision <id>`                     | Closes a revision of the item's own PR chain, withdraws its not-yet-started runs, and releases whatever waited on it.                                                                  |
+| `archive-revision <id>`                     | Closes a revision of the item's own PR chain, withdraws its not-yet-started runs, releases whatever waited on it, and retires the CI attempt that created it.                          |
 | `start <id>`                                | Starts the row, as an explicit start by the owner.                                                                                                                                     |
 | `undepend <dependent-id> <prerequisite-id>` | Removes that dependency and unblocks the dependent if nothing else holds it.                                                                                                           |
 | `set-priority <id> <priority>`              | Sets `low`, `medium`, `high` or `critical`, through the ordinary task update, as the owner. `critical` is allowed because the answerer is the human owner.                             |
@@ -76,7 +76,7 @@ An option label in the first person ("I will delete the cancelled row now") is r
 
 A board verb on its own is fine. "Archive the cancelled build-fix" is what the engine does when `archive-revision` is bound to that answer.
 
-The same two functions (`owner_handoff_wording`, `owner_voiced_label` in `boss_protocol`) are run over every option set `engine_option_sets()` returns. Producers read their labels from that list, so a new engine-defined option is checked by the same test.
+The same two functions (`owner_handoff_wording`, `owner_voiced_label` in `boss_protocol`) are run over every option set `engine_option_sets()` returns. The ladder and conflict-mismatch producers construct their cards with `ladder_choices()` and `conflict_mismatch_choices()`. The guard reads those same accessors through `engine_option_sets()`, so changes to either displayed option set are checked.
 
 ### What a bound change does not do
 
@@ -89,6 +89,49 @@ The same two functions (`owner_handoff_wording`, `owner_voiced_label` in `boss_p
 The change is resolved again inside the answer's transaction. A deleted target is refused for start, stop-worker, priority, or merge, and a deleted or closed dependent for undepend; start and priority also refuse terminal items, and merge requires an in-review item with a pull request. Other refusals include a worker now on a revision to be closed, a start-path refusal, a target outside the run's neighbourhood, or a non-owner answerer. On refusal, nothing is changed and the question stays open.
 
 A deleted or terminal revision to be archived, an already-standing merge request, an unchanged priority, a dependency already removed, a start whose item already has a queued or running run, or a stop-worker with no live worker instead records the answer with “nothing was left to change”. If the priority has changed since the question was asked, the chosen priority overwrites it.
+
+## Withdrawing cards whose premise no longer holds
+
+When a progression run (or the escalation ladder) raises a question, the engine records the facts the question was computed from in `metadata` under `operator_question.premises.<question-id>`:
+
+- **Referenced rows** (`referenced_rows`): every neighbour row named by `--on-answer`, a link-prerequisite target, or the question's text, options, and explanation, together with its status and whether it was deleted when the question was asked.
+- **Blocking edges** (`blocking_edges`): `blocks` edges gating the item itself or touching a referenced row.
+- **Pull-request facts** (`pr`): the chain root's `pr_head_sha`, plus `ci_required_state` when the question was raised from a CI-related stuck state or CI-fix revision, and `pr_mergeable_state` when raised from a conflict state or conflict revision.
+- **Pre-question state** (`prior_state`): the item's state before `awaiting_operator_answer` parked it.
+
+Those premises are re-checked whenever rows are deleted or change status, `blocks` edges are added or removed, or the merge poller (or a `pr status --refresh` probe) observes new pull-request state. When any recorded premise no longer holds, the engine withdraws the card immediately (`status = 'withdrawn'`) with a specific `withdrawn_reason` (for example `withdrawn: the row it asked about (<id>) was deleted`, `withdrawn: blocking edge <dependent> -> <prerequisite> was removed`, or `withdrawn: pull request head moved (<old> -> <new>)`) and restores the item's pre-question state (`in_review` for an open PR owner) without waiting for the owner.
+
+Cards whose premises still hold stay open: unrelated row edits, unreferenced sibling revisions, polls that report the same head and check state, and background CI completions on non-CI product questions leave the card untouched.
+
+## Moot CI-fix attempts
+
+A CI-fix revision is created by a `ci_remediations` attempt, and the two are meant to end together. When the revision never gets a worker (its run was cancelled, it was left with automatic start off), the attempt stays `pending` with nothing to finish it, and:
+
+- every later revision on the PR waits behind the dead one;
+- for a merge-queue failure, the PR's stored CI state reads `fail` although every check on its head passes;
+- the board keeps the attempt's "ci failing (n/m)" badge.
+
+On every open probe with green head CI, whatever the mergeability, the merge poller retires such an attempt, archives its revision and releases what waited on it. That includes an item held on `awaiting_operator_answer` with an open question: the poller probes it to retire a moot fix and re-check any progression question's pull-request premises. If the question was a worker question (or its premises still hold), the question hold stays in place and the row is not admitted to automatic remediation or merge; if retiring the fix or advancing the PR invalidated a progression question's premise, that card is withdrawn and the item returns to `in_review`.
+
+A merge-queue failure is not a required check on the PR head. Head CI is green by construction for those, so a ready or autostart queue-side fix stays pending until one of the reasons below. Closing it on green head CI alone would drop a real prerequisite. A dependent revision is not proof the head will change. Stopped dependents, dependents awaiting an owner answer, and even scheduled writers leave the attempt pending at the same head. If a writer fails or finishes without pushing, the attempt remains relevant; the existing head-change reaper retires it only after observing an actual head advance.
+
+The reason is recorded as the attempt's `failure_reason`:
+
+| `failure_reason`                   | When                                                                                                                                                               |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `moot_head_ci_green`               | The failure was on the PR head, and the head is green now.                                                                                                         |
+| `moot_conflict_preempts_queue_fix` | The failure was on a merge-queue build, and the PR now conflicts with its base. It cannot re-enter the queue until the conflict is resolved, which moves the head. |
+| `moot_revision_closed`             | The revision was already archived or deleted. Only the attempt is retired.                                                                                         |
+| `revision_archived_by_owner`       | The owner's answer closed the revision (see above).                                                                                                                |
+
+Left alone, always:
+
+- a revision a worker is on (`claimed`, `running`, `waiting_human`);
+- a revision that has delivered (`in_review`, or its implementation completed);
+- a merge-queue fix on a PR that still merges cleanly at the same head. Head CI is green by construction for a merge-queue failure, and a fix that is queued to run is doing its job;
+- a parked item.
+
+The retire emits `CiFailureCleared`, and the same pass writes the head's real CI state. An owner answer that archives the revision publishes the same event after commit, so the card's "ci failing" badge is not left on a stale pending row. To see it happen, read `ci_watch: retired a moot CI-fix attempt` in the engine log, or `boss engine ci list --work-item <id>`.
 
 ## Where the code is
 

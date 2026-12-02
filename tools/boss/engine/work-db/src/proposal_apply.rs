@@ -1261,8 +1261,14 @@ fn apply_run_done(
     supersede_prior_run_done_declarations(tx, execution_id, proposal_id)?;
     super::queue_ci_evidence::record_delivery(tx, execution_id, &payload)?;
     if let Some(question) = &stored_question {
-        let question_id =
-            super::pr_flow::insert_question_with_liveness(tx, execution_id, proposal_id, question, question_worker)?;
+        let question_id = super::pr_flow::insert_question_with_liveness_and_payload(
+            tx,
+            execution_id,
+            proposal_id,
+            question,
+            question_worker,
+            Some(payload_json),
+        )?;
         if let Some(question_id) = question_id.as_deref() {
             super::finding_confirmation::link_question(tx, execution_id, question_id, question)?;
         }
