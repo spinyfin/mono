@@ -2045,19 +2045,8 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Connected agents, jobs running on agents, and queued jobs across the selected queues. Uses the dashboard time range; queue metrics have been collected since 2026-11-25 and retained for 30 days.",
+      "description": "Jobs running on agents (teal) and queued jobs (orange) stack to show total demand, with connected agents overlaid as a blue capacity line. Filters by the selected queues; queue metrics have been collected since 2026-11-25 and retained for 30 days.",
       "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "PBFA97CFB590B2093"
-          },
-          "expr": "sum(buildkite_queues_total_agent_count{queue=~\"$queue\"})",
-          "legendFormat": "Connected agents",
-          "refId": "A",
-          "instant": false,
-          "range": true
-        },
         {
           "datasource": {
             "type": "prometheus",
@@ -2079,6 +2068,17 @@
           "refId": "C",
           "instant": false,
           "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PBFA97CFB590B2093"
+          },
+          "expr": "sum(buildkite_queues_total_agent_count{queue=~\"$queue\"})",
+          "legendFormat": "Connected agents",
+          "refId": "A",
+          "instant": false,
+          "range": true
         }
       ],
       "fieldConfig": {
@@ -2086,15 +2086,84 @@
           "unit": "short",
           "min": 0,
           "custom": {
-            "lineWidth": 2,
-            "fillOpacity": 0,
+            "lineWidth": 0,
+            "fillOpacity": 90,
             "showPoints": "never",
             "spanNulls": false,
-            "drawStyle": "line"
+            "drawStyle": "bars",
+            "stacking": {
+              "mode": "normal",
+              "group": "jobs"
+            }
           },
           "decimals": 0
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Jobs on agents"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#26A69A"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Queued jobs"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#FF9830"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Connected agents"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#3274D9"
+                }
+              },
+              {
+                "id": "custom.drawStyle",
+                "value": "line"
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 2
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.stacking",
+                "value": {
+                  "mode": "none",
+                  "group": "agents"
+                }
+              }
+            ]
+          }
+        ]
       },
       "options": {
         "legend": {
@@ -2112,7 +2181,8 @@
         "w": 24,
         "x": 0,
         "y": 66
-      }
+      },
+      "interval": "5m"
     },
     {
       "id": 31,
