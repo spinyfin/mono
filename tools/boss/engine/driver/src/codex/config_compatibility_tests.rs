@@ -538,3 +538,142 @@ fn a_progression_launch_in_a_symlinked_workspace_attaches_its_rollout() {
         attached.path.display()
     );
 }
+
+/// The per-launch timeout override a treated Codex worker is launched with.
+/// Taken from the production command line, so the probe below can never
+/// drift from what the engine really passes.
+fn blocking_waits_override() -> String {
+    let request = SpawnRequest {
+        model: "gpt-5.6-terra",
+        effort: None,
+        settings_path: None,
+        non_opus_auto_mode: false,
+        permission_mode_override: None,
+        run_id: Some("blocking-waits-compat"),
+    };
+    let command = build_codex_command_with_options(
+        &request,
+        &LaunchOptions {
+            codex_background_terminal_timeout_ms: Some(crate::CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS),
+            ..LaunchOptions::default()
+        },
+    );
+    command
+        .split_whitespace()
+        .find(|token| token.starts_with("background_terminal_max_timeout="))
+        .expect("the treated launch line carries the timeout override")
+        .to_owned()
+}
+
+/// Runs the pinned Codex under `--strict-config` with one `-c` override and
+/// returns everything it printed until it either starts a thread (config
+/// loaded) or reports a config-load error.
+fn run_pinned_codex_with_override(override_arg: &str) -> String {
+    use std::io::BufRead;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+
+    let binary = PathBuf::from(std::env::var_os("BOSS_TEST_CODEX").expect("Bazel must provide pinned Codex"))
+        .canonicalize()
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    let mut child = Command::new(&binary)
+        .current_dir(&workspace)
+        .env("CODEX_HOME", &home)
+        .args([
+            "exec",
+            "--json",
+            "--strict-config",
+            "--skip-git-repo-check",
+            "-c",
+            override_arg,
+            "-c",
+            "model_provider=boss_conformance_probe",
+            "-c",
+            r#"model_providers.boss_conformance_probe={name="probe",base_url="http://127.0.0.1:1/v1",wire_api="responses"}"#,
+            "hi",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = mpsc::channel::<String>();
+    let mut readers = Vec::new();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let stdout_tx = tx.clone();
+    readers.push(std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+            if stdout_tx.send(line).is_err() {
+                break;
+            }
+        }
+    }));
+    readers.push(std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    }));
+
+    // The deadline is only a hang bound; the loop stops at the first verdict.
+    let deadline = std::time::Instant::now() + Duration::from_secs(45);
+    let mut seen = String::new();
+    while std::time::Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(line) => {
+                seen.push_str(&line);
+                seen.push('\n');
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        if seen.contains("\"thread.started\"")
+            || seen.contains("Error loading config.toml")
+            || seen.contains("unknown configuration field")
+        {
+            break;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(rx);
+    for reader in readers {
+        let _ = reader.join();
+    }
+    seen
+}
+
+#[test]
+fn blocking_waits_timeout_override_loads_under_strict_config_on_pinned_codex() {
+    let override_arg = blocking_waits_override();
+    assert_eq!(override_arg, "background_terminal_max_timeout=900000");
+    let seen = run_pinned_codex_with_override(&override_arg);
+    assert!(
+        !seen.contains("Error loading config.toml") && !seen.contains("unknown configuration field"),
+        "`-c {override_arg}` must load under --strict-config on the pinned Codex: {seen}"
+    );
+    assert!(
+        seen.contains("\"thread.started\""),
+        "the pinned Codex must get past config load with `-c {override_arg}`: {seen}"
+    );
+}
+
+#[test]
+fn strict_config_probe_rejects_an_unknown_timeout_key() {
+    // Guards the probe itself: a key the pinned Codex does not know must be
+    // refused, so the test above cannot pass by never loading the override.
+    let seen = run_pinned_codex_with_override("background_terminal_max_timeout_typo=900000");
+    assert!(
+        seen.contains("unknown configuration field") || seen.contains("Error loading config.toml"),
+        "an unknown key must fail under --strict-config: {seen}"
+    );
+}

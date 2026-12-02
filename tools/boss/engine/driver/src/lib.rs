@@ -1942,6 +1942,13 @@ pub fn default_structured_output_wiring(request: &StructuredOutputRequest<'_>) -
 /// experiments add fields to [`LaunchOptions`]; this token is the first.
 pub const CLAUDE_WORKER_AUTO_COMPACT_WINDOW: &str = "200k";
 
+/// Background-terminal timeout, in milliseconds, treated Codex workers
+/// launch with (see [`LaunchOptions::codex_background_terminal_timeout_ms`]).
+/// Fifteen minutes: three times Codex's 300000 default, and still well
+/// inside the engine's 30-minute stale-worker threshold, so a worker
+/// blocked in one long poll is not mistaken for a stuck one.
+pub const CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS: u64 = 900_000;
+
 /// Plain launch knobs the runner builds from a launch's experiment arms
 /// and hands to the driver. Drivers never see an experiment key: they
 /// apply these options, and the default (every field unset) is today's
@@ -1961,6 +1968,12 @@ pub struct LaunchOptions {
     /// and remove unused built-in tools by name. `false` keeps today's launch
     /// line.
     pub lean_environment: bool,
+    /// Codex `background_terminal_max_timeout` in milliseconds: the longest
+    /// an empty `write_stdin` poll may wait for a running command. `None`
+    /// keeps Codex's own default (300000). The same value is written into
+    /// the rules preamble as the poll yield, so the agent is asked for a
+    /// yield the setting actually allows.
+    pub codex_background_terminal_timeout_ms: Option<u64>,
 }
 
 /// Driver-neutral inputs for the [`Capability::Spawn`] capability. Every
@@ -2460,6 +2473,15 @@ pub trait AgentDriver: Send + Sync {
     /// instruct workers to run `bin/checkleft` unless this is `true` — most
     /// repos Boss manages have no `bin/` at all.
     fn agent_rules_preamble(&self, checkleft_pinned: bool) -> String;
+
+    /// [`Self::agent_rules_preamble`] with the launch knobs the runner
+    /// resolved from the arm set. The default ignores `options`, so a driver
+    /// whose rules do not depend on a launch knob stays on today's text.
+    /// Codex applies [`LaunchOptions::codex_background_terminal_timeout_ms`].
+    fn agent_rules_preamble_with_options(&self, checkleft_pinned: bool, options: &LaunchOptions) -> String {
+        let _ = options;
+        self.agent_rules_preamble(checkleft_pinned)
+    }
 
     /// Absolute path [`crate::worker_setup::write_workspace_files`] (in
     /// `engine/core`) must write the rendered agent-rules body to, so the

@@ -33,7 +33,7 @@ use ci_monitoring::ci_monitoring_directive;
 use conflict_ground_truth::{compose_conflict_ground_truth_fragment, conflict_origin};
 use design::{compose_design_directive, compose_design_postmortem_directive};
 pub(super) use revision_rebase::revision_conflict_notice;
-use tool_use::{with_batched_search_directive, worker_wait_protocol_directive};
+use tool_use::{with_batched_search_directive, with_long_command_directive, worker_wait_protocol_directive};
 
 #[derive(bon::Builder)]
 pub(super) struct ExecutionPromptParams<'a> {
@@ -219,6 +219,18 @@ pub(super) fn compose_execution_prompt(params: ExecutionPromptParams<'_>) -> Str
     let prompt = with_bazel_caching_rule(compose_execution_prompt_body(params));
     if batched_search {
         with_batched_search_directive(prompt)
+    } else {
+        prompt
+    }
+}
+
+/// The long-command rule for a treated Claude Standard worker. Claude is the
+/// only driver whose session is resumed when a background command exits, and
+/// only Standard workers run the long builds the rule is about; every other
+/// driver or kind, and every control launch, gets `prompt` back unchanged.
+pub(super) fn with_blocking_waits_rule(prompt: String, treated: bool, driver: &str, kind: &ExecutionKind) -> String {
+    if treated && driver == "claude" && worker_kind_for_execution(kind) == WorkerKind::Standard {
+        with_long_command_directive(prompt)
     } else {
         prompt
     }

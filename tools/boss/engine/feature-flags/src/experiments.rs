@@ -128,6 +128,15 @@ pub const MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG: &str = "min_review_changed_lin
 /// Fixed for the life of the key: a different floor is a new experiment.
 pub const MIN_REVIEW_CHANGED_LINES_TREATMENT: u64 = 10;
 
+/// Key of the blocking-waits experiment: a treated Claude Standard worker
+/// starts a command expected to outlast the foreground limit in the background,
+/// declares the wait and ends its turn; a treated Codex worker gets a longer
+/// background-terminal timeout and a matching poll yield.
+pub const BLOCKING_WAITS_EXPERIMENT: &str = "blocking_waits";
+
+/// Splits [`BLOCKING_WAITS_EXPERIMENT`] between half of families and all.
+pub const BLOCKING_WAITS_AB_SPLIT_FLAG: &str = "blocking_waits_ab_split";
+
 /// A surface on which at most one experiment may be assigned at a time.
 ///
 /// Two experiments that rewrite the same instructions, or reshape the same
@@ -255,6 +264,12 @@ pub const EXPERIMENTS: &[ExperimentSpec] = &[
     ExperimentSpec {
         key: MIN_REVIEW_CHANGED_LINES_EXPERIMENT,
         lane: Some(ExperimentLane::PreMergeReview),
+        requires: &[],
+        splits: true,
+    },
+    ExperimentSpec {
+        key: BLOCKING_WAITS_EXPERIMENT,
+        lane: Some(ExperimentLane::WorkerPrompt),
         requires: &[],
         splits: true,
     },
@@ -1182,6 +1197,42 @@ mod tests {
         assert!(spec.splits);
         assert!(spec.requires.is_empty());
         assert_eq!(ab_split_flag_name(spec.key), BATCHED_SEARCH_AB_SPLIT_FLAG);
+    }
+
+    #[test]
+    fn blocking_waits_is_a_prompt_lane_split_registered_after_batched_search() {
+        let position = |key: &str| EXPERIMENTS.iter().position(|spec| spec.key == key).unwrap();
+        assert!(position(BATCHED_SEARCH_EXPERIMENT) < position(BLOCKING_WAITS_EXPERIMENT));
+        let spec = EXPERIMENTS
+            .iter()
+            .find(|spec| spec.key == BLOCKING_WAITS_EXPERIMENT)
+            .expect("blocking_waits is registered");
+        assert_eq!(spec.lane, Some(ExperimentLane::WorkerPrompt));
+        assert!(spec.splits);
+        assert!(spec.requires.is_empty());
+        assert_eq!(ab_split_flag_name(spec.key), BLOCKING_WAITS_AB_SPLIT_FLAG);
+    }
+
+    #[test]
+    fn blocking_waits_is_held_while_batched_search_is_on() {
+        let on = [
+            TOKEN_EXPERIMENTS_FLAG,
+            BATCHED_SEARCH_EXPERIMENT,
+            BLOCKING_WAITS_EXPERIMENT,
+        ];
+        let flag = |name: &str| on.contains(&name);
+        assert_eq!(
+            experiment_state(EXPERIMENTS, BLOCKING_WAITS_EXPERIMENT, &flag),
+            ExperimentState::Held {
+                holder: BATCHED_SEARCH_EXPERIMENT
+            }
+        );
+        let alone = [TOKEN_EXPERIMENTS_FLAG, BLOCKING_WAITS_EXPERIMENT];
+        let flag = |name: &str| alone.contains(&name) || name == BLOCKING_WAITS_AB_SPLIT_FLAG;
+        assert_eq!(
+            experiment_state(EXPERIMENTS, BLOCKING_WAITS_EXPERIMENT, &flag),
+            ExperimentState::Split
+        );
     }
 
     #[test]

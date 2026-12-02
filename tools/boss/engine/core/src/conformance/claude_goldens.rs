@@ -268,6 +268,7 @@ fn golden_spawn_line_opus_with_lean_environment_and_autocompact() {
         &LaunchOptions {
             auto_compact_window: Some(CLAUDE_WORKER_AUTO_COMPACT_WINDOW),
             lean_environment: true,
+            ..LaunchOptions::default()
         },
     );
     assert_eq!(

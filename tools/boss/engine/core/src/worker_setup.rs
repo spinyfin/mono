@@ -1346,7 +1346,7 @@ pub fn write_workspace_files_with_options(
 
     let checkleft_pinned =
         boss_engine_worker_bin::environment::workspace_declares_repo_tool(&input.workspace_path, "checkleft");
-    let preamble = driver.agent_rules_preamble(checkleft_pinned);
+    let preamble = driver.agent_rules_preamble_with_options(checkleft_pinned, options);
     let mut rules = render_claude_md_with_invocation(
         input,
         &preamble,

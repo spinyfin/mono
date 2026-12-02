@@ -936,6 +936,7 @@ fn claude_lean_spawn_satisfies_flag_contract() {
     let options = LaunchOptions {
         auto_compact_window: Some(CLAUDE_WORKER_AUTO_COMPACT_WINDOW),
         lean_environment: true,
+        ..LaunchOptions::default()
     };
     let args = claude_spawn_args(req, &options);
     let plan = ClaudeDriver.spawn_invocation_with_options(req, &options);
@@ -1105,6 +1106,7 @@ fn installed_claude_accepts_lean_launch_flags_when_present() {
             LaunchOptions {
                 auto_compact_window: Some(CLAUDE_WORKER_AUTO_COMPACT_WINDOW),
                 lean_environment: true,
+                ..LaunchOptions::default()
             },
         ),
     ];

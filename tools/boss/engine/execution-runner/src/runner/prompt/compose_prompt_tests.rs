@@ -11,6 +11,8 @@ use crate::work::Task;
 mod batched_search;
 #[path = "compose_prompt_tests/blocked_recovery.rs"]
 mod blocked_recovery;
+#[path = "compose_prompt_tests/blocking_waits.rs"]
+mod blocking_waits;
 #[path = "compose_prompt_tests/invocation.rs"]
 mod invocation;
 #[path = "compose_prompt_tests/non_bazel_gate.rs"]
