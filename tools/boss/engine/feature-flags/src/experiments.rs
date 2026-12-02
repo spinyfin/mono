@@ -762,7 +762,8 @@ impl FeatureFlagsStore {
     /// Rewrite every key of `arms` whose experiment is not running now to
     /// [`ExperimentArm::Stopped`]. See [`ExperimentArmSet::stop_where_not_running`].
     pub fn stop_experiments_not_running(&self, arms: &mut ExperimentArmSet) {
-        arms.stop_where_not_running(|key| self.experiment_state(key).is_running());
+        // A retired key's recorded arm is history, not a stopped experiment.
+        arms.stop_where_not_running(|key| retired_experiment(key).is_some() || self.experiment_state(key).is_running());
     }
 }
 
@@ -1197,6 +1198,17 @@ mod tests {
         let store = FeatureFlagsStore::new(tmp.path().join("feature-flags.toml"));
         store.stop_experiments_not_running(&mut set);
         assert_eq!(set.get("retired_experiment"), Some(ExperimentArm::Stopped));
+    }
+
+    #[test]
+    fn a_stored_retired_key_keeps_its_arm() {
+        let mut set: ExperimentArmSet = [(WORKER_AUTOCOMPACT_EXPERIMENT, ExperimentArm::Control)]
+            .into_iter()
+            .collect();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = FeatureFlagsStore::new(tmp.path().join("feature-flags.toml"));
+        store.stop_experiments_not_running(&mut set);
+        assert_eq!(set.get(WORKER_AUTOCOMPACT_EXPERIMENT), Some(ExperimentArm::Control));
     }
 
     #[test]
@@ -1702,13 +1714,16 @@ mod tests {
     }
 
     #[test]
-    fn a_retired_recorded_arm_is_stopped_because_it_is_no_longer_running() {
+    fn a_retired_recorded_arm_keeps_its_arm() {
         let (_tmp, store) = store();
         let mut recorded: ExperimentArmSet = [(BATCHED_SEARCH_EXPERIMENT, ExperimentArm::Treatment)]
             .into_iter()
             .collect();
         store.stop_experiments_not_running(&mut recorded);
-        assert_eq!(recorded.get(BATCHED_SEARCH_EXPERIMENT), Some(ExperimentArm::Stopped));
+        assert_eq!(
+            recorded.get(BATCHED_SEARCH_EXPERIMENT),
+            Some(ExperimentArm::Treatment)
+        );
         assert!(!store.is_experiment_treated(BATCHED_SEARCH_EXPERIMENT, 0));
     }
 

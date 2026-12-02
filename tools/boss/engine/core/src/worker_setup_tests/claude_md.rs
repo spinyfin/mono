@@ -689,6 +689,13 @@ fn compact_instructions_keep_the_named_parts_and_are_the_only_difference() {
 }
 
 #[test]
+fn compact_instructions_are_added_for_claude_only() {
+    let rules = "# rules\n".to_owned();
+    assert!(with_compact_instructions_for_driver(rules.clone(), "claude").contains(COMPACT_INSTRUCTIONS_HEADING));
+    assert_eq!(with_compact_instructions_for_driver(rules.clone(), "codex"), rules);
+}
+
+#[test]
 fn compact_instructions_apply_to_every_worker_kind() {
     for kind in [
         WorkerKind::Standard,

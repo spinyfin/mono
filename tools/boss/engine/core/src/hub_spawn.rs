@@ -26,7 +26,7 @@ use crate::driver::{DriverRegistry, EnvDirective};
 use crate::runner::compose_worker_spawn;
 use crate::work::{WorkDb, WorkExecution, WorkItem};
 use crate::worker_setup::{
-    WorkerSetupInput, render_remote_settings_json, with_compact_instructions, worker_boss_invocation,
+    WorkerSetupInput, render_remote_settings_json, with_compact_instructions_for_driver, worker_boss_invocation,
     worker_kind_for_execution,
 };
 
@@ -212,20 +212,17 @@ pub async fn compose_remote_spawn(request: ComposeRemoteSpawn<'_>) -> Result<Spa
         structured_output_kind,
         pr_url_output,
         permission_mode: settings_input.worker_kind.forced_permission_mode().map(str::to_owned),
-        agent_rules: Some({
-            let mut rules = crate::worker_setup::render_claude_md_with_invocation(
+        agent_rules: Some(with_compact_instructions_for_driver(
+            crate::worker_setup::render_claude_md_with_invocation(
                 &settings_input,
                 // Remote workspace: no REPOBIN.toml to read and no CHECKLEFT_BIN
                 // export, so the repo-neutral checkleft instruction applies.
                 &driver.agent_rules_preamble(false),
                 driver.descriptor().config_dir,
                 worker_boss_invocation(driver.descriptor().name, &settings_input.worker_kind),
-            );
-            if driver.descriptor().name == "claude" {
-                rules = with_compact_instructions(rules);
-            }
-            rules
-        }),
+            ),
+            driver.descriptor().name,
+        )),
         ..Default::default()
     };
     require_launch_inputs(&mut spawn);
@@ -454,7 +451,12 @@ mod tests {
                 None => {
                     let spawn = result.unwrap();
                     assert_eq!(spawn.permission_mode.as_deref(), Some("dontAsk"));
-                    assert!(!spawn.agent_rules.as_deref().unwrap().is_empty());
+                    let rules = spawn.agent_rules.as_deref().unwrap();
+                    assert!(!rules.is_empty());
+                    assert!(
+                        rules.contains(crate::worker_setup::COMPACT_INSTRUCTIONS_HEADING),
+                        "{kind:?}"
+                    );
                     assert!(
                         spawn
                             .required_features

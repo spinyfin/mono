@@ -1870,15 +1870,15 @@ pub(crate) async fn stage_remote_agent_rules(
     // no CHECKLEFT_BIN there, so a remote worker keeps the repo-neutral
     // checkleft instruction.
     let descriptor = driver.descriptor();
-    let mut rules = crate::worker_setup::render_claude_md_with_invocation(
-        input,
-        &driver.agent_rules_preamble(false),
-        descriptor.config_dir,
-        crate::worker_setup::worker_boss_invocation(descriptor.name, &input.worker_kind),
+    let rules = crate::worker_setup::with_compact_instructions_for_driver(
+        crate::worker_setup::render_claude_md_with_invocation(
+            input,
+            &driver.agent_rules_preamble(false),
+            descriptor.config_dir,
+            crate::worker_setup::worker_boss_invocation(descriptor.name, &input.worker_kind),
+        ),
+        descriptor.name,
     );
-    if descriptor.name == "claude" {
-        rules = crate::worker_setup::with_compact_instructions(rules);
-    }
     ship_file(
         transport,
         &input.run_id,

@@ -22,7 +22,7 @@ Every figure below comes from `boss cost experiment <key>`. Its definitions are 
 
 | Experiment                 | Status (2026-12-01)             | Decision                                                                                  | One-line outcome                                                                                                            |
 | -------------------------- | ------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `worker_autocompact`       | `all`                           | Adopted: on for all, 2026-12-01                                                           | About −40% tokens per merged family at the decision (−30% now), quality neutral to better.                                  |
+| `worker_autocompact`       | Retired (permanent)             | Adopted and made permanent, 2026-12-01                                                    | About −40% tokens per merged family at the decision (−30% now), quality neutral to better.                                  |
 | `batched_search`           | retired                         | Failed, 2026-12-01; dropped from the registry                                             | Tokens per merged family +11% (+3.0M); the rule barely changed behaviour and the excess was Codex polling outliers.         |
 | `delta_rereview`           | `split` (re-enabled 2026-12-01) | Failure call withdrawn after postmortem; re-running until the token-measurement fix lands | +41% tokens per merged family on the mean, but review-stage tokens fell as designed; the excess is outliers outside review. |
 | `supervisor_standard_tier` | `split`                         | None yet                                                                                  | Split turned on 2026-12-01; 12 and 13 families, too few for a delta.                                                        |
@@ -37,11 +37,11 @@ Every figure below comes from `boss cost experiment <key>`. Its definitions are 
 
 ## Registered experiments
 
-### `worker_autocompact`
+### `worker_autocompact` (retired: adopted 2026-12-01)
 
 - **Lane:** none.
-- **What it is:** Claude workers launch with a 200k auto-compact window, and their rules gain a compact-instructions block telling the summary to keep the task, the open checklist and the done-declaration command verbatim. Other drivers in a treated family record the arm but launch unchanged. From R5 steps 1–2; see design section 9 and [`token-experiments.md`](token-experiments.md#worker_autocompact).
-- **Status:** `all` (every family treated, no control for new families).
+- **What it is:** Claude workers launch with a 200k auto-compact window, and their rules carry a compact-instructions block telling the summary to keep the task, the open checklist and the done-declaration command verbatim. This is now unconditional behaviour for every Claude worker; other drivers launch unchanged. During the experiment, treated families got this and control families did not. From R5 steps 1–2; see design section 9 and [`token-experiments.md`](token-experiments.md).
+- **Status:** retired. The control path, the flags and the registry entry are gone. `boss cost experiment worker_autocompact` still reads the arms recorded while it ran.
 - **Outcome so far** (2026-12-01 20:25 CT; families enrolled while it was split):
 
 | Metric                     | Treatment       | Control         | Delta         |
@@ -55,7 +55,7 @@ Every figure below comes from `boss cost experiment <key>`. Its definitions are 
 
 20 treatment and 7 control merged families were unmeasured and are not in the token figure; 11 families were mixed. Since the switch to `all`, new families enter treatment only, so the treatment arm holds more recent, still-open families, which lowers its merge rate.
 
-- **Decision:** **Adopted, on for all**, 2026-12-01 (about 11:15 CT), by the repo owner. At the decision it showed about −40% tokens per merged family with quality neutral to better. The adopt change in the code (flag defaults per design section 11) is still to be made.
+- **Decision:** **Adopted, on for all**, 2026-12-01 (about 11:15 CT), by the repo owner. At the decision it showed about −40% tokens per merged family with quality neutral to better. The adopt change landed in mono#4080: auto-compaction is unconditional, and the experiment's control path, flags and registry entry were removed. The measurements above are kept as historical evidence.
 
 ### `batched_search`
 

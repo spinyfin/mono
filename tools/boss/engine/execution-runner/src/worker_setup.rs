@@ -197,6 +197,17 @@ pub fn with_compact_instructions(rules: String) -> String {
     out
 }
 
+/// Append compact-summary instructions when the driver is Claude; other
+/// drivers' rules are returned unchanged. The single place that decides which
+/// drivers carry the block, shared by the local and remote write paths.
+pub fn with_compact_instructions_for_driver(rules: String, driver_name: &str) -> String {
+    if driver_name == "claude" {
+        with_compact_instructions(rules)
+    } else {
+        rules
+    }
+}
+
 /// Minimal read-only agent rules for a review-guide worker. The Standard
 /// implementer file teaches PR creation; this kind inspects one captured
 /// comparison and submits a guide, and must never open or update a PR.

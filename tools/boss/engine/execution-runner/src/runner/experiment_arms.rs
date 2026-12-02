@@ -183,6 +183,21 @@ mod tests {
     }
 
     #[test]
+    fn a_later_run_keeps_a_retired_experiments_recorded_arm() {
+        let (_db_dir, db) = open_db();
+        let (_flags_dir, flags) = flags();
+        let execution = execution(&db);
+        let recorded: ExperimentArmSet = [("worker_autocompact", ExperimentArm::Control)].into_iter().collect();
+        launch(&db, &execution, &recorded);
+        let arms = resolve_launch_experiment_arms(&flags, &db, &execution);
+        assert_eq!(arms.get("worker_autocompact"), Some(ExperimentArm::Control));
+        assert_eq!(
+            stored(&db, &execution).get("worker_autocompact"),
+            Some(ExperimentArm::Control)
+        );
+    }
+
+    #[test]
     fn nothing_is_drawn_while_every_experiment_is_off() {
         let (_db_dir, db) = open_db();
         let (_flags_dir, flags) = flags();
