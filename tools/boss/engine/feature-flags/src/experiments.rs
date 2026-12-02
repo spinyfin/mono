@@ -1211,7 +1211,7 @@ mod tests {
             .filter(|spec| spec.lane == Some(ExperimentLane::WorkerPrompt))
             .map(|spec| spec.key)
             .collect();
-        assert_eq!(holders, [BLOCKING_WAITS_EXPERIMENT]);
+        assert_eq!(holders, [BLOCKING_WAITS_EXPERIMENT, TERSE_WORKER_OUTPUT_EXPERIMENT]);
         assert!(
             !EXPERIMENTS.iter().any(|spec| spec.key == BATCHED_SEARCH_EXPERIMENT),
             "batched_search must not remain registered"
