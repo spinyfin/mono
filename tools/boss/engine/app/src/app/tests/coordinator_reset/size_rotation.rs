@@ -270,16 +270,18 @@ async fn size_rotation_rotates_through_handoff_when_fake_context_passes_threshol
     // At exactly 150,000 tokens (not strictly past threshold): must not rotate.
     f.state.sync_coordinator_usage_best_effort(None).await;
     let record = f.state.work_db.coordinator_tmux_record().unwrap().unwrap();
+    let min_secs = COORDINATOR_SIZE_ROTATION_MIN_INTERVAL.as_secs() as i64;
+    // Past the live session's minimum age, so only the threshold decides.
+    let t0 = record.spawned_at.unwrap() + min_secs;
     assert!(
-        sessions::maybe_rotate_coordinator_for_context_size_at(f.state.clone(), tmux.clone(), &record, 10_000)
-            .is_none(),
+        sessions::maybe_rotate_coordinator_for_context_size_at(f.state.clone(), tmux.clone(), &record, t0).is_none(),
         "context at 150k must not rotate"
     );
 
     // Fake context passes 150k: triggers handoff rotation with ContextSizeRotation.
     f.usage_source.set(Some(COORDINATOR_SIZE_ROTATION_THRESHOLD_TOKENS + 1));
     f.state.sync_coordinator_usage_best_effort(None).await;
-    let handle = sessions::maybe_rotate_coordinator_for_context_size_at(f.state.clone(), tmux.clone(), &record, 10_000)
+    let handle = sessions::maybe_rotate_coordinator_for_context_size_at(f.state.clone(), tmux.clone(), &record, t0)
         .expect("context past 150k must start rotation");
 
     // Wait for the inbox handoff prompt, then simulate the coordinator writing a fresh handoff.
@@ -328,26 +330,21 @@ async fn size_rotation_rotates_through_handoff_when_fake_context_passes_threshol
     // Even if the replacement immediately reports >150k, min_interval blocks a loop.
     f.usage_source.set(Some(200_000));
     f.state.sync_coordinator_usage_best_effort(None).await;
-    let min_secs = COORDINATOR_SIZE_ROTATION_MIN_INTERVAL.as_secs() as i64;
     assert!(
         sessions::maybe_rotate_coordinator_for_context_size_at(
             f.state.clone(),
             tmux.clone(),
             &rotated,
-            10_000 + min_secs - 1,
+            t0 + min_secs - 1,
         )
         .is_none(),
         "must not rotate again before min_interval elapses"
     );
 
     // Once min_interval has elapsed, another rotation is allowed.
-    let second = sessions::maybe_rotate_coordinator_for_context_size_at(
-        f.state.clone(),
-        tmux.clone(),
-        &rotated,
-        10_000 + min_secs,
-    )
-    .expect("rotation allowed after min_interval");
+    let second =
+        sessions::maybe_rotate_coordinator_for_context_size_at(f.state.clone(), tmux.clone(), &rotated, t0 + min_secs)
+            .expect("rotation allowed after min_interval");
     wait_for_prompt_count(&f.runner, 2).await;
     f.state
         .work_db
@@ -408,6 +405,7 @@ async fn size_rotation_applies_at_next_session_honors_kill_switch_and_backs_off_
         Some(r#"{"coordinator_size_rotation":"treatment"}"#)
     );
     f.state.sync_coordinator_usage_best_effort(None).await;
+    let t1 = enrolled.spawned_at.unwrap() + COORDINATOR_SIZE_ROTATION_MIN_INTERVAL.as_secs() as i64;
 
     // Kill switch (master flag or experiment flag or lane preemption) halts rotation at once.
     f.state
@@ -415,8 +413,7 @@ async fn size_rotation_applies_at_next_session_honors_kill_switch_and_backs_off_
         .set(COORDINATOR_AUTOCOMPACT_EXPERIMENT, true)
         .unwrap();
     assert!(
-        sessions::maybe_rotate_coordinator_for_context_size_at(f.state.clone(), tmux.clone(), &enrolled, 20_000)
-            .is_none(),
+        sessions::maybe_rotate_coordinator_for_context_size_at(f.state.clone(), tmux.clone(), &enrolled, t1).is_none(),
         "enabling coordinator_autocompact takes the lane and stops size rotation"
     );
     f.state
@@ -425,17 +422,15 @@ async fn size_rotation_applies_at_next_session_honors_kill_switch_and_backs_off_
         .unwrap();
     f.state.feature_flags.set(TOKEN_EXPERIMENTS_FLAG, false).unwrap();
     assert!(
-        sessions::maybe_rotate_coordinator_for_context_size_at(f.state.clone(), tmux.clone(), &enrolled, 20_000)
-            .is_none(),
+        sessions::maybe_rotate_coordinator_for_context_size_at(f.state.clone(), tmux.clone(), &enrolled, t1).is_none(),
         "master switch stops size rotation immediately"
     );
     f.state.feature_flags.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
 
     // Inbox delivery failure leaves the running session alive and engages failure backoff.
     f.runner.faults.lock().unwrap().fail = Some("coordinator mid-turn".into());
-    let failed =
-        sessions::maybe_rotate_coordinator_for_context_size_at(f.state.clone(), tmux.clone(), &enrolled, 20_000)
-            .expect("enrolled session with active flag attempts rotation");
+    let failed = sessions::maybe_rotate_coordinator_for_context_size_at(f.state.clone(), tmux.clone(), &enrolled, t1)
+        .expect("enrolled session with active flag attempts rotation");
     failed.await.unwrap();
     let still_alive = f.state.work_db.coordinator_tmux_record().unwrap().unwrap();
     assert_eq!(
@@ -449,7 +444,7 @@ async fn size_rotation_applies_at_next_session_honors_kill_switch_and_backs_off_
             f.state.clone(),
             tmux.clone(),
             &enrolled,
-            20_000 + backoff_secs - 1,
+            t1 + backoff_secs - 1,
         )
         .is_none(),
         "failure backoff must suppress immediate retries"
@@ -461,7 +456,7 @@ async fn size_rotation_applies_at_next_session_honors_kill_switch_and_backs_off_
         f.state.clone(),
         tmux.clone(),
         &enrolled,
-        20_000 + backoff_secs,
+        t1 + backoff_secs,
     )
     .expect("retry allowed after failure backoff");
     wait_for_prompt_count(&f.runner, 1).await;
@@ -480,4 +475,83 @@ async fn size_rotation_applies_at_next_session_honors_kill_switch_and_backs_off_
     let replaced = f.state.work_db.coordinator_tmux_record().unwrap().unwrap();
     assert_ne!(replaced.spawn_token, enrolled.spawn_token);
     assert_eq!(retry_attached, replaced.spawn_token);
+}
+
+#[tokio::test]
+async fn size_rotation_leaves_the_session_running_when_no_handoff_is_written() {
+    let f = rotation_fixture(
+        Some(r#"{"coordinator_size_rotation":"treatment"}"#),
+        Some(COORDINATOR_SIZE_ROTATION_THRESHOLD_TOKENS + 1),
+    )
+    .await;
+    f.state
+        .feature_flags
+        .set(COORDINATOR_SIZE_ROTATION_EXPERIMENT, true)
+        .unwrap();
+    f.state.sync_coordinator_usage_best_effort(None).await;
+    let tmux = f.state.tmux_from_program("/usr/bin/tmux".into()).unwrap();
+    let record = f.state.work_db.coordinator_tmux_record().unwrap().unwrap();
+    let t0 = record.spawned_at.unwrap() + COORDINATOR_SIZE_ROTATION_MIN_INTERVAL.as_secs() as i64;
+
+    // The coordinator receives the handoff request but never writes a handoff.
+    let handle = sessions::maybe_rotate_coordinator_for_context_size_at(f.state.clone(), tmux.clone(), &record, t0)
+        .expect("context past 150k starts rotation");
+    handle.await.unwrap();
+
+    let after = f.state.work_db.coordinator_tmux_record().unwrap().unwrap();
+    assert_eq!(
+        after.spawn_token, TOKEN,
+        "an unattended rotation must not replace a coordinator that wrote no handoff"
+    );
+    assert!(
+        new_session_commands(&f.runner).is_empty(),
+        "no replacement session may be launched"
+    );
+
+    // The failure engages the backoff rather than retrying every tick.
+    let backoff_secs = COORDINATOR_SIZE_ROTATION_FAILURE_BACKOFF.as_secs() as i64;
+    assert!(
+        sessions::maybe_rotate_coordinator_for_context_size_at(
+            f.state.clone(),
+            tmux.clone(),
+            &record,
+            t0 + backoff_secs - 1
+        )
+        .is_none(),
+        "failure backoff must suppress immediate retries"
+    );
+}
+
+#[tokio::test]
+async fn size_rotation_waits_out_the_minimum_interval_after_the_session_was_spawned() {
+    // The gate's in-memory cooldown is empty (as after an engine restart), but
+    // the live record was spawned moments ago, so rotation is still blocked.
+    let f = rotation_fixture(
+        Some(r#"{"coordinator_size_rotation":"treatment"}"#),
+        Some(COORDINATOR_SIZE_ROTATION_THRESHOLD_TOKENS + 1),
+    )
+    .await;
+    f.state
+        .feature_flags
+        .set(COORDINATOR_SIZE_ROTATION_EXPERIMENT, true)
+        .unwrap();
+    f.state.sync_coordinator_usage_best_effort(None).await;
+    let tmux = f.state.tmux_from_program("/usr/bin/tmux".into()).unwrap();
+    let record = f.state.work_db.coordinator_tmux_record().unwrap().unwrap();
+    let spawned = record.spawned_at.unwrap();
+    let min_secs = COORDINATOR_SIZE_ROTATION_MIN_INTERVAL.as_secs() as i64;
+    assert!(
+        sessions::maybe_rotate_coordinator_for_context_size_at(
+            f.state.clone(),
+            tmux.clone(),
+            &record,
+            spawned + min_secs - 1
+        )
+        .is_none(),
+        "a session younger than the minimum interval must not rotate"
+    );
+    let handle =
+        sessions::maybe_rotate_coordinator_for_context_size_at(f.state.clone(), tmux, &record, spawned + min_secs)
+            .expect("rotation allowed once the session is old enough");
+    handle.abort();
 }
