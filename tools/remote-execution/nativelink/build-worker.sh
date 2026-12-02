@@ -11,12 +11,15 @@
 #     again, and every action that needs the blob fails until the worker
 #     restarts.
 #
-# The hub stages no inputs, so it needs neither. It needs a third:
+# The hub stages no inputs, so it needs neither. It needs two other patches:
 #
 #   - With --remote_cache_compression a compressed upload that is cut off is
 #     resumed by the client at the offset QueryWriteStatus reports. The hub
 #     reports the compressed bytes received and then refuses a compressed
 #     write that does not start at 0, which fails the client's upload.
+#
+#   - Duration histograms need boundaries between one and five minutes so
+#     queue and action duration quantiles resolve the tail.
 #
 # So a binary is the pinned upstream release with the patches in patches/ that
 # apply to its role and platform, built from source on a host of that platform,
@@ -55,6 +58,7 @@ PATCHES=(
   "macos-clonefile-executables.patch macos-clonefile Darwin worker"
   "stale-entry-recovery.patch stale-entry Darwin,Linux worker"
   "compressed-upload-restart.patch compressed-restart Linux hub"
+  "duration-histogram-buckets.patch duration-buckets Linux hub"
 )
 
 die() {
@@ -106,12 +110,13 @@ reported_version="${NATIVELINK_VERSION}+$(IFS=.; echo "${markers[*]}")"
 #   - Linux: the worker's suite has tests of process control that a bazel
 #     sandbox on these hosts does not let pass, so its tests are named one by
 #     one and filtered.
-#   - The hub: the one patch it carries is in the ByteStream server, whose own
-#     test file covers it whole.
+#   - The hub: the ByteStream server and duration histogram patches are
+#     covered by their respective integration suites.
 case "${role}-${platform}" in
   hub-Linux)
     patch_tests=(
       //nativelink-service:integration_tests/bytestream_server_test_test
+      //nativelink-util:integration_tests/metrics_test_test
     )
     ;;
   worker-Darwin)

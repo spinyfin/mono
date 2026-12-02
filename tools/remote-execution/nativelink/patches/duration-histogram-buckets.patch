@@ -1,0 +1,49 @@
+metrics: preserve existing duration buckets and resolve the one-to-five-minute tail
+
+Applies to NativeLink v1.8.6 (37f3b206a8e6d55613abae2b18a0665fff24e096).
+build-worker.sh applies this to the Linux hub. The scheduler records these
+histograms from completed action metadata, including worker stage durations;
+workers do not need a binary update for these metrics.
+
+The boundaries are instrument advice in nativelink-util/src/metrics.rs, not
+hub.json5 settings. Add 90, 120, 180 and 240 seconds to queue time and total
+duration, and the missing 90, 180 and 240 seconds to stage duration. Retain
+all old boundaries. The dashboards' worker keepalive gap already has fine
+boundaries up to the scheduler's 30-second eviction window and stays unchanged.
+
+diff --git a/nativelink-util/src/metrics.rs b/nativelink-util/src/metrics.rs
+--- a/nativelink-util/src/metrics.rs
++++ b/nativelink-util/src/metrics.rs
+@@ -584,7 +584,10 @@
+                 10.0,   // 10s
+                 30.0,   // 30s
+                 60.0,   // 1 minute
++                90.0,   // 90 seconds
+                 120.0,  // 2 minutes
++                180.0,  // 3 minutes
++                240.0,  // 4 minutes
+                 300.0,  // 5 minutes
+                 600.0,  // 10 minutes
+                 1800.0, // 30 minutes
+@@ -609,6 +612,10 @@
+                 10.0,   // 10s
+                 30.0,   // 30s
+                 60.0,   // 1 minute
++                90.0,   // 90 seconds
++                120.0,  // 2 minutes
++                180.0,  // 3 minutes
++                240.0,  // 4 minutes
+                 300.0,  // 5 minutes
+                 600.0,  // 10 minutes
+                 1800.0, // 30 minutes
+@@ -632,6 +639,10 @@
+                 10.0,  // 10s
+                 30.0,  // 30s
+                 60.0,  // 1 minute
++                90.0,  // 90 seconds
++                120.0, // 2 minutes
++                180.0, // 3 minutes
++                240.0, // 4 minutes
+                 300.0, // 5 minutes
+                 600.0, // 10 minutes
+             ])
