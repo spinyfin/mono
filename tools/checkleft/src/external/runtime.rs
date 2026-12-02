@@ -7,9 +7,9 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
-use wasmtime::component::{Component, Linker, ResourceTable};
+use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, ResourceLimiter, Store};
-use wasmtime_wasi::{DirPerms, FilePerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+use wasmtime_wasi::{WasiCtxView, WasiView};
 
 use crate::exclusion::{DeclaredExclusion, ExclusionStatus};
 use crate::fix::{ComponentFixOutcome, CopyBackReport, WritableSandbox};
@@ -21,7 +21,10 @@ use crate::path_scope::PathScope;
 use super::component_bindings::Check as WitCheck;
 use super::component_bindings::checkleft::check::types as wit_types;
 use super::declarative::run_declarative_check_with_progress;
-use super::sandbox::{AccessScope, HostCeiling, create_sandbox};
+use super::fs_view::{
+    CheckFilesystem, FilteredFsView, GuestWasi, RepoView, prepare_check_filesystem, shadow_wasi_filesystem,
+};
+use super::sandbox::{AccessScope, HostCeiling, SandboxResult};
 use super::{
     EXTERNAL_CHECK_DECLARATIVE_RUNTIME_V1, ExternalCheckComponentPackage, ExternalCheckLimits, ExternalCheckPackage,
     ExternalCheckPackageImplementation,
@@ -75,31 +78,26 @@ impl ResourceLimiter for MemoryLimiter {
 
 /// Host data threaded through the wasmtime `Store` for component-v1 execution.
 ///
-/// Holds the WASI context (filesystem preopens, stdio, env) and the resource
-/// table required by `WasiView`, plus a `MemoryLimiter`. Phase-1 stores use an
-/// empty context (no preopens) so that `list-checks` can be called to discover
-/// the access scope; phase-2 stores preopen the capability sandbox root and
-/// enforce the manifest memory cap via `store.limiter()`.
+/// Holds the guest's WASI state (stdio, clocks, and whatever filesystem it was
+/// given) plus a `MemoryLimiter`. Phase-1 stores have no filesystem at all so
+/// that `list-checks` can be called to discover the access scope; phase-2
+/// stores see exactly the files the check's scope allows and enforce the
+/// manifest memory cap via `store.limiter()`.
 struct HostState {
-    ctx: WasiCtx,
-    table: ResourceTable,
+    wasi: GuestWasi,
     limiter: MemoryLimiter,
 }
 
 impl WasiView for HostState {
     fn ctx(&mut self) -> WasiCtxView<'_> {
-        WasiCtxView {
-            ctx: &mut self.ctx,
-            table: &mut self.table,
-        }
+        self.wasi.ctx()
     }
 }
 
 impl HostState {
     fn new(max_bytes: usize) -> Self {
         Self {
-            ctx: WasiCtxBuilder::new().build(),
-            table: ResourceTable::new(),
+            wasi: GuestWasi::without_filesystem(),
             limiter: MemoryLimiter { max_bytes },
         }
     }
@@ -110,19 +108,63 @@ impl HostState {
         Self::new(usize::MAX)
     }
 
-    /// Build host state with the sandbox root preopened read-only at `"/"`.
-    /// Used for the `run-check` execution phase.
+    /// Build host state with a materialised sandbox directory preopened
+    /// read-only at `"/"`. The directory holds only allowlisted files.
     fn with_sandbox_root(sandbox_root: &Path, max_memory_bytes: usize) -> Result<Self> {
-        let mut builder = WasiCtxBuilder::new();
-        builder.preopened_dir(sandbox_root, "/", DirPerms::READ, FilePerms::READ)?;
         Ok(Self {
-            ctx: builder.build(),
-            table: ResourceTable::new(),
+            wasi: GuestWasi::with_sandbox_root(sandbox_root)?,
             limiter: MemoryLimiter {
                 max_bytes: max_memory_bytes,
             },
         })
     }
+
+    /// Build host state whose `"/"` is the real checkout, read-only and
+    /// filtered to the files in `view`. Nothing is created on disk.
+    fn with_repo_view(view: RepoView, max_memory_bytes: usize) -> Result<Self> {
+        Ok(Self {
+            wasi: GuestWasi::with_repo_view(view)?,
+            limiter: MemoryLimiter {
+                max_bytes: max_memory_bytes,
+            },
+        })
+    }
+
+    /// Build the host state for a read-only component call over `filesystem`.
+    ///
+    /// Also returns the materialised sandbox when there is one: the caller must
+    /// keep it until the store is dropped, because dropping it deletes the
+    /// directory the guest reads from.
+    fn for_check(filesystem: CheckFilesystem, max_memory_bytes: usize) -> Result<(Self, Option<SandboxResult>)> {
+        match filesystem {
+            CheckFilesystem::View(view) => Ok((Self::with_repo_view(view, max_memory_bytes)?, None)),
+            CheckFilesystem::Materialized(sandbox) => {
+                let state = Self::with_sandbox_root(sandbox.root.path(), max_memory_bytes)?;
+                Ok((state, Some(sandbox)))
+            }
+        }
+    }
+
+    /// The `wasi:filesystem` host for this store; see
+    /// [`build_component_v1_linker`].
+    fn filesystem(&mut self) -> FilteredFsView<'_> {
+        self.wasi.filesystem()
+    }
+}
+
+/// Delete a materialised sandbox once the guest that read from it is gone.
+/// A check that ran against a checkout view has nothing to delete.
+fn remove_sandbox(sandbox: Option<SandboxResult>, check_id: &str) {
+    let Some(sandbox) = sandbox else { return };
+    let files = sandbox.allowed_paths.len();
+    let teardown_start = Instant::now();
+    drop(sandbox);
+    tracing::debug!(
+        check_id,
+        files,
+        teardown_ms = teardown_start.elapsed().as_millis(),
+        "sandbox removed"
+    );
 }
 
 /// Background thread that increments the engine's epoch counter every
@@ -808,10 +850,17 @@ fn build_wasmtime_engine() -> Result<Engine> {
 
 /// Build a component linker that includes all WASI preview-2 host interfaces.
 /// Required for component-v1 checks: the guest links against WASI for file I/O.
+///
+/// `wasi:filesystem` is bound to [`HostState::filesystem`] rather than to
+/// wasmtime's implementation directly, so a store that was given a view of the
+/// real checkout can only reach it through the view's allowlist. This is the
+/// only linker component checks are instantiated with.
 fn build_component_v1_linker(engine: &Engine) -> Result<Linker<HostState>> {
     let mut linker = Linker::<HostState>::new(engine);
     wasmtime(wasmtime_wasi::p2::add_to_linker_sync(&mut linker))
         .context("failed to add WASI interfaces to component linker")?;
+    wasmtime(shadow_wasi_filesystem(&mut linker, HostState::filesystem))
+        .context("failed to bind the check filesystem to the component linker")?;
     Ok(linker)
 }
 
@@ -850,11 +899,11 @@ fn resolve_access_scope(
         return Ok((static_scope, None));
     }
 
-    // Only `declared-files` reaches here. Build a temporary sandbox containing
-    // only the changeset files so the check can read them to discover its
-    // required file set (e.g. ThenChange targets), then use the returned paths
-    // to build an ExplicitFiles scope for the real run-check sandbox.
-    let temp_sandbox = create_sandbox(run.changeset, AccessScope::ModifiedOnly, run.source_tree, ceiling)
+    // Only `declared-files` reaches here. Expose only the changeset files so
+    // the check can read them to discover its required file set (e.g. ThenChange
+    // targets), then use the returned paths to build an ExplicitFiles scope for
+    // the real run-check filesystem.
+    let discovery_fs = prepare_check_filesystem(run.changeset, AccessScope::ModifiedOnly, run.source_tree, ceiling)
         .with_context(|| {
             format!(
                 "failed to build temporary sandbox for declare-required-files in check `{}`",
@@ -867,7 +916,7 @@ fn resolve_access_scope(
     let config_json =
         serde_json::to_string(run.config).context("failed to serialize config for declare-required-files")?;
     let wit_changeset = lower_changeset(run.changeset, run.source_tree, descriptor.needs_base_files);
-    let host_state = HostState::with_sandbox_root(temp_sandbox.root.path(), max_memory_bytes).with_context(|| {
+    let (host_state, temp_sandbox) = HostState::for_check(discovery_fs, max_memory_bytes).with_context(|| {
         format!(
             "failed to configure WASI context for declare-required-files in check `{}`",
             run.package.id
@@ -875,7 +924,7 @@ fn resolve_access_scope(
     })?;
     let mut store = Store::new(engine, host_state);
     // Apply the same wall-clock budget as run-check: the declare call runs with
-    // real filesystem preopens (changeset sandbox), so an untrusted component can
+    // real filesystem preopens (the changeset files), so an untrusted component can
     // loop here just as easily as in run-check. Unlike the list-checks Phase-1
     // call (no preopens, purely static metadata, EPOCH_DEADLINE_NEVER is safe),
     // this call must be bounded.
@@ -913,8 +962,10 @@ fn resolve_access_scope(
                 }
             })?;
 
-    // temp_sandbox kept alive through the call above; drop explicitly for clarity.
-    drop(temp_sandbox);
+    // The guest's filesystem was kept alive through the call above; release it
+    // now that the call is over.
+    drop(store);
+    remove_sandbox(temp_sandbox, &run.package.id);
 
     let explicit_paths: Vec<PathBuf> = declared.into_iter().map(PathBuf::from).collect();
     Ok((AccessScope::ExplicitFiles(explicit_paths), Some(wit_changeset)))
@@ -980,8 +1031,8 @@ fn run_component_check(engine: &Engine, root: &Path, run: ComponentRun) -> Resul
     let descriptor = list_check_descriptor(engine, &linker, run.package, run.component, run.check_name)?;
     let needs_base_files = descriptor.needs_base_files;
 
-    // Build the capability sandbox from the declared scope. Files outside
-    // the scope are not materialized; the guest cannot name them.
+    // Resolve the capability filesystem from the declared scope. Files outside
+    // the scope are not exposed; the guest cannot name them.
     let ceiling = HostCeiling::new(root);
     let (access_scope, lowered_changeset) = resolve_access_scope(
         engine,
@@ -1007,7 +1058,7 @@ fn run_component_check(engine: &Engine, root: &Path, run: ComponentRun) -> Resul
         config_dir,
     } = run;
 
-    let sandbox = create_sandbox(changeset, access_scope, source_tree, &ceiling)
+    let check_fs = prepare_check_filesystem(changeset, access_scope, source_tree, &ceiling)
         .with_context(|| format!("failed to create FS sandbox for check `{}`", package.id))?;
 
     let setup_ms = setup_start.elapsed().as_millis();
@@ -1025,10 +1076,12 @@ fn run_component_check(engine: &Engine, root: &Path, run: ComponentRun) -> Resul
     let file_list = format_file_list(changeset);
     let instantiate_start = Instant::now();
 
-    // Phase 2: re-instantiate with a WASI context that preopens the sandbox
-    // root at "/". The guest reads via std::fs with no checkleft-specific
-    // call; enforcement is structural (only sandboxed files exist).
-    let host_state = HostState::with_sandbox_root(sandbox.root.path(), max_memory_bytes)
+    // Phase 2: re-instantiate with a WASI context whose "/" holds exactly the
+    // allowlisted files. The guest reads via std::fs with no checkleft-specific
+    // call; enforcement is structural (no other file exists for it). `sandbox`
+    // is declared before the store so that, on every exit path, the store is
+    // dropped before the directory it may be reading from.
+    let (host_state, sandbox) = HostState::for_check(check_fs, max_memory_bytes)
         .with_context(|| format!("failed to configure WASI context for check `{}`", package.id))?;
     let mut store = Store::new(engine, host_state);
     store.limiter(|state| &mut state.limiter);
@@ -1054,6 +1107,9 @@ fn run_component_check(engine: &Engine, root: &Path, run: ComponentRun) -> Resul
         success = run_result.is_ok(),
         "component executed"
     );
+    // The guest is finished; release its filesystem before reporting.
+    drop(store);
+    remove_sandbox(sandbox, &package.id);
     let run_result = run_result.map_err(|err| {
         if is_interrupt_error(&err) {
             anyhow::anyhow!(

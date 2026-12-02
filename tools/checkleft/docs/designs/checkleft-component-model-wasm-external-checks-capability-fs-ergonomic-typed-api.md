@@ -11,7 +11,7 @@ Checkleft runs three kinds of checks: built-in (compiled into the binary), decla
 This project replaced the previous `sandbox-v1` wasm runtime — a hand-rolled CORE-wasm ABI in which authors wrote raw pointer/length code, managed linear-memory buffers by hand, could not read any files, and ran under a fixed tight fuel budget — with a runtime built on the **WebAssembly Component Model**. The two requirements the rewrite delivered:
 
 1. **Ergonomic typed authoring** — an author writes `fn check(input: CheckInput) -> Vec<Finding>` against real Rust structs. No pointers, no manual `memory.grow`/offset math. All marshalling is generated glue (`wit-bindgen` on the guest, `wasmtime::component::bindgen!` on the host).
-2. **Capability-scoped file access** — checks read files with ordinary `std::fs`, but the **host** decides and enforces exactly which paths each invocation may read. Deny-by-default, finer than whole-FS, enforced structurally by what the host materialises into a per-invocation sandbox directory preopened as the WASI root.
+2. **Capability-scoped file access** — checks read files with ordinary `std::fs`, but the **host** decides and enforces exactly which paths each invocation may read. Deny-by-default, finer than whole-FS, enforced structurally by what the host exposes as the WASI root: originally a per-invocation sandbox directory, now a filtered read-only view of the checkout (see [Checkout view](#checkout-view-no-per-run-copy-of-the-repo)).
 
 The fresh-slate rewrite the design recommended is what shipped: `sandbox-v1` was deleted outright in T11 (#1460) with no parallel dual-tier period.
 
@@ -94,8 +94,9 @@ manifest (mode=component) / bundled def pins artifact + sha256 + limits
                                       |
 host (checkleft) -- component::bindgen! --> component (from .cwasm AOT cache; JIT fallback)
    phase 1: instantiate with empty WASI ctx -> list-checks() -> read declared access-scope
-   phase 2: create_sandbox(changeset, scope, source_tree, ceiling) -> temp dir
-            re-instantiate with WasiCtxBuilder::preopened_dir(sandbox_root, "/", READ, READ)
+   phase 2: prepare_check_filesystem(changeset, scope, source_tree, ceiling)
+              -> allowlist-filtered, read-only view of the checkout (no copy)
+            re-instantiate with the view bound as the guest's wasi:filesystem root "/"
             epoch deadline + memory ResourceLimiter on the store
             run-check(name, input) -> result<list<finding>, check-error>
 ```
@@ -160,8 +161,8 @@ One bazel-specific workaround surfaced in T10: adding a generated `.wasm` artifa
 
 Checks read files with ordinary `std::fs`. The `wasm32-wasip2` target maps `std::fs` onto WASI-p2's filesystem interface, which wasmtime services; the host controls what the guest can reach by controlling what it preopens:
 
-- The shared FS sandbox module (T3a, below) resolves the declared `access-scope` into a populated temp directory; the executor preopens it read-only as the guest's root: `WasiCtxBuilder::preopened_dir(sandbox_root, "/", DirPerms::READ, FilePerms::READ)`. A path that was not allowlisted simply does not exist from the guest's perspective.
-- **The custom/virtual host FS alternative was never needed.** Sandbox-dir materialisation (hardlinks on the same filesystem) has not shown up as a cost problem; the in-memory `SourceTree`-backed dir remains an available future optimization.
+- The shared FS sandbox module (T3a, below) resolves the declared `access-scope` into an allowlist of repo-relative paths. As first shipped, the executor populated a temp directory from that allowlist and preopened it read-only as the guest's root: `WasiCtxBuilder::preopened_dir(sandbox_root, "/", DirPerms::READ, FilePerms::READ)`. A path that was not allowlisted simply does not exist from the guest's perspective.
+- **The custom host FS alternative did turn out to be needed.** Sandbox-dir materialisation was costed as cheap, and for one run it is; under many concurrent runs on one machine it was not. Checks now read the checkout in place through a filtered view built from the same allowlist — see [Checkout view](#checkout-view-no-per-run-copy-of-the-repo).
 - **The host-imported `read-file(path)` ABI stayed off the table**, as the design required.
 
 ### Shared FS sandbox module (T3a, #1414)
@@ -175,6 +176,30 @@ Shipped as `src/external/sandbox.rs` — pure Rust, no WASI or wasm dependency, 
 - Returns the `TempDir` (drop to clean up) plus the sorted, deterministic list of materialised paths for audit/logging.
 
 Two hardening details were added during implementation beyond the design text: **symlink containment** (symlink entries are never hardlinked — hardlinking would copy the reference, potentially pointing outside the ceiling; they route through `SourceTree::read_file`, which rejects tree-escaping targets) and **deterministic sorted output** regardless of changeset or filesystem walk order.
+
+### Checkout view — no per-run copy of the repo
+
+Materialising the sandbox means one directory entry created, and later deleted, for every file a check may read. For a `whole_repo` check that is the whole tracked tree on every run: on this repo, when measured, about 4,450 files and 670 directories created and then deleted (roughly a second of linking and a third of a second of unlinking when one run has the disk to itself) around a check that itself runs for under a millisecond. Each creation and deletion is a filesystem event the OS has to deliver to every watcher of the volume, so with several agents running checkleft at once the sandboxes became a machine-wide load rather than a private cost: eight concurrent runs produced about 35,600 file creations, as many deletions, and some 77,000 delivered events, and slowed each other's population phase more than fourfold.
+
+`src/external/fs_view.rs` removes the copy. `prepare_check_filesystem` resolves the scope with the same `resolve_allowlist` the sandbox uses, then builds a `RepoView`: an in-memory index of the allowlisted files and the directories that contain them. The guest's `wasi:filesystem` imports are bound to a filter over that index (`fs_view/host.rs`, shadowing the stock wasmtime-wasi bindings in the component linker) instead of to a preopened sandbox directory. Nothing is created on disk, so there is nothing to tear down.
+
+The guarantees are the sandbox's, held by different means:
+
+- **Same file set.** The index is built from the same allowlist, so `.jj`/`.git` internals and gitignored files are absent for the same reason they were absent from a sandbox: `SourceTree::glob` never returned them. A path that is not in the index does not exist for the guest — it cannot be opened, stat'ed or listed, even though it is physically in the directory being served. Directory listings come from the index, never from the host directory.
+- **Read-only, twice over.** Every mutating `wasi:filesystem` call, and every open that asks to create, truncate or write, is refused by the filter before it reaches the host. Independently, the checkout is preopened `DirPerms::READ`/`FilePerms::READ`, so wasmtime's own host refuses the same operations. This matters more than it did for a hardlinked sandbox, where a write would also have landed on the real inode: the view is the real checkout, so both layers are tested directly.
+- **No escape through paths or links.** The filter resolves guest paths lexically against the index, so `..` cannot climb out and an absolute path is refused. Symlinks are resolved once, on the host, when the index is built: an in-tree link is exposed as the regular file it points at, and a link that leaves the checkout fails the build with the same error materialisation reports. Each stored path is then walked one component at a time without following a symlink, so a directory replaced by a link after indexing is refused rather than traversed.
+- **Fail loudly.** A path that cannot be exposed fails the check with the error the sandbox would have raised; a file that vanished between enumeration and indexing is skipped, matching materialisation.
+
+Two behaviours differ from a materialised sandbox and are deliberate. Names are matched exactly, so a guest asking for `readme.md` does not find `README.md` even on a case-insensitive volume — the same answer on every platform, where a sandbox directory gave whatever the host filesystem gave. And a check reads the live file rather than the inode captured when its sandbox was populated; checks run for milliseconds within one `checkleft run`, and a sandbox's hardlinks already shared content with the checkout, so no check relied on a snapshot.
+
+Materialisation remains for the two cases a view cannot serve. `checkleft fix` still stages a forced-copy sandbox, because a fixer needs somewhere to write that is not the checkout. And a `SourceTree` that is not backed by the checkout on disk (an in-memory or VCS-backed tree) still gets a populated temp directory, since there are no files to serve in place; `prepare_check_filesystem` detects this and falls back rather than failing.
+
+Alternatives that were weighed and rejected:
+
+- **A persistent per-workspace sandbox updated incrementally.** It removes the steady-state churn but not the first population or the large update after a rebase, and it adds state that can go stale: a second copy of the tree's directory structure per workspace, a lock for concurrent runs in one workspace, and a correctness argument for every way the checkout can change behind it.
+- **`clonefile` of the directory tree in one call.** One syscall for the caller is still one new inode per file for the filesystem, and one unlink per file at teardown. It also clones what is on disk rather than what the allowlist names, so the gitignored files and VCS internals would have to be deleted out of the clone again.
+- **Preopening the checkout itself, unfiltered and read-only.** No churn, but it widens what a check sees to everything on disk, including gitignored build output and `.jj`.
+- **Narrowing `whole_repo` to the files a check declares.** That reduces the file set a check sees, and only helps checks that can enumerate their inputs up front; a link checker cannot.
 
 ### Limit / timeout policy (T5, #1425)
 
@@ -241,7 +266,7 @@ The end-to-end proof (T10, #1459) landed as specified: the check re-authored on 
 - **Component Model / wit-bindgen / cargo-component tooling maturity: fine in practice.** Guest tooling is version-pinned (wit-bindgen 0.51, wasm-tools 1.251.0) and the WIT contract stayed small at `@0.1.0`. `cargo component` ended up not being needed at all — the bazel rule drives rustc's native wasip2 target directly.
 - **Bazel guest-build infra (the dominant unknown): landed in one PR (T9), and was _less_ work than sized** because the componentization step largely disappeared (wasip2 emits components directly). The genuinely new pieces were the toolchain/platform registrations, the crate_universe triple addition, the hermetic wasm-tools toolchain, and the transition-based rule.
 - **WASI-p2 as the file-access path: worked as designed.** One instantiation-shape consequence (the two-phase discovery/run split) and one runtime-integration consequence (`spawn_blocking`) emerged during implementation; both are recorded above.
-- **Sandbox dir I/O cost: not a problem in practice.** Hardlink population is cheap; the virtual host-FS fallback was never needed.
+- **Sandbox dir I/O cost: a problem once runs became concurrent.** Hardlink population is cheap for one run, but a `whole_repo` sandbox creates and deletes an entry per tracked file, and many agents running checkleft at once turned that into sustained filesystem-event load for the whole machine. The host-FS alternative the design held in reserve is now the default path; see [Checkout view](#checkout-view-no-per-run-copy-of-the-repo).
 - **Epoch timeout non-determinism: accepted.** The generous default (now proportional to changeset size) has not produced flakiness; the fuel determinism knob the design reserved was dropped rather than implemented.
 - **Migration scope: as small as expected.** Only one check existed on the old tier; the proof was genuinely end-to-end under bazel.
 

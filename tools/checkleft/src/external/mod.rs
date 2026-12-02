@@ -196,6 +196,7 @@ pub use provider::{
     GeneratedExternalCheckPackageProvider, NoopExternalCheckPackageProvider,
 };
 mod component_bindings;
+mod fs_view;
 mod runtime;
 pub use runtime::{
     ComponentAotCache, DefaultExternalCheckExecutor, ExternalCheckExecutor, NoopExternalCheckExecutor, cache_file_name,
