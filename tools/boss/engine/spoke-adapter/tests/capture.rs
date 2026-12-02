@@ -151,11 +151,10 @@ async fn a_disconnected_host_is_unreachable() {
     lease(&adapter).await;
     spawn(&adapter).await.unwrap();
     peer.disconnect();
-    let deadline = tokio::time::Instant::now() + STEP;
-    while fx.manager.host_supports(HOST, feature::PANE_CAPTURE).await.is_some() {
-        assert!(tokio::time::Instant::now() < deadline, "the stream never closed");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    until_async("the disconnected stream to close", || async {
+        fx.manager.host_supports(HOST, feature::PANE_CAPTURE).await.is_none()
+    })
+    .await;
 
     let outcome = adapter.capture_worker_pane("exec_1", &request(0, false)).await.unwrap();
     assert!(matches!(outcome, PaneCaptureOutcome::Unreachable(_)), "{outcome:?}");

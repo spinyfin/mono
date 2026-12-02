@@ -1,4 +1,5 @@
-//! Finish the immediate first interval tick before a test advances its clock.
+//! Finish the immediate first interval tick before a peer is handed to a test,
+//! so no pulse is outstanding when the test's clock runs or is advanced.
 use super::*;
 
 #[derive(Default)]
@@ -56,10 +57,9 @@ impl Peer {
 }
 
 #[tokio::test]
-async fn frozen_liveness_survives_advancing_past_the_initial_pulse_deadline() {
-    freeze_clock();
-    guarded(async {
-        let fx = Fixture::with_frozen_liveness(crate::short(300)).await;
+async fn a_connected_peer_survives_advancing_past_the_initial_pulse_deadline() {
+    while_frozen(async {
+        let fx = Fixture::with(crate::short(300)).await;
         fx.ready(HOST);
         let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
         let peer = fx.spoke(Box::new(crate::standard), None, 0).await;
