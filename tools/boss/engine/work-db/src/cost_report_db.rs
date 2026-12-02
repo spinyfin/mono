@@ -1723,7 +1723,7 @@ mod tests {
         conn.execute("UPDATE work_runs SET error_text = ' ' WHERE id = ?1", [&second])
             .unwrap();
         conn.execute(
-            "UPDATE work_executions SET pre_start_failure_count = 1, launch_failed = 0 WHERE id = ?1",
+            "UPDATE work_executions SET started_at = NULL, launch_failed = 0 WHERE id = ?1",
             [&execution.id],
         )
         .unwrap();
