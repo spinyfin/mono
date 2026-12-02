@@ -6,8 +6,9 @@
 #
 #   CI populates bin/ with the real thing: `.buildkite/steps/ci-env.sh` builds
 #   //tools/repobin:repobin and runs `repobin install --bin-dir bin/`, so CI's
-#   `bin/checkleft` is repobin dispatching //tools/checkleft:checkleft, built
-#   from the checkout under test. Cube workspaces never ran that step, so a
+#   `bin/checkleft` is repobin dispatching //tools/checkleft:checkleft_opt, built
+#   from the checkout under test, an opt-transitioned wrapper around
+#   //tools/checkleft:checkleft. Cube workspaces never ran that step, so a
 #   worker that tried `./bin/checkleft run` found nothing and fell back to
 #   whatever `checkleft` happened to be on PATH — on a developer host, an
 #   ancient `cargo install checkleft`. A gate that passed there said nothing

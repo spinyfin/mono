@@ -146,16 +146,9 @@ for script in checks.sh integrity-checkleft.sh; do
     "checkleft step ${script} must not mutate REPOBIN_BAZEL_BUILD_FLAGS after ci-env.sh (would switch configuration between bootstrap, provisioning, and lint)"
 done
 
-# Verify that bootstrap (CI_BAZEL_FLAGS), provisioning (REPOBIN_BAZEL_FLAGS +
-# REPOBIN_BAZEL_BUILD_FLAGS), and Clippy (CI_BAZEL_FLAGS) all receive the exact
-# same effective flags under CI_BAZEL_CHECKLEFT=1.
-base_flags="--config=ci-linux --experimental_disk_cache_gc_max_size=100G"
+# Check the resolved mode; the ci-env.sh wiring assertions above verify which
+# consumers receive these flags.
 checkleft_step_flags="$(resolve_with "CI_BAZEL_CHECKLEFT=1")"
-bootstrap_and_clippy_flags="${base_flags} ${checkleft_step_flags}"
-provisioning_flags="${base_flags} ${checkleft_step_flags}"
-if [[ "$bootstrap_and_clippy_flags" != "$provisioning_flags" ]]; then
-  fail "bootstrap/clippy flags ('${bootstrap_and_clippy_flags}') differ from provisioning flags ('${provisioning_flags}')"
-fi
 if [[ "$checkleft_step_flags" != *"--compilation_mode=fastbuild"* || "$checkleft_step_flags" != *"--@rules_rust//rust/settings:pipelined_compilation=true"* ]]; then
   fail "checkleft step flags must include fastbuild and pipelined_compilation=true; got '${checkleft_step_flags}'"
 fi

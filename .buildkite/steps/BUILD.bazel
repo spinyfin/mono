@@ -14,6 +14,7 @@ exports_files(
         "boss-signing-preflight.sh",
         "changelog-release.sh",
         "checkleft-release.sh",
+        "checkleft-analysis-log.sh",
         "checks.sh",
         "ci-execlog.sh",
         "ci-env.sh",

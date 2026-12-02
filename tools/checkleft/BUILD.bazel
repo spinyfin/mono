@@ -132,11 +132,11 @@ rust_binary(
 )
 
 # Optimized wrapper for repobin dispatch (REPOBIN.toml). Transitions `:checkleft`
-# to `-c opt` with default pipelining so Wasmtime/Cranelift stays fast and shares
-# opt action keys with release builds, while callers (CI checkleft steps and
-# local workspaces) keep a single top-level fastbuild configuration without
-# discarding Bazel's analysis cache. Marked `manual` so wildcard `bazel build //...`
-# does not pay for a second opt compile during ordinary fastbuild runs.
+# to `-c opt` with pipelining off regardless of the caller's top-level mode.
+# CI can keep fastbuild + pipelining at the top level; local repobin uses opt.
+# A non-opt or pipelined caller gets a separate -ST- output directory, so its
+# transitioned actions are not shared with plain opt release builds.
+# Marked `manual` so wildcard builds do not add an opt compile to fastbuild.
 opt_binary(
     name = "checkleft_opt",
     binary = ":checkleft",

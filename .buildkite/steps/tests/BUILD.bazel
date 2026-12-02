@@ -237,3 +237,10 @@ sh_test(
         "//tools/test-sandbox:linux_remote_action_sandbox.sh",
     ],
 )
+
+sh_test(
+    name = "checkleft_analysis_log_test",
+    size = "small",
+    srcs = ["checkleft_analysis_log_test.sh"],
+    data = ["//.buildkite/steps:checkleft-analysis-log.sh"],
+)

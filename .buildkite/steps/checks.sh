@@ -27,6 +27,8 @@ set -euo pipefail
 CI_BAZEL_CHECKLEFT=1
 CI_REMOTE_EXECUTION_ALLOWED=1
 source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/checkleft-analysis-log.sh"
+ci_checkleft_analysis_start
 
 echo "--- [checks] running checks"
 # checkleft already defaults --show-progress off outside an interactive
