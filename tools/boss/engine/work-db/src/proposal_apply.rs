@@ -1257,6 +1257,11 @@ fn apply_run_done(
              WHERE execution_id = ?1 AND status = 'open'",
             [execution_id],
         )?;
+        tx.execute(
+            "UPDATE operator_question_links SET status = 'withdrawn', withdrawn_reason = 'declaration_superseded'
+             WHERE execution_id = ?1 AND status = 'open'",
+            [execution_id],
+        )?;
     }
     supersede_prior_run_done_declarations(tx, execution_id, proposal_id)?;
     super::queue_ci_evidence::record_delivery(tx, execution_id, &payload)?;

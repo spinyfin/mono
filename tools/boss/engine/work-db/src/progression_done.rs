@@ -142,14 +142,18 @@ fn park_item_on_question(conn: &Connection, execution: &WorkExecution) -> Result
         )?;
         return Ok(true);
     }
-    let question: Option<String> = conn
+    let question: Option<String> = match conn
         .query_row(
             "SELECT json_extract(question_json, '$.text') FROM operator_questions
              WHERE execution_id = ?1 AND status = 'open' ORDER BY created_at DESC, id DESC LIMIT 1",
             [&execution.id],
             |row| row.get(0),
         )
-        .optional()?;
+        .optional()?
+    {
+        Some(text) => Some(text),
+        None => crate::question_dedup::open_linked_question_text_for_execution(conn, &execution.id)?,
+    };
     let Some(question) = question else {
         // Superseded or withdrawn: there is nothing for the item to wait on.
         return Ok(true);

@@ -202,6 +202,18 @@ impl Tracker {
             top: self.noted.take().into_iter().max_by_key(|reads| reads.pages),
         }
     }
+
+    /// Clear accumulated counters and re-baseline the page-miss mark so a test
+    /// can warm `sqlite_schema` before measuring a single query.
+    #[cfg(test)]
+    pub(super) fn reset(&self, conn: &rusqlite::Connection) {
+        self.pages.set(0);
+        self.statements.set(0);
+        self.full_scan_steps.set(0);
+        self.noted.borrow_mut().clear();
+        // SAFETY: the handle is live for the borrow of `conn`.
+        self.mark.set(cache_misses(unsafe { conn.handle() }));
+    }
 }
 
 fn preview(sql: &str) -> String {

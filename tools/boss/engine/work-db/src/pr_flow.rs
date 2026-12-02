@@ -841,7 +841,8 @@ impl WorkDb {
             }
             let fallback_question = if let Some(question) = question {
                 let has_open_question = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE execution_id = ?1 AND status = 'open')",
+                    "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE execution_id = ?1 AND status = 'open')
+                         OR EXISTS(SELECT 1 FROM operator_question_links WHERE execution_id = ?1 AND status = 'open')",
                     [execution_id],
                     |row| row.get::<_, bool>(0),
                 )?;
@@ -2462,6 +2463,7 @@ pub(super) fn withdraw_questions(conn: &Connection, work_item_id: &str, reason: 
          WHERE work_item_id = ?1 AND status = 'open'",
         params![work_item_id, reason],
     )?;
+    crate::question_dedup::withdraw_links(conn, work_item_id, reason)?;
     Ok(())
 }
 
@@ -2522,6 +2524,10 @@ pub(super) fn insert_question_with_liveness(
     // Open only when the item can actually park on the question. Shared with
     // over-limit auto-split so a helper execution cannot wipe a domain hold.
     let parkable = question_parkable(&task, execution.kind);
+    if parkable && let Some(canonical_id) = crate::question_dedup::find_matching_open_question(conn, &task, question)? {
+        crate::question_dedup::link_to_existing_question(conn, &canonical_id, &task.id, execution_id, proposal_id)?;
+        return Ok(None);
+    }
     let stuck_classification = if task.blocked_reason.is_some() || task.dispatch_failed_reason.is_some() {
         let durable = super::stuck_report::classification(conn, &task, None)?;
         if let Some(worker) = worker
@@ -2656,7 +2662,7 @@ impl WorkDb {
     ) -> Result<OperatorAnswerOutcome> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let question = tx
+        let direct = tx
             .query_row(
                 &format!(
                     "{OPERATOR_QUESTION_RECORD_SELECT} WHERE id = ?1 OR work_item_id = ?1
@@ -2665,8 +2671,23 @@ impl WorkDb {
                 [id],
                 map_question,
             )
-            .optional()?
-            .ok_or(OperatorQuestionError::NotFound)?;
+            .optional()?;
+        let question = match direct {
+            Some(q) if q.status == OperatorQuestionStatus::Open => q,
+            other => {
+                if let Some(canonical_id) = crate::question_dedup::open_canonical_question_id_for_item(&tx, id)? {
+                    tx.query_row(
+                        &format!("{OPERATOR_QUESTION_RECORD_SELECT} WHERE id = ?1"),
+                        [&canonical_id],
+                        map_question,
+                    )
+                    .optional()?
+                    .ok_or(OperatorQuestionError::NotFound)?
+                } else {
+                    other.ok_or(OperatorQuestionError::NotFound)?
+                }
+            }
+        };
         // An option named by its label ("Bypass limit") is the same answer as
         // the Yes/No it stands for, so a retry under either spelling is idempotent.
         let answer = question.question.answer_type.canonical_answer(answer);
@@ -2950,6 +2971,25 @@ impl WorkDb {
             )?;
         }
         crate::progression_events::waive_grace_after_answer(&tx, &task.id, &question.question.execution_id)?;
+        let linked = crate::question_dedup::apply_answer_to_linked_items_in_tx(
+            self,
+            &mut pending,
+            &tx,
+            &question.question,
+            &chosen,
+            disposition,
+            prerequisite_work_item_id.as_deref(),
+            answered_at,
+            &now,
+            actor,
+            provenance,
+            suppress_start,
+        )?;
+        touched_work_item_ids.extend(linked.touched);
+        minted_execution |= linked.minted_execution;
+        if dispatch_work_item_id.is_none() {
+            dispatch_work_item_id = linked.dispatch_work_item_id;
+        }
         let mut updated = query_task(&tx, &task.id).require("task", &task.id)?;
         project_for_work_item_updated(&tx, &mut updated, "answer_operator_question");
         commit_and_publish(tx, pending, &self.event_bus)?;

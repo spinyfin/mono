@@ -1102,6 +1102,10 @@ impl<'a> PayloadReader<'a> {
                 "a no-coherent-split question must include a nonempty Why no split: section saying why no split exists",
             );
         }
+        if let Some((field, message)) = boss_protocol::question_internal_id_error(&question) {
+            self.error(field, message);
+            return None;
+        }
         Some(question)
     }
 
@@ -1738,5 +1742,39 @@ mod operator_question_tests {
             parsed.question.unwrap().text,
             "Wait for 'Land the wiring' (acme/widget#9)? This task will wait for it."
         );
+    }
+
+    #[test]
+    fn operator_question_rejects_internal_ids_in_user_facing_text() {
+        for bad in [
+            json!({"outcome":"blocked", "summary":"Needs host update", "question":{
+                "text":"Copy script from exec_18ed5ebfcb24f3e8_52 to the Linux hosts?",
+                "answer_type":{"kind":"yes_no"},
+                "explanation":"Context:\nThe hosts need the script.\nYes:\nResumes.\nNo:\nStops."
+            }}),
+            json!({"outcome":"blocked", "summary":"Needs host update", "question":{
+                "text":"Copy sandbox.sh to the four Linux build hosts?",
+                "answer_type":{"kind":"yes_no"},
+                "explanation":"Context:\nTask task_abc123 needs the script.\nYes:\nResumes.\nNo:\nStops."
+            }}),
+            json!({"outcome":"blocked", "summary":"Needs host update", "question":{
+                "text":"Copy sandbox.sh to the four Linux build hosts?",
+                "answer_type":{"kind":"multiple_choice","choices":["Resume T42","Park it"],"options":[
+                    {"label":"Resume T42","disposition":"resume"},
+                    {"label":"Park it","disposition":"park"}
+                ]},
+                "explanation":"Context:\nThe hosts need the script."
+            }}),
+        ] {
+            let err = validate_payload(ProposalKind::RunDone, &bad).unwrap_err();
+            assert!(err.iter().any(|e| e.message.contains("internal id")), "{err:?}");
+        }
+
+        let with_details = json!({"outcome":"blocked", "summary":"Needs host update", "question":{
+            "text":"Copy sandbox.sh to the four Linux build hosts?",
+            "answer_type":{"kind":"yes_no"},
+            "explanation":"Context:\nThe four Linux build hosts need the sandbox script.\nYes:\nResumes the build.\nNo:\nStops the build.\nRecommendation:\nYes.\nDetails:\nObserved in exec_123 on task_abc (T42)."
+        }});
+        assert!(validate_payload(ProposalKind::RunDone, &with_details).is_ok());
     }
 }

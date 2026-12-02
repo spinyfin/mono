@@ -353,6 +353,80 @@ pub fn explanation_decision_text(explanation: &str, answer_type: &OperatorAnswer
     kept.join("\n")
 }
 
+/// The user-facing portion of a labelled explanation: every line before `Details:`.
+///
+/// `Details:` holds expandable technical evidence and is excluded so that
+/// plain-language checks only govern what the owner reads to make the decision.
+pub fn explanation_user_facing_text(explanation: &str) -> String {
+    let mut kept = Vec::new();
+    for line in explanation.lines() {
+        if line.trim() == "Details:" {
+            break;
+        }
+        kept.push(line);
+    }
+    kept.join("\n")
+}
+
+/// Returns the first internal execution id (`exec_…`) or task id (`task_…`,
+/// `T<n>`, `P<n>` with 2+ digits) found in `text`, or `None` when the text
+/// contains none.
+pub fn internal_id_in_question_text(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_boundary = i == 0 || !is_word(bytes[i - 1]);
+        if at_boundary {
+            let rest = &text[i..];
+            if rest.starts_with("exec_") || rest.starts_with("task_") {
+                let prefix_len = 5;
+                let end = rest[prefix_len..]
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .map_or(rest.len(), |n| prefix_len + n);
+                if end > prefix_len {
+                    return Some(rest[..end].to_owned());
+                }
+            } else if rest.starts_with('T') || rest.starts_with('P') {
+                let digits_len = rest[1..].bytes().take_while(|b| b.is_ascii_digit()).count();
+                let after = i + 1 + digits_len;
+                let end_boundary = after == bytes.len() || !is_word(bytes[after]);
+                if digits_len >= 2 && end_boundary {
+                    return Some(rest[..1 + digits_len].to_owned());
+                }
+            }
+        }
+        i += text[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    None
+}
+
+/// Why `question`'s user-facing text leaks an internal execution or task id,
+/// returning `(field, message)` when it does.
+pub fn question_internal_id_error(question: &super::proposal::OperatorQuestion) -> Option<(&'static str, String)> {
+    let refusal = |id: &str| {
+        format!(
+            "user-facing question text must use plain language and not include internal id `{id}`; move technical \
+             references to `Details:`"
+        )
+    };
+    if let Some(id) = internal_id_in_question_text(&question.text) {
+        return Some(("question.text", refusal(&id)));
+    }
+    if let OperatorAnswerType::MultipleChoice { choices, .. } = &question.answer_type {
+        for choice in choices {
+            if let Some(id) = internal_id_in_question_text(choice) {
+                return Some(("question.answer_type.choices", refusal(&id)));
+            }
+        }
+    }
+    let user_facing = explanation_user_facing_text(&question.explanation);
+    if let Some(id) = internal_id_in_question_text(&user_facing) {
+        return Some(("question.explanation", refusal(&id)));
+    }
+    None
+}
+
 /// Labels of the question the engine files when progression runs out of attempts.
 pub const LADDER_PARK_IT: &str = "Park it";
 pub const LADDER_ARCHIVE_IT: &str = "Archive it";
@@ -620,6 +694,48 @@ mod tests {
         assert_eq!(
             explanation_decision_text(explanation, &OperatorAnswerType::YesNo),
             "Keep it."
+        );
+    }
+
+    #[test]
+    fn internal_id_lint_rejects_exec_and_task_ids_in_user_facing_text() {
+        for (text, expected) in [
+            (
+                "Check exec_18ed5ebfcb24f3e8_52 on the host?",
+                "exec_18ed5ebfcb24f3e8_52",
+            ),
+            ("Unblock task_abc123 first?", "task_abc123"),
+            ("Wait for T42 to land?", "T42"),
+            ("Check P12 before resuming?", "P12"),
+        ] {
+            assert_eq!(internal_id_in_question_text(text).as_deref(), Some(expected), "{text}");
+        }
+        for clean in [
+            "Copy sandbox.sh onto the four Linux build hosts?",
+            "2026-12-01T00:00:00Z timestamp",
+            "T1 test",
+            "exec_ is not an id without a suffix",
+        ] {
+            assert_eq!(internal_id_in_question_text(clean), None, "{clean}");
+        }
+
+        let with_details = super::super::proposal::OperatorQuestion {
+            text: "Copy sandbox.sh onto the four Linux build hosts?".into(),
+            answer_type: OperatorAnswerType::YesNo,
+            explanation: "Context:\nThe Linux build hosts need the sandbox script.\nYes:\nWork resumes.\nNo:\nWork \
+                          stops.\nRecommendation:\nYes.\nDetails:\nFailed in exec_123 on task_456 (T42)."
+                .into(),
+        };
+        assert_eq!(question_internal_id_error(&with_details), None);
+
+        let leaked_in_context = super::super::proposal::OperatorQuestion {
+            text: "Copy sandbox.sh onto the four Linux build hosts?".into(),
+            answer_type: OperatorAnswerType::YesNo,
+            explanation: "Context:\nBlocked in exec_123.\nYes:\nWork resumes.\nNo:\nWork stops.".into(),
+        };
+        assert_eq!(
+            question_internal_id_error(&leaked_in_context).map(|(f, _)| f),
+            Some("question.explanation")
         );
     }
 }

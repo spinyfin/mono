@@ -1348,6 +1348,10 @@ mod floor_tests {
             super::super::review_drivers::AGY_REVIEWER_ROLE_MIGRATION_ID,
             Box::new(|c| super::super::review_drivers::migrate_agy_reviewer_role(c).unwrap()),
         ));
+        steps.push((
+            super::super::question_dedup::MIGRATION_ID,
+            Box::new(|c| super::super::question_dedup::migrate(c).unwrap()),
+        ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {
             apply(&expected);

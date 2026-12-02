@@ -1005,6 +1005,7 @@ pub use merge_evidence::{MergeEvidence, MergeObservation};
 mod pr_flow;
 mod pr_state;
 mod pr_terminal_watch;
+mod question_dedup;
 pub use pr_terminal_watch::{
     ORPHANED_REVISION_PR_CLOSED_UNMERGED_BASIS, ORPHANED_REVISION_PR_MERGED_BASIS, OrphanedRevisionChain, PrClose,
 };
