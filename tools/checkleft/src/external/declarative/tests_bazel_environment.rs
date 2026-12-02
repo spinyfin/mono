@@ -104,6 +104,8 @@ fn ci_flags_follow_the_subcommand_and_precede_other_flags() {
         build_flags: Vec::new(),
         artifact_format: ArtifactFormat::Json,
         test_rdeps_kinds: Vec::new(),
+        owner_kinds: Vec::new(),
+        exclude_testonly_kinds: Vec::new(),
     };
     let flags = aspect_invocation_flags(ci.clone(), &aspect);
     assert_eq!(&flags[..2], ci.as_slice());
@@ -123,6 +125,43 @@ fn ci_flags_follow_the_subcommand_and_precede_other_flags() {
         assert_eq!(args[5], "--output_groups=g");
         assert_eq!(&args[6..8], build_flags.as_slice());
     }
+}
+
+#[test]
+fn aspect_owner_query_defaults_to_unfiltered_same_pkg_rdeps() {
+    let aspect = BazelAspectInvocation {
+        aspect: "@x//:y.bzl%z".to_owned(),
+        output_groups: vec!["g".to_owned()],
+        build_flags: Vec::new(),
+        artifact_format: ArtifactFormat::Json,
+        test_rdeps_kinds: Vec::new(),
+        owner_kinds: Vec::new(),
+        exclude_testonly_kinds: Vec::new(),
+    };
+    let query = aspect_owner_query(&["tools/boss/engine/core/src/lib.rs".to_owned()], &aspect);
+    assert_eq!(query, "same_pkg_direct_rdeps(set('tools/boss/engine/core/src/lib.rs'))");
+}
+
+#[test]
+fn aspect_owner_query_restricts_kinds_and_drops_testonly_library_twins() {
+    let aspect = BazelAspectInvocation {
+        aspect: "@x//:y.bzl%z".to_owned(),
+        output_groups: vec!["g".to_owned()],
+        build_flags: Vec::new(),
+        artifact_format: ArtifactFormat::Json,
+        test_rdeps_kinds: vec!["rust_test".to_owned()],
+        owner_kinds: vec![
+            "rust_library".to_owned(),
+            "rust_binary".to_owned(),
+            "rust_test".to_owned(),
+        ],
+        exclude_testonly_kinds: vec!["rust_library".to_owned()],
+    };
+    let query = aspect_owner_query(&["tools/boss/engine/core/src/lib.rs".to_owned()], &aspect);
+    assert_eq!(
+        query,
+        "kind(\"rust_library|rust_binary|rust_test\", same_pkg_direct_rdeps(set('tools/boss/engine/core/src/lib.rs'))) except attr(testonly, 1, kind(\"rust_library\", same_pkg_direct_rdeps(set('tools/boss/engine/core/src/lib.rs'))))"
+    );
 }
 
 #[test]

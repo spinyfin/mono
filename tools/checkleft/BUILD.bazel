@@ -4,6 +4,7 @@ load("//tools/checkleft/musl:transition.bzl", "musl_binary")
 load("//tools/checkleft/wasm:defs.bzl", "precompiled_cwasm_dir")
 load(":opt_transition.bzl", "opt_binary")
 load(":opt_transition_test.bzl", "checkleft_opt_config_test")
+load("//tools/test-sandbox:defs.bzl", "twin_test")
 
 exports_files(["Cargo.toml"])
 
@@ -251,11 +252,10 @@ musl_binary(
 #     host (deserializing the AOT `.cwasm` fixture) for every giant-structs
 #     check invocation.
 # Sharding parallelizes these across independent Bazel test actions instead of
-# serializing them inside one binary, mirroring the //tools/boss/engine/core
-# `engine_lib_test_*` shards (same `crate = ` + `args = [test-name-filter]`
-# mechanism). All three shards recompile the same full `checkleft_lib` crate
-# (rust_test's `crate` attribute always builds the whole crate root with
-# `--cfg test`), so they share identical compile_data/data/env/deps —
+# serializing them inside one binary. The crate compiles once
+# (`checkleft_lib_test_declarative`); the wasm and rest shards are twin_tests
+# of that binary so they do not each rustc/Clippy the same `--cfg test` crate.
+# rust_test's `crate` attribute always builds the whole crate root, and
 # `args` only filters which compiled tests are *run*.
 #
 # All shards share size = "small" / timeout = "moderate" (300 s), matching
@@ -330,10 +330,8 @@ _CHECKLEFT_LIB_TEST_ENV = {
 }
 
 # The rest shard exercises writable sandboxes and subprocess fixtures under
-# src/fix. Keep that shard serial independently of the declarative shard.
-_CHECKLEFT_LIB_TEST_ENV_SERIAL = _CHECKLEFT_LIB_TEST_ENV | {
-    "RUST_TEST_THREADS": "1",
-}
+# src/fix. Keep that shard serial independently of the declarative shard
+# via RUST_TEST_THREADS on the twin_test.
 
 rust_test(
     name = "checkleft_lib_test_declarative",
@@ -354,30 +352,19 @@ rust_test(
     ) + ["@rules_rust//rust/runfiles"],
 )
 
-rust_test(
+twin_test(
     name = "checkleft_lib_test_wasm",
     size = "small",
     timeout = "moderate",
     args = ["external::runtime::"],
-    compile_data = _CHECKLEFT_LIB_TEST_COMPILE_DATA,
-    crate = ":checkleft_lib",
-    data = _CHECKLEFT_LIB_TEST_DATA,
-    env = _CHECKLEFT_LIB_TEST_ENV,
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
-    deps = all_crate_deps(
-        normal = True,
-        normal_dev = True,
-    ) + ["@rules_rust//rust/runfiles"],
+    binary = ":checkleft_lib_test_declarative",
 )
 
 # Everything else: runner::, config::, change_detection::, checks::, fix::,
 # and the many small single-module test files — none of which recompile or
 # instantiate the wasm component-model host, so this shard stays a couple of
 # seconds even unsharded further.
-rust_test(
+twin_test(
     name = "checkleft_lib_test_rest",
     size = "small",
     timeout = "moderate",
@@ -387,18 +374,10 @@ rust_test(
         "--skip",
         "external::runtime::",
     ],
-    compile_data = _CHECKLEFT_LIB_TEST_COMPILE_DATA,
-    crate = ":checkleft_lib",
-    data = _CHECKLEFT_LIB_TEST_DATA,
-    env = _CHECKLEFT_LIB_TEST_ENV_SERIAL,
-    proc_macro_deps = all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
-    deps = all_crate_deps(
-        normal = True,
-        normal_dev = True,
-    ) + ["@rules_rust//rust/runfiles"],
+    binary = ":checkleft_lib_test_declarative",
+    env = {
+        "RUST_TEST_THREADS": "1",
+    },
 )
 
 # Umbrella target: `bazel test //tools/checkleft:checkleft_lib_test` runs all

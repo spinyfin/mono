@@ -220,6 +220,16 @@ pub struct BazelAspectInvocation {
     /// extension. Multiple kinds are joined with `|` in a bazel `kind()` regex.
     /// Example: `["rust_test"]` covers `#[cfg(test)]` modules for Rust checks.
     pub test_rdeps_kinds: Vec<String>,
+    /// If non-empty, restrict file-to-target mapping to these rule kinds
+    /// (`kind("a|b", same_pkg_direct_rdeps(...))`). Empty keeps every same-package
+    /// direct rdep, including filegroups and proto rules the aspect cannot lint.
+    pub owner_kinds: Vec<String>,
+    /// Rule kinds dropped from the owner set when they are `testonly`. Fixture
+    /// `rust_library` twins that recompile the same srcs as the production library
+    /// belong here: Clippy of the production library plus a crate-inheriting
+    /// `rust_test` already covers production code, `#[cfg(test)]`, and
+    /// `cfg(any(test, feature = "test-support"))`.
+    pub exclude_testonly_kinds: Vec<String>,
 }
 
 /// The on-disk shape of an output-group artifact.
@@ -416,6 +426,12 @@ pub(super) struct RawInvocation {
     /// bazel_aspect: rule kinds to extend the target set with via same-package rdeps.
     #[serde(default)]
     test_rdeps_kinds: Vec<String>,
+    /// bazel_aspect: if set, only these rule kinds are kept as file owners.
+    #[serde(default)]
+    owner_kinds: Vec<String>,
+    /// bazel_aspect: drop testonly targets of these kinds from the owner set.
+    #[serde(default)]
+    exclude_testonly_kinds: Vec<String>,
     exit: BTreeMap<String, String>,
     transform: RawTransform,
     /// Optional fix invocation. Only valid on `tool` invocations; rejected on
@@ -585,6 +601,8 @@ fn validate_invocation(needs: &BTreeMap<String, BinaryRequirement>, raw: RawInvo
                 ("build_flags", !raw.build_flags.is_empty()),
                 ("artifact_format", raw.artifact_format.is_some()),
                 ("test_rdeps_kinds", !raw.test_rdeps_kinds.is_empty()),
+                ("owner_kinds", !raw.owner_kinds.is_empty()),
+                ("exclude_testonly_kinds", !raw.exclude_testonly_kinds.is_empty()),
             ] {
                 if set {
                     bail!("tool invocation `{id}` must not set `{field}` (bazel_aspect-only field)");
@@ -654,6 +672,8 @@ fn validate_invocation(needs: &BTreeMap<String, BinaryRequirement>, raw: RawInvo
                     build_flags: raw.build_flags,
                     artifact_format,
                     test_rdeps_kinds: raw.test_rdeps_kinds,
+                    owner_kinds: raw.owner_kinds,
+                    exclude_testonly_kinds: raw.exclude_testonly_kinds,
                 }),
                 None,
             )
