@@ -39,14 +39,14 @@ inputs and pinned tools: protoc is the prebuilt binary the `protobuf` module
 provides, the plugins are built by Bazel, and nothing reads an ambient `protoc`
 or runs a Cargo build script.
 
-| Piece                      | Pin                     | Where                                         |
-| -------------------------- | ----------------------- | --------------------------------------------- |
-| `rules_rust_prost`         | 0.70.0 (patched, below) | `MODULE.bazel`                                |
-| `protobuf` / `rules_proto` | 34.0.bcr.1 / 7.1.0      | `MODULE.bazel`                                |
-| `prost`, `prost-build`     | 0.13.5                  | `Cargo.lock`                                  |
-| `tonic`, `tonic-build`     | 0.12.3                  | `Cargo.lock`                                  |
-| `protoc-gen-prost`         | 0.4.0                   | `Cargo.toml` (build-dependency), `Cargo.lock` |
-| `protoc-gen-tonic`         | 0.4.1                   | `Cargo.toml` (build-dependency), `Cargo.lock` |
+| Piece                      | Pin                        | Where                                            |
+| -------------------------- | -------------------------- | ------------------------------------------------ |
+| `rules_rust_prost`         | rules_rs-pinned rules_rust | `MODULE.bazel` (`@rules_rust//extensions/prost`) |
+| `protobuf` / `rules_proto` | 34.0.bcr.1 / 7.1.0         | `MODULE.bazel`                                   |
+| `prost`, `prost-build`     | 0.13.5                     | `Cargo.lock`                                     |
+| `tonic`, `tonic-build`     | 0.12.3                     | `Cargo.lock`                                     |
+| `protoc-gen-prost`         | 0.4.0                      | `Cargo.toml` (build-dependency), `Cargo.lock`    |
+| `protoc-gen-tonic`         | 0.4.1                      | `Cargo.toml` (build-dependency), `Cargo.lock`    |
 
 Three decisions are not obvious from the build files:
 
@@ -60,24 +60,20 @@ Three decisions are not obvious from the build files:
   script) with `gen_binaries` annotations in `MODULE.bazel`.
   `tests/toolchain_coherence.rs` fails if a lockfile bump leaves the generator
   and the runtime on different releases.
-- **`rules_rust_prost` carries a patch**
-  (`third_party/patches/rules_rust_prost-0.70.0-providers-dict.patch`). The
-  repo's `rules_rust` patch (the test-wrapper backport) makes
-  `rustc_compile_action` return a dict of providers, where stock 0.70.0
-  returned a list, so every proto aspect failed with "Couldn't find a CrateInfo
-  in the list of providers". The same patch also files `CcInfo` under the wrong
-  key on Bazel 9, so no rlib in this repo carries one; the prost patch tolerates
-  that. Drop it when `rules_rust` is upgraded past the backport.
+- **`rules_rust_prost` lives inside the rules_rust that rules_rs pins**
+  (`@rules_rust//extensions/prost`).
 - **`tonic_opts = ["no_transport"]`.** An rpc named `Connect` collides with the
   `connect(dst)` constructor tonic adds to every generated client. Clients here
   are built from a configured mTLS `Channel`, so the shortcut is never used.
 
-This crate has a `Cargo.toml` so crate_universe can resolve its dependencies,
+This crate has a `Cargo.toml` so rules_rs can resolve its dependencies,
 but it is a Bazel crate: the generated code exists only in Bazel's output tree,
 so `cargo build -p boss-protocol-spoke` is not a supported path.
 
 To upgrade prost or tonic, move the runtime crates and the matching plugin
-together in `Cargo.toml`, let Bazel refresh `Cargo.lock`, and run
+together in `Cargo.toml`, refresh `Cargo.lock` with
+`bazel run @rules_rust//tools/upstream_wrapper:cargo -- generate-lockfile`,
+run `bazel mod deps --lockfile_mode=update`, and run
 `bazel test //tools/boss/protocol-spoke/...`.
 
 ## Evolution rules

@@ -17,7 +17,7 @@ rust_library(
     visibility = ["//tools/checkleft/preinstalled-bundle:__pkg__"],
     deps = [
         "//tools/checkleft/sdk:checkleft_check_sdk",
-        "@@rules_rust++crate+mono_crates__globset-0.4.18//:globset",
+        "@mono_crates//:globset-0.4.18",
     ] + all_crate_deps(normal = True),
 )
 
@@ -32,7 +32,7 @@ rust_test(
     ),
     deps = [
         "//tools/checkleft/sdk:checkleft_check_sdk",
-        "@@rules_rust++crate+mono_crates__globset-0.4.18//:globset",
+        "@mono_crates//:globset-0.4.18",
     ] + all_crate_deps(
         normal = True,
         normal_dev = True,

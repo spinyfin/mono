@@ -729,7 +729,10 @@ fn declared_listing_functions() -> Vec<String> {
     let mut files = Vec::new();
     // Read at run time: under Bazel the compile-time value names a sandbox that
     // no longer exists, while the test wrapper points this at the runfiles.
-    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_owned());
+    // There is no compile-time fallback: `env!("CARGO_MANIFEST_DIR")` would bake
+    // that sandbox path into the test binary, and both Cargo and the Bazel
+    // `rust_test` rule set the variable whenever a test runs.
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set when a test runs");
     collect_source_files(&std::path::Path::new(&manifest_dir).join("src"), &mut files);
     let mut names = Vec::new();
     for file in files {

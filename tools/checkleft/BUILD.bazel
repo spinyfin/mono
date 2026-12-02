@@ -1,5 +1,4 @@
 load("@mono_crates//:defs.bzl", "all_crate_deps")
-load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("//tools/checkleft/musl:transition.bzl", "musl_binary")
 load("//tools/checkleft/wasm:defs.bzl", "precompiled_cwasm_dir")
@@ -19,9 +18,15 @@ exports_files(
 # (.buildkite/steps/checkleft-release.sh apply_version_edits), so release builds
 # pick up the bumped version through this same mechanism with no separate
 # --define needed.
-cargo_toml_env_vars(
+#
+# The rules_rust that rules_rs pins no longer has the `cargo_toml_env_vars`
+# rule, so the one variable this crate reads is extracted here. `version` is
+# the first such key in Cargo.toml, under `[package]`.
+genrule(
     name = "cargo_toml_env_vars",
-    src = "Cargo.toml",
+    srcs = ["Cargo.toml"],
+    outs = ["cargo_toml_env_vars.env"],
+    cmd = "awk -F'\"' '/^version = \"/ { print \"CARGO_PKG_VERSION=\" $$2; found = 1; exit } END { exit !found }' $< > $@",
 )
 
 rust_library(
@@ -69,7 +74,7 @@ rust_library(
     visibility = ["//:__subpackages__"],
     deps = all_crate_deps(normal = True) + [
         "//tools/checkleft/preinstalled-bundle:checkleft_wasm_bundle_lib",
-        "@@rules_rust++crate+mono_crates__syn-2.0.117//:syn",
+        "@mono_crates//:syn-2.0.117",
     ],
 )
 
@@ -112,7 +117,7 @@ rust_library(
     visibility = ["//tools/checkleft:__pkg__"],
     deps = all_crate_deps(normal = True) + [
         "//tools/checkleft/preinstalled-bundle:checkleft_wasm_bundle_lib",
-        "@@rules_rust++crate+mono_crates__syn-2.0.117//:syn",
+        "@mono_crates//:syn-2.0.117",
     ],
 )
 

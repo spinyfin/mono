@@ -134,8 +134,8 @@ rust_test(
 )
 
 # Asserts `bazel test --test_filter=...` and `shard_count` actually take effect
-# for rust_test. Both are silent no-ops in stock rules_rust 0.70.0; mono patches
-# them in via third_party/patches/rules_rust-0.70.0-test-wrapper.patch.
+# for rust_test. Both are silent no-ops in stock rules_rust; mono patches them
+# in via third_party/patches/rules_rs-rules_rust-test-wrapper.patch.
 sh_test(
     name = "test_filter_guard_test",
     size = "small",
