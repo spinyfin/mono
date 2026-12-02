@@ -887,3 +887,139 @@ check = "configurable-findings"
         "changed_lines_only defaults to false; both findings on the changed file must survive"
     );
 }
+
+const SPLIT_BAZELRC_POLICIES_CHECKS_YAML: &str = r#"
+checks:
+  - id: bazelrc-policies-required-default
+    check: bazelrc-policies
+    include:
+      - ".bazelrc"
+    policy:
+      severity: error
+    config:
+      rules:
+        - kind: required_flag
+          commands: [build]
+          flag: remote_download_outputs
+          value: minimal
+          message: "build must declare --remote_download_outputs=minimal"
+
+  - id: bazelrc-policies-forbidden-download-all
+    check: bazelrc-policies
+    policy:
+      severity: error
+    config:
+      rules:
+        - kind: forbidden_flag
+          commands: [build, test, run, coverage, cquery]
+          flag: remote_download_all
+          message: "Do not enable remote_download_all in repository bazelrc files."
+"#;
+
+fn runner_with_builtin_checks(temp: &tempfile::TempDir) -> Runner {
+    let mut registry = CheckRegistry::new();
+    register_builtin_checks(&mut registry).expect("register builtin checks");
+    Runner::new(
+        Arc::new(registry),
+        Arc::new(ConfigResolver::new(temp.path()).expect("resolver")),
+        Arc::new(LocalSourceTree::new(temp.path()).expect("tree")),
+    )
+}
+
+#[tokio::test]
+async fn bazelrc_policies_split_include_ignores_ci_fragments_for_required_default() {
+    let temp = tempdir().expect("create temp dir");
+    fs::write(temp.path().join("CHECKS.yaml"), SPLIT_BAZELRC_POLICIES_CHECKS_YAML).expect("write config");
+    fs::write(
+        temp.path().join(".bazelrc"),
+        "build --remote_download_outputs=minimal\n",
+    )
+    .expect("write root bazelrc");
+    fs::write(temp.path().join(".ci.bazelrc"), "build --jobs=16\n").expect("write ci bazelrc");
+    fs::write(
+        temp.path().join(".ci.linux.startup.bazelrc"),
+        "startup --max_idle_secs=300\n",
+    )
+    .expect("write ci startup bazelrc");
+
+    let runner = runner_with_builtin_checks(&temp);
+    let results = runner
+        .run_changeset(&ChangeSet::new(vec![
+            ChangedFile {
+                path: Path::new(".ci.bazelrc").to_path_buf(),
+                kind: ChangeKind::Modified,
+                old_path: None,
+            },
+            ChangedFile {
+                path: Path::new(".ci.linux.startup.bazelrc").to_path_buf(),
+                kind: ChangeKind::Modified,
+                old_path: None,
+            },
+        ]))
+        .await
+        .expect("run checks");
+
+    let all_findings: Vec<_> = results.iter().flat_map(|r| &r.findings).collect();
+    assert!(
+        all_findings.is_empty(),
+        "changing .ci.bazelrc and .ci.*.startup.bazelrc must not trip required_flag, got: {all_findings:?}"
+    );
+}
+
+#[tokio::test]
+async fn bazelrc_policies_split_forbidden_rule_still_catches_ci_fragment() {
+    let temp = tempdir().expect("create temp dir");
+    fs::write(temp.path().join("CHECKS.yaml"), SPLIT_BAZELRC_POLICIES_CHECKS_YAML).expect("write config");
+    fs::write(temp.path().join(".ci.bazelrc"), "build --remote_download_all\n").expect("write ci bazelrc");
+
+    let runner = runner_with_builtin_checks(&temp);
+    let results = runner
+        .run_changeset(&ChangeSet::new(vec![ChangedFile {
+            path: Path::new(".ci.bazelrc").to_path_buf(),
+            kind: ChangeKind::Modified,
+            old_path: None,
+        }]))
+        .await
+        .expect("run checks");
+
+    let forbidden = results
+        .iter()
+        .find(|r| r.check_id == "bazelrc-policies-forbidden-download-all")
+        .expect("forbidden check result");
+    assert_eq!(forbidden.findings.len(), 1);
+    assert_eq!(forbidden.findings[0].severity, Severity::Error);
+    assert!(
+        forbidden.findings[0].message.contains("remote_download_all"),
+        "unexpected message: {}",
+        forbidden.findings[0].message
+    );
+}
+
+#[tokio::test]
+async fn bazelrc_policies_split_required_default_flags_root_bazelrc_missing_minimal() {
+    let temp = tempdir().expect("create temp dir");
+    fs::write(temp.path().join("CHECKS.yaml"), SPLIT_BAZELRC_POLICIES_CHECKS_YAML).expect("write config");
+    fs::write(temp.path().join(".bazelrc"), "build --jobs=16\n").expect("write root bazelrc");
+
+    let runner = runner_with_builtin_checks(&temp);
+    let results = runner
+        .run_changeset(&ChangeSet::new(vec![ChangedFile {
+            path: Path::new(".bazelrc").to_path_buf(),
+            kind: ChangeKind::Modified,
+            old_path: None,
+        }]))
+        .await
+        .expect("run checks");
+
+    let required = results
+        .iter()
+        .find(|r| r.check_id == "bazelrc-policies-required-default")
+        .expect("required check result");
+    assert_eq!(required.findings.len(), 1);
+    assert_eq!(required.findings[0].severity, Severity::Error);
+    assert!(
+        required.findings[0].message.contains("remote_download_outputs=minimal"),
+        "unexpected message: {}",
+        required.findings[0].message
+    );
+}
