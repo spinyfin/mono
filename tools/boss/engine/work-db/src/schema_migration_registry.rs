@@ -269,21 +269,6 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
-            id: "20261118_0918_board_runtime_epoch_run_finished".into(),
-            legacy_version: None,
-            apply: queued_display::migrate,
-        },
-        Migration {
-            id: cancel_provenance::MIGRATION_ID.into(),
-            legacy_version: None,
-            apply: cancel_provenance::migrate,
-        },
-        Migration {
-            id: ci_merge_rebase::MIGRATION_ID.into(),
-            legacy_version: None,
-            apply: ci_merge_rebase::migrate,
-        },
-        Migration {
             id: "20261118_1200_backfill_progression_launch_failed".into(),
             legacy_version: None,
             apply: |conn| {
@@ -297,6 +282,21 @@ pub(super) fn all() -> Vec<Migration> {
                 )?;
                 Ok(())
             },
+        },
+        Migration {
+            id: "20261118_0918_board_runtime_epoch_run_finished".into(),
+            legacy_version: None,
+            apply: queued_display::migrate,
+        },
+        Migration {
+            id: cancel_provenance::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: cancel_provenance::migrate,
+        },
+        Migration {
+            id: ci_merge_rebase::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: ci_merge_rebase::migrate,
         },
         Migration {
             id: unverified_local_workers::CLEAR_LEGACY_HOLD_MIGRATION_ID.into(),
