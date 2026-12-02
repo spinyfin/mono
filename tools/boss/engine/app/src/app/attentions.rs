@@ -437,12 +437,17 @@ pub(super) async fn handle_answer_attention(ctx: Dispatch, req: FrontendRequest)
         Ok(group) => {
             let members = work_db.list_attentions_for_group(&group.id).unwrap_or_default();
 
-            // For followup groups: when the last open member is resolved,
+            // When the last open member is resolved,
             // auto-action (if any accepted) or auto-dismiss (all rejected)
             // so the group closes without a separate human gesture.
-            if group.kind == "followup" && members.iter().all(|m| m.answer_state != "open") {
+            if !members.is_empty() && members.iter().all(|m| m.answer_state != "open") {
                 if members.iter().any(|m| m.answer_state == "answered") {
-                    match work_db.action_attention_group(&group.id, false, &Default::default(), &GhPrStateChecker) {
+                    match work_db.action_attention_group(
+                        &group.id,
+                        false,
+                        &Default::default(),
+                        server_state.pr_state_checker.as_ref(),
+                    ) {
                         Ok(ActionedAttentionGroup {
                             group: actioned_group,
                             produced_work_item_ids,
@@ -485,7 +490,7 @@ pub(super) async fn handle_answer_attention(ctx: Dispatch, req: FrontendRequest)
                         Err(err) => {
                             tracing::warn!(
                                 group_id = %group.id,
-                                "auto-action of fully-resolved followup group failed: {err}"
+                                "auto-action of fully-resolved attention group failed: {err}"
                             );
                         }
                     }
@@ -683,5 +688,119 @@ pub(super) async fn handle_action_attention_group(ctx: Dispatch, req: FrontendRe
         Err(err) => {
             send_work_error(&sink, &request_id, &err);
         }
+    }
+}
+
+impl ServerState {
+    /// Recover submissions after restart and retry transient PR-probe failures.
+    /// The action transaction preserves answers and creates each artifact once.
+    pub(super) fn start_attention_submission_monitor(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        boss_task_scope::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            loop {
+                interval.tick().await;
+                let Some(state) = weak.upgrade() else { return };
+                let db = state.work_db.clone();
+                let checker = state.pr_state_checker.clone();
+                let results =
+                    tokio::task::spawn_blocking(move || db.submit_resolved_question_groups(checker.as_ref())).await;
+                match results {
+                    Ok(Ok(groups)) => {
+                        for result in groups {
+                            match result {
+                                Ok(actioned) => {
+                                    let members = state
+                                        .work_db
+                                        .list_attentions_for_group(&actioned.group.id)
+                                        .unwrap_or_default();
+                                    state
+                                        .publisher
+                                        .publish_frontend_event_on_product(
+                                            &actioned.group.product_id,
+                                            FrontendEvent::AttentionGroupActioned {
+                                                group: actioned.group.clone(),
+                                                members,
+                                            },
+                                        )
+                                        .await;
+                                    if !actioned.produced_work_item_ids.is_empty() {
+                                        publish_work_invalidation(
+                                            &state,
+                                            "attention_submission",
+                                            "attention_submission",
+                                            vec![work_product_topic(&actioned.group.product_id)],
+                                            "attention_group_actioned",
+                                            Some(actioned.group.product_id.clone()),
+                                            actioned.produced_work_item_ids,
+                                        )
+                                        .await;
+                                    }
+                                }
+                                Err(error) => tracing::warn!(%error, "resolved question submission will retry"),
+                            }
+                        }
+                    }
+                    other => tracing::warn!(?other, "could not recover resolved question submissions"),
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod submission_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pending_question_answers_close_without_another_request() {
+        let (state, _dir) = crate::app::tests::test_server_state();
+        let product = state
+            .work_db
+            .create_product(boss_protocol::CreateProductInput::builder().name("Questions").build())
+            .unwrap();
+        let project = state
+            .work_db
+            .create_project(
+                boss_protocol::CreateProjectInput::builder()
+                    .product_id(&product.id)
+                    .name("Design")
+                    .no_design_task(true)
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        let (member, group) = state
+            .work_db
+            .create_attention(
+                boss_protocol::CreateAttentionInput::builder()
+                    .kind("question")
+                    .group_key("automatic-submission-test")
+                    .association_project_id(&project.id)
+                    .source_kind("manual")
+                    .question_type("prompt")
+                    .prompt_text("Which layout?")
+                    .build(),
+            )
+            .unwrap();
+        state
+            .work_db
+            .answer_attention(&member.id, Some("Two columns".into()), false, false)
+            .unwrap();
+        state.start_attention_submission_monitor();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if state.work_db.get_attention_group(&group.id).unwrap().state == "actioned" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("automatic submission must consume pending answers");
+        let closed = state.work_db.get_attention_group(&group.id).unwrap();
+        assert!(closed.produced_artifact_ref.is_some());
+        let members = state.work_db.list_attentions_for_group(&group.id).unwrap();
+        assert_eq!(members[0].answer.as_deref(), Some("Two columns"));
     }
 }

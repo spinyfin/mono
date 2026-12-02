@@ -53,7 +53,9 @@ impl ServerState {
         }
         drop(tracker);
         if installed_ok {
-            crate::app::server::startup_attentions::clear_tmux_preflight_health_notices(self).await;
+            let preflight =
+                boss_engine_runtime::tmux_preflight::TmuxPreflight::probe_with_socket(&self.tmux_socket_path).await;
+            self.apply_tmux_preflight_recovery(preflight).await;
         }
         let issues = merge_warnings(issues);
         let changed = {
@@ -68,6 +70,23 @@ impl ServerState {
         if changed {
             self.broadcast_engine_health().await;
         }
+    }
+
+    async fn apply_tmux_preflight_recovery(
+        self: &Arc<Self>,
+        preflight: boss_engine_runtime::tmux_preflight::TmuxPreflight,
+    ) {
+        if preflight.unavailable_reason().is_some() {
+            return;
+        }
+        {
+            let mut previous = self.tmux_preflight.write().expect("tmux preflight lock poisoned");
+            if let Some(reason) = previous.unavailable_reason() {
+                self.execution_coordinator.clear_dispatch_preflight_block_if(reason);
+            }
+            *previous = preflight;
+        }
+        crate::app::server::startup_attentions::clear_tmux_preflight_health_notices(self).await;
     }
 }
 
@@ -101,6 +120,67 @@ fn merge_warnings(issues: Vec<boss_protocol::EngineHealthIssue>) -> Vec<boss_pro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn repaired_preflight_clears_only_its_dispatch_block() {
+        use boss_engine_runtime::tmux_preflight::TmuxPreflight;
+        let (state, _dir) = crate::app::tests::test_server_state();
+        let product = state
+            .work_db
+            .create_product(
+                boss_protocol::CreateProductInput::builder()
+                    .name("Tmux recovery")
+                    .build(),
+            )
+            .unwrap();
+        state
+            .work_db
+            .create_project(
+                boss_protocol::CreateProjectInput::builder()
+                    .product_id(&product.id)
+                    .name("Active work")
+                    .no_design_task(true)
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        for replaced in [false, true] {
+            *state.tmux_preflight.write().unwrap() = TmuxPreflight::Unavailable {
+                reason: "tmux missing".to_owned(),
+            };
+            state.execution_coordinator.set_dispatch_preflight_block(Some(
+                if replaced { "another capability" } else { "tmux missing" }.to_owned(),
+            ));
+            crate::app::server::startup_attentions::raise_tmux_preflight_attention(&state, "tmux missing").await;
+            assert!(
+                state
+                    .work_db
+                    .list_attention_items_for_work_item(&product.id)
+                    .unwrap()
+                    .iter()
+                    .any(|item| item.status == "open")
+            );
+            state
+                .apply_tmux_preflight_recovery(TmuxPreflight::Ready {
+                    program: "/supported/tmux".into(),
+                    version: boss_tmux::TmuxVersion { major: 3, minor: 8 },
+                })
+                .await;
+            assert!(state.tmux_preflight.read().unwrap().unavailable_reason().is_none());
+            assert_eq!(
+                state.execution_coordinator.runtime_dispatch_preflight_block_reason(),
+                replaced.then(|| "another capability".to_owned())
+            );
+            assert!(
+                state
+                    .work_db
+                    .list_attention_items_for_work_item(&product.id)
+                    .unwrap()
+                    .iter()
+                    .all(|item| item.status == "resolved")
+            );
+        }
+    }
 
     #[test]
     fn installed_and_running_versions_merge_into_one_issue() {

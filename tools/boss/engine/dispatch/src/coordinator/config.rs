@@ -1097,6 +1097,14 @@ impl ExecutionCoordinator {
         *self.dispatch_preflight_block_reason.lock().unwrap() = reason;
     }
 
+    /// Recovery may clear only the capability failure it observed.
+    pub fn clear_dispatch_preflight_block_if(&self, expected: &str) {
+        let mut reason = self.dispatch_preflight_block_reason.lock().unwrap();
+        if reason.as_deref() == Some(expected) {
+            *reason = None;
+        }
+    }
+
     /// Persistent runtime preflight failure (such as unavailable tmux) that
     /// blocks local dispatch for the engine's lifetime until explicitly cleared.
     pub fn runtime_dispatch_preflight_block_reason(&self) -> Option<String> {

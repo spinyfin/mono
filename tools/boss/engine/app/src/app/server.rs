@@ -745,6 +745,7 @@ async fn serve_scoped(
         .write()
         .expect("tmux preflight lock poisoned") = tmux_preflight;
     server_state.start_tmux_health_monitor().await;
+    server_state.start_attention_submission_monitor();
 
     // A coordinator has no worker run to pull it through the ordinary tmux
     // adoption pass. Watch its singleton independently so an exited Claude

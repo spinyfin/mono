@@ -1,11 +1,10 @@
 //! Lifecycle closure rules and one-time cleanup migration for `attention_groups`.
 //!
 //! Keeps open attention groups in sync with their members and sources:
-//! - Rule 1: when every member is resolved and no answer remains to consume
-//!   (`open` and `answered` counts are both zero, and the group is not
-//!   purely skipped or empty), the group auto-dismisses. Fully answered
-//!   groups stay live until [`super::WorkDb::action_attention_group`]
-//!   submits those answers and terminals the group as `actioned`.
+//! - Rule 1: resolved groups without answers auto-dismiss. Resolved question
+//!   groups with answers are automatically submitted through the normal
+//!   action transaction, which preserves answers and records produced work.
+//!   Restart recovery retries any submissions that have not yet committed.
 //! - Rule 2: when a design PR merges, its open design-doc question groups
 //!   resolve (`dismissed_reason = "design_pr_merged"`).
 //! - Rule 3: archiving a project or finishing/archiving the source task
@@ -25,9 +24,7 @@ pub const REASON_SOURCE_TASK_DELETED: &str = "source_task_deleted";
 pub const REASON_ALL_MEMBERS_DISMISSED: &str = "all_members_dismissed";
 pub const REASON_ALL_MEMBERS_WITHDRAWN: &str = "all_members_withdrawn";
 pub const REASON_ALL_MEMBERS_MERGED: &str = "all_members_merged";
-pub const REASON_ALL_MEMBERS_ANSWERED: &str = "all_members_answered";
 pub const REASON_ALL_MEMBERS_RESOLVED: &str = "all_members_resolved";
-pub const REASON_EMPTY_GROUP: &str = "empty_group";
 pub const REASON_ENGINE_HEALTH_LEGACY_FANOUT: &str = "engine_health_legacy_fanout";
 
 /// Counts recorded by [`migrate_attention_group_lifecycle`].
@@ -53,16 +50,35 @@ impl AttentionLifecycleMigrationReport {
 /// Dismiss a single non-terminal group inside an open transaction, rejecting
 /// any staged followup proposals so they never sit `proposed` after the group
 /// closes. Lifecycle callers stamp proposals as `policy` with
-/// `auto-closed: <reason>`; the operator dismiss path uses
+/// `auto-closed: <reason>`; the explicit group-dismiss path uses
 /// [`mark_followup_group_proposals_rejected_in_tx`] directly with `human`.
 pub(super) fn dismiss_group_in_tx(conn: &Connection, group_id: &str, reason: &str, now: &str) -> Result<bool> {
+    dismiss_group_as_actor_in_tx(conn, group_id, reason, now, boss_protocol::LAST_STATUS_ACTOR_ENGINE)
+}
+
+pub(super) fn dismiss_group_as_actor_in_tx(
+    conn: &Connection,
+    group_id: &str,
+    reason: &str,
+    now: &str,
+    actor: &str,
+) -> Result<bool> {
     let members = members_in_tx(conn, group_id)?;
+    let human = actor == LAST_STATUS_ACTOR_HUMAN;
+    let decision_reason = if human {
+        format!("human dismissed attention group {group_id} without actioning")
+    } else {
+        format!("auto-closed: {reason}")
+    };
     mark_followup_group_proposals_rejected_in_tx(
         conn,
-        group_id,
         &members,
-        boss_protocol::ProposalDecider::Policy,
-        &format!("auto-closed: {reason}"),
+        if human {
+            boss_protocol::ProposalDecider::Human
+        } else {
+            boss_protocol::ProposalDecider::Policy
+        },
+        &decision_reason,
     )?;
     let changed = conn.execute(
         "UPDATE attention_groups
@@ -235,7 +251,7 @@ pub(crate) fn withdraw_open_worker_question_groups_for_task_in_tx(
               WHERE group_id = ?1 AND answer_state = 'open'",
             params![group_id],
         )?;
-        recompute_group_state(conn, &group_id, Some(reason))?;
+        recompute_group_state(conn, &group_id, Some(reason), boss_protocol::LAST_STATUS_ACTOR_ENGINE)?;
         let state: String = conn.query_row("SELECT state FROM attention_groups WHERE id = ?1", [&group_id], |r| {
             r.get(0)
         })?;
@@ -249,10 +265,10 @@ pub(crate) fn withdraw_open_worker_question_groups_for_task_in_tx(
 /// Rule 1 auto-dismiss predicate, shared by group-state recomputation and the
 /// one-time migration sweep.
 ///
-/// A group auto-dismisses when no member still needs operator action: zero
+/// A group auto-dismisses when no member still needs an answer or submission: zero
 /// `open` members, zero `answered` members waiting to be consumed by
 /// `WorkDb::action_attention_group`, and not a purely-skipped or empty group
-/// (those stay live so the operator can still submit or edit). Followup
+/// (those stay live so answers can still be submitted or edited). Followup
 /// members whose proposals were accepted (`answer_state = answered`) keep
 /// the group actionable until it is actioned.
 pub(super) fn members_auto_dismiss_group(members: &[Attention]) -> bool {
@@ -265,20 +281,22 @@ pub(super) fn members_auto_dismiss_group(members: &[Attention]) -> bool {
     !open && !answered && !all_skipped
 }
 
+/// Answers ready for submission, including a mixture of answered, withdrawn,
+/// dismissed and skipped members. Both migration recovery and live submission
+/// use this predicate; unanswered and empty groups cannot produce work.
+pub(super) fn members_ready_for_submission(members: &[Attention]) -> bool {
+    members.iter().any(|m| m.answer_state == "answered") && members.iter().all(|m| m.answer_state != "open")
+}
+
 /// Choose the most specific dismissal reason from a resolved group's member
 /// states (used when zero `open` members remain).
 pub(super) fn resolved_members_reason(members: &[Attention]) -> &'static str {
-    if members.is_empty() {
-        return REASON_EMPTY_GROUP;
-    }
     if members.iter().all(|m| m.answer_state == "withdrawn") {
         REASON_ALL_MEMBERS_WITHDRAWN
     } else if members.iter().all(|m| m.answer_state == "dismissed") {
         REASON_ALL_MEMBERS_DISMISSED
     } else if members.iter().all(|m| m.answer_state == "merged") {
         REASON_ALL_MEMBERS_MERGED
-    } else if members.iter().all(|m| m.answer_state == "answered") {
-        REASON_ALL_MEMBERS_ANSWERED
     } else {
         REASON_ALL_MEMBERS_RESOLVED
     }
@@ -346,19 +364,15 @@ pub fn migrate_with_report(conn: &Connection) -> Result<AttentionLifecycleMigrat
                 )
                 OR (
                     g.source_task_id IS NULL
-                    AND g.association_project_id IS NOT NULL
+                    AND g.source_doc_path IS NOT NULL
                     AND EXISTS (
-                        SELECT 1 FROM tasks t
-                         WHERE t.project_id = g.association_project_id
-                           AND t.kind = 'design'
+                        SELECT 1 FROM attention_groups linked
+                        JOIN tasks t ON t.id = COALESCE(linked.source_task_id, linked.association_task_id)
+                         WHERE linked.source_kind = 'design_doc'
+                           AND linked.source_doc_path = g.source_doc_path
+                           AND linked.association_project_id = g.association_project_id
+                           AND t.kind IN ('design', 'design_postmortem')
                            AND t.status = 'done'
-                    )
-                    AND NOT EXISTS (
-                        SELECT 1 FROM tasks t
-                         WHERE t.project_id = g.association_project_id
-                           AND t.kind = 'design'
-                           AND t.status NOT IN ('done', 'archived')
-                           AND t.deleted_at IS NULL
                     )
                 )
             )",
@@ -431,8 +445,8 @@ pub fn migrate_with_report(conn: &Connection) -> Result<AttentionLifecycleMigrat
 
     // 5. Rule 1: remaining open / partially_answered groups whose members
     //    match the runtime auto-dismiss predicate (no open answers left to
-    //    consume). Fully answered question groups and accepted followup
-    //    groups stay live until they are actioned.
+    //    consume). Answered question groups are picked up by the automatic
+    //    submission recovery pass; never dismiss their unconsumed answers.
     let resolved_member_ids = collect_ids(
         conn,
         "SELECT g.id
@@ -447,6 +461,9 @@ pub fn migrate_with_report(conn: &Connection) -> Result<AttentionLifecycleMigrat
     )?;
     for id in resolved_member_ids {
         let members = members_in_tx(conn, &id)?;
+        if members_ready_for_submission(&members) {
+            continue;
+        }
         if !members_auto_dismiss_group(&members) {
             continue;
         }
