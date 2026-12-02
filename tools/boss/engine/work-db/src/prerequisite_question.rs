@@ -31,7 +31,7 @@ use chrono::{DateTime, Utc};
 /// Why the engine is creating this prerequisite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SplitOrigin {
-    /// The owner answered Yes (or Split on a question stored before auto-apply).
+    /// The owner approved the prerequisite through Yes or the Split option.
     OwnerApproved,
     /// An over-limit change named a first PR; the engine split it without asking.
     OverLimitAuto,

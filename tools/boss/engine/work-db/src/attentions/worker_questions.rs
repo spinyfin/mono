@@ -41,11 +41,13 @@ pub fn create_in_tx(
                 .answer_type
                 .option_labels()
                 .map_or(("Yes", "No"), |labels| (labels.yes.as_str(), labels.no.as_str()));
-            prompt.push_str(&format!("\n\nPrerequisite: {name}\n\n{brief}\n\n{yes} creates or links this prerequisite for the work that handles this answer."));
+            if question.answer_type.no_coherent_split().is_none() {
+                prompt.push_str(&format!("\n\nPrerequisite: {name}\n\n{brief}\n\n{yes} creates or links this prerequisite for the work that handles this answer."));
+            }
             if let Some(spec) = question.answer_type.file_count_bypass() {
                 if question.answer_type.no_coherent_split().is_some() {
                     prompt.push_str(&format!(
-                        " Yes authorizes a change/file-count exception for this PR only, up to {} files (limit {}), and the work continues in one PR.",
+                        " Yes authorizes a change/file-count exception for this PR only, up to {} files (limit {}), and the work continues in one PR. No continues the work to find a split without authorizing an exception.",
                         spec.files, spec.limit
                     ));
                 } else if spec.asks_bypass() {
@@ -280,12 +282,15 @@ pub(super) fn file_count_bypass_no_spec(
     let Some(record) = stored_question(conn, group)? else {
         return Ok(None);
     };
+    if record.question.answer_type.no_coherent_split().is_some() {
+        return Ok(None);
+    }
     let spec = record.question.answer_type.file_count_bypass().cloned();
     Ok(spec.map(|spec| (record.question, spec)))
 }
 
 /// Apply a typed answer to the successor: Yes creates or links a prerequisite;
-/// file-count No records authorization only for a revision of the asking PR.
+/// file-count answers record authorization only for a revision of the asking PR.
 /// Fresh work retains the answer as history and requires fresh approval.
 /// Preserve the source parent's merge/block/terminal lifecycle.
 pub(super) fn apply_typed_answer_in_tx(
@@ -310,6 +315,18 @@ pub(super) fn apply_typed_answer_in_tx(
         for id in produced_ids {
             let task = query_task(conn, id).require("task", id)?;
             match &record.question.answer_type {
+                OperatorAnswerType::CreatePrerequisiteTask { .. }
+                    if record.question.answer_type.no_coherent_split().is_some() =>
+                {
+                    record_file_count_answer(
+                        conn,
+                        &record.question,
+                        record.question.answer_type.no_coherent_split().expect("guarded"),
+                        std::slice::from_ref(id),
+                        &successor,
+                        &now,
+                    )?;
+                }
                 OperatorAnswerType::CreatePrerequisiteTask { name, brief, .. } => {
                     super::super::prerequisite_question::approve_in_tx(
                         pending,
@@ -350,20 +367,34 @@ pub(super) fn apply_typed_answer_in_tx(
     let Some((question, spec)) = file_count_bypass_no_spec(conn, group, members)? else {
         return Ok(());
     };
-    let now = now_string();
+    record_file_count_answer(conn, &question, &spec, produced_ids, &successor, &now_string())
+}
+
+fn record_file_count_answer(
+    conn: &Connection,
+    question: &OperatorQuestionView,
+    spec: &FileCountBypassSpec,
+    produced_ids: &[String],
+    successor: &QuestionSuccessor,
+    now: &str,
+) -> Result<()> {
     let answered_at = chrono::DateTime::from_timestamp(now.parse::<i64>()?, 0)
         .context("answer timestamp is outside the supported range")?;
     let timestamp = answered_at.format("%Y-%m-%d %H:%M UTC").to_string();
     let block = match successor {
         QuestionSuccessor::Revision => {
-            super::super::pr_flow::file_count_bypass_authorization_block(&question, &spec, &timestamp)
+            super::super::pr_flow::file_count_bypass_authorization_block(question, spec, &timestamp)
         }
         QuestionSuccessor::FinishedPr | QuestionSuccessor::NoPr => format!(
             "\n\n## Recorded answer ({timestamp})\n\nThe operator answered {} to: {}\n\nThis successor does not continue an open PR from the original work. This answer is context only and grants no authorization for a new PR; exceeding the file-count limit requires fresh approval.\n",
-            question
-                .answer_type
-                .option_labels()
-                .map_or("No", |labels| labels.no.as_str()),
+            question.answer_type.option_labels().map_or(
+                if question.answer_type.no_coherent_split().is_some() {
+                    "Yes"
+                } else {
+                    "No"
+                },
+                |labels| labels.no.as_str()
+            ),
             question.text
         ),
     };

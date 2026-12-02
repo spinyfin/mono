@@ -166,16 +166,16 @@ fn auto_apply_declared_over_limit_split(
     execution: &WorkExecution,
     execution_id: &str,
 ) -> Result<bool> {
-    let payload_json: Option<String> = tx
+    let declaration: Option<(String, String)> = tx
         .query_row(
-            "SELECT payload_json FROM worker_proposals
+            "SELECT id, payload_json FROM worker_proposals
              WHERE execution_id = ?1 AND kind = 'run_done' AND state = 'applied'
              ORDER BY created_at DESC, id DESC LIMIT 1",
             [execution_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some(payload_json) = payload_json else {
+    let Some((proposal_id, payload_json)) = declaration else {
         return Ok(false);
     };
     let payload: RunDoneProposalPayload = match serde_json::from_str(&payload_json) {
@@ -188,21 +188,22 @@ fn auto_apply_declared_over_limit_split(
     if question.answer_type.over_limit_split().is_none() {
         return Ok(false);
     }
-    let Some(task) = query_task(tx, &execution.work_item_id)?.filter(|task| task.deleted_at.is_none()) else {
+    let Some(task) = query_task(tx, &execution.work_item_id)? else {
         return Ok(false);
     };
     let now = now_string();
-    Ok(
-        crate::prerequisite_question::try_auto_apply_over_limit_split(
-            pending,
-            tx,
-            &task,
-            execution_id,
-            question,
-            &now,
-        )?
-        .is_some(),
-    )
+    if crate::prerequisite_question::try_auto_apply_over_limit_split(pending, tx, &task, execution_id, question, &now)?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    // Retain a failed split as an answerable question instead of treating the
+    // missing question row as a withdrawn declaration.
+    if crate::pr_flow::insert_question_with_liveness(tx, execution_id, &proposal_id, question, None)?.is_some() {
+        return Ok(false);
+    }
+    crate::attentions::worker_questions::create_in_tx(tx, &task, execution_id, question)?;
+    Ok(true)
 }
 
 /// Move `item_id` to `blocked: awaiting_operator_answer` with `question` as its

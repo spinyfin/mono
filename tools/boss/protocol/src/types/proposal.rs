@@ -1172,9 +1172,8 @@ impl FileCountBypassSpec {
     /// A change is near the limit when `files <= ceil(limit * 1.2)`.
     /// 20% over is still close enough that keeping one PR is a real
     /// alternative to a split; past that, the engine always splits and never
-    /// offers a bypass. The band is the 2026-12-01 owner revision of the
-    /// file-count protocol: ask about a bypass only when the change is close
-    /// to the limit *and* the split would be clunky.
+    /// offers a bypass for a proposed split. A bypass is a close call only
+    /// when the change is near the limit *and* the split would be clunky.
     pub const NEAR_LIMIT_NUMERATOR: u32 = 6;
     /// Denominator pairing [`Self::NEAR_LIMIT_NUMERATOR`] (`6/5` = 1.2).
     pub const NEAR_LIMIT_DENOMINATOR: u32 = 5;
@@ -1280,8 +1279,8 @@ pub enum OperatorAnswerType {
     /// still near the limit *and* `split_clunky_reason` is set, in which case
     /// the stored question is Split / Bypass limit. When `file_count_bypass` is
     /// set with empty `name` / `brief`, this is the no-coherent-split channel:
-    /// Yes keeps one PR, No redispatches to find a split. Questions stored
-    /// before auto-apply still treat No as a scoped file-count exception.
+    /// Yes keeps one PR, No redispatches to find a split. Stored questions
+    /// with Split / Bypass limit labels treat No as a scoped file-count exception.
     ///
     /// `existing_id` / `existing_pr` are optional explicit references. When the engine
     /// resolves either to an open task that already owns the work, it
