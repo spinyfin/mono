@@ -680,6 +680,14 @@ pub trait BranchVerifier: Send + Sync {
     /// moved" from a resolution that introduced real content.
     async fn fetch_diff_signature(&self, repo_slug: &str, base: &str, head: &str) -> Result<String>;
 
+    /// GitHub compare `.files[]` JSON for `base...head`, using the same jq
+    /// projection as [`fetch_diff_signature`]. Used to classify a CI-fix
+    /// push as a suppression-only change. Unsupported by default so test
+    /// verifiers leave the stored classification `unavailable`.
+    async fn fetch_compare_files_json(&self, _repo_slug: &str, _base: &str, _head: &str) -> Result<String> {
+        Err(anyhow!("compare files lookup unsupported by this verifier"))
+    }
+
     /// Returns `(title, body)` of PR `pr_number` in `repo_slug` in a single
     /// `gh pr view` call. The body is used by the metadata-only CI-fix
     /// finalize gate (issue #1252) to detect an operator-visible
@@ -787,6 +795,10 @@ impl BranchVerifier for CommandBranchVerifier {
         fetch_diff_signature_cmd(repo_slug, base, head).await
     }
 
+    async fn fetch_compare_files_json(&self, repo_slug: &str, base: &str, head: &str) -> Result<String> {
+        fetch_compare_files_json_cmd(repo_slug, base, head).await
+    }
+
     async fn fetch_pr_title_and_body(&self, repo_slug: &str, pr_number: u64) -> Result<(String, String)> {
         fetch_pr_title_and_body_cmd(repo_slug, pr_number).await
     }
@@ -865,12 +877,17 @@ struct DiffSignatureFile {
 /// Used by the pure-rebase skip gate: identical signatures at two different
 /// `head` values (same `base`) mean the content introduced is identical,
 /// i.e. nothing changed but the base.
-async fn fetch_diff_signature_cmd(repo_slug: &str, base: &str, head: &str) -> Result<String> {
+async fn fetch_compare_files_json_cmd(repo_slug: &str, base: &str, head: &str) -> Result<String> {
     let trimmed = gh_scope(
         callers::COMPLETION,
         gh_compare_jq(repo_slug, base, head, "[.files[] | {filename, status, patch}]"),
     )
     .await?;
+    Ok(trimmed)
+}
+
+async fn fetch_diff_signature_cmd(repo_slug: &str, base: &str, head: &str) -> Result<String> {
+    let trimmed = fetch_compare_files_json_cmd(repo_slug, base, head).await?;
     let endpoint = format!("repos/{repo_slug}/compare/{base}...{head}");
     let mut files: Vec<DiffSignatureFile> = serde_json::from_str(&trimmed)
         .with_context(|| format!("unexpected output from `gh api {endpoint}`: {trimmed:?}"))?;

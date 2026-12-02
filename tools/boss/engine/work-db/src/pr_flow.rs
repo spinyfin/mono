@@ -432,6 +432,8 @@ impl WorkDb {
             Self::insert_review_verdict_in_tx(&tx, execution_id, &work_item_id, verdict)?;
         }
 
+        ci_repair_outcomes::maybe_record_push_from_completion(&tx, &execution, &task, pr_head_after)?;
+
         let updated_execution = query_execution(&tx, execution_id).require("execution", execution_id)?;
         let updated_task = query_task(&tx, &work_item_id).require("task", &work_item_id)?;
         stage_execution_terminal(&mut pending, &tx, execution_id, &work_item_id)?;
@@ -1946,6 +1948,7 @@ impl WorkDb {
                 input.ci_required_state,
             )?;
             family_outcomes::observe_ci(&tx, work_item_id, input.pr_head_sha, input.ci_required_state)?;
+            ci_repair_outcomes::observe_ci(&tx, work_item_id, input.pr_head_sha, input.ci_required_state)?;
         }
         let prior_ci_state = before.as_ref().and_then(|row| row.ci_required_state.clone());
         let prior_mergeable = before.as_ref().and_then(|row| row.pr_mergeable_state.as_deref());

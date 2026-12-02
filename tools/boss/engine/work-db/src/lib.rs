@@ -894,6 +894,10 @@ mod cached_task_runtimes;
 mod chain_helpers;
 mod ci_failure_identity;
 mod ci_merge_rebase;
+mod ci_repair_outcomes;
+pub use ci_repair_outcomes::{
+    CiRepairBandaid, CiRepairCiResult, CiRepairExclusion, CiRepairOutcome, CiRepairOutcomeTotals, CiRepairPush,
+};
 mod comment_thread_entries;
 mod comments;
 mod conflict_deferral;

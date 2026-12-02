@@ -236,6 +236,53 @@ impl ReviewBatchEnqueuer for GhReviewBatchEnqueuer {
 }
 
 impl WorkerCompletionHandler {
+    /// Classify the original-head → repair-head compare for a CI-fix push.
+    /// Fail-open: a missing outcome, missing SHA, or compare error leaves
+    /// the stored band-aid as `unavailable`.
+    async fn fill_ci_repair_bandaid(&self, execution: &crate::work::WorkExecution) {
+        let Ok(Some(outcome)) = self.work_db.ci_repair_outcome_for_execution(&execution.id) else {
+            return;
+        };
+        let Some(repair_head) = outcome.repair_head.as_deref().filter(|head| !head.is_empty()) else {
+            return;
+        };
+        if outcome.original_head.is_empty() {
+            return;
+        }
+        let Ok(repo_slug) = parse_repo_slug(&execution.repo_remote_url) else {
+            return;
+        };
+        let json = match self
+            .branch_verifier
+            .fetch_compare_files_json(&repo_slug, &outcome.original_head, repair_head)
+            .await
+        {
+            Ok(json) => json,
+            Err(err) => {
+                tracing::info!(
+                    execution_id = %execution.id,
+                    attempt_id = %outcome.attempt_id,
+                    ?err,
+                    "ci repair outcome: compare for band-aid classification unavailable",
+                );
+                return;
+            }
+        };
+        let bandaid = match boss_ci_log_reader::bandaid::classify_bandaid_from_compare_files_json(&json) {
+            boss_ci_log_reader::bandaid::BandaidDetection::Detected => crate::work::CiRepairBandaid::Detected,
+            boss_ci_log_reader::bandaid::BandaidDetection::NotDetected => crate::work::CiRepairBandaid::NotDetected,
+            boss_ci_log_reader::bandaid::BandaidDetection::Unavailable => crate::work::CiRepairBandaid::Unavailable,
+        };
+        if let Err(err) = self.work_db.set_ci_repair_bandaid(&outcome.attempt_id, bandaid) {
+            tracing::warn!(
+                execution_id = %execution.id,
+                attempt_id = %outcome.attempt_id,
+                ?err,
+                "ci repair outcome: failed to store band-aid classification",
+            );
+        }
+    }
+
     /// Stop hook path, `"pr_recheck"` for the merge-poller's
     /// fallback sweep — so operators can see which path closed a
     /// given chore.
@@ -919,6 +966,7 @@ impl WorkerCompletionHandler {
             elapsed_ms = record_started.elapsed().as_millis(),
             "pr completion: execution terminalized; teardown in flight",
         );
+        self.fill_ci_repair_bandaid(&completion.execution).await;
         // The batch was admitted before the completion write, so it can have
         // reached its decision in between, while the run was still live and
         // its decision could not find the revision. Settling after the write

@@ -31,6 +31,7 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use tokio::process::Command;
 
+pub mod bandaid;
 pub mod transient;
 
 pub use boss_github::CiProvider;

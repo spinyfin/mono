@@ -2212,6 +2212,7 @@ impl WorkDb {
             Some(attempt_id),
             &now,
         )?;
+        ci_repair_outcomes::mark_exclusion_in_tx(&tx, attempt_id, CiRepairExclusion::Retrigger, &updated)?;
         tx.commit()?;
         Ok(Some(updated))
     }
@@ -2315,6 +2316,9 @@ impl WorkDb {
             )?;
         }
         let updated = query_ci_remediation(&tx, attempt_id)?;
+        if let Some(ref row) = updated {
+            ci_repair_outcomes::mark_exclusion_in_tx(&tx, attempt_id, CiRepairExclusion::Rebase, row)?;
+        }
         tx.commit()?;
         Ok(updated)
     }

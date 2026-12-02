@@ -65,6 +65,9 @@
   pass does and does not lose, the `merge_detection_stalled` health issue,
   and the per-phase timing to read when a pass is slow):
   [`tools/boss/docs/merge-poller-detection-pass.md`](merge-poller-detection-pass.md)
+- CI repair outcomes (durable next-CI, band-aid, and elapsed measurements
+  for a CI-fix push, independent of `ci_remediations.status`):
+  [`tools/boss/docs/ci-repair-outcomes.md`](ci-repair-outcomes.md)
 - Answer latency (the per-hop log lines from clicking an answer on a
   question card to the card clearing, in the app and the engine, and which
   reads an answer does and does not wait for):
