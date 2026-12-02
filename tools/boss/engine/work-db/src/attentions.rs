@@ -52,7 +52,6 @@ fn group_is_terminal(state: &str) -> bool {
 /// these, and keeps unrelated failures (storage, member not found) as the
 /// raw message. Rewording a `bail!` below must keep the matching substring.
 const TERMINAL_GROUP_REFUSAL_MARKER: &str = "(terminal)";
-const ACTIONED_GROUP_IS_TERMINAL: &str = "an actioned group is terminal";
 const DISMISSED_GROUP_CANNOT_BE_ACTIONED: &str = "a dismissed group cannot be actioned";
 
 /// Stable content key used by [`WorkDb::reconcile_attentions`] for
@@ -448,6 +447,26 @@ pub(crate) fn create_attention_in_tx(
     Ok((attention, group))
 }
 
+pub(super) const ANSWER_ACTOR_MIGRATION_ID: &str = "20261202_1300_attention_answer_actor";
+
+pub(super) fn migrate_answer_actor(conn: &Connection) -> Result<()> {
+    if !crate::schema_init::table_has_column(conn, "attentions", "answer_actor")? {
+        conn.execute_batch("ALTER TABLE attentions ADD COLUMN answer_actor TEXT NOT NULL DEFAULT 'human'")?;
+    }
+    Ok(())
+}
+
+struct SubmissionPrSnapshot(Option<(String, std::result::Result<crate::PrOpenState, String>)>);
+
+impl PrStateChecker for SubmissionPrSnapshot {
+    fn check(&self, url: &str) -> Result<crate::PrOpenState> {
+        match &self.0 {
+            Some((observed_url, result)) if observed_url == url => result.clone().map_err(anyhow::Error::msg),
+            _ => bail!("question source PR changed before submission; retry"),
+        }
+    }
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Submit durable question answers left by a restart or a transient failure.
@@ -457,26 +476,50 @@ impl WorkDb {
         &self,
         checker: &dyn PrStateChecker,
     ) -> Result<Vec<Result<ActionedAttentionGroup>>> {
-        let ids = {
-            let conn = self.connect()?;
-            let mut stmt = conn.prepare(
-                "SELECT g.id FROM attention_groups g
-                 WHERE g.kind = 'question' AND g.state IN ('open', 'partially_answered')
-                 AND EXISTS (SELECT 1 FROM attentions a WHERE a.group_id = g.id AND a.answer_state = 'answered')
-                 AND NOT EXISTS (SELECT 1 FROM attentions a WHERE a.group_id = g.id AND a.answer_state = 'open')",
-            )?;
-            collect_rows(stmt.query_map([], |row| row.get::<_, String>(0))?)?
-        };
-        Ok(ids
+        Ok(self
+            .resolved_question_group_ids()?
             .into_iter()
             .map(|id| {
-                let members = self.list_attentions_for_group(&id)?;
-                if !lifecycle::members_ready_for_submission(&members) {
-                    bail!("question group {id} changed before submission");
-                }
-                self.action_attention_group(&id, false, &Default::default(), checker)
+                let actor = self.attention_submission_actor(&id)?;
+                self.action_attention_group_as_actor_with_provenance(
+                    &id,
+                    false,
+                    &Default::default(),
+                    checker,
+                    &actor,
+                    Some("recovery:attention_answers"),
+                )
             })
             .collect())
+    }
+
+    /// Read candidates without acquiring a database write lock.
+    pub fn resolved_question_group_ids(&self) -> Result<Vec<String>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT g.id FROM attention_groups g
+             WHERE g.kind = 'question' AND g.state IN ('open', 'partially_answered')
+             AND EXISTS (SELECT 1 FROM attentions a WHERE a.group_id = g.id AND a.answer_state = 'answered')
+             AND NOT EXISTS (SELECT 1 FROM attentions a WHERE a.group_id = g.id AND a.answer_state = 'open')",
+        )?;
+        collect_rows(stmt.query_map([], |row| row.get(0))?)
+    }
+
+    /// Recovery may exercise owner authority only when every answer came from the owner.
+    pub fn attention_submission_actor(&self, id: &str) -> Result<String> {
+        let conn = self.connect()?;
+        let non_owner: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM attentions WHERE group_id = ?1
+             AND answer_state = 'answered' AND answer_actor != 'human')",
+            [id],
+            |row| row.get(0),
+        )?;
+        Ok(if non_owner {
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE
+        } else {
+            LAST_STATUS_ACTOR_HUMAN
+        }
+        .into())
     }
 
     /// Create a new attention member, reconciling (or creating) its owning
@@ -629,6 +672,18 @@ impl WorkDb {
         skip: bool,
         dismiss: bool,
     ) -> Result<AttentionGroup> {
+        self.answer_attention_as_actor(id, answer, skip, dismiss, LAST_STATUS_ACTOR_HUMAN)
+    }
+
+    /// Persist the caller's authority with the answer for restart recovery.
+    pub fn answer_attention_as_actor(
+        &self,
+        id: &str,
+        answer: Option<String>,
+        skip: bool,
+        dismiss: bool,
+        actor: &str,
+    ) -> Result<AttentionGroup> {
         let new_state = if dismiss {
             "dismissed"
         } else if skip {
@@ -642,7 +697,7 @@ impl WorkDb {
         } else {
             None
         };
-        self.set_member_answer_state(id, new_state, answer, LAST_STATUS_ACTOR_HUMAN, None)
+        self.set_member_answer_state(id, new_state, answer, actor, None)
     }
 
     /// Mark one attention member (`atn_…`) as `withdrawn` and recompute its
@@ -789,9 +844,9 @@ impl WorkDb {
         let now = answered_at.clone().unwrap_or_else(now_string);
         tx.execute(
             "UPDATE attentions
-                SET answer_state = ?2, answer = ?3, answered_at = ?4
+                SET answer_state = ?2, answer = ?3, answered_at = ?4, answer_actor = ?5
               WHERE id = ?1",
-            params![member_id, new_state, answer, answered_at],
+            params![member_id, new_state, answer, answered_at, actor],
         )?;
         let after = query_attention(&tx, member_id)
             .require("attention", member_id)
@@ -1524,16 +1579,47 @@ impl WorkDb {
         actor: &str,
         provenance: Option<&str>,
     ) -> Result<ActionedAttentionGroup> {
+        // Probe outside the write transaction. The transaction still rechecks the
+        // group and chain; a changed PR URL requires a fresh submission.
+        let question_submission;
+        let probe_url = {
+            let conn = self.connect()?;
+            let group = resolve_group(&conn, id).require("attention group", id)?;
+            question_submission = group.kind == "question";
+            if question_submission && !group_is_terminal(&group.state) {
+                group
+                    .source_task_id
+                    .as_deref()
+                    .and_then(|source| crate::chain_helpers::chain_root(&conn, source).ok())
+                    .and_then(|root| query_task(&conn, &root).ok().flatten())
+                    .filter(|task| task.status != TaskStatus::Done)
+                    .and_then(|task| task.pr_url)
+            } else {
+                None
+            }
+        };
+        let snapshot = probe_url.map(|url| {
+            let result = pr_checker.check(&url).map_err(|error| error.to_string());
+            (url, result)
+        });
+        let snapshot_checker = SubmissionPrSnapshot(snapshot);
+        let pr_checker: &dyn PrStateChecker = if question_submission {
+            &snapshot_checker
+        } else {
+            pr_checker
+        };
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let group = resolve_group(&tx, id).require("attention group", id)?;
         match group.state.as_str() {
-            "actioned" => bail!(
-                "attention group {} is already actioned; {}",
-                group.id,
-                ACTIONED_GROUP_IS_TERMINAL
-            ),
+            "actioned" => {
+                tx.commit()?;
+                return Ok(ActionedAttentionGroup {
+                    group,
+                    produced_work_item_ids: vec![],
+                });
+            }
             "dismissed" => bail!(
                 "attention group {} is dismissed; {}",
                 group.id,

@@ -1285,17 +1285,24 @@ fn action_rejects_terminal_group() {
 }
 
 #[test]
-fn actioned_group_cannot_be_actioned_again() {
+fn repeated_action_returns_committed_group_without_a_second_artifact() {
     let (db, _product, project_id, _task) = fixture();
     let (a, _g) = db.create_attention(question(&project_id, "docs/x.md", "Q")).unwrap();
     let g = db.answer_attention(&a.id, Some("x".to_owned()), false, false).unwrap();
     let checker = FakePrStateChecker::always(PrOpenState::Open);
-    db.action_attention_group(&g.id, false, &Default::default(), &checker)
-        .unwrap();
-    let err = db
+    let first = db
         .action_attention_group(&g.id, false, &Default::default(), &checker)
-        .unwrap_err();
-    assert!(err.to_string().contains("already actioned"), "unexpected error: {err}");
+        .unwrap();
+    let count = db.list_tasks(&first.group.product_id, None, None, true).unwrap().len();
+    let second = db
+        .action_attention_group(&g.id, false, &Default::default(), &checker)
+        .unwrap();
+    assert_eq!(first.group.produced_artifact_ref, second.group.produced_artifact_ref);
+    assert!(second.produced_work_item_ids.is_empty());
+    assert_eq!(
+        db.list_tasks(&first.group.product_id, None, None, true).unwrap().len(),
+        count
+    );
 }
 
 // ── Per-member vs group resolution (regression: accepting one closes all) ──
@@ -2842,4 +2849,78 @@ fn worker_pr_completion_dismisses_design_doc_question_groups() {
         closed.dismissed_reason.as_deref(),
         Some(attentions::lifecycle::REASON_DESIGN_PR_MERGED)
     );
+}
+
+#[test]
+fn submission_probe_does_not_hold_the_database_write_lock_and_preserves_failed_answers() {
+    struct Probe<'a>(&'a WorkDb);
+    impl PrStateChecker for Probe<'_> {
+        fn check(&self, _: &str) -> anyhow::Result<PrOpenState> {
+            let conn = self.0.connect()?;
+            conn.busy_timeout(std::time::Duration::ZERO)?;
+            conn.execute_batch("BEGIN IMMEDIATE; COMMIT")?;
+            anyhow::bail!("probe unavailable")
+        }
+    }
+    let (db, _, project, task) = fixture();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = 'https://github.com/example/repo/pull/1', status = 'in_review' WHERE id = ?1",
+            [&task],
+        )
+        .unwrap();
+    let mut input = question(&project, "docs/probe.md", "Which layout?");
+    input.source_task_id = Some(task);
+    let (member, group) = db.create_attention(input).unwrap();
+    db.answer_attention(&member.id, Some("Columns".into()), false, false)
+        .unwrap();
+    let error = db
+        .action_attention_group(&group.id, false, &Default::default(), &Probe(&db))
+        .unwrap_err();
+    assert!(error.to_string().contains("probe unavailable"), "{error:#}");
+    assert_eq!(db.get_attention_group(&group.id).unwrap().state, "partially_answered");
+    assert_eq!(
+        db.list_attentions_for_group(&group.id).unwrap()[0].answer.as_deref(),
+        Some("Columns")
+    );
+}
+
+#[test]
+fn answer_actor_upgrade_preserves_legacy_answers_and_non_owner_authority() {
+    let (_dir, db) = crate::test_support::open_db();
+    let product = create_test_product(&db);
+    let project = db
+        .create_project(
+            CreateProjectInput::builder()
+                .product_id(&product.id)
+                .name("Answers")
+                .no_design_task(true)
+                .build(),
+        )
+        .unwrap()
+        .id;
+    let (member, group) = db
+        .create_attention(question(&project, "docs/actor.md", "Which layout?"))
+        .unwrap();
+    db.answer_attention(&member.id, Some("Columns".into()), false, false)
+        .unwrap();
+    let path = db.path().to_path_buf();
+    db.connect()
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE attentions DROP COLUMN answer_actor;
+         DELETE FROM schema_migrations WHERE id = '20261202_1300_attention_answer_actor';",
+        )
+        .unwrap();
+    drop(db);
+    let db = WorkDb::open(path).unwrap();
+    assert_eq!(db.attention_submission_actor(&group.id).unwrap(), "human");
+    assert_eq!(
+        db.list_attentions_for_group(&group.id).unwrap()[0].answer.as_deref(),
+        Some("Columns")
+    );
+    db.answer_attention_as_actor(&member.id, Some("Rows".into()), false, false, "engine")
+        .unwrap();
+    assert_eq!(db.attention_submission_actor(&group.id).unwrap(), "engine");
 }
