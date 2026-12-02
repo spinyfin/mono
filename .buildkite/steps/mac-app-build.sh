@@ -48,7 +48,7 @@ if ((assemble_app)); then
   bazel_verify_only build //tools/boss/app-macos/... //tools/boss/installer/...
 else
   echo "[mac-app-build] skipping Boss.app assembly (PR / merge-queue build); mono-integrity and release builds assemble it"
-  bazel_verify_only build -- //tools/boss/app-macos/... //tools/boss/installer/... -//tools/boss/app-macos:Boss -//tools/boss/installer:boss_pkg_payload -//tools/boss/installer:boss_pkg_unsigned -//tools/boss/installer:release -//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test
+  bazel_verify_only build -- //tools/boss/app-macos/... //tools/boss/installer/... -//tools/boss/app-macos:Boss -//tools/boss/installer:boss_pkg_payload -//tools/boss/installer:boss_pkg_unsigned -//tools/boss/installer:release -//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test -//tools/boss/installer:sign_boss_app_plan_test
 fi
 # Run every macOS Swift test target, not just BossTests, so the UpdateCore
 # module's tests (UpdateChecker / UpdateDownloader — the self-update download,
@@ -67,7 +67,7 @@ bazel_verify_only test --build_tests_only --test_output=errors //tools/boss/app-
 if ((assemble_app)); then
   bazel_verify_only test --build_tests_only --test_output=errors //tools/boss/installer/...
 else
-  bazel_verify_only test --build_tests_only --test_output=errors -- //tools/boss/installer/... -//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test
+  bazel_verify_only test --build_tests_only --test_output=errors -- //tools/boss/installer/... -//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test -//tools/boss/installer:sign_boss_app_plan_test
 fi
 
 echo "[mac-app-build] ok"

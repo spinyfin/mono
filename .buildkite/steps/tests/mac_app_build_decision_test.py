@@ -640,10 +640,13 @@ class AssemblySelectionTest(unittest.TestCase):
                     '//tools/boss/installer:boss_pkg_payload',
                     '//tools/boss/installer:boss_pkg_unsigned',
                     '//tools/boss/installer:release',
-                    '//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test'}
+                    '//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test',
+                    '//tools/boss/installer:sign_boss_app_plan_test'}
         self.assertEqual(excluded, set() if assemble else assembly)
         payload_test = '-//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test'
         self.assertEqual(payload_test in commands[2], not assemble)
+        sign_test = '-//tools/boss/installer:sign_boss_app_plan_test'
+        self.assertEqual(sign_test in commands[2], not assemble)
         if not assemble:
             self.assert_installer_closure(excluded)
 
