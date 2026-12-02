@@ -48,8 +48,9 @@ build --experimental_disk_cache_gc_max_age=7d
 # executable and its runfiles for the local run action. Callers that read
 # bazel-bin (repobin, checkleft tool lookup, release/app packaging, a
 # binary an agent will exec) pass --remote_download_outputs=toplevel on
-# the command line. Do not set --remote_download_all. Do not change
-# disk_cache or remote-cache acceptance here.
+# the command line. Do not set --remote_download_all. This only controls
+# which outputs are downloaded; disk-cache and remote-cache acceptance are
+# configured separately above.
 build --remote_download_outputs=minimal
 
 # Always run the workspace-status script so stamped actions can read the

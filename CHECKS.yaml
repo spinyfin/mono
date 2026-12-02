@@ -366,8 +366,10 @@ checks:
   # remote-cache hits stay off local disk unless a caller opts into
   # toplevel. Forbids --remote_download_all, which would pull every
   # action output onto the client.
-  - id: bazelrc-policies
+  - id: bazelrc-policies-required-default
     check: bazelrc-policies
+    include:
+      - ".bazelrc"
     policy:
       severity: error
     config:
@@ -378,8 +380,20 @@ checks:
           value: minimal
           message: "build must declare --remote_download_outputs=minimal so cache hits stay off local disk unless a caller passes toplevel."
           remediation: "Set `build --remote_download_outputs=minimal` in the root .bazelrc. Callers that need bazel-bin pass --remote_download_outputs=toplevel on the command line."
+
+  # Fragments (.ci.bazelrc, .ci.*.startup.bazelrc) are guarded against
+  # remote_download_all too, but they do not declare the default, so the
+  # required rule above is scoped to the root .bazelrc. This check forbids by
+  # flag name only, so a `--remote_download_outputs=all` spelling is not
+  # caught here; review rc changes for it.
+  - id: bazelrc-policies-forbidden-download-all
+    check: bazelrc-policies
+    policy:
+      severity: error
+    config:
+      rules:
         - kind: forbidden_flag
-          commands: [build]
+          commands: [build, test, run, coverage, cquery]
           flag: remote_download_all
           message: "Do not enable remote_download_all in repository bazelrc files."
           remediation: "Remove --remote_download_all. The repository default is --remote_download_outputs=minimal; pass --remote_download_outputs=toplevel only on commands that need outputs on disk."

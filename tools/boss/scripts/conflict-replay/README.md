@@ -30,7 +30,7 @@ python3 $HERE/corpus.py --work-dir "$WORK" fetch-prs
 python3 $HERE/corpus.py --work-dir "$WORK" clone
 python3 $HERE/corpus.py --work-dir "$WORK" replay
 
-bazel build //tools/boss/engine/deterministic-resolvers:keep_both_replay
+bazel build --remote_download_outputs=toplevel //tools/boss/engine/deterministic-resolvers:keep_both_replay
 python3 $HERE/resolve.py --work-dir "$WORK" run \
   --union-bin "$PWD/bazel-bin/tools/boss/engine/deterministic-resolvers/keep_both_replay" \
   --mergiraf /path/to/mergiraf

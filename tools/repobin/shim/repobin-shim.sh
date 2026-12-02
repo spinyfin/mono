@@ -340,7 +340,6 @@ if [[ -n "$dedicated_output_base" ]]; then
   effective_startup_flags+=("--output_base=$dedicated_output_base" "--max_idle_secs=1800")
   extra_isolated_build_flags+=(
     "--experimental_convenience_symlinks=ignore"
-    "--remote_download_outputs=toplevel"
     "--compilation_mode=opt"
   )
 fi
@@ -888,6 +887,7 @@ if ! (
   cd -- "$root" &&
     "$bazel_bin" ${effective_startup_flags[@]+"${effective_startup_flags[@]}"} build \
       "${quiet_flags[@]}" --show_result=0 \
+      --remote_download_outputs=toplevel \
       ${extra_isolated_build_flags[@]+"${extra_isolated_build_flags[@]}"} \
       ${build_flags[@]+"${build_flags[@]}"} -- "$repobin_target" 9>&- 8>&-
 ) >"$log" 2>&1; then

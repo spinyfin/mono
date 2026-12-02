@@ -17,7 +17,7 @@ generated_contents="$(cat "$generated"; echo x)"
 if [[ "$checked_in_contents" != "$generated_contents" ]]; then
   echo "tools/boss/app-macos/Sources/EngineBinaryName.swift is out of date." >&2
   echo "Regenerate it with:" >&2
-  echo "  bazel build //tools/boss/app-macos:engine_binary_name_swift && \\" >&2
+  echo "  bazel build --remote_download_outputs=toplevel //tools/boss/app-macos:engine_binary_name_swift && \\" >&2
   echo "  cp bazel-bin/tools/boss/app-macos/EngineBinaryName.swift tools/boss/app-macos/Sources/EngineBinaryName.swift && \\" >&2
   echo "  chmod 644 tools/boss/app-macos/Sources/EngineBinaryName.swift" >&2
   exit 1
