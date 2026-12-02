@@ -58,7 +58,13 @@ struct SettingsView: View {
             // fire-and-forget either way — the window never waits on it.
             chatModel.refreshDriverQuota()
         }
-        .frame(minWidth: 560, minHeight: 400)
+        .frame(
+            minWidth: SettingsWindowConfigurator.minContentSize.width,
+            maxWidth: .infinity,
+            minHeight: SettingsWindowConfigurator.minContentSize.height,
+            maxHeight: .infinity
+        )
+        .background(SettingsWindowConfigurator())
     }
 }
 
