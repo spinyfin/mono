@@ -291,15 +291,27 @@ extension ChatViewModel {
         return " " + draft
     }
 
-    /// Paste `ideaDraftBody` into the coordinator pane and submit it, as if
-    /// it had been typed there, then switch to the Work tab — the
-    /// coordinator pane is mounted only inside the Work surface
-    /// (`ContentView.workBossPanel`), so sending without switching would
-    /// land the text in a pane that isn't on screen. Returns `false`
-    /// when no coordinator pane is attached yet (e.g. a Bazel build
-    /// without GhosttyKit, or the coordinator session hasn't attached).
+    /// Send `ideaDraftBody` to the coordinator, as if it had been typed there,
+    /// then switch to the Work tab — the coordinator panel is mounted only
+    /// inside the Work surface (`ContentView.workBossPanel`), so sending
+    /// without switching would land the text in a panel that isn't on
+    /// screen.
+    ///
+    /// When the native chat backend is live the draft goes through the chat
+    /// panel's own send operation, unchanged: a draft starting with `/` is
+    /// delivered as that text, with no leading-space workaround. Otherwise
+    /// it is pasted and submitted into the terminal pane. Returns `false`
+    /// when nothing can take it yet (no pane attached — e.g. a Bazel build
+    /// without GhosttyKit — or the chat backend is not accepting messages).
     @discardableResult
     func sendIdeaDraftToCoordinator() -> Bool {
+        if coordinatorChat.isBackendActive {
+            let sent = coordinatorChat.send(text: ideaDraftBody)
+            if sent {
+                setNavigationMode(.work)
+            }
+            return sent
+        }
         guard let handler = sendToCoordinatorHandler else { return false }
         let text = Self.coordinatorSubmissionText(for: ideaDraftBody)
         let sent = handler(text)

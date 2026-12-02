@@ -6,7 +6,8 @@ import SwiftUI
 ///   conversation list populated from fixture items (session start, engine
 ///   brief, coordinator markdown with work-item links and code blocks, generic
 ///   collapsed tool/unknown rows, operator and peer messages, compaction and
-///   login/error notices, turn boundaries, and a split streaming tail).
+///   login/error notices, turn boundaries, and a split streaming tail), plus
+///   the status row, a composer draft, and a queued and a failed message.
 /// - `--capture-reveal-state=coordinator-chat-failed --capture-to <png>`:
 ///   renders the inline failure state with its "Switch to terminal coordinator"
 ///   action.
@@ -76,6 +77,23 @@ enum BossCoordinatorChatCapture {
                     Checking remaining tasks under P7 and streaming the final summary…
                     """
                 )
+            )
+            // Input side: one message queued behind the running turn, one that
+            // failed, and a draft in the composer.
+            model.loadSendFixture(
+                draft: "Also check whether T21 still needs a review before the rebase.",
+                outgoing: [
+                    CoordinatorChatOutgoingMessage(
+                        clientMessageId: "fixture-queued",
+                        text: "/compact keep the P7 notes",
+                        status: .queued
+                    ),
+                    CoordinatorChatOutgoingMessage(
+                        clientMessageId: "fixture-failed",
+                        text: "Then rebase T18 onto main.",
+                        status: .failed(reason: "The coordinator chat is not running.")
+                    ),
+                ]
             )
         }
 

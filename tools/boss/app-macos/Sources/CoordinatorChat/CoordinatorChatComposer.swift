@@ -1,0 +1,283 @@
+import AppKit
+import SwiftUI
+
+// MARK: - Composer
+
+/// Multi-line input under the conversation. Return sends, Shift-Return
+/// inserts a newline, Escape stops the turn. The draft lives in
+/// `CoordinatorChatModel`, not in view state, so it survives the panel being
+/// collapsed (the panel is unmounted then) and the app reconnecting.
+struct CoordinatorChatComposer: View {
+    @ObservedObject var model: CoordinatorChatModel
+
+    private static let placeholder = "Message the coordinator…"
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Divider()
+            HStack(alignment: .bottom, spacing: 8) {
+                ZStack(alignment: .topLeading) {
+                    CoordinatorChatComposerTextView(
+                        text: $model.draft,
+                        onSend: { model.submitDraft() },
+                        onStop: { model.requestStop() }
+                    )
+                    if model.draft.isEmpty {
+                        Text(Self.placeholder)
+                            .font(.system(size: 13))
+                            .foregroundStyle(.tertiary)
+                            .padding(.horizontal, CoordinatorChatComposerTextView.horizontalInset + 5)
+                            .padding(.vertical, CoordinatorChatComposerTextView.verticalInset)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color(nsColor: .controlBackgroundColor))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
+                )
+
+                Button {
+                    model.submitDraft()
+                } label: {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.system(size: 24))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(model.canSubmitDraft ? Color.accentColor : Color.secondary.opacity(0.5))
+                .disabled(!model.canSubmitDraft)
+                .help(sendHelp)
+                .accessibilityLabel("Send")
+                .accessibilityIdentifier("coordinator-chat-send")
+            }
+            .padding(10)
+        }
+    }
+
+    private var sendHelp: String {
+        if let reason = model.sendUnavailableReason {
+            return reason
+        }
+        return "Send (Return). Shift-Return inserts a newline."
+    }
+}
+
+// MARK: - Text View
+
+/// `NSTextView` host that reports Return, Shift-Return and Escape through the
+/// text view's command delegate. Commands are not delivered while an input
+/// method is composing marked text, so confirming a composition with Return
+/// never sends the message.
+struct CoordinatorChatComposerTextView: NSViewRepresentable {
+    static let horizontalInset: CGFloat = 6
+    static let verticalInset: CGFloat = 7
+    static let minimumHeight: CGFloat = 34
+    static let maximumHeight: CGFloat = 150
+
+    @Binding var text: String
+    let onSend: () -> Void
+    /// Handles Escape; returns whether it was consumed as a stop.
+    let onStop: () -> Bool
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+
+        let textView = NSTextView()
+        textView.delegate = context.coordinator
+        textView.isRichText = false
+        textView.importsGraphics = false
+        textView.allowsUndo = true
+        textView.drawsBackground = false
+        textView.font = .systemFont(ofSize: 13)
+        textView.textColor = .labelColor
+        textView.textContainerInset = NSSize(width: Self.horizontalInset, height: Self.verticalInset)
+        // A message beginning with a slash must reach the coordinator exactly as
+        // typed; automatic substitutions would rewrite quotes and dashes in it.
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isAutomaticTextReplacementEnabled = false
+        textView.isAutomaticSpellingCorrectionEnabled = false
+        textView.isAutomaticLinkDetectionEnabled = false
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.widthTracksTextView = true
+        textView.string = text
+        textView.setAccessibilityIdentifier("coordinator-chat-composer")
+        textView.setAccessibilityLabel("Message the coordinator")
+
+        scrollView.documentView = textView
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let textView = scrollView.documentView as? NSTextView else { return }
+        // Only write when the model changed the draft (a restored or returned
+        // draft); typing already updated the binding.
+        if textView.string != text, !context.coordinator.isEditing {
+            textView.string = text
+            textView.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView scrollView: NSScrollView, context: Context) -> CGSize? {
+        guard let textView = scrollView.documentView as? NSTextView,
+              let container = textView.textContainer,
+              let layoutManager = textView.layoutManager
+        else { return nil }
+        let width = max(proposal.width ?? 280, 40)
+        let inset = textView.textContainerInset
+        container.containerSize = NSSize(width: max(width - inset.width * 2, 1), height: .greatestFiniteMagnitude)
+        layoutManager.ensureLayout(for: container)
+        let contentHeight = layoutManager.usedRect(for: container).height + inset.height * 2
+        let height = min(max(contentHeight, Self.minimumHeight), Self.maximumHeight)
+        return CGSize(width: width, height: height)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: CoordinatorChatComposerTextView
+        /// True while a text-view edit is being copied to the binding, so the
+        /// resulting update does not write the same string back.
+        var isEditing = false
+
+        init(_ parent: CoordinatorChatComposerTextView) {
+            self.parent = parent
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let textView = notification.object as? NSTextView else { return }
+            isEditing = true
+            parent.text = textView.string
+            isEditing = false
+        }
+
+        func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            let flags = NSApp.currentEvent?.modifierFlags ?? []
+            let command = CoordinatorChatComposerCommand.resolve(
+                selectorName: NSStringFromSelector(commandSelector),
+                shift: flags.contains(.shift),
+                option: flags.contains(.option),
+                control: flags.contains(.control)
+            )
+            switch command {
+            case .send:
+                parent.onSend()
+                return true
+            case .insertNewline:
+                textView.insertNewlineIgnoringFieldEditor(nil)
+                return true
+            case .stop:
+                return parent.onStop()
+            case .passthrough:
+                return false
+            }
+        }
+    }
+}
+
+// MARK: - Inline Send State
+
+/// One message the app has sent that the conversation does not show yet:
+/// pending, queued behind the running turn, or failed with a way back.
+struct CoordinatorChatOutgoingRow: View {
+    let message: CoordinatorChatOutgoingMessage
+    let onRetry: () -> Void
+    let onEdit: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "person.fill")
+                    .font(.caption)
+                    .foregroundStyle(Color.accentColor)
+                Text("You")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            }
+            Text(message.text)
+                .font(.callout)
+                .foregroundStyle(message.status.isFailed ? .secondary : .primary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            statusFooter
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(backgroundColor)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(borderColor, style: StrokeStyle(lineWidth: 1, dash: message.status.isFailed ? [] : [4, 3]))
+        )
+        .opacity(message.status == .pending ? 0.7 : 1)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("coordinator-chat-outgoing-\(message.clientMessageId)")
+    }
+
+    @ViewBuilder
+    private var statusFooter: some View {
+        switch message.status {
+        case .pending:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text("Sending…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityIdentifier("coordinator-chat-outgoing-pending")
+        case .queued:
+            Label("Queued — sent when the coordinator finishes its current turn", systemImage: "clock")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("coordinator-chat-outgoing-queued")
+        case let .failed(reason):
+            VStack(alignment: .leading, spacing: 6) {
+                Label(reason, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("coordinator-chat-outgoing-failed")
+                HStack(spacing: 8) {
+                    Button("Retry", action: onRetry)
+                        .accessibilityIdentifier("coordinator-chat-outgoing-retry")
+                    Button("Edit", action: onEdit)
+                        .help("Move this message back into the composer")
+                        .accessibilityIdentifier("coordinator-chat-outgoing-edit")
+                    Button("Dismiss", action: onDismiss)
+                        .accessibilityIdentifier("coordinator-chat-outgoing-dismiss")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+    }
+
+    private var backgroundColor: Color {
+        message.status.isFailed ? Color.orange.opacity(0.08) : Color.accentColor.opacity(0.06)
+    }
+
+    private var borderColor: Color {
+        message.status.isFailed ? Color.orange.opacity(0.4) : Color.accentColor.opacity(0.28)
+    }
+}

@@ -13,6 +13,12 @@ extension ChatViewModel {
         coordinatorChat.fetch = { [weak self] afterSeq in
             self?.engine.sendCoordinatorChatFetch(afterSeq: afterSeq)
         }
+        coordinatorChat.sendMessage = { [weak self] text, clientMessageId in
+            self?.engine.sendCoordinatorChatSend(text: text, clientMessageId: clientMessageId)
+        }
+        coordinatorChat.cancelTurn = { [weak self] in
+            self?.engine.sendCoordinatorChatCancel()
+        }
         coordinatorChat.revealWorkItem = { [weak self] id in
             self?.engine.sendRevealWorkItem(id: id)
         }
