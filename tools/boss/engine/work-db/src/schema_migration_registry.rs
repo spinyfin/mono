@@ -294,6 +294,21 @@ pub(super) fn all() -> Vec<Migration> {
             apply: schema_gatekeeper::migrate,
         },
         Migration {
+            id: "20261118_1200_backfill_progression_launch_failed".into(),
+            legacy_version: None,
+            apply: |conn| {
+                // Runs that failed before the marker existed were classified by
+                // their pre-start count or missing start time; record that
+                // classification so the predicate no longer needs the count.
+                conn.execute_batch(
+                    "UPDATE work_executions SET launch_failed = 1
+                     WHERE kind = 'progression' AND status = 'failed' AND launch_failed = 0
+                       AND (pre_start_failure_count > 0 OR started_at IS NULL)",
+                )?;
+                Ok(())
+            },
+        },
+        Migration {
             id: bg_coordinator::MIGRATION_ID.into(),
             legacy_version: None,
             apply: bg_coordinator::migrate,
@@ -344,21 +359,6 @@ pub(super) fn all() -> Vec<Migration> {
             id: ci_repair_outcomes::MIGRATION_ID.into(),
             legacy_version: None,
             apply: ci_repair_outcomes::migrate,
-        },
-        Migration {
-            id: "20261118_1200_backfill_progression_launch_failed".into(),
-            legacy_version: None,
-            apply: |conn| {
-                // Runs that failed before the marker existed were classified by
-                // their pre-start count or missing start time; record that
-                // classification so the predicate no longer needs the count.
-                conn.execute_batch(
-                    "UPDATE work_executions SET launch_failed = 1
-                     WHERE kind = 'progression' AND status = 'failed' AND launch_failed = 0
-                       AND (pre_start_failure_count > 0 OR started_at IS NULL)",
-                )?;
-                Ok(())
-            },
         },
         Migration {
             id: unverified_local_workers::CLEAR_LEGACY_HOLD_MIGRATION_ID.into(),
