@@ -200,7 +200,7 @@ class DecisionTest(unittest.TestCase):
     def decide(self, changes, branch='boss/exec_1', tag='', **tools):
         self.tools = FakeTools(changes, **tools)
         self.log = []
-        workspace = decision.Workspace(str(self.root), bazel=['bazel', '--max_idle_secs=1800'],
+        workspace = decision.Workspace(str(self.root), bazel=['bazel', '--max_idle_secs=300'],
                                        run=self.tools, log=self.log.append)
         return decision.decide(workspace, branch=branch, tag=tag, default_branch='main')
 
@@ -462,7 +462,7 @@ class DecisionTest(unittest.TestCase):
         for argv in queries:
             # CI's startup options come before the command, so the query uses
             # the server the other steps use.
-            self.assertEqual(argv[:3], ['bazel', '--max_idle_secs=1800', 'query'])
+            self.assertEqual(argv[:3], ['bazel', '--max_idle_secs=300', 'query'])
 
     def test_main_writes_the_verdict_and_never_skips_on_an_error(self):
         output = self.root / 'decision.txt'

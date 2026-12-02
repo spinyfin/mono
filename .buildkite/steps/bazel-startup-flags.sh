@@ -11,12 +11,14 @@
 # list would leave two servers on the agent, and would discard the first
 # one's loaded packages.
 
-# Idle time after which a CI bazel server exits: 30 minutes, for every pipeline
-# and OS, so idle servers on shared CI hosts (e.g. 16 GB Macs) release their
-# memory. Local builds default to 2 hours via `startup --max_idle_secs=7200` in
-# the root .bazelrc. CI passes the flag on the command line so it overrides
-# that local default; startup options can't be selected via --config.
-CI_BAZEL_MAX_IDLE_SECS=1800
+# Idle time after which a CI bazel server exits: 5 minutes, for every pipeline
+# and OS, so idle servers on shared CI hosts (e.g. 16 GB Macs that also run
+# remote-execution workers) release their memory. Builds arrive often enough
+# that a longer idle window keeps nearly every server alive permanently. Local
+# builds default to 2 hours via `startup --max_idle_secs=7200` in the root
+# .bazelrc. CI passes the flag on the command line so it overrides that local
+# default; startup options can't be selected via --config.
+CI_BAZEL_MAX_IDLE_SECS=300
 
 # ci_bazel_startup_rc <os_type>
 #

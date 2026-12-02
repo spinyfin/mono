@@ -334,6 +334,8 @@ fi
 effective_startup_flags=()
 extra_isolated_build_flags=()
 if [[ -n "$dedicated_output_base" ]]; then
+  # Local dedicated-output-base idle only. CI sets CI_BAZEL_STARTUP_FLAGS, so
+  # this branch is skipped and CI's idle from bazel-startup-flags.sh applies.
   effective_startup_flags+=("--output_base=$dedicated_output_base" "--max_idle_secs=1800")
   extra_isolated_build_flags+=(
     "--experimental_convenience_symlinks=ignore"
