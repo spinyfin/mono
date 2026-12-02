@@ -277,6 +277,7 @@ async fn live_chat_reset_delivers_request_writes_fresh_handoff_and_briefs_replac
         app.request(FrontendRequest::SetFeatureFlag {
             name: "coordinator_native_chat".to_owned(),
             enabled: true,
+            source: None,
         })
         .await,
         FrontendEvent::FeatureFlagSet { .. }
