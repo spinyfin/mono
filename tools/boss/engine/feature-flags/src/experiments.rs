@@ -635,6 +635,12 @@ pub fn assign_arm(state: ExperimentState, bucket: u8) -> Option<ExperimentArm> {
 /// The arm set a family launches under: an entry for every running experiment
 /// in `specs` and none for the rest, without filtering by driver.
 ///
+/// Experiments in [`ExperimentLane::CoordinatorContext`] are never recorded
+/// here: their treatment changes the coordinator session, not a family, so
+/// they resolve through [`resolve_coordinator_arms`] instead. They still take
+/// part in lane contention, which [`experiment_state`] resolves over the whole
+/// registry.
+///
 /// `bucket_for_key` returns the family's bucket for one experiment key. Two
 /// keys hash differently, so two experiments' assignments are independent of
 /// each other.
@@ -661,6 +667,7 @@ pub fn resolve_arms_for_driver(
 ) -> ExperimentArmSet {
     specs
         .iter()
+        .filter(|spec| spec.lane != Some(ExperimentLane::CoordinatorContext))
         .filter_map(|spec| {
             let state = experiment_state(specs, spec.key, flag);
             if !state.is_running() {
@@ -1011,12 +1018,31 @@ mod tests {
         let resolved = resolve_coordinator_arms(&specs, &flag);
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved.get("coord_compact"), Some(ExperimentArm::Treatment));
-        // The same registry resolves the worker-side experiments for a family.
-        assert_eq!(resolve_arms(&specs, &flag, &|_| 0).len(), 3);
+        // The same registry resolves the worker-side experiments for a family,
+        // and leaves the coordinator-lane experiment out of it.
+        let family = resolve_arms(&specs, &flag, &|_| 0);
+        assert_eq!(family.len(), 2);
+        assert_eq!(family.get("coord_compact"), None);
         // With nothing running in the lane the recorded set is empty, not absent.
         let none = resolve_coordinator_arms(&specs, &|name| name == TOKEN_EXPERIMENTS_FLAG);
         assert!(none.is_empty());
         assert_eq!(none.encode(), "{}");
+    }
+
+    #[test]
+    fn real_coordinator_experiments_never_reach_a_family_arm_set() {
+        for key in [COORDINATOR_AUTOCOMPACT_EXPERIMENT, COORDINATOR_SIZE_ROTATION_EXPERIMENT] {
+            let (_tmp, store) = store();
+            store.set(key, true).unwrap();
+            let family = store.resolve_experiment_arms(|_| 0);
+            assert_eq!(family.get(key), None, "{key} must not be recorded for a worker family");
+            assert!(family.is_empty(), "{key}: {}", family.encode());
+            assert_eq!(
+                store.resolve_coordinator_experiment_arms().get(key),
+                Some(ExperimentArm::Treatment),
+                "{key} is a coordinator arm"
+            );
+        }
     }
 
     #[test]
