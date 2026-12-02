@@ -1,5 +1,5 @@
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_proc_macro", "rust_test")
-load(":test.bzl", "clippy_metadata_test", "clippy_objects_test")
+load(":test.bzl", "clippy_metadata_test", "clippy_objects_test", "witx_manifest_test")
 
 rust_library(
     name = "dependency",
@@ -42,4 +42,9 @@ clippy_metadata_test(
 clippy_objects_test(
     name = "metadata_unavailable_test",
     target_under_test = ":binary",
+)
+
+witx_manifest_test(
+    name = "witx_manifest_test",
+    target_under_test = "@mono_crates//:witx-0.9.1",
 )

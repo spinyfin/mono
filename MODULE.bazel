@@ -6,37 +6,29 @@ bazel_dep(name = "platforms", version = "1.0.0")
 bazel_dep(name = "rules_cc", version = "0.2.17")
 bazel_dep(name = "buildifier_prebuilt", version = "7.3.1")
 
-# Third-party crate resolution comes from rules_rs instead of rules_rust's
-# crate_universe. rules_rs generates crate targets that only load against its
-# own pinned, patched rules_rust (a fork of 0.75.0), so `@rules_rust` is that
-# repository here, re-exported through rules_rs's module extension.
+# Third-party crate resolution comes from rules_rs. rules_rs generates crate
+# targets against its own pinned rules_rust, so `@rules_rust` is re-exported
+# through rules_rs's module extension.
 bazel_dep(name = "rules_rs", version = "0.2.5")
 
-# rust_test execution wrapper, re-ported onto the pinned rules_rust. Bazel hands
-# a test binary two things purely through the environment that a libtest binary
-# cannot read on its own:
+# rust_test execution wrapper. Bazel hands a test binary two things purely
+# through the environment that a libtest binary cannot read on its own:
 #
 #   * TESTBRIDGE_TEST_ONLY: `bazel test --test_filter=...` is accepted and then
 #     does nothing; the whole suite runs and reports PASSED.
 #   * TEST_SHARD_INDEX / TEST_TOTAL_SHARDS / TEST_SHARD_STATUS_FILE.
 #
-# The pinned rules_rust already carries rules_rust#3774 (opt-in sharding behind
-# `experimental_enable_sharding`), but its wrapper ignores the filter and is
-# only used when sharding is on. The patch swaps in the wrapper scripts from
-# third_party/patches/rules_rs-rules_rust-test-wrapper.patch and runs every
-# rust_test through them. The older 0.70.0 test-wrapper patch and
-# rules_rust_prost-0.70.0-providers-dict.patch (which only reconciled
-# rules_rust_prost with it) are unused.
+# Upstream rules_rust's opt-in sharding wrapper (`experimental_enable_sharding`)
+# ignores TESTBRIDGE_TEST_ONLY and is only used when sharding is enabled. The
+# first patch installs a wrapper that honours both for every rust_test.
 # See docs/investigations/rust-test-sharding-engine-lib-test.md.
 #
 # Archiver for Cargo build scripts. The Apple C++ toolchain's static-library
-# tool is `libtool`, which the `cc` crate cannot drive as `$AR`. rules_rust
-# 0.70.0 unset `AR` in that case, so a build script fell back to `ar` from the
-# Xcode command-line tools. The pinned rules_rust substitutes `llvm-ar` from
-# the `llvm` module instead, which makes every build script depend on that
-# module's prebuilt toolchain and its LLVM sources (about 760 MB of downloads
-# on macOS). The second patch restores the 0.70.0 behaviour, so the C++
-# toolchain in use is exactly the one mono had.
+# tool is `libtool`, which the `cc` crate cannot drive as `$AR`. The pinned
+# rules_rust substitutes `llvm-ar` from the `llvm` module, which pulls that
+# module's prebuilt toolchain and LLVM sources (~760 MB on macOS). The second
+# patch unsets `AR` when the C++ archiver is `libtool`, so build scripts fall
+# back to `ar` from the Xcode command-line tools.
 rules_rust = use_extension("@rules_rs//rs:rules_rust.bzl", "rules_rust")
 rules_rust.patch(
     patches = [
@@ -363,8 +355,8 @@ crate = use_extension("@rules_rs//rs:extensions.bzl", "crate")
 # metadata cannot invalidate otherwise identical downstream Rust actions.
 crate.annotation(
     # rules_rs names the build script `_bs` and keeps it private to the crate's
-    # repository. //third_party/patches:rustix_probe_cleanup_test inspects its
-    # output under the name crate_universe gave it.
+    # repository. Expose it as `build_script_build` for
+    # //third_party/patches:rustix_probe_cleanup_test.
     additive_build_file_content = """
 alias(
     name = "build_script_build",
@@ -482,10 +474,9 @@ crate.from_cargo(
     name = "mono_crates_rs",
     cargo_lock = "//:Cargo.lock",
     cargo_toml = "//:Cargo.toml",
-    # The triples crate_universe resolved for, minus x86_64-unknown-nixos-gnu,
-    # which is a rules_rust-only name. wasm32-wasip2 is the guest target of
-    # //tools/checkleft/wasm:defs.bzl. The musl cross-compiles need no entry of
-    # their own: in legacy-platform mode a musl triple selects the same
+    # Target triples resolved for third-party crates. wasm32-wasip2 is the guest
+    # target of //tools/checkleft/wasm:defs.bzl. Musl cross-compiles need no
+    # entry of their own: in legacy-platform mode a musl triple selects the same
     # `@rules_rust//rust/platform:*-linux-gnu` branch as its gnu sibling.
     platform_triples = [
         "aarch64-apple-darwin",
@@ -503,9 +494,8 @@ crate.from_cargo(
 )
 use_repo(crate, "mono_crates_rs", rustix_probe = "mono_crates_rs__rustix-1.1.4")
 
-# `@mono_crates` keeps its crate_universe shape (`//:defs.bzl` with
-# `all_crate_deps(proc_macro = ...)`, `//:<crate>` aliases) so existing BUILD
-# files keep loading the same labels. See third_party/rules_rs_compat.
+# `@mono_crates` exposes `//:defs.bzl` (`all_crate_deps(proc_macro = ...)`) and
+# `//:<crate>` aliases for workspace BUILD files. See third_party/rules_rs_compat.
 crate_universe_compat_hub = use_repo_rule("//third_party/rules_rs_compat:repo.bzl", "crate_universe_compat_hub")
 
 crate_universe_compat_hub(

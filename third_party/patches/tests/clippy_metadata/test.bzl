@@ -3,8 +3,8 @@
 load("@rules_rust//rust:defs.bzl", "rust_clippy_aspect")
 
 def _is_metadata(name):
-    # rules_rust 0.70.0 emitted `.rmeta`; the rules_rs fork's pipelining uses
-    # hollow `*_meta.rlib` files as the metadata artifact.
+    # Pipelined compilation emits `.rmeta` or hollow `*_meta.rlib` metadata
+    # artifacts.
     return name.endswith(".rmeta") or name.endswith("_meta.rlib")
 
 def _is_object_rlib(name):
@@ -58,3 +58,25 @@ def _test_rule(metadata):
 
 clippy_metadata_test = _test_rule(True)
 clippy_objects_test = _test_rule(False)
+
+def _witx_manifest_test_impl(ctx):
+    actions = [a for a in ctx.attr.target_under_test.actions if a.mnemonic == "Rustc"]
+    errors = []
+    if not actions:
+        errors.append("expected witx compilation actions")
+    for action in actions:
+        manifest = action.env.get("CARGO_MANIFEST_DIR", "")
+        execroot_relative = manifest.startswith("external/") and "$" not in manifest
+        checks_output = "--check-output-for-working-dir" in action.argv
+        if not execroot_relative and not checks_output:
+            errors.append(
+                "witx must set an execroot-relative CARGO_MANIFEST_DIR or run " +
+                "process_wrapper with --check-output-for-working-dir, got env=%s" % manifest,
+            )
+    return [AnalysisTestResultInfo(success = not errors, message = "\n".join(errors))]
+
+witx_manifest_test = rule(
+    implementation = _witx_manifest_test_impl,
+    analysis_test = True,
+    attrs = {"target_under_test": attr.label(mandatory = True)},
+)

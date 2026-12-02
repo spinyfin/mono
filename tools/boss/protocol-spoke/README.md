@@ -61,7 +61,7 @@ Three decisions are not obvious from the build files:
   `tests/toolchain_coherence.rs` fails if a lockfile bump leaves the generator
   and the runtime on different releases.
 - **`rules_rust_prost` lives inside the rules_rust that rules_rs pins**
-  (`@rules_rust//extensions/prost`). The 0.70.0 providers-dict patch is unused.
+  (`@rules_rust//extensions/prost`).
 - **`tonic_opts = ["no_transport"]`.** An rpc named `Connect` collides with the
   `connect(dst)` constructor tonic adds to every generated client. Clients here
   are built from a configured mTLS `Channel`, so the shortcut is never used.
