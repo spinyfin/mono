@@ -1,19 +1,16 @@
-use std::collections::HashMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use boss_engine_coordinator_chat::{
-    ChatService, CredentialRedactor, Direction, Generation, GenerationStore, HostEndpoint, IntentLog, IntentRecordKind,
+    ChatService, CredentialRedactor, Generation, GenerationStore, HostEndpoint, IntentLog, IntentRecordKind,
     PromptOrigin, ServiceConfig, ServiceTuning, WireRecord, WithdrawReason, read_intent_file_if_exists,
 };
+use boss_engine_coordinator_chat_mock_host::MockHost;
 use boss_protocol::CoordinatorBackend;
 use boss_tmux::{CommandOutput, CommandRunner, Tmux};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixListener;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::Notify;
 
 use super::*;
 use crate::coordinator_tmux::{
@@ -25,240 +22,8 @@ use crate::coordinator_tmux::{
 };
 use crate::work::WorkDb;
 
-/// Controllable in-process mock of `boss-agent-host`: journals wire records,
-/// echoes `ToAgent` lines immediately, and lets tests hold individual
-/// `session/prompt` responses open until explicitly released.
-///
-/// Constructed via [`Self::start`] rather than the generated builder —
-/// `#[derive(bon::Builder)]` is present solely to satisfy the project's
-/// giant-struct convention.
-#[derive(bon::Builder)]
-#[builder(on(String, into))]
-struct ControlledHost {
-    socket_path: PathBuf,
-    sent_prompts: Arc<Mutex<Vec<(i64, String)>>>,
-    prompt_arrived: Arc<Notify>,
-    pending_replies: Arc<Mutex<HashMap<i64, oneshot::Sender<Value>>>>,
-    auto_reply: Arc<Mutex<bool>>,
-    handle: tokio::task::JoinHandle<()>,
-}
-
-impl ControlledHost {
-    fn start(dir: &Path, wire_path: PathBuf, initial_records: Vec<WireRecord>, auto_reply: bool) -> Self {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let socket_path = dir.join("host.sock");
-        let listener = UnixListener::bind(&socket_path).unwrap();
-        let sent_prompts = Arc::new(Mutex::new(Vec::new()));
-        let prompt_arrived = Arc::new(Notify::new());
-        let pending_replies: Arc<Mutex<HashMap<i64, oneshot::Sender<Value>>>> = Arc::new(Mutex::new(HashMap::new()));
-        let auto_reply = Arc::new(Mutex::new(auto_reply));
-        let journal = Arc::new(Mutex::new(initial_records));
-
-        let sent_clone = sent_prompts.clone();
-        let arrived_clone = prompt_arrived.clone();
-        let replies_clone = pending_replies.clone();
-        let auto_clone = auto_reply.clone();
-        let handle = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let (read_half, write_half) = stream.into_split();
-                let mut reader = BufReader::new(read_half);
-                let mut handshake_line = String::new();
-                if reader.read_line(&mut handshake_line).await.unwrap_or(0) == 0 {
-                    continue;
-                }
-                let handshake: Value = serde_json::from_str(handshake_line.trim()).unwrap();
-                let replay_from = handshake["replay_from"].as_u64().unwrap_or(1);
-                let takeover = handshake["takeover"].as_bool().unwrap_or(false);
-
-                let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
-                let writer_task = tokio::spawn(async move {
-                    let mut write_half = write_half;
-                    while let Some(frame) = out_rx.recv().await {
-                        if write_half.write_all(frame.as_bytes()).await.is_err() {
-                            break;
-                        }
-                    }
-                });
-
-                let existing: Vec<WireRecord> = journal
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|rec| rec.seq >= replay_from)
-                    .cloned()
-                    .collect();
-                for rec in existing {
-                    let _ = out_tx.send(format!("{}\n", serde_json::to_string(&rec).unwrap()));
-                }
-                if takeover {
-                    let _ = out_tx.send("{\"takeover_boundary\":true}\n".to_owned());
-                }
-
-                let mut line = String::new();
-                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
-                    let trimmed = line.trim().to_owned();
-                    line.clear();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let rec = append_wire(&journal, &wire_path, Direction::ToAgent, trimmed.clone());
-                    let _ = out_tx.send(format!("{}\n", serde_json::to_string(&rec).unwrap()));
-
-                    let Ok(parsed) = serde_json::from_str::<Value>(&trimmed) else {
-                        continue;
-                    };
-                    if parsed["method"].as_str() == Some("session/prompt") {
-                        let req_id = parsed["id"].as_i64().unwrap();
-                        let text = parsed["params"]["prompt"][0]["text"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_owned();
-                        sent_clone.lock().unwrap().push((req_id, text));
-                        arrived_clone.notify_waiters();
-
-                        let reply_now = *auto_clone.lock().unwrap();
-                        if reply_now {
-                            let response = json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "result": { "stopReason": "end_turn" }
-                            });
-                            let rec = append_wire(&journal, &wire_path, Direction::FromAgent, response.to_string());
-                            let _ = out_tx.send(format!("{}\n", serde_json::to_string(&rec).unwrap()));
-                        } else {
-                            let (tx, rx) = oneshot::channel::<Value>();
-                            replies_clone.lock().unwrap().insert(req_id, tx);
-                            let out_tx = out_tx.clone();
-                            let journal = journal.clone();
-                            let wire_path = wire_path.clone();
-                            tokio::spawn(async move {
-                                if let Ok(response) = rx.await {
-                                    let rec =
-                                        append_wire(&journal, &wire_path, Direction::FromAgent, response.to_string());
-                                    let _ = out_tx.send(format!("{}\n", serde_json::to_string(&rec).unwrap()));
-                                }
-                            });
-                        }
-                    }
-                }
-                writer_task.abort();
-            }
-        });
-
-        Self {
-            socket_path,
-            sent_prompts,
-            prompt_arrived,
-            pending_replies,
-            auto_reply,
-            handle,
-        }
-    }
-
-    async fn wait_for_prompt_count(&self, expected: usize) -> Vec<(i64, String)> {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let notified = self.prompt_arrived.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                let snapshot = self.sent_prompts.lock().unwrap().clone();
-                if snapshot.len() >= expected {
-                    return snapshot;
-                }
-                notified.await;
-            }
-        })
-        .await
-        .expect("expected prompt did not reach mock agent-host")
-    }
-
-    fn finish_prompt(&self, req_id: i64) {
-        self.finish_prompt_with(
-            req_id,
-            json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": { "stopReason": "end_turn" }
-            }),
-        );
-    }
-
-    fn finish_prompt_with(&self, req_id: i64, response: Value) {
-        let tx = self
-            .pending_replies
-            .lock()
-            .unwrap()
-            .remove(&req_id)
-            .unwrap_or_else(|| panic!("no pending reply slot for request id {req_id}"));
-        tx.send(response).unwrap();
-    }
-
-    fn sent_prompts(&self) -> Vec<(i64, String)> {
-        self.sent_prompts.lock().unwrap().clone()
-    }
-
-    fn set_auto_reply(&self, enabled: bool) {
-        *self.auto_reply.lock().unwrap() = enabled;
-    }
-}
-
-impl Drop for ControlledHost {
-    fn drop(&mut self) {
-        self.handle.abort();
-    }
-}
-
-fn append_wire(journal: &Arc<Mutex<Vec<WireRecord>>>, wire_path: &Path, dir: Direction, line: String) -> WireRecord {
-    use std::io::Write;
-    let mut locked = journal.lock().unwrap();
-    let seq = locked.last().map_or(1, |r| r.seq + 1);
-    let rec = WireRecord {
-        seq,
-        ts_ms: 1_700_000_000_000 + seq,
-        dir,
-        line,
-        invalid: None,
-    };
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(wire_path) {
-        let _ = writeln!(file, "{}", serde_json::to_string(&rec).unwrap());
-    }
-    locked.push(rec.clone());
-    rec
-}
-
 fn session_established_records() -> Vec<WireRecord> {
-    let entries = [
-        (
-            Direction::ToAgent,
-            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}),
-        ),
-        (
-            Direction::FromAgent,
-            json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"claude-agent-acp","version":"0.110.0"}}}),
-        ),
-        (
-            Direction::ToAgent,
-            json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}),
-        ),
-        (
-            Direction::FromAgent,
-            json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess-chat-test"}}),
-        ),
-    ];
-    entries
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (dir, value))| WireRecord {
-            seq: (idx + 1) as u64,
-            ts_ms: 1_700_000_000_000 + idx as u64,
-            dir,
-            line: value.to_string(),
-            invalid: None,
-        })
-        .collect()
+    boss_engine_coordinator_chat_mock_host::session_established_records("sess-chat-test")
 }
 
 fn write_initial_wire_records(wire_path: &Path, records: &[WireRecord]) {
@@ -380,7 +145,7 @@ async fn deliver_locked_idle_confirms_on_wire_echo_and_turn_ended_resolves_on_re
     let generation = GenerationStore::new(temp.path().join("store")).create().unwrap();
     let initial = session_established_records();
     write_initial_wire_records(&generation.wire_path(), &initial);
-    let host = ControlledHost::start(&sock_dir, generation.wire_path(), initial, false);
+    let host = MockHost::start(&sock_dir, generation.wire_path(), initial, false);
     let service = start_live_service(generation.clone(), host.socket_path.clone(), ServiceTuning::default()).await;
 
     let delivery = ChatDelivery::with_timeout(service.clone(), Duration::from_secs(2));
@@ -424,7 +189,7 @@ async fn deliver_locked_mid_turn_waits_in_queue_and_confirms_when_active_turn_en
     let generation = GenerationStore::new(temp.path().join("store")).create().unwrap();
     let initial = session_established_records();
     write_initial_wire_records(&generation.wire_path(), &initial);
-    let host = ControlledHost::start(&sock_dir, generation.wire_path(), initial, false);
+    let host = MockHost::start(&sock_dir, generation.wire_path(), initial, false);
     let service = start_live_service(generation.clone(), host.socket_path.clone(), ServiceTuning::default()).await;
 
     // Start an operator turn and keep it open.
@@ -487,7 +252,7 @@ async fn timed_out_reset_mid_turn_is_withdrawn_and_never_delivered_late() {
     let generation = GenerationStore::new(temp.path().join("store")).create().unwrap();
     let initial = session_established_records();
     write_initial_wire_records(&generation.wire_path(), &initial);
-    let host = ControlledHost::start(&sock_dir, generation.wire_path(), initial, false);
+    let host = MockHost::start(&sock_dir, generation.wire_path(), initial, false);
     let service = start_live_service(generation.clone(), host.socket_path.clone(), ServiceTuning::default()).await;
 
     // Hold an operator turn open longer than the reset delivery deadline.
@@ -594,7 +359,7 @@ async fn deliver_accepted_mid_turn_accepts_immediately_and_confirms_after_turn()
     let generation = GenerationStore::new(temp.path().join("store")).create().unwrap();
     let initial = session_established_records();
     write_initial_wire_records(&generation.wire_path(), &initial);
-    let host = ControlledHost::start(&sock_dir, generation.wire_path(), initial, false);
+    let host = MockHost::start(&sock_dir, generation.wire_path(), initial, false);
     let service = start_live_service(generation.clone(), host.socket_path.clone(), ServiceTuning::default()).await;
 
     service
@@ -657,7 +422,7 @@ async fn deliver_accepted_dropped_before_confirmation_withdraws_queued_prompt() 
     let generation = GenerationStore::new(temp.path().join("store")).create().unwrap();
     let initial = session_established_records();
     write_initial_wire_records(&generation.wire_path(), &initial);
-    let host = ControlledHost::start(&sock_dir, generation.wire_path(), initial, false);
+    let host = MockHost::start(&sock_dir, generation.wire_path(), initial, false);
     let service = start_live_service(generation.clone(), host.socket_path.clone(), ServiceTuning::default()).await;
 
     service
@@ -723,7 +488,7 @@ async fn deliver_fails_cleanly_on_missing_mismatched_stopped_or_failed_service()
     let generation = GenerationStore::new(temp.path().join("store")).create().unwrap();
     let initial = session_established_records();
     write_initial_wire_records(&generation.wire_path(), &initial);
-    let host = ControlledHost::start(&sock_dir, generation.wire_path(), initial, false);
+    let host = MockHost::start(&sock_dir, generation.wire_path(), initial, false);
     let service = start_live_service(generation.clone(), host.socket_path.clone(), ServiceTuning::default()).await;
     let tmux = stub_tmux("tok-err");
     let record = chat_record("tok-err", generation.id());
@@ -837,7 +602,7 @@ async fn stale_reset_and_authorization_prompts_withdrawn_on_restart_while_other_
         .unwrap();
     drop(intent);
 
-    let host = ControlledHost::start(&sock_dir, generation.wire_path(), initial, true);
+    let host = MockHost::start(&sock_dir, generation.wire_path(), initial, true);
     let checker: AuthorizationPendingChecker = Arc::new(|id, token| id == "still-held-id" && token == "tok-restart");
     let tuning = ServiceTuning::builder()
         .stale_prompt_filter(stale_prompt_filter("tok-restart".to_owned(), Some(checker)))
@@ -899,7 +664,7 @@ async fn prompt_change_nudge_on_chat_backend_requires_delivery_and_retries_after
     std::fs::write(generation.dir().join("setup-complete"), b"").unwrap();
     let initial = session_established_records();
     write_initial_wire_records(&generation.wire_path(), &initial);
-    let host = ControlledHost::start(&sock_dir, generation.wire_path(), initial, false);
+    let host = MockHost::start(&sock_dir, generation.wire_path(), initial, false);
     let service = start_live_service(generation.clone(), host.socket_path.clone(), ServiceTuning::default()).await;
 
     // Make the coordinator busy on an operator turn.
@@ -1011,7 +776,7 @@ fn chat_delivery_records_equivalent_audit_stages() {
         let generation = GenerationStore::new(temp.path().join("store")).create().unwrap();
         let initial = session_established_records();
         write_initial_wire_records(&generation.wire_path(), &initial);
-        let host = ControlledHost::start(&sock_dir, generation.wire_path(), initial, true);
+        let host = MockHost::start(&sock_dir, generation.wire_path(), initial, true);
         let service = start_live_service(generation.clone(), host.socket_path.clone(), ServiceTuning::default()).await;
 
         let delivery = ChatDelivery::with_timeout(service.clone(), Duration::from_secs(2));
@@ -1029,7 +794,7 @@ fn chat_delivery_records_equivalent_audit_stages() {
         let stages: Vec<String> = log[before_len..]
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|v| v["event"] == CHAT_DELIVERY_STAGE_EVENT)
+            .filter(|v| v["event"] == CHAT_DELIVERY_STAGE_EVENT && v["spawn_token"] == "tok-audit")
             .filter_map(|v| v["stage"].as_str().map(str::to_owned))
             .collect();
         assert_eq!(
@@ -1044,4 +809,175 @@ fn chat_delivery_records_equivalent_audit_stages() {
 
         service.shutdown().await;
     });
+}
+
+/// A host that stops reading must not hold the lifecycle lock or the caller
+/// past the delivery deadline, and the prompt whose write stalled must never
+/// reach the host after the deadline has passed.
+#[tokio::test]
+async fn stalled_host_write_releases_the_lock_fails_at_the_deadline_and_never_dispatches_late() {
+    let temp = tempfile::tempdir().unwrap();
+    let sock_dir = temp.path().join("sock");
+    std::fs::create_dir_all(&sock_dir).unwrap();
+    let generation = GenerationStore::new(temp.path().join("store")).create().unwrap();
+    let initial = session_established_records();
+    write_initial_wire_records(&generation.wire_path(), &initial);
+    let host = MockHost::start(&sock_dir, generation.wire_path(), initial, true);
+    let tuning = ServiceTuning::builder()
+        .write_timeout(Duration::from_millis(150))
+        .build();
+    let service = start_live_service(generation.clone(), host.socket_path.clone(), tuning).await;
+
+    host.pause_reads();
+    // Large enough to overflow the socket buffers, so the write cannot finish
+    // while the host is not reading.
+    let prompt = format!("{RESET_REQUEST_MARKER_PREFIX}stalled] {}", "x".repeat(2 * 1024 * 1024));
+    let delivery = ChatDelivery::with_timeout(service.clone(), Duration::from_millis(500));
+    let tmux = stub_tmux("tok-stall");
+    let record = chat_record("tok-stall", generation.id());
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    let started = std::time::Instant::now();
+    let deliver = {
+        let lock = lock.clone();
+        tokio::spawn(async move {
+            let guard = lock.lock().await;
+            delivery
+                .deliver_locked(&tmux, &record, &prompt, guard)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
+    };
+
+    // Acceptance releases the lifecycle lock while the write is still stalled.
+    tokio::time::timeout(Duration::from_millis(100), async {
+        loop {
+            if lock.try_lock().is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("lifecycle lock must be released at acceptance, not after the stalled write");
+
+    let error = tokio::time::timeout(Duration::from_secs(25), deliver)
+        .await
+        .expect("a stalled host must not hang the delivery")
+        .unwrap()
+        .unwrap_err();
+    assert!(error.contains("delivery deadline"), "{error}");
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "failure must be bounded: {:?}",
+        started.elapsed()
+    );
+
+    // Let the host read again: whatever the service writes after reconnecting
+    // must not include the prompt whose delivery already failed.
+    host.resume_reads();
+    service
+        .send_operator_message("after the stall".to_owned(), "op-after-stall".to_owned())
+        .await
+        .unwrap();
+    let prompts = host.wait_for_prompt_count(1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let prompts_after = host.sent_prompts();
+    assert!(
+        prompts_after
+            .iter()
+            .all(|(_, text)| !text.starts_with(RESET_REQUEST_MARKER_PREFIX)),
+        "the failed reset must never be dispatched late: {} prompts, first {:?}",
+        prompts_after.len(),
+        prompts.first().map(|(id, _)| id)
+    );
+    assert_eq!(prompts_after.last().unwrap().1, "after the stall");
+
+    service.shutdown().await;
+}
+
+/// A prompt already written to the host cannot be withdrawn. When its wire
+/// echo is withheld past the deadline the failure says it may still run, does
+/// not claim a withdrawal, and the prompt does reach the agent.
+#[tokio::test]
+async fn dispatched_prompt_without_echo_is_reported_unconfirmed_not_withdrawn() {
+    let temp = tempfile::tempdir().unwrap();
+    let sock_dir = temp.path().join("sock");
+    std::fs::create_dir_all(&sock_dir).unwrap();
+    let generation = GenerationStore::new(temp.path().join("store")).create().unwrap();
+    let initial = session_established_records();
+    write_initial_wire_records(&generation.wire_path(), &initial);
+    let host = MockHost::start(&sock_dir, generation.wire_path(), initial, false);
+    host.hold_prompt_echoes();
+    let service = start_live_service(generation.clone(), host.socket_path.clone(), ServiceTuning::default()).await;
+
+    let delivery = ChatDelivery::with_timeout(service.clone(), Duration::from_millis(200));
+    let tmux = stub_tmux("tok-unconfirmed");
+    let record = chat_record("tok-unconfirmed", generation.id());
+    let lock = tokio::sync::Mutex::new(());
+    let guard = lock.lock().await;
+    let error = delivery
+        .deliver_locked(&tmux, &record, "unechoed reset", guard)
+        .await
+        .map(|_| ())
+        .unwrap_err()
+        .to_string();
+
+    assert!(error.contains("delivery deadline"), "{error}");
+    assert!(error.contains("may still run"), "{error}");
+    assert!(
+        !error.contains("withdrawn from the queue"),
+        "a prompt already on the wire must not be reported as withdrawn: {error}"
+    );
+    let prompts = host.wait_for_prompt_count(1).await;
+    assert_eq!(prompts[0].1, "unechoed reset", "the prompt did reach the agent");
+
+    host.release_prompt_echoes();
+    service.shutdown().await;
+}
+
+/// The echo arriving inside the short grace after the deadline confirms the
+/// delivery instead of failing it.
+#[tokio::test]
+async fn echo_arriving_within_the_grace_after_the_deadline_confirms_delivery() {
+    let temp = tempfile::tempdir().unwrap();
+    let sock_dir = temp.path().join("sock");
+    std::fs::create_dir_all(&sock_dir).unwrap();
+    let generation = GenerationStore::new(temp.path().join("store")).create().unwrap();
+    let initial = session_established_records();
+    write_initial_wire_records(&generation.wire_path(), &initial);
+    let host = Arc::new(MockHost::start(&sock_dir, generation.wire_path(), initial, false));
+    host.hold_prompt_echoes();
+    let service = start_live_service(generation.clone(), host.socket_path.clone(), ServiceTuning::default()).await;
+
+    let delivery = ChatDelivery::with_timeout(service.clone(), Duration::from_millis(200));
+    let tmux = stub_tmux("tok-grace");
+    let record = chat_record("tok-grace", generation.id());
+    let lock = tokio::sync::Mutex::new(());
+    let guard = lock.lock().await;
+    let releaser = {
+        let host = host.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            host.release_prompt_echoes();
+        })
+    };
+    delivery
+        .deliver_locked(&tmux, &record, "late echo reset", guard)
+        .await
+        .map(|_| ())
+        .expect("an echo inside the grace window must confirm the delivery");
+    releaser.await.unwrap();
+
+    service.shutdown().await;
+}
+
+/// The reset and authorization prompts the engine really builds carry ids the
+/// extractors recover, so the stale-prompt filter and the markers cannot drift
+/// from the prompt formats.
+#[test]
+fn generated_reset_prompt_round_trips_through_its_id_extractor() {
+    let prompt = super::reset_handoff::handoff_request_prompt("req-123", "secret-authorization");
+    assert!(prompt.starts_with(RESET_REQUEST_MARKER_PREFIX), "{prompt}");
+    assert_eq!(extract_reset_request_id(&prompt), Some("req-123"));
 }

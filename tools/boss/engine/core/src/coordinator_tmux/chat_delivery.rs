@@ -10,10 +10,13 @@
 //! - [`HandoffDelivery::deliver`] / [`HandoffDelivery::deliver_locked`]:
 //!   appends the prompt to the intent log, releases the lifecycle lock, and
 //!   waits up to [`super::inbox::DELIVERY_TIMEOUT`] for the host's wire echo
-//!   confirming `session/prompt` was sent. On deadline expiry the entry is
-//!   withdrawn from the queue (`WithdrawReason::Timeout`) so it can never be
-//!   delivered late, and the error names the factual queue wait state (for
-//!   example, that the coordinator is mid-turn).
+//!   confirming `session/prompt` was sent. The deadline starts at durable
+//!   acceptance (socket dispatch cannot delay it) and socket writes are
+//!   bounded. On deadline expiry a still-queued entry is withdrawn
+//!   (`WithdrawReason::Timeout`) so it is never delivered late; a prompt that
+//!   was already written to the host cannot be recalled, so it is reported as
+//!   unconfirmed rather than withdrawn. The error names the factual queue wait
+//!   state (for example, that the coordinator is mid-turn).
 //! - [`HandoffDelivery::deliver_accepted`]: reports acceptance once the prompt
 //!   is durable in `intent.jsonl`, releases the lifecycle lock, and returns a
 //!   [`PendingConfirmation`] that resolves when `session/prompt` is sent on
@@ -25,13 +28,23 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use boss_engine_coordinator_chat::{
-    ChatService, ConnectionStatus, EnginePromptTurnEnd, EnginePromptWaitReason, PromptOrigin, QueuedPrompt,
-    StalePromptFilter, WithdrawReason,
+    ChatService, ConnectionStatus, EnginePromptTurnEnd, EnginePromptWaitReason, EngineWithdrawal, PromptOrigin,
+    QueuedPrompt, StalePromptFilter, WithdrawReason,
 };
 use serde_json::json;
 
 use super::inbox::{DELIVERY_TIMEOUT, HandoffDelivery, PendingConfirmation, PendingTurnEnd};
 use super::{CoordinatorTmuxRecord, Tmux, reset_handoff};
+
+/// Cap on each follow-up round trip to the chat service after the delivery
+/// deadline expires (queue inspection and withdrawal). Above the service's
+/// socket write bound so a withdrawal queued behind one stalled write still
+/// lands.
+const SERVICE_ROUNDTRIP_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// How long to wait for the wire echo of a prompt that was already written to
+/// the host when the deadline expired, before reporting it unconfirmed.
+const DISPATCHED_ECHO_GRACE: Duration = Duration::from_secs(1);
 
 /// Audit event name mirroring `coordinator_inbox_delivery_stage` for the chat
 /// backend transport.
@@ -100,7 +113,7 @@ impl ChatDelivery {
         prompt: &str,
         guard: Option<tokio::sync::MutexGuard<'_, ()>>,
     ) -> Result<EnginePromptTurnEnd> {
-        let stages = Arc::new(Stages::new(self.timeout));
+        let stages = Arc::new(Stages::new(self.timeout, &record.spawn_token));
         let service = self.resolve_service(record, &stages)?;
         let mut delivery = service
             .queue_engine_prompt_tracked(prompt.to_owned())
@@ -122,18 +135,40 @@ impl ChatDelivery {
                 Err(anyhow!("{error}"))
             }
             Err(_) => {
-                let wait_reason = service.queue_wait_reason(intent_id).await.ok();
-                let withdrawn = service.withdraw_engine_prompt(intent_id, WithdrawReason::Timeout).await;
-                if matches!(withdrawn, Ok(false)) && matches!(delivery.try_sent(), Some(Ok(()))) {
-                    // Wire echo beat the withdrawal race: the prompt was actually sent.
-                    stages.reached("prompt_sent");
-                    return Ok(delivery.into_turn_end());
+                // The lifecycle lock is already released, so these round trips
+                // only bound the caller. Each is capped so a service stuck on a
+                // blocked host write cannot extend the deadline unboundedly.
+                let wait_reason = tokio::time::timeout(SERVICE_ROUNDTRIP_TIMEOUT, service.queue_wait_reason(intent_id))
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                let withdrawal = tokio::time::timeout(
+                    SERVICE_ROUNDTRIP_TIMEOUT,
+                    service.withdraw_engine_prompt(intent_id, WithdrawReason::Timeout),
+                )
+                .await;
+                match withdrawal {
+                    Ok(Ok(EngineWithdrawal::Withdrawn)) => {
+                        stages.reached("prompt_withdrawn");
+                        Err(stages.expiry_error(wait_reason.as_ref(), true))
+                    }
+                    Ok(Ok(EngineWithdrawal::AlreadyDispatched | EngineWithdrawal::NotPending)) => {
+                        // The prompt is already on the wire (or echoed): it cannot be
+                        // recalled, so wait briefly for the echo instead of reporting
+                        // a withdrawal that did not happen.
+                        match tokio::time::timeout(DISPATCHED_ECHO_GRACE, delivery.wait_sent()).await {
+                            Ok(Ok(())) => {
+                                stages.reached("prompt_sent");
+                                Ok(delivery.into_turn_end())
+                            }
+                            _ => {
+                                stages.reached("prompt_dispatched_unconfirmed");
+                                Err(stages.expiry_error(Some(&EnginePromptWaitReason::AwaitingHostEcho), false))
+                            }
+                        }
+                    }
+                    Ok(Err(_)) | Err(_) => Err(stages.expiry_error(wait_reason.as_ref(), false)),
                 }
-                let was_withdrawn = matches!(withdrawn, Ok(true));
-                if was_withdrawn {
-                    stages.reached("prompt_withdrawn");
-                }
-                Err(stages.expiry_error(wait_reason.as_ref(), was_withdrawn))
             }
         }
     }
@@ -177,7 +212,7 @@ impl HandoffDelivery for ChatDelivery {
         prompt: &str,
         guard: tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<PendingConfirmation> {
-        let stages = Arc::new(Stages::new(self.timeout));
+        let stages = Arc::new(Stages::new(self.timeout, &record.spawn_token));
         let service = self.resolve_service(record, &stages)?;
         let mut delivery = service
             .queue_engine_prompt_tracked(prompt.to_owned())
@@ -244,8 +279,12 @@ impl Drop for WithdrawOnDrop {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 if matches!(
-                    service.withdraw_engine_prompt(intent_id, WithdrawReason::Timeout).await,
-                    Ok(true)
+                    tokio::time::timeout(
+                        SERVICE_ROUNDTRIP_TIMEOUT,
+                        service.withdraw_engine_prompt(intent_id, WithdrawReason::Timeout)
+                    )
+                    .await,
+                    Ok(Ok(EngineWithdrawal::Withdrawn))
                 ) {
                     stages.reached("prompt_withdrawn");
                 }
@@ -259,13 +298,15 @@ impl Drop for WithdrawOnDrop {
 struct Stages {
     started: std::time::Instant,
     timeout: Duration,
+    spawn_token: String,
 }
 
 impl Stages {
-    fn new(timeout: Duration) -> Self {
+    fn new(timeout: Duration, spawn_token: &str) -> Self {
         Self {
             started: std::time::Instant::now(),
             timeout,
+            spawn_token: spawn_token.to_owned(),
         }
     }
 
@@ -274,6 +315,7 @@ impl Stages {
             CHAT_DELIVERY_STAGE_EVENT,
             &json!({
                 "stage": stage,
+                "spawn_token": self.spawn_token,
                 "elapsed_ms": self.started.elapsed().as_millis(),
                 "ts_epoch_ms": boss_engine_utils::epoch_time::now_epoch_ms(),
             }),
@@ -297,7 +339,7 @@ impl Stages {
                 format!("after the request was queued: the coordinator is mid-turn{withdrawn_note}")
             }
             Some(EnginePromptWaitReason::AwaitingHostEcho) => {
-                "after the request was written to the agent host: the agent host did not confirm it before the deadline"
+                "after the request was written to the agent host: the agent host did not confirm it before the deadline, and it may still run"
                     .to_owned()
             }
             Some(EnginePromptWaitReason::HostNotLive { status }) => {

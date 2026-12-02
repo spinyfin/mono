@@ -35,7 +35,7 @@ async fn rpc_fixture(
     (f, read, write, connection)
 }
 
-async fn reset(write: &mut tokio::net::unix::OwnedWriteHalf, token: &str, force: bool) {
+pub(super) async fn reset(write: &mut tokio::net::unix::OwnedWriteHalf, token: &str, force: bool) {
     send_frame(
         write,
         token,
@@ -49,7 +49,7 @@ async fn reset(write: &mut tokio::net::unix::OwnedWriteHalf, token: &str, force:
     .await;
 }
 
-fn stages(token: &str) -> Vec<serde_json::Value> {
+pub(super) fn stages(token: &str) -> Vec<serde_json::Value> {
     let log = std::fs::read_to_string(boss_engine_runtime::audit::default_audit_log_path().unwrap()).unwrap();
     log.lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -57,7 +57,7 @@ fn stages(token: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
-fn report_stages(token: &str) {
+pub(super) fn report_stages(token: &str) {
     let events = stages(token);
     let Some(first) = events
         .iter()
@@ -77,7 +77,7 @@ fn report_stages(token: &str) {
     }
 }
 
-fn stage_gap_ms(events: &[serde_json::Value], from: &str, to: &str) -> i64 {
+pub(super) fn stage_gap_ms(events: &[serde_json::Value], from: &str, to: &str) -> i64 {
     let ts = |name: &str| {
         events
             .iter()
@@ -275,7 +275,7 @@ async fn busy_reset(force: bool, recreation: bool, token: &str) {
 
 // Serialize with audit rotation/path tests while each isolated runtime runs.
 // Keeping the synchronous guard outside block_on avoids blocking async workers.
-fn run_with_audit(future: impl std::future::Future<Output = ()>) {
+pub(super) fn run_with_audit(future: impl std::future::Future<Output = ()>) {
     let _audit = boss_engine_runtime::audit::lock_audit_globals_for_tests();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

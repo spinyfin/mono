@@ -2,284 +2,26 @@
 //! tests exercising the real `ChatDelivery` + `ChatService` over an in-process
 //! mock `boss-agent-host` socket.
 
-use std::collections::HashMap;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use boss_engine_coordinator_chat::{
-    ChatService, ConnectionStatus, CredentialRedactor, Direction, Generation, GenerationStore, HostEndpoint,
-    IntentRecordKind, ServiceConfig, ServiceTuning, WireRecord, WithdrawReason, read_intent_file_if_exists,
+    ChatService, ConnectionStatus, CredentialRedactor, Generation, GenerationStore, HostEndpoint, IntentRecordKind,
+    ServiceConfig, ServiceTuning, WireRecord, WithdrawReason, read_intent_file_if_exists,
 };
+use boss_engine_coordinator_chat_mock_host::MockHost;
 use boss_engine_runtime::coordinator_tmux::chat_backend::{ChatLaunchContext, ChatPreflightProbe, ChatPreflightResult};
 use boss_engine_runtime::coordinator_tmux::chat_delivery::{
     AUTHORIZATION_MARKER_PREFIX, RESET_REQUEST_MARKER_PREFIX, extract_reset_request_id,
 };
 use boss_engine_runtime::coordinator_tmux::reset_handoff::{DELIVERY_FAILED_PREFIX, is_request_pending_for};
 use boss_protocol::{CoordinatorBackend, CoordinatorChatOperation, CoordinatorRecreateReason};
-use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixListener;
-use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::*;
 
-struct MockChatHost {
-    socket_path: PathBuf,
-    sent_prompts: Arc<StdMutex<Vec<(i64, String)>>>,
-    prompt_arrived: Arc<Notify>,
-    pending_replies: Arc<StdMutex<HashMap<i64, oneshot::Sender<Value>>>>,
-    handle: tokio::task::JoinHandle<()>,
-}
-
-impl MockChatHost {
-    fn start(dir: &Path, wire_path: PathBuf, initial_records: Vec<WireRecord>, auto_reply: bool) -> Self {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let socket_path = dir.join("host.sock");
-        let listener = UnixListener::bind(&socket_path).unwrap();
-        let sent_prompts = Arc::new(StdMutex::new(Vec::new()));
-        let prompt_arrived = Arc::new(Notify::new());
-        let pending_replies: Arc<StdMutex<HashMap<i64, oneshot::Sender<Value>>>> =
-            Arc::new(StdMutex::new(HashMap::new()));
-        let journal = Arc::new(StdMutex::new(initial_records));
-
-        let sent_clone = sent_prompts.clone();
-        let arrived_clone = prompt_arrived.clone();
-        let replies_clone = pending_replies.clone();
-        let handle = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let (read_half, write_half) = stream.into_split();
-                let mut reader = BufReader::new(read_half);
-                let mut handshake_line = String::new();
-                if reader.read_line(&mut handshake_line).await.unwrap_or(0) == 0 {
-                    continue;
-                }
-                let handshake: Value = serde_json::from_str(handshake_line.trim()).unwrap();
-                let replay_from = handshake["replay_from"].as_u64().unwrap_or(1);
-                let takeover = handshake["takeover"].as_bool().unwrap_or(false);
-
-                let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
-                let writer_task = tokio::spawn(async move {
-                    let mut write_half = write_half;
-                    while let Some(frame) = out_rx.recv().await {
-                        if write_half.write_all(frame.as_bytes()).await.is_err() {
-                            break;
-                        }
-                    }
-                });
-
-                let existing: Vec<WireRecord> = journal
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|rec| rec.seq >= replay_from)
-                    .cloned()
-                    .collect();
-                for rec in existing {
-                    let _ = out_tx.send(format!("{}\n", serde_json::to_string(&rec).unwrap()));
-                }
-                if takeover {
-                    let _ = out_tx.send("{\"takeover_boundary\":true}\n".to_owned());
-                }
-
-                let mut line = String::new();
-                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
-                    let trimmed = line.trim().to_owned();
-                    line.clear();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let rec = append_wire(&journal, &wire_path, Direction::ToAgent, trimmed.clone());
-                    let _ = out_tx.send(format!("{}\n", serde_json::to_string(&rec).unwrap()));
-
-                    let Ok(parsed) = serde_json::from_str::<Value>(&trimmed) else {
-                        continue;
-                    };
-                    let req_id = parsed["id"].as_i64().unwrap_or(0);
-                    match parsed["method"].as_str() {
-                        Some("initialize") => {
-                            let response = json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "result": {
-                                    "protocolVersion": 1,
-                                    "agentInfo": { "name": "claude-agent-acp", "version": "0.110.0" },
-                                    "_meta": {
-                                        "jetbrains": {
-                                            "air": {
-                                                "version": 1,
-                                                "capabilities": ["backgroundSubagents", "asyncTasks"]
-                                            }
-                                        }
-                                    }
-                                }
-                            });
-                            let rec = append_wire(&journal, &wire_path, Direction::FromAgent, response.to_string());
-                            let _ = out_tx.send(format!("{}\n", serde_json::to_string(&rec).unwrap()));
-                        }
-                        Some("session/new") => {
-                            let response = json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "result": {
-                                    "sessionId": format!("sess-new-{req_id}"),
-                                    "modes": { "availableModes": [{ "id": "auto" }] }
-                                }
-                            });
-                            let rec = append_wire(&journal, &wire_path, Direction::FromAgent, response.to_string());
-                            let _ = out_tx.send(format!("{}\n", serde_json::to_string(&rec).unwrap()));
-                        }
-                        Some("session/set_config_option" | "session/set_mode") => {
-                            let response = json!({ "jsonrpc": "2.0", "id": req_id, "result": {} });
-                            let rec = append_wire(&journal, &wire_path, Direction::FromAgent, response.to_string());
-                            let _ = out_tx.send(format!("{}\n", serde_json::to_string(&rec).unwrap()));
-                        }
-                        Some("session/prompt") => {
-                            let text = parsed["params"]["prompt"][0]["text"]
-                                .as_str()
-                                .unwrap_or_default()
-                                .to_owned();
-                            sent_clone.lock().unwrap().push((req_id, text));
-                            arrived_clone.notify_waiters();
-
-                            if auto_reply {
-                                let response = json!({
-                                    "jsonrpc": "2.0",
-                                    "id": req_id,
-                                    "result": { "stopReason": "end_turn" }
-                                });
-                                let rec = append_wire(&journal, &wire_path, Direction::FromAgent, response.to_string());
-                                let _ = out_tx.send(format!("{}\n", serde_json::to_string(&rec).unwrap()));
-                            } else {
-                                let (tx, rx) = oneshot::channel::<Value>();
-                                replies_clone.lock().unwrap().insert(req_id, tx);
-                                let out_tx = out_tx.clone();
-                                let journal = journal.clone();
-                                let wire_path = wire_path.clone();
-                                tokio::spawn(async move {
-                                    if let Ok(response) = rx.await {
-                                        let rec = append_wire(
-                                            &journal,
-                                            &wire_path,
-                                            Direction::FromAgent,
-                                            response.to_string(),
-                                        );
-                                        let _ = out_tx.send(format!("{}\n", serde_json::to_string(&rec).unwrap()));
-                                    }
-                                });
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                writer_task.abort();
-            }
-        });
-
-        Self {
-            socket_path,
-            sent_prompts,
-            prompt_arrived,
-            pending_replies,
-            handle,
-        }
-    }
-
-    async fn wait_for_prompt_count(&self, expected: usize) -> Vec<(i64, String)> {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let notified = self.prompt_arrived.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                let snapshot = self.sent_prompts.lock().unwrap().clone();
-                if snapshot.len() >= expected {
-                    return snapshot;
-                }
-                notified.await;
-            }
-        })
-        .await
-        .expect("expected prompt did not reach mock chat host")
-    }
-
-    fn finish_prompt(&self, req_id: i64) {
-        let tx = self
-            .pending_replies
-            .lock()
-            .unwrap()
-            .remove(&req_id)
-            .unwrap_or_else(|| panic!("no pending reply for req_id {req_id}"));
-        tx.send(json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": { "stopReason": "end_turn" }
-        }))
-        .unwrap();
-    }
-
-    fn sent_prompts(&self) -> Vec<(i64, String)> {
-        self.sent_prompts.lock().unwrap().clone()
-    }
-}
-
-impl Drop for MockChatHost {
-    fn drop(&mut self) {
-        self.handle.abort();
-    }
-}
-
-fn append_wire(journal: &Arc<StdMutex<Vec<WireRecord>>>, wire_path: &Path, dir: Direction, line: String) -> WireRecord {
-    use std::io::Write;
-    let mut locked = journal.lock().unwrap();
-    let seq = locked.last().map_or(1, |r| r.seq + 1);
-    let rec = WireRecord {
-        seq,
-        ts_ms: 1_700_000_000_000 + seq,
-        dir,
-        line,
-        invalid: None,
-    };
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(wire_path) {
-        let _ = writeln!(file, "{}", serde_json::to_string(&rec).unwrap());
-    }
-    locked.push(rec.clone());
-    rec
-}
-
 fn initial_session_wire() -> Vec<WireRecord> {
-    let entries = [
-        (
-            Direction::ToAgent,
-            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}),
-        ),
-        (
-            Direction::FromAgent,
-            json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"claude-agent-acp","version":"0.110.0"}}}),
-        ),
-        (
-            Direction::ToAgent,
-            json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp"}}),
-        ),
-        (
-            Direction::FromAgent,
-            json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess-chat-1"}}),
-        ),
-    ];
-    entries
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (dir, value))| WireRecord {
-            seq: (idx + 1) as u64,
-            ts_ms: 1_700_000_000_000 + idx as u64,
-            dir,
-            line: value.to_string(),
-            invalid: None,
-        })
-        .collect()
+    boss_engine_coordinator_chat_mock_host::session_established_records("sess-chat-1")
 }
 
 struct OkPreflight;
@@ -305,18 +47,22 @@ impl ChatPreflightProbe for OkPreflight {
 /// giant-struct convention.
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
-struct ChatFixture {
-    state: Arc<ServerState>,
-    sink: Arc<SessionSink>,
-    runner: Arc<LiveCoordinatorRunner>,
-    session_dir: PathBuf,
-    generation: Generation,
-    host: MockChatHost,
-    _replacement_host: MockChatHost,
+pub(super) struct ChatFixture {
+    pub(super) state: Arc<ServerState>,
+    pub(super) sink: Arc<SessionSink>,
+    pub(super) runner: Arc<LiveCoordinatorRunner>,
+    pub(super) session_dir: PathBuf,
+    pub(super) generation: Generation,
+    pub(super) host: MockHost,
+    _replacement_host: MockHost,
     _dir: tempfile::TempDir,
 }
 
-async fn chat_fixture(handoff_timeout: Duration, delivery_timeout: Duration, auto_reply: bool) -> ChatFixture {
+pub(super) async fn chat_fixture(
+    handoff_timeout: Duration,
+    delivery_timeout: Duration,
+    auto_reply: bool,
+) -> ChatFixture {
     let temp = tempfile::tempdir().unwrap();
     let session_dir = temp.path().join("boss-session");
     std::fs::create_dir_all(&session_dir).unwrap();
@@ -334,11 +80,11 @@ async fn chat_fixture(handoff_timeout: Duration, delivery_timeout: Duration, aut
     }
     let sock_dir = temp.path().join("sock-1");
     std::fs::create_dir_all(&sock_dir).unwrap();
-    let host = MockChatHost::start(&sock_dir, generation.wire_path(), initial, auto_reply);
+    let host = MockHost::start(&sock_dir, generation.wire_path(), initial, auto_reply);
 
     let repl_sock_dir = temp.path().join("sock-2");
     std::fs::create_dir_all(&repl_sock_dir).unwrap();
-    let replacement_host = MockChatHost::start(&repl_sock_dir, temp.path().join("repl-wire.jsonl"), Vec::new(), true);
+    let replacement_host = MockHost::start(&repl_sock_dir, temp.path().join("repl-wire.jsonl"), Vec::new(), true);
 
     let runner = Arc::new(LiveCoordinatorRunner::default());
     let cfg = Arc::new(RuntimeConfig::from_parts(

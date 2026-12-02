@@ -69,6 +69,9 @@ const COMMAND_CHANNEL_CAPACITY: usize = 64;
 /// `CatchingUp`.
 pub const DEFAULT_TAKEOVER_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Bound on one socket write to the agent host.
+pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Timings the service runs on. The defaults are what the engine uses; tests
 /// shorten them.
 #[derive(Debug, Clone, bon::Builder)]
@@ -94,6 +97,12 @@ pub struct ServiceTuning {
     /// waiting forever in `CatchingUp`.
     #[builder(default = DEFAULT_TAKEOVER_TIMEOUT)]
     pub takeover_timeout: Duration,
+    /// Bound on a single socket write to the host. A host that stops reading
+    /// would otherwise block the service's command loop indefinitely; on expiry
+    /// the link is dropped and re-established. Must stay well below the engine's
+    /// prompt delivery deadline so withdrawals are processed in time.
+    #[builder(default = DEFAULT_WRITE_TIMEOUT)]
+    pub write_timeout: Duration,
     /// Optional test hook invoked before each socket write; `None` in production.
     pub write_hook: Option<WriteHook>,
     /// Optional predicate evaluated after catch-up (before dispatching queued
@@ -123,6 +132,21 @@ impl fmt::Debug for StalePromptFilter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("StalePromptFilter(..)")
     }
+}
+
+/// Outcome of [`ChatService::withdraw_engine_prompt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineWithdrawal {
+    /// The prompt was still queued and will never be sent.
+    Withdrawn,
+    /// The prompt was already written to the host socket and awaits only its
+    /// wire echo, so the adapter will run it. A `Withdrawn` intent record is
+    /// appended so crash recovery does not re-send it, but this call cannot
+    /// stop the turn.
+    AlreadyDispatched,
+    /// The prompt is not pending: already echoed on the wire, finished,
+    /// previously withdrawn, or unknown.
+    NotPending,
 }
 
 /// Tracks one engine prompt from durable intent-log acceptance through wire
@@ -415,11 +439,15 @@ impl ChatService {
         self.ask(|reply| Command::QueueEngineTracked { text, reply }).await?
     }
 
-    /// Withdraws a still-queued (or dispatched-awaiting-wire) engine prompt
-    /// from the queue so it cannot be sent late. Returns `Ok(true)` when a
-    /// `Withdrawn` intent record was appended and `Ok(false)` when the prompt
-    /// was already in flight on the wire, already finished, or unknown.
-    pub async fn withdraw_engine_prompt(&self, intent_id: u64, reason: WithdrawReason) -> Result<bool, ChatError> {
+    /// Withdraws a still-queued engine prompt so it cannot be sent late. See
+    /// [`EngineWithdrawal`] for the outcomes: a prompt already written to the
+    /// host socket cannot be recalled and is reported as
+    /// [`EngineWithdrawal::AlreadyDispatched`], not as withdrawn.
+    pub async fn withdraw_engine_prompt(
+        &self,
+        intent_id: u64,
+        reason: WithdrawReason,
+    ) -> Result<EngineWithdrawal, ChatError> {
         self.ask(|reply| Command::WithdrawEngine {
             intent_id,
             reason,

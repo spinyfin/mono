@@ -31,8 +31,8 @@ use super::host_link::{ConnectError, HostConnection, HostEndpoint, HostFrame, Li
 use super::lines::{self, PermissionAnswer};
 use super::push::{ChatPush, PushQueue};
 use super::{
-    CancelOutcome, ChatError, ConnectionStatus, EnginePromptDelivery, EnginePromptWaitReason, ReturnedDraft,
-    ServiceTuning,
+    CancelOutcome, ChatError, ConnectionStatus, EnginePromptDelivery, EnginePromptWaitReason, EngineWithdrawal,
+    ReturnedDraft, ServiceTuning,
 };
 use crate::intent::{IntentLog, WithdrawReason};
 use crate::queue::PromptOrigin;
@@ -60,7 +60,7 @@ pub(super) enum Command {
     WithdrawEngine {
         intent_id: u64,
         reason: WithdrawReason,
-        reply: oneshot::Sender<Result<bool, ChatError>>,
+        reply: oneshot::Sender<Result<EngineWithdrawal, ChatError>>,
     },
     QueueWaitReason {
         intent_id: u64,
@@ -326,7 +326,18 @@ impl Actor {
                 let _ = reply.send(self.queue_engine(text).await);
             }
             Command::QueueEngineTracked { text, reply } => {
-                let _ = reply.send(self.queue_engine_tracked(text).await);
+                // Acceptance is the durable intent append. Reply before
+                // dispatching so a host that stalls the socket write cannot
+                // delay the caller's acceptance (and its lifecycle lock).
+                match self.queue_engine_tracked(text) {
+                    Ok(delivery) => {
+                        let _ = reply.send(Ok(delivery));
+                        self.dispatch().await;
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                    }
+                }
             }
             Command::WithdrawEngine {
                 intent_id,
@@ -403,7 +414,7 @@ impl Actor {
         Ok(intent_id)
     }
 
-    async fn queue_engine_tracked(&mut self, text: String) -> Result<EnginePromptDelivery, ChatError> {
+    fn queue_engine_tracked(&mut self, text: String) -> Result<EnginePromptDelivery, ChatError> {
         if let CoordinatorChatConnectionPhase::Failed { reason } = &self.convo.reducer.state().phase {
             return Err(ChatError::NotRunning(reason.clone()));
         }
@@ -423,11 +434,10 @@ impl Actor {
                 finished: Some(finished_tx),
             },
         );
-        self.dispatch().await;
         Ok(EnginePromptDelivery::new(intent_id, sent_rx, finished_rx))
     }
 
-    fn withdraw_engine(&mut self, intent_id: u64, reason: WithdrawReason) -> Result<bool, ChatError> {
+    fn withdraw_engine(&mut self, intent_id: u64, reason: WithdrawReason) -> Result<EngineWithdrawal, ChatError> {
         let queue = self.convo.reducer.queue();
         let in_queued = queue
             .queued()
@@ -437,7 +447,7 @@ impl Actor {
             entry.prompt.intent_id == intent_id && entry.prompt.origin == PromptOrigin::Engine && !entry.withdrawn
         });
         if !in_queued && !in_dispatched {
-            return Ok(false);
+            return Ok(EngineWithdrawal::NotPending);
         }
         let record = self
             .convo
@@ -445,8 +455,14 @@ impl Actor {
             .append_withdrawn(intent_id, reason)
             .map_err(|error| self.storage_failed(&error))?;
         self.convo.reducer.apply_intent_record(&record);
-        self.fail_prompt_watcher(intent_id, ChatError::Rejected("engine prompt was withdrawn".to_owned()));
-        Ok(true)
+        if in_queued {
+            self.fail_prompt_watcher(intent_id, ChatError::Rejected("engine prompt was withdrawn".to_owned()));
+            Ok(EngineWithdrawal::Withdrawn)
+        } else {
+            // Already written to the host: the adapter will run it and its wire
+            // echo still resolves the sent watcher.
+            Ok(EngineWithdrawal::AlreadyDispatched)
+        }
     }
 
     fn queue_wait_reason(&self, intent_id: u64) -> EnginePromptWaitReason {
@@ -848,6 +864,7 @@ impl Actor {
         let write_hook = self.wiring.tuning.write_hook.clone();
         match HostConnection::connect(&self.wiring.endpoint, replay_from, write_hook).await {
             Ok(connection) => {
+                let connection = connection.with_write_timeout(self.wiring.tuning.write_timeout);
                 tracing::info!(
                     generation = self.wiring.generation.id(),
                     replay_from,

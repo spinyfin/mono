@@ -169,6 +169,7 @@ rust_test(
     ),
     shard_count = 7,
     deps = TEST_DEPS + [
+        "//tools/boss/engine/coordinator-chat:mock_host",
         "//tools/boss/engine/pane-summary",
         "//tools/boss/engine/prose-vocabulary",
         "//tools/boss/engine/recovery-fixtures",
