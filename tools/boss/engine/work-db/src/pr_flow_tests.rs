@@ -25,7 +25,7 @@ fn file_count_bypass_approval_text_is_scoped_and_avoids_internal_vocabulary() {
         .answer_type(boss_protocol::OperatorAnswerType::CreatePrerequisiteTask {
             name: "Extract the first PR".into(),
             brief: "Land the first capability as its own PR.".into(),
-            file_count_bypass: Some(boss_protocol::FileCountBypassSpec { files: 48, limit: 30 }),
+            file_count_bypass: Some(boss_protocol::FileCountBypassSpec::new(48, 30)),
             option_labels: Some(boss_protocol::AnswerOptionLabels::split_or_bypass()),
             existing_id: None,
             existing_pr: None,
@@ -36,7 +36,7 @@ fn file_count_bypass_approval_text_is_scoped_and_avoids_internal_vocabulary() {
         .build();
     let text = super::file_count_bypass_authorization_block(
         &question,
-        boss_protocol::FileCountBypassSpec { files: 48, limit: 30 },
+        &boss_protocol::FileCountBypassSpec::new(48, 30),
         "2026-10-23",
     );
     crate::prose_vocabulary::assert_no_forbidden_prose("file-count bypass approval", &text);

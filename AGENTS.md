@@ -60,7 +60,7 @@ Required behavior: fix the real problem — split the oversized file, fix the li
 
 ### `change/file-count` failures: split automatically
 
-Do not bypass the 30-file `change/file-count` limit in `CHECKS.yaml` on your own. Estimate the footprint early; if the change will exceed 30 files, stop adding scope and follow the split protocol in [`tools/boss/docs/change-file-count-protocol.md`](tools/boss/docs/change-file-count-protocol.md). The engine creates the first PR as a prerequisite; it does not offer a file-count bypass.
+Do not bypass the 30-file `change/file-count` limit in `CHECKS.yaml` on your own. Estimate the footprint early; if the change will exceed 30 files, stop adding scope and follow the split protocol in [`tools/boss/docs/change-file-count-protocol.md`](tools/boss/docs/change-file-count-protocol.md). The engine auto-applies a named first PR as a prerequisite. It asks Split / Bypass limit only when the change is still within 20% of the limit and the split is clunky; it asks Yes / No when no coherent split exists.
 
 ## Builder pattern convention
 

@@ -891,35 +891,50 @@ impl<'a> PayloadReader<'a> {
             existing_pr,
         } = question.answer_type
         {
-            let name = self.text_from(
-                "question.answer_type.name",
-                &Value::String(name),
-                MAX_PREREQUISITE_NAME_CHARS,
-            );
-            let brief = self.text_from(
-                "question.answer_type.brief",
-                &Value::String(brief),
-                MAX_LONG_FIELD_CHARS,
-            );
-            let (name, brief) = (name?, brief?);
-            if name.contains(['\n', '\r']) {
-                self.error("question.answer_type.name", "must be a single line");
-            }
-            if let Some(spec) = file_count_bypass
+            if let Some(spec) = &file_count_bypass
                 && let Err(message) = spec.validate()
             {
                 self.error("question.answer_type.file_count_bypass", message);
             }
+            let no_split = file_count_bypass.is_some() && name.trim().is_empty() && brief.trim().is_empty();
+            let (name, brief) = if no_split {
+                (String::new(), String::new())
+            } else if file_count_bypass.is_some() && (name.trim().is_empty() || brief.trim().is_empty()) {
+                self.error(
+                    "question.answer_type.name",
+                    "an over-limit split needs both a prerequisite name and brief, or neither when no coherent split exists",
+                );
+                return None;
+            } else {
+                let name = self.text_from(
+                    "question.answer_type.name",
+                    &Value::String(name),
+                    MAX_PREREQUISITE_NAME_CHARS,
+                );
+                let brief = self.text_from(
+                    "question.answer_type.brief",
+                    &Value::String(brief),
+                    MAX_LONG_FIELD_CHARS,
+                );
+                (name?, brief?)
+            };
+            if name.contains(['\n', '\r']) {
+                self.error("question.answer_type.name", "must be a single line");
+            }
             // The engine owns the wording so the card always reads the same;
-            // whatever the worker sent as `text` is replaced. An over-limit
-            // split is applied by the engine; it is not a two-path question.
-            question.text = match file_count_bypass {
+            // whatever the worker sent as `text` is replaced.
+            question.text = match &file_count_bypass {
+                Some(spec) if no_split => boss_protocol::OperatorAnswerType::no_coherent_split_question_text(spec),
                 Some(spec) => boss_protocol::OperatorAnswerType::file_count_split_question_text(&name, spec),
                 None => boss_protocol::OperatorAnswerType::prerequisite_question_text(&name),
             };
-            // The engine also owns the option names: an ordinary prerequisite
-            // stays Yes/No, an over-limit split has none (it is not asked),
-            // and whatever labels the worker sent are replaced.
+            // Ordinary prerequisite: Yes/No. Near-limit + clunky: Split /
+            // Bypass limit. Auto-split and no-coherent-split: no option
+            // labels (no-split is a genuine Yes/No).
+            let option_labels = file_count_bypass
+                .as_ref()
+                .is_some_and(boss_protocol::FileCountBypassSpec::asks_bypass)
+                .then(boss_protocol::AnswerOptionLabels::split_or_bypass);
             let existing_id = existing_id.and_then(|value| {
                 self.text_from(
                     "question.answer_type.existing_id",
@@ -944,7 +959,7 @@ impl<'a> PayloadReader<'a> {
                 name,
                 brief,
                 file_count_bypass,
-                option_labels: None,
+                option_labels,
                 existing_id,
                 existing_pr,
             };
@@ -1079,6 +1094,14 @@ impl<'a> PayloadReader<'a> {
             &Value::String(question.explanation),
             MAX_LONG_FIELD_CHARS,
         )?;
+        if question.answer_type.no_coherent_split().is_some()
+            && boss_protocol::explanation_section(&question.explanation, "Why no split:").is_none()
+        {
+            self.error(
+                "question.explanation",
+                "a no-coherent-split question must include a nonempty Why no split: section saying why no split exists",
+            );
+        }
         Some(question)
     }
 
@@ -1527,7 +1550,7 @@ mod operator_question_tests {
             boss_protocol::OperatorAnswerType::CreatePrerequisiteTask {
                 name: "Extract the first capability".into(),
                 brief: "Land the first PR.".into(),
-                file_count_bypass: Some(boss_protocol::FileCountBypassSpec { files: 48, limit: 30 }),
+                file_count_bypass: Some(boss_protocol::FileCountBypassSpec::new(48, 30)),
                 option_labels: None,
                 existing_id: None,
                 existing_pr: None,
@@ -1558,11 +1581,94 @@ mod operator_question_tests {
             json!({"files":0,"limit":30}),
             json!({"files":48,"limit":0}),
             json!({"files":29,"limit":30}),
+            json!({"files":48,"limit":30,"split_clunky_reason":"generated types"}),
         ] {
             let mut invalid = payload.clone();
             invalid["question"]["answer_type"]["file_count_bypass"] = spec.clone();
             assert!(validate_payload(ProposalKind::RunDone, &invalid).is_err(), "{spec}");
         }
+    }
+
+    #[test]
+    fn near_limit_clunky_asks_split_or_bypass_and_no_split_requires_why() {
+        let clunky = json!({"outcome":"blocked", "summary":"Slightly over the file-count limit", "question":{
+            "answer_type":{"kind":"create_prerequisite_task",
+                "name":"Extract the first capability",
+                "brief":"Land the first PR.",
+                "file_count_bypass":{"files":33,"limit":30,"split_clunky_reason":"shared generated types"}},
+            "explanation":"Context:\n33 files, limit 30.\nSplit:\nLand the first PR.\nBypass limit:\nKeep one PR.\nRecommendation:\nSplit."
+        }});
+        let canonical = validate_payload(ProposalKind::RunDone, &clunky).unwrap();
+        let parsed: RunDoneProposalPayload = serde_json::from_str(&canonical.canonical_json).unwrap();
+        let question = parsed.question.unwrap();
+        assert!(question.text.contains("33-file"));
+        assert!(question.text.contains("3 files (10%)"));
+        assert!(question.text.contains("shared generated types"));
+        assert!(question.text.contains("Extract the first capability"));
+        assert!(question.answer_type.near_limit_clunky_bypass().is_some());
+        assert!(question.answer_type.over_limit_split().is_none());
+        assert_eq!(
+            question
+                .answer_type
+                .option_labels()
+                .map(|labels| (labels.yes.as_str(), labels.no.as_str())),
+            Some(("Split", "Bypass limit"))
+        );
+
+        let boundary = json!({"outcome":"blocked", "summary":"At the near-limit band", "question":{
+            "answer_type":{"kind":"create_prerequisite_task",
+                "name":"Extract the first capability",
+                "brief":"Land the first PR.",
+                "file_count_bypass":{"files":36,"limit":30,"split_clunky_reason":"shared generated types"}},
+            "explanation":"Context:\n36 files, limit 30.\nSplit:\nLand the first PR.\nBypass limit:\nKeep one PR.\nRecommendation:\nSplit."
+        }});
+        let parsed: RunDoneProposalPayload = serde_json::from_str(
+            &validate_payload(ProposalKind::RunDone, &boundary)
+                .unwrap()
+                .canonical_json,
+        )
+        .unwrap();
+        let question = parsed.question.unwrap();
+        assert!(question.answer_type.near_limit_clunky_bypass().is_some());
+        assert!(question.text.contains("6 files (20%)"));
+
+        let silent = json!({"outcome":"blocked", "summary":"Slightly over", "question":{
+            "answer_type":{"kind":"create_prerequisite_task",
+                "name":"Extract the first capability",
+                "brief":"Land the first PR.",
+                "file_count_bypass":{"files":33,"limit":30}},
+            "explanation":"33 files, limit 30."
+        }});
+        let parsed: RunDoneProposalPayload =
+            serde_json::from_str(&validate_payload(ProposalKind::RunDone, &silent).unwrap().canonical_json).unwrap();
+        let question = parsed.question.unwrap();
+        assert!(question.answer_type.over_limit_split().is_some());
+        assert!(question.answer_type.option_labels().is_none());
+
+        let no_split = json!({"outcome":"blocked", "summary":"No coherent split", "question":{
+            "answer_type":{"kind":"create_prerequisite_task",
+                "name":"",
+                "brief":"",
+                "file_count_bypass":{"files":48,"limit":30}},
+            "explanation":"Context:\nToo tangled.\nWhy no split:\nStorage and protocol share generated types.\nYes:\nKeep one PR.\nNo:\nGo find a split.\nRecommendation:\nYes."
+        }});
+        let parsed: RunDoneProposalPayload = serde_json::from_str(
+            &validate_payload(ProposalKind::RunDone, &no_split)
+                .unwrap()
+                .canonical_json,
+        )
+        .unwrap();
+        let question = parsed.question.unwrap();
+        assert_eq!(
+            question.text,
+            "This 48-file change (limit 30) has no coherent split. Keep it in one PR?"
+        );
+        assert!(question.answer_type.no_coherent_split().is_some());
+        assert!(question.answer_type.option_labels().is_none());
+        let mut missing_why = no_split.clone();
+        missing_why["question"]["explanation"] =
+            json!("Context:\nToo tangled.\nYes:\nKeep one PR.\nNo:\nFind a split.\nRecommendation:\nYes.");
+        assert!(validate_payload(ProposalKind::RunDone, &missing_why).is_err());
     }
 
     #[test]

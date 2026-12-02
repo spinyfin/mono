@@ -595,7 +595,7 @@ fn named_bypass_answer_reaches_the_file_count_bypass_consumer() {
             answer_type: boss_protocol::OperatorAnswerType::CreatePrerequisiteTask {
                 name: "Extract the first capability".to_owned(),
                 brief: "Land the first capability as its own PR.".to_owned(),
-                file_count_bypass: Some(boss_protocol::FileCountBypassSpec { files: 48, limit: 30 }),
+                file_count_bypass: Some(boss_protocol::FileCountBypassSpec::new(48, 30)),
                 option_labels: Some(boss_protocol::AnswerOptionLabels::split_or_bypass()),
                 existing_id: None,
                 existing_pr: None,

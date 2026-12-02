@@ -58,10 +58,10 @@ mod question_fixture;
 use question_fixture::*;
 
 fn question_task(state: &ServerState, id: &str) -> boss_protocol::Task {
-    let boss_work_db::WorkItem::Task(task) = state.work_db.get_work_item(id).unwrap() else {
-        panic!("expected task");
-    };
-    task
+    match state.work_db.get_work_item(id).unwrap() {
+        boss_work_db::WorkItem::Task(task) | boss_work_db::WorkItem::Chore(task) => task,
+        other => panic!("expected a task or chore, got {other:?}"),
+    }
 }
 
 async fn answer_question(state: &Arc<ServerState>, id: &str, value: bool) -> FrontendEvent {

@@ -105,7 +105,7 @@ mod tests {
         OperatorAnswerType::CreatePrerequisiteTask {
             name: "Extract the first PR".into(),
             brief: "Land the first capability.".into(),
-            file_count_bypass: Some(FileCountBypassSpec { files: 48, limit: 30 }),
+            file_count_bypass: Some(FileCountBypassSpec::new(48, 30)),
             option_labels: Some(AnswerOptionLabels::split_or_bypass()),
             existing_id: None,
             existing_pr: None,

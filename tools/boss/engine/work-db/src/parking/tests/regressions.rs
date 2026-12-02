@@ -190,14 +190,12 @@ fn approval_links_parked_prerequisite_without_minting() {
         &mut PendingEvents::new(),
         &tx,
         &task,
-        crate::prerequisite_question::Approval {
-            question: &question,
-            proposed: ("prerequisite", "Fix prerequisite"),
-            answered_at: chrono::DateTime::from_timestamp(1, 0).unwrap(),
-            now: "1",
-            origin: crate::prerequisite_question::SplitOrigin::OwnerApproved,
-            park: true,
-        },
+        crate::prerequisite_question::Approval::builder()
+            .question(&question)
+            .proposed(("prerequisite", "Fix prerequisite"))
+            .answered_at(chrono::DateTime::from_timestamp(1, 0).unwrap())
+            .now("1")
+            .build(),
         crate::task_status_audit::WriteAttribution {
             actor: boss_protocol::LAST_STATUS_ACTOR_HUMAN,
             provenance: None,

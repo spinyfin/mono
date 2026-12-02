@@ -732,7 +732,7 @@ impl WorkDb {
         basis: WorkerFailureBasis,
     ) -> Result<Option<WorkerFailureCompletion>> {
         let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let execution = query_execution(&tx, execution_id).require("execution", execution_id)?;
         if execution.status.is_terminal() {
             return Ok(None);
@@ -817,9 +817,9 @@ impl WorkDb {
             auto_split,
             query_task(&tx, &work_item_id)?.filter(|task| task.deleted_at.is_none()),
         ) {
-            super::prerequisite_question::auto_apply_over_limit_split_in_tx(
+            super::prerequisite_question::try_auto_apply_over_limit_split(
                 &mut pending,
-                &tx,
+                &mut tx,
                 &task,
                 execution_id,
                 question,
@@ -2469,6 +2469,25 @@ pub fn insert_question(
     Ok(())
 }
 
+/// Whether this work item can park on a question or an auto-applied split.
+///
+/// Active and Todo can. A task already blocked awaiting an operator answer
+/// can too: the engine may re-raise after a withdrawal while the task is
+/// still waiting on the human. A progression run is sent to an item that is
+/// already stuck, so any non-terminal open item can park on its question;
+/// `progression_done` moves the item when the run ends. Terminal rows,
+/// deleted rows, and domain holds (`ci_failure`, `merge_conflict`, …) stay
+/// as they are.
+pub(super) fn question_parkable(task: &Task, execution_kind: ExecutionKind) -> bool {
+    if task.deleted_at.is_some() {
+        return false;
+    }
+    let progression_ask = execution_kind == ExecutionKind::Progression && !task.status.is_terminal();
+    progression_ask
+        || matches!(task.status, TaskStatus::Active | TaskStatus::Todo)
+        || (task.status == TaskStatus::Blocked && task.blocked_reason.as_deref() == Some("awaiting_operator_answer"))
+}
+
 /// Persist the pre-transaction observation, rechecking durable eligibility.
 /// Returns the inserted question id when the row was opened (parkable), or
 /// `None` when the task could not park on it.
@@ -2492,22 +2511,9 @@ pub(super) fn insert_question_with_liveness(
     let Some(task) = query_task(conn, &execution.work_item_id)? else {
         return Ok(None);
     };
-    // Open only when the item can actually park on the question. Active and
-    // Todo can. A task already blocked awaiting this same operator answer
-    // can too: the engine may re-raise after a withdrawal while the task is
-    // still waiting on the human. Any other blocked reason, an archived or
-    // deleted item, or a work item that is not a task, is withdrawn as
-    // `task_not_parkable`.
-    // A progression run is sent to an item that is already stuck, so it is
-    // rarely `active` or `todo` (a `blocked` or `in_review` item is the usual
-    // case). Its question is the one human hold for that item, so any open item
-    // can park on it; `progression_done` moves the item when the run ends.
-    let progression_ask = execution.kind == ExecutionKind::Progression && !task.status.is_terminal();
-    let parkable = task.deleted_at.is_none()
-        && (progression_ask
-            || matches!(task.status, TaskStatus::Active | TaskStatus::Todo)
-            || (task.status == TaskStatus::Blocked
-                && task.blocked_reason.as_deref() == Some("awaiting_operator_answer")));
+    // Open only when the item can actually park on the question. Shared with
+    // over-limit auto-split so a helper execution cannot wipe a domain hold.
+    let parkable = question_parkable(&task, execution.kind);
     let stuck_classification = if task.blocked_reason.is_some() || task.dispatch_failed_reason.is_some() {
         let durable = super::stuck_report::classification(conn, &task, None)?;
         if let Some(worker) = worker
@@ -2755,19 +2761,35 @@ impl WorkDb {
                 touched_work_item_ids = effect.touched;
                 dispatch_work_item_id = effect.dispatch;
             }
+            (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::CreatePrerequisiteTask { .. })
+                if question.question.answer_type.no_coherent_split().is_some() =>
+            {
+                let spec = question.question.answer_type.no_coherent_split().expect("guarded");
+                let timestamp = answered_at.format("%Y-%m-%d %H:%M UTC").to_string();
+                let block = file_count_bypass_authorization_block(&question.question, spec, &timestamp);
+                let restart = restart_after_answer_from(
+                    &mut pending,
+                    &tx,
+                    &task,
+                    &question.question,
+                    &block,
+                    RestartOptions::new(&now, suppress_start),
+                    crate::task_status_audit::WriteAttribution { actor, provenance },
+                )?;
+                minted_execution = restart.minted;
+                dispatch_work_item_id = restart.dispatch_work_item_id;
+            }
             (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::CreatePrerequisiteTask { name, brief, .. }) => {
                 let linked = super::prerequisite_question::approve_in_tx(
                     &mut pending,
                     &tx,
                     &task,
-                    super::prerequisite_question::Approval {
-                        question: &question.question,
-                        proposed: (name, brief),
-                        answered_at,
-                        now: &now,
-                        origin: super::prerequisite_question::SplitOrigin::OwnerApproved,
-                        park: true,
-                    },
+                    super::prerequisite_question::Approval::builder()
+                        .question(&question.question)
+                        .proposed((name, brief))
+                        .answered_at(answered_at)
+                        .now(&now)
+                        .build(),
                     crate::task_status_audit::WriteAttribution { actor, provenance },
                 )?;
                 prerequisite_work_item_id = Some(linked.id);
@@ -2861,9 +2883,9 @@ impl WorkDb {
                     file_count_bypass: Some(spec),
                     ..
                 },
-            ) => {
+            ) if question.question.answer_type.no_coherent_split().is_none() => {
                 let timestamp = answered_at.format("%Y-%m-%d %H:%M UTC").to_string();
-                let block = file_count_bypass_authorization_block(&question.question, *spec, &timestamp);
+                let block = file_count_bypass_authorization_block(&question.question, spec, &timestamp);
                 let restart = restart_after_answer_from(
                     &mut pending,
                     &tx,

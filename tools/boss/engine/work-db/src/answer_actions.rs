@@ -771,7 +771,7 @@ mod tests {
             OperatorAnswerType::link_prerequisite_question_text("Land the wiring", Some("acme/widget#9")),
             OperatorAnswerType::file_count_split_question_text(
                 "Storage and migration",
-                FileCountBypassSpec { files: 41, limit: 30 },
+                &FileCountBypassSpec::new(41, 30),
             ),
         ]
     }

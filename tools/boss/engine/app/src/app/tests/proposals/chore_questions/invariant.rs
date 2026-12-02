@@ -412,4 +412,30 @@ async fn over_limit_split_in_review_for_kind(kind: &TaskKind) {
         )
         .unwrap();
     assert_eq!(created, 1, "{kind:?}");
+    let continuation: String = state
+        .work_db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT id FROM tasks
+             WHERE kind = 'revision' AND deleted_at IS NULL
+               AND status = 'blocked' AND blocked_reason = 'dependency'
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let edge: i64 = state
+        .work_db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM work_item_dependencies
+             WHERE dependent_id = ?1 AND relation = 'blocks'
+               AND prerequisite_id IN (SELECT id FROM tasks WHERE name = 'Extract the first capability')",
+            [&continuation],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(edge, 1, "continuation {continuation} {kind:?}");
 }

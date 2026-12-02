@@ -1206,14 +1206,19 @@ The repo owner recorded this answer. It is explicit, human-granted approval for 
 /// bypass reason.
 pub(super) fn file_count_bypass_authorization_block(
     question: &OperatorQuestionView,
-    spec: boss_protocol::FileCountBypassSpec,
+    spec: &boss_protocol::FileCountBypassSpec,
     timestamp: &str,
 ) -> String {
-    // A question asked before options were named records the plain "No".
-    let answer = question
-        .answer_type
-        .option_labels()
-        .map_or("No", |labels| labels.no.as_str());
+    // Split / Bypass limit records the No option. No-coherent-split records Yes
+    // (keep one PR). A question asked before options were named records "No".
+    let answer = if question.answer_type.no_coherent_split().is_some() {
+        "Yes"
+    } else {
+        question
+            .answer_type
+            .option_labels()
+            .map_or("No", |labels| labels.no.as_str())
+    };
     format!(
         "\n\n---\n\n## Repo owner approval ({timestamp})\n\n\
 - **Question the previous worker asked:** {}\n\

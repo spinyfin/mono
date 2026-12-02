@@ -545,7 +545,7 @@ fn static_question_contract_lives_in_generated_rules() {
         "Context:\n",
         "Yes:\n",
         "No:\n",
-        "it does not offer a file-count bypass",
+        "It asks Split / Bypass limit only when the change is still within 20% of the limit",
         "Recommendation:\n",
         "Details:\n",
         "no internal symbols",

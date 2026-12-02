@@ -253,8 +253,8 @@ fn run_done_seam_on_worker_signal_seam_off_teaches_summary_not_blocked_verb() {
     assert!(prompt.contains("The description must stand alone"));
     assert!(prompt.contains("remains only the non-blocking path for nice-to-have work later"));
     assert!(
-        prompt.contains("it does not offer a file-count bypass"),
-        "file-count guidance must auto-split without offering a bypass:\n{prompt}",
+        prompt.contains("It asks Split / Bypass limit only when the change is still within 20% of the limit"),
+        "file-count guidance must ask a bypass only for a near-limit clunky split:\n{prompt}",
     );
     assert!(
         prompt.contains("projected upper-bound file count of the single-PR change"),
@@ -269,9 +269,8 @@ fn run_done_seam_on_worker_signal_seam_off_teaches_summary_not_blocked_verb() {
         "file-count guidance must teach the over-limit split flags:\n{prompt}",
     );
     assert!(
-        !prompt.contains("two buttons named for the actions, Split and Bypass limit")
-            && !prompt.contains("`Split:` and `Bypass limit:` sections instead of `Yes:` and `No:`"),
-        "file-count guidance must not offer Bypass limit as an answer:\n{prompt}",
+        prompt.contains("--split-clunky-reason") && prompt.contains("Why no split:"),
+        "file-count guidance must teach the clunky-split flag and the no-split channel:\n{prompt}",
     );
     assert!(
         prompt.contains("Never apply a file-count bypass without the recorded authorization"),

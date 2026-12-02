@@ -673,12 +673,39 @@ async fn racing_prerequisite_approvals_create_one_task_and_one_edge() {
 const FILE_COUNT_SPLIT_NAME: &str = "Extract the first capability";
 
 pub(super) fn file_count_split_payload() -> Value {
-    json!({"outcome":"blocked", "summary":"The change is 48 files against a limit of 30", "question":{
+    file_count_split_payload_with(48, 30, None)
+}
+
+fn file_count_split_payload_with(files: u32, limit: u32, clunky: Option<&str>) -> Value {
+    let mut spec = json!({"files": files, "limit": limit});
+    if let Some(reason) = clunky {
+        spec["split_clunky_reason"] = json!(reason);
+    }
+    let explanation = if clunky.is_some() {
+        format!(
+            "Context:\nThe change is {files} files against a limit of {limit}.\nSplit:\nLand the first capability as its own PR, then finish the rest.\nBypass limit:\nKeep one PR with a one-time exception.\nRecommendation:\nI recommend Split because the first PR is a coherent cut."
+        )
+    } else {
+        format!(
+            "Context:\nThe change is {files} files against a limit of {limit}.\nRecommendation:\nLand the first capability as its own PR, then finish the rest."
+        )
+    };
+    json!({"outcome":"blocked", "summary": format!("The change is {files} files against a limit of {limit}"), "question":{
         "answer_type":{"kind":"create_prerequisite_task",
             "name": FILE_COUNT_SPLIT_NAME,
             "brief":"Land the first capability as its own PR. The remainder stays on this task.",
+            "file_count_bypass": spec},
+        "explanation": explanation
+    }})
+}
+
+fn no_coherent_split_payload() -> Value {
+    json!({"outcome":"blocked", "summary":"The change is 48 files against a limit of 30", "question":{
+        "answer_type":{"kind":"create_prerequisite_task",
+            "name":"",
+            "brief":"",
             "file_count_bypass":{"files":48,"limit":30}},
-        "explanation":"Context:\nThe change is 48 files against a limit of 30.\nRecommendation:\nLand the first capability as its own PR, then finish the rest."
+        "explanation":"Context:\nThe change is one generated tree.\nWhy no split:\nStorage and protocol share generated types that cannot land separately.\nYes:\nKeep one PR with a one-time exception.\nNo:\nGo find a split along a capability boundary.\nRecommendation:\nYes, because the generated tree is one unit."
     }})
 }
 
@@ -714,6 +741,177 @@ async fn over_limit_split_creates_the_prerequisite_with_no_question() {
             .iter()
             .all(|e| e.status != boss_protocol::ExecutionStatus::Ready)
     );
+}
+
+#[tokio::test]
+async fn near_limit_clunky_split_asks_split_or_bypass() {
+    let (state, _dir, _, task_id) =
+        parked_task_with_question(file_count_split_payload_with(33, 30, Some("shared generated types"))).await;
+    let task = question_task(&state, &task_id);
+    let question = task.operator_question.expect("near-limit clunky must ask");
+    assert!(question.text.contains("33-file"));
+    assert!(question.text.contains("3 files (10%)"));
+    assert!(question.text.contains("shared generated types"));
+    assert!(question.text.contains(FILE_COUNT_SPLIT_NAME));
+    assert!(question.answer_type.near_limit_clunky_bypass().is_some());
+    assert_eq!(
+        question
+            .answer_type
+            .option_labels()
+            .map(|labels| (labels.yes.as_str(), labels.no.as_str())),
+        Some(("Split", "Bypass limit"))
+    );
+    assert_eq!(task.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+    assert!(chore_named(&state, &task.product_id, FILE_COUNT_SPLIT_NAME).is_empty());
+}
+
+#[tokio::test]
+async fn near_limit_clean_split_creates_the_prerequisite_with_no_question() {
+    let (state, _dir, _, task_id) = parked_task_with_question(file_count_split_payload_with(33, 30, None)).await;
+    let task = question_task(&state, &task_id);
+    assert!(task.operator_question.is_none());
+    assert!(state.work_db.list_operator_questions(&task_id).unwrap().is_empty());
+    assert_eq!(task.status, boss_protocol::TaskStatus::Blocked);
+    assert_eq!(task.blocked_reason.as_deref(), Some("dependency"));
+    assert_eq!(chore_named(&state, &task.product_id, FILE_COUNT_SPLIT_NAME).len(), 1);
+}
+
+#[tokio::test]
+async fn near_limit_boundary_clunky_split_asks_split_or_bypass() {
+    let (state, _dir, _, task_id) =
+        parked_task_with_question(file_count_split_payload_with(36, 30, Some("shared generated types"))).await;
+    let task = question_task(&state, &task_id);
+    let question = task.operator_question.expect("36 files is still near the limit");
+    assert!(question.text.contains("36-file"));
+    assert!(question.text.contains("6 files (20%)"));
+    assert!(question.answer_type.near_limit_clunky_bypass().is_some());
+    assert_eq!(task.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+    assert!(chore_named(&state, &task.product_id, FILE_COUNT_SPLIT_NAME).is_empty());
+}
+
+#[tokio::test]
+async fn no_coherent_split_asks_whether_to_keep_one_pr() {
+    let (state, _dir, _, task_id) = parked_task_with_question(no_coherent_split_payload()).await;
+    let task = question_task(&state, &task_id);
+    let question = task.operator_question.expect("no coherent split must ask");
+    assert_eq!(
+        question.text,
+        "This 48-file change (limit 30) has no coherent split. Keep it in one PR?"
+    );
+    assert!(question.answer_type.no_coherent_split().is_some());
+    assert!(question.answer_type.option_labels().is_none());
+    assert_eq!(task.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+    assert!(chore_named(&state, &task.product_id, FILE_COUNT_SPLIT_NAME).is_empty());
+}
+
+#[tokio::test]
+async fn over_limit_split_on_ci_failure_keeps_the_domain_hold() {
+    let (state, _dir, execution, task_id) = live_chore_execution();
+    prepare_workspace_teardown(&state, &execution);
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'ci_failure', blocked_detail = 'build failed'
+             WHERE id = ?1",
+            rusqlite::params![task_id],
+        )
+        .unwrap();
+    submitted(
+        call_with_peer(
+            &state,
+            Some(std::process::id() as libc::pid_t),
+            submit_request(&execution, ProposalKind::RunDone, file_count_split_payload()),
+        )
+        .await,
+    );
+    let task = question_task(&state, &task_id);
+    assert_eq!(task.status, boss_protocol::TaskStatus::Blocked);
+    assert_eq!(task.blocked_reason.as_deref(), Some("ci_failure"));
+    assert_eq!(chore_named(&state, &task.product_id, FILE_COUNT_SPLIT_NAME).len(), 1);
+    assert!(task.description.contains("Over-limit change split automatically"));
+    assert!(state.work_db.list_operator_questions(&task_id).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn over_limit_split_on_a_terminal_parent_does_not_reopen_it() {
+    let (state, _dir, execution, task_id) = live_chore_execution();
+    prepare_workspace_teardown(&state, &execution);
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'done', blocked_reason = NULL WHERE id = ?1",
+            rusqlite::params![task_id],
+        )
+        .unwrap();
+    submitted(
+        call_with_peer(
+            &state,
+            Some(std::process::id() as libc::pid_t),
+            submit_request(&execution, ProposalKind::RunDone, file_count_split_payload()),
+        )
+        .await,
+    );
+    let task = question_task(&state, &task_id);
+    assert_eq!(task.status, boss_protocol::TaskStatus::Done);
+    assert!(chore_named(&state, &task.product_id, FILE_COUNT_SPLIT_NAME).is_empty());
+    let finished = state
+        .work_db
+        .list_executions(Some(&task_id))
+        .unwrap()
+        .into_iter()
+        .find(|item| item.id == execution)
+        .unwrap();
+    assert!(finished.status.is_terminal(), "{:?}", finished.status);
+}
+
+#[tokio::test]
+async fn auto_apply_error_still_terminalizes_the_execution() {
+    let (state, _dir, execution, task_id) = live_chore_execution();
+    prepare_workspace_teardown(&state, &execution);
+    let other = boss_engine_runtime::test_support::create_test_product(&state.work_db);
+    let foreign = state
+        .work_db
+        .create_project(
+            boss_protocol::CreateProjectInput::builder()
+                .product_id(&other.id)
+                .name("Other product project")
+                .no_design_task(true)
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET project_id = ?2, description = ?3 WHERE id = ?1",
+            rusqlite::params![task_id, foreign.id, "x".repeat(501)],
+        )
+        .unwrap();
+    submitted(
+        call_with_peer(
+            &state,
+            Some(std::process::id() as libc::pid_t),
+            submit_request(&execution, ProposalKind::RunDone, file_count_split_payload()),
+        )
+        .await,
+    );
+    let task = question_task(&state, &task_id);
+    assert!(chore_named(&state, &task.product_id, FILE_COUNT_SPLIT_NAME).is_empty());
+    let finished = state
+        .work_db
+        .list_executions(Some(&task_id))
+        .unwrap()
+        .into_iter()
+        .find(|item| item.id == execution)
+        .unwrap();
+    assert!(finished.status.is_terminal(), "{:?}", finished.status);
+    assert_eq!(task.description, "x".repeat(501));
 }
 
 const LINK_PR_URL: &str = "https://github.com/acme/widget/pull/9";

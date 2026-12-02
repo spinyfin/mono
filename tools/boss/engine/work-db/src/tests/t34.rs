@@ -750,7 +750,7 @@ fn answering_a_gated_revision_records_the_answer_and_waits_for_its_gate() {
                 answer_type: boss_protocol::OperatorAnswerType::CreatePrerequisiteTask {
                     name: "Land the first part".into(),
                     brief: "Land the first part of the change.".into(),
-                    file_count_bypass: Some(boss_protocol::FileCountBypassSpec { files: 40, limit: 30 }),
+                    file_count_bypass: Some(boss_protocol::FileCountBypassSpec::new(40, 30)),
                     option_labels: None,
                     existing_id: None,
                     existing_pr: None,

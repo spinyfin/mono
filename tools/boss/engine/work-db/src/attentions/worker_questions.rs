@@ -43,10 +43,17 @@ pub fn create_in_tx(
                 .map_or(("Yes", "No"), |labels| (labels.yes.as_str(), labels.no.as_str()));
             prompt.push_str(&format!("\n\nPrerequisite: {name}\n\n{brief}\n\n{yes} creates or links this prerequisite for the work that handles this answer."));
             if let Some(spec) = question.answer_type.file_count_bypass() {
-                prompt.push_str(&format!(
-                    " {no} authorizes a change/file-count exception for this PR only, up to {} files (limit {}), and the work continues in one PR.",
-                    spec.files, spec.limit
-                ));
+                if question.answer_type.no_coherent_split().is_some() {
+                    prompt.push_str(&format!(
+                        " Yes authorizes a change/file-count exception for this PR only, up to {} files (limit {}), and the work continues in one PR.",
+                        spec.files, spec.limit
+                    ));
+                } else if spec.asks_bypass() {
+                    prompt.push_str(&format!(
+                        " {no} authorizes a change/file-count exception for this PR only, up to {} files (limit {}), and the work continues in one PR.",
+                        spec.files, spec.limit
+                    ));
+                }
             }
             (
                 "yes_no",
@@ -273,11 +280,8 @@ pub(super) fn file_count_bypass_no_spec(
     let Some(record) = stored_question(conn, group)? else {
         return Ok(None);
     };
-    Ok(record
-        .question
-        .answer_type
-        .file_count_bypass()
-        .map(|spec| (record.question, spec)))
+    let spec = record.question.answer_type.file_count_bypass().cloned();
+    Ok(spec.map(|spec| (record.question, spec)))
 }
 
 /// Apply a typed answer to the successor: Yes creates or links a prerequisite;
@@ -311,14 +315,12 @@ pub(super) fn apply_typed_answer_in_tx(
                         pending,
                         conn,
                         &task,
-                        super::super::prerequisite_question::Approval {
-                            question: &record.question,
-                            proposed: (name, brief),
-                            answered_at,
-                            now: &now,
-                            origin: super::super::prerequisite_question::SplitOrigin::OwnerApproved,
-                            park: true,
-                        },
+                        super::super::prerequisite_question::Approval::builder()
+                            .question(&record.question)
+                            .proposed((name, brief))
+                            .answered_at(answered_at)
+                            .now(&now)
+                            .build(),
                         attribution,
                     )?;
                 }
@@ -354,7 +356,7 @@ pub(super) fn apply_typed_answer_in_tx(
     let timestamp = answered_at.format("%Y-%m-%d %H:%M UTC").to_string();
     let block = match successor {
         QuestionSuccessor::Revision => {
-            super::super::pr_flow::file_count_bypass_authorization_block(&question, spec, &timestamp)
+            super::super::pr_flow::file_count_bypass_authorization_block(&question, &spec, &timestamp)
         }
         QuestionSuccessor::FinishedPr | QuestionSuccessor::NoPr => format!(
             "\n\n## Recorded answer ({timestamp})\n\nThe operator answered {} to: {}\n\nThis successor does not continue an open PR from the original work. This answer is context only and grants no authorization for a new PR; exceeding the file-count limit requires fresh approval.\n",
