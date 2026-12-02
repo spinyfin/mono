@@ -347,12 +347,11 @@ impl ProbeDispatchOutcome {
 /// probe takes its turn in the run's queue behind whatever holds the
 /// in-flight slot, and only a delivery somebody explicitly asked for keeps
 /// the right to displace a submitted probe.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ProbeOrigin {
     /// A delivery somebody asked for: `bossctl probe`, `bossctl agents send`,
     /// the coordinator. Its interrupting form may displace a probe that was
     /// already submitted and only awaits its reply.
-    #[default]
     Requested,
     /// An auto-nudge from the completion ladder.
     AutoNudge,
@@ -893,12 +892,55 @@ impl ServerState {
             );
             return false;
         }
-        self.pending_probes
-            .lock()
-            .expect("pending_probes mutex poisoned")
-            .entry(run_id)
-            .or_default()
-            .push_front(probe);
+        let mut pending = self.pending_probes.lock().expect("pending_probes mutex poisoned");
+        let mut probe = probe;
+        let mut superseded = None;
+        if let ProbeOrigin::TaskUpdate(returning) = probe.origin.clone()
+            && let Some(queue) = pending.get_mut(&run_id)
+            && let Some(index) = queue
+                .iter()
+                .position(|queued| matches!(queued.origin, ProbeOrigin::TaskUpdate(_)))
+            && let Some(waiting) = queue.remove(index)
+            && let ProbeOrigin::TaskUpdate(waiting_edit) = &waiting.origin
+        {
+            // The returning notice is the older one: the edit that queued
+            // `waiting` happened while it was out for delivery.
+            let merged = returning.followed_by(waiting_edit);
+            superseded = Some(waiting.probe_id);
+            match merged.notice_text() {
+                Some(text) => {
+                    probe.text = text;
+                    probe.origin = ProbeOrigin::TaskUpdate(merged);
+                }
+                None => {
+                    // The edits cancel out: nothing left to tell the worker.
+                    if queue.is_empty() {
+                        pending.remove(&run_id);
+                    }
+                    drop(pending);
+                    for id in [probe.probe_id.as_str(), superseded.as_deref().unwrap_or_default()] {
+                        self.set_probe_lifecycle_detail(
+                            id,
+                            ProbeDeliveryState::Dropped,
+                            Some(
+                                "a later edit put the task back as the worker last saw it, so there was nothing left to tell it"
+                                    .to_owned(),
+                            ),
+                        );
+                    }
+                    return true;
+                }
+            }
+        }
+        pending.entry(run_id).or_default().push_front(probe);
+        drop(pending);
+        if let Some(id) = superseded {
+            self.set_probe_lifecycle_detail(
+                &id,
+                ProbeDeliveryState::Dropped,
+                Some("folded into the earlier task-update notice that came back to the queue".to_owned()),
+            );
+        }
         true
     }
 
@@ -1068,6 +1110,17 @@ impl ServerState {
         let mut pending = self.pending_probes.lock().expect("pending_probes mutex poisoned");
         let queue = pending.get_mut(run_id)?;
         let position = queue.iter().position(|probe| probe.probe_id == probe_id)?;
+        // Engine messages go out in queue order: one may not overtake an
+        // earlier one. A delivery somebody explicitly asked for keeps its
+        // priority; the refused probe is delivered at the next boundary.
+        if queue[position].origin.is_engine_originated()
+            && queue
+                .iter()
+                .take(position)
+                .any(|earlier| earlier.origin.is_engine_originated())
+        {
+            return None;
+        }
         let probe = queue.remove(position)?;
         if queue.is_empty() {
             pending.remove(run_id);

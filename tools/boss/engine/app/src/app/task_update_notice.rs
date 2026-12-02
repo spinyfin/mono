@@ -2,17 +2,12 @@
 //!
 //! A name or description edit on an active task produces a notice asking the
 //! bound worker to re-read it. The notice is one of the engine's own messages
-//! to that worker, alongside the completion ladder's auto-nudges, and the two
-//! used to reach the pane by different routes: the notice was written (or
-//! interrupted in) directly, outside the run's probe queue, while a nudge went
-//! through it. Neither knew about the other, so a notice arriving while the
-//! worker was answering a nudge cut that reply turn short. The nudge was then
-//! settled as undelivered, the ladder counted a delivery failure, and a few
-//! quick edits to one description failed a healthy worker.
-//!
-//! So a notice travels the same ordered path as every other probe
-//! ("One ordered path for the engine's own messages" in
-//! `tools/boss/docs/worker-liveness-contract.md`):
+//! to that worker, alongside the completion ladder's auto-nudges. It travels
+//! the run's probe queue like the auto-nudges, so neither can cut short the
+//! other's reply turn: an interrupted auto-nudge is settled `Orphaned` and
+//! counted by the ladder as a delivery failure. See "One ordered path for the
+//! engine's own messages" in `tools/boss/docs/worker-liveness-contract.md`
+//! for the incident history. Concretely:
 //!
 //! * it is queued on the run's probe queue, tagged
 //!   [`ProbeOrigin::TaskUpdate`](super::probes::ProbeOrigin), so it holds the
@@ -21,8 +16,9 @@
 //! * at most one waits per run: an edit made while a notice is still queued
 //!   is folded into it ([`ServerState::queue_task_update_probe`]), so the
 //!   worker gets one re-read prompt however many edits piled up;
-//! * a worker busy with its *own* turn is still interrupted for it, as
-//!   before — that is the worker's turn, not the reply to another message.
+//! * a worker busy with its *own* turn is still interrupted for it,
+//!   because that turn is the worker's own work, not a reply to another
+//!   message.
 
 use super::pane_delivery::PaneInputPosture;
 use super::probes::TaskUpdateQueued;
@@ -148,8 +144,9 @@ impl ServerState {
     /// "delivered", "settled with a reason", or "still queued", never lost.
     ///
     /// * While another probe holds the run's in-flight slot — the worker is
-    ///   being handed, or is answering, a nudge or an operator's probe — the
-    ///   notice waits. Interrupting there is what used to fail workers.
+    ///   being handed, or is answering, a nudge or an explicitly requested probe —
+    ///   the notice waits. Interrupting there would settle that probe as
+    ///   undelivered and count a delivery failure against a healthy worker.
     /// * A worker mid-turn on its own work, on a driver that buffers pane
     ///   input, is interrupted and the notice submitted at its prompt.
     /// * Otherwise the queue is drained in order through the ordinary

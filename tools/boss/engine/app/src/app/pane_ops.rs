@@ -269,10 +269,9 @@ impl ServerState {
     /// foreground process buffers stdin is interrupted and brought back to
     /// its prompt before submission, using the shared probe delivery path.
     /// When the guard passes it also verifies the write actually became a queued
-    /// prompt. This was the chore-update auto-notice path implicated
-    /// in the probe-6 incident; that notice now travels the run's probe
-    /// queue instead ([`super::task_update_notice`]), and this is the path
-    /// for text an operator or a recovery flow sends on purpose.
+    /// prompt. This is the path for explicit input and recovery messages;
+    /// the engine's own messages (auto-nudges and task-update notices)
+    /// travel the run's probe queue (see [`super::task_update_notice`]).
     ///
     /// The corrected understanding of that incident (2026-07-13) is
     /// that an unconfirmed write is *not* proof of loss — the text may
