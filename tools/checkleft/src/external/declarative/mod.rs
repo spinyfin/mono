@@ -974,11 +974,15 @@ pub(super) fn ci_bazel_startup_flags() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Per-command bazel flags (`--config=ci-<os>` plus the host-sized disk-cache GC
-/// cap) that CI sets via `CI_BAZEL_FLAGS` (see `.buildkite/steps/ci-env.sh`).
-/// `build` and `cquery` invocations must carry them, or they fall back to the
-/// root `.bazelrc`'s off-CI disk cache and its separate GC cap, so a second
-/// cache fills the same CI filesystem. Unset outside CI.
+/// Per-command bazel flags (`--config=ci-<os>`, the host-sized disk-cache GC
+/// cap, and this step's `--compilation_mode` / `--config=ci-strip`) that CI
+/// sets via `CI_BAZEL_FLAGS` (see `.buildkite/steps/ci-env.sh`).
+/// `build` and `cquery` invocations must carry them so they share the analysis
+/// cache with the rest of the step and write to the same capped disk cache
+/// (without them they fall back to the root `.bazelrc`'s off-CI disk cache
+/// and its separate GC cap, so a second cache fills the same CI filesystem).
+/// They must stay off `query`, which does not register build-configuration
+/// options. Unset outside CI.
 pub(super) fn ci_bazel_flags() -> Vec<String> {
     std::env::var("CI_BAZEL_FLAGS")
         .ok()

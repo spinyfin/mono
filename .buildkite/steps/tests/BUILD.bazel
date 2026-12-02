@@ -59,7 +59,7 @@ sh_test(
 )
 
 # Script-level test for the per-step analysis flags ci-env.sh appends to
-# CI_BAZEL_FLAGS / REPOBIN_BAZEL_FLAGS so tool-install keeps the analysis
+# CI_BAZEL_FLAGS and exports as REPOBIN_BAZEL_BUILD_FLAGS so tool-install keeps the analysis
 # cache. Also greps each CI step that sources ci-env.sh for the matching
 # CI_BAZEL_VERIFY_ONLY / CI_BAZEL_STEP_FLAGS opt-in.
 sh_test(

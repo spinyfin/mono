@@ -29,9 +29,21 @@ pub(crate) fn extra_bazel_flags() -> Vec<String> {
     }
 }
 
+/// Build-configuration flags (`--compilation_mode`, `--config`, `--define`, ...)
+/// that apply to `build` and `cquery` only. `bazel query` does not register
+/// them, so they are kept apart from [`extra_bazel_flags`], which is passed to
+/// every command including `query`.
+fn extra_bazel_build_flags() -> Vec<String> {
+    match std::env::var("REPOBIN_BAZEL_BUILD_FLAGS") {
+        Ok(val) if !val.trim().is_empty() => shell_words::split(&val).unwrap_or_default(),
+        _ => vec![],
+    }
+}
+
 pub(crate) fn default_build_flags() -> Vec<String> {
     let mut flags = vec!["--compilation_mode=opt".to_string()];
     flags.extend(extra_bazel_flags());
+    flags.extend(extra_bazel_build_flags());
     flags
 }
 
@@ -203,31 +215,12 @@ impl BazelAdapter for RealBazel {
         let mut command = Command::new("bazel");
         command
             .args(self.effective_startup_flags_for(repo_root))
-            .arg("build")
-            .arg("--color=no")
-            .arg("--curses=no")
-            .arg("--show_result=0")
-            .arg("--noshow_progress")
-            .arg("--ui_event_filters=-info");
-
-        if output_base.is_some() {
-            // Never clobber the caller workspace's bazel-bin / bazel-out symlinks
-            // when building inside repobin's dedicated output base.
-            command.arg("--experimental_convenience_symlinks=ignore");
-        }
-
-        command
-            // Ensure the top-level binary is materialized on local disk so it can
-            // be copied into the shared binary cache even if a user rc sets
-            // --remote_download_minimal, while keeping intermediate artifacts remote.
-            .arg("--remote_download_outputs=toplevel")
-            // Build repo tools optimized so local runs match release perf.
-            // REPOBIN_BAZEL_FLAGS is appended after this and can override it
-            // (CI passes --compilation_mode=fastbuild so tool-install matches
-            // a fastbuild main build).
-            .arg("--compilation_mode=opt")
-            .args(extra_bazel_flags())
-            .arg(target)
+            .args(build_args(
+                target,
+                output_base.is_some(),
+                &extra_bazel_flags(),
+                &extra_bazel_build_flags(),
+            ))
             .current_dir(repo_root)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -342,15 +335,7 @@ impl BazelAdapter for RealBazel {
     fn resolve_executable(&self, repo_root: &Path, target: &str) -> Result<PathBuf, RepobinError> {
         let output = Command::new("bazel")
             .args(self.effective_startup_flags_for(repo_root))
-            .arg("cquery")
-            .arg("--color=no")
-            .arg("--curses=no")
-            // Same default as build(); REPOBIN_BAZEL_FLAGS can override.
-            .arg("--compilation_mode=opt")
-            .args(extra_bazel_flags())
-            .arg(target)
-            .arg("--output=starlark")
-            .arg("--starlark:expr=target.files_to_run.executable.path if target.files_to_run.executable else ''")
+            .args(cquery_args(target, &extra_bazel_flags(), &extra_bazel_build_flags()))
             .current_dir(repo_root)
             .output()
             .map_err(|source| RepobinError::SpawnBazel {
@@ -416,14 +401,9 @@ impl BazelAdapter for RealBazel {
         // third-party crate files under external repositories (`@repo//...`),
         // which are covered by MODULE.bazel / MODULE.bazel.lock / Cargo.lock in
         // `build_env::compute_env_key`.
-        let query = format!("filter('^//', kind('source file', deps({target})) + buildfiles(deps({target})))");
         let output = Command::new("bazel")
             .args(self.effective_startup_flags_for(repo_root))
-            .arg("query")
-            .arg(&query)
-            .arg("--color=no")
-            .arg("--curses=no")
-            .args(extra_bazel_flags())
+            .args(source_query_args(target, &extra_bazel_flags()))
             .current_dir(repo_root)
             .output()
             .map_err(|source| RepobinError::SpawnBazel {
@@ -454,6 +434,66 @@ impl BazelAdapter for RealBazel {
         }
         Ok(paths)
     }
+}
+
+/// Argv (after startup flags) for the repobin `bazel build`. Build flags go
+/// last so `REPOBIN_BAZEL_BUILD_FLAGS` can override the `--compilation_mode=opt`
+/// default (CI passes the step's mode so the dispatch build matches the main
+/// build).
+fn build_args(target: &str, isolated_output_base: bool, extra_flags: &[String], build_flags: &[String]) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "build",
+        "--color=no",
+        "--curses=no",
+        "--show_result=0",
+        "--noshow_progress",
+        "--ui_event_filters=-info",
+    ]
+    .map(str::to_string)
+    .into();
+    if isolated_output_base {
+        // Never clobber the caller workspace's bazel-bin / bazel-out symlinks
+        // when building inside repobin's dedicated output base.
+        args.push("--experimental_convenience_symlinks=ignore".to_string());
+    }
+    // Ensure the top-level binary is materialized on local disk so it can be
+    // copied into the shared binary cache even if a user rc sets
+    // --remote_download_minimal, while keeping intermediate artifacts remote.
+    args.push("--remote_download_outputs=toplevel".to_string());
+    // Build repo tools optimized so local runs match release perf.
+    args.push("--compilation_mode=opt".to_string());
+    args.extend(extra_flags.iter().cloned());
+    args.extend(build_flags.iter().cloned());
+    args.push(target.to_string());
+    args
+}
+
+/// Argv (after startup flags) for the executable-path `bazel cquery`; same
+/// flag layering as [`build_args`].
+fn cquery_args(target: &str, extra_flags: &[String], build_flags: &[String]) -> Vec<String> {
+    let mut args: Vec<String> = ["cquery", "--color=no", "--curses=no", "--compilation_mode=opt"]
+        .map(str::to_string)
+        .into();
+    args.extend(extra_flags.iter().cloned());
+    args.extend(build_flags.iter().cloned());
+    args.extend([
+        target.to_string(),
+        "--output=starlark".to_string(),
+        "--starlark:expr=target.files_to_run.executable.path if target.files_to_run.executable else ''".to_string(),
+    ]);
+    args
+}
+
+fn source_query_args(target: &str, extra_flags: &[String]) -> Vec<String> {
+    let query = format!("filter('^//', kind('source file', deps({target})) + buildfiles(deps({target})))");
+    let mut args = vec![
+        "query".to_string(),
+        query,
+        "--color=no".to_string(),
+        "--curses=no".to_string(),
+    ];
+    args.extend(extra_flags.iter().cloned());
+    args
 }
 
 pub(crate) fn source_label_to_path(label: &str) -> Option<PathBuf> {
@@ -488,7 +528,9 @@ fn spawn_reader<R: Read + Send + 'static>(
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{RealBazel, resolve_repobin_output_base, source_label_to_path};
+    use super::{
+        RealBazel, build_args, cquery_args, resolve_repobin_output_base, source_label_to_path, source_query_args,
+    };
 
     #[test]
     fn source_label_to_path_conversions() {
@@ -559,5 +601,54 @@ mod tests {
         let flags = bazel.effective_startup_flags_for(Path::new("/repo"));
         assert!(flags.contains(&"--output_base=/tmp/repobin-ob".to_string()));
         assert!(flags.contains(&"--max_idle_secs=1800".to_string()));
+    }
+
+    #[test]
+    fn build_flags_reach_build_and_cquery_but_not_query() {
+        let extra = ["--config=ci-linux".to_string()];
+        let build_flags = ["--compilation_mode=fastbuild", "--config=ci-strip"].map(str::to_string);
+        let target = "//tools/repobin:repobin";
+
+        let build = build_args(target, false, &extra, &build_flags);
+        let cquery = cquery_args(target, &extra, &build_flags);
+        let query = source_query_args(target, &extra);
+
+        for (name, argv) in [("build", &build), ("cquery", &cquery)] {
+            for flag in &build_flags {
+                assert!(argv.contains(flag), "{name} argv missing {flag}: {argv:?}");
+            }
+            assert!(argv.contains(&"--config=ci-linux".to_string()), "{name}: {argv:?}");
+            // Step flags come after the opt default so they override it.
+            let opt = argv.iter().position(|a| a == "--compilation_mode=opt").unwrap();
+            let fast = argv.iter().position(|a| a == "--compilation_mode=fastbuild").unwrap();
+            assert!(opt < fast, "{name}: {argv:?}");
+        }
+        assert_eq!(build.last().map(String::as_str), Some(target));
+        assert!(
+            !query
+                .iter()
+                .any(|a| a.contains("compilation_mode") || a.contains("ci-strip")),
+            "{query:?}"
+        );
+        assert!(query.contains(&"--config=ci-linux".to_string()));
+    }
+
+    #[test]
+    fn query_argv_carries_only_query_safe_repobin_bazel_flags() {
+        // CI puts the OS config, GC cap and remote flags in REPOBIN_BAZEL_FLAGS
+        // (passed to query); the step's --compilation_mode / --config=ci-strip /
+        // --define live in REPOBIN_BAZEL_BUILD_FLAGS, which query never sees.
+        let extra = ["--config=ci-linux", "--experimental_disk_cache_gc_max_size=20G"].map(str::to_string);
+        assert_eq!(
+            source_query_args("//tools/repobin:repobin", &extra),
+            [
+                "query",
+                "filter('^//', kind('source file', deps(//tools/repobin:repobin)) + buildfiles(deps(//tools/repobin:repobin)))",
+                "--color=no",
+                "--curses=no",
+                "--config=ci-linux",
+                "--experimental_disk_cache_gc_max_size=20G",
+            ]
+        );
     }
 }

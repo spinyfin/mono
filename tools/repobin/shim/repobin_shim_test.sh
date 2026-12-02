@@ -157,6 +157,15 @@ run_in "$ws" bash tools/repobin/shim/install-workspace-shims.sh
 grep -q 'bin/ ready (0 installed, 3 already present)' "$tmp/stdout" || fail "installer is not idempotent: $(cat "$tmp/stdout")"
 pass "installer is idempotent"
 
+# 1b. REPOBIN_BAZEL_BUILD_FLAGS (step flags) reaches the shim's bazel build.
+rm -f "$bazel_log"
+run_in "$ws" env REPOBIN_BAZEL_BUILD_FLAGS="--compilation_mode=fastbuild --config=ci-strip" bin/checkleft --version
+[[ $rc -eq 0 ]] || fail "bin/checkleft with step build flags exited $rc: $(cat "$tmp/stderr")"
+grep -q -- '--compilation_mode=fastbuild --config=ci-strip' "$bazel_log" || fail "shim dropped REPOBIN_BAZEL_BUILD_FLAGS: $(cat "$bazel_log")"
+run_in "$ws" env REPOBIN_BAZEL_BUILD_FLAGS=" " bin/checkleft --version
+[[ $rc -eq 0 ]] || fail "whitespace-only REPOBIN_BAZEL_BUILD_FLAGS exited $rc: $(cat "$tmp/stderr")"
+pass "REPOBIN_BAZEL_BUILD_FLAGS is forwarded to the shim build (whitespace-only is safe)"
+
 # 2. bin/checkleft dispatches through repobin built from this checkout.
 rm -f "$repobin_log" "$decoy_marker" "$bazel_log"
 run_in "$ws" bin/checkleft run --verbose
@@ -380,6 +389,23 @@ run_in "$cached_ws_b" env REPOBIN_CACHE_DIR="$shared_cache" bin/checkleft run
 [[ $rc -eq 0 ]] || fail "rebuild after source edit failed ($rc): $(cat "$tmp/stderr")"
 [[ -f "$bazel_log" ]] || fail "source edit did not trigger a bazel rebuild"
 pass "repobin source edit invalidates shim cache and rebuilds"
+
+# 16b. Step build flags participate in the bootstrap cache identity. Start from
+# the warm, cache-eligible workspace above, then change only the step flags.
+for step_flags in "--compilation_mode=fastbuild --config=ci-strip" "--compilation_mode=opt --config=ci-strip" "--compilation_mode=opt --config=ci-strip --define=feature=on"; do
+  rm -f "$bazel_log" "$repobin_log"
+  run_in "$cached_ws_a" env REPOBIN_CACHE_DIR="$shared_cache" REPOBIN_BAZEL_BUILD_FLAGS="$step_flags" bin/checkleft run
+  [[ $rc -eq 0 ]] || fail "step-flags cache miss failed ($rc): $(cat "$tmp/stderr")"
+  [[ -f "$bazel_log" ]] || fail "changed step build flags reused a stale bootstrap"
+  grep -q -- "$step_flags" "$bazel_log" \
+    || fail "bootstrap did not receive step build flags: $(cat "$bazel_log")"
+
+  rm -f "$bazel_log" "$repobin_log"
+  run_in "$cached_ws_a" env PATH="$decoy_dir:$nobazel_dir" REPOBIN_CACHE_DIR="$shared_cache" REPOBIN_BAZEL_BUILD_FLAGS="$step_flags" bin/checkleft run
+  [[ $rc -eq 0 ]] || fail "identical step-flags warm hit failed ($rc): $(cat "$tmp/stderr")"
+  [[ ! -e "$bazel_log" ]] || fail "identical step build flags unexpectedly invoked bazel"
+done
+pass "step build flag changes rebuild bootstrap; identical values hit cache"
 
 # 17. Concurrent workspaces on a cold shim cache share a single bazel build.
 slow_dir="$tmp/slow-fakebin"

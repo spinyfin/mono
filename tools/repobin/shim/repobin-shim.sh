@@ -45,7 +45,8 @@
 #     actually ran.
 #
 # Honors the same bazel env knobs repobin does: CI_BAZEL_STARTUP_FLAGS
-# (startup options), REPOBIN_BAZEL_FLAGS (build/cquery options),
+# (startup options), REPOBIN_BAZEL_FLAGS (options for every bazel command),
+# REPOBIN_BAZEL_BUILD_FLAGS (build/cquery-only options),
 # REPOBIN_CACHE_DIR, REPOBIN_NO_DISPATCH_CACHE, REPOBIN_OUTPUT_BASE, and
 # REPOBIN_NO_DEDICATED_OUTPUT_BASE.
 #
@@ -311,6 +312,13 @@ if [[ -n "${REPOBIN_BAZEL_FLAGS:-}" ]]; then
   # shellcheck disable=SC2206
   build_flags=(${REPOBIN_BAZEL_FLAGS})
   set +f
+fi
+if [[ -n "${REPOBIN_BAZEL_BUILD_FLAGS:-}" ]]; then
+  set -f
+  # shellcheck disable=SC2206
+  step_build_flags=(${REPOBIN_BAZEL_BUILD_FLAGS})
+  set +f
+  build_flags+=(${step_build_flags[@]+"${step_build_flags[@]}"})
 fi
 
 repo_id="$(compute_repo_id)"
@@ -580,7 +588,7 @@ compute_shim_key() {
   rc_lines="$(collect_effective_bazelrc_lines)"
 
   {
-    printf 'shim-v3\nos=%s\n' "$(uname -sm 2>/dev/null || echo unknown)"
+    printf 'shim-v4\nos=%s\n' "$(uname -sm 2>/dev/null || echo unknown)"
     if [[ "$(uname -s 2>/dev/null || true)" == "Darwin" && -L /var/db/xcode_select_link ]] && command -v perl >/dev/null 2>&1; then
       local xcode_link=""
       xcode_link="$(perl -e 'print readlink("/var/db/xcode_select_link") // ""')"
@@ -598,7 +606,9 @@ compute_shim_key() {
     fi
     printf 'extra_isolated=%s\n' "${extra_isolated_build_flags[*]+"${extra_isolated_build_flags[*]}"}"
     printf 'ci_startup=%s\n' "${CI_BAZEL_STARTUP_FLAGS:-}"
-    printf 'bazel_flags=%s\n' "${REPOBIN_BAZEL_FLAGS:-}"
+    if [[ ${#build_flags[@]} -gt 0 ]]; then
+      printf 'build_flag=%s\n' "${build_flags[@]}"
+    fi
     printf 'dev_dir=%s\nsdkroot=%s\n' "${DEVELOPER_DIR:-}" "${SDKROOT:-}"
     printf '%s\n' "$rc_lines"
 

@@ -64,7 +64,8 @@ if ! (
   unset CI_BAZEL_STEP_FLAGS
   step_flags="$(ci_resolve_bazel_step_flags)"
   CI_BAZEL_FLAGS="--config=ci-linux --experimental_disk_cache_gc_max_size=100G ${step_flags}"
-  REPOBIN_BAZEL_FLAGS="$CI_BAZEL_FLAGS"
+  REPOBIN_BAZEL_FLAGS="--config=ci-linux --experimental_disk_cache_gc_max_size=100G"
+  REPOBIN_BAZEL_BUILD_FLAGS="$step_flags"
   CI_BAZEL_VERIFY_ONLY_FLAGS="--remote_download_minimal"
 
   # 1. Bootstrap: bazel build $CI_BAZEL_FLAGS //tools/repobin:repobin
@@ -72,9 +73,9 @@ if ! (
   # shellcheck disable=SC2206
   bootstrap_args=($CI_BAZEL_FLAGS)
 
-  # 2. Repobin: bazel build --compilation_mode=opt $REPOBIN_BAZEL_FLAGS <targets>
+  # 2. Repobin: bazel build --compilation_mode=opt $REPOBIN_BAZEL_FLAGS $REPOBIN_BAZEL_BUILD_FLAGS <targets>
   # shellcheck disable=SC2206
-  repobin_tail=($REPOBIN_BAZEL_FLAGS)
+  repobin_tail=($REPOBIN_BAZEL_FLAGS $REPOBIN_BAZEL_BUILD_FLAGS)
   repobin_args=(--compilation_mode=opt "${repobin_tail[@]}")
 
   # 3. Verify-only main: run the real bazel_verify_only() from ci-env.sh
