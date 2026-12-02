@@ -43,7 +43,7 @@ The full design is at [`tools/boss/docs/designs/boss-ci-buildkite-pipeline-mirro
 
 ## Merge queue cancellation
 
-The `flunge/mono` pipeline uses Buildkite's [native GitHub merge queue integration](https://buildkite.com/docs/pipelines/tutorials/github-merge-queue). In **Pipeline Settings > GitHub > Merge queue checks**, enable **Build merge queues** and **Cancel builds for destroyed merge groups**. The repository's Buildkite webhook must subscribe to **Merge groups** (`merge_group`) events.
+When `spinyfin/mono` uses GitHub's native merge queue, the `flunge/mono` pipeline uses Buildkite's [native GitHub merge queue integration](https://buildkite.com/docs/pipelines/tutorials/github-merge-queue). In **Pipeline Settings > GitHub > Merge queue checks**, enable **Build merge queues** and **Cancel builds for destroyed merge groups**. The repository's Buildkite webhook must subscribe to **Merge groups** (`merge_group`) events. (Once `spinyfin/mono` cuts over to the Trunk merge queue per [`tools/boss/docs/runbooks/mono-trunk-cutover.md`](../tools/boss/docs/runbooks/mono-trunk-cutover.md), GitHub stops emitting `merge_group` events and these Buildkite provider settings can be turned off, though they are harmless left on.)
 
 These settings live in Buildkite, outside `pipeline.yml`. The checked-in [`merge-queue-provider-settings.json`](merge-queue-provider-settings.json) is the minimal [pipeline API update](https://buildkite.com/docs/apis/rest-api/pipelines#update-a-pipeline) payload. An administrator with pipeline write access can apply it using `bk` configured for the `flunge` organization:
 
@@ -239,9 +239,9 @@ diff -u /tmp/build-a.txt /tmp/build-b.txt
 
 Look for spawns whose `cache_hit` flipped from `true` to `false`, and compare their `inputs` digests, `command_args`, and `environment_variables` in the diff.
 
-## Required checks (branch protection)
+## Required checks (branch protection and Trunk merge queue)
 
-Required checks are managed via branch protection rules. The check names buildkite reports are `buildkite/mono/<step-key>`, e.g. `buildkite/mono/bazel-build-test`. Treat these as a public contract — renaming a step key in `pipeline.yml` requires updating branch protection in lockstep.
+Required checks are managed via GitHub branch protection rules on `main` (PR head) and the Trunk merge queue's required-status list (construction branches). The check names Buildkite reports are `buildkite/mono/<step-key>` — `buildkite/mono/bazel-build-test`, `buildkite/mono/mac-app-build`, and `buildkite/mono/checks`. Treat these as a public contract — renaming a step key in `pipeline.yml` requires updating [`REQUIRED_CHECKS.md`](REQUIRED_CHECKS.md), GitHub branch protection, and Trunk in lockstep. See [`tools/boss/docs/runbooks/mono-trunk-cutover.md`](../tools/boss/docs/runbooks/mono-trunk-cutover.md) for the Trunk queue configuration and cutover steps.
 
 ## Status
 

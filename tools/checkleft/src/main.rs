@@ -14,6 +14,7 @@ use checkleft::annotate::{Annotation, annotation_from_finding, cap_gha_annotatio
 use checkleft::change_detection::environment::{CiEnvironment, resolve_head_sha, resolve_owner_repo};
 use checkleft::change_detection::merge_queue::{is_merge_queue_branch, pr_numbers_from_branch};
 use checkleft::change_detection::scenario::Scenario;
+use checkleft::change_detection::trunk_branch::{self, is_trunk_queue_branch};
 use checkleft::change_detection::{
     ChangeOverrides, ChangePlan, ChangesetUndetermined, base_revision_from_plan, resolve_change_plan,
 };
@@ -1907,13 +1908,14 @@ async fn resolve_pr_description_with_github(
         };
     }
 
-    // Level 3a: a GitHub merge-queue build's branch is a synthetic value
-    // (`gh-readonly-queue/<target>/pr-<N>-<sha>`) that encodes the PR number
-    // directly. It is not a real head branch a branch→PR API lookup could
-    // resolve (see `detect_current_branch`'s filter below), so recover the
-    // number from the branch name itself and skip straight to fetching that
-    // PR's description — this is what makes bypass directives declared in
-    // the PR body reachable on the one CI context that otherwise drops them.
+    // Level 3a: a merge-queue build's branch is a synthetic value — GitHub's
+    // `gh-readonly-queue/<target>/pr-<N>-<sha>` or Trunk's
+    // `trunk-<kind>/pr-<N>/<rest>` — that encodes the PR number directly. It
+    // is not a real head branch a branch→PR API lookup could resolve (see
+    // `detect_current_branch`'s filter below), so recover the number from the
+    // branch name itself and skip straight to fetching that PR's description —
+    // this is what makes bypass directives declared in the PR body reachable
+    // on the one CI context that otherwise drops them.
     let merge_queue_pr_numbers = pr_numbers_for_description(env);
     if !merge_queue_pr_numbers.is_empty() {
         info!(
@@ -1965,6 +1967,10 @@ async fn resolve_pr_description_with_github(
     }
 }
 
+fn is_synthetic_queue_branch(branch: &str) -> bool {
+    is_merge_queue_branch(branch) || is_trunk_queue_branch(branch)
+}
+
 /// Detect the name of the current branch for Level 3b PR lookup (branch→PR
 /// API search). Only reached after [`resolve_pr_description`]'s Level 3a has
 /// already tried and failed to recover a PR number directly from a
@@ -1976,19 +1982,21 @@ async fn resolve_pr_description_with_github(
 ///    parsed from `GITHUB_REF` (push events).
 /// 3. VCS fallback: `git branch --show-current` / jj bookmark.
 fn detect_current_branch(env: &CiEnvironment, vcs: &Vcs) -> Option<String> {
-    branch_from_ci_env(env).or_else(|| normalize_optional_description(vcs.current_branch().ok()))
+    branch_from_ci_env(env)
+        .or_else(|| normalize_optional_description(vcs.current_branch().ok()).filter(|b| !is_synthetic_queue_branch(b)))
 }
 
 /// Resolve a branch name from CI variables only, without consulting VCS.
 fn branch_from_ci_env(env: &CiEnvironment) -> Option<String> {
     // Buildkite always exposes the branch; skip merge-queue synthetic
-    // branches — they are not a real head branch a branch→PR API search
-    // could ever match, so a real PR number (if any) must have already been
-    // recovered directly from the merge-queue branch before this is reached.
+    // branches (GitHub `gh-readonly-queue/` and Trunk `trunk-<kind>/pr-<N>/`)
+    // — they are not a real head branch a branch→PR API search could ever
+    // match, so a real PR number (if any) must have already been recovered
+    // directly from the queue branch before this is reached.
     if let Some(branch) = env
         .buildkite_branch
         .as_deref()
-        .filter(|b| !is_merge_queue_branch(b))
+        .filter(|b| !is_synthetic_queue_branch(b))
         .and_then(|b| normalize_optional_description(Some(b.to_owned())))
     {
         return Some(branch);
@@ -2005,7 +2013,7 @@ fn branch_from_ci_env(env: &CiEnvironment) -> Option<String> {
         .as_deref()
         .and_then(|r| r.strip_prefix("refs/heads/"))
         .map(|b| b.trim().to_owned())
-        .filter(|b| !b.is_empty())
+        .filter(|b| !b.is_empty() && !is_synthetic_queue_branch(b))
     {
         return Some(branch);
     }
@@ -2013,15 +2021,24 @@ fn branch_from_ci_env(env: &CiEnvironment) -> Option<String> {
     None
 }
 
-/// Select the PRs whose descriptions can be fetched directly from CI context.
+/// Select the PRs whose descriptions can be fetched directly from a synthetic
+/// merge-queue branch name (GitHub `gh-readonly-queue/<target>/pr-<N>-...` or
+/// Trunk `trunk-<kind>/pr-<N>/...`).
 ///
-/// A merge queue may batch PRs, so retain every encoded number rather than
-/// silently treating the first PR body as the group's only bypass surface.
+/// A GitHub merge group may batch PRs, so retain every encoded number rather
+/// than silently treating the first PR body as the group's only bypass surface.
 fn pr_numbers_for_description(env: &CiEnvironment) -> Vec<String> {
-    env.buildkite_branch
-        .as_deref()
-        .map(pr_numbers_from_branch)
-        .unwrap_or_default()
+    let gha_branch = env.github_ref.as_deref().and_then(|r| r.strip_prefix("refs/heads/"));
+    for branch in [env.buildkite_branch.as_deref(), gha_branch].into_iter().flatten() {
+        let gh_prs = pr_numbers_from_branch(branch);
+        if !gh_prs.is_empty() {
+            return gh_prs;
+        }
+        if let Some(pr) = trunk_branch::pr_number_from_branch(branch) {
+            return vec![pr];
+        }
+    }
+    Vec::new()
 }
 
 fn init_tracing(verbose: u8, log_level: Option<LogLevel>, log_file: Option<PathBuf>) -> Result<()> {
@@ -2150,12 +2167,13 @@ fn resolve_ref_for_upload(env: &CiEnvironment, vcs: &Vcs) -> Option<String> {
         return Some(format!("refs/pull/{pr}/merge"));
     }
 
-    // The synthetic merge-queue commit is on this branch, not on GitHub's
+    // The synthetic merge-queue commit (GitHub `gh-readonly-queue/...` or Trunk
+    // `trunk-<kind>/pr-<N>/...`) is on this branch, not on GitHub's
     // independently computed refs/pull/{N}/merge ref.
     if let Some(branch) = env
         .buildkite_branch
         .as_deref()
-        .filter(|branch| is_merge_queue_branch(branch))
+        .filter(|branch| is_synthetic_queue_branch(branch))
     {
         return Some(format!("refs/heads/{branch}"));
     }
@@ -2164,7 +2182,7 @@ fn resolve_ref_for_upload(env: &CiEnvironment, vcs: &Vcs) -> Option<String> {
     if let Some(branch) = env
         .buildkite_branch
         .as_deref()
-        .filter(|b| !b.is_empty() && !is_merge_queue_branch(b))
+        .filter(|b| !b.is_empty() && !is_synthetic_queue_branch(b))
     {
         return Some(format!("refs/heads/{branch}"));
     }

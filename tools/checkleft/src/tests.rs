@@ -583,6 +583,35 @@ fn detect_current_branch_skips_merge_queue_branch() {
     assert_eq!(branch_from_ci_env(&env).as_deref(), Some("feature-branch"));
 }
 
+#[test]
+fn detect_current_branch_skips_trunk_queue_branch() {
+    let bk_env = CiEnvironment {
+        buildkite: true,
+        buildkite_branch: Some("trunk-merge/pr-42/550e8400-e29b-41d4-a716-446655440000".to_owned()),
+        github_head_ref: Some("feature-branch".to_owned()),
+        ..Default::default()
+    };
+    assert_eq!(branch_from_ci_env(&bk_env).as_deref(), Some("feature-branch"));
+
+    let gha_env = CiEnvironment {
+        github_actions: true,
+        github_ref: Some("refs/heads/trunk-merge/pr-42/550e8400-e29b-41d4-a716-446655440000".to_owned()),
+        ..Default::default()
+    };
+    assert_eq!(branch_from_ci_env(&gha_env), None);
+
+    // Ordinary developer branches that happen to start with `trunk-` must not be filtered.
+    let dev_branch_env = CiEnvironment {
+        buildkite: true,
+        buildkite_branch: Some("trunk-migration/docs".to_owned()),
+        ..Default::default()
+    };
+    assert_eq!(
+        branch_from_ci_env(&dev_branch_env).as_deref(),
+        Some("trunk-migration/docs")
+    );
+}
+
 // --- merge-queue PR description selection ---
 
 #[test]
@@ -632,6 +661,34 @@ fn pr_numbers_for_description_uses_all_merge_group_prs() {
     );
 }
 
+#[test]
+fn pr_numbers_for_description_recovers_trunk_queue_pr_number() {
+    for (branch, expected) in [
+        ("trunk-merge/pr-42/550e8400-e29b-41d4-a716-446655440000", "42"),
+        ("trunk-temp/pr-978/550e8400-e29b-41d4-a716-446655440000", "978"),
+        (
+            "trunk-conflict-investigation/pr-7/550e8400-e29b-41d4-a716-446655440000/abc123",
+            "7",
+        ),
+    ] {
+        let env = CiEnvironment {
+            buildkite: true,
+            buildkite_pull_request: Some("false".to_owned()),
+            buildkite_branch: Some(branch.to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(pr_numbers_for_description(&env), [expected], "{branch}");
+    }
+
+    let gha_env = CiEnvironment {
+        github_actions: true,
+        github_event_name: Some("push".to_owned()),
+        github_ref: Some("refs/heads/trunk-merge/pr-99/550e8400-e29b-41d4-a716-446655440000".to_owned()),
+        ..Default::default()
+    };
+    assert_eq!(pr_numbers_for_description(&gha_env), ["99"]);
+}
+
 // --- resolve_ref_for_upload merge-queue branch ---
 
 #[test]
@@ -657,6 +714,28 @@ fn resolve_ref_for_upload_uses_synthetic_merge_queue_branch() {
         Some("refs/heads/gh-readonly-queue/main/pr-2621-3f022644be91".to_owned())
     );
     assert_eq!(resolve_head_sha(&env, None).as_deref(), Some("synthetic-merge-sha"));
+}
+
+#[test]
+fn resolve_ref_for_upload_uses_synthetic_trunk_queue_branch() {
+    use checkleft::vcs::Vcs;
+
+    let env = CiEnvironment {
+        buildkite: true,
+        buildkite_branch: Some("trunk-merge/pr-2621/550e8400-e29b-41d4-a716-446655440000".to_owned()),
+        buildkite_pull_request: Some("false".to_owned()),
+        buildkite_commit: Some("synthetic-trunk-sha".to_owned()),
+        ..Default::default()
+    };
+    let temp = tempfile::tempdir().expect("temp dir");
+    checkleft::test_git::init_repo_with_branch(temp.path(), "main");
+    let vcs = Vcs::detect(temp.path()).expect("detect vcs");
+
+    assert_eq!(
+        resolve_ref_for_upload(&env, &vcs),
+        Some("refs/heads/trunk-merge/pr-2621/550e8400-e29b-41d4-a716-446655440000".to_owned())
+    );
+    assert_eq!(resolve_head_sha(&env, None).as_deref(), Some("synthetic-trunk-sha"));
 }
 
 #[test]
@@ -1178,6 +1257,40 @@ async fn resolve_pr_description_marks_partial_merge_queue_fetch_unavailable() {
     assert!(
         matches!(resolution, PrDescriptionResolution::Unavailable { ref reason } if reason.contains("HTTP 500")),
         "unavailable result must preserve the GitHub failure reason: {resolution:?}"
+    );
+}
+
+#[tokio::test]
+async fn resolve_pr_description_fetches_pr_body_for_trunk_queue_branch() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/pulls/42"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"body":"BYPASS_FILE_SIZE=generated"}"#))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (_temp, vcs) = vcs_for_pr_description_resolution_test();
+    let env = CiEnvironment {
+        buildkite: true,
+        buildkite_pull_request: Some("false".to_owned()),
+        buildkite_branch: Some("trunk-merge/pr-42/550e8400-e29b-41d4-a716-446655440000".to_owned()),
+        ..Default::default()
+    };
+
+    let resolution = resolve_pr_description_with_github(
+        "o/r",
+        None,
+        &env,
+        &vcs,
+        GithubApiContext::testing(&server.uri(), Duration::from_secs(1)),
+        Some("token"),
+    )
+    .await
+    .expect("trunk queue branch should resolve PR description directly");
+
+    assert_eq!(
+        resolution,
+        PrDescriptionResolution::Resolved("BYPASS_FILE_SIZE=generated".to_owned())
     );
 }
 
