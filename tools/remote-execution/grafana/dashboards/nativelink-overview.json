@@ -83,7 +83,7 @@
       "type": "stat",
       "gridPos": {
         "h": 6,
-        "w": 6,
+        "w": 5,
         "x": 0,
         "y": 2
       },
@@ -107,13 +107,13 @@
             "type": "prometheus",
             "uid": "PBFA97CFB590B2093"
           },
-          "expr": "sum(increase(nativelink_execution_stage_transitions_total{execution_stage=\"completed\"}[5m]))",
-          "legendFormat": "Completed",
+          "expr": "sum(rate(nativelink_execution_stage_transitions_total{execution_stage=\"completed\"}[5m])) * 60",
+          "legendFormat": "Completed / min",
           "refId": "A"
         }
       ],
-      "title": "Executions (5m)",
-      "description": "Counted from the hub's stage-transition counter, which is accurate. Upstream built this panel on a per-action counter that stops labelling after 2,000 distinct action/worker pairs and then reads as zero.",
+      "title": "Actions completed / min",
+      "description": "Per-minute action completion rate over the last 5 minutes, counted from the hub's stage-transition counter (which is accurate; the upstream per-action counter stops labelling after 2,000 distinct action/worker pairs and then reads as zero).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -128,7 +128,8 @@
                 "value": null
               }
             ]
-          }
+          },
+          "unit": "suffix:/min"
         },
         "overrides": []
       }
@@ -162,8 +163,8 @@
       },
       "gridPos": {
         "h": 6,
-        "w": 6,
-        "x": 6,
+        "w": 4,
+        "x": 5,
         "y": 2
       },
       "id": 3,
@@ -198,8 +199,8 @@
       "type": "stat",
       "gridPos": {
         "h": 6,
-        "w": 6,
-        "x": 12,
+        "w": 5,
+        "x": 9,
         "y": 2
       },
       "id": 4,
@@ -258,8 +259,8 @@
       "type": "stat",
       "gridPos": {
         "h": 6,
-        "w": 6,
-        "x": 18,
+        "w": 5,
+        "x": 14,
         "y": 2
       },
       "id": 5,
@@ -303,6 +304,61 @@
               }
             ]
           }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "gridPos": {
+        "h": 6,
+        "w": 5,
+        "x": 19,
+        "y": 2
+      },
+      "id": 153,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "pluginVersion": "10.3.0",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PBFA97CFB590B2093"
+          },
+          "expr": "(sum(nativelink_execution_active_count{execution_stage=\"queued\"}) / (sum(rate(nativelink_execution_stage_transitions_total{execution_stage=\"completed\"}[5m])) * 60 > 0)) or (sum(nativelink_execution_active_count{execution_stage=\"queued\"}) == 0)",
+          "legendFormat": "Drain time",
+          "refId": "A"
+        }
+      ],
+      "title": "Queue drain time",
+      "description": "Estimate of the average wait for a newly queued action, computed as queued actions divided by completions per minute (5m rate).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "unit": "m"
         },
         "overrides": []
       }
@@ -697,7 +753,7 @@
             "fillOpacity": 10,
             "lineInterpolation": "smooth"
           },
-          "unit": "ops"
+          "unit": "suffix:/min"
         }
       },
       "gridPos": {
@@ -715,8 +771,8 @@
           "showLegend": true
         },
         "tooltip": {
-          "mode": "single",
-          "sort": "none"
+          "mode": "multi",
+          "sort": "desc"
         }
       },
       "pluginVersion": "10.3.0",
@@ -726,13 +782,22 @@
             "type": "prometheus",
             "uid": "PBFA97CFB590B2093"
           },
-          "expr": "sum(rate(nativelink_execution_stage_transitions_total{execution_stage=\"completed\"}[1m]))",
-          "legendFormat": "completed per second",
+          "expr": "sum by (platform) (sum by (host) (label_replace(rate(nativelink_execution_stage_transitions_total{execution_stage=\"completed\"}[1m]), \"host\", \"$1\", \"execution_worker_id\", \"^([a-z]+)-.*\")) * 60 * on(host) group_left(platform) (max by (host, platform) (label_replace(up{job=\"node\"}, \"host\", \"$1\", \"instance\", \"(.*)\")) * 0 + 1))",
+          "legendFormat": "{{platform}}",
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PBFA97CFB590B2093"
+          },
+          "expr": "sum(rate(nativelink_execution_stage_transitions_total{execution_stage=\"completed\"}[1m])) * 60",
+          "legendFormat": "total",
+          "refId": "B"
         }
       ],
       "title": "Execution Completion Rate",
-      "description": "Counted from the hub's stage-transition counter, which is accurate. Upstream built this panel on a per-action counter that stops labelling after 2,000 distinct action/worker pairs and then reads as zero."
+      "description": "Per-minute action completion rate by worker platform (derived from the worker id host prefix joined with node_exporter's platform label) and overall total. Counted from the hub's stage-transition counter, which is accurate. Upstream built this panel on a per-action counter that stops labelling after 2,000 distinct action/worker pairs and then reads as zero."
     },
     {
       "type": "timeseries",
