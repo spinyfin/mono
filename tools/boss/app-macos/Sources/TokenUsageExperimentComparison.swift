@@ -351,8 +351,9 @@ enum ExperimentComparisonBuilder {
 
     /// Build a comparison view model for a registered or historical experiment
     /// from the engine's arm-grouped `TokenUsageRowsReport` and
-    /// `ExperimentOutcomesReport`. Overall deltas come from the engine; per-driver
-    /// deltas subtract the engine's per-driver figures (treatment − control).
+    /// `ExperimentOutcomesReport`. Every figure, including overall and
+    /// per-driver deltas, comes from the engine. Never computes ratios or deltas
+    /// in Swift.
     static func buildExperiment(
         key: String,
         usageReport: TokenUsageRowsReport?,
@@ -390,7 +391,7 @@ enum ExperimentComparisonBuilder {
         let driverBreakdowns = buildDriverBreakdowns(
             treatment: treatmentOutcomeArm?.byDriver ?? [],
             control: controlOutcomeArm?.byDriver ?? [],
-            includeDeltas: deltas != nil
+            comparisons: matchedOutcomes?.byDriver ?? []
         )
 
         let excluded: ExperimentExcludedCounts? = matchedOutcomes.map {
@@ -632,7 +633,7 @@ enum ExperimentComparisonBuilder {
         let driverBreakdowns = buildDriverBreakdowns(
             treatment: sol?.byDriver ?? [],
             control: astra?.byDriver ?? [],
-            includeDeltas: false
+            comparisons: []
         )
         let usageSubtitle = isAllTime
             ? "Merged PR family runs and tokens across all time from the Sol ledger."
@@ -909,15 +910,16 @@ enum ExperimentComparisonBuilder {
     private static func buildDriverBreakdowns(
         treatment: [DriverOutcomes],
         control: [DriverOutcomes],
-        includeDeltas: Bool
+        comparisons: [DriverComparison]
     ) -> [ExperimentDriverComparison] {
         let treatmentByDriver = Dictionary(uniqueKeysWithValues: treatment.map { ($0.driver, $0.outcomes) })
         let controlByDriver = Dictionary(uniqueKeysWithValues: control.map { ($0.driver, $0.outcomes) })
+        let comparisonByDriver = Dictionary(uniqueKeysWithValues: comparisons.map { ($0.driver, $0) })
         let drivers = Set(treatmentByDriver.keys).union(controlByDriver.keys).sorted()
         return drivers.map { driver in
             let t = treatmentByDriver[driver]
             let c = controlByDriver[driver]
-            let deltas = includeDeltas ? computedDeltas(treatment: t, control: c) : nil
+            let deltas = comparisonByDriver[driver].flatMap { $0.comparable ? $0.deltas : nil }
             return ExperimentDriverComparison(
                 driver: driver,
                 label: TokenUsageFormatter.experimentDriverLabel(driver),
@@ -926,38 +928,6 @@ enum ExperimentComparisonBuilder {
                 rows: buildOutcomeRows(treatment: t, control: c, deltas: deltas)
             )
         }
-    }
-
-    /// Treatment-minus-control for one driver cohort. Matches the engine's
-    /// overall delta rule: a figure is omitted when either arm is unknown.
-    static func computedDeltas(
-        treatment: FamilyOutcomeMetrics?,
-        control: FamilyOutcomeMetrics?
-    ) -> ExperimentOutcomeDeltas {
-        ExperimentOutcomeDeltas(
-            mergeRate: subtract(treatment?.mergeRate, control?.mergeRate),
-            firstAttemptCiPassRate: subtract(treatment?.firstAttemptCiPassRate, control?.firstAttemptCiPassRate),
-            ciFixLoopsPerFamily: subtract(treatment?.ciFixLoopsPerFamily, control?.ciFixLoopsPerFamily),
-            medianCiFixLoopsPerFamily: subtract(
-                treatment?.medianCiFixLoopsPerFamily,
-                control?.medianCiFixLoopsPerFamily
-            ),
-            medianTimeToMergeSecs: subtract(treatment?.medianTimeToMergeSecs, control?.medianTimeToMergeSecs),
-            revisionsPerFamily: subtract(treatment?.revisionsPerFamily, control?.revisionsPerFamily),
-            revisionsPerMergedPr: subtract(treatment?.revisionsPerMergedPr, control?.revisionsPerMergedPr),
-            reviewBatchesPerPr: subtract(treatment?.reviewBatchesPerPr, control?.reviewBatchesPerPr),
-            reviewFindingsPerPr: subtract(treatment?.reviewFindingsPerPr, control?.reviewFindingsPerPr),
-            postMergeFollowupsPerMergedPr: subtract(
-                treatment?.postMergeFollowupsPerMergedPr,
-                control?.postMergeFollowupsPerMergedPr
-            ),
-            tokensPerMergedFamily: subtract(treatment?.tokensPerMergedFamily, control?.tokensPerMergedFamily)
-        )
-    }
-
-    private static func subtract(_ treatment: Double?, _ control: Double?) -> Double? {
-        guard let treatment, let control else { return nil }
-        return treatment - control
     }
 
     /// Fixture snapshot with mixed better / worse / zero deltas for capture
@@ -1029,7 +999,15 @@ enum ExperimentComparisonBuilder {
                     reviewFindingsPerPr: -0.5,
                     postMergeFollowupsPerMergedPr: 0.15,
                     tokensPerMergedFamily: 80_000.0
-                )
+                ),
+                byDriver: [
+                    DriverComparison(
+                        driver: "claude",
+                        comparable: true,
+                        deltas: ExperimentOutcomeDeltas(mergeRate: 0.1, ciFixLoopsPerFamily: -0.2)
+                    ),
+                    DriverComparison(driver: "codex", comparable: false, notComparableReason: "fixture"),
+                ]
             )
         )
         return buildExperiment(

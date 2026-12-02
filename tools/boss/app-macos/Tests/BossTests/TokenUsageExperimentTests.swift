@@ -405,7 +405,19 @@ final class TokenUsageExperimentTests: XCTestCase {
                     reviewFindingsPerPr: -0.5,
                     postMergeFollowupsPerMergedPr: -0.1,
                     tokensPerMergedFamily: -120_000.0
-                )
+                ),
+                byDriver: [
+                    DriverComparison(
+                        driver: "claude",
+                        comparable: true,
+                        deltas: ExperimentOutcomeDeltas(mergeRate: 0.0667, tokensPerMergedFamily: 0.0)
+                    ),
+                    DriverComparison(
+                        driver: "codex",
+                        comparable: false,
+                        notComparableReason: "treatment has 1 family and control has 0 families; need 15 per arm"
+                    ),
+                ]
             )
         )
 
@@ -431,7 +443,7 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertEqual(snapshot.outcomeRows.first { $0.id == "outcome-time-to-merge" }?.displayedDeltaTone, .better)
 
         // Per-driver split includes union of drivers sorted alphabetically, with
-        // the same signed deltas and better/worse colouring as the overall table.
+        // the engine-computed deltas and better/worse colouring where the engine found the cohort comparable.
         XCTAssertEqual(snapshot.driverBreakdowns.map(\.driver), ["claude", "codex"])
         XCTAssertEqual(snapshot.driverBreakdowns[0].label, "Claude")
         XCTAssertEqual(snapshot.driverBreakdowns[0].treatmentFamilies, 15)
@@ -444,7 +456,10 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertEqual(claudeTokens?.displayedDeltaTone, .neutral)
         XCTAssertEqual(snapshot.driverBreakdowns[1].label, "Codex")
         XCTAssertEqual(snapshot.driverBreakdowns[1].controlFamilies, 0)
-        XCTAssertTrue(snapshot.driverBreakdowns[1].rows.allSatisfy { $0.control.isUnknown && $0.delta?.isUnknown == true })
+        // The engine withheld deltas for the thin codex cohort, so no delta or
+        // colour is shown even though the arms have figures.
+        XCTAssertTrue(snapshot.driverBreakdowns[1].rows.allSatisfy { $0.control.isUnknown })
+        XCTAssertTrue(snapshot.driverBreakdowns[1].rows.allSatisfy { $0.delta == nil })
         XCTAssertTrue(snapshot.driverBreakdowns[1].rows.allSatisfy { $0.displayedDeltaTone == .neutral })
     }
 

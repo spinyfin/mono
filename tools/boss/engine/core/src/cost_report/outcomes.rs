@@ -23,7 +23,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use boss_protocol::{ArmOutcomes, DriverOutcomes, ExperimentOutcomeDeltas, ExperimentOutcomes, FamilyOutcomeMetrics};
+use boss_protocol::{
+    ArmOutcomes, DriverComparison, DriverOutcomes, ExperimentOutcomeDeltas, ExperimentOutcomes, FamilyOutcomeMetrics,
+};
 use boss_usage_report::{RunFold, median};
 
 use super::fold_record;
@@ -167,6 +169,11 @@ pub fn build_experiment_outcomes_in_window(
     } else {
         (false, None, None)
     };
+    let by_driver = if experiment.is_some() {
+        driver_comparisons(&arms[0].by_driver, &arms[1].by_driver)
+    } else {
+        Vec::new()
+    };
     ExperimentOutcomes::builder()
         .maybe_experiment(experiment.map(str::to_owned))
         .maybe_since_epoch_s(since_epoch_s)
@@ -180,6 +187,7 @@ pub fn build_experiment_outcomes_in_window(
         .min_comparable_families(MIN_COMPARABLE_FAMILIES_PER_ARM)
         .maybe_not_comparable_reason(not_comparable_reason)
         .maybe_deltas(deltas)
+        .by_driver(by_driver)
         .notes(notes(experiment, since_epoch_s.is_some() || until_epoch_s.is_some()))
         .build()
 }
@@ -253,6 +261,35 @@ fn compute_deltas(treatment: &FamilyOutcomeMetrics, control: &FamilyOutcomeMetri
             control.tokens_per_merged_family,
         ))
         .build()
+}
+
+/// Per-driver comparability and deltas, applying the same gate and delta rule
+/// as the overall comparison to each driver cohort. A driver present in only
+/// one arm has zero families in the other and so is not comparable.
+fn driver_comparisons(treatment: &[DriverOutcomes], control: &[DriverOutcomes]) -> Vec<DriverComparison> {
+    let treatment: BTreeMap<&str, &FamilyOutcomeMetrics> =
+        treatment.iter().map(|d| (d.driver.as_str(), &d.outcomes)).collect();
+    let control: BTreeMap<&str, &FamilyOutcomeMetrics> =
+        control.iter().map(|d| (d.driver.as_str(), &d.outcomes)).collect();
+    let drivers: BTreeSet<&str> = treatment.keys().chain(control.keys()).copied().collect();
+    drivers
+        .into_iter()
+        .map(|driver| {
+            let t = treatment.get(driver).copied();
+            let c = control.get(driver).copied();
+            let shortfall = comparability_shortfall(t.map_or(0, |m| m.families), c.map_or(0, |m| m.families));
+            let deltas = match (shortfall.as_ref(), t, c) {
+                (None, Some(t), Some(c)) => Some(compute_deltas(t, c)),
+                _ => None,
+            };
+            DriverComparison {
+                driver: driver.to_owned(),
+                comparable: shortfall.is_none(),
+                not_comparable_reason: shortfall,
+                deltas,
+            }
+        })
+        .collect()
 }
 
 fn arm_outcomes(arm: &str, cohort: &[&FamilyOutcomeRecord]) -> ArmOutcomes {
@@ -602,6 +639,48 @@ mod tests {
         );
         // The arm figure is over every family, whatever its driver.
         assert_eq!(treatment.outcomes.tokens_per_merged_family, Some(114.25));
+    }
+
+    #[test]
+    fn per_driver_deltas_apply_the_comparability_gate_to_each_cohort() {
+        let min = MIN_COMPARABLE_FAMILIES_PER_ARM as usize;
+        let on = |arm: &str, driver: &str, merged: bool| {
+            let mut record = family(&[arm_val(arm)]);
+            record.first_driver = Some(driver.to_owned());
+            record.merged = merged;
+            record
+        };
+        let mut records = Vec::new();
+        for i in 0..min {
+            records.push(on("treatment", "claude", i < 12));
+            records.push(on("control", "claude", i < 9));
+        }
+        // codex is far below the gate in treatment and absent from control.
+        records.push(on("treatment", "codex", true));
+        let outcomes = build_experiment_outcomes(Some("alpha"), &records);
+        // The overall comparison is gated on all families; codex's thinness
+        // must not borrow that comparability.
+        assert!(outcomes.comparable);
+        let drivers: Vec<_> = outcomes.by_driver.iter().map(|row| row.driver.as_str()).collect();
+        assert_eq!(drivers, ["claude", "codex"]);
+        let claude = &outcomes.by_driver[0];
+        assert!(claude.comparable);
+        assert_eq!(claude.not_comparable_reason, None);
+        let merge_delta = claude
+            .deltas
+            .as_ref()
+            .and_then(|d| d.merge_rate)
+            .expect("claude merge delta");
+        assert!((merge_delta - 0.2).abs() < 1e-9, "got {merge_delta}");
+        let codex = &outcomes.by_driver[1];
+        assert!(!codex.comparable);
+        assert_eq!(
+            codex.not_comparable_reason.as_deref(),
+            Some("treatment has 1 family and control has 0 families; need 15 per arm")
+        );
+        assert!(codex.deltas.is_none());
+        // No experiment, no per-driver comparison.
+        assert!(build_experiment_outcomes(None, &records).by_driver.is_empty());
     }
 
     #[test]

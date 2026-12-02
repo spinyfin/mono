@@ -201,6 +201,38 @@ struct DriverOutcomes: Codable, Equatable, Hashable, Sendable, Identifiable {
     var id: String { driver }
 }
 
+/// Engine-computed treatment-vs-control comparability and deltas for one
+/// driver cohort. Deltas are present only when the engine found the cohort
+/// comparable.
+struct DriverComparison: Codable, Equatable, Hashable, Sendable, Identifiable {
+    var driver: String
+    var comparable: Bool = false
+    var notComparableReason: String?
+    var deltas: ExperimentOutcomeDeltas?
+
+    var id: String { driver }
+
+    init(
+        driver: String,
+        comparable: Bool = false,
+        notComparableReason: String? = nil,
+        deltas: ExperimentOutcomeDeltas? = nil
+    ) {
+        self.driver = driver
+        self.comparable = comparable
+        self.notComparableReason = notComparableReason
+        self.deltas = deltas
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        driver = try c.decode(String.self, forKey: .driver)
+        comparable = try c.decodeIfPresent(Bool.self, forKey: .comparable) ?? false
+        notComparableReason = try c.decodeIfPresent(String.self, forKey: .notComparableReason)
+        deltas = try c.decodeIfPresent(ExperimentOutcomeDeltas.self, forKey: .deltas)
+    }
+}
+
 struct ArmOutcomes: Codable, Equatable, Hashable, Sendable, Identifiable {
     var arm: String
     var outcomes: FamilyOutcomeMetrics
@@ -222,6 +254,7 @@ struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
     var minComparableFamilies: UInt64 = 0
     var notComparableReason: String?
     var deltas: ExperimentOutcomeDeltas?
+    var byDriver: [DriverComparison] = []
     var notes: [String] = []
 
     init(
@@ -237,6 +270,7 @@ struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
         minComparableFamilies: UInt64 = 0,
         notComparableReason: String? = nil,
         deltas: ExperimentOutcomeDeltas? = nil,
+        byDriver: [DriverComparison] = [],
         notes: [String] = []
     ) {
         self.experiment = experiment
@@ -251,6 +285,7 @@ struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
         self.minComparableFamilies = minComparableFamilies
         self.notComparableReason = notComparableReason
         self.deltas = deltas
+        self.byDriver = byDriver
         self.notes = notes
     }
 
@@ -268,6 +303,7 @@ struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
         minComparableFamilies = try c.decodeIfPresent(UInt64.self, forKey: .minComparableFamilies) ?? 0
         notComparableReason = try c.decodeIfPresent(String.self, forKey: .notComparableReason)
         deltas = try c.decodeIfPresent(ExperimentOutcomeDeltas.self, forKey: .deltas)
+        byDriver = try c.decodeIfPresent([DriverComparison].self, forKey: .byDriver) ?? []
         notes = try c.decodeIfPresent([String].self, forKey: .notes) ?? []
     }
 }
