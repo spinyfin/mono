@@ -1,0 +1,182 @@
+# Token experiments: outcomes and decisions
+
+A living register of every token-reduction experiment: what it is, where it stands, what the numbers say so far, and what has been decided about it. One section per experiment. Update the section, the summary table and the "as of" line whenever a flag changes, a decision is made, or a new readout is taken.
+
+- **Why the experiments exist:** [the token-consumption investigation](investigations/token-consumption-reduction-2026-11-19.md) (recommendations R1–R10).
+- **How they are built, assigned and read:** [the experiments design](designs/token-consumption-reduction-experiments.md), section 9 for the list and section 10 for the enable order.
+- **How to start, split, stop and read one:** [the experiments reference](token-experiments.md), which has a full table per experiment.
+
+**As of:** 2026-12-01 20:35 CT. Status is from `boss cost experiment` (boss 1.0.1184) at that time; outcome figures are from `boss cost experiment <key>` at 20:25 CT, all-time window.
+
+## How to read the figures
+
+Every figure below comes from `boss cost experiment <key>`. Its definitions are in `boss cost experiment --help`, in the footnotes the command prints under each readout, and in [Reading outcomes](token-experiments.md#reading-outcomes-boss-cost-experiment). The short version:
+
+- **The unit is the PR family** (a task with all its revisions, reviews and guides). A family is in the arm its first launch that recorded the key drew. Mixed, stopped, not-enrolled and not-recorded families are left out of both arms.
+- **Deltas are treatment minus control,** printed only once both arms have at least 15 families. Below that the command says "Not comparable" and this register says so too.
+- **Tokens per merged family** averages only merged families whose every run was measured. The command prints how many merged families it left out. Post-merge reviews are not in it.
+- **Merged-only metrics** (time to merge, tokens per merged family, revisions per merged PR) are not separately gated, so read them alongside the merged count. Merge rate also counts families still open, so an arm with more recent families looks worse on it.
+- **Rate guardrails are read once each arm has 40 families** (design section 9, "Rules that apply to all of them"). Before that only a hard failure stops an experiment.
+
+## Summary
+
+| Experiment                 | Status (2026-12-01)      | Decision                            | One-line outcome                                                                           |
+| -------------------------- | ------------------------ | ----------------------------------- | ------------------------------------------------------------------------------------------ |
+| `worker_autocompact`       | `all`                    | Adopted: on for all, 2026-12-01     | About −40% tokens per merged family at the decision (−30% now), quality neutral to better. |
+| `batched_search`           | `off`                    | Failed, 2026-12-01; flag turned off | Tokens per merged family +11% (+3.0M), with no quality gain.                               |
+| `delta_rereview`           | `off`                    | Failed, 2026-12-01; flag turned off | Tokens per merged family +41% (+9.2M), and post-merge follow-ups per merged PR doubled.    |
+| `supervisor_standard_tier` | `split`                  | None yet                            | Split turned on 2026-12-01; 12 and 13 families, too few for a delta.                       |
+| `claude_lean_environment`  | `split`                  | None yet                            | Split turned on 2026-12-01; no outcome yet.                                                |
+| `ci_fix_standard_tier`     | `split`                  | None yet                            | Split turned on 2026-12-01; no outcome yet.                                                |
+| `investigation_routing`    | `off`                    | None                                | Never enabled; no family has recorded an arm.                                              |
+| `post_merge_review_slim`   | `off`                    | None                                | Never enabled; its guardrail report has not landed.                                        |
+| `revision_gate_bar`        | Not in the running build | None                                | Merged on `main` 2026-12-01; not yet registered in the installed engine.                   |
+| `min_review_changed_lines` | Not in the running build | None                                | Merged on `main` 2026-12-01; not yet registered in the installed engine.                   |
+| Others                     | Open PR or proposed      | None                                | See [Not yet registered](#not-yet-registered).                                             |
+
+## Registered experiments
+
+### `worker_autocompact`
+
+- **Lane:** none.
+- **What it is:** Claude workers launch with a 200k auto-compact window, and their rules gain a compact-instructions block telling the summary to keep the task, the open checklist and the done-declaration command verbatim. Other drivers in a treated family record the arm but launch unchanged. From R5 steps 1–2; see design section 9 and [`token-experiments.md`](token-experiments.md#worker_autocompact).
+- **Status:** `all` (every family treated, no control for new families).
+- **Outcome so far** (2026-12-01 20:25 CT; families enrolled while it was split):
+
+| Metric                     | Treatment       | Control         | Delta         |
+| -------------------------- | --------------- | --------------- | ------------- |
+| Families / merged          | 79 / 63 (79.7%) | 34 / 31 (91.2%) | −11.4 pp      |
+| Tokens per merged family   | 27.8M           | 39.5M           | −11.7M (−30%) |
+| Median time to merge       | 4h 51m          | 7h 22m          | −2h 30m       |
+| First-attempt CI pass      | 52/68 (76.5%)   | 24/31 (77.4%)   | −0.9 pp       |
+| Review findings per PR     | 5.52            | 6.76            | −1.25         |
+| Post-merge follow-ups / PR | 0.24            | 0.42            | −0.18         |
+
+20 treatment and 7 control merged families were unmeasured and are not in the token figure; 11 families were mixed. Since the switch to `all`, new families enter treatment only, so the treatment arm holds more recent, still-open families, which lowers its merge rate.
+
+- **Decision:** **Adopted, on for all**, 2026-12-01 (about 11:15 CT), by the repo owner. At the decision it showed about −40% tokens per merged family with quality neutral to better. The adopt change in the code (flag defaults per design section 11) is still to be made.
+
+### `batched_search`
+
+- **Lane:** `worker_prompt`.
+- **What it is:** one rule added to the Standard worker brief: issue independent searches, listings and file reads as parallel tool calls in one turn, and sequence calls only when one needs another's result. Applies to every driver; reviewers and other non-Standard runs are never treated. From R7 step 2; see design section 9 and [`token-experiments.md`](token-experiments.md#batched_search).
+- **Status:** `off`.
+- **Outcome at the decision** (2026-12-01 evening, as read for the decision): treatment 39 families / 27 merged, control 41 / 30. Tokens per merged family +3.0M (+11%, 30.2M against 27.2M). Merge rate −3.9 pp. Median time to merge −16 min. Review findings per PR +0.41.
+- **Latest readout** (2026-12-01 20:25 CT, after the flag went off):
+
+| Metric                     | Treatment       | Control         | Delta        |
+| -------------------------- | --------------- | --------------- | ------------ |
+| Families / merged          | 39 / 27 (69.2%) | 42 / 30 (71.4%) | −2.2 pp      |
+| Tokens per merged family   | 30.2M           | 27.2M           | +3.0M (+11%) |
+| Median time to merge       | 4h 23m          | 4h 39m          | −16m         |
+| First-attempt CI pass      | 26/35 (74.3%)   | 26/35 (74.3%)   | 0.0 pp       |
+| Review findings per PR     | 5.41            | 4.88            | +0.53        |
+| Post-merge follow-ups / PR | 0.30            | 0.23            | +0.06        |
+
+4 treatment and 6 control merged families were unmeasured; 24 families were mixed and 19 not enrolled.
+
+- **Decision:** **Failed**, declared 2026-12-01 (evening) by the repo owner, and its flag turned off. Dropping it in code (design section 11: remove the treated path, the flags and the registry entry) is still to be done.
+
+#### Why it likely failed
+
+Analysis in progress.
+
+### `delta_rereview`
+
+- **Lane:** `pre_merge_review`. Requires `review_batch_fanout`.
+- **What it is:** from the second pre-merge review round on, a treated family gets one Light-tier (Sonnet) Claude reviewer with no consolidating supervisor, briefed with the prior round's findings and the diff since the last reviewed commit, plus one whole-PR duplication check. First rounds and manual reviews are unchanged. From R2 step 1; see design section 9 and [`token-experiments.md`](token-experiments.md#delta_rereview).
+- **Status:** `off` (turned off after the decision below).
+- **Outcome at the decision** (2026-12-01 20:25 CT readout, the same figures the decision was made on):
+
+| Metric                     | Treatment       | Control         | Delta        |
+| -------------------------- | --------------- | --------------- | ------------ |
+| Families / merged          | 24 / 20 (83.3%) | 40 / 26 (65.0%) | +18.3 pp     |
+| Tokens per merged family   | 31.6M           | 22.5M           | +9.2M (+41%) |
+| Median time to merge       | 4h 46m          | 3h 2m           | +1h 44m      |
+| First-attempt CI pass      | 16/21 (76.2%)   | 26/35 (74.3%)   | +1.9 pp      |
+| Review batches per PR      | 1.46            | 2.12            | −0.67        |
+| Review findings per PR     | 2.25            | 5.90            | −3.65        |
+| Post-merge follow-ups / PR | 0.30            | 0.15            | +0.15        |
+
+Comparable (both arms over 15 families), but the treatment arm is well short of the 40 families its guardrail needs, and only 20 and 26 merged families back the token and time figures. Fewer findings per PR is the treatment working as designed (a lighter repeat round), not evidence of quality. Its guardrail, post-merge critical and high findings per merged PR, is read with `boss cost review-yield`, which is not in the CLI yet (open in mono#3963).
+
+- **Decision:** **Failed**, declared 2026-12-01 (about 20:05 CT) by the repo owner, and its flag turned off. The treatment spent 41% more tokens per merged family (31.6M against 22.5M), the opposite of the intended saving, and post-merge follow-ups per merged PR doubled (0.30 against 0.15, about 6 against 4 follow-ups), an escaped-defect signal. Dropping it in code (design section 11) is still to be done.
+
+#### Why it likely failed
+
+Analysis in progress.
+
+### `supervisor_standard_tier`
+
+- **Lane:** none (its runs are disjoint from the other routing experiments').
+- **What it is:** the consolidating supervisor of a pre-merge review batch launches on the Balanced tier (Sonnet on Claude) whatever the batch profile, instead of Opus for a Deep batch. Leaf reviewers are unchanged. Aimed at moving about 83M tokens a week off Opus's usage limit rather than cutting tokens. From R9; see design section 9 and [`token-experiments.md`](token-experiments.md#supervisor_standard_tier).
+- **Status:** `split`, turned on 2026-12-01 (about 11:25 CT) by the repo owner.
+- **Outcome so far** (2026-12-01 20:25 CT): treatment 12 families / 6 merged, control 13 / 9. Too small for a delta (the command reports "Not comparable", 15 per arm needed). Its effect is read per supervisor run (`boss cost rows`, stage `review_supervisor`, by model), not from whole-family tokens.
+- **Decision:** none yet. Running.
+
+### `claude_lean_environment`
+
+- **Lane:** none.
+- **What it is:** Claude workers launch without skills or slash commands, without inherited MCP servers, without the user-level instruction and settings files, and with unused built-in tools disallowed; project instructions and hooks stay. From R3 step 1; see design section 9 and [`token-experiments.md`](token-experiments.md#claude_lean_environment).
+- **Status:** `split`, turned on 2026-12-01 (about 20:10 CT) by the repo owner. Merged inert in mono#3958 on 2026-11-30 (evening CT); design section 10 places it in wave 1.
+- **Outcome so far:** none yet; the split started at 20:10 CT and no family had recorded an arm at the 20:25 CT readout. Its effect is read per run (first-call context and cache write, `boss cost rows`, driver `claude`), not only from whole-family tokens.
+- **Decision:** none yet. Running.
+
+### `ci_fix_standard_tier`
+
+- **Lane:** none.
+- **What it is:** a CI-fix revision minted with no failing check attached (a merge-queue rebounce or an eviction with no evidence) launches with standard reasoning at `medium` effort instead of the investigation tier. From R9; see design section 9 and [`token-experiments.md`](token-experiments.md#ci_fix_standard_tier).
+- **Status:** `split`, turned on 2026-12-01 (about 20:12 CT) by the repo owner. Merged inert in mono#3954 on 2026-11-30 (late evening CT), with the other two routing experiments.
+- **Outcome so far:** none yet; the split started at 20:12 CT. Its effect is read per CI-fix revision run (`boss cost rows`, stage `ci_fix_revision`, by model), with repeat CI-fix revisions per PR as the guardrail.
+- **Decision:** none yet. Running.
+
+### `investigation_routing`
+
+- **Lane:** none.
+- **What it is:** on Claude, a `large` design or investigation run launches at `high` instead of `xhigh` on the same model, and a `small` or `medium` one launches on Opus instead of Fable. From R9; see design section 9 and [`token-experiments.md`](token-experiments.md#investigation_routing).
+- **Status:** `off`. Merged inert in mono#3954 on 2026-11-30 (late evening CT). No family has recorded either arm, so it has never been switched on. Status reason unknown.
+- **Outcome so far:** none.
+- **Decision:** none.
+
+### `post_merge_review_slim`
+
+- **Lane:** `post_merge_review`. Requires `review_batch_fanout`.
+- **What it is:** post-merge reviewers run at `medium` effort instead of `large`, get the merged diff embedded (lockfiles excluded), and families minted by a post-merge review are not themselves post-merge reviewed. From R1 steps 1–2; see design section 9 and [`token-experiments.md`](token-experiments.md#post_merge_review_slim).
+- **Status:** `off`. Merged inert in mono#3961 on 2026-12-01 (morning CT). No family has recorded either arm. Waiting on its reporting prerequisite: the reference says it is enabled "after the reporting prerequisites above land", and its guardrail (critical and high findings per post-merge review, from `boss cost review-yield`) needs the review yield report, which is still open in mono#3963.
+- **Outcome so far:** none.
+- **Decision:** none.
+
+### `revision_gate_bar`
+
+- **Lane:** `pre_merge_review`.
+- **What it is:** a pre-merge finding in one of the four always-on categories mints a revision only at medium severity or above; lower findings are posted as one PR comment instead. From R2 step 3; see [`token-experiments.md`](token-experiments.md#revision_gate_bar).
+- **Status:** merged on `main` in mono#3991 on 2026-12-01 (evening CT), but not registered in the running build (boss 1.0.1184 does not list it). It shares its lane with `delta_rereview` (registered first, now off) and `min_review_changed_lines`; only one of them runs at a time.
+- **Outcome so far:** none.
+- **Decision:** none.
+
+### `min_review_changed_lines`
+
+- **Lane:** `pre_merge_review`.
+- **What it is:** a revision push changing fewer than 10 lines since the last reviewed commit is not re-reviewed. A PR's first review is never skipped. From R2 step 2; see [`token-experiments.md`](token-experiments.md#min_review_changed_lines).
+- **Status:** merged on `main` in mono#3991 on 2026-12-01 (evening CT), not registered in the running build. Same lane hold as `revision_gate_bar`, and registered after it.
+- **Outcome so far:** none.
+- **Decision:** none.
+
+## Not yet registered
+
+### Open pull requests
+
+| Experiment                | Source       | What it is                                                                       | Pull request |
+| ------------------------- | ------------ | -------------------------------------------------------------------------------- | ------------ |
+| `slim_worker_brief`       | R3 steps 2–3 | Each worker rule stated once; kind-specific text only for the kinds that use it. | mono#3949    |
+| `ranged_reads`            | R7 step 1    | The tool guard refuses whole-file reads of files over 350 lines.                 | mono#4018    |
+| `ci_watch_guard`          | R4 step 2    | The tool guard refuses CI watch commands for Claude workers.                     | mono#4018    |
+| `review_guide_when_ready` | R6           | One review guide when the PR is ready or first opened, at `small` effort.        | mono#3951    |
+
+### Proposed
+
+- **`terse_worker_output`:** workers write terser output. Newly proposed; no registry entry or pull request yet.
+
+### Designed, not started
+
+Listed in design section 9 with no pull request found as of this writing: `post_merge_size_eligibility` and `post_merge_followup_bar` (R1 steps 3–4), `blocking_waits` (R4), and the coordinator pair `coordinator_autocompact` and `coordinator_size_rotation` (R8).
