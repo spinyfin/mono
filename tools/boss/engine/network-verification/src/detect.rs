@@ -121,6 +121,17 @@ impl Endpoint {
         }
     }
 
+    /// The endpoint is on this machine's loopback (`localhost`, `127.0.0.0/8`,
+    /// `::1`), where different spellings are one address. Narrower than
+    /// [`Endpoint::is_local`]: link-local and unspecified addresses can be other
+    /// machines, so they never alias each other.
+    pub fn is_loopback(&self) -> bool {
+        if self.host == "localhost" || self.host.ends_with(".localhost") {
+            return true;
+        }
+        self.host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    }
+
     /// Parse a `--remote_executor` / `--remote_cache` value. Bazel treats a
     /// value with no scheme as `grpcs`, on port 443 when it names none.
     pub fn parse_remote_service(text: &str) -> Option<Self> {
@@ -139,7 +150,7 @@ impl Endpoint {
     /// different ports; a matching host alone says nothing about the port.
     pub fn configured_service<'a>(&self, configured: &[&'a Endpoint]) -> Option<&'a Endpoint> {
         configured.iter().copied().find(|service| {
-            service.port == self.port && (service.host == self.host || (service.is_local() && self.is_local()))
+            service.port == self.port && (service.host == self.host || (service.is_loopback() && self.is_loopback()))
         })
     }
 
@@ -466,7 +477,7 @@ fn service_endpoints(text: &str, urls: Urls) -> Vec<Endpoint> {
             });
         if !executor_socket
             && !endpoints.iter().any(|endpoint| {
-                (endpoint.host == address.host || (endpoint.is_local() && address.is_local()))
+                (endpoint.host == address.host || (endpoint.is_loopback() && address.is_loopback()))
                     && (address.port == 0 || endpoint.port == address.port)
             })
         {
@@ -1423,13 +1434,27 @@ mod tests {
             let (endpoint, inferred) = named.clone().as_remote_execution(&configured);
             assert_eq!((endpoint.scheme, inferred), (Scheme::Grpc, false), "{named}");
         }
-        for named in ["127.0.0.1:41234", "203.0.113.7:8980"] {
+        for named in [
+            "127.0.0.1:41234",
+            "203.0.113.7:8980",
+            "169.254.1.2:8980",
+            "0.0.0.0:8980",
+        ] {
             assert_eq!(
                 Endpoint::parse(named).unwrap().configured_service(&configured),
                 None,
                 "{named}"
             );
         }
+    }
+
+    #[test]
+    fn link_local_hosts_are_not_aliases_of_each_other_or_of_loopback() {
+        let link = Endpoint::parse("grpc://169.254.1.2:8980").unwrap();
+        let other = Endpoint::parse("169.254.9.9:8980").unwrap();
+        assert_eq!(other.configured_service(&[&link]), None);
+        assert_eq!(link.configured_service(&[&link]), Some(&link));
+        assert!(link.is_local() && !link.is_loopback());
     }
 
     #[test]

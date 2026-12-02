@@ -418,8 +418,17 @@ impl<P: Prober + 'static> NetworkGate<P> {
                     // work started itself, unless it is the build's own
                     // configured service (a loopback executor), which is
                     // probed like any other.
+                    // A model gateway the driver is configured to use is a
+                    // configured service too.
+                    let model_service = (failure.class == FailureClass::ModelApi)
+                        .then(|| self.model_api_endpoint(driver.as_deref()))
+                        .flatten();
                     let local_endpoint = failure.endpoint.as_ref().is_some_and(|named| {
-                        named.is_local() && !(remote_execution && named.configured_service(&services).is_some())
+                        named.is_local()
+                            && !(remote_execution && named.configured_service(&services).is_some())
+                            && !model_service
+                                .as_ref()
+                                .is_some_and(|service| named.configured_service(&[service]).is_some())
                     });
                     // A test server a worker started on loopback, or a reset or
                     // timeout that names nothing, is a code or test failure
@@ -1983,6 +1992,29 @@ mod tests {
         let record = fx.db.progression_network_record(&item).unwrap().unwrap();
         assert_eq!(record.endpoint, "https://llm-gateway.corp.example:443");
         assert_eq!(record.verdict, NetworkVerdict::EndpointOutage);
+    }
+
+    #[tokio::test]
+    async fn a_failure_naming_the_configured_loopback_model_gateway_is_probed_not_cleared() {
+        let fx = fx_with(NetworkGateConfig {
+            references: references(),
+            model_api_urls: HashMap::from([("claude".into(), "http://localhost:4000".into())]),
+            ..NetworkGateConfig::default()
+        });
+        fx.prober.set_down(&["http://localhost:4000"]);
+        let item = fx.failed(
+            "Local gateway down",
+            "API Error: Can't reach the API server (ECONNREFUSED http://localhost:4000)",
+        );
+        fx.sql(
+            "UPDATE work_executions SET driver = 'claude' WHERE work_item_id = ?1",
+            [&item],
+        );
+
+        let (gated, _) = fx.pass(NOW).await;
+
+        assert_eq!(gated.retried + gated.held, 1, "{gated:?}");
+        assert!(fx.db.progression_network_record(&item).unwrap().is_some());
     }
 
     #[tokio::test]
