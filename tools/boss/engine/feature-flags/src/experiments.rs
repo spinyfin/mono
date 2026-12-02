@@ -1,7 +1,7 @@
 //! Experiment registry: the one way to start, split and stop a token-spend
 //! experiment.
 //!
-//! An experiment is one [`ExperimentSpec`] in [`EXPERIMENTS`] plus flags in
+//! An experiment is one [`ExperimentSpec`] in [`crate::EXPERIMENT_REGISTRY`] plus flags in
 //! the ordinary [`crate::REGISTRY`], category [`EXPERIMENT_FLAG_CATEGORY`]:
 //!
 //! | Flag                | Default | Effect                                                                                     |
@@ -204,93 +204,99 @@ pub fn ab_split_flag_name(key: &str) -> String {
     format!("{key}_ab_split")
 }
 
-/// Every experiment. Append in the order the experiments should win a lane:
-/// when two experiments in one lane are switched on, the one registered first
-/// runs and the other is held.
-///
-/// The three routing experiments hold no lane: they change the model or the
-/// reasoning tier of disjoint populations (a review supervisor, a CI-fix
-/// revision with no failure evidence, a Claude design or investigation run), so
-/// no run can receive two of them and independent assignment is enough.
-pub const EXPERIMENTS: &[ExperimentSpec] = &[
-    ExperimentSpec {
+macro_rules! central_experiments {
+    ($(($priority:expr, $spec:expr)),* $(,)?) => {
+        pub(crate) const CENTRAL_EXPERIMENTS: &[(u32, ExperimentSpec)] = &[$(($priority, $spec)),*];
+        /// Central experiments awaiting migration to per-file declarations.
+        /// Explicit priorities determine lane precedence in [`crate::EXPERIMENT_REGISTRY`].
+        ///
+        /// The three routing experiments hold no lane: they change the model or the
+        /// reasoning tier of disjoint populations (a review supervisor, a CI-fix
+        /// revision with no failure evidence, a Claude design or investigation run), so
+        /// no run can receive two of them and independent assignment is enough.
+        pub const EXPERIMENTS: &[ExperimentSpec] = &[$($spec),*];
+    };
+}
+
+central_experiments! {
+    (30, ExperimentSpec {
         key: REVIEW_GUIDE_WHEN_READY_EXPERIMENT,
         lane: None,
         requires: &[],
         splits: true,
         primary_stage: "review_guide",
-    },
-    ExperimentSpec {
+    }),
+    (40, ExperimentSpec {
         key: DELTA_REREVIEW_EXPERIMENT,
         lane: Some(ExperimentLane::PreMergeReview),
         requires: &["review_batch_fanout"],
         splits: true,
         primary_stage: "pre_merge_review",
-    },
-    ExperimentSpec {
+    }),
+    (50, ExperimentSpec {
         key: CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
         lane: None,
         requires: &[],
         splits: true,
         primary_stage: "filed_work",
-    },
-    ExperimentSpec {
+    }),
+    (60, ExperimentSpec {
         key: SUPERVISOR_STANDARD_TIER_EXPERIMENT,
         lane: None,
         requires: &[],
         splits: true,
         primary_stage: "review_supervisor",
-    },
-    ExperimentSpec {
+    }),
+    (70, ExperimentSpec {
         key: CI_FIX_STANDARD_TIER_EXPERIMENT,
         lane: None,
         requires: &[],
         splits: true,
         primary_stage: "ci_fix_revision",
-    },
-    ExperimentSpec {
+    }),
+    (80, ExperimentSpec {
         key: INVESTIGATION_ROUTING_EXPERIMENT,
         lane: None,
         requires: &[],
         splits: true,
         primary_stage: "filed_work",
-    },
-    ExperimentSpec {
+    }),
+    (90, ExperimentSpec {
         key: POST_MERGE_REVIEW_SLIM_EXPERIMENT,
         lane: Some(ExperimentLane::PostMergeReview),
         requires: &["review_batch_fanout"],
         splits: true,
         primary_stage: "post_merge_review",
-    },
-    ExperimentSpec {
+    }),
+    (100, ExperimentSpec {
         key: REVISION_GATE_BAR_EXPERIMENT,
         lane: Some(ExperimentLane::PreMergeReview),
         requires: &[],
         splits: true,
         primary_stage: "review_finding_revision",
-    },
-    ExperimentSpec {
+    }),
+    (110, ExperimentSpec {
         key: MIN_REVIEW_CHANGED_LINES_EXPERIMENT,
         lane: Some(ExperimentLane::PreMergeReview),
         requires: &[],
         splits: true,
         primary_stage: "pre_merge_review",
-    },
-    ExperimentSpec {
+    }),
+    (120, ExperimentSpec {
         key: BLOCKING_WAITS_EXPERIMENT,
         lane: Some(ExperimentLane::WorkerPrompt),
         requires: &[],
         splits: true,
         primary_stage: "filed_work",
-    },
-    ExperimentSpec {
+    }),
+    (130, ExperimentSpec {
         key: TERSE_WORKER_OUTPUT_EXPERIMENT,
         lane: Some(ExperimentLane::WorkerPrompt),
         requires: &[],
         splits: true,
         primary_stage: "filed_work",
-    },
-];
+    }),
+}
 
 /// Why a retired experiment is no longer in [`EXPERIMENTS`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -345,7 +351,7 @@ pub enum ExperimentState {
     /// off, or the key is not registered.
     Off,
     /// Switched on, but another experiment in the same lane is also switched
-    /// on and was registered first. Resolves to off.
+    /// on and has higher priority. Resolves to off.
     Held {
         /// The experiment that holds the lane.
         holder: &'static str,
@@ -578,7 +584,7 @@ impl ExperimentArmSet {
     /// # Panics
     ///
     /// When `key` is not a valid experiment key (see [`is_valid_key`]). Keys
-    /// are constants in [`EXPERIMENTS`], so an invalid one is a programming
+    /// are declared in [`crate::EXPERIMENT_REGISTRY`], so an invalid one is a programming
     /// error; the restriction is what lets [`Self::encode`] write JSON without
     /// escaping.
     pub fn insert(&mut self, key: impl Into<String>, arm: ExperimentArm) {
@@ -1161,7 +1167,7 @@ mod tests {
         for invalid in ["", "Batched", "batched-search", "batched search", "a\"b", "a\\b", "é"] {
             assert!(!is_valid_key(invalid), "{invalid:?}");
         }
-        for spec in EXPERIMENTS {
+        for spec in EXPERIMENT_REGISTRY.iter() {
             assert!(is_valid_key(spec.key), "{}", spec.key);
         }
     }
@@ -1232,7 +1238,7 @@ mod tests {
         assert_eq!(master.category, EXPERIMENT_FLAG_CATEGORY);
 
         let mut expected = vec![TOKEN_EXPERIMENTS_FLAG.to_owned()];
-        for spec in EXPERIMENTS {
+        for spec in EXPERIMENT_REGISTRY.iter() {
             let own = flag(spec.key);
             assert!(!own.default_enabled, "{} ships inert", spec.key);
             assert_eq!(own.category, EXPERIMENT_FLAG_CATEGORY, "{}", spec.key);
@@ -1270,7 +1276,7 @@ mod tests {
 
     #[test]
     fn registry_experiment_keys_are_unique() {
-        let mut keys: Vec<_> = EXPERIMENTS.iter().map(|spec| spec.key).collect();
+        let mut keys: Vec<_> = EXPERIMENT_REGISTRY.iter().map(|spec| spec.key).collect();
         keys.sort();
         let before = keys.len();
         keys.dedup();
@@ -1319,7 +1325,7 @@ mod tests {
 
     #[test]
     fn blocking_waits_is_a_prompt_lane_split() {
-        let spec = EXPERIMENTS
+        let spec = EXPERIMENT_REGISTRY
             .iter()
             .find(|spec| spec.key == BLOCKING_WAITS_EXPERIMENT)
             .expect("blocking_waits is registered");
@@ -1339,13 +1345,13 @@ mod tests {
         ];
         let flag = |name: &str| on.contains(&name);
         assert_eq!(
-            experiment_state(EXPERIMENTS, BLOCKING_WAITS_EXPERIMENT, &flag),
+            experiment_state(&EXPERIMENT_REGISTRY, BLOCKING_WAITS_EXPERIMENT, &flag),
             ExperimentState::All
         );
         let split = [TOKEN_EXPERIMENTS_FLAG, BLOCKING_WAITS_EXPERIMENT];
         let flag = |name: &str| split.contains(&name) || name == BLOCKING_WAITS_AB_SPLIT_FLAG;
         assert_eq!(
-            experiment_state(EXPERIMENTS, BLOCKING_WAITS_EXPERIMENT, &flag),
+            experiment_state(&EXPERIMENT_REGISTRY, BLOCKING_WAITS_EXPERIMENT, &flag),
             ExperimentState::Split
         );
     }
@@ -1353,7 +1359,7 @@ mod tests {
     #[test]
     fn worker_autocompact_is_retired_as_adopted() {
         assert!(
-            EXPERIMENTS.iter().all(|spec| spec.key != WORKER_AUTOCOMPACT_EXPERIMENT),
+            EXPERIMENT_REGISTRY.iter().all(|spec| spec.key != WORKER_AUTOCOMPACT_EXPERIMENT),
             "worker_autocompact must not remain in the live registry"
         );
         let retired = retired_experiment(WORKER_AUTOCOMPACT_EXPERIMENT).expect("retired");
@@ -1455,7 +1461,7 @@ mod tests {
 
     #[test]
     fn coordinator_lane_experiments_do_not_split_in_the_registry() {
-        for spec in EXPERIMENTS {
+        for spec in EXPERIMENT_REGISTRY.iter() {
             if spec.lane == Some(ExperimentLane::CoordinatorContext) {
                 assert!(
                     !spec.splits,
@@ -1469,7 +1475,7 @@ mod tests {
 
     #[test]
     fn claude_lean_environment_is_a_laneless_split() {
-        let spec = EXPERIMENTS
+        let spec = EXPERIMENT_REGISTRY
             .iter()
             .find(|spec| spec.key == CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT)
             .expect("claude_lean_environment is registered");
@@ -1499,7 +1505,7 @@ mod tests {
 
     #[test]
     fn review_guide_when_ready_has_no_lane_and_splits() {
-        let spec = EXPERIMENTS
+        let spec = EXPERIMENT_REGISTRY
             .iter()
             .find(|spec| spec.key == REVIEW_GUIDE_WHEN_READY_EXPERIMENT)
             .expect("review_guide_when_ready is registered");
@@ -1516,7 +1522,7 @@ mod tests {
             CI_FIX_STANDARD_TIER_EXPERIMENT,
             INVESTIGATION_ROUTING_EXPERIMENT,
         ] {
-            let spec = EXPERIMENTS.iter().find(|spec| spec.key == key).expect(key);
+            let spec = EXPERIMENT_REGISTRY.iter().find(|spec| spec.key == key).expect(key);
             assert_eq!(spec.lane, None, "{key}");
             assert!(spec.splits, "{key}");
             assert!(spec.requires.is_empty(), "{key}");
@@ -1579,7 +1585,7 @@ mod tests {
     fn slim_post_merge_requires_fanout_and_honours_split_and_stop() {
         let (_tmp, store) = store();
         let key = POST_MERGE_REVIEW_SLIM_EXPERIMENT;
-        let spec = EXPERIMENTS.iter().find(|spec| spec.key == key).unwrap();
+        let spec = EXPERIMENT_REGISTRY.iter().find(|spec| spec.key == key).unwrap();
         assert_eq!(spec.lane, Some(ExperimentLane::PostMergeReview));
         store.set(key, true).unwrap();
         assert_eq!(store.experiment_state(key), ExperimentState::Off);
@@ -1735,7 +1741,7 @@ mod tests {
 
     #[test]
     fn delta_rereview_is_registered_in_pre_merge_lane_requiring_fanout() {
-        let spec = EXPERIMENTS
+        let spec = EXPERIMENT_REGISTRY
             .iter()
             .find(|spec| spec.key == DELTA_REREVIEW_EXPERIMENT)
             .expect("delta_rereview is registered");
@@ -1790,11 +1796,11 @@ mod tests {
 
     #[test]
     fn review_gate_experiments_are_registered_in_pre_merge_lane_after_delta_rereview() {
-        let position = |key: &str| EXPERIMENTS.iter().position(|spec| spec.key == key).unwrap();
+        let position = |key: &str| EXPERIMENT_REGISTRY.iter().position(|spec| spec.key == key).unwrap();
         assert!(position(DELTA_REREVIEW_EXPERIMENT) < position(REVISION_GATE_BAR_EXPERIMENT));
         assert!(position(REVISION_GATE_BAR_EXPERIMENT) < position(MIN_REVIEW_CHANGED_LINES_EXPERIMENT));
         for key in [REVISION_GATE_BAR_EXPERIMENT, MIN_REVIEW_CHANGED_LINES_EXPERIMENT] {
-            let spec = EXPERIMENTS.iter().find(|spec| spec.key == key).unwrap();
+            let spec = EXPERIMENT_REGISTRY.iter().find(|spec| spec.key == key).unwrap();
             assert_eq!(spec.lane, Some(ExperimentLane::PreMergeReview));
             assert!(spec.requires.is_empty());
             assert!(spec.splits);

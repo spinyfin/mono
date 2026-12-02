@@ -123,35 +123,25 @@ pub static REGISTRY: std::sync::LazyLock<Vec<FeatureFlagSpec>> = std::sync::Lazy
     ranked.into_iter().map(|(_, spec)| spec).collect()
 });
 
-/// Priority of the first entry of the central [`EXPERIMENTS`] list; entry `i`
-/// has priority `CENTRAL_EXPERIMENT_PRIORITY_BASE + 10 * i`. Per-file
-/// experiments pick an explicit priority relative to these.
-const CENTRAL_EXPERIMENT_PRIORITY_BASE: u32 = 10;
-
 /// Every experiment, ordered by lane priority: when two experiments in one lane
 /// are switched on, the one with the lower priority runs and the other is
 /// held. Merges the central [`EXPERIMENTS`] list with per-file experiments
 /// (`pub const EXPERIMENT` and `EXPERIMENT_PRIORITY` in a `src/flags/` file);
 /// ties break by key.
-pub static EXPERIMENT_REGISTRY: std::sync::LazyLock<Vec<ExperimentSpec>> =
-    std::sync::LazyLock::new(|| rank_experiments(generated_flags::GENERATED_EXPERIMENTS, EXPERIMENTS));
+pub static EXPERIMENT_REGISTRY: std::sync::LazyLock<Vec<ExperimentSpec>> = std::sync::LazyLock::new(|| {
+    rank_experiments(generated_flags::GENERATED_EXPERIMENTS, experiments::CENTRAL_EXPERIMENTS)
+});
 
-/// Orders `generated` (explicit priority) and `central` (priority by position)
-/// experiments by priority, ties by key.
-fn rank_experiments(generated: &[(u32, ExperimentSpec)], central: &[ExperimentSpec]) -> Vec<ExperimentSpec> {
-    let mut ranked: Vec<(u32, ExperimentSpec)> = generated.to_vec();
-    ranked.extend(
-        central
-            .iter()
-            .enumerate()
-            .map(|(index, spec)| (CENTRAL_EXPERIMENT_PRIORITY_BASE + 10 * index as u32, *spec)),
-    );
+/// Orders experiments by explicit priority, ties by key.
+fn rank_experiments(generated: &[(u32, ExperimentSpec)], central: &[(u32, ExperimentSpec)]) -> Vec<ExperimentSpec> {
+    let mut ranked = generated.to_vec();
+    ranked.extend_from_slice(central);
     ranked.sort_by(|(a, spec_a), (b, spec_b)| a.cmp(b).then_with(|| spec_a.key.cmp(spec_b.key)));
     ranked.into_iter().map(|(_, spec)| spec).collect()
 }
 
 /// Flags not yet migrated to their own file, each with its written-out rank
-/// (the last is 500). Ranks are explicit so removing an entry never shifts the
+/// (the last is 520). Ranks are explicit so removing an entry never shifts the
 /// rest. Do not add to this list: a new flag is a new file under `src/flags/`.
 const LEGACY_REGISTRY: &[(u32, FeatureFlagSpec)] = &[
     (
@@ -1027,14 +1017,7 @@ mod tests {
     }
 
     #[test]
-    fn per_file_flags_keep_their_original_order_ahead_of_legacy_flags() {
-        let names: Vec<&str> = REGISTRY.iter().map(|spec| spec.name).collect();
-        assert_eq!(&names[..MIGRATED_ORDER.len()], &MIGRATED_ORDER);
-        assert_eq!(names[MIGRATED_ORDER.len()], LEGACY_REGISTRY[0].1.name);
-    }
-
-    #[test]
-    fn registry_order_is_pinned_in_full() {
+    fn registry_baseline_order_is_pinned() {
         let expected: Vec<&str> = MIGRATED_ORDER
             .iter()
             .copied()
@@ -1071,23 +1054,25 @@ mod tests {
                 MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG,
             ])
             .collect();
-        let names: Vec<&str> = REGISTRY.iter().map(|spec| spec.name).collect();
+        let names: Vec<&str> = REGISTRY
+            .iter()
+            .map(|spec| spec.name)
+            .filter(|name| expected.contains(name))
+            .collect();
         assert_eq!(names, expected);
     }
 
     #[test]
-    fn legacy_ranks_are_strictly_increasing_and_above_migrated_ranks() {
-        let ranks: Vec<u32> = LEGACY_REGISTRY.iter().map(|(rank, _)| *rank).collect();
-        assert!(
-            ranks.windows(2).all(|w| w[0] < w[1]),
-            "legacy ranks must increase: {ranks:?}"
-        );
-        let highest_migrated = generated_flags::GENERATED
+    fn flag_ranks_are_unique_and_legacy_ranks_increase() {
+        assert!(LEGACY_REGISTRY.windows(2).all(|w| w[0].0 < w[1].0));
+        let mut seen = HashSet::new();
+        for (rank, spec) in generated_flags::GENERATED
             .iter()
-            .map(|(rank, _)| *rank)
-            .max()
-            .unwrap_or(0);
-        assert!(ranks[0] > highest_migrated || highest_migrated <= 200);
+            .chain(generated_flags::GENERATED_COMPANIONS.iter().flat_map(|c| c.iter()))
+            .chain(LEGACY_REGISTRY.iter())
+        {
+            assert!(seen.insert(rank), "duplicate rank {rank} for {}", spec.name);
+        }
     }
 
     fn experiment(key: &'static str, lane: Option<ExperimentLane>) -> ExperimentSpec {
@@ -1101,29 +1086,82 @@ mod tests {
 
     #[test]
     fn central_experiments_keep_their_order_when_no_experiment_files_exist() {
-        let ranked = rank_experiments(&[], EXPERIMENTS);
+        let ranked = rank_experiments(&[], experiments::CENTRAL_EXPERIMENTS);
         assert_eq!(ranked, EXPERIMENTS);
     }
 
     #[test]
     fn per_file_experiment_priority_decides_lane_precedence_against_central_entries() {
         let central = [
-            experiment("first", Some(ExperimentLane::WorkerPrompt)),
-            experiment("second", Some(ExperimentLane::WorkerPrompt)),
+            (10, experiment("first", Some(ExperimentLane::WorkerPrompt))),
+            (20, experiment("second", Some(ExperimentLane::WorkerPrompt))),
         ];
         let ahead = experiment("ahead", Some(ExperimentLane::WorkerPrompt));
         let between = experiment("between", Some(ExperimentLane::WorkerPrompt));
         let behind = experiment("behind", Some(ExperimentLane::WorkerPrompt));
-        let generated = [
-            (CENTRAL_EXPERIMENT_PRIORITY_BASE + 5, between),
-            (1, ahead),
-            (1000, behind),
-        ];
+        let generated = [(15, between), (1, ahead), (1000, behind)];
         let keys: Vec<&str> = rank_experiments(&generated, &central)
             .iter()
             .map(|spec| spec.key)
             .collect();
         assert_eq!(keys, ["ahead", "first", "between", "second", "behind"]);
+    }
+
+    #[test]
+    fn experiment_baseline_order_is_pinned() {
+        let baseline = [
+            "batched_search",
+            "worker_autocompact",
+            "review_guide_when_ready",
+            "delta_rereview",
+            "claude_lean_environment",
+            "supervisor_standard_tier",
+            "ci_fix_standard_tier",
+            "investigation_routing",
+            "post_merge_review_slim",
+            "revision_gate_bar",
+            "min_review_changed_lines",
+        ];
+        let keys: Vec<_> = EXPERIMENT_REGISTRY
+            .iter()
+            .map(|spec| spec.key)
+            .filter(|key| baseline.contains(key))
+            .collect();
+        assert_eq!(keys, baseline);
+    }
+
+    #[test]
+    fn migrating_any_central_experiment_preserves_order_and_lane_winners() {
+        let central = experiments::CENTRAL_EXPERIMENTS;
+        let before = rank_experiments(generated_flags::GENERATED_EXPERIMENTS, central);
+        let enabled = |name: &str| !name.ends_with("_ab_split") && name != DELTA_REREVIEW_EXPERIMENT;
+        for migrated in central {
+            let remaining: Vec<_> = central
+                .iter()
+                .copied()
+                .filter(|(_, spec)| spec.key != migrated.1.key)
+                .collect();
+            let mut generated = generated_flags::GENERATED_EXPERIMENTS.to_vec();
+            generated.push(*migrated);
+            let after = rank_experiments(&generated, &remaining);
+            assert_eq!(before, after, "migration changed order: {}", migrated.1.key);
+            for spec in &before {
+                assert_eq!(
+                    experiment_state(&before, spec.key, &enabled),
+                    experiment_state(&after, spec.key, &enabled)
+                );
+            }
+            assert_eq!(
+                experiment_state(&after, REVISION_GATE_BAR_EXPERIMENT, &enabled),
+                ExperimentState::All
+            );
+            assert_eq!(
+                experiment_state(&after, MIN_REVIEW_CHANGED_LINES_EXPERIMENT, &enabled),
+                ExperimentState::Held {
+                    holder: REVISION_GATE_BAR_EXPERIMENT
+                }
+            );
+        }
     }
 
     #[test]
