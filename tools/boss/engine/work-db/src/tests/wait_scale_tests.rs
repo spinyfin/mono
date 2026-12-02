@@ -1005,3 +1005,20 @@ fn recursive_graph_scan_guard_rejects_an_unfiltered_tasks_scan() {
             .into()],
     );
 }
+
+#[test]
+fn parking_predicate_seeks_parent_for_each_outer_alias() {
+    let (_dir, db) = open_seeded("wait-scale-parking-aliases");
+    let conn = db.connect().unwrap();
+    for alias in ["root", "ROOT", "pp", "rp", "t", "root_parking_parent"] {
+        // Review queries embed the parking predicate in a recursive family
+        // read. Its parent lookup must remain correlated even with `root`
+        // as the caller's alias, or SQLite scans every task instead.
+        let sql = format!(
+            "WITH RECURSIVE owners(id) AS (SELECT ?1)
+             SELECT {} FROM owners o JOIN tasks {alias} ON {alias}.id = o.id",
+            crate::parking::upkeep_eligible_task_sql(alias),
+        );
+        assert_recursive_graph_seeks(&conn, &[sql]);
+    }
+}

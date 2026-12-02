@@ -2,6 +2,49 @@ use super::*;
 use boss_protocol::OperatorQuestionView;
 
 #[test]
+fn parking_predicate_preserves_inheritance_for_each_outer_alias() {
+    // Isolate inherited parking from the write triggers that also stamp children.
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE projects(id TEXT PRIMARY KEY, status TEXT, parked_at TEXT);
+         CREATE TABLE tasks(id TEXT PRIMARY KEY, status TEXT, parked_at TEXT,
+                            project_id TEXT, kind TEXT, parent_task_id TEXT);
+         INSERT INTO projects VALUES ('parked', 'active', '1'), ('closed', 'done', '1');
+         INSERT INTO tasks VALUES
+            ('direct', 'active', '1', NULL, 'chore', NULL),
+            ('project', 'active', NULL, 'parked', 'project_task', NULL),
+            ('parent_stamp', 'todo', NULL, NULL, 'revision', 'direct'),
+            ('parent_project', 'todo', NULL, NULL, 'revision', 'project'),
+            ('available', 'todo', NULL, NULL, 'chore', NULL),
+            ('available_revision', 'todo', NULL, NULL, 'revision', 'available'),
+            ('closed_project', 'todo', NULL, 'closed', 'project_task', NULL),
+            ('done', 'done', '1', 'parked', 'chore', NULL),
+            ('archived', 'archived', '1', 'parked', 'chore', NULL);",
+    )
+    .unwrap();
+    for alias in ["root", "ROOT", "pp", "rp", "t", "root_parking_parent"] {
+        let sql = format!(
+            "SELECT {alias}.id, {}, {} FROM tasks {alias} ORDER BY {alias}.id",
+            parked_task_sql(alias),
+            upkeep_eligible_task_sql(alias),
+        );
+        let rows = conn
+            .prepare(&sql)
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?, row.get::<_, bool>(2)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        for (id, parked, eligible) in rows {
+            let expected = matches!(id.as_str(), "direct" | "project" | "parent_stamp" | "parent_project");
+            assert_eq!((parked, eligible), (expected, !expected), "alias={alias} id={id}");
+        }
+    }
+}
+
+#[test]
 fn bulk_dispatch_skips_parked_and_human_rows_without_losing_other_work() {
     for startup in [true, false] {
         let (_dir, db, product) = fixture();
