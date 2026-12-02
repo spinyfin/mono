@@ -146,7 +146,7 @@ Measured on 2026-11-22 against a hub with this `hub.json5` and three workers on 
 
 Every host runs NativeLink **1.8.6** (`37f3b206a8e6d55613abae2b18a0665fff24e096`), and the hub and the workers are upgraded together: an older binary rejects fields these configs use, and an older worker does not acknowledge a dispatch, which `dispatch_ack_timeout_s` relies on.
 
-- **The hub** runs that release with one patch, `compressed-upload-restart.patch`, built by `build-worker.sh --role hub` on the hub's own host (the Linux binary links the host's libc). `nativelink --version` prints `nativelink 1.8.6+compressed-restart`. The workers' two patches are not in it: the hub stages no inputs and has no store to go stale. The upstream release the hub ran until 2026-11-23 is `nativelink-1.8.6-x86_64-unknown-linux-musl.tar.gz` from the [v1.8.6 release](https://github.com/TraceMachina/nativelink/releases/tag/v1.8.6), sha256 `9bad10aa1c11a00fb1544ddd28a5a5ab892cfa42817e96a6cf18f169df7f0472`, which prints `nativelink 1.8.6`; it is what to put back to take the patch out ("Updating the hub's binary").
+- **The hub** runs that release with `compressed-upload-restart.patch` and `duration-histogram-buckets.patch`, built by `build-worker.sh --role hub` on the hub's own host (the Linux binary links the host's libc). `nativelink --version` prints `nativelink 1.8.6+compressed-restart.duration-buckets`. The workers' two patches are not in it: the hub stages no inputs and has no store to go stale. The upstream release the hub ran until 2026-11-23 is `nativelink-1.8.6-x86_64-unknown-linux-musl.tar.gz` from the [v1.8.6 release](https://github.com/TraceMachina/nativelink/releases/tag/v1.8.6), sha256 `9bad10aa1c11a00fb1544ddd28a5a5ab892cfa42817e96a6cf18f169df7f0472`, which prints `nativelink 1.8.6`; it is what to put back to take the patch out ("Updating the hub's binary").
 - **The workers** run that release with the patches in [`nativelink/patches/`](nativelink/patches/), built from source by `build-worker.sh` on a host of the worker's platform. The script's `PATCHES` list says which patch goes into which platform's binary, and stamps the version from it: a macOS worker reports `nativelink 1.8.6+macos-clonefile.stale-entry` and a Linux worker `nativelink 1.8.6+stale-entry`, so a worker that was given an upstream binary by mistake, or one that is a patch behind, can be told apart. Every worker of a platform runs the same file: compare its sha256 after copying it.
 
 | Patch                                                                                       | Workers         | Why                                                                                                                                       |
@@ -154,6 +154,9 @@ Every host runs NativeLink **1.8.6** (`37f3b206a8e6d55613abae2b18a0665fff24e096`
 | [`macos-clonefile-executables.patch`](nativelink/patches/macos-clonefile-executables.patch) | macOS           | Upstream stages an executable as a hardlink out of the worker's store, and `rustc` then cannot load its own library.                      |
 | [`stale-entry-recovery.patch`](nativelink/patches/stale-entry-recovery.patch)               | macOS and Linux | A store entry whose file is gone is never fetched again, and every action that needs the blob fails on that worker until it is restarted. |
 | [`compressed-upload-restart.patch`](nativelink/patches/compressed-upload-restart.patch)     | the hub         | A compressed upload that is cut off fails the client's build instead of restarting.                                                       |
+| [`duration-histogram-buckets.patch`](nativelink/patches/duration-histogram-buckets.patch)   | the hub         | Queue, total and stage duration histograms need finer boundaries between one and five minutes.                                            |
+
+**Duration buckets.** NativeLink hard-codes OpenTelemetry histogram boundaries in `nativelink-util/src/metrics.rs`; there is no boundary setting in `hub.json5`. The duration patch retains every boundary and adds 90, 120, 180 and 240 seconds to queue time and total action duration (stage duration already had 120). These three histograms are recorded by the hub scheduler from completed action metadata, so worker binaries need no update. The worker keepalive-gap histogram already resolves the 30-second eviction window. Dashboard quantile expressions stay unchanged. After restarting the hub, allow at least the dashboard's five-minute rate window to fill before interpreting the new buckets; old history cannot gain precision retroactively. Each affected label set gains four bucket series (three for stage duration).
 
 **The clone patch.** Upstream stages an executable input as a hardlink out of the worker's store. On macOS dyld resolves `@loader_path` from whichever name of that inode the kernel reports, finds the store, and `rustc` fails with `Library not loaded: @rpath/librustc_driver-<hash>.dylib`. The patch stages executables with `clonefile(2)` instead, which gives each its own inode. It is the commit the workers already ran on 1.6.6 (`brianduff/nativelink` `3125a4fd`), carried forward; the patch file's header lists what changed on the way. It is not upstream: [issue #3137](https://github.com/TraceMachina/nativelink/issues/3137) is open, and so are the two pull requests that address it differently (#3138, #3191). Do not turn on `directory_cache` in the worker config: it stages inputs by another path, which the patch does not touch.
 
@@ -515,14 +518,14 @@ On a Mac worker the same helper applies to files that are installed unmodified (
 
 ### Updating the hub's binary
 
-The hub runs `~/nativelink-macos-hub/nativelink`, built from source with its patch ("Version and patches"). Build it on the hub's host, in a directory of its own, and never in the hub's data directory:
+The hub runs `~/nativelink-macos-hub/nativelink`, built from source with its patches ("Version and patches"). Build it on the hub's host, in a directory of its own, and never in the hub's data directory:
 
 ```sh
 BUILD=<a directory with room for a bazel build>
 nice -n 15 ionice -c3 $REPO/build-worker.sh --role hub --src $BUILD/src --out $BUILD/out
 ```
 
-It fetches the pinned commit, applies the patch, runs the ByteStream server's tests, and prints the binary's version and sha256. A reused `--src` is refused unless it is that commit plus exactly that patch. The install is a restart, so it is a deliberate step, not part of a copy: do it when no CI build is running (`bk build list --state running`), because the restart ends the cache traffic and every action in flight ("Recovery" says what the clients see).
+It fetches the pinned commit, applies the patches, runs the ByteStream server and metrics tests, and prints the binary's version and sha256. A reused `--src` is refused unless it is that commit plus exactly those patches. The install is a restart, so it is a deliberate step, not part of a copy: do it when no CI build is running (`bk build list --state running`), because the restart ends the cache traffic and every action in flight ("Recovery" says what the clients see).
 
 ```sh
 cd ~/nativelink-macos-hub
@@ -530,7 +533,7 @@ backup=nativelink.bak-$(date +%Y%m%d-%H%M)
 cp -p nativelink "$backup"
 install -m 755 $BUILD/out/nativelink nativelink.new
 mv nativelink.new nativelink    # a rename: the running process keeps its old file
-./nativelink --version          # nativelink 1.8.6+compressed-restart
+./nativelink --version          # nativelink 1.8.6+compressed-restart.duration-buckets
 sudo systemctl restart nativelink-macos-hub.service
 sleep 60 && ./hub-health.sh --journal-unit nativelink-macos-hub.service
 ```
