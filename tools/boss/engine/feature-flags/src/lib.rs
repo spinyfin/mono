@@ -720,9 +720,9 @@ pub const REGISTRY: &[FeatureFlagSpec] = &[
         name: COORDINATOR_NATIVE_CHAT_FLAG,
         description: "Run the coordinator session on the ACP chat backend (`boss-agent-host` + Claude ACP adapter) \
              instead of an interactive terminal pane on the next coordinator start or reset (does not kill a running \
-             coordinator). DEFAULT OFF — not usable outside isolated engines until the native chat panel can send \
-             messages and answer permission requests. Disable and reset the coordinator to return to the terminal \
-             backend.",
+             coordinator). DEFAULT OFF. The backend is usable: the native chat panel sends messages, shows tool \
+             activity and answers permission requests. It stays off by default while the panel is rolled out. \
+             Disable and reset the coordinator to return to the terminal backend.",
         category: "coordinator",
         default_enabled: false,
         capability_id: None,
@@ -1695,8 +1695,8 @@ mod tests {
             .expect("coordinator_native_chat must be in REGISTRY");
         assert!(!spec.default_enabled);
         assert!(
-            spec.description.contains("isolated engines"),
-            "description must warn against enabling outside isolated engines: {}",
+            spec.description.contains("backend is usable"),
+            "description must say the backend is usable now that the panel handles tools and permissions: {}",
             spec.description
         );
         let tmp = TempDir::new().unwrap();

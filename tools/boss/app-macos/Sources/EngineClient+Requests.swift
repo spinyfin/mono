@@ -1453,6 +1453,20 @@ extension EngineClient {
         ], queueIfDisconnected: false, reportIfDisconnected: false)
     }
 
+    /// Choose `optionId` on the pending permission request `requestId`. Not
+    /// queued across a disconnect: an answer to a request the engine no longer
+    /// holds would be wrong to replay, and the card is still pending on
+    /// reconnect for the operator to answer again.
+    @discardableResult
+    func sendCoordinatorChatAnswerPermission(requestId: String, optionId: String) -> String? {
+        sendLine([
+            "type": "coordinator_chat",
+            "op": "answer_permission",
+            "request_id": requestId,
+            "option_id": optionId,
+        ], queueIfDisconnected: false, reportIfDisconnected: false)
+    }
+
     /// Ask the engine to resolve `id` (a short-form id (`T` or `P` followed by
     /// a positive integer) or a canonical id) using the engine's selected-product rules
     /// and reveal that work item in the app.

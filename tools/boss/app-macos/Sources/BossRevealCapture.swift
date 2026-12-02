@@ -144,11 +144,15 @@ enum BossRevealCapture {
             return
         }
         if state == BossCoordinatorChatCapture.conversationStateName {
-            BossCoordinatorChatCapture.start(path: path, failed: false)
+            BossCoordinatorChatCapture.start(path: path, scenario: .conversation)
+            return
+        }
+        if state == BossCoordinatorChatCapture.activityStateName {
+            BossCoordinatorChatCapture.start(path: path, scenario: .activity)
             return
         }
         if state == BossCoordinatorChatCapture.failedStateName {
-            BossCoordinatorChatCapture.start(path: path, failed: true)
+            BossCoordinatorChatCapture.start(path: path, scenario: .failed)
             return
         }
         let model = ChatViewModel(paths: BossEnginePaths.production())

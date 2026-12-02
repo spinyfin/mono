@@ -72,7 +72,12 @@ struct CoordinatorChatPanel: View {
                         ForEach(model.items) { item in
                             CoordinatorChatItemRow(
                                 item: item,
-                                isPeerAttributedTurn: model.peerTurnMessageIDs.contains(item.id)
+                                isPeerAttributedTurn: model.peerTurnMessageIDs.contains(item.id),
+                                permissionAnswer: permissionAnswer(for: item),
+                                canAnswerPermission: model.canAnswerPermission,
+                                onAnswerPermission: { requestId, optionId in
+                                    model.answerPermission(requestId: requestId, optionId: optionId)
+                                }
                             )
                             .equatable()
                             .id(item.id)
@@ -141,6 +146,11 @@ struct CoordinatorChatPanel: View {
                 }
             }
         }
+    }
+
+    private func permissionAnswer(for item: CoordinatorChatItem) -> CoordinatorChatPermissionAnswerState? {
+        guard case let .permissionRequest(request) = item.kind else { return nil }
+        return model.permissionAnswers[request.requestId]
     }
 
     // MARK: - Failure State
