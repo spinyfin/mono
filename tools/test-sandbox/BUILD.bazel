@@ -6,6 +6,14 @@ load(":macos_direct_test_runner.bzl", "macos_direct_test_runner")
 
 exports_files(["macos_direct_test_runner.template.sh"])
 
+exports_files(
+    ["linux_remote_action_sandbox.sh"],
+    visibility = [
+        "//.buildkite/steps/tests:__pkg__",
+        "//tools/remote-execution:__pkg__",
+    ],
+)
+
 # Inspects the bundle that host_tmux_repository builds from the tmux installed
 # on the host running Bazel. `:macos_bundle` is `:tmux` there. On a host with
 # no tmux the repository holds only an exit-127 stub and `:macos_bundle` is

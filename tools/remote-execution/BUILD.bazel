@@ -11,6 +11,20 @@ exports_files(
 )
 
 sh_test(
+    name = "sandbox_sync_test",
+    size = "small",
+    srcs = ["tests/sandbox_sync_test.sh"],
+    data = [
+        "nativelink/sandbox-status.py",
+        "nativelink/sandbox-sync.py",
+        "tests/sandbox_sync_test.py",
+        "//.buildkite/steps:ci-env.sh",
+        "//.buildkite/steps:linux-sandbox-drift.py",
+        "//tools/test-sandbox:linux_remote_action_sandbox.sh",
+    ],
+)
+
+sh_test(
     name = "volume_probe_test",
     size = "small",
     srcs = ["tests/volume_probe_test.sh"],

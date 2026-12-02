@@ -1,0 +1,9 @@
+[Unit]
+Description=Validate and sync the NativeLink action sandbox from main
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/nativelink/sandbox-sync.py
+TimeoutStartSec=2min
+StandardOutput=journal
+StandardError=journal

@@ -1,0 +1,12 @@
+[Unit]
+Description=Report the installed NativeLink action sandbox hash
+
+[Service]
+ExecStart=/usr/bin/python3 %h/nativelink/sandbox-status.py
+EnvironmentFile=%h/.config/nativelink-sandbox-status.env
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
