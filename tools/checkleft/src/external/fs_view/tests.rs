@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 use tempfile::{TempDir, tempdir};
@@ -20,7 +20,9 @@ use wasmtime_wasi::p2::bindings::sync::filesystem::types::{
     DescriptorFlags, DescriptorType, ErrorCode, OpenFlags, PathFlags,
 };
 
-use crate::external::sandbox::{AccessScope, CopyMode, HostCeiling, create_sandbox, materialize_allowlist};
+use crate::external::sandbox::{
+    AccessScope, CopyMode, HostCeiling, create_sandbox, materialize_allowlist, sandbox_base_dir,
+};
 use crate::input::{ChangeKind, ChangeSet, ChangedFile, SourceTree};
 use crate::source_tree::LocalSourceTree;
 
@@ -805,6 +807,40 @@ fn files_that_vanish_before_indexing_are_skipped() {
     assert_eq!(guest.open_error("gone"), Some(ErrorCode::NoEntry));
 }
 
+// --- Stale sandbox sweep on the view path ---
+
+#[test]
+fn a_view_run_sweeps_stale_sandbox_directories() {
+    let Some(base) = sandbox_base_dir() else {
+        // No platform cache dir (minimal container): nothing to sweep.
+        return;
+    };
+
+    let unique = format!("clsandbox-view-sweep-{}", std::process::id());
+    let stale = base.join(format!("{unique}-stale"));
+    let fresh = base.join(format!("{unique}-fresh"));
+    fs::create_dir(&stale).expect("create stale sandbox dir");
+    fs::create_dir(&fresh).expect("create fresh sandbox dir");
+    struct Cleanup(Vec<PathBuf>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = fs::remove_dir_all(path);
+            }
+        }
+    }
+    let _cleanup = Cleanup(vec![stale.clone(), fresh.clone()]);
+
+    let old_time = filetime::FileTime::from_system_time(SystemTime::now() - Duration::from_secs(48 * 60 * 60));
+    filetime::set_file_mtime(&stale, old_time).expect("age the stale sandbox");
+
+    let (dir, tree) = checkout();
+    let _view = view_for(&dir, &tree, &["README.md"], AccessScope::ModifiedOnly);
+
+    assert!(!stale.exists(), "a view run must sweep stale clsandbox directories");
+    assert!(fresh.exists(), "a view run must keep fresh clsandbox directories");
+}
+
 // --- Source trees that are not the checkout on disk ---
 
 /// A source tree whose content exists only in memory.
@@ -856,6 +892,69 @@ fn a_source_tree_that_is_not_on_disk_is_materialised() {
             (PathBuf::from("README.md"), b"# in memory".to_vec()),
             (PathBuf::from("src/virtual.rs"), b"fn in_memory() {}".to_vec()),
         ])
+    );
+}
+
+/// Overlay extra in-memory files on a disk-backed checkout. Used to prove the
+/// not-on-disk fallback names the virtual file, not an on-disk file the
+/// parallel pass skipped after the first `NotOnDisk`.
+struct OverlayTree {
+    disk: LocalSourceTree,
+    extra: BTreeMap<PathBuf, Vec<u8>>,
+}
+
+impl SourceTree for OverlayTree {
+    fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
+        if let Some(bytes) = self.extra.get(path) {
+            return Ok(bytes.clone());
+        }
+        self.disk.read_file(path)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.extra.contains_key(path) || self.disk.exists(path)
+    }
+
+    fn list_dir(&self, path: &Path) -> Result<Vec<PathBuf>> {
+        self.disk.list_dir(path)
+    }
+
+    fn glob(&self, pattern: &str) -> Result<Vec<PathBuf>> {
+        let mut paths = self.disk.glob(pattern)?;
+        for extra in self.extra.keys() {
+            if !paths.iter().any(|p| p == extra) {
+                paths.push(extra.clone());
+            }
+        }
+        paths.sort();
+        Ok(paths)
+    }
+}
+
+#[test]
+fn not_on_disk_fallback_reason_names_the_offending_path() {
+    let (dir, disk) = checkout();
+    // `zz-virtual.rs` sorts after every on-disk tracked path. If skipped
+    // files were reported as `NotOnDisk`, the reason would name `README.md`
+    // (first in allowlist order) instead of the file that is actually missing.
+    let tree = OverlayTree {
+        disk,
+        extra: BTreeMap::from([(PathBuf::from("zz-virtual.rs"), b"fn virtual() {}".to_vec())]),
+    };
+    let mut allowlist: Vec<PathBuf> = TRACKED.iter().map(PathBuf::from).collect();
+    allowlist.push(PathBuf::from("zz-virtual.rs"));
+
+    let built = RepoView::build(&allowlist, dir.path(), &tree).expect("build");
+    let ViewBuild::NotDiskBacked(reason) = built else {
+        panic!("a tree with content not in the checkout must fall back, not build a view");
+    };
+    assert!(
+        reason.contains("zz-virtual.rs"),
+        "reason must name the file that is not on disk, got: {reason}"
+    );
+    assert!(
+        !reason.contains("README.md"),
+        "reason must not name an on-disk file skipped by the parallel pass, got: {reason}"
     );
 }
 

@@ -28,7 +28,7 @@ const STALE_SANDBOX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 ///
 /// Returns `None` when the cache dir cannot be determined or created (the
 /// caller falls back to the system temp dir in that case).
-fn sandbox_base_dir() -> Option<PathBuf> {
+pub(super) fn sandbox_base_dir() -> Option<PathBuf> {
     let base = directories::ProjectDirs::from("", "", "checkleft").map(|p| p.cache_dir().join("sandbox"))?;
     fs::create_dir_all(&base).ok()?;
     Some(base)
@@ -47,6 +47,20 @@ fn make_sandbox_dir(base: Option<&Path>) -> Result<TempDir> {
         .prefix(SANDBOX_DIR_PREFIX)
         .tempdir()
         .context("failed to create sandbox temp directory")
+}
+
+/// Remove `clsandbox-*` directories under the platform cache dir whose mtime
+/// is older than [`STALE_SANDBOX_AGE`]. Best-effort: a missing cache dir is a
+/// no-op.
+///
+/// Read-only runs go through the checkout view and never call
+/// [`materialize_allowlist`], so they must invoke this themselves or leaked
+/// sandboxes from killed processes stay until someone happens to run
+/// `checkleft fix`.
+pub(super) fn sweep_stale_sandbox_cache() {
+    if let Some(dir) = sandbox_base_dir() {
+        sweep_stale_sandboxes(&dir);
+    }
 }
 
 /// Remove sandbox directories under `base` whose mtime is older than

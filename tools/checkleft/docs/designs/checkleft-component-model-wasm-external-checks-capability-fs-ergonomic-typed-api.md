@@ -1,8 +1,8 @@
 # Checkleft: Component-Model wasm external checks (capability FS + ergonomic typed API)
 
-- **Status:** shipped — all eleven implementation tasks (T1–T11) merged; this document was updated post-implementation (2026-07-20) to record as-built reality.
-- **Project:** P1446 / `proj_18b65280ce1e7948_2bd`
-- **Shipped in:** PRs [#1413](https://github.com/spinyfin/mono/pull/1413) (T1), [#1421](https://github.com/spinyfin/mono/pull/1421) (T2), [#1416](https://github.com/spinyfin/mono/pull/1416) (T3), [#1414](https://github.com/spinyfin/mono/pull/1414) (T3a), [#1424](https://github.com/spinyfin/mono/pull/1424) (T4), [#1425](https://github.com/spinyfin/mono/pull/1425) (T5), [#1422](https://github.com/spinyfin/mono/pull/1422) (T6), [#1415](https://github.com/spinyfin/mono/pull/1415) (T7), [#1423](https://github.com/spinyfin/mono/pull/1423) (T8), [#1430](https://github.com/spinyfin/mono/pull/1430) (T9), [#1459](https://github.com/spinyfin/mono/pull/1459) (T10), [#1460](https://github.com/spinyfin/mono/pull/1460) (T11).
+- **Status:** shipped — all eleven implementation tasks merged; this document was updated post-implementation (2026-07-20) to record as-built reality.
+- **Project:** component-model wasm rewrite
+- **Shipped in:** PRs [#1413](https://github.com/spinyfin/mono/pull/1413), [#1421](https://github.com/spinyfin/mono/pull/1421), [#1416](https://github.com/spinyfin/mono/pull/1416), [#1414](https://github.com/spinyfin/mono/pull/1414), [#1424](https://github.com/spinyfin/mono/pull/1424), [#1425](https://github.com/spinyfin/mono/pull/1425), [#1422](https://github.com/spinyfin/mono/pull/1422), [#1415](https://github.com/spinyfin/mono/pull/1415), [#1423](https://github.com/spinyfin/mono/pull/1423), [#1430](https://github.com/spinyfin/mono/pull/1430), [#1459](https://github.com/spinyfin/mono/pull/1459), [#1460](https://github.com/spinyfin/mono/pull/1460).
 
 ## Overview
 
@@ -13,29 +13,29 @@ This project replaced the previous `sandbox-v1` wasm runtime — a hand-rolled C
 1. **Ergonomic typed authoring** — an author writes `fn check(input: CheckInput) -> Vec<Finding>` against real Rust structs. No pointers, no manual `memory.grow`/offset math. All marshalling is generated glue (`wit-bindgen` on the guest, `wasmtime::component::bindgen!` on the host).
 2. **Capability-scoped file access** — checks read files with ordinary `std::fs`, but the **host** decides and enforces exactly which paths each invocation may read. Deny-by-default, finer than whole-FS, enforced structurally by what the host exposes as the WASI root: originally a per-invocation sandbox directory, now a filtered read-only view of the checkout (see [Checkout view](#checkout-view-no-per-run-copy-of-the-repo)).
 
-The fresh-slate rewrite the design recommended is what shipped: `sandbox-v1` was deleted outright in T11 (#1460) with no parallel dual-tier period.
+The fresh-slate rewrite the design recommended is what shipped: `sandbox-v1` was deleted outright in #1460 with no parallel dual-tier period.
 
 ## Goals — all delivered
 
-- Out-of-tree checks are authored as plain typed Rust functions over generated native structs — no raw pointers, no manual linear-memory management. The guest SDK (`checkleft-check-sdk`, T2) hides the ABI entirely.
-- The host grants each check invocation a capability-scoped, deny-by-default set of readable files, enforced host-side and finer than whole-filesystem (T3a + T4).
-- One artifact can export many checks (one component, N checks), self-describing via `list-checks` (T8). This is now exercised for real: all preinstalled wasm checks ship in a single multiplexed component (`checkleft_preinstalled_wasm_bundle`), grown after this project to six checks.
-- Timeouts and memory are policy knobs with generous defaults and per-check / per-bundle overrides, clamped by a host ceiling (T5) — not the prototype's fixed, tight fuel ceiling.
-- Checks run in-process (no per-invocation process spawn), AOT-compiled and cached on disk as `.cwasm` (T6).
-- The existing executor/provider/runner architecture, sha256 artifact pinning, and CHECKS resolution semantics were preserved and reworked, not thrown away (T7, T8).
-- The end-to-end proof: `rust-giant-structs-use-builder` re-authored on the SDK, built via the `rust_wasm_component` bazel rule, bundled, resolved, and executed through the new host with capability-scoped file reads (T10).
-- **Bazel is the build path — for both the runtime and every check.** The guest pipeline (`wasm32-wasip2` cross-compilation, componentization, sha256 emission) runs entirely under bazel via new toolchain registrations and a custom `rust_wasm_component` rule (T9). No cargo-only or shell-script build path exists.
+- Out-of-tree checks are authored as plain typed Rust functions over generated native structs — no raw pointers, no manual linear-memory management. The guest SDK (`checkleft-check-sdk`, #1421) hides the ABI entirely.
+- The host grants each check invocation a capability-scoped, deny-by-default set of readable files, enforced host-side and finer than whole-filesystem (#1414 + #1424).
+- One artifact can export many checks (one component, N checks), self-describing via `list-checks` (#1423). This is now exercised for real: all preinstalled wasm checks ship in a single multiplexed component (`checkleft_preinstalled_wasm_bundle`), grown after this project to six checks.
+- Timeouts and memory are policy knobs with generous defaults and per-check / per-bundle overrides, clamped by a host ceiling (#1425) — not the prototype's fixed, tight fuel ceiling.
+- Checks run in-process (no per-invocation process spawn), AOT-compiled and cached on disk as `.cwasm` (#1422).
+- The existing executor/provider/runner architecture, sha256 artifact pinning, and CHECKS resolution semantics were preserved and reworked, not thrown away (#1415, #1423).
+- The end-to-end proof: `rust-giant-structs-use-builder` re-authored on the SDK, built via the `rust_wasm_component` bazel rule, bundled, resolved, and executed through the new host with capability-scoped file reads (#1459).
+- **Bazel is the build path — for both the runtime and every check.** The guest pipeline (`wasm32-wasip2` cross-compilation, componentization, sha256 emission) runs entirely under bazel via new toolchain registrations and a custom `rust_wasm_component` rule (#1430). No cargo-only or shell-script build path exists.
 
 ## Non-goals — held
 
-- **Multi-language guest authoring.** Rust-only shipped, preserving the T1371/PR 1372 decision. The WIT contract does not preclude other guest languages later; no non-Rust SDK exists.
+- **Multi-language guest authoring.** Rust-only shipped, preserving the PR 1372 decision. The WIT contract does not preclude other guest languages later; no non-Rust SDK exists.
 - **Replacing the declarative (`declarative-v1`) tier.** It still owns the "run an arbitrary binary" use case (e.g. `buildifier`). Only the wasm tier was re-architected.
 - **Network access from checks.** No host-imported network capability exists; checks are pure-compute plus host-mediated file reads.
 - **Write access to the working tree from checks.** This held, and later work built on it in the intended direction: the contract has since grown a `fix-check` export (post-project, for `checkleft fix`) in which the guest _returns_ `file-edit` records from its read-only sandbox and the **host** validates and applies them — checks still never mutate files directly.
 - **A general OS-process sandbox for wasm guests.** Wasm isolation plus the host capability boundary is the sandbox; no seccomp/Landlock/sandbox-exec was added.
 - **Remote/registry distribution of components** beyond the existing external-URL provider path.
 
-## Audit of the former `sandbox-v1` runtime (removed by T11, #1460)
+## Audit of the former `sandbox-v1` runtime (removed by #1460)
 
 This audit motivated the rewrite and is preserved as the record of what was replaced. Source (as of the audit): `tools/checkleft/src/external/runtime.rs`, `mod.rs`, `command_policy.rs`, `bundled.rs`, `provider.rs`, and `runtime/tests.rs`.
 
@@ -52,14 +52,14 @@ This audit motivated the rewrite and is preserved as the record of what was repl
 
 ### Gap list against the two hard requirements
 
-| Requirement                   | `sandbox-v1` state                                                                          | Resolution in `component-v1`                                                                           |
-| ----------------------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| Ergonomic typed authoring     | Guest hand-wrote `checkleft_run(i32,i32)->i64` or `run(string)->(string)` with manual JSON. | WIT records + generated glue on both sides; authors see only native structs (T1, T2).                  |
-| Capability-scoped file access | Checks could not read files at all; no WASI, no host imports.                               | `wasm32-wasip2` + WASI-p2 preopen of a host-built sandbox dir; guests use plain `std::fs` (T3a, T4).   |
-| Limits as policy              | Fixed fuel budget, no overrides.                                                            | Epoch wall-clock deadline + memory `ResourceLimiter`, manifest overrides clamped by host ceiling (T5). |
-| Performance                   | Recompiled every invocation.                                                                | On-disk `.cwasm` AOT cache keyed by artifact + wasmtime version + engine config (T6).                  |
-| Bundling/discovery            | One artifact, one check.                                                                    | `list-checks` self-description; one component resolves to N logical packages (T8).                     |
-| Capability surface clarity    | Inert `capabilities.commands` plumbed into wasm input.                                      | Removed from the wasm tier (T7 removed the schema surface; T11 deleted `command_policy.rs`).           |
+| Requirement                   | `sandbox-v1` state                                                                          | Resolution in `component-v1`                                                                              |
+| ----------------------------- | ------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| Ergonomic typed authoring     | Guest hand-wrote `checkleft_run(i32,i32)->i64` or `run(string)->(string)` with manual JSON. | WIT records + generated glue on both sides; authors see only native structs (#1413, #1421).               |
+| Capability-scoped file access | Checks could not read files at all; no WASI, no host imports.                               | `wasm32-wasip2` + WASI-p2 preopen of a host-built sandbox dir; guests use plain `std::fs` (#1414, #1424). |
+| Limits as policy              | Fixed fuel budget, no overrides.                                                            | Epoch wall-clock deadline + memory `ResourceLimiter`, manifest overrides clamped by host ceiling (#1425). |
+| Performance                   | Recompiled every invocation.                                                                | On-disk `.cwasm` AOT cache keyed by artifact + wasmtime version + engine config (#1422).                  |
+| Bundling/discovery            | One artifact, one check.                                                                    | `list-checks` self-description; one component resolves to N logical packages (#1423).                     |
+| Capability surface clarity    | Inert `capabilities.commands` plumbed into wasm input.                                      | Removed from the wasm tier (#1415 removed the schema surface; #1460 deleted `command_policy.rs`).         |
 
 ## Alternatives considered
 
@@ -103,10 +103,10 @@ host (checkleft) -- component::bindgen! --> component (from .cwasm AOT cache; JI
 
 Two details of this shape emerged during implementation rather than in the original design:
 
-- **Two-phase instantiation (T4, #1424).** The check's declared `access-scope` lives in its `check-descriptor`, which is only obtainable by calling `list-checks` — so the host instantiates once with an empty WASI context for discovery, then re-instantiates with the scoped sandbox preopened for the actual run. Phase-1 stores get an effectively-infinite epoch deadline (`EPOCH_DEADLINE_NEVER`); phase-2 stores get the resolved policy timeout.
-- **Synchronous executor on a blocking thread (T10, #1459).** `wasmtime-wasi` internally drives async WASI ops with `block_on`; calling the synchronous executor directly from an async tokio task panics ("cannot start a runtime from within a runtime"). The runner wraps executor calls in `tokio::task::spawn_blocking`.
+- **Two-phase instantiation (#1424).** The check's declared `access-scope` lives in its `check-descriptor`, which is only obtainable by calling `list-checks` — so the host instantiates once with an empty WASI context for discovery, then re-instantiates with the scoped sandbox preopened for the actual run. Phase-1 stores get an effectively-infinite epoch deadline (`EPOCH_DEADLINE_NEVER`); phase-2 stores get the resolved policy timeout.
+- **Synchronous executor on a blocking thread (#1459).** `wasmtime-wasi` internally drives async WASI ops with `block_on`; calling the synchronous executor directly from an async tokio task panics ("cannot start a runtime from within a runtime"). The runner wraps executor calls in `tokio::task::spawn_blocking`.
 
-### WIT contract (T1, #1413)
+### WIT contract (#1413)
 
 The contract lives at `tools/checkleft/wit/check.wit` as `package checkleft:check@0.1.0`, exported to bazel via `//tools/checkleft/wit`. The shipped v1 surface matched the design closely:
 
@@ -120,13 +120,13 @@ The host-side `bindgen!` invocation (`src/external/component_bindings.rs`) reads
 
 _Post-project evolution:_ the contract has since grown beyond this project's scope — a `fix-check` export with `fix-error` (host-applied edits for `checkleft fix`), a `declared-files` access-scope variant with a `declared-exclusion`/`exclusion-status` mechanism. Those are documented with their own projects; the v1 surface above is what this project delivered.
 
-### Guest SDK (T2, #1421)
+### Guest SDK (#1421)
 
 Shipped as **three crates** under `tools/checkleft/sdk/` rather than the single crate the design sketched:
 
 - `checkleft-check-sdk` — native Rust types (`CheckInput`, `Finding`, `ChangeSet`, …) and the `config::<T>()` serde helper. Authors never touch WIT bindings.
 - `checkleft-check-sdk-macro` — proc-macro crate providing `#[check(name = "...", description?, severity?, access_scope?)]` and **`export_checks!(fn1, fn2, ...)`**. The explicit `export_checks!` registration macro is a divergence from the design's implicit "the `#[check]` macro registers the function" sketch: `export_checks!` expands to a `wit_bindgen::generate!` call _in the author's crate_, which is what makes the component ABI export land in the right scope with no re-export issues. A consequence: check crates need `wit-bindgen` (0.51) as a direct dependency.
-- `checkleft-trivial-check-example` — the trivial example check that proves the ergonomics and serves as the T9 CI smoke-test subject.
+- `checkleft-trivial-check-example` — the trivial example check that proves the ergonomics and serves as the #1430 CI smoke-test subject.
 
 **WIT distribution diverged from the plan.** The design called for exposing `.wit` files to the compiler sandbox as bazel `data` on the guest SDK target. Instead, the macro crate embeds the WIT text at _proc-macro compile time_ via `include_str!` and emits it `inline:` into the generated `wit_bindgen::generate!` call. Guest builds therefore have no filesystem dependency on the WIT package at all — simpler and more hermetic than the `data`-attribute plan.
 
@@ -147,7 +147,7 @@ fn run(input: CheckInput) -> Vec<Finding> {
 export_checks!(run);
 ```
 
-### Host runtime (T3 #1416, T4 #1424)
+### Host runtime (#1416, #1424)
 
 - `wasmtime::component::bindgen!` generates host-side bindings; the executor drives `call_list_checks` / `call_run_check` through them, lowering `ChangeSet` + `toml::Value` config into WIT types and lifting `finding` records (location, remediations, suggested fix) back into `output::Finding`.
 - `Store<HostState>` replaced the old `Store<()>`. `HostState` carries the `WasiCtx` + `ResourceTable` (implementing `WasiView`) and the memory limiter, with constructors for the empty-WASI discovery phase and the sandboxed run phase.
@@ -155,17 +155,17 @@ export_checks!(run);
 - The executor/provider/runner trait architecture (`ExternalCheckExecutor`, `ExternalCheckPackageProvider`, `CompositeExternalCheckPackageProvider`, the runner's scheduling) was preserved; the change concentrated in `runtime.rs` and the manifest schema, as planned.
 - `wasmtime-wasi` is pinned at the workspace level alongside `wasmtime` (42.0.2).
 
-One bazel-specific workaround surfaced in T10: adding a generated `.wasm` artifact to `checkleft_lib`'s `compile_data` flips rules_rust into symlink-sources mode, which shifts the compilation root and breaks `bindgen!(path: "wit/check.wit")`. Bundled component bytes therefore live in a dedicated micro-library (`include_bytes!` only) that `checkleft_lib` depends on, keeping the main library in source mode.
+One bazel-specific workaround surfaced in #1459: adding a generated `.wasm` artifact to `checkleft_lib`'s `compile_data` flips rules_rust into symlink-sources mode, which shifts the compilation root and breaks `bindgen!(path: "wit/check.wit")`. Bundled component bytes therefore live in a dedicated micro-library (`include_bytes!` only) that `checkleft_lib` depends on, keeping the main library in source mode.
 
 ### File-capability model — shipped as designed
 
 Checks read files with ordinary `std::fs`. The `wasm32-wasip2` target maps `std::fs` onto WASI-p2's filesystem interface, which wasmtime services; the host controls what the guest can reach by controlling what it preopens:
 
-- The shared FS sandbox module (T3a, below) resolves the declared `access-scope` into an allowlist of repo-relative paths. As first shipped, the executor populated a temp directory from that allowlist and preopened it read-only as the guest's root: `WasiCtxBuilder::preopened_dir(sandbox_root, "/", DirPerms::READ, FilePerms::READ)`. A path that was not allowlisted simply does not exist from the guest's perspective.
+- The shared FS sandbox module from #1414 (described below) resolves the declared `access-scope` into an allowlist of repo-relative paths. As first shipped, the executor populated a temp directory from that allowlist and preopened it read-only as the guest's root: `WasiCtxBuilder::preopened_dir(sandbox_root, "/", DirPerms::READ, FilePerms::READ)`. A path that was not allowlisted simply does not exist from the guest's perspective.
 - **The custom host FS alternative did turn out to be needed.** Sandbox-dir materialisation was costed as cheap, and for one run it is; under many concurrent runs on one machine it was not. Checks now read the checkout in place through a filtered view built from the same allowlist — see [Checkout view](#checkout-view-no-per-run-copy-of-the-repo).
 - **The host-imported `read-file(path)` ABI stayed off the table**, as the design required.
 
-### Shared FS sandbox module (T3a, #1414)
+### Shared FS sandbox module (#1414)
 
 Shipped as `src/external/sandbox.rs` — pure Rust, no WASI or wasm dependency, consumable by any runtime (the wasm executor is the only consumer so far; the declarative runtime remains unwired, as scoped):
 
@@ -201,14 +201,14 @@ Alternatives that were weighed and rejected:
 - **Preopening the checkout itself, unfiltered and read-only.** No churn, but it widens what a check sees to everything on disk, including gitignored build output and `.jj`.
 - **Narrowing `whole_repo` to the files a check declares.** That reduces the file set a check sees, and only helps checks that can enumerate their inputs up front; a link checker cannot.
 
-### Limit / timeout policy (T5, #1425)
+### Limit / timeout policy (#1425)
 
 - **Epoch-based deadlines** replaced fuel as the timeout mechanism. An `EpochTicker` background thread ticks `Engine::increment_epoch` every 1 ms; each run-phase store sets an epoch deadline from the resolved policy, giving ~1 ms timeout resolution. An interrupted store surfaces a clear timeout error (detected via `Trap::Interrupt` in the error chain).
-- **Memory cap** via a `ResourceLimiter` (`MemoryLimiter`) installed on run-phase stores, rejecting linear-memory growth beyond the resolved cap. T11 (#1460) fixed a bug found during cleanup: the limiter was being constructed but `store.limiter()` was never called, so the cap was silently unenforced until then.
-- **Defaults and ceilings** (current values in `runtime.rs`): default memory 256 MiB, host ceiling 512 MiB; base timeout 5 s. T5 shipped a fixed 5 s default clamped at a 30 s ceiling; post-project tuning replaced the fixed default with a **proportional** one (`BASE_COMPONENT_TIMEOUT_MS` 5 s + 100 ms × changed-file count) and raised the ceiling to 300 s, so whole-repo changesets scale without over-budgeting small PRs. Manifest overrides (`limits.timeout_ms`, `limits.max_memory_mb`) are silently clamped to the ceiling, as designed.
-- **Fuel was removed entirely — a divergence from the design.** The design kept fuel as an opt-in determinism knob, off by default. In practice fuel survived T5 only on the legacy `sandbox-v1` paths, and T11 deleted those; the component engine is configured with fuel off (see the `fuel=false` engine-config cache key) and no opt-in knob exists. Nothing has asked for deterministic budgets since; if CI determinism ever needs it, it would be new work.
+- **Memory cap** via a `ResourceLimiter` (`MemoryLimiter`) installed on run-phase stores, rejecting linear-memory growth beyond the resolved cap. #1460 fixed a bug found during cleanup: the limiter was being constructed but `store.limiter()` was never called, so the cap was silently unenforced until then.
+- **Defaults and ceilings** (current values in `runtime.rs`): default memory 256 MiB, host ceiling 512 MiB; base timeout 5 s. #1425 shipped a fixed 5 s default clamped at a 30 s ceiling; post-project tuning replaced the fixed default with a **proportional** one (`BASE_COMPONENT_TIMEOUT_MS` 5 s + 100 ms × changed-file count) and raised the ceiling to 300 s, so whole-repo changesets scale without over-budgeting small PRs. Manifest overrides (`limits.timeout_ms`, `limits.max_memory_mb`) are silently clamped to the ceiling, as designed.
+- **Fuel was removed entirely — a divergence from the design.** The design kept fuel as an opt-in determinism knob, off by default. In practice fuel survived #1425 only on the legacy `sandbox-v1` paths, and #1460 deleted those; the component engine is configured with fuel off (see the `fuel=false` engine-config cache key) and no opt-in knob exists. Nothing has asked for deterministic budgets since; if CI determinism ever needs it, it would be new work.
 
-### AOT compilation + caching (T6, #1422)
+### AOT compilation + caching (#1422)
 
 - `ComponentAotCache` (`src/external/runtime/cwasm_cache.rs`) wraps `Engine::precompile_component` → atomic `.cwasm` write → `Component::deserialize_file`. Default cache dir is `{repo_root}/.checkleft-cwasm/`; open failure degrades gracefully to per-run JIT.
 - **Cache key:** `SHA-256(artifact_sha256 | wasmtime_version | engine_config_key | target_triple)` — exactly the version-discipline shape the design demanded, so a stale `.cwasm` from a different wasmtime release or engine configuration is never mis-loaded, only recompiled.
@@ -217,21 +217,21 @@ Alternatives that were weighed and rejected:
 - AOT precompile remained a **runtime** operation on first load, not a build-time bazel artifact — as designed.
 - The cost story is validated by a feature-gated benchmark (`examples/wasm_aot_cache_bench.rs`) measuring cold JIT vs. warm cache-hit latency.
 
-### Manifest schema (T7, #1415)
+### Manifest schema (#1415)
 
 - `mode = "component"` / `runtime = "component-v1"` replaced `mode = "wasm"` / `runtime = "sandbox-v1"` in the TOML schema. `ExternalCheckComponentPackage` carries `artifact_path`, `artifact_sha256`, optional `limits` (`timeout_ms`, `max_memory_mb`), an optional `checks` allowlist, and provenance.
 - `capabilities` validation was removed from this tier along with the mode — no capabilities grant exists in component mode; enforcement is structural.
-- Sequencing note: T7 actually merged _before_ T3, landing a `Component` executor arm that bailed "not yet implemented"; T8 wired the real dispatch. The legacy `Artifact` implementation variant was deliberately kept through T7–T10 for the still-live `sandbox-v1` path and deleted in T11.
-- **Known gap:** the `checks` allowlist was specified as defense-in-depth — "must agree with `list-checks`" — and T7 parses it, but no runtime cross-validation against `list-checks` output was ever wired; the field is currently stored and unused. (The related but distinct run-time check — refusing to run a check name the component does not export — _does_ exist in `run_component_check`.)
+- Sequencing note: #1415 actually merged _before_ #1416, landing a `Component` executor arm that bailed "not yet implemented"; #1423 wired the real dispatch. The legacy `Artifact` implementation variant was deliberately kept through #1415–#1459 for the still-live `sandbox-v1` path and deleted in #1460.
+- **Known gap:** the `checks` allowlist was specified as defense-in-depth — "must agree with `list-checks`" — and #1415 parses it, but no runtime cross-validation against `list-checks` output was ever wired; the field is currently stored and unused. (The related but distinct run-time check — refusing to run a check name the component does not export — _does_ exist in `run_component_check`.)
 
-### Bundling / discovery (T8, #1423)
+### Bundling / discovery (#1423)
 
 - One component maps to N logical `ExternalCheckPackage`s, one per exported check name. `ExternalCheckComponentPackage` gained two fields beyond the design sketch: `check_name` (the `run-check` selector; equals the package id for manifest-parsed single-check packages) and `artifact_bytes: Option<&'static [u8]>` (embedded bytes for bundled components, avoiding disk I/O; `artifact_path` is empty for bundled-only packages).
 - `BundledCheckDef` became a kinded struct — `BundledCheckDefKind::Declarative` (embedded YAML manifest, as before) vs. `BundledCheckDefKind::Component` (raw wasm bytes via `include_bytes!` plus a `check_names` list). Resolution of `bundled:<name>` searches component defs' name lists and returns a package with `check_name = <name>`.
 - **Scope added during implementation:** exec-path discovery (`find_in_exec_paths`) learned `check.toml` alongside `check.yaml` (YAML tried first, preserving declarative behaviour), so name-based CHECKS resolution finds component manifests on disk.
 - _Post-project evolution:_ the bundled multi-check mechanism became the primary distribution path — all preinstalled wasm checks now ship in one multiplexed component of six checks, dispatched by name through `list-checks`/`run-check`.
 
-## Build (bazel) — as built (T9, #1430)
+## Build (bazel) — as built (#1430)
 
 Bazel was a hard requirement and is the shipped path: both the host runtime and guest components build entirely under bazel; no cargo-only or shell-script endpoint exists.
 
@@ -253,18 +253,18 @@ The design's warning stands: **`rules_rust`'s `rust_wasm_bindgen` rule is the wr
 
 ## Disposition of prior work — executed as planned
 
-- **T1397 / PR 1376 (`sandbox-v1` prototype): superseded.** T11 (#1460) deleted the hand-rolled core ABI, the fake `(string)->(string)` component path, all their helpers and constants, the JSON-over-memory types, `command_policy.rs`, and the `sandbox-v1` runtime constant and `Artifact` package variant. Salvaged, as planned: sha256 pinning, the executor/provider/runner architecture, manifest-parsing scaffolding, engine construction. There was no dual-tier migration period.
-- **T1444 / PR 1410 (`giant-struct-no-builder` on `sandbox-v1`): superseded** by the T10 component port; eliminated with the runtime in T11.
-- **T1371 / PR 1372 (Rust-only restriction): kept.**
-- **T1407 / PR 1402 (bundled provider + CHECKS source directive): reworked** for component discovery in T8, as detailed above.
+- **PR 1376 (`sandbox-v1` prototype): superseded.** #1460 deleted the hand-rolled core ABI, the fake `(string)->(string)` component path, all their helpers and constants, the JSON-over-memory types, `command_policy.rs`, and the `sandbox-v1` runtime constant and `Artifact` package variant. Salvaged, as planned: sha256 pinning, the executor/provider/runner architecture, manifest-parsing scaffolding, engine construction. There was no dual-tier migration period.
+- **PR 1410 (`giant-struct-no-builder` on `sandbox-v1`): superseded** by the #1459 component port; eliminated with the runtime in #1460.
+- **PR 1372 (Rust-only restriction): kept.**
+- **PR 1402 (bundled provider + CHECKS source directive): reworked** for component discovery in #1423, as detailed above.
 
-The end-to-end proof (T10, #1459) landed as specified: the check re-authored on the SDK, built by `rust_wasm_component`, bundled via a dedicated bytes-only micro-library, resolved through the provider, and executed through the full `component-v1` path — with e2e tests asserting both that the check fires (a 6-field struct without `bon::Builder`) and that **files outside the changeset are not readable** (the capability property, proven through a real running component). The native built-in coexisted briefly for a transition period (the stale-exclusion audit was adjusted to keep participating for bundled checks with a native counterpart) and has since been removed.
+The end-to-end proof (#1459) landed as specified: the check re-authored on the SDK, built by `rust_wasm_component`, bundled via a dedicated bytes-only micro-library, resolved through the provider, and executed through the full `component-v1` path — with e2e tests asserting both that the check fires (a 6-field struct without `bon::Builder`) and that **files outside the changeset are not readable** (the capability property, proven through a real running component). The native built-in coexisted briefly for a transition period (the stale-exclusion audit was adjusted to keep participating for bundled checks with a native counterpart) and has since been removed.
 
 ## Risks — how they played out
 
 - **Wasmtime version discipline (rated highest risk): contained.** The `.cwasm` cache key includes the wasmtime version and engine config, so stale artifacts recompile rather than mis-load; the version is pinned once at the workspace level (42.0.2) and threaded into bazel builds via `rustc_env`. No version-skew incident occurred during the project.
 - **Component Model / wit-bindgen / cargo-component tooling maturity: fine in practice.** Guest tooling is version-pinned (wit-bindgen 0.51, wasm-tools 1.251.0) and the WIT contract stayed small at `@0.1.0`. `cargo component` ended up not being needed at all — the bazel rule drives rustc's native wasip2 target directly.
-- **Bazel guest-build infra (the dominant unknown): landed in one PR (T9), and was _less_ work than sized** because the componentization step largely disappeared (wasip2 emits components directly). The genuinely new pieces were the toolchain/platform registrations, the crate_universe triple addition, the hermetic wasm-tools toolchain, and the transition-based rule.
+- **Bazel guest-build infra (the dominant unknown): landed in one PR (#1430), and was _less_ work than sized** because the componentization step largely disappeared (wasip2 emits components directly). The genuinely new pieces were the toolchain/platform registrations, the crate_universe triple addition, the hermetic wasm-tools toolchain, and the transition-based rule.
 - **WASI-p2 as the file-access path: worked as designed.** One instantiation-shape consequence (the two-phase discovery/run split) and one runtime-integration consequence (`spawn_blocking`) emerged during implementation; both are recorded above.
 - **Sandbox dir I/O cost: a problem once runs became concurrent.** Hardlink population is cheap for one run, but a `whole_repo` sandbox creates and deletes an entry per tracked file, and many agents running checkleft at once turned that into sustained filesystem-event load for the whole machine. The host-FS alternative the design held in reserve is now the default path; see [Checkout view](#checkout-view-no-per-run-copy-of-the-repo).
 - **Epoch timeout non-determinism: accepted.** The generous default (now proportional to changeset size) has not produced flakiness; the fuel determinism knob the design reserved was dropped rather than implemented.
@@ -272,24 +272,24 @@ The end-to-end proof (T10, #1459) landed as specified: the check re-authored on 
 
 ## Delivery record
 
-| Task                                                    | PR    | Merged     | Notable deviation from plan                                                                                                                  |
-| ------------------------------------------------------- | ----- | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| T1 — WIT contract package                               | #1413 | 2026-06-06 | None material; `bindgen!` smoke test doubles as WIT validation.                                                                              |
-| T3a — Shared FS sandbox module                          | #1414 | 2026-06-06 | Added symlink containment + deterministic sorted output.                                                                                     |
-| T7 — Manifest schema for component mode                 | #1415 | 2026-06-06 | Merged before T3 with a stub executor arm; `checks` allowlist parsed but validation never wired (see Known gaps).                            |
-| T3 — Host component executor (typed call path)          | #1416 | 2026-06-06 | Dispatch restructured to a `match` on runtime; fuel config briefly shared generically with the legacy path.                                  |
-| T2 — Guest SDK crate                                    | #1421 | 2026-06-06 | Split into SDK + proc-macro + example crates; explicit `export_checks!`; WIT embedded inline via proc-macro.                                 |
-| T4 — WASI integration (sandbox as preopen)              | #1424 | 2026-06-06 | Two-phase instantiation invented here (scope discovery via `list-checks` before sandbox build).                                              |
-| T8 — Provider + CHECKS rework                           | #1423 | 2026-06-06 | Added `check_name` + `artifact_bytes` fields; added `check.toml` exec-path discovery.                                                        |
-| T9 — Bazel rules for wasm component checks              | #1430 | 2026-06-06 | wasip2 emits components directly — `wasm-tools component new` unnecessary; crate_universe triple addition required.                          |
-| T5 — Limit / timeout policy                             | #1425 | 2026-06-09 | 1 ms `EpochTicker`; fuel not carried forward as an opt-in knob.                                                                              |
-| T6 — AOT precompile + `.cwasm` cache                    | #1422 | 2026-06-09 | Atomic writes + corrupt-entry rebuild; dual cargo/bazel wasmtime-version plumbing.                                                           |
-| T10 — Port `rust-giant-structs-use-builder` (e2e proof) | #1459 | 2026-06-10 | Bundle micro-library workaround; `spawn_blocking`; stale-exclusion audit narrowed; text-scan line attribution (no `Span::start()` in-guest). |
-| T11 — Remove `sandbox-v1` + dead capability surface     | #1460 | 2026-06-10 | Also fixed the unwired memory `ResourceLimiter` (cap was silently unenforced until this PR).                                                 |
+| Task                                              | PR    | Merged     | Notable deviation from plan                                                                                                                  |
+| ------------------------------------------------- | ----- | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| WIT contract package                              | #1413 | 2026-06-06 | None material; `bindgen!` smoke test doubles as WIT validation.                                                                              |
+| Shared FS sandbox module                          | #1414 | 2026-06-06 | Added symlink containment + deterministic sorted output.                                                                                     |
+| Manifest schema for component mode                | #1415 | 2026-06-06 | Merged before #1416 with a stub executor arm; `checks` allowlist parsed but validation never wired (see Known gaps).                         |
+| Host component executor (typed call path)         | #1416 | 2026-06-06 | Dispatch restructured to a `match` on runtime; fuel config briefly shared generically with the legacy path.                                  |
+| Guest SDK crate                                   | #1421 | 2026-06-06 | Split into SDK + proc-macro + example crates; explicit `export_checks!`; WIT embedded inline via proc-macro.                                 |
+| WASI integration (sandbox as preopen)             | #1424 | 2026-06-06 | Two-phase instantiation invented here (scope discovery via `list-checks` before sandbox build).                                              |
+| Provider + CHECKS rework                          | #1423 | 2026-06-06 | Added `check_name` + `artifact_bytes` fields; added `check.toml` exec-path discovery.                                                        |
+| Bazel rules for wasm component checks             | #1430 | 2026-06-06 | wasip2 emits components directly — `wasm-tools component new` unnecessary; crate_universe triple addition required.                          |
+| Limit / timeout policy                            | #1425 | 2026-06-09 | 1 ms `EpochTicker`; fuel not carried forward as an opt-in knob.                                                                              |
+| AOT precompile + `.cwasm` cache                   | #1422 | 2026-06-09 | Atomic writes + corrupt-entry rebuild; dual cargo/bazel wasmtime-version plumbing.                                                           |
+| Port `rust-giant-structs-use-builder` (e2e proof) | #1459 | 2026-06-10 | Bundle micro-library workaround; `spawn_blocking`; stale-exclusion audit narrowed; text-scan line attribution (no `Span::start()` in-guest). |
+| Remove `sandbox-v1` + dead capability surface     | #1460 | 2026-06-10 | Also fixed the unwired memory `ResourceLimiter` (cap was silently unenforced until this PR).                                                 |
 
 ## Known gaps
 
-- **Manifest `checks` allowlist is unenforced.** `ExternalCheckComponentPackage.checks` is parsed (T7) and documented as "must agree with what `list-checks` returns (defense-in-depth)", but no code reads it at resolution or execution time. The narrower protection that does exist: `run_component_check` refuses to run a `check_name` the component does not export.
+- **Manifest `checks` allowlist is unenforced.** `ExternalCheckComponentPackage.checks` is parsed (#1415) and documented as "must agree with what `list-checks` returns (defense-in-depth)", but no code reads it at resolution or execution time. The narrower protection that does exist: `run_component_check` refuses to run a `check_name` the component does not export.
 
 ## Deferred / future — unchanged or since picked up elsewhere
 

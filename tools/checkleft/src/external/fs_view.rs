@@ -47,6 +47,7 @@ use crate::input::{ChangeSet, SourceTree};
 
 use super::sandbox::{
     AccessScope, CopyMode, HostCeiling, SandboxResult, materialize_allowlist, resolve_allowlist, source_file_not_found,
+    sweep_stale_sandbox_cache,
 };
 
 mod host;
@@ -84,6 +85,10 @@ pub(super) fn prepare_check_filesystem(
     source_tree: &dyn SourceTree,
     ceiling: &HostCeiling,
 ) -> Result<CheckFilesystem> {
+    // Read-only runs never materialise, so they would otherwise skip the sweep
+    // inside `materialize_allowlist`. A miss is a single `read_dir`.
+    sweep_stale_sandbox_cache();
+
     let scope_label = scope.label();
     let allowlist = resolve_allowlist(changeset, &scope, source_tree)?;
 
@@ -183,6 +188,10 @@ enum FileState {
     /// The source tree has this content but the checkout does not hold it as a
     /// file, so a view cannot serve it.
     NotOnDisk,
+    /// The parallel pass already found a [`Self::NotOnDisk`] file, so this path
+    /// was not classified. Distinct from `NotOnDisk` so the fallback reason
+    /// names a path that was actually checked.
+    Skipped,
 }
 
 impl RepoView {
@@ -231,7 +240,7 @@ impl RepoView {
             .zip(guest_paths.par_iter())
             .map(|(path, guest_path)| {
                 if not_on_disk.load(Ordering::Relaxed) {
-                    return Ok(FileState::NotOnDisk);
+                    return Ok(FileState::Skipped);
                 }
                 let state = classify_file(&root, path, guest_path, &dirs, source_tree);
                 if matches!(state, Ok(FileState::NotOnDisk)) {
@@ -267,7 +276,7 @@ impl RepoView {
                 FileState::Vanished => {
                     debug!(path = %path.display(), "allowlisted file vanished before it could be exposed");
                 }
-                FileState::NotOnDisk => unreachable!("handled before the index is built"),
+                FileState::NotOnDisk | FileState::Skipped => unreachable!("handled before the index is built"),
             }
         }
         Ok(ViewBuild::Ready(view))
