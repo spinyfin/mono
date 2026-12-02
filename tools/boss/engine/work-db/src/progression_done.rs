@@ -16,7 +16,10 @@
 //! ends without any declaration is `failed` with `error_text = 'no disposition'`.
 //!
 //! Three refusals are worth naming, because each closes a way for an agent to
-//! wave an item through:
+//! wave an item through. (The merge-queue CI evidence gate is not one of them: it
+//! demands rebased build evidence a checkout-free run cannot produce, so it
+//! governs only the runs that push code, and `queue_ci_evidence::attempt_for_execution`
+//! leaves a progression run outside it, even on an item with a failing queue check.)
 //!
 //! - **a bare `blocked`**, since an attention nobody reads is the failure this
 //!   project exists to end;

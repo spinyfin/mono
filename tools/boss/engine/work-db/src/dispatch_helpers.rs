@@ -2473,7 +2473,8 @@ pub(crate) fn ensure_no_live_review_batch(conn: &Connection, work_item_id: &str)
 /// - the work item is unknown or soft-deleted,
 /// - the work item's status is terminal (`done`/`archived`) —
 ///   nothing left to review,
-/// - `pr_url` is unset — the item has no PR yet,
+/// - `pr_url` is unset — the item has no PR yet (for a revision, the PR is its
+///   chain root's: a revision never owns one),
 /// - the live PR-state probe reports the PR merged or closed — nothing to
 ///   review; the human enqueue path and the sweep both want this to fail
 ///   loudly rather than dispatch a reviewer at a dead PR,
@@ -2516,12 +2517,20 @@ pub(crate) fn request_pr_review_in_tx_body(
 
     ensure_no_live_review_batch(conn, work_item_id)?;
 
-    let pr_url = task
-        .pr_url
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .with_context(|| format!("cannot review {work_item_id}: task has no open PR (pr_url unset)"))?
-        .to_owned();
+    // A revision never owns a PR: it pushes onto its chain root's, so that is
+    // the PR a review of the revision looks at (as `get_revision_chain_root_pr_url`
+    // resolves it for the revision's own worker).
+    let own_pr_url = task.pr_url.as_deref().filter(|s| !s.is_empty()).map(str::to_owned);
+    let pr_url = match own_pr_url {
+        Some(url) => url,
+        None if task.kind == TaskKind::Revision => get_chain_root_task(conn, work_item_id)?
+            .and_then(|root| root.pr_url)
+            .filter(|s| !s.is_empty())
+            .with_context(|| {
+                format!("cannot review {work_item_id}: revision's chain root has no open PR (pr_url unset)")
+            })?,
+        None => bail!("cannot review {work_item_id}: task has no open PR (pr_url unset)"),
+    };
 
     match pr_checker.check(&pr_url)? {
         PrOpenState::Merged => bail!("cannot review {work_item_id}: PR {pr_url} is already merged"),

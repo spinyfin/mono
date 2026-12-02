@@ -136,3 +136,41 @@ fn answer_agent_on_document_does_not_position_on_a_pr() {
     );
     assert_eq!(pr_number_for_workspace_goto(&db, &execution, &work_item), None);
 }
+
+#[test]
+fn revision_review_positions_on_chain_root_pr() {
+    let (_dir, db) = open_db();
+    let root = create_active_chore(&db, &create_product(&db), "root");
+    db.update_work_item(
+        &root,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            pr_url: Some("https://github.com/acme/widget/pull/9".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let revision = db
+        .create_revision(
+            boss_protocol::CreateRevisionInput::builder()
+                .parent_task_id(&root)
+                .description("Fix review findings")
+                .build(),
+            &crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open),
+        )
+        .unwrap();
+    let execution = WorkExecution::builder()
+        .id("exec_revision_review")
+        .work_item_id(&revision.id)
+        .kind(ExecutionKind::PrReview)
+        .status(ExecutionStatus::Ready)
+        .repo_remote_url("https://github.com/acme/widget")
+        .created_at("2026-01-01T00:00:00Z")
+        .build();
+    assert!(execution.pr_url.is_none());
+    assert!(revision.pr_url.is_none());
+    assert_eq!(
+        pr_number_for_workspace_goto(&db, &execution, &db.get_work_item(&revision.id).unwrap()),
+        Some(9)
+    );
+}

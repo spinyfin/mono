@@ -35,9 +35,7 @@ use super::prompt::{
     render_merge_order_preservation_lines, with_bazel_caching_rule,
 };
 use super::review_guide_prompt::compose_review_guide_prompt;
-use super::work_item::{
-    followup_pr_backlink_for_work_item, work_item_created_via, work_item_pr_url, work_item_task_kind_enum,
-};
+use super::work_item::{followup_pr_backlink_for_work_item, work_item_created_via, work_item_task_kind_enum};
 
 /// Composed worker prompt + resolved effort/model config, the output of
 /// [`compose_worker_spawn`].
@@ -1107,7 +1105,8 @@ pub async fn compose_worker_spawn(
             }
         }
     } else if execution.kind == ExecutionKind::PrReview {
-        let pr_url = work_item_pr_url(work_item).unwrap_or_default();
+        let review_pr_url = work_db.pr_url_for_review(work_item);
+        let pr_url = review_pr_url.as_deref().unwrap_or_default();
         if pr_url.is_empty() {
             tracing::warn!(
                 execution_id = %execution.id,

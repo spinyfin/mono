@@ -105,3 +105,43 @@ fn blocked_pr_redispatch_sequences_behind_an_existing_writer() {
             .is_some()
     );
 }
+
+#[test]
+fn in_review_revision_redispatch_reviews_the_chain_roots_pr() {
+    let fx = fx();
+    let root = fx.pr_item("PR owner", "success");
+    let root_pr = fx.task(&root).pr_url.expect("the chain root owns the PR");
+    let revision = fx.revision_of(&root, "CI fix", "in_review");
+    assert!(fx.task(&revision).pr_url.is_none(), "a revision never owns a PR");
+    let run = fx.run(&revision, FINGERPRINT, STUCK);
+
+    let execution_id = fx.applied(&run, ProposalKind::Redispatch, json!({}));
+
+    let execution = fx.db.get_execution(&execution_id).unwrap();
+    assert_eq!(execution.kind, ExecutionKind::PrReview);
+    assert_eq!(execution.work_item_id, revision);
+    assert_eq!(
+        fx.db.pr_url_for_review(&fx.db.get_work_item(&revision).unwrap()),
+        Some(root_pr.clone())
+    );
+    assert_eq!(
+        fx.task(&revision).pr_url,
+        None,
+        "the revision is not given a PR of its own"
+    );
+    assert_eq!(fx.task(&root).pr_url.as_deref(), Some(root_pr.as_str()));
+}
+
+#[test]
+fn in_review_revision_redispatch_refuses_when_the_chain_roots_pr_is_closed() {
+    let mut fx = fx();
+    let root = fx.pr_item("PR owner", "success");
+    let revision = fx.revision_of(&root, "CI fix", "in_review");
+    let run = fx.run(&revision, FINGERPRINT, STUCK);
+    fx.checker = FakePrStateChecker::always(PrOpenState::ClosedUnmerged);
+
+    fx.refused(&run, ProposalKind::Redispatch, json!({}));
+
+    assert!(fx.executions(&revision).is_empty());
+    assert!(fx.actions(&revision).is_empty());
+}
