@@ -1,0 +1,355 @@
+# Isolate native credentials to shorten the Boss Rust build path
+
+- Date: 2026-12-02.
+- Status: design for review; no implementation or performance result is claimed.
+- Source snapshot: `ac975404b35a`; historical census: `64070cc858e7` from Buildkite 30812.
+- Evidence: 100 merged PRs, 310 completed branch CI jobs, their uploaded execution logs, and the Rust module and Bazel dependency graphs.
+- Related: [app/runtime extraction](https://github.com/spinyfin/mono/pull/3448), [native test sharding](../../../../docs/investigations/rust-test-sharding-engine-lib-test.md), [cache investigation](../../../../docs/investigations/nativelink-action-cache-hit-rate-2026-11-23.md).
+
+Changing native credential storage should not invalidate the Rust compilation of runtime or app; this is the central architectural choice. The measured evidence supports removing that dependency, but contradicts the interpretation of build 30812 as sixteen minutes of rustc followed by nine minutes of strictly serial Rust compilation.
+
+## Verdict
+
+Implement two small dependency cuts: inject credential storage into the GitHub tracker, then move all native credential construction above app into the existing small engine façade. Preserve the existing credential behavior, test coverage, and cache configuration.
+
+Do **not** begin another broad engine/test/app relocation on the strength of the console progress timers. The same commit and the same five large Rust action digests took 2.3 minutes in build 30407 and 37.5 minutes in build 30812. The latter contains substantial waiting that a source-count argument does not explain. Under eight minutes remains a real-CI acceptance gate, not a performance result this design has established.
+
+## Goals
+
+- A leaf implementation edit such as `tools/boss/keychain/src/lib.rs` no longer propagates through the large runtime and app Rust compile actions.
+- For a qualifying leaf edit, complete `bazel-build-test` in under 480 seconds on real CI, including build, test, setup, and artifact overhead after the job starts. Report Bazel's build/test critical paths separately; exclude Buildkite's wait before job start.
+- Choose cuts using action execution times, dependency exposure, and reviewable implementation cost.
+- Keep builds and tests equivalent in behavior, supported platforms, optimization, and test membership. Each implementation PR records its measured before/after result.
+
+## Non-goals
+
+- Making protocol or WorkDb schema edits behave like leaf implementation edits: those are genuinely shared contracts.
+- Reorganizing all 395 current runtime files or all 217 app files, or removing compatibility re-exports merely for appearance.
+- Reducing test optimization, skipping tests, multiplying whole-crate test compiles, changing the cache policy, or tuning worker concurrency without a separate measured cause.
+- Promising a universal eight-minute bound during an executor outage or unexplained action replay. Such a run still fails the project's elapsed-time acceptance criterion; it must be explained and resolved, not discarded from the results.
+- Changing credential locations, entitlements, token serialization, GitHub fallback behavior, or Trunk environment-variable precedence.
+
+## Evidence and method
+
+This study **compares** credential inversion, cohesive subsystem extraction, external test crates, and an additional app split. The later implementation measurements validate the selected boundary and elapsed-time claim; they are not substitutes for this comparison.
+
+### Reproducible sample
+
+The PR cohort is the latest 100 merges as of 2026-12-02 06:26:52 UTC, starting at 2026-11-30 10:08:10 UTC. Fetch 200 merged PRs with `gh pr list -R spinyfin/mono --state merged --search 'sort:updated-desc' --limit 200 --json number,mergedAt,mergeCommit,headRefName,headRefOid,files`, then sort by `mergedAt` and retain 100. Sorting by creation order would give a different and incorrect cohort.
+
+The frozen PR numbers are:
+
+```text
+2907 3240 3830 3837 3849 3872 3894 3899 3902 3905 3906 3944 3951 3954 3955 3958 3959 3961 3969 3973
+3974 3975 3976 3977 3978 3979 3980 3981 3982 3983 3984 3985 3986 3987 3988 3989 3990 3991 3992 3993
+3995 3996 3997 3998 3999 4000 4001 4002 4004 4005 4006 4007 4008 4009 4010 4011 4013 4014 4016 4017
+4020 4023 4024 4025 4026 4028 4030 4031 4032 4035 4036 4037 4038 4039 4040 4041 4042 4043 4045 4046
+4048 4049 4050 4051 4052 4053 4054 4057 4058 4059 4060 4061 4062 4063 4066 4070 4071 4072 4073 4074
+```
+
+Enumerate `bk api '/pipelines/mono/builds?per_page=100&page=N'`, pages 1–15, ending at build 30877 at collection time. Match branch name or Buildkite PR id, retain completed passed/failed `bazel-build-test` jobs before each PR's merge, and deduplicate build numbers. This finds 309 jobs for 99 PRs. PR #3872's GitHub status points to [build 28866](https://buildkite.com/flunge/mono/builds/28866), adding the hundredth PR and the 310th job. These are branch builds, not merge-queue or periodic-main builds. Older attempts outside the enumerated window are not claimed as exhaustive.
+
+For each job, list `/pipelines/mono/builds/<build>/jobs/<job>/artifacts?per_page=100`, select `bazel-execlogs/**/*.bin.zst`, and download each selected artifact with `bk artifacts download <artifact-id>`. All selected downloads were completed and decoded. Build 30663 failed without an execution log; it remains in the denominator, with unknown action membership, rather than counting as a cache hit. The other 309 jobs supply logs.
+
+Decode the Zstandard stream of length-delimited `ExecLogEntry` messages using [Bazel 9.3.3's schema](https://github.com/bazelbuild/bazel/blob/9.3.3/src/main/protobuf/spawn.proto). For each Rust action retain target, mnemonic, output/configuration, action digest, `cache_hit`, runner, exit code, and `metrics.{execution_wall_time,total_time,queue_time,start_time}`. Decode protobuf durations as signed seconds/nanoseconds; a few tiny negative queue values are clock artifacts, not enormous waits. Compare output paths to separate Darwin and Linux configurations. The analysis used temporary files only; it did not change a build input or run an uncached build.
+
+**Counting rules:** a rebuild is a successful Rust spawn with `cache_hit=false`, once per PR for incidence and once per spawn for timing distributions. Cache-hit metrics may describe a historical execution and are excluded. Actions answered by Bazel's output-base action cache are absent, so absence alone is not proof of a hit. Across the jobs there were 30,907 successful uncached Rust spawns, including tools and unrelated crates.
+
+### The reported long build is not sixteen minutes of rustc
+
+[Build 30812](https://buildkite.com/flunge/mono/builds/30812#01a23522-c49b-4a17-b388-ff65c697ddbe), commit `64070cc858e7`, has the following measured phases:
+
+| Phase          | Elapsed seconds | Bazel critical-path seconds |
+| -------------- | --------------: | --------------------------: |
+| Tool bootstrap |           8.671 |                        1.82 |
+| Main build     |       2,032.222 |                    2,027.98 |
+| Tests          |         170.977 |                      166.28 |
+| Whole job      |       2,248.513 |      Not a Bazel invocation |
+
+Its `02-build.bin.zst` artifact is `01a23545-2a51-4353-9060-e946013e7a21`. The five large actions report:
+
+| Rust action                 | Execution seconds | Recorded queue seconds | Spawn total seconds |
+| --------------------------- | ----------------: | ---------------------: | ------------------: |
+| `core:runtime`              |            46.543 |                139.455 |             190.818 |
+| `core:runtime_test_support` |            78.231 |                131.107 |             214.917 |
+| `core:engine_lib_test`      |           105.881 |                139.449 |             257.458 |
+| `app:app`                   |           110.221 |                 71.396 |             187.755 |
+| `app:app_test`              |           136.977 |                 71.787 |             218.082 |
+
+The console reports `engine_lib_test ... 928s ... (3 actions, 0 running)`, then a scheduling phase, then approximately 106 seconds of execution. Runtime and its unit test overlap; app and app test start 1.625 seconds apart and overlap. `spoke-adapter:integration_test` is a separate 13.712-second execution, not a dependency edge from `engine_lib_test` into app. A sequence of labels in the console is not the action DAG.
+
+The interval before the recorded spawn totals is unresolved by compact logs. Do not assign it to rustc, silently subtract it from job time, or claim that recorded remote queues were negligible. A profile and remote request/scheduler timing are needed to distinguish client admission, cache lookup/input handling, remote admission, and retries for that interval.
+
+An additional control is stronger than source-count speculation: [build 30407](https://buildkite.com/flunge/mono/builds/30407) completed the **same commit** in **139.348 seconds**, also with Darwin Rust outputs. The five action digests above are byte-for-byte equal across the two builds; all five ran remotely in both. For example, runtime's digest is `45bdb1cd202f4c5085d0ea00d43211a19ca6ca3ba2e816187e91f63585e107b9`. Keychain and WorkDb also have equal digests, but were cache hits in 30407 and executions in 30812.
+
+Thus this pair does **not** demonstrate source invalidation. Equal action keys do not by themselves establish equal cache service/namespace availability or explain a second execution. No cache defect, eviction, or namespace difference is established here. The earlier [cache investigation](../../../../docs/investigations/nativelink-action-cache-hit-rate-2026-11-23.md) found no repeated completed action in its November 23 sample; that result must not be generalized to this later pair. Keep trusting valid cached results and investigate the discrepancy through the genuine CI path.
+
+Reconstructing Rust producer/output-to-input edges gives a **76.312-second execution-weighted longest recorded Rust chain** in 30407: `github_tracker → runtime → app → engine_lib → control_verbs_test`. In 30812 it is **367.719 seconds**: `spoke_v1_proto → protocol-spoke → host-execution → work-db → live-worker-state → completion → runtime → app → engine_lib → cli:harness → repo_resolution_test`. Give cache-hit actions zero execution weight. This is a computation-only DAG model, excluding non-Rust actions and waiting, not a replacement for Bazel's measured critical path. It identifies the serial production-library route and terminal test links; the large runtime unit test is a parallel branch, not its predecessor. The outlier also executes unrelated shared dependencies, so a native credential cut cannot be credited with all of its elapsed time.
+
+### Per-crate CI execution times
+
+These are measured seconds for successful uncached actions, including linking within a Rustc action. `n` counts executions, not PRs. The 95th percentile uses nearest rank. Different host load and both configurations are intentionally visible.
+
+| Action                   | Linux n / median / p95 / max  | Darwin n / median / p95 / max  |
+| ------------------------ | ----------------------------- | ------------------------------ |
+| Runtime                  | 121 / 20.17 / 40.61 / 58.30   | 102 / 44.63 / 86.06 / 115.09   |
+| Runtime fixture library  | 121 / 19.59 / 37.32 / 46.01   | 110 / 40.79 / 84.69 / 116.38   |
+| Runtime unit-test binary | 121 / 61.79 / 145.60 / 204.43 | 110 / 95.02 / 176.13 / 269.27  |
+| App                      | 124 / 33.95 / 69.28 / 94.20   | 106 / 62.88 / 110.51 / 154.93  |
+| App unit-test binary     | 124 / 78.79 / 164.96 / 189.53 | 114 / 105.44 / 193.25 / 411.11 |
+| `engine_lib` façade      | 124 / 0.07 / 0.24 / 0.49      | 105 / 4.83 / 18.17 / 20.19     |
+
+Seven concrete PR-build observations give the job-level context. The five action columns are execution seconds; `—` means no successful uncached action was observed, not an inferred execution of zero seconds.
+
+| Build / PR                                                      | Runtime | Fixture | Runtime test |    App | App test | Build / test critical path | Whole job |
+| --------------------------------------------------------------- | ------: | ------: | -----------: | -----: | -------: | -------------------------- | --------: |
+| [30407](https://buildkite.com/flunge/mono/builds/30407) / #4014 |   12.84 |   19.15 |        45.98 |  23.02 |    38.32 | 91.44 / 22.58              |    139.35 |
+| [30261](https://buildkite.com/flunge/mono/builds/30261) / #4014 |   21.09 |   21.12 |        43.75 |  24.75 |    67.04 | 111.89 / 320.52            |    480.45 |
+| [30661](https://buildkite.com/flunge/mono/builds/30661) / #4020 |   20.21 |   21.07 |        62.05 |  29.87 |    99.42 | 184.95 / 97.34             |    320.31 |
+| [30673](https://buildkite.com/flunge/mono/builds/30673) / #4060 |   43.68 |   41.48 |       104.31 |  46.78 |    91.85 | 599.60 / 138.89            |    794.28 |
+| [30753](https://buildkite.com/flunge/mono/builds/30753) / #4074 |   27.89 |   41.02 |       154.36 |  94.20 |    97.71 | 178.11 / 42.66             |    241.37 |
+| [30778](https://buildkite.com/flunge/mono/builds/30778) / #4062 |       — |       — |            — |  47.28 |   101.63 | 123.03 / 356.62            |    525.50 |
+| [30812](https://buildkite.com/flunge/mono/builds/30812) / #4014 |   46.54 |   78.23 |       105.88 | 110.22 |   136.98 | 2,027.98 / 166.28          |  2,248.51 |
+
+PR #4014's six observed jobs took 824.34, 480.45, 342.49, 190.18, 139.35, and 2,248.51 seconds. Its only Rust edit is keychain comments, but it also changes signing scripts and build configuration. Neither that PR nor the same-key replay is a controlled single-input experiment. Test execution can also dominate: builds 30261 and 30778 spend over five minutes in the test critical path. Removing compile work cannot be credited with removing that time.
+
+### Reverse dependency exposure across 100 PRs
+
+Map each changed `.rs`, `Cargo.toml`, `BUILD.bazel`, or `.bzl` file to its nearest crate manifest, counting a crate once per PR; core's nested runtime manifest belongs to the runtime group. Obtain the source snapshot's graph with `bazel query 'deps(//tools/boss/engine/core:engine_lib_test) union deps(//tools/boss/engine/app:app_test)' --output=xml`. Follow **compile dependencies** (`deps`, `proc_macro_deps`, and inherited `crate`), not arbitrary `data` edges, when classifying upstream crates. Runtime's closure has 99 repository labels and app's 104, including their roots.
+
+The following table separates possible causes from observed association. Counts overlap because a PR can change several crates. A changed upstream crate provides an invalidation path; bytes unchanged after compilation can still preserve a downstream cache hit. Conversely, rebases, configuration changes, other edits, and equal-key replay can cause a rebuild in a PR that did not edit that crate. These logs cannot honestly assign a unique cause to every execution.
+
+| Changed crate/group                                                                 | PRs touching it | Compile path to runtime / app | PRs with runtime test / app test rebuilt |
+| ----------------------------------------------------------------------------------- | --------------: | ----------------------------- | ---------------------------------------- |
+| `engine/work-db`                                                                    |              44 | Yes / yes                     | 44 / 44                                  |
+| `engine/core` (runtime, fixtures, entry points)                                     |              40 | Runtime members / yes         | 38 / 38                                  |
+| `engine/app`                                                                        |              30 | No / self                     | 27 / 30                                  |
+| `protocol`                                                                          |              23 | Yes / yes                     | 23 / 23                                  |
+| `engine/completion`                                                                 |              14 | Yes / yes                     | 14 / 14                                  |
+| `engine/execution-runner`                                                           |              14 | Yes / yes                     | 14 / 14                                  |
+| `cli`                                                                               |              13 | No / no                       | 13 / 13                                  |
+| `engine/merge-poller`                                                               |              12 | Yes / yes                     | 12 / 12                                  |
+| `engine/feature-flags`                                                              |              10 | Yes / yes                     | 10 / 10                                  |
+| `engine/driver`, `engine/pr-review`, `engine/storage-values`, `engine/usage-report` |          9 each | Yes / yes                     | 9 / 9 each                               |
+| `checkleft`                                                                         |               7 | No / no                       | 2 / 2                                    |
+| `engine/dispatch`, `engine/progression-brief`                                       |          6 each | Yes / yes                     | 6 / 6 each                               |
+| `engine/observation-contracts`                                                      |               5 | Yes / yes                     | 5 / 5                                    |
+| `engine/network-verification`, `engine/utils`                                       |          3 each | Yes / yes                     | 3 / 3 each                               |
+| `bossctl`                                                                           |               3 | No / no                       | 3 / 3                                    |
+| `repobin`                                                                           |               3 | No / no                       | 1 / 1                                    |
+| `keychain`                                                                          |               1 | Yes / yes                     | 1 / 1                                    |
+
+The 27 runtime rebuilds accompanying app edits do not reverse the dependency direction: app is not upstream of runtime. The app-only PR #4062, for example, rebuilt app without runtime in build 30778. Likewise the CLI association is not evidence that CLI source causes runtime compilation.
+
+For completeness, the remaining changed crates are `lib/rust/bazel_support` (2 PRs, runtime/app test observed 1/1), and `lib/rust/workspace_procs`, `agent-host`, `engine/coordinator-chat`, `engine/driver-quota`, `engine/proposal-validation`, `engine/stdout-progress`, `engine/work-navigator`, and `cube` (2 each, observed 2/2). The one-PR groups are `backoff`, `client`, `engine/blocked-pr-diagnosis`, `engine/driver-home-retention`, `engine/effort`, `engine/host-load`, `engine/live-status-redact`, `engine/spoke-custody`, `engine/spoke-hub`, `engine/task-scope`, `engine/worker-bin`, `engine/worker-policy`, `github`, and `protocol-spoke` (observed 1/1 each). Paths are under `tools/boss/` except the explicit `lib/rust/` paths, `tools/cube`, `tools/repobin`, and `tools/checkleft`. Cube, client, and blocked-pr-diagnosis have no compile path to either large library; worker-policy reaches app only. The others reach both.
+
+Across the cohort, at least one rebuild was observed for runtime in **73 PRs**, its fixture library and unit test in **75**, app and the façade in **76**, and app test in **78**. Source-file membership in the current full Bazel dependency graph finds runtime exposure in 66 PRs and app exposure in 69; these are structural snapshot counts, not exact historical cache-miss causes. Twenty-three PRs have none of the counted Rust/build-file edits. These distinctions prevent turning reverse-dependency fan-in into a claim that all 78 rebuilds had the same cause.
+
+**Priority implication:** WorkDb and protocol are the frequent sources of genuine shared invalidation. Keychain is rare, but its behavior is an implementation detail with a small removable boundary and is the named leaf acceptance case. Isolating it is a bounded first cut, not a claim to eliminate most rebuilds in the 100-PR cohort.
+
+### What the 384 files actually contain
+
+Read the exact sources at `64070cc858e7`, parse Rust syntax, and follow `mod` declarations, inline modules, and `#[path]` attributes from each crate root. Propagate `#[cfg(test)]` and the existing `any(test, feature = "test-support")` gate through the module tree. This accounts for every file in the two build globs, with no unresolved module or parser errors. Production reachability is the union across supported platform cfgs. Count physical lines, including comments/blank lines; inline gated-item spans exclude preceding attributes. These are source-size measurements, not a proportional rustc-time model.
+
+| Classification at build 30812                                           | Runtime |     App |
+| ----------------------------------------------------------------------- | ------: | ------: |
+| Files in the Rust action's source glob                                  |     384 |     212 |
+| Files reachable in the production module tree                           |     183 |      97 |
+| Separate test-only module files                                         |     200 |     115 |
+| Separate fixture-only module files                                      |       1 |       0 |
+| Total physical lines                                                    | 224,918 | 119,708 |
+| Lines in separate test-only files                                       | 101,797 |  64,375 |
+| Inline test/fixture gated item lines inside production files            |  49,975 |   7,669 |
+| Separate fixture lines                                                  |     267 |       0 |
+| Remaining lines, including production code and surrounding declarations |  72,879 |  47,664 |
+
+Approximately **67.5% of runtime lines and 60.2% of app lines are test-only/gated spans** by this inventory. The 384 files are not 384 production modules. Nor does a production compile compile all private tests: the glob declares them as inputs, while Rust's cfg gates omit their bodies. `engine_lib_test` compiles the runtime sources again with test bodies; the separate fixture library adds another production-code compile with test-support features but without the private unit suite.
+
+The current snapshot has 395 runtime files (188 production-reachable, 206 test-only, one fixture-only; 234,838 lines) and 217 app files (99 production-reachable, 118 test-only; 121,949 lines). The historical and current totals are deliberately separate.
+
+## Why earlier splits did not remove this path
+
+Earlier work was not uniformly ineffective:
+
+- File splits such as [#2265](https://github.com/spinyfin/mono/pull/2265) and [#2246](https://github.com/spinyfin/mono/pull/2246) improved source-file size while leaving the Rust compilation unit unchanged. They did not claim to create an incremental compilation boundary.
+- [Native sharding #2118](https://github.com/spinyfin/mono/pull/2118) removed four full cfg(test) compiles in favor of one compile and parallel executions. Its recorded improvement is real. Increasing shard count again only changes execution partitioning; separate filtered whole-crate targets would recreate the old problem.
+- [WorkDb #3429](https://github.com/spinyfin/mono/pull/3429), [dispatch #3438](https://github.com/spinyfin/mono/pull/3438), [completion #3440](https://github.com/spinyfin/mono/pull/3440), and [merge polling #3445](https://github.com/spinyfin/mono/pull/3445) created real crate boundaries. They remain upstream of runtime and app because those consumers use their implementations and types. Editing an extracted dependency therefore still reaches the large consumers.
+- [App extraction #3448](https://github.com/spinyfin/mono/pull/3448) explicitly measured app edits leaving runtime cached, while dispatch, completion, and WorkDb edits continued through runtime and app. It reported 300 runtime and 170 app source inputs then; growth to 395 and 217 is another reason not to reuse its old absolute timings. The existing four-line façade is not today's expensive crate.
+- The tracker extraction already introduced `ExternalTracker`, but placed credential resolution and `KeychainTokenStore` in the same crate as that trait. Runtime imports that crate, which imports native keychain code. A trait inside a crate that still depends on its implementation does not isolate that implementation at compile time.
+
+Re-exports explain API coupling, but deleting re-exports alone would not remove these edges: actual runtime consumers still need the extracted services. There is no recorded decision in the examined extraction evidence that these boundaries guarantee an eight-minute leaf-edit job. Treat that performance requirement as new, rather than inventing a lost earlier rationale.
+
+## Alternatives considered
+
+| Approach                                                                   | Checkable benefit                                                                                                                     | Cost and reason not selected for the first cuts                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Extract another cohesive runtime service, with its tests                   | Reduces the residual compile size and isolates edits to unrelated services; existing completion/dispatch extractions demonstrate this | Does not remove the only `runtime → github_tracker → keychain` path unless that service owns the path. WorkDb remains shared. A wholesale tracker/reconciler move is much larger than replacing its storage dependency.                                                                                                                                                                                                                                               |
+| Move private unit tests into external test crates                          | Avoids compiling production bodies in a test crate and enables independent test compiles                                              | Runtime has about 152,000 test/gated lines and private access throughout; relocating all of them is not one 25-file/1,500-line PR. Source inclusion of `lib.rs` would still compile the whole runtime. Genuine extraction needs a bounded public/test-support contract per subsystem and test-name preservation. Existing external integration tests remain valid precedent; this rejects a wholesale migration as the first response, not external tests in general. |
+| Split app into handler crates                                              | Can parallelize compilation and isolate handler edits; #3448 proves that an actual crate split helps its own edit class               | `ServerState` and startup composition join many handlers. New handlers that still depend on runtime retain this leaf path. App's measured median action is 34/63 seconds, not nine minutes; removing its credential dependency is cheaper than moving its 217 files.                                                                                                                                                                                                  |
+| Move native construction only to a trait, leaving that trait in `keychain` | Improves runtime substitution in tests                                                                                                | The compile dependency still includes native keychain implementation. The existing `KeystoreBackend` demonstrates this exact limitation. Move the contract below both sides.                                                                                                                                                                                                                                                                                          |
+| Depend on a broad façade from every new crate                              | Preserves old import spelling                                                                                                         | Recreates the forbidden upward dependency. The existing façade is appropriate for executables/compatibility consumers, but extracted implementation libraries must not depend on it.                                                                                                                                                                                                                                                                                  |
+
+These broad relocations are rejected for this leaf-edit project, not scheduled as speculative deferred tasks. If measured CI after the two cuts identifies a different dominant compilation unit, amend the design with that unit's actual seam and footprint rather than pre-filing an unbounded migration.
+
+## Chosen approach
+
+### Dependency boundary
+
+Arrows below mean **compile-time dependency**, not a request or event flow.
+
+```mermaid
+flowchart TD
+    F[Small engine facade and entry point] --> A[App]
+    F --> K[Native keychain implementation]
+    K --> C[Credential storage contract]
+    A --> R[Runtime]
+    A --> T[Trunk auth policy]
+    A --> G[GitHub tracker and OAuth policy]
+    R --> G
+    G --> C
+    T --> C
+```
+
+Create `tools/boss/credential-store` as a small lower-level contract crate. Reuse the vocabulary and get/set/delete semantics of `KeystoreBackend`; do not create a second storage backend. Its error surface must not expose `keyring` or Security-framework implementation types. Preserve useful error sources and existing user-visible messages without including secret values. The native `keychain` crate implements the contract and continues to select the same platform backend.
+
+First, make the GitHub OAuth store and credential resolver accept the contract. Keep serialization, authorization persistence before broadcast, disconnect deletion, organization-state handling, and `gh` fallback policy in `github_tracker`. App initially constructs and supplies native stores, so this first PR exercises the new seam in production and removes the native edge from runtime without introducing an unused abstraction.
+
+Second, make `trunk_auth` accept the same contract and move native store creation from app to the small façade/composition boundary. App receives an explicitly constructed credential bundle. Use the existing builder convention for a bundle exceeding five fields. Keep Trunk's environment override and both set/status and API-read paths consistent; today app constructs two stateless stores for those paths, so both must be wired deliberately.
+
+Keep the existing `boss_engine::app::{run, serve, serve_with_merge_probe, serve_with_overrides}` surface through thin façade wrappers. Those wrappers may depend on native keychain code; the large app crate may not. Put added wrapper source outside the runtime source glob, for example `core/bootstrap.rs`, and explicitly include it only in the façade target. Otherwise a new file under `core/src/**/*.rs` would itself invalidate runtime despite the intended dependency cut. Integration callers keep the same entry points and continue exercising the real composition path. App's own unit fixtures receive in-memory storage through its existing override mechanism.
+
+This is dependency injection at an existing composition boundary, not a process-global provider registry and not a new RPC or daemon. There is no feature flag or activation step: each PR's exercised production path takes effect when deployed.
+
+### Load-bearing invariants
+
+1. A native implementation-only edit cannot change the **input closure of runtime, runtime fixture, runtime unit-test, app, or app unit-test Rustc actions**, except the app actions intentionally remain exposed after the first PR. Validate actual action inputs, including inherited test dependencies and fixture aliases; a Rust import search alone is insufficient.
+2. The stable storage contract contains no native constructor, native implementation dependency, or implementation-specific error type. Re-exporting that implementation elsewhere must not introduce an upward edge into runtime or app.
+3. Full target dependency closure is not compile-input closure. App tests retain `bossctl` in `data`; that tool can legitimately depend on the façade/native backend and cause a test rerun or small relink without recompiling app's test binary. A guard that bans every `bazel query deps(...)` path would reject this valid arrangement.
+4. Preserve production and fixture credential semantics, all existing test names/assertions, native test sharding, jj twins, sandboxing, and optimization. Source relocation and test execution are not interchangeable measures of equivalence.
+5. Keep visibility to named consumers. A changed contract is expected to rebuild its consumers; the promise applies to the native implementation, not arbitrary public-type changes.
+
+Implement the persistent guard using the existing `genquery` precedent: emit the dependency graph as declared test data and have the test follow compile attributes and check source membership. Do not start nested Bazel commands inside a hermetic test. Independently inspect configured `aquery` Rustc inputs during acceptance; that check catches a macro, fixture alias, or implicit input the unconfigured graph guard missed.
+
+### Expected effect and timing model
+
+These are **engineering projections**, not observed improvements or guarantees. The small-cut forecast uses build 30407's 139-second whole job and 91-second build critical path as a low-wait reference. Removing the 4.805-second tracker and 12.844-second runtime predecessors from its recorded Rust chain suggests about 18 seconds for the first cut; removing the 23.023-second app predecessor suggests another 23 seconds for the second. The ranges retain test/setup overhead and allow a different branch to become critical, rather than subtracting the sum of parallel action times. They assume otherwise reusable dependencies stay reusable; this is explicitly not established for the outlier.
+
+| PR                       | Expected whole `bazel-build-test` before → after on that reference workload | Structural result that must be measured                                                                                           |
+| ------------------------ | --------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| GitHub storage boundary  | About 139 s → 115–130 s                                                     | Native edit stops executing runtime, runtime fixture, and runtime unit-test Rustc actions; app still rebuilds                     |
+| App composition boundary | About 115–130 s → 80–110 s                                                  | Native edit also stops executing app and app-test Rustc actions; native tests, façade, tools, and integration links/reruns remain |
+
+Those ranges are deliberately modest: on 30407 runtime's production action was only 12.84 seconds and its fixture 19.15 seconds. They cannot justify claiming 25 minutes of measured compiler savings. For the 2,248-second outlier, **a numerical post-change prediction is not identifiable from the existing logs**. The project target is still <480 seconds, but the unexplained same-key replay/wait must be accounted for if it persists. The design does not manufacture a “37.5 → 7.9 minutes” forecast to conceal that gap.
+
+For frequently edited shared contracts, the two cuts do not change the runtime/app compile path. This is an explicit limitation: WorkDb's 44/100 exposure will remain. The expected benefit per implementation effort is high for the named leaf case and low for broad shared-schema work; the latter is not disguised as success here.
+
+### Acceptance and measurement order
+
+Before editing in each implementation PR, record the current base SHA, toolchain/configuration, source change, and an ordinary CI baseline. A baseline must distinguish a new native action digest from a repeated identical digest. Capture Bazel profiles alongside existing compact execution logs when investigating the long pre-execution interval; reuse the existing per-invocation artifact allocation in `.buildkite/steps/ci-execlog.sh` if durable profiling plumbing is needed. Do not change caches, optimization, or scheduling to manufacture a baseline.
+
+For each cut, then:
+
+1. Run affected crate tests through `bazel test --remote_download_outputs=minimal`, the engine suite, and the normal repository check. Exercise real socket startup and credential injection through the existing façade fixtures, including fallback/error and disconnect behavior. Preserve test-name inventories if any tests move.
+2. Inspect configured Rust actions (`bazel aquery`) and their inputs. Reject a surviving native dependency through a fixture, default constructor, source glob, or production alias. Retain stamped-provenance isolation as an independent guard.
+3. Use ordinary PR CI with a behavior-preserving native-leaf comment edit. Record every attempt, action digest, cache/runner result, build/test critical path, and full job duration. No implementation is credited on the basis of a local microbenchmark or a wholly cached no-change rerun.
+4. For final acceptance collect at least three qualifying CI leaf-edit observations per supported Linux/Darwin configuration. Each must be below 480 seconds and show no native-triggered compile of the five large actions. This is a finite acceptance sample, not a statistical guarantee of the fleet's future tail latency. Keep retries and failed/slow observations visible.
+
+The first PR has a partial graph gate; it cannot certify the second PR's property. The final gate certifies only the delivered implementation and blocks declaring the project successful. If unrelated test execution, repeated equal-key execution, or pre-execution waiting still prevents 480 seconds, classify it from real CI evidence and amend this design with a bounded remedy. Do not broaden a credential-boundary PR into an unreviewed infrastructure repair or declare the latency goal met because compilation alone got faster.
+
+## Risks / open questions
+
+- **Unattributed delay is material.** Compact logs do not explain the long interval before the recorded spawns in 30812 or why identical completed action keys executed again. Request/profile/scheduler evidence is needed for a causal explanation. The same-key observation rules out describing this pair as changed-source invalidation, but does not identify a cache bug.
+- **The eight-minute requirement is not proven by the forecast.** Ordinary low-wait builds already sometimes meet it; the goal is to make the leaf path structurally small and verify the full job. This design cannot honestly give a measured improvement for an implementation that has not run.
+- **Study coverage is bounded.** The 100-PR counts are observed branch-build associations plus a current graph, not 100 controlled counterfactuals or an exhaustive history of every earlier branch attempt. Do not label the table's co-occurrences as exclusive causal attribution.
+- **Moving error types can change behavior.** Check formatting/source chaining and fallback decisions; preserve token confidentiality and storage coordinates. Internal constructor signatures change explicitly, while external socket/protocol behavior stays stable.
+- **Test data dependencies still matter.** Small tools and fixture entry points can rebuild/relink, and test execution may dominate after the compile cut. A lower Rustc count alone is not acceptance.
+- **Growth can consume the savings.** Recheck source membership and boundaries against latest main before each PR. Source-file counts and historical timings are dated evidence, not limits to encode in tests.
+
+No human decision is needed to choose the existing composition boundary over a global registry. The unresolved CI cause is an evidence question, not a request to approve cache bypasses or relax the elapsed-time target.
+
+## Proposed implementation task breakdown
+
+Breakdown size: 2 entries (2 in-scope, 0 deferred) — GitHub storage is the sole native credential path into runtime, and Trunk plus app startup form the second boundary that must move above app.
+
+The entries are ordered and must not run in parallel: both substantially edit app construction, keychain visibility, and Cargo/Bazel dependency plumbing. The second must forward-port and preserve the first's contract and tests. No broad test or handler migration is scheduled. Root `CHECKS.yaml` limits PRs to 30 non-deleted files; these estimates include the new crate's six files including its source, consumer plumbing, tests, locks, and the evidence refresh, and stay below the 25-file planning bound without a bypass.
+
+### Remove native credential storage from runtime's GitHub dependency
+
+Introduce the minimal storage contract crate and use it immediately in GitHub credential resolution/OAuth persistence, with native construction temporarily owned by app. Preserve the existing backend implementation and credential semantics. This cuts the only native-keychain compile path into runtime and its fixture/unit-test variants, while app remains a native consumer. Include a baseline/action-input comparison and real CI measurement in the PR evidence; expected whole-job reference time is approximately 139 seconds before and 115–130 seconds after, subject to the waiting caveat above.
+
+**Major deliverables:**
+
+1. An exercised lower-level get/set/delete contract and error surface, implemented by the existing native store and consumed by GitHub OAuth/resolution without a native dependency.
+2. Updated production app construction plus existing credential fallback, persistence, deletion, and fake-store tests; no new process-global provider or changed storage format.
+3. A compile-input boundary guard and CI evidence that a native-only edit leaves runtime, runtime fixture, and runtime unit-test compilation cached/unaffected; report actual full-job timing against the forecast.
+
+**Likely changed files:**
+
+- `tools/boss/credential-store/BUILD.bazel` (new)
+- `tools/boss/credential-store/Cargo.toml` (new)
+- `tools/boss/credential-store/src/lib.rs` (new; contract and focused tests)
+- `Cargo.toml`
+- `Cargo.lock`
+- `MODULE.bazel.lock`
+- `tools/boss/keychain/BUILD.bazel`
+- `tools/boss/keychain/Cargo.toml`
+- `tools/boss/keychain/src/lib.rs`
+- `tools/boss/github_tracker/BUILD.bazel`
+- `tools/boss/github_tracker/Cargo.toml`
+- `tools/boss/github_tracker/src/github_oauth.rs`
+- `tools/boss/github_tracker/src/credentials.rs`
+- `tools/boss/engine/app/BUILD.bazel`
+- `tools/boss/engine/app/Cargo.toml`
+- `tools/boss/engine/app/src/app.rs`
+- `tools/boss/engine/core/BUILD.bazel`
+- `tools/boss/engine/core/tests/credential_compile_boundary_test.py` (new)
+- `tools/boss/docs/designs/shorten-the-boss-engine-s-rust-build-critical-path.md` (refresh evidence)
+
+Estimated size: ~19 files / ~1,100 changed lines
+
+Effort: medium
+
+Dependencies: none.
+
+Scope: in-scope
+
+### Construct native credentials above app and verify the leaf-edit target
+
+Adapt Trunk storage to the existing contract and move both native credential factories into thin engine façade wrappers, outside runtime's source glob. Pass the credential bundle into app's production/fixture startup while preserving the existing façade entry points and the real socket integration path. Remove native dependencies from app's production and unit-test Rust actions. Expected reference job time is 115–130 seconds before and 80–110 seconds after; verify the separate <480-second full-CI acceptance requirement on both configurations rather than claiming the reference projection explains build 30812.
+
+**Major deliverables:**
+
+1. Trunk policy over injected storage and a façade-owned native composition path shared by production entry points and existing integration callers, with no native constructor left inside app.
+2. Equivalent GitHub/Trunk startup, set/status/API-read, fallback, disconnect, and failure behavior through the existing tests and real fixture entry points; preserve narrow visibility and fixture isolation.
+3. Extended action-input guards and three qualifying leaf-edit CI observations per platform, including full timing and any retry/slow-run evidence; revise the design if the elapsed-time goal still fails.
+
+**Likely changed files:**
+
+- `tools/boss/trunk_auth/BUILD.bazel`
+- `tools/boss/trunk_auth/Cargo.toml`
+- `tools/boss/trunk_auth/src/lib.rs`
+- `tools/boss/keychain/BUILD.bazel`
+- `tools/boss/engine/app/BUILD.bazel`
+- `tools/boss/engine/app/Cargo.toml`
+- `tools/boss/engine/app/src/app.rs`
+- `tools/boss/engine/app/src/app/server.rs`
+- `tools/boss/engine/app/src/app/trunk_auth.rs`
+- `tools/boss/engine/app/src/app/tests.rs`
+- `tools/boss/engine/app/src/app/github_auth_tests.rs`
+- `tools/boss/engine/core/BUILD.bazel`
+- `tools/boss/engine/core/Cargo.toml`
+- `tools/boss/engine/core/src/facade.rs`
+- `tools/boss/engine/core/bootstrap.rs` (new, explicitly outside runtime's glob)
+- `tools/boss/engine/core/tests/credential_compile_boundary_test.py`
+- `tools/boss/engine/core/tests/common/mod.rs`
+- `Cargo.lock`
+- `MODULE.bazel.lock`
+- `tools/boss/docs/designs/shorten-the-boss-engine-s-rust-build-critical-path.md` (refresh evidence)
+
+Estimated size: ~20 files / ~1,200 changed lines
+
+Effort: medium
+
+Dependencies: Remove native credential storage from runtime's GitHub dependency.
+
+Scope: in-scope
