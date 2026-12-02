@@ -1876,7 +1876,8 @@ impl WorkDb {
                         r.output_tokens,
                         r.cache_creation_tokens,
                         r.cache_read_tokens,
-                        r.rounds
+                        r.rounds,
+                        e.driver
                  FROM (
                      SELECT execution_id,
                             input_tokens,
@@ -1904,21 +1905,17 @@ impl WorkDb {
                 let cache_creation_tokens: Option<i64> = row.get(4)?;
                 let cache_read_tokens: Option<i64> = row.get(5)?;
                 let rounds: Option<i64> = row.get(6)?;
-                let total_tokens = if input_tokens.is_some()
-                    || output_tokens.is_some()
-                    || cache_creation_tokens.is_some()
-                    || cache_read_tokens.is_some()
-                {
-                    Some(
-                        input_tokens
-                            .unwrap_or(0)
-                            .saturating_add(output_tokens.unwrap_or(0))
-                            .saturating_add(cache_creation_tokens.unwrap_or(0))
-                            .saturating_add(cache_read_tokens.unwrap_or(0)),
-                    )
-                } else {
-                    None
-                };
+                let driver: Option<String> = row.get(7)?;
+                let tokens = boss_usage_report::normalise_run_tokens(
+                    driver.as_deref(),
+                    boss_usage_report::RunTokens {
+                        input: input_tokens,
+                        output: output_tokens,
+                        cache_creation: cache_creation_tokens,
+                        cache_read: cache_read_tokens,
+                    },
+                );
+                let total_tokens = tokens.is_measured().then(|| tokens.known_total());
                 Ok(LiveRunCostSnapshot {
                     execution_id,
                     work_item_id,

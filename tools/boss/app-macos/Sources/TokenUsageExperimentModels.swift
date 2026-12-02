@@ -49,6 +49,13 @@ struct ExperimentListEntry: Codable, Equatable, Hashable, Sendable, Identifiable
     }
 }
 
+struct StageTokens: Codable, Equatable, Hashable, Sendable {
+    var stage: String
+    var totalTokens: UInt64?
+    var meanTokensPerMergedFamily: Double?
+    var medianTokensPerMergedFamily: Double?
+}
+
 struct FamilyOutcomeMetrics: Codable, Equatable, Hashable, Sendable {
     var families: UInt64 = 0
     var mergedFamilies: UInt64 = 0
@@ -75,6 +82,7 @@ struct FamilyOutcomeMetrics: Codable, Equatable, Hashable, Sendable {
     /// Median and trimmed mean over the same families as the mean; one runaway
     /// family moves the mean but not these.
     var medianTokensPerMergedFamily: Double?
+    var stageTokens: [StageTokens] = []
     var trimmedMeanTokensPerMergedFamily: Double?
     var mergedFamiliesTokensUnmeasured: UInt64 = 0
     var outputTokensPerMergedFamily: Double?
@@ -108,6 +116,7 @@ struct FamilyOutcomeMetrics: Codable, Equatable, Hashable, Sendable {
         postMergeFollowupsPerMergedPr: Double? = nil,
         tokensPerMergedFamily: Double? = nil,
         medianTokensPerMergedFamily: Double? = nil,
+        stageTokens: [StageTokens] = [],
         trimmedMeanTokensPerMergedFamily: Double? = nil,
         mergedFamiliesTokensUnmeasured: UInt64 = 0,
         outputTokensPerMergedFamily: Double? = nil,
@@ -138,6 +147,7 @@ struct FamilyOutcomeMetrics: Codable, Equatable, Hashable, Sendable {
         self.postMergeFollowupsPerMergedPr = postMergeFollowupsPerMergedPr
         self.tokensPerMergedFamily = tokensPerMergedFamily
         self.medianTokensPerMergedFamily = medianTokensPerMergedFamily
+        self.stageTokens = stageTokens
         self.trimmedMeanTokensPerMergedFamily = trimmedMeanTokensPerMergedFamily
         self.mergedFamiliesTokensUnmeasured = mergedFamiliesTokensUnmeasured
         self.outputTokensPerMergedFamily = outputTokensPerMergedFamily
@@ -174,6 +184,7 @@ struct FamilyOutcomeMetrics: Codable, Equatable, Hashable, Sendable {
         trimmedMeanTokensPerMergedFamily = try c.decodeIfPresent(
             Double.self, forKey: .trimmedMeanTokensPerMergedFamily
         )
+        stageTokens = try c.decodeIfPresent([StageTokens].self, forKey: .stageTokens) ?? []
         mergedFamiliesTokensUnmeasured = try c.decodeIfPresent(UInt64.self, forKey: .mergedFamiliesTokensUnmeasured) ?? 0
         outputTokensPerMergedFamily = try c.decodeIfPresent(Double.self, forKey: .outputTokensPerMergedFamily)
         mergedFamiliesOutputTokensUnmeasured = try c.decodeIfPresent(UInt64.self, forKey: .mergedFamiliesOutputTokensUnmeasured) ?? 0
@@ -195,6 +206,7 @@ struct ExperimentOutcomeDeltas: Codable, Equatable, Hashable, Sendable {
     var postMergeFollowupsPerMergedPr: Double?
     var tokensPerMergedFamily: Double?
     var medianTokensPerMergedFamily: Double?
+    var stageTokens: [StageTokens] = []
     var trimmedMeanTokensPerMergedFamily: Double?
     var outputTokensPerMergedFamily: Double?
     var cacheReadTokensPerMergedFamily: Double?
@@ -212,6 +224,7 @@ struct ExperimentOutcomeDeltas: Codable, Equatable, Hashable, Sendable {
         postMergeFollowupsPerMergedPr: Double? = nil,
         tokensPerMergedFamily: Double? = nil,
         medianTokensPerMergedFamily: Double? = nil,
+        stageTokens: [StageTokens] = [],
         trimmedMeanTokensPerMergedFamily: Double? = nil,
         outputTokensPerMergedFamily: Double? = nil,
         cacheReadTokensPerMergedFamily: Double? = nil
@@ -228,9 +241,29 @@ struct ExperimentOutcomeDeltas: Codable, Equatable, Hashable, Sendable {
         self.postMergeFollowupsPerMergedPr = postMergeFollowupsPerMergedPr
         self.tokensPerMergedFamily = tokensPerMergedFamily
         self.medianTokensPerMergedFamily = medianTokensPerMergedFamily
+        self.stageTokens = stageTokens
         self.trimmedMeanTokensPerMergedFamily = trimmedMeanTokensPerMergedFamily
         self.outputTokensPerMergedFamily = outputTokensPerMergedFamily
         self.cacheReadTokensPerMergedFamily = cacheReadTokensPerMergedFamily
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mergeRate = try c.decodeIfPresent(Double.self, forKey: .mergeRate)
+        firstAttemptCiPassRate = try c.decodeIfPresent(Double.self, forKey: .firstAttemptCiPassRate)
+        ciFixLoopsPerFamily = try c.decodeIfPresent(Double.self, forKey: .ciFixLoopsPerFamily)
+        medianCiFixLoopsPerFamily = try c.decodeIfPresent(Double.self, forKey: .medianCiFixLoopsPerFamily)
+        medianTimeToMergeSecs = try c.decodeIfPresent(Double.self, forKey: .medianTimeToMergeSecs)
+        revisionsPerFamily = try c.decodeIfPresent(Double.self, forKey: .revisionsPerFamily)
+        revisionsPerMergedPr = try c.decodeIfPresent(Double.self, forKey: .revisionsPerMergedPr)
+        reviewBatchesPerPr = try c.decodeIfPresent(Double.self, forKey: .reviewBatchesPerPr)
+        reviewFindingsPerPr = try c.decodeIfPresent(Double.self, forKey: .reviewFindingsPerPr)
+        postMergeFollowupsPerMergedPr = try c.decodeIfPresent(Double.self, forKey: .postMergeFollowupsPerMergedPr)
+        tokensPerMergedFamily = try c.decodeIfPresent(Double.self, forKey: .tokensPerMergedFamily)
+        medianTokensPerMergedFamily = try c.decodeIfPresent(Double.self, forKey: .medianTokensPerMergedFamily)
+        trimmedMeanTokensPerMergedFamily = try c.decodeIfPresent(Double.self, forKey: .trimmedMeanTokensPerMergedFamily)
+        outputTokensPerMergedFamily = try c.decodeIfPresent(Double.self, forKey: .outputTokensPerMergedFamily)
+        cacheReadTokensPerMergedFamily = try c.decodeIfPresent(Double.self, forKey: .cacheReadTokensPerMergedFamily)
+        stageTokens = try c.decodeIfPresent([StageTokens].self, forKey: .stageTokens) ?? []
     }
 }
 
@@ -282,6 +315,7 @@ struct ArmOutcomes: Codable, Equatable, Hashable, Sendable, Identifiable {
 }
 
 struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
+    var primaryStage: String?
     var experiment: String?
     var sinceEpochS: Int64?
     var untilEpochS: Int64?
@@ -298,6 +332,7 @@ struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
     var notes: [String] = []
 
     init(
+        primaryStage: String? = nil,
         experiment: String? = nil,
         sinceEpochS: Int64? = nil,
         untilEpochS: Int64? = nil,
@@ -313,6 +348,7 @@ struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
         byDriver: [DriverComparison] = [],
         notes: [String] = []
     ) {
+        self.primaryStage = primaryStage
         self.experiment = experiment
         self.sinceEpochS = sinceEpochS
         self.untilEpochS = untilEpochS
@@ -331,6 +367,7 @@ struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        primaryStage = try c.decodeIfPresent(String.self, forKey: .primaryStage)
         experiment = try c.decodeIfPresent(String.self, forKey: .experiment)
         sinceEpochS = try c.decodeIfPresent(Int64.self, forKey: .sinceEpochS)
         untilEpochS = try c.decodeIfPresent(Int64.self, forKey: .untilEpochS)

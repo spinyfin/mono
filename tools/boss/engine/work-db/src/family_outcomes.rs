@@ -212,8 +212,20 @@ impl WorkDb {
     ) -> Result<Vec<FamilyOutcomeRecord>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
-        let records = read_family_outcomes(&tx, experiment, since_epoch_s, until_epoch_s)?;
+        let mut records = read_family_outcomes(&tx, experiment, since_epoch_s, until_epoch_s)?;
         tx.commit()?;
+        drop(conn);
+        let counts: Vec<_> = records.iter().map(|family| family.runs.len()).collect();
+        let mut runs: Vec<_> = records
+            .iter_mut()
+            .flat_map(|family| std::mem::take(&mut family.runs))
+            .collect();
+        self.resolve_cost_record_drivers(&mut runs);
+        let mut runs = runs.into_iter();
+        // Restore each family's run partition after the single batched resolution.
+        for (family, count) in records.iter_mut().zip(counts) {
+            family.runs = runs.by_ref().take(count).collect();
+        }
         Ok(records)
     }
 }

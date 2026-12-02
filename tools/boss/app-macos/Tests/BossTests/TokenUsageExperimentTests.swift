@@ -45,6 +45,54 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertNil(sol.controlFamilies)
     }
 
+    func testStageTokensDecodeAndPrimaryStageLeadsFamilyTotals() throws {
+        let stage = StageTokens(stage: "pre_merge_review", totalTokens: 80,
+                                meanTokensPerMergedFamily: 40, medianTokensPerMergedFamily: 35)
+        var treatment = sampleMetrics(families: 2, merged: 2)
+        treatment.stageTokens = [stage, StageTokens(stage: "filed_work", meanTokensPerMergedFamily: 100)]
+        var control = treatment
+        control.stageTokens[0].meanTokensPerMergedFamily = 60
+        let report = ExperimentOutcomesReport(
+            masterSwitchOn: true, experiments: [],
+            outcomes: ExperimentOutcomes(
+                primaryStage: "pre_merge_review", experiment: "alpha",
+                arms: [ArmOutcomes(arm: "treatment", outcomes: treatment, byDriver: []),
+                       ArmOutcomes(arm: "control", outcomes: control, byDriver: [])],
+                comparable: true,
+                deltas: ExperimentOutcomeDeltas(stageTokens: [
+                    StageTokens(stage: "pre_merge_review", meanTokensPerMergedFamily: -20)
+                ])
+            )
+        )
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let wire = try JSONSerialization.jsonObject(with: encoder.encode(report))
+        let decoded = try XCTUnwrap(ExperimentOutcomesReport.parse(wire))
+        XCTAssertEqual(decoded, report)
+        let snapshot = ExperimentComparisonBuilder.buildExperiment(
+            key: "alpha", usageReport: nil, outcomesReport: decoded, estimateUsd: false
+        )
+        XCTAssertEqual(snapshot.outcomeRows[0].id, "outcome-stage-pre_merge_review")
+        XCTAssertEqual(snapshot.outcomeRows[1].id, "outcome-stage-filed_work")
+        XCTAssertEqual(snapshot.outcomeRows[2].id, "outcome-tokens-per-family")
+        XCTAssertEqual(snapshot.outcomeRows[0].treatment.text, "40")
+        XCTAssertEqual(snapshot.outcomeRows[0].control.text, "60")
+        XCTAssertEqual(snapshot.outcomeRows[0].delta?.text, "-20")
+
+        var legacy = try XCTUnwrap(wire as? [String: Any])
+        legacy["outcomes"] = ["deltas": [:]]
+        let old = try XCTUnwrap(ExperimentOutcomesReport.parse(legacy))
+        XCTAssertNil(old.outcomes.primaryStage)
+        XCTAssertEqual(old.outcomes.deltas?.stageTokens, [])
+
+        var skipped = decoded
+        skipped.outcomes.arms[1].outcomes.stageTokens = []
+        let skippedStage = ExperimentComparisonBuilder.buildExperiment(
+            key: "alpha", usageReport: nil, outcomesReport: skipped, estimateUsd: false
+        )
+        XCTAssertEqual(skippedStage.outcomeRows[0].control.text, "0")
+    }
+
     // MARK: - Wire decoding
 
     func testExperimentOutcomesReportDecodesEngineWirePayload() throws {

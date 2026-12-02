@@ -1192,7 +1192,7 @@ mod tests {
         assert_eq!(deltas.output_tokens_per_merged_family, Some(-200.0));
         assert_eq!(deltas.cache_read_tokens_per_merged_family, Some(-2_000.0));
     }
-    /// A merged family whose runs are `(kind, tokens)` pairs, as the family
+    /// A merged family whose runs are `(kind, stage, tokens)` triples, as the family
     /// outcome read stamps them with a pipeline stage.
     fn staged_family(arm: &str, runs: &[(&str, &str, i64)]) -> FamilyOutcomeRecord {
         let mut family = family(&[arm_val(arm)]);

@@ -2233,3 +2233,22 @@ mod dimensions;
 
 #[path = "coordinator_context_tests.rs"]
 mod coordinator_context;
+
+#[test]
+fn large_codex_revision_record_counts_cache_reads_once() {
+    // Stored classes from the completed revision on mono#4045, read via
+    // `boss cost top --since 7d --limit 10 --json` on 2026-12-02.
+    let run = with_driver(
+        tokens(
+            run("large", "revision", "family", BASE_EPOCH_S),
+            64_042_623,
+            103_078,
+            0,
+            63_717_632,
+        ),
+        Some("codex"),
+    );
+    let report = build(&window(), &records(vec![run], vec![task("family", "family", 1)]));
+    assert_eq!(64_042_623 + 103_078 + 63_717_632, 127_863_333);
+    assert_eq!(report.overall.total_tokens, 64_145_701);
+}

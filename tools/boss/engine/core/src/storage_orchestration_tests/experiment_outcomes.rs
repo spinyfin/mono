@@ -256,3 +256,36 @@ fn a_family_the_sol_share_enrolled_through_a_revision_keeps_its_sol_first_ci() {
     );
     assert_eq!(family[0].first_driver.as_deref(), Some("claude"));
 }
+
+#[test]
+fn historical_codex_family_matches_usage_report_after_driver_resolution() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let family = family(&db, &product, "historical Codex", "codex", TREATED);
+    run(&db, &family.first, 10, Some(100_000));
+    raw(&db)
+        .execute("UPDATE tasks SET driver='codex' WHERE id=?1", [&family.root.id])
+        .unwrap();
+    raw(&db)
+        .execute("UPDATE work_executions SET driver=NULL WHERE id=?1", [&family.first.id])
+        .unwrap();
+    raw(&db).execute("UPDATE work_runs SET output_tokens=5000,cache_creation_tokens=0,cache_read_tokens=80000 WHERE execution_id=?1", [&family.first.id]).unwrap();
+    merged(&db, &family);
+    let families = db.family_outcome_records(Some("alpha"), None, None).unwrap();
+    assert_eq!(families[0].runs[0].driver.as_deref(), Some("codex"));
+    let outcomes = build_experiment_outcomes(Some("alpha"), &families);
+    let records = db.usage_records_for_window(0, 100).unwrap();
+    let query = boss_usage_report::UsageRowsQuery::builder()
+        .since_epoch_s(0)
+        .until_epoch_s(100)
+        .generated_at_epoch_s(100)
+        .capture_start_epoch_s(0)
+        .retention_max_age_secs(100)
+        .build();
+    let usage = boss_usage_report::build_usage_rows_report(&query, &records, None);
+    assert_eq!(usage.overall.total_tokens, 105_000);
+    assert_eq!(
+        arm(&outcomes, "treatment").outcomes.tokens_per_merged_family,
+        Some(usage.overall.total_tokens as f64)
+    );
+}

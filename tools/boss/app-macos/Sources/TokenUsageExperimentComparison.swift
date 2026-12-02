@@ -385,7 +385,8 @@ enum ExperimentComparisonBuilder {
         let outcomeRows = buildOutcomeRows(
             treatment: treatmentMetrics,
             control: controlMetrics,
-            deltas: deltas
+            deltas: deltas,
+            primaryStage: matchedOutcomes?.primaryStage
         )
 
         let driverBreakdowns = buildDriverBreakdowns(
@@ -890,11 +891,44 @@ enum ExperimentComparisonBuilder {
     private static func buildOutcomeRows(
         treatment: FamilyOutcomeMetrics?,
         control: FamilyOutcomeMetrics?,
-        deltas: ExperimentOutcomeDeltas?
+        deltas: ExperimentOutcomeDeltas?,
+        primaryStage: String? = nil
     ) -> [ExperimentComparisonRow] {
         let hasDeltas = deltas != nil
         let reasons = OutcomeUnknownReasons.experiment
-        return FamilyOutcomeMetric.allCases.map { metric in
+        let stages = Set((treatment?.stageTokens ?? []).map(\.stage))
+            .union((control?.stageTokens ?? []).map(\.stage))
+            .union((deltas?.stageTokens ?? []).map(\.stage))
+        var orderedStages = stages.sorted()
+        if let primaryStage, stages.contains(primaryStage) {
+            orderedStages.removeAll { $0 == primaryStage }
+            orderedStages.insert(primaryStage, at: 0)
+        }
+        let stageRows = orderedStages.map { stage in
+            let t = treatment?.stageTokens.first { $0.stage == stage }
+            let c = control?.stageTokens.first { $0.stage == stage }
+            let d = deltas?.stageTokens.first { $0.stage == stage }
+            return ExperimentComparisonRow(
+                id: "outcome-stage-\(stage)",
+                metric: "\(stage) tokens per finished family",
+                detail: stage == primaryStage
+                    ? "Primary stage; mean over fully measured merged families"
+                    : "Mean over fully measured merged families",
+                treatment: TokenUsageFormatter.tokensPerFamily(
+                    t?.meanTokensPerMergedFamily ?? (treatment?.tokensPerMergedFamily != nil ? 0 : nil),
+                    unmeasuredMerged: treatment?.mergedFamiliesTokensUnmeasured ?? 0,
+                    unknownReason: reasons.noMerged
+                ),
+                control: TokenUsageFormatter.tokensPerFamily(
+                    c?.meanTokensPerMergedFamily ?? (control?.tokensPerMergedFamily != nil ? 0 : nil),
+                    unmeasuredMerged: control?.mergedFamiliesTokensUnmeasured ?? 0,
+                    unknownReason: reasons.noMerged
+                ),
+                delta: hasDeltas ? TokenUsageFormatter.signedTokenDelta(d?.meanTokensPerMergedFamily) : nil,
+                betterWhen: .lower
+            )
+        }
+        return stageRows + FamilyOutcomeMetric.allCases.map { metric in
             ExperimentComparisonRow(
                 id: metric.rowId,
                 metric: metric.title,
