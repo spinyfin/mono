@@ -79,7 +79,8 @@ remote_status_http() {
 #
 # TCP first, then /status. Prints `unreachable` when TCP does not connect
 # (off-network, refused, connect timeout): that is not a stuck hub, and
-# Bazel already falls back. Otherwise prints remote_status_http's token.
+# the build fails (unless --config=local-fallback). Otherwise prints
+# remote_status_http's token.
 remote_status_probe() {
   local endpoint="$1" os_type="$2" tcp_timeout_s="$3" http_timeout_s="$4" host_port host port
   host_port="$(remote_status_endpoint_host_port "$endpoint")" || return 1

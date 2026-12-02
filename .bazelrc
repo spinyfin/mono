@@ -164,8 +164,8 @@ build:dev-remote --disk_cache=~/.cache/bazelcache-remote
 # "Failed to query remote execution capabilities" naming the endpoint; it does
 # NOT run the actions on this machine. Agents run many builds at once, and when
 # Tailscale dropped every one of them fell back to local execution together
-# (load average above 120, laptop and Boss unresponsive). Falling back is now
-# an explicit human opt-in: `--config=local-fallback`, defined below.
+# (load average above 120, laptop and Boss unresponsive). Falling back is a
+# human-only opt-in: `--config=local-fallback`, defined below.
 #
 # The same flag makes an action the executor gives up on (no worker connected,
 # a worker lost too often) a build failure instead of a local run.
@@ -180,23 +180,21 @@ build:dev-remote --disk_cache=~/.cache/bazelcache-remote
 # stopped in the middle of an action was still waiting 17 minutes later.
 # The bound is the workspace-status command below, which repeats the same
 # status request CI uses and stops the in-flight bazel command if the hub
-# accepted a connection and then does not answer. Re-run with
-# --config=dev-local to finish on this Mac. See
+# accepted a connection and then does not answer. Stop and report it; a
+# human owner may use --config=dev-local to finish on this Mac. See
 # tools/remote-execution/README.md, "What bounds a stuck action".
 build:dev-remote --noremote_local_fallback
 build:dev-remote --grpc_keepalive_time=30s
 build:dev-remote --grpc_keepalive_timeout=20s
 build:dev-remote --workspace_status_command=tools/remote-execution/dev-remote-workspace-status.sh
 # Retry budget. Bazel's defaults (5 retries, 100ms initial delay doubling to a
-# 5s cap) sleep ~3.1s in total, which is too short to ride out a post-wake DNS
-# blip; the previous 20 retries / 15s cap slept 185-226s, which made an
-# unreachable endpoint look like a hang. 8 retries sleep 0.1+0.2+...+12.8 =
-# 25.5s nominal (23-28s with jitter) before the build fails, enough to cover a
-# short blip on a reachable server, and the cap of 15s is never reached. The
-# sleeps are per call and global to the cache and executor retriers, so a
-# mid-build failure pays the same window per exhausted call. Healthy calls pay
-# nothing. --remote_timeout is left at 60s per attempt so cache-transfer
-# deadlines are unchanged.
+# 5s cap) sleep ~3.1s in total, too short for a post-wake DNS blip; 8 retries
+# sleep 0.1+0.2+...+12.8 = 25.5s nominal (23-28s with jitter) before the build
+# fails. A longer budget makes an unreachable endpoint look like a hang. The
+# 15s cap is never reached. The sleeps are per call and global to the cache
+# and executor retriers, so a mid-build failure pays the same window per
+# exhausted call. Healthy calls pay nothing. --remote_timeout is left at 60s
+# per attempt so cache-transfer deadlines are unchanged.
 build:dev-remote --remote_retries=8
 build:dev-remote --remote_retry_max_delay=15s
 build:dev-remote --remote_timeout=60s
@@ -223,6 +221,12 @@ test:dev-remote --test_env=MONO_TEST_REMOTE_EXECUTION=1
 # workspace-status command so the developer watchdog does not run against a
 # build that is not executing remotely. It deliberately names no strategy,
 # so it is harmless on Linux and on a machine with no endpoint.
+build:dev-local --remote_executor=
+build:dev-local --remote_cache=
+build:dev-local --disk_cache=~/.cache/bazelcache
+build:dev-local --workspace_status_command=tools/boss/installer/workspace-status.sh
+test:dev-local --test_env==MONO_TEST_REMOTE_EXECUTION
+
 # Human-only opt-in: `--config=local-fallback`. If the remote executor or cache
 # is unreachable (Tailscale down, laptop off the workers' network), build on
 # this machine instead of failing. AGENTS MUST NOT USE IT: many concurrent
@@ -230,12 +234,6 @@ test:dev-remote --test_env=MONO_TEST_REMOTE_EXECUTION=1
 # the flag `dev-remote` turns off, so it is harmless on a machine with no
 # endpoint. Pass it on the command line, after the automatic macOS config.
 build:local-fallback --remote_local_fallback
-
-build:dev-local --remote_executor=
-build:dev-local --remote_cache=
-build:dev-local --disk_cache=~/.cache/bazelcache
-build:dev-local --workspace_status_command=tools/boss/installer/workspace-status.sh
-test:dev-local --test_env==MONO_TEST_REMOTE_EXECUTION
 
 # Linux test actions must use the namespace-capable sandbox. Naming the
 # strategy explicitly prevents Bazel from silently falling back to
