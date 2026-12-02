@@ -141,7 +141,9 @@ impl YieldBatch {
         match role {
             ReviewBatchMemberRole::Supervisor | ReviewBatchMemberRole::PostMergeReviewer => true,
             ReviewBatchMemberRole::ClaudeReviewer => self.single_reviewer,
-            ReviewBatchMemberRole::CodexReviewer | ReviewBatchMemberRole::GrokReviewer => false,
+            ReviewBatchMemberRole::AgyReviewer
+            | ReviewBatchMemberRole::CodexReviewer
+            | ReviewBatchMemberRole::GrokReviewer => false,
         }
     }
 }
@@ -255,7 +257,8 @@ fn batch_arm(experiment: &str, members: &[YieldMember]) -> ReviewYieldArm {
     }
 }
 
-const ROLE_ORDER: [ReviewBatchMemberRole; 5] = [
+const ROLE_ORDER: [ReviewBatchMemberRole; 6] = [
+    ReviewBatchMemberRole::AgyReviewer,
     ReviewBatchMemberRole::ClaudeReviewer,
     ReviewBatchMemberRole::CodexReviewer,
     ReviewBatchMemberRole::GrokReviewer,
@@ -265,11 +268,12 @@ const ROLE_ORDER: [ReviewBatchMemberRole; 5] = [
 
 fn role_index(role: ReviewBatchMemberRole) -> usize {
     match role {
-        ReviewBatchMemberRole::ClaudeReviewer => 0,
-        ReviewBatchMemberRole::CodexReviewer => 1,
-        ReviewBatchMemberRole::GrokReviewer => 2,
-        ReviewBatchMemberRole::Supervisor => 3,
-        ReviewBatchMemberRole::PostMergeReviewer => 4,
+        ReviewBatchMemberRole::AgyReviewer => 0,
+        ReviewBatchMemberRole::ClaudeReviewer => 1,
+        ReviewBatchMemberRole::CodexReviewer => 2,
+        ReviewBatchMemberRole::GrokReviewer => 3,
+        ReviewBatchMemberRole::Supervisor => 4,
+        ReviewBatchMemberRole::PostMergeReviewer => 5,
     }
 }
 
@@ -424,7 +428,7 @@ fn add_decision(
 struct PhaseAcc {
     batches: u64,
     batches_without_verdict: u64,
-    roles: [RoleAcc; 5],
+    roles: [RoleAcc; ROLE_ORDER.len()],
     decisions: ReviewYieldDecisions,
     gate_outcomes: BTreeMap<String, u64>,
 }
@@ -1019,6 +1023,43 @@ mod tests {
         assert_eq!(
             (supervisor.reviews, supervisor.findings, supervisor.unreadable_reports),
             (1, 0, 1)
+        );
+    }
+
+    #[test]
+    fn agy_is_a_leaf_reviewer_and_sorts_before_claude() {
+        let multi = YieldBatch::builder()
+            .phase(PRE)
+            .round(1)
+            .members(vec![
+                reported(ReviewBatchMemberRole::ClaudeReviewer, vec![]),
+                reported(ReviewBatchMemberRole::AgyReviewer, vec![]),
+                reported(ReviewBatchMemberRole::Supervisor, vec![]),
+            ])
+            .build();
+        assert!(!multi.submits_verdict(ReviewBatchMemberRole::AgyReviewer));
+        let solo = YieldBatch::builder()
+            .phase(PRE)
+            .round(1)
+            .single_reviewer(true)
+            .members(vec![reported(ReviewBatchMemberRole::ClaudeReviewer, vec![])])
+            .build();
+        assert!(solo.submits_verdict(ReviewBatchMemberRole::ClaudeReviewer));
+        assert!(!solo.submits_verdict(ReviewBatchMemberRole::AgyReviewer));
+
+        let report = build(None, &[multi]);
+        let order: Vec<_> = phase(&report, ReviewYieldPhase::PreMergeRound1)
+            .roles
+            .iter()
+            .map(|row| row.role)
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ReviewBatchMemberRole::AgyReviewer,
+                ReviewBatchMemberRole::ClaudeReviewer,
+                ReviewBatchMemberRole::Supervisor
+            ]
         );
     }
 
