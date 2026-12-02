@@ -642,3 +642,131 @@ fn replacement_keeps_effort_model_driver_and_reasoning() {
     assert_eq!(new.driver.as_deref(), Some("codex"));
     assert_eq!(new.reasoning, Some(ReasoningMode::Investigation));
 }
+
+fn open_revisions_with_prefix(f: &Fx, root: &str, prefix: &str) -> i64 {
+    let glob = format!("{prefix}*");
+    f.db.connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM tasks
+              WHERE parent_task_id = ?1 AND kind = 'revision'
+                AND deleted_at IS NULL
+                AND status NOT IN ('done', 'archived')
+                AND created_via GLOB ?2",
+            rusqlite::params![root, glob],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn linked_conflict_revision(f: &Fx, id: &str) -> String {
+    f.db.connect()
+        .unwrap()
+        .query_row(
+            "SELECT revision_task_id FROM conflict_resolutions WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn linked_ci_revision(f: &Fx, id: &str) -> String {
+    f.db.connect()
+        .unwrap()
+        .query_row(
+            "SELECT revision_task_id FROM ci_remediations WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn conflict_trigger_ledger_follows_the_replacement() {
+    let (f, root, revision, _, run) = setup(ExecutionStatus::WaitingDependency);
+    let pr_url = f.task(&root).pr_url.clone().unwrap();
+    f.sql(&format!(
+        "UPDATE tasks SET created_via = '{}crz_seed' WHERE id = '{revision}'",
+        boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX
+    ));
+    let attempt =
+        f.db.insert_conflict_resolution(
+            crate::ConflictResolutionInsertInput::builder()
+                .product_id(&f.product)
+                .work_item_id(&root)
+                .pr_url(&pr_url)
+                .pr_number(100)
+                .head_branch("feature")
+                .base_branch("main")
+                .build(),
+        )
+        .unwrap()
+        .expect("pending conflict attempt");
+    f.sql(&format!(
+        "UPDATE conflict_resolutions SET revision_task_id = '{revision}' WHERE id = '{}'",
+        attempt.id
+    ));
+    let replacement = f.applied(&run, ProposalKind::SupersedeRevision, proposal(&revision));
+    assert_eq!(linked_conflict_revision(&f, &attempt.id), replacement);
+    assert!(f.db.is_conflict_revision_running_or_queued(&replacement).unwrap());
+    assert!(!f.db.is_conflict_revision_running_or_queued(&revision).unwrap());
+    assert!(f.db.has_live_conflict_revision_for_pr(&pr_url).unwrap());
+    assert_eq!(
+        open_revisions_with_prefix(&f, &root, boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX),
+        0
+    );
+    assert!(
+        f.task(&replacement)
+            .created_via
+            .starts_with(boss_protocol::CREATED_VIA_PROGRESSION_REBASE_PREFIX)
+    );
+}
+
+#[test]
+fn ci_trigger_ledger_follows_the_replacement() {
+    let (f, root, revision, _, run) = setup(ExecutionStatus::WaitingDependency);
+    let pr_url = f.task(&root).pr_url.clone().unwrap();
+    f.sql(&format!(
+        "UPDATE tasks SET created_via = '{}cir_seed' WHERE id = '{revision}'",
+        boss_protocol::CREATED_VIA_CI_FIX_PREFIX
+    ));
+    let attempt =
+        f.db.insert_ci_remediation(
+            crate::CiRemediationInsertInput::builder()
+                .product_id(&f.product)
+                .work_item_id(&root)
+                .pr_url(&pr_url)
+                .pr_number(100)
+                .head_branch("feature")
+                .head_sha_at_trigger("head-one")
+                .attempt_kind("fix")
+                .consumes_budget(1)
+                .failed_checks("[]")
+                .failure_kind("pr_branch_ci")
+                .build(),
+        )
+        .unwrap()
+        .expect("pending ci attempt");
+    f.sql(&format!(
+        "UPDATE ci_remediations SET revision_task_id = '{revision}' WHERE id = '{}'",
+        attempt.id
+    ));
+    let replacement = f.applied(&run, ProposalKind::SupersedeRevision, proposal(&revision));
+    assert_eq!(linked_ci_revision(&f, &attempt.id), replacement);
+    let live =
+        f.db.active_ci_remediation_for_work_item(&root)
+            .unwrap()
+            .expect("pending ci attempt stays active");
+    assert_eq!(live.revision_task_id.as_deref(), Some(replacement.as_str()));
+    assert!(f.db.is_conflict_revision_running_or_queued(&replacement).unwrap());
+    assert!(!f.db.is_conflict_revision_running_or_queued(&revision).unwrap());
+    assert_eq!(
+        open_revisions_with_prefix(&f, &root, boss_protocol::CREATED_VIA_CI_FIX_PREFIX),
+        0
+    );
+    assert!(
+        f.task(&replacement)
+            .created_via
+            .starts_with(boss_protocol::CREATED_VIA_PROGRESSION_REBASE_PREFIX)
+    );
+}

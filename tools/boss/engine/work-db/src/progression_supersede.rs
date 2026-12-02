@@ -196,12 +196,29 @@ pub(super) fn apply(
             .build(), checker, actor,
     ))?;
     effects::stamp_progression_actor(conn, &replacement.id)?;
-    // Findings stay attached to `pr_review_verdicts.revision_task_id`. Move
-    // them with this supersession so review-state readers follow the live
-    // replacement; `progression_actions.subject`/`result_ref` is the
-    // provenance for the move.
+    // Review-state and trigger-ledger readers discover the live fix
+    // vehicle through `revision_task_id`. Move those pointers with this
+    // supersession so conflict_watch / ci_watch / review-state follow the
+    // replacement instead of treating the archived target as dead and
+    // minting a competing `merge-conflict:` or `ci-fix:` repair beside it.
+    // `progression_actions.subject`/`result_ref` is the provenance for the
+    // move. Terminal ledger rows stay on the archived target.
     conn.execute(
         "UPDATE pr_review_verdicts SET revision_task_id = ?2 WHERE revision_task_id = ?1",
+        params![target, replacement.id],
+    )?;
+    conn.execute(
+        "UPDATE conflict_resolutions
+            SET revision_task_id = ?2
+          WHERE revision_task_id = ?1
+            AND status IN ('pending', 'running')",
+        params![target, replacement.id],
+    )?;
+    conn.execute(
+        "UPDATE ci_remediations
+            SET revision_task_id = ?2
+          WHERE revision_task_id = ?1
+            AND status IN ('pending', 'running')",
         params![target, replacement.id],
     )?;
     // Superseding is not completion: external dependents still need the work
