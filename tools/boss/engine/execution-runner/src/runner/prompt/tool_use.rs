@@ -54,3 +54,14 @@ pub(super) fn long_command_directive() -> String {
 pub(super) fn with_long_command_directive(prompt: String) -> String {
     super::insert_under_opening_line(prompt, &long_command_directive())
 }
+
+/// Worker rule telling a worker not to narrate between tool calls while keeping
+/// deliverables and required structured outputs intact. Names nothing about why
+/// it is there: a worker has no use for the experiment it happens to be in.
+const TERSE_WORKER_OUTPUT_DIRECTIVE: &str = "\n**Do not narrate between tool calls.** No one is watching your terminal. Do not announce next steps, restate plans, or recap what you just did between tool calls — invoke tools directly. Write full prose only where it is consumed: commit messages, PR titles and bodies, code comments, design or investigation documents and other files you are asked to write, and direct replies to questions or probes. Keep any required structured markers or final-output sections intact; otherwise, end with at most a few lines stating the outcome and anything that needs a human.\n";
+
+/// Insert [`TERSE_WORKER_OUTPUT_DIRECTIVE`] directly under the prompt's opening
+/// line, where the other rules every worker inherits sit.
+pub(super) fn with_terse_worker_output_directive(prompt: String) -> String {
+    super::insert_under_opening_line(prompt, TERSE_WORKER_OUTPUT_DIRECTIVE)
+}

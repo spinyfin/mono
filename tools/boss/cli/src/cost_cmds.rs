@@ -1542,18 +1542,32 @@ fn experiment_outcome_lines(report: &boss_protocol::ExperimentOutcomesReport, tz
     lines
 }
 
-fn family_outcome_line(label: &str, metrics: &boss_protocol::FamilyOutcomeMetrics) -> String {
-    let tokens = metrics
-        .tokens_per_merged_family
+fn format_tokens_per_merged(value: Option<f64>, unmeasured: u64) -> String {
+    let tokens = value
         .map(|tokens| format_tokens(tokens.round() as i64))
         .unwrap_or_else(|| "unknown".to_owned());
-    let unmeasured = if metrics.merged_families_tokens_unmeasured == 0 {
-        String::new()
+    if unmeasured == 0 {
+        tokens
     } else {
-        format!(" ({} merged unmeasured)", metrics.merged_families_tokens_unmeasured)
-    };
+        format!("{tokens} ({unmeasured} merged unmeasured)")
+    }
+}
+
+fn family_outcome_line(label: &str, metrics: &boss_protocol::FamilyOutcomeMetrics) -> String {
+    let tokens = format_tokens_per_merged(
+        metrics.tokens_per_merged_family,
+        metrics.merged_families_tokens_unmeasured,
+    );
+    let output_tokens = format_tokens_per_merged(
+        metrics.output_tokens_per_merged_family,
+        metrics.merged_families_output_tokens_unmeasured,
+    );
+    let cache_read_tokens = format_tokens_per_merged(
+        metrics.cache_read_tokens_per_merged_family,
+        metrics.merged_families_cache_read_tokens_unmeasured,
+    );
     format!(
-        "{label}: {} families, {} merged ({}); first CI passes {}/{} ({}); CI-fix loops/family {} (median {}); median time to merge {}; revisions/family {}; revisions/merged PR {}; review batches/PR {}; findings/PR {}; post-merge follow-ups/merged PR {}; tokens/merged family {tokens}{unmeasured}",
+        "{label}: {} families, {} merged ({}); first CI passes {}/{} ({}); CI-fix loops/family {} (median {}); median time to merge {}; revisions/family {}; revisions/merged PR {}; review batches/PR {}; findings/PR {}; post-merge follow-ups/merged PR {}; tokens/merged family {tokens}; output tokens/merged family {output_tokens}; cache-read tokens/merged family {cache_read_tokens}",
         metrics.families,
         metrics.merged_families,
         format_optional_share(metrics.merge_rate),
@@ -1573,7 +1587,7 @@ fn family_outcome_line(label: &str, metrics: &boss_protocol::FamilyOutcomeMetric
 
 fn experiment_delta_line(deltas: &boss_protocol::ExperimentOutcomeDeltas) -> String {
     format!(
-        "Delta (treatment - control): merge rate {}; first CI {}; CI-fix loops/family {} (median {}); median time to merge {}; revisions/family {}; revisions/merged PR {}; review batches/PR {}; findings/PR {}; post-merge follow-ups/merged PR {}; tokens/merged family {}",
+        "Delta (treatment - control): merge rate {}; first CI {}; CI-fix loops/family {} (median {}); median time to merge {}; revisions/family {}; revisions/merged PR {}; review batches/PR {}; findings/PR {}; post-merge follow-ups/merged PR {}; tokens/merged family {}; output tokens/merged family {}; cache-read tokens/merged family {}",
         format_optional_pp_delta(deltas.merge_rate),
         format_optional_pp_delta(deltas.first_attempt_ci_pass_rate),
         format_optional_signed_average(deltas.ci_fix_loops_per_family),
@@ -1585,6 +1599,8 @@ fn experiment_delta_line(deltas: &boss_protocol::ExperimentOutcomeDeltas) -> Str
         format_optional_signed_average(deltas.review_findings_per_pr),
         format_optional_signed_average(deltas.post_merge_followups_per_merged_pr),
         format_optional_signed_tokens(deltas.tokens_per_merged_family),
+        format_optional_signed_tokens(deltas.output_tokens_per_merged_family),
+        format_optional_signed_tokens(deltas.cache_read_tokens_per_merged_family),
     )
 }
 
@@ -2538,6 +2554,10 @@ mod tests {
             .maybe_revisions_per_merged_pr((merged > 0).then_some(1.5))
             .maybe_tokens_per_merged_family(tokens)
             .merged_families_tokens_unmeasured(if tokens.is_none() { merged } else { 0 })
+            .maybe_output_tokens_per_merged_family(tokens.map(|t| (t * 0.05).round()))
+            .merged_families_output_tokens_unmeasured(if tokens.is_none() { merged } else { 0 })
+            .maybe_cache_read_tokens_per_merged_family(tokens.map(|t| (t * 0.80).round()))
+            .merged_families_cache_read_tokens_unmeasured(if tokens.is_none() { merged } else { 0 })
             .build()
     }
 
@@ -2633,6 +2653,8 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("tokens/merged family 1,234,567"), "{text}");
+        assert!(text.contains("output tokens/merged family 61,728"), "{text}");
+        assert!(text.contains("cache-read tokens/merged family 987,654"), "{text}");
         assert!(text.contains("first launch on claude: 6 families"), "{text}");
         assert!(
             text.contains("Not comparable: treatment has 10 families and control has 0 families; need 15 per arm."),
@@ -2647,6 +2669,14 @@ mod tests {
         // Merged families with no measured cost say so beside the figure.
         assert!(
             text.contains("tokens/merged family unknown (2 merged unmeasured)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("output tokens/merged family unknown (2 merged unmeasured)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("cache-read tokens/merged family unknown (2 merged unmeasured)"),
             "{text}"
         );
     }
@@ -2671,6 +2701,8 @@ mod tests {
                 .review_findings_per_pr(-1.25)
                 .post_merge_followups_per_merged_pr(-0.1)
                 .tokens_per_merged_family(-250_000.0)
+                .output_tokens_per_merged_family(-15_000.0)
+                .cache_read_tokens_per_merged_family(-210_000.0)
                 .build(),
         );
         let text = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
@@ -2678,7 +2710,7 @@ mod tests {
         assert!(!text.contains("Not comparable:"), "{text}");
         assert!(
             text.contains(
-                "Delta (treatment - control): merge rate +12.5pp; first CI -5.0pp; CI-fix loops/family -0.50 (median -1.00); median time to merge -6m 40s; revisions/family -0.25; revisions/merged PR -0.50; review batches/PR +0.00; findings/PR -1.25; post-merge follow-ups/merged PR -0.10; tokens/merged family -250,000"
+                "Delta (treatment - control): merge rate +12.5pp; first CI -5.0pp; CI-fix loops/family -0.50 (median -1.00); median time to merge -6m 40s; revisions/family -0.25; revisions/merged PR -0.50; review batches/PR +0.00; findings/PR -1.25; post-merge follow-ups/merged PR -0.10; tokens/merged family -250,000; output tokens/merged family -15,000; cache-read tokens/merged family -210,000"
             ),
             "{text}"
         );

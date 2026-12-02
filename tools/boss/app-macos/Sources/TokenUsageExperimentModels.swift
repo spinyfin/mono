@@ -73,6 +73,10 @@ struct FamilyOutcomeMetrics: Codable, Equatable, Hashable, Sendable {
     var postMergeFollowupsPerMergedPr: Double?
     var tokensPerMergedFamily: Double?
     var mergedFamiliesTokensUnmeasured: UInt64 = 0
+    var outputTokensPerMergedFamily: Double?
+    var mergedFamiliesOutputTokensUnmeasured: UInt64 = 0
+    var cacheReadTokensPerMergedFamily: Double?
+    var mergedFamiliesCacheReadTokensUnmeasured: UInt64 = 0
 
     static let empty = FamilyOutcomeMetrics()
 
@@ -99,7 +103,11 @@ struct FamilyOutcomeMetrics: Codable, Equatable, Hashable, Sendable {
         reviewFindingsPerPr: Double? = nil,
         postMergeFollowupsPerMergedPr: Double? = nil,
         tokensPerMergedFamily: Double? = nil,
-        mergedFamiliesTokensUnmeasured: UInt64 = 0
+        mergedFamiliesTokensUnmeasured: UInt64 = 0,
+        outputTokensPerMergedFamily: Double? = nil,
+        mergedFamiliesOutputTokensUnmeasured: UInt64 = 0,
+        cacheReadTokensPerMergedFamily: Double? = nil,
+        mergedFamiliesCacheReadTokensUnmeasured: UInt64 = 0
     ) {
         self.families = families
         self.mergedFamilies = mergedFamilies
@@ -124,6 +132,10 @@ struct FamilyOutcomeMetrics: Codable, Equatable, Hashable, Sendable {
         self.postMergeFollowupsPerMergedPr = postMergeFollowupsPerMergedPr
         self.tokensPerMergedFamily = tokensPerMergedFamily
         self.mergedFamiliesTokensUnmeasured = mergedFamiliesTokensUnmeasured
+        self.outputTokensPerMergedFamily = outputTokensPerMergedFamily
+        self.mergedFamiliesOutputTokensUnmeasured = mergedFamiliesOutputTokensUnmeasured
+        self.cacheReadTokensPerMergedFamily = cacheReadTokensPerMergedFamily
+        self.mergedFamiliesCacheReadTokensUnmeasured = mergedFamiliesCacheReadTokensUnmeasured
     }
 
     init(from decoder: Decoder) throws {
@@ -151,6 +163,10 @@ struct FamilyOutcomeMetrics: Codable, Equatable, Hashable, Sendable {
         postMergeFollowupsPerMergedPr = try c.decodeIfPresent(Double.self, forKey: .postMergeFollowupsPerMergedPr)
         tokensPerMergedFamily = try c.decodeIfPresent(Double.self, forKey: .tokensPerMergedFamily)
         mergedFamiliesTokensUnmeasured = try c.decodeIfPresent(UInt64.self, forKey: .mergedFamiliesTokensUnmeasured) ?? 0
+        outputTokensPerMergedFamily = try c.decodeIfPresent(Double.self, forKey: .outputTokensPerMergedFamily)
+        mergedFamiliesOutputTokensUnmeasured = try c.decodeIfPresent(UInt64.self, forKey: .mergedFamiliesOutputTokensUnmeasured) ?? 0
+        cacheReadTokensPerMergedFamily = try c.decodeIfPresent(Double.self, forKey: .cacheReadTokensPerMergedFamily)
+        mergedFamiliesCacheReadTokensUnmeasured = try c.decodeIfPresent(UInt64.self, forKey: .mergedFamiliesCacheReadTokensUnmeasured) ?? 0
     }
 }
 
@@ -166,6 +182,8 @@ struct ExperimentOutcomeDeltas: Codable, Equatable, Hashable, Sendable {
     var reviewFindingsPerPr: Double?
     var postMergeFollowupsPerMergedPr: Double?
     var tokensPerMergedFamily: Double?
+    var outputTokensPerMergedFamily: Double?
+    var cacheReadTokensPerMergedFamily: Double?
 
     init(
         mergeRate: Double? = nil,
@@ -178,7 +196,9 @@ struct ExperimentOutcomeDeltas: Codable, Equatable, Hashable, Sendable {
         reviewBatchesPerPr: Double? = nil,
         reviewFindingsPerPr: Double? = nil,
         postMergeFollowupsPerMergedPr: Double? = nil,
-        tokensPerMergedFamily: Double? = nil
+        tokensPerMergedFamily: Double? = nil,
+        outputTokensPerMergedFamily: Double? = nil,
+        cacheReadTokensPerMergedFamily: Double? = nil
     ) {
         self.mergeRate = mergeRate
         self.firstAttemptCiPassRate = firstAttemptCiPassRate
@@ -191,6 +211,8 @@ struct ExperimentOutcomeDeltas: Codable, Equatable, Hashable, Sendable {
         self.reviewFindingsPerPr = reviewFindingsPerPr
         self.postMergeFollowupsPerMergedPr = postMergeFollowupsPerMergedPr
         self.tokensPerMergedFamily = tokensPerMergedFamily
+        self.outputTokensPerMergedFamily = outputTokensPerMergedFamily
+        self.cacheReadTokensPerMergedFamily = cacheReadTokensPerMergedFamily
     }
 }
 

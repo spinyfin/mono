@@ -695,3 +695,200 @@ async fn blocking_waits_control_and_stopped_keep_todays_brief_and_are_recorded()
         );
     }
 }
+
+const TERSE_RULE: &str = "**Do not narrate between tool calls.**";
+
+async fn compose_terse_for_driver(
+    driver: &str,
+    arms: Option<ExperimentArmSet>,
+    workspace: &Path,
+) -> ComposedWorkerSpawn {
+    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let execution = WorkExecution::builder()
+        .id(format!("exec_terse_{driver}"))
+        .work_item_id(format!("task-terse-{driver}"))
+        .kind(ExecutionKind::ChoreImplementation)
+        .status(ExecutionStatus::Running)
+        .repo_remote_url("git@github.com:org/repo.git")
+        .workspace_path(workspace.to_string_lossy())
+        .created_at("2026-05-15T00:00:00Z")
+        .build();
+    let task = Task::builder()
+        .id(format!("task-terse-{driver}"))
+        .product_id("prod-terse")
+        .kind(TaskKind::Chore)
+        .name("Terse output task")
+        .description("Implement feature.")
+        .driver(driver)
+        .status(TaskStatus::Todo)
+        .created_at("2026-05-15T00:00:00Z")
+        .updated_at("2026-05-15T00:00:00Z")
+        .build();
+    let opts = WorkerSpawnOpts::builder().review_signal_checks(|_| &[]);
+    let opts = match arms {
+        Some(arms) => opts.experiment_arms(arms).build(),
+        None => opts.build(),
+    };
+    compose_worker_spawn(
+        &db,
+        "worker-terse",
+        &execution,
+        &WorkItem::Chore(task),
+        workspace,
+        None,
+        opts,
+    )
+    .await
+    .unwrap()
+}
+
+/// Every registered driver (`claude`, `codex`, `grok`, `agy`) gets the
+/// `terse_worker_output` directive in its composed initial prompt when treated
+/// and keeps today's prompt byte-for-byte in control, stopped, and unrecorded
+/// launches.
+#[tokio::test]
+async fn terse_worker_output_injects_into_every_registered_driver_prompt_only_when_treated() {
+    use crate::feature_flags::TERSE_WORKER_OUTPUT_EXPERIMENT;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let registry = crate::driver::DriverRegistry::default();
+    let mut slugs: Vec<&'static str> = registry.slugs().collect();
+    slugs.sort_unstable();
+    assert_eq!(slugs, ["agy", "claude", "codex", "grok"]);
+
+    for slug in slugs {
+        let untreated = compose_terse_for_driver(slug, None, workspace.path()).await;
+        assert_eq!(untreated.spawn_config.driver, slug);
+        assert_eq!(untreated.prompt_text.matches(TERSE_RULE).count(), 0, "{slug}");
+        assert_eq!(untreated.spawn_config.experiment_arms.as_deref(), Some("{}"));
+
+        let mut treated_arms = ExperimentArmSet::new();
+        treated_arms.insert(TERSE_WORKER_OUTPUT_EXPERIMENT, ExperimentArm::Treatment);
+        let treated = compose_terse_for_driver(slug, Some(treated_arms), workspace.path()).await;
+        assert_eq!(treated.spawn_config.driver, slug);
+        assert_eq!(treated.prompt_text.matches(TERSE_RULE).count(), 1, "{slug}");
+        assert_eq!(
+            treated.spawn_config.experiment_arms.as_deref(),
+            Some(r#"{"terse_worker_output":"treatment"}"#),
+            "{slug}"
+        );
+
+        for (arm, recorded) in [
+            (ExperimentArm::Control, r#"{"terse_worker_output":"control"}"#),
+            (ExperimentArm::Stopped, r#"{"terse_worker_output":"stopped"}"#),
+        ] {
+            let mut arms = ExperimentArmSet::new();
+            arms.insert(TERSE_WORKER_OUTPUT_EXPERIMENT, arm);
+            let composed = compose_terse_for_driver(slug, Some(arms), workspace.path()).await;
+            assert_eq!(composed.spawn_config.driver, slug);
+            assert_eq!(composed.prompt_text, untreated.prompt_text, "{slug} {arm:?}");
+            assert_eq!(
+                composed.spawn_config.experiment_arms.as_deref(),
+                Some(recorded),
+                "{slug} {arm:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn terse_worker_output_arm_assignment_lane_priority_and_kill_switch_reach_compose() {
+    use crate::feature_flags::{
+        BATCHED_SEARCH_EXPERIMENT, FeatureFlagsStore, TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG,
+        TERSE_WORKER_OUTPUT_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG,
+    };
+    use crate::runner::experiment_arms::resolve_launch_experiment_arms;
+    use crate::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
+    use crate::work::{ExecutionLaunchRecord, experiment_bucket};
+
+    let (_db_dir, db) = open_db();
+    let workspace = tempfile::tempdir().unwrap();
+    let flags_dir = tempfile::tempdir().unwrap();
+    let flags = FeatureFlagsStore::new(flags_dir.path().join("feature-flags.toml"));
+    flags.load().unwrap();
+
+    let product = create_product(&db);
+    let task = create_test_chore(&db, product.clone(), "terse split");
+    let execution = create_ready_chore_execution(&db, &task.id);
+    let work_item = db.get_work_item(&task.id).unwrap();
+
+    // Ships inert: default off resolves empty arms and leaves the prompt untouched.
+    let off_arms = resolve_launch_experiment_arms(&flags, &db, &execution);
+    assert!(off_arms.is_empty());
+
+    // Held behind batched_search in the worker_prompt lane when both are on.
+    flags.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
+    flags.set(BATCHED_SEARCH_EXPERIMENT, true).unwrap();
+    flags.set(TERSE_WORKER_OUTPUT_EXPERIMENT, true).unwrap();
+    let held_arms = resolve_launch_experiment_arms(&flags, &db, &execution);
+    assert_eq!(held_arms.get(TERSE_WORKER_OUTPUT_EXPERIMENT), None);
+    assert!(held_arms.get(BATCHED_SEARCH_EXPERIMENT).is_some());
+
+    // Turning batched_search off lets terse_worker_output split 50/50 by family bucket.
+    flags.set(BATCHED_SEARCH_EXPERIMENT, false).unwrap();
+    let split_arms = resolve_launch_experiment_arms(&flags, &db, &execution);
+    let expected_arm = if experiment_bucket(&task.id, TERSE_WORKER_OUTPUT_EXPERIMENT) < 50 {
+        ExperimentArm::Treatment
+    } else {
+        ExperimentArm::Control
+    };
+    assert_eq!(split_arms.get(TERSE_WORKER_OUTPUT_EXPERIMENT), Some(expected_arm));
+
+    // With the split off, the first launch is treated and gets the rule.
+    flags.set(TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG, false).unwrap();
+    let first_arms = resolve_launch_experiment_arms(&flags, &db, &execution);
+    assert_eq!(
+        first_arms.get(TERSE_WORKER_OUTPUT_EXPERIMENT),
+        Some(ExperimentArm::Treatment)
+    );
+    let first = compose_worker_spawn(
+        &db,
+        "worker-terse-1",
+        &execution,
+        &work_item,
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .experiment_arms(first_arms)
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.prompt_text.matches(TERSE_RULE).count(), 1);
+    db.record_execution_launch(&ExecutionLaunchRecord {
+        execution_id: &execution.id,
+        driver: &first.spawn_config.driver,
+        model: &first.spawn_config.model,
+        effort_level: first.spawn_config.effort_level,
+        experiment_arms: first.spawn_config.experiment_arms.as_deref(),
+    })
+    .unwrap();
+
+    // Flipping the kill switch off stops a retry cleanly and restores today's prompt.
+    flags.set(TERSE_WORKER_OUTPUT_EXPERIMENT, false).unwrap();
+    let retry_arms = resolve_launch_experiment_arms(&flags, &db, &execution);
+    assert_eq!(
+        retry_arms.get(TERSE_WORKER_OUTPUT_EXPERIMENT),
+        Some(ExperimentArm::Stopped)
+    );
+    let retry = compose_worker_spawn(
+        &db,
+        "worker-terse-1",
+        &execution,
+        &work_item,
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .experiment_arms(retry_arms)
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(retry.prompt_text.matches(TERSE_RULE).count(), 0);
+    assert_eq!(
+        retry.spawn_config.experiment_arms.as_deref(),
+        Some(r#"{"terse_worker_output":"stopped"}"#)
+    );
+}

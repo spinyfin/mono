@@ -151,6 +151,8 @@ final class TokenUsageExperimentTests: XCTestCase {
                     "review_findings_per_pr": -0.3333,
                     "post_merge_followups_per_merged_pr": -0.1333,
                     "tokens_per_merged_family": -200_000.0,
+                    "output_tokens_per_merged_family": -12_000.0,
+                    "cache_read_tokens_per_merged_family": -175_000.0,
                 ],
                 "notes": ["Engine note one."],
             ],
@@ -169,7 +171,11 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertEqual(report.outcomes.notRecordedFamilies, 3)
         XCTAssertEqual(report.outcomes.arms.count, 2)
         XCTAssertEqual(report.outcomes.arms[0].byDriver.map(\.driver), ["claude", "codex"])
+        XCTAssertEqual(report.outcomes.arms[0].outcomes.outputTokensPerMergedFamily, 42_500.0)
+        XCTAssertEqual(report.outcomes.arms[0].outcomes.cacheReadTokensPerMergedFamily, 680_000.0)
         XCTAssertEqual(report.outcomes.deltas?.tokensPerMergedFamily, -200_000.0)
+        XCTAssertEqual(report.outcomes.deltas?.outputTokensPerMergedFamily, -12_000.0)
+        XCTAssertEqual(report.outcomes.deltas?.cacheReadTokensPerMergedFamily, -175_000.0)
         XCTAssertEqual(report.outcomes.deltas?.medianTimeToMergeSecs, -1_800.0)
     }
 
@@ -404,7 +410,9 @@ final class TokenUsageExperimentTests: XCTestCase {
                     reviewBatchesPerPr: 0.0,
                     reviewFindingsPerPr: -0.5,
                     postMergeFollowupsPerMergedPr: -0.1,
-                    tokensPerMergedFamily: -120_000.0
+                    tokensPerMergedFamily: -120_000.0,
+                    outputTokensPerMergedFamily: -8_500.0,
+                    cacheReadTokensPerMergedFamily: -95_000.0
                 ),
                 byDriver: [
                     DriverComparison(
@@ -433,6 +441,12 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertNil(snapshot.notComparableReason)
         let tokensDelta = snapshot.outcomeRows.first { $0.id == "outcome-tokens-per-family" }?.delta
         XCTAssertEqual(tokensDelta?.text, "-120,000")
+        let outputRow = snapshot.outcomeRows.first { $0.id == "outcome-output-tokens-per-family" }
+        XCTAssertEqual(outputRow?.treatment.text, "25,000")
+        XCTAssertEqual(outputRow?.delta?.text, "-8,500")
+        let cacheReadRow = snapshot.outcomeRows.first { $0.id == "outcome-cache-read-tokens-per-family" }
+        XCTAssertEqual(cacheReadRow?.treatment.text, "400,000")
+        XCTAssertEqual(cacheReadRow?.delta?.text, "-95,000")
         let mergeDelta = snapshot.outcomeRows.first { $0.id == "outcome-merge-rate" }?.delta
         XCTAssertEqual(mergeDelta?.text, "+7.5 pp")
 
@@ -464,7 +478,7 @@ final class TokenUsageExperimentTests: XCTestCase {
     }
 
     func testOutcomeMetricCatalogDeclaresADirectionForEveryRow() {
-        XCTAssertEqual(FamilyOutcomeMetric.allCases.count, 10)
+        XCTAssertEqual(FamilyOutcomeMetric.allCases.count, 12)
         for metric in FamilyOutcomeMetric.allCases {
             _ = metric.betterWhen
             _ = metric.title
@@ -473,6 +487,8 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertEqual(FamilyOutcomeMetric.firstAttemptCiPassRate.betterWhen, .higher)
         for metric in [
             FamilyOutcomeMetric.tokensPerFinishedFamily,
+            .outputTokensPerFinishedFamily,
+            .cacheReadTokensPerFinishedFamily,
             .revisionsPerFamily,
             .revisionsPerMergedPr,
             .reviewFindingsPerPr,
@@ -821,6 +837,10 @@ final class TokenUsageExperimentTests: XCTestCase {
                 "post_merge_followups_per_merged_pr": postMergeFollowupsPerMergedPr,
                 "tokens_per_merged_family": tokensPerMergedFamily,
                 "merged_families_tokens_unmeasured": mergedUnmeasured,
+                "output_tokens_per_merged_family": tokensPerMergedFamily * 0.05,
+                "merged_families_output_tokens_unmeasured": mergedUnmeasured,
+                "cache_read_tokens_per_merged_family": tokensPerMergedFamily * 0.80,
+                "merged_families_cache_read_tokens_unmeasured": mergedUnmeasured,
             ],
             "by_driver": byDriver,
         ]
@@ -881,7 +901,11 @@ final class TokenUsageExperimentTests: XCTestCase {
             reviewFindingsPerPr: 0.6,
             postMergeFollowupsPerMergedPr: 0.1,
             tokensPerMergedFamily: 500_000.0,
-            mergedFamiliesTokensUnmeasured: 0
+            mergedFamiliesTokensUnmeasured: 0,
+            outputTokensPerMergedFamily: 25_000.0,
+            mergedFamiliesOutputTokensUnmeasured: 0,
+            cacheReadTokensPerMergedFamily: 400_000.0,
+            mergedFamiliesCacheReadTokensUnmeasured: 0
         )
     }
 

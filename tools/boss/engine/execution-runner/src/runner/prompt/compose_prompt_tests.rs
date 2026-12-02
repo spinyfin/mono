@@ -21,6 +21,8 @@ mod non_bazel_gate;
 mod prepush_rebase;
 #[path = "compose_prompt_tests/revision_rebase.rs"]
 mod revision_rebase;
+#[path = "compose_prompt_tests/terse_worker_output.rs"]
+mod terse_worker_output;
 #[path = "compose_prompt_tests/vocabulary_leakage.rs"]
 mod vocabulary_leakage;
 

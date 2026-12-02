@@ -854,6 +854,7 @@ pub async fn compose_worker_spawn(
     let slim_post_merge = experiment_arms.is_treated(crate::feature_flags::POST_MERGE_REVIEW_SLIM_EXPERIMENT);
     let batched_search = experiment_arms.is_treated(crate::feature_flags::BATCHED_SEARCH_EXPERIMENT);
     let blocking_waits = experiment_arms.is_treated(crate::feature_flags::BLOCKING_WAITS_EXPERIMENT);
+    let terse_worker_output = experiment_arms.is_treated(crate::feature_flags::TERSE_WORKER_OUTPUT_EXPERIMENT);
     let ci_fix_standard_tier = experiment_arms.is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT);
     let investigation_routing = experiment_arms.is_treated(crate::feature_flags::INVESTIGATION_ROUTING_EXPERIMENT);
     let supervisor_standard_tier =
@@ -1514,6 +1515,7 @@ pub async fn compose_worker_spawn(
                 .maybe_bazel_workspace(bazel_workspace)
                 .remote_workspace(remote_workspace)
                 .batched_search(batched_search)
+                .terse_worker_output(terse_worker_output)
                 .build(),
         )
     };
