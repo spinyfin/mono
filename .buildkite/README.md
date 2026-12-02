@@ -17,6 +17,8 @@ The full design is at [`tools/boss/docs/designs/boss-ci-buildkite-pipeline-mirro
   pipeline-release.yml                # shared release tool: prepare step, fans out to native builds
   pipeline-release-builds.yml         # shared release-tool build fragment, uploaded dynamically by prepare
   REQUIRED_CHECKS.md                  # branch-protection contract for buildkite/mono/<step-key> checks
+  merge-queue-provider-settings.json  # Buildkite GitHub merge_group provider payload (apply via API)
+  trunk-temp-branch-filter.json       # Buildkite trunk-temp/* branch/PR filter payload (apply via API)
   steps/
     bazel-build-test.sh    # bazel build //... then bazel test //... (one agent, reuses build outputs)
     mac-app-build.sh       # macOS app build
@@ -61,6 +63,37 @@ Buildkite creates native merge queue builds from `merge_group.checks_requested`,
 If a failed check caused GitHub to discard the group, keep that failure as the diagnostic: Buildkite distinguishes a build canceled after reporting a failure in its summary. Do not rewrite commit statuses or cancel builds merely because another build failed. Native cancellation is scoped to the destroyed group. Existing ordinary branch builds from before the settings change are not evidence of native merge queue behavior.
 
 To verify an installation, record a real `merge_group.destroyed` delivery's head SHA and timestamp, then the matching Buildkite build's cancellation and job finish timestamps (target: about a minute). Include a scheduled job that never acquired an agent, and separately record a still-live group's matching GitHub ref and uncanceled build. Inspect commit statuses on both SHAs to confirm cancellation did not affect the live group or hide a previously reported failure. Do not remove unrelated pull requests from the queue to manufacture evidence.
+
+## Trunk `trunk-temp/*` branch filter (required)
+
+Trunk's merge queue pushes two branches that share a construction commit: `trunk-merge/pr-<N>/...` (the gating test branch) and `trunk-temp/pr-<N>/...` (an intermediate assembly branch). Trunk's FAQ ([Common problems](https://docs.trunk.io/merge-queue/reference/common-problems)) says CI must ignore `trunk-temp/*`; Trunk waits only on required statuses from its draft test PRs or `trunk-merge/**` pushes.
+
+If `flunge/mono` builds `trunk-temp/*`, every required context (`buildkite/mono/bazel-build-test`, `buildkite/mono/mac-app-build`, `buildkite/mono/checks`) is posted onto the **same commit** as the `trunk-merge/*` build. GitHub commit statuses are last-writer-wins per context: a later `trunk-temp/*` build overwrites the gating result. On 2026-12-02 that happened on flunge's `flunge-ci` pipeline — a flaky `trunk-temp/*` failure overwrote a passing `trunk-merge/*` status and Trunk ejected a PR whose real merge build had passed.
+
+**The filter is required for correctness**, not an optional capacity knob for the `macos-arm64` queue. Skipping the build from `pipeline.yml` (`if:`), uploading an empty/skipped step, or exiting a step early is not a substitute: those paths still create a build and still post the shared contexts.
+
+Apply the same values that were set on `flunge-ci` on 2026-12-02 to `flunge/mono` **before Trunk starts testing any mono PR**. These settings live in Buildkite, outside `pipeline.yml`. The checked-in [`trunk-temp-branch-filter.json`](trunk-temp-branch-filter.json) is the minimal [pipeline API update](https://buildkite.com/docs/apis/rest-api/pipelines#update-a-pipeline) payload. An administrator with pipeline write access applies it using `bk` configured for the `flunge` organization; committing this file does not apply the settings:
+
+```sh
+bk api /pipelines/mono --method PATCH --data "$(cat .buildkite/trunk-temp-branch-filter.json)"
+bk api /pipelines/mono | jq '{
+  branch_configuration,
+  pull_request_branch_filter_enabled: .provider.settings.pull_request_branch_filter_enabled,
+  pull_request_branch_filter_configuration: .provider.settings.pull_request_branch_filter_configuration
+}'
+```
+
+Read-back must be:
+
+- `branch_configuration` = `* !trunk-temp/*`
+- `pull_request_branch_filter_enabled` = `true`
+- `pull_request_branch_filter_configuration` = `* !trunk-temp/*`
+
+Leave every other pipeline setting unchanged: branch builds, pull-request builds, and GitHub commit-status publishing stay on. Do **not** exclude `trunk-conflict-investigation/*`; Trunk's docs do not define whether it reads statuses on those branches.
+
+Buildkite's branch filter does not apply to builds created from the UI or the REST API. Never create a manual or API build of a `trunk-temp/*` branch.
+
+Cutover ordering, first-queue-entry verification, and rollback are in [`tools/boss/docs/runbooks/mono-trunk-cutover.md`](../tools/boss/docs/runbooks/mono-trunk-cutover.md).
 
 ## Pipeline shape
 
@@ -241,7 +274,7 @@ Look for spawns whose `cache_hit` flipped from `true` to `false`, and compare th
 
 ## Required checks (branch protection and Trunk merge queue)
 
-Required checks are managed via GitHub branch protection rules on `main` (PR head) and the Trunk merge queue's required-status list (construction branches). The check names Buildkite reports are `buildkite/mono/<step-key>` — `buildkite/mono/bazel-build-test`, `buildkite/mono/mac-app-build`, and `buildkite/mono/checks`. Treat these as a public contract — renaming a step key in `pipeline.yml` requires updating [`REQUIRED_CHECKS.md`](REQUIRED_CHECKS.md), GitHub branch protection, and Trunk in lockstep. See [`tools/boss/docs/runbooks/mono-trunk-cutover.md`](../tools/boss/docs/runbooks/mono-trunk-cutover.md) for the Trunk queue configuration and cutover steps.
+Required checks are managed via GitHub branch protection rules on `main` (PR head) and the Trunk merge queue's required-status list (construction branches). The check names Buildkite reports are `buildkite/mono/<step-key>` — `buildkite/mono/bazel-build-test`, `buildkite/mono/mac-app-build`, and `buildkite/mono/checks`. Treat these as a public contract — renaming a step key in `pipeline.yml` requires updating [`REQUIRED_CHECKS.md`](REQUIRED_CHECKS.md), GitHub branch protection, and Trunk in lockstep. The same three contexts are last-writer-wins on a shared construction commit, so `flunge/mono` must exclude `trunk-temp/*` at the pipeline level before Trunk tests any mono PR (see "Trunk `trunk-temp/*` branch filter" above). See [`tools/boss/docs/runbooks/mono-trunk-cutover.md`](../tools/boss/docs/runbooks/mono-trunk-cutover.md) for the Trunk queue configuration and cutover steps.
 
 ## Status
 

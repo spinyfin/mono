@@ -1,13 +1,13 @@
 # Mono Trunk Merge Queue: Setup, Cutover, Validation, and Rollback
 
-This runbook covers moving `spinyfin/mono` from GitHub's native merge queue to Trunk's merge queue (`trunk.io`) under Boss: configuring Trunk in the existing `flunge` Trunk org, replacing mono's GitHub ruleset, flipping Boss's per-product merge mechanism, validating with one real merge and one deliberate eviction, emergency bypass, and symmetric rollback.
+This runbook covers moving `spinyfin/mono` from GitHub's native merge queue to Trunk's merge queue (`trunk.io`) under Boss: configuring Trunk in the existing `flunge` Trunk org, applying the required `trunk-temp/*` Buildkite filter on `flunge/mono`, replacing mono's GitHub ruleset, flipping Boss's per-product merge mechanism, validating with one real merge and one deliberate eviction, emergency bypass, and symmetric rollback.
 
 - **Investigation:** [`mono-merge-queue-github-to-trunk-2026-10-14.md`](../investigations/mono-merge-queue-github-to-trunk-2026-10-14.md)
 - **Architecture:** [`trunk-merge-queue-integration-queue-backed-merges-merging-ui.md`](../designs/trunk-merge-queue-integration-queue-backed-merges-merging-ui.md)
 - **Flunge references:** [`flunge-trunk-enforcement-flip.md`](flunge-trunk-enforcement-flip.md), [`trunk-merge-queue-pre-enforcement-validation.md`](trunk-merge-queue-pre-enforcement-validation.md)
 - **Required-check contract:** [`.buildkite/REQUIRED_CHECKS.md`](../../../../.buildkite/REQUIRED_CHECKS.md)
 
-**This runbook is executed by the repo admin / repo owner.** It requires admin access on the `spinyfin` GitHub organisation, access to the Trunk web app, and production Boss CLI/app access.
+**This runbook is executed by the repo admin / repo owner.** It requires admin access on the `spinyfin` GitHub organisation, pipeline write access on Buildkite `flunge/mono`, access to the Trunk web app, and production Boss CLI/app access.
 
 ---
 
@@ -19,11 +19,12 @@ This runbook covers moving `spinyfin/mono` from GitHub's native merge queue to T
    - `buildkite/mono/bazel-build-test`
    - `buildkite/mono/mac-app-build`
    - `buildkite/mono/checks`
-4. **How `.buildkite/pipeline.yml` behaves on Trunk branches today (owner decision required).** `.buildkite/pipeline.yml` runs `bazel-build-test` and `checks` on every branch. For `mac-app-build`, `pipeline.yml` runs the static full step only on `main`, `gh-readonly-queue/*`, `release*`, and tags, and routes all other branches — including `trunk-merge/*`, `trunk-temp/*`, and `trunk-conflict-investigation/*` — through `mac-app-build-decide`. On a Trunk construction branch, `mac-app-build-decide` still guarantees `buildkite/mono/mac-app-build` is reported, but it uploads `pipeline-mac-app-build-skipped.yml` (a skipped pass) whenever no macOS/installer/engine/CI input changed (uploading `pipeline-mac-app-build.yml` only when inputs changed or `merge-base` is unreachable). **This makes the Trunk merge-queue gate weaker than today's GitHub merge queue**, where `gh-readonly-queue/*` always runs the full `mac-app-build` step. Before cutover, the repo owner should decide between:
+4. **Required `trunk-temp/*` Buildkite filter on `flunge/mono` (correctness, not capacity).** Trunk's FAQ ([Common problems](https://docs.trunk.io/merge-queue/reference/common-problems)) says `trunk-temp/*` branches are intermediate assembly branches that CI must ignore; Trunk waits only on required statuses from its draft test PRs or `trunk-merge/**` pushes. A `trunk-temp/*` build shares the construction commit with the gating `trunk-merge/*` build, so it overwrites the same three `buildkite/mono/*` GitHub commit statuses (last-writer-wins). That happened on flunge's `flunge-ci` pipeline on 2026-12-02: a flaky `trunk-temp/*` failure overwrote a passing `trunk-merge/*` status and Trunk ejected a PR whose real merge build had passed. Apply the same pipeline-level filter to `flunge/mono` **before Trunk starts testing any mono PR** (§4 step 3). Skipped, empty, or in-pipeline early-exit builds are not substitutes — they still post those statuses. Do not treat this as an optional follow-up "if `macos-arm64` backs up".
+5. **How `.buildkite/pipeline.yml` behaves on Trunk branches today (owner decision required).** `.buildkite/pipeline.yml` runs `bazel-build-test` and `checks` on every branch the pipeline actually builds. After the §4 step 3 filter, that is every branch except `trunk-temp/*`. For `mac-app-build`, `pipeline.yml` runs the static full step only on `main`, `gh-readonly-queue/*`, `release*`, and tags, and routes all other built branches — including `trunk-merge/*` and `trunk-conflict-investigation/*` — through `mac-app-build-decide`. On a Trunk construction branch, `mac-app-build-decide` still guarantees `buildkite/mono/mac-app-build` is reported, but it uploads `pipeline-mac-app-build-skipped.yml` (a skipped pass) whenever no macOS/installer/engine/CI input changed (uploading `pipeline-mac-app-build.yml` only when inputs changed or `merge-base` is unreachable). **This makes the Trunk merge-queue gate weaker than today's GitHub merge queue**, where `gh-readonly-queue/*` always runs the full `mac-app-build` step. Before cutover, the repo owner should decide between:
    - **Accepting the `mac-app-build-decide` path on `trunk-merge/*`** (no `.buildkite/pipeline.yml` change needed, with the caveat that non-macOS/engine changes report `buildkite/mono/mac-app-build` as a skipped pass in the queue), or
    - **Preserving full-step parity in a `.buildkite/pipeline.yml` follow-up** by adding `|| build.branch =~ /^trunk-merge\//` to the static `mac-app-build` step's `if` condition and `&& build.branch !~ /^trunk-merge\//` to `mac-app-build-decide`'s negated `if` condition.
      Note also that `.buildkite/steps/mac-app-build.sh` skips `Boss.app` assembly only for `gh-readonly-queue/*` and PR builds (`BUILDKITE_PULL_REQUEST != "false"`), so whenever `mac-app-build` does run on a Trunk branch it currently runs with full `Boss.app` assembly.
-5. **Caveat on `boss engine trunk status`.** The live `getQueue` smoke check in [`tools/boss/engine/app/src/app/trunk_auth.rs`](../../engine/app/src/app/trunk_auth.rs) probes only the first `trunk_queue`-mechanism product it finds. With `flunge` already configured, a green `boss engine trunk status` confirms the org token works against `flunge`, not that `spinyfin/mono`'s queue is reachable — real validation of mono comes from §4 step 7.
+6. **Caveat on `boss engine trunk status`.** The live `getQueue` smoke check in [`tools/boss/engine/app/src/app/trunk_auth.rs`](../../engine/app/src/app/trunk_auth.rs) probes only the first `trunk_queue`-mechanism product it finds. With `flunge` already configured, a green `boss engine trunk status` confirms the org token works against `flunge`, not that `spinyfin/mono`'s queue is reachable — real validation of mono comes from §4 step 8.
 
 ---
 
@@ -46,7 +47,7 @@ Perform these steps in GitHub (organisation settings for `spinyfin`) and the Tru
 
 ## 2. GitHub rulesets and branch protection on `spinyfin/mono`
 
-Do not apply these edits until the GitHub merge queue is drained (§4 step 4).
+Do not apply these edits until the GitHub merge queue is drained (§4 step 5).
 
 Snapshot current state before editing:
 
@@ -70,7 +71,7 @@ Re-run both `gh api` snapshots above after saving to verify the active ruleset a
 
 ## 3. Boss product flip
 
-Run only **after** §1 and §2 are complete and no mono card remains in Boss's Merging lane (§4 step 4):
+Run only **after** §1 and §2 are complete, the §4 step 3 `trunk-temp/*` filter has been applied and read back, and no mono card remains in Boss's Merging lane (§4 step 5):
 
 ```sh
 boss product set-merge-mechanism <mono-product-slug> --mechanism trunk_queue
@@ -94,7 +95,27 @@ Execute these steps in order:
 
 1. **Confirm the mono prep PR is merged on `main`.** Checkleft's `trunk-<kind>/pr-<N>/` PR-number recovery is inert until a `trunk-*` branch builds.
 2. **Complete Trunk setup (§1).** While GitHub's native `merge_queue` rule still owns `main`, Trunk is inert as long as nothing is submitted to the Trunk queue. Do not submit any PR to Trunk yet.
-3. **Pre-flight the CI shape without Trunk.** Push a throwaway branch named `trunk-merge/pr-<N>/preflight` (where `<N>` is a real open mono PR) to `spinyfin/mono`:
+3. **Apply the required `trunk-temp/*` filter on `flunge/mono` before Trunk tests any mono PR.** Do **not** change these settings from a worker session; a pipeline admin applies them. This is the same pair of values applied to flunge's `flunge-ci` pipeline via the Buildkite REST API on 2026-12-02:
+   - `branch_configuration` = `* !trunk-temp/*`
+   - GitHub provider settings: `pull_request_branch_filter_enabled` = `true`, `pull_request_branch_filter_configuration` = `* !trunk-temp/*`
+   - Leave every other pipeline setting unchanged (branch builds, pull-request builds, and GitHub commit-status publishing stay on). Do **not** exclude `trunk-conflict-investigation/*`.
+   - Skipped, empty, or in-pipeline early-exit builds are **not** acceptable substitutes: they still post `buildkite/mono/*` statuses onto the shared construction commit.
+   - Never create a manual or API build of a `trunk-temp/*` branch; Buildkite's branch filter does not block those.
+
+   Apply and read back with `bk` configured for the `flunge` organization (payload is [`.buildkite/trunk-temp-branch-filter.json`](../../../../.buildkite/trunk-temp-branch-filter.json)):
+
+   ```sh
+   bk api /pipelines/mono --method PATCH --data "$(cat .buildkite/trunk-temp-branch-filter.json)"
+   bk api /pipelines/mono | jq '{
+     branch_configuration,
+     pull_request_branch_filter_enabled: .provider.settings.pull_request_branch_filter_enabled,
+     pull_request_branch_filter_configuration: .provider.settings.pull_request_branch_filter_configuration
+   }'
+   ```
+
+   The read-back must show exactly the three values above. Committing the JSON file does not apply the settings.
+
+4. **Pre-flight the CI shape without Trunk.** Push a throwaway branch named `trunk-merge/pr-<N>/preflight` (where `<N>` is a real open mono PR) to `spinyfin/mono` (this prefix is still built after the filter):
    - Confirm Buildkite starts a build automatically.
    - Check the `checks` step log for:
      - `classified CI scenario` = `PushToBranch` (confirming `BUILDKITE_PULL_REQUEST` is `"false"` rather than unset/falling to `Local`),
@@ -102,26 +123,30 @@ Execute these steps in order:
      - the PR-description surface resolving cleanly (not `not applicable`).
    - Confirm all three commit statuses (`buildkite/mono/bazel-build-test`, `buildkite/mono/mac-app-build`, `buildkite/mono/checks`) land on the commit.
    - Delete the throwaway `trunk-merge/pr-<N>/preflight` branch afterwards.
-4. **Freeze merges in Boss and drain the GitHub queue.**
+5. **Freeze merges in Boss and drain the GitHub queue.**
    - Stop clicking merge on mono cards in Boss.
    - Let any PRs currently `QUEUED` finish merging, or — if GitHub's native merge queue is stalled — dequeue them in the GitHub UI.
    - Wait until **no mono card remains in the Merging lane** in Boss. Each dequeue is observed by [`clear_github_merge_intent_on_observed_dequeue`](../../engine/merge-poller/src/merge_queue.rs) and clears the row's queue columns. Once mono is flipped to `trunk_queue`, the GitHub probe stops rewriting those columns, so flipping while a card is still marked queued would leave it stranded in Merging until its PR merged or closed.
-5. **Replace the GitHub ruleset (§2).** Confirm with `gh api repos/spinyfin/mono/rules/branches/main` and `gh api repos/spinyfin/mono/branches/main/protection`.
-6. **Flip the Boss product (§3).** Run `boss product set-merge-mechanism <mono-product-slug> --mechanism trunk_queue`.
-7. **Validate end-to-end before re-enabling normal merging:**
+6. **Replace the GitHub ruleset (§2).** Confirm with `gh api repos/spinyfin/mono/rules/branches/main` and `gh api repos/spinyfin/mono/branches/main/protection`.
+7. **Flip the Boss product (§3).** Run `boss product set-merge-mechanism <mono-product-slug> --mechanism trunk_queue`.
+8. **Validate end-to-end before re-enabling normal merging:**
    - **Check enforcement (optional quick check):** running `gh pr merge --auto --squash <pr-url>` on a throwaway PR must now fail with a push-restriction / rule-violation error.
    - **Validation merge (required):** click merge on one small, low-risk, green mono PR in Boss. Confirm:
      - the action reports `trunk_enqueued` ("Submitted to Trunk merge queue"),
      - the card moves into the **Merging** section of the Done column,
      - `MergeQueueBadge` progresses (`pending` / position → `Testing` → `Merging…`) at Hot-tier cadence, and
      - once Trunk merges the PR, Boss observes GitHub-side `merged` and moves the task to Done.
+   - **First queue entry — `trunk-temp/*` filter (required):** on that first episode's construction commit SHA, confirm the filter held:
+     - `bk api "/pipelines/mono/builds?commit=<construction-sha>"` lists a `trunk-merge/pr-<N>/...` build and **no** `trunk-temp/*` build.
+     - The three GitHub statuses `buildkite/mono/bazel-build-test`, `buildkite/mono/mac-app-build`, and `buildkite/mono/checks` on that SHA have `target_url`s pointing at the `trunk-merge` build (not a `trunk-temp` build).
+     - That `trunk-merge` build still ran all three required steps (`bazel-build-test`, `mac-app-build` or the `mac-app-build-decide` upload, and `checks`).
    - **Deliberate eviction (strongly recommended):** mono's three-status shape has not yet been exercised through Trunk eviction evidence. Use a scratch PR that **passes its own head-branch CI but fails against `main` on the construction branch** (a PR whose head CI fails is never admitted by Trunk). For example, merge a small commit to `main` that conflicts semantically with an assertion in the scratch PR (after the scratch PR's head CI is green), then click merge on the scratch PR in Boss. Confirm:
      - Trunk runs `trunk-merge/pr-<N>/<uuid>` and evicts the PR,
      - the card snaps back from Merging to Review with `blocked: ci_failure`,
      - Boss spawns a `ci-fix` revision (`failure_kind = 'trunk_queue_eviction'`) whose prompt cites a `https://buildkite.com/flunge/mono/builds/<build>#<job>` URL — explicitly verify the URL is under `flunge/mono` (not a colliding `flunge` build for the same PR number if the repo-scoping fix for [`find_trunk_merge_eviction_build`](../../engine/ci-log-reader/src/lib.rs) has not landed yet), and
      - pushing the fix causes Boss to auto-resubmit and land the PR cleanly.
-8. **Re-enable merging.** Any mono PRs dequeued in step 4 need one merge click each in Boss to enter the Trunk queue.
-9. **Optional Buildkite cleanup.** Once mono is steady on Trunk, the Buildkite pipeline's GitHub `merge_group` provider settings (`build_merge_group_checks_requested` and `cancel_when_merge_group_destroyed`, documented in [`.buildkite/README.md`](../../../../.buildkite/README.md)) can be turned off in **Pipeline Settings > GitHub > Merge queue checks**. Leaving them on is harmless since GitHub no longer emits `merge_group` events.
+9. **Re-enable merging.** Any mono PRs dequeued in step 5 need one merge click each in Boss to enter the Trunk queue.
+10. **Optional Buildkite cleanup.** Once mono is steady on Trunk, the Buildkite pipeline's GitHub `merge_group` provider settings (`build_merge_group_checks_requested` and `cancel_when_merge_group_destroyed`, documented in [`.buildkite/README.md`](../../../../.buildkite/README.md)) can be turned off in **Pipeline Settings > GitHub > Merge queue checks**. Leaving them on is harmless since GitHub no longer emits `merge_group` events. Do **not** remove the `trunk-temp/*` filter as part of this cleanup.
 
 ---
 
@@ -156,7 +181,8 @@ Use this when a repo admin must land a change on `spinyfin/mono`'s `main` immedi
    ```
 
 4. **Restore the GitHub ruleset:** remove the `update` rule and its Trunk bypass actor, and re-add the `merge_queue` rule with the previous parameters (squash, `ALLGREEN`, 5/5, 60-minute check timeout, 5-minute wait). If GitHub's native merge queue is the broken component, leave the `merge_queue` rule off for the interim: `direct` with no queue rule runs `gh pr merge --auto --squash` as soon as the three required checks are green.
-5. **Leave Trunk app, repo, and checkleft code in place.** Once all active `trunk_merge_intents` for `spinyfin/mono` have been retired and `merge_mechanism` + the GitHub ruleset are reverted, the Trunk app and checkleft code are inert, making re-enabling Trunk later straightforward.
+5. **Leave the `flunge/mono` `trunk-temp/*` filter in place.** Keep `branch_configuration` and the GitHub pull-request branch filter at `* !trunk-temp/*`. The filter is harmless under GitHub's native merge queue (no `trunk-temp/*` branches exist) and remains required if Trunk is turned back on. If you must restore the previous unfiltered values, do that only after Trunk is no longer creating `trunk-temp/*` branches, and never create a manual or API build of a `trunk-temp/*` branch while those refs exist.
+6. **Leave Trunk app, repo, and checkleft code in place.** Once all active `trunk_merge_intents` for `spinyfin/mono` have been retired and `merge_mechanism` + the GitHub ruleset are reverted, the Trunk app and checkleft code are inert, making re-enabling Trunk later straightforward.
 
 **Residual limitation when Trunk is unavailable:** if rollback happens during a Trunk outage where Trunk's API cannot confirm cancellations, `TrunkQueuePoller` cannot retire active `trunk_merge_intents` (including `boss:withdraw` or `boss:awaiting_resubmit` rows) via Trunk until Trunk becomes reachable again. Those intents will continue to be polled (and an `awaiting_resubmit` intent will retry `submitPullRequest` once Trunk recovers) unless their PRs merge directly or close on GitHub — once a task reaches a terminal status on GitHub, `TrunkQueuePoller` retires its moot intent automatically on the next pass.
 
@@ -165,9 +191,9 @@ Use this when a repo admin must land a change on `spinyfin/mono`'s `main` immedi
 ## 7. Operational notes and troubleshooting
 
 - **Cross-repo eviction-evidence collision risk (`find_trunk_merge_eviction_build`).** Until [`find_trunk_merge_eviction_build`](../../engine/ci-log-reader/src/lib.rs) and `TrunkEvictionEvidence` are scoped by repository/pipeline, an org-wide `bk api /builds` lookup for `trunk-merge/pr-<N>/` can match a failed `flunge` build with the same PR number (or vice versa) and hand the wrong logs to a `ci-fix` worker. Until that Boss follow-up lands, inspect any `trunk_queue_eviction` `ci-fix` revision's cited Buildkite URL and verify it is under `https://buildkite.com/flunge/mono/` before trusting its diagnosis.
-- **`mac-app-build` parity on `trunk-merge/*`.** As noted in Prerequisites item 4, `trunk-merge/*` branches currently route through `mac-app-build-decide` and can report `buildkite/mono/mac-app-build` as a skipped pass rather than running the full step. If full-step parity with `gh-readonly-queue/*` is desired, add `build.branch =~ /^trunk-merge\//` to the static `mac-app-build` step's `if` (and negate it on `mac-app-build-decide`) in `.buildkite/pipeline.yml`.
+- **`mac-app-build` parity on `trunk-merge/*`.** As noted in Prerequisites item 5, `trunk-merge/*` branches currently route through `mac-app-build-decide` and can report `buildkite/mono/mac-app-build` as a skipped pass rather than running the full step. If full-step parity with `gh-readonly-queue/*` is desired, add `build.branch =~ /^trunk-merge\//` to the static `mac-app-build` step's `if` (and negate it on `mac-app-build-decide`) in `.buildkite/pipeline.yml`.
 - **Three statuses, one eviction budget.** Trunk waits for all three `buildkite/mono/*` statuses on `trunk-merge/*`. A flake in any one of them causes an eviction and spends one `ci_attempt_budget` slot (default 3); Boss auto-resubmits after remediation rather than requiring a manual re-enqueue.
-- **`macos-arm64` fleet load.** Trunk creates `trunk-temp/*` assembly branches in addition to `trunk-merge/*`. On PRs that touch macOS/engine/CI inputs, every Trunk branch runs `mac-app-build` (currently with `Boss.app` assembly enabled). Watch the `macos-arm64` queue after cutover; follow-up options are aligning `trunk-merge/*` with `gh-readonly-queue/*` in `.buildkite/steps/mac-app-build.sh` (to skip `Boss.app` assembly) and/or filtering `trunk-temp/*` in Buildkite if the Mac fleet backs up.
+- **`trunk-temp/*` filter is required for correctness.** Do not "start by building everything" and add the filter only if `macos-arm64` backs up. All three required `buildkite/mono/*` statuses share a GitHub commit with the non-gating `trunk-temp/*` branch, so a later `trunk-temp/*` build overwrites the gating result the same way `buildkite/flunge-ci` did on 2026-12-02. The pipeline-level filter (§4 step 3) is the fix; skipped/empty/early-exit builds still post statuses and are not substitutes. Manual and API builds must never target `trunk-temp/*`. Remaining `macos-arm64` load on `trunk-merge/*` (full `Boss.app` assembly when `mac-app-build` actually runs) can still be reduced later by aligning `trunk-merge/*` with `gh-readonly-queue/*` in `.buildkite/steps/mac-app-build.sh`.
 - **Rate limits.** `boss_trunk_client` honours integer-second `Retry-After` on HTTP 429. Watch for `trunk_queue_unreachable` attention items during the first week at mono's higher PR volume.
 - **Bot comments.** `trunk-io[bot]` will comment on every mono PR (`/trunk merge` instructions). Workers must not run `/trunk merge` or `gh pr merge` themselves (enforced by worker rules and eviction prompts).
 - **Card stuck in "queued" or `direct_merge_push_restriction` attention firing.** Check `boss engine trunk status` and the Trunk web app queue state (`PAUSED` / `DRAINING`), and confirm `boss product set-merge-mechanism <mono-product-slug> --mechanism trunk_queue` was applied after the ruleset swap.

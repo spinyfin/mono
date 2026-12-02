@@ -1,0 +1,7 @@
+{
+  "branch_configuration": "* !trunk-temp/*",
+  "provider_settings": {
+    "pull_request_branch_filter_enabled": true,
+    "pull_request_branch_filter_configuration": "* !trunk-temp/*"
+  }
+}
