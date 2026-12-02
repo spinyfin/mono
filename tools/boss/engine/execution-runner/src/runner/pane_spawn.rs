@@ -884,7 +884,7 @@ pub(crate) fn ensure_worker_bin_dir_for_engine(
             "no already-built `boss` CLI found (checked BOSS_CLI_BIN, BOSS_BIN_DIR, engine \
              runfiles, bazel-bin, and the engine sibling). Workers will get a launcher that \
              fails loudly on `boss` rather than a build-from-source shim. Build it with \
-             `bazel build //tools/boss/cli:boss` or set BOSS_CLI_BIN.",
+             `bazel build --remote_download_outputs=toplevel //tools/boss/cli:boss` or set BOSS_CLI_BIN.",
         );
     }
 

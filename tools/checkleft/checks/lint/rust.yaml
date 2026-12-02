@@ -55,6 +55,10 @@ invocations:
       - "--@rules_rust//rust/settings:capture_clippy_output=true"
       - "--@rules_rust//rust/settings:clippy_error_format=json"
       - "--@rules_rust//rust/settings:clippy_flags={{severity_deny_flag}}"
+      # The workspace default is --remote_download_outputs=minimal. Clippy
+      # diagnostics live in the clippy_checks output group as *.clippy.out;
+      # download only those, not every top-level crate output.
+      - '--remote_download_regex=.*\.clippy\.out$'
     artifact_format: jsonl
     # Apply the aspect to rust_test targets as well as lib/binary targets, so
     # #[cfg(test)] modules — compiled only in the test build — are covered.

@@ -43,7 +43,7 @@ phase_linux() {
   local tag path
   release_tag || return
   tag="${RELEASE_TAG}"
-  bazel build -c opt "${TARGET}"
+  bazel build --remote_download_outputs=toplevel -c opt "${TARGET}"
   path="$(binary_path "${TARGET}")"
   bin/release upload --config "${CONFIG}" --tag "${tag}" \
     --asset "release-x86_64-unknown-linux-gnu=${path}"
@@ -54,7 +54,7 @@ phase_darwin() {
   local tag path
   release_tag || return
   tag="${RELEASE_TAG}"
-  bazel build -c opt "${TARGET}"
+  bazel build --remote_download_outputs=toplevel -c opt "${TARGET}"
   path="$(binary_path "${TARGET}")"
   bin/release upload --config "${CONFIG}" --tag "${tag}" \
     --asset "release-aarch64-apple-darwin=${path}"

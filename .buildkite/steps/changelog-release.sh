@@ -184,8 +184,8 @@ compute_next_version() {
 # this needs no prior Cargo.toml edit for the build to be "correct" — every
 # build of the same commit produces the same bytes regardless of NEW_VERSION.
 build_native_bazel() {
-  log "[changelog-release] bazel build -c opt ${BIN_TARGET}" >&2
-  bazel build -c opt "${BIN_TARGET}" >&2
+  log "[changelog-release] bazel build --remote_download_outputs=toplevel -c opt ${BIN_TARGET}" >&2
+  bazel build --remote_download_outputs=toplevel -c opt "${BIN_TARGET}" >&2
   local path
   # ci-env.sh's bazel() wrapper does `2>&1 | tee`, merging bazel's progress and
   # INFO messages (normally on stderr) into stdout. `2>/dev/null` here therefore

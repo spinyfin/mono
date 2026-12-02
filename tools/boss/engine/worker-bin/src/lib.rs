@@ -566,7 +566,7 @@ The Boss engine could not resolve an already-built `boss` CLI when it
 spawned this worker, so there is no `boss` to run. This launcher exists
 so that fact is immediate and visible: without it, `boss` would fall
 through to a build-from-source shim on PATH (repobin), which spends ~30
-seconds running `bazel build //tools/boss/cli:boss` before it can even
+seconds running `bazel build --remote_download_outputs=toplevel //tools/boss/cli:boss` before it can even
 report a failure.
 
 This is NOT something to work around, and it is NOT a reason to skip the
@@ -580,7 +580,7 @@ For whoever is reading this in an engine log: the engine looked for
 $BOSS_CLI_BIN, $BOSS_BIN_DIR/boss, its own runfiles,
 $BUILD_WORKSPACE_DIRECTORY/bazel-bin/tools/boss/cli/boss, and its own
 sibling directory, and found none of them. Build it
-(`bazel build //tools/boss/cli:boss`) or set BOSS_CLI_BIN.";
+(`bazel build --remote_download_outputs=toplevel //tools/boss/cli:boss`) or set BOSS_CLI_BIN.";
 
 /// Write the per-workspace `boss` launcher, atomically replacing an older
 /// launcher with mode 0755. Returns the launcher's absolute path.

@@ -109,7 +109,7 @@ The PEM value must include the `-----BEGIN RSA PRIVATE KEY-----` and `-----END R
 The three env vars must be set **before** running Bazel (the `.bazelrc` propagates them via `--action_env`):
 
 ```sh
-bazel build //tools/boss/cli:boss
+bazel build --remote_download_outputs=toplevel //tools/boss/cli:boss
 ```
 
 Builds without the env vars succeed but produce a binary where `boss shake` exits 1 with a pointer back to this README. CI and release builds set the vars so published binaries have credentials embedded.

@@ -444,7 +444,14 @@ pub(super) fn bazel_resolve_command_with_ci_flags(
         .args(["--color=no", "--curses=no", "--noshow_progress"]);
     if build {
         command
-            .args(["--show_result=0", "--ui_event_filters=-info"])
+            .args([
+                "--show_result=0",
+                "--ui_event_filters=-info",
+                // Tool lookup runs the binary from disk (rustfmt, buildifier,
+                // cache_registry_check). The workspace default is
+                // --remote_download_outputs=minimal.
+                "--remote_download_outputs=toplevel",
+            ])
             .arg(target);
     } else {
         command

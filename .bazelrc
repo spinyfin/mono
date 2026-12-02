@@ -40,6 +40,18 @@ common --disk_cache=~/.cache/bazelcache
 build --experimental_disk_cache_gc_max_size=250G
 build --experimental_disk_cache_gc_max_age=7d
 
+# Download only outputs needed to keep the build going (plus any
+# --remote_download_regex matches). Remote-cache and disk-cache hits then
+# stay off local disk unless a caller opts in. Concurrent agent workspaces
+# writing top-level outputs were a measured source of fseventsd CPU load.
+# `test` inherits this from `build`. `bazel run` still fetches the
+# executable and its runfiles for the local run action. Callers that read
+# bazel-bin (repobin, checkleft tool lookup, release/app packaging, a
+# binary an agent will exec) pass --remote_download_outputs=toplevel on
+# the command line. Do not set --remote_download_all. Do not change
+# disk_cache or remote-cache acceptance here.
+build --remote_download_outputs=minimal
+
 # Always run the workspace-status script so stamped actions can read the
 # git-derived version/sha from ctx.info_file (stable-status.txt). Bazel
 # runs the script and writes stable-status.txt on every build whether or
