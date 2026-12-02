@@ -2713,9 +2713,7 @@ impl WorkDb {
                     &now,
                     crate::task_status_audit::WriteAttribution { actor, provenance },
                 )?;
-                archive_reason = effect
-                    .archive
-                    .then(|| "progression could not unstick it; the owner chose to archive it".to_owned());
+                archive_reason = effect.archive.then(|| value.clone());
             }
             (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. })
                 if mismatch_attempt.is_some() =>

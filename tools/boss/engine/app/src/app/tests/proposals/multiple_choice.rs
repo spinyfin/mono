@@ -301,10 +301,7 @@ async fn archive_it_archives_the_item_progression_could_not_unstick() {
         panic!("expected a chore");
     };
     assert_eq!(task.status, boss_protocol::TaskStatus::Archived);
-    assert_eq!(
-        task.archived_reason.as_deref(),
-        Some("progression could not unstick it; the owner chose to archive it")
-    );
+    assert_eq!(task.archived_reason.as_deref(), Some(boss_work_db::ARCHIVE_IT));
     assert_eq!(
         task.archived_by.as_deref(),
         Some("manual_status_change"),
