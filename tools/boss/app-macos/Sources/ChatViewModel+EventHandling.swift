@@ -48,6 +48,12 @@ extension ChatViewModel {
             handleConnected()
         case .workerPaneCapture(let capture):
             remotePaneViewer.apply(capture)
+        case .coordinatorChatTopicEvent(let chatEvent):
+            coordinatorChat.apply(chatEvent)
+        case .coordinatorChatResult(let outcome, let requestId):
+            coordinatorChat.apply(outcome, requestId: requestId)
+        case .workItemRevealed(let id, let requestId):
+            coordinatorChat.noteRevealSucceeded(id: id, requestId: requestId)
         case .resyncRequired:
             handleResyncRequired() // socket never went down; see ChatViewModel+ResyncRefetch.swift
         case .appSessionRegistered:
@@ -60,12 +66,14 @@ extension ChatViewModel {
             // selected-product` would answer `no_selection` after every
             // reconnect until the operator happened to switch products.
             reportSelectedProductToEngine()
+            coordinatorChat.appSessionRegistered()
         case .engineRequest(let requestId, let request):
             handleEngineRequest(requestId: requestId, request: request)
         case .disconnected:
             failTokenUsageOnDisconnect()
             // The engine ends a capture with its session.
             remotePaneViewer.connectionLost()
+            coordinatorChat.connectionLost()
             failOutstandingMergeRequests(message: "Connection lost while requesting merge. Check the PR before retrying.")
             reviewNotifier.suspendDecisionReminders()
             remediationStateRequestID = nil
@@ -237,6 +245,7 @@ extension ChatViewModel {
                 appendSystemMessage("Review guide open: \(message)")
                 return
             }
+            if coordinatorChat.handleRequestError(message, requestId: requestId) { return }
             if receiveTokenUsageError(message: message, requestId: requestId) { return }
             if navigatorReviewGuides.fail(message: message, requestID: requestId) { return }
             failBoardRead(requestID: requestId)
@@ -374,6 +383,7 @@ extension ChatViewModel {
             if affected.isEmpty { handle(.error(message: message)); return }
             for id in affected { bounceBackAdmissionCheck(taskID: id, message: message) }
         case .error(let message, let requestId):
+            if coordinatorChat.handleRequestError(message, requestId: requestId) { return }
             if receiveTokenUsageError(message: message, requestId: requestId) { return }
             if navigatorReviewGuides.fail(message: message, requestID: requestId) { return }
             failBoardRead(requestID: requestId)

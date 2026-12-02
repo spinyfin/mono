@@ -802,56 +802,13 @@ struct ContentView: View {
             bossAgentHeader(isCollapsed: isCollapsed)
 
             ZStack(alignment: .leading) {
-                // The boss terminal is always mounted, even while the
-                // panel is collapsed. This preserves the tmux client and
-                // prevents a visual reset when the panel expands again.
-                //
-                //   1. A structural `if`/`else` that excludes
-                //      BossPaneTerminalView in the collapsed branch
-                //      deinits GhosttyTerminalHostView; its deinit
-                //      calls ghostty_surface_free, ending its attached tmux
-                //      client. The engine-owned coordinator remains alive,
-                //      but the user would lose this viewer's scrollback.
-                //   2. Shrinking the surface to the 88pt collapsed
-                //      strip width would SIGWINCH claude to ~10
-                //      columns and reflow its TUI; the session
-                //      survives but the visible buffer comes back
-                //      mangled. Pinning the terminal's frame to the
-                //      expanded width and clipping the outer panel
-                //      keeps the surface size stable across collapse.
-                if bossPane.activeBackend == .chat {
-                    coordinatorChatBackendPlaceholder
-                        .frame(width: expandedWidth)
-                        .frame(maxHeight: .infinity, alignment: .topLeading)
-                        .opacity(isCollapsed ? 0 : 1)
-                        .allowsHitTesting(!isCollapsed)
-                } else {
-                    #if canImport(GhosttyKit)
-                    BossPaneTerminalView(
-                        boss: bossPane,
-                        isSurfaceVisible: model.navigationMode == .work && !isCollapsed
-                    )
-                        .frame(width: expandedWidth)
-                        .frame(maxHeight: .infinity)
-                        .opacity(isCollapsed ? 0 : 1)
-                        .allowsHitTesting(!isCollapsed)
-                    #else
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Boss pane requires GhosttyKit.")
-                            .font(.callout.weight(.medium))
-                        Text("Run `tools/boss/app-macos/scripts/bootstrap-ghosttykit.sh` and rebuild with SwiftPM.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer()
-                    }
-                    .padding(14)
-                    .frame(width: expandedWidth)
-                    .frame(maxHeight: .infinity, alignment: .topLeading)
-                    .opacity(isCollapsed ? 0 : 1)
-                    .allowsHitTesting(!isCollapsed)
-                    #endif
-                }
+                WorkBossPanelBody(
+                    bossPane: bossPane,
+                    coordinatorChat: model.coordinatorChat,
+                    expandedWidth: expandedWidth,
+                    isCollapsed: isCollapsed,
+                    isSurfaceVisible: model.navigationMode == .work && !isCollapsed
+                )
 
                 if isCollapsed {
                     VStack {
@@ -905,21 +862,6 @@ struct ContentView: View {
             }
         }
         .animation(.snappy(duration: 0.18), value: model.isBossPanelCollapsed)
-    }
-
-    private var coordinatorChatBackendPlaceholder: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Coordinator running on chat backend")
-                .font(.callout.weight(.medium))
-            Text(
-                "The native coordinator chat panel is not yet wired to send messages or answer permission requests. Disable `coordinator_native_chat` and reset the coordinator to return to the terminal pane."
-            )
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-            Spacer()
-        }
-        .padding(14)
     }
 
     @ViewBuilder
@@ -977,4 +919,68 @@ struct ContentView: View {
         WorkBoardView(model: model, style: kanbanBoardStyle).equatable()
     }
 
+}
+
+/// Switches the Work-mode Boss panel body between the native SwiftUI chat
+/// panel and the terminal viewer while isolating `CoordinatorChatModel`
+/// observations from `ContentView` and the Kanban board.
+private struct WorkBossPanelBody: View {
+    @ObservedObject var bossPane: BossPaneModel
+    @ObservedObject var coordinatorChat: CoordinatorChatModel
+    let expandedWidth: CGFloat
+    let isCollapsed: Bool
+    let isSurfaceVisible: Bool
+
+    var body: some View {
+        if bossPane.activeBackend == .chat || coordinatorChat.shouldShowInWorkPanel {
+            if !isCollapsed {
+                CoordinatorChatPanel(model: coordinatorChat)
+                    .frame(width: expandedWidth)
+                    .frame(maxHeight: .infinity, alignment: .topLeading)
+            }
+        } else {
+            // The boss terminal is always mounted, even while the panel is
+            // collapsed. This preserves the tmux client and
+            // prevents a visual reset when the panel expands again.
+            //
+            //   1. A structural `if`/`else` that excludes
+            //      BossPaneTerminalView in the collapsed branch
+            //      deinits GhosttyTerminalHostView; its deinit
+            //      calls ghostty_surface_free, ending its attached tmux
+            //      client. The engine-owned coordinator remains alive,
+            //      but the user would lose this viewer's scrollback.
+            //   2. Shrinking the surface to the 88pt collapsed
+            //      strip width would SIGWINCH claude to ~10
+            //      columns and reflow its TUI; the session
+            //      survives but the visible buffer comes back
+            //      mangled. Pinning the terminal's frame to the
+            //      expanded width and clipping the outer panel
+            //      keeps the surface size stable across collapse.
+            #if canImport(GhosttyKit)
+            BossPaneTerminalView(
+                boss: bossPane,
+                isSurfaceVisible: isSurfaceVisible
+            )
+                .frame(width: expandedWidth)
+                .frame(maxHeight: .infinity)
+                .opacity(isCollapsed ? 0 : 1)
+                .allowsHitTesting(!isCollapsed)
+            #else
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Boss pane requires GhosttyKit.")
+                    .font(.callout.weight(.medium))
+                Text("Run `tools/boss/app-macos/scripts/bootstrap-ghosttykit.sh` and rebuild with SwiftPM.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+            }
+            .padding(14)
+            .frame(width: expandedWidth)
+            .frame(maxHeight: .infinity, alignment: .topLeading)
+            .opacity(isCollapsed ? 0 : 1)
+            .allowsHitTesting(!isCollapsed)
+            #endif
+        }
+    }
 }

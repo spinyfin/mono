@@ -33,7 +33,8 @@ extension ChatViewModel {
     /// IO error), the echo never arrives and the `work_error` path
     /// surfaces the failure — the next `refreshFeatureFlags()` corrects
     /// the optimistic UI state.
-    func setFeatureFlag(name: String, enabled: Bool) {
+    @discardableResult
+    func setFeatureFlag(name: String, enabled: Bool) -> String? {
         if let idx = featureFlags.firstIndex(where: { $0.name == name }) {
             let prior = featureFlags[idx]
             featureFlags[idx] = FeatureFlag(
@@ -45,6 +46,6 @@ extension ChatViewModel {
                 capabilityPresent: prior.capabilityPresent
             )
         }
-        engine.sendSetFeatureFlag(name: name, enabled: enabled)
+        return engine.sendSetFeatureFlag(name: name, enabled: enabled)
     }
 }

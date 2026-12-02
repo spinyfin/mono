@@ -24,8 +24,10 @@ extension ChatViewModel {
         }
         attachedCoordinatorModel = request.model
         attachedCoordinatorSpawnToken = request.spawnToken
+        attachedCoordinatorBackend = request.backend
         coordinatorUpdateAvailable = request.newerInstalledClaudeVersion
         refreshCoordinatorModelRecreateConfirmation()
+        coordinatorChat.coordinatorAttached(backend: request.backend)
     }
 
     func confirmCoordinatorModelRecreate() {
@@ -53,15 +55,30 @@ extension ChatViewModel {
         beginCoordinatorReset(token: token, reason: .operatorReset)
     }
 
-    private func beginCoordinatorReset(token: String, reason: CoordinatorRecreateReason) {
+    /// Replace a failed or undesired chat-backed coordinator with the terminal
+    /// backend without waiting on a handoff request to the broken session.
+    func resetCoordinatorForBackendSwitch(token: String) {
+        logCoordinatorReset("confirmed", source: "chat_backend_fallback")
+        beginCoordinatorReset(token: token, reason: .operatorReset, forceWithoutHandoff: true)
+    }
+
+    private func beginCoordinatorReset(
+        token: String,
+        reason: CoordinatorRecreateReason,
+        forceWithoutHandoff: Bool = false
+    ) {
         guard !coordinatorResetWaiting else { return }
         guard !engine.hasUnsentAction(kind: "recreate_coordinator"), canSubmitUserActions() else { return }
         pendingCoordinatorReset = (token, reason)
-        coordinatorResetForced = false
+        coordinatorResetForced = forceWithoutHandoff
         coordinatorResetDeliveryFailed = false
         coordinatorResetDeliveryFailureReason = nil
         coordinatorResetWaiting = true
-        engine.sendRecreateCoordinator(expectedSpawnToken: token, reason: reason)
+        engine.sendRecreateCoordinator(
+            expectedSpawnToken: token,
+            reason: reason,
+            forceWithoutHandoff: forceWithoutHandoff
+        )
     }
 
     func forceCoordinatorReset() {
@@ -89,6 +106,11 @@ extension ChatViewModel {
     /// engine's `reset_handoff.rs`).
     static let coordinatorHandoffDeliveryFailedPrefix = "coordinator did not receive the handoff request"
 
+    /// The engine's rejection when the coordinator session moved on between the
+    /// request and its confirmation (see `reset_handoff.rs` and
+    /// `coordinator_tmux.rs` in the engine).
+    static let coordinatorChangedBeforeConfirmationMessage = "coordinator changed before confirmation"
+
     /// Returns true only when the reset UI owns the delivery failure.
     func handleCoordinatorResetError(_ message: String) -> Bool {
         guard message.hasPrefix("recreate_coordinator:"), pendingCoordinatorReset != nil else { return false }
@@ -99,6 +121,15 @@ extension ChatViewModel {
             return true
         }
         clearCoordinatorReset()
+        if coordinatorChat.isSwitchingToTerminal {
+            if message.contains(Self.coordinatorChangedBeforeConfirmationMessage) {
+                // Disabling `coordinator_native_chat` already triggered
+                // engine-side terminal recovery when the DB token moved on.
+                return true
+            }
+            coordinatorChat.noteSwitchToTerminalFailed(message)
+            return true
+        }
         return false
     }
 

@@ -569,6 +569,9 @@ final class ChatViewModel: ObservableObject {
     /// for the same reason as `liveWorkerStates`: snapshots arrive every few
     /// seconds and must not invalidate views that observe `ChatViewModel`.
     let remotePaneViewer = RemotePaneViewerModel()
+    /// Native SwiftUI coordinator chat panel state. Its own `ObservableObject`
+    /// so streaming updates never invalidate `ChatViewModel` or the Kanban board.
+    let coordinatorChat = CoordinatorChatModel()
     /// Engine-owned membership; publish only when a card changes section,
     /// not for every tool/activity event in the high-rate live worker feed.
     @Published var doingSectionsByID: [String: DoingSection] = [:]
@@ -1026,6 +1029,7 @@ final class ChatViewModel: ObservableObject {
         navigator.mode = defaults.string(forKey: "boss.work.viewMode").flatMap(WorkViewMode.init(rawValue:)) ?? .kanban
         bindBoardReadObserver()
         bindRemotePaneViewer()
+        bindCoordinatorChat()
         commentBridge.onSubmissionRejected = { [weak self] action in
             self?.showActionNotSaved(requestKind: action)
         }
@@ -1261,6 +1265,7 @@ final class ChatViewModel: ObservableObject {
     var requestedCoordinatorModel: String?
     var attachedCoordinatorModel: String?
     var attachedCoordinatorSpawnToken: String?
+    var attachedCoordinatorBackend: CoordinatorBackend = .terminal
     var declinedCoordinatorRecreateToken: String?
     @Published var coordinatorModelRecreateConfirmation: CoordinatorModelRecreateConfirmation?
     @Published var coordinatorResetWaiting = false

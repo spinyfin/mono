@@ -347,7 +347,8 @@ extension EngineClient {
     /// `feature-flags.toml`, updates the in-memory store, and replies
     /// with `feature_flag_set` once consumer-side `is_enabled` calls
     /// see the new value.
-    func sendSetFeatureFlag(name: String, enabled: Bool) {
+    @discardableResult
+    func sendSetFeatureFlag(name: String, enabled: Bool) -> String? {
         sendLine([
             "type": "set_feature_flag",
             "name": name,
@@ -1413,5 +1414,29 @@ extension EngineClient {
             "type": requestType,
             "attempt_id": attempt.id,
         ], queueIfDisconnected: true)
+    }
+
+    // MARK: - Coordinator Chat
+
+    /// Fetch coordinator-chat items created or updated after journal sequence
+    /// `afterSeq`, together with connection state and any in-progress message.
+    @discardableResult
+    func sendCoordinatorChatFetch(afterSeq: UInt64) -> String? {
+        sendLine([
+            "type": "coordinator_chat",
+            "op": "fetch",
+            "after_seq": NSNumber(value: afterSeq),
+        ], queueIfDisconnected: false, reportIfDisconnected: false)
+    }
+
+    /// Ask the engine to resolve `id` (a short-form id (`T` or `P` followed by
+    /// a positive integer) or a canonical id) using the engine's selected-product rules
+    /// and reveal that work item in the app.
+    @discardableResult
+    func sendRevealWorkItem(id: String) -> String? {
+        sendLine([
+            "type": "reveal_work_item",
+            "id": id,
+        ])
     }
 }

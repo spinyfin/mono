@@ -305,7 +305,23 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                     enabled,
                     "feature-flags: toggled via macOS debug pane",
                 );
+                // When the chat backend failed without an attached chat session
+                // whose spawn token still matches the metadata record (cold-start
+                // failure, failed terminal -> chat reset, or a supervisor retry
+                // that rotated the intent token), `RecreateCoordinator` cannot
+                // confirm the stale token. Disabling `coordinator_native_chat`
+                // triggers attach recovery immediately so "Switch to terminal
+                // coordinator" starts the terminal backend.
+                let recover_terminal = name == boss_feature_flags::COORDINATOR_NATIVE_CHAT_FLAG
+                    && !enabled
+                    && should_recover_terminal_after_disabling_chat(&server_state);
                 send_response(&sink, &request_id, FrontendEvent::FeatureFlagSet { name, enabled });
+                if recover_terminal && server_state.app_session.lock().await.is_some() {
+                    let state = server_state.clone();
+                    boss_task_scope::spawn(async move {
+                        sessions::attach_coordinator_to_registered_app(state).await;
+                    });
+                }
             }
             Err(err) => send_work_error(&sink, &request_id, &err),
         }
@@ -1137,5 +1153,78 @@ pub(super) async fn handle_get_automation_state(ctx: Dispatch, req: FrontendRequ
                 reason: coordinator.automation_paused_reason(),
             },
         );
+    }
+}
+
+fn should_recover_terminal_after_disabling_chat(server_state: &ServerState) -> bool {
+    if server_state.coordinator_chat_failure_reason().is_none() {
+        return false;
+    }
+    let attached = server_state
+        .coordinator_attached_spawn_token
+        .lock()
+        .expect("coordinator attached token mutex poisoned")
+        .clone();
+    let attached_matches_chat_record = match (attached, server_state.work_db.coordinator_tmux_record().ok().flatten()) {
+        (Some(token), Some(record)) => {
+            token == record.spawn_token && record.backend == boss_protocol::CoordinatorBackend::Chat
+        }
+        _ => false,
+    };
+    !attached_matches_chat_record
+}
+
+#[cfg(test)]
+mod coordinator_chat_fallback_tests {
+    use super::super::tests::test_server_state;
+    use super::*;
+    use boss_protocol::{CoordinatorBackend, CoordinatorChatAuthState};
+
+    #[tokio::test]
+    async fn recover_terminal_triggers_for_cold_start_and_stale_tokens_but_not_matching_chat_session() {
+        let (state, _dir) = test_server_state();
+        assert!(!should_recover_terminal_after_disabling_chat(&state));
+
+        state
+            .record_coordinator_chat_failure("adapter missing".to_owned(), CoordinatorChatAuthState::Unknown)
+            .await;
+        // Cold-start failure: no attached token yet.
+        assert!(should_recover_terminal_after_disabling_chat(&state));
+
+        // Failed terminal -> chat reset: attached token is the old terminal session while
+        // the DB holds the failed chat intent token.
+        *state.coordinator_attached_spawn_token.lock().unwrap() = Some("tok-terminal".to_owned());
+        state
+            .work_db
+            .record_coordinator_tmux_spawn_intent_with_backend(
+                "boss-coordinator",
+                "tok-chat-intent",
+                "opus",
+                None,
+                CoordinatorBackend::Chat,
+                (None, None, None),
+            )
+            .unwrap();
+        assert!(should_recover_terminal_after_disabling_chat(&state));
+
+        // Attached token matches the current chat record: the app confirms replacement
+        // explicitly via RecreateCoordinator without racing attach recovery.
+        *state.coordinator_attached_spawn_token.lock().unwrap() = Some("tok-chat-intent".to_owned());
+        assert!(!should_recover_terminal_after_disabling_chat(&state));
+
+        // Supervisor rotated the DB record after a failed retry: attached token is now
+        // stale, so disabling the flag recovers directly.
+        state
+            .work_db
+            .record_coordinator_tmux_spawn_intent_with_backend(
+                "boss-coordinator",
+                "tok-chat-retry-2",
+                "opus",
+                None,
+                CoordinatorBackend::Chat,
+                (None, None, None),
+            )
+            .unwrap();
+        assert!(should_recover_terminal_after_disabling_chat(&state));
     }
 }

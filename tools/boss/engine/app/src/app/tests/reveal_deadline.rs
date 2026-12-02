@@ -58,3 +58,120 @@ async fn reveal_accepts_confirmation_after_five_seconds() {
 async fn reveal_preserves_named_visibility_failure_after_five_seconds() {
     delayed_reveal_response(false).await;
 }
+
+/// Clicking a work-item link inside the coordinator chat panel sends
+/// `FrontendRequest::RevealWorkItem` on the app's own registered connection.
+/// The engine must admit the registered app session and must not deadlock its
+/// connection read loop while awaiting the app's own `EngineResponse`.
+#[tokio::test]
+async fn app_session_can_send_reveal_work_item_over_its_own_connection() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (server, _dir) = test_server_state();
+    let product = boss_engine_runtime::test_support::create_test_product_named(&server.work_db, "chat reveal");
+    let task = boss_engine_runtime::test_support::create_test_chore(&server.work_db, &product.id, "linked card");
+    let short_id = boss_protocol::short_id_wire_form(task.short_id.expect("task short_id"));
+
+    let (engine_side, app_side) = tokio::net::UnixStream::pair().expect("socket pair");
+    let conn = tokio::spawn(handle_frontend_connection(engine_side, server.clone(), None));
+    let (read_half, mut writer) = app_side.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    async fn write_req(writer: &mut tokio::net::unix::OwnedWriteHalf, id: &str, payload: serde_json::Value) {
+        let line = serde_json::to_string(&serde_json::json!({
+            "request_id": id,
+            "payload": payload,
+        }))
+        .unwrap();
+        writer.write_all(line.as_bytes()).await.unwrap();
+        writer.write_all(b"\n").await.unwrap();
+        writer.flush().await.unwrap();
+    }
+
+    write_req(
+        &mut writer,
+        "reg-1",
+        serde_json::json!({"type": "register_app_session"}),
+    )
+    .await;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if frame["payload"]["type"] == "app_session_registered" {
+            break;
+        }
+    }
+
+    // Report selected product so short-id resolution uses the same rule as `bossctl reveal`.
+    write_req(
+        &mut writer,
+        "sel-1",
+        serde_json::json!({"type": "report_selected_product", "product_id": product.id}),
+    )
+    .await;
+
+    // Pin a trust root that does not match `peer_pid: None` to prove the
+    // registered app session itself is admitted even without pid ancestry.
+    server.set_boss_pid(999_999);
+
+    write_req(
+        &mut writer,
+        "reveal-1",
+        serde_json::json!({"type": "reveal_work_item", "id": short_id}),
+    )
+    .await;
+
+    // The engine sends `EngineRequest::RevealWorkItem` back over this same
+    // connection; reply with `EngineResponse` and expect `WorkItemRevealed`.
+    let engine_req_id = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if frame["payload"]["type"] == "engine_request" && frame["payload"]["request"]["kind"] == "reveal_work_item"
+            {
+                assert_eq!(frame["payload"]["request"]["work_item_id"], task.id);
+                assert_eq!(frame["payload"]["request"]["product_id"], product.id);
+                return frame["payload"]["request_id"].as_str().unwrap().to_owned();
+            }
+        }
+    })
+    .await
+    .expect("engine must send RevealWorkItem request promptly");
+
+    write_req(
+        &mut writer,
+        "eng-resp-1",
+        serde_json::to_value(FrontendRequest::EngineResponse {
+            request_id: engine_req_id,
+            response: EngineToAppResponse::RevealWorkItem {
+                result: Ok(boss_protocol::RevealWorkItemResult::default()),
+            },
+        })
+        .unwrap(),
+    )
+    .await;
+
+    let revealed_id = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if frame["request_id"] == "reveal-1" {
+                assert_eq!(
+                    frame["payload"]["type"], "work_item_revealed",
+                    "unexpected reveal reply: {frame}"
+                );
+                return frame["payload"]["id"].as_str().unwrap().to_owned();
+            }
+        }
+    })
+    .await
+    .expect("RevealWorkItem reply must arrive promptly without deadlocking the connection");
+
+    assert_eq!(revealed_id, task.id);
+    drop(writer);
+    drop(reader);
+    let _ = conn.await;
+}
