@@ -2,8 +2,8 @@
 use super::{short, support::*, workspace_slack};
 
 pub(crate) use super::support::{
-    FrozenClock, drive_kicked_deadline_passes, drive_poll_deadline_passes, elapse, freeze_clock, thaw_clock, until,
-    until_async, until_elapsed, until_ready_after_stored,
+    drive_poll_deadline_passes, elapse, expire_after_stored, until, until_async, until_elapsed,
+    until_elapsed_while_idle, until_ready_after_stored, wall_park, while_frozen,
 };
 use boss_engine_runtime::{
     coordinator::{ExecutionCoordinator, SpokeInDoubtTiming},
@@ -204,10 +204,6 @@ fn parked_without_charge(fx: &Fixture, execution_id: &str) -> bool {
         .is_some_and(|err| err.contains("spoke lease unresolved"))
 }
 
-fn command_waiting(fx: &Fixture) -> bool {
-    fx.provider.command_waits() >= 1
-}
-
 fn command_idle(fx: &Fixture) -> bool {
     fx.provider.command_waits() == 0 && fx.provider.stable_callers() == 0
 }
@@ -245,300 +241,294 @@ async fn restarted_with_pool(
 
 #[tokio::test]
 async fn an_unanswered_spawn_past_the_retry_bound_parks_and_a_late_result_reconciles() {
-    let fx = Fixture::with(workspace_slack(300)).await;
-    let env = env(&fx, 1).await;
-    let execution = triage(&fx, &env, "unanswered spawn");
-    let peer = fx
-        .spoke(
-            Box::new(|command| {
-                if matches!(command.body, Some(command::Body::Spawn(_))) {
-                    None
-                } else {
-                    answer(command)
-                }
-            }),
-            None,
-            0,
+    while_frozen(async {
+        let fx = Fixture::with(workspace_slack(300)).await;
+        let env = env(&fx, 1).await;
+        let execution = triage(&fx, &env, "unanswered spawn");
+        let peer = fx
+            .spoke(
+                Box::new(|command| {
+                    if matches!(command.body, Some(command::Body::Spawn(_))) {
+                        None
+                    } else {
+                        answer(command)
+                    }
+                }),
+                None,
+                0,
+            )
+            .await;
+        env.coordinator.kick();
+        until_ready_after_stored(
+            "the unanswered spawn to be stored",
+            || {
+                peer.commands()
+                    .iter()
+                    .any(|c| matches!(c.body, Some(command::Body::Spawn(_))))
+            },
+            "the unanswered spawn to be parked",
+            || attention_open(&fx, &execution.id),
         )
         .await;
-    env.coordinator.kick();
-    until_ready_after_stored(
-        "the unanswered spawn to be stored",
-        || {
+
+        // Parked, not failed: the execution is still running, still has its
+        // workspace, nothing was released, and the pool slot is free.
+        assert_never_failed(&fx, &execution.id);
+        assert_eq!(
+            fx.db.get_execution(&execution.id).unwrap().status,
+            ExecutionStatus::Running
+        );
+        assert!(fx.db.get_execution(&execution.id).unwrap().cube_lease_id.is_some());
+        until_async(
+            "the pool slot must be handed back while the spawn is in doubt",
+            || async { env.pool.busy_count().await == 0 },
+        )
+        .await;
+        drive_poll_deadline_passes(
+            || env.coordinator.spoke_pass_starts(&execution.id),
+            || env.coordinator.spoke_pass_completions(&execution.id),
+            || fx.provider.command_waits_for("spawn") >= 1,
+            Duration::from_millis(300),
+            MORE_THAN_PRE_START_BUDGET,
+        )
+        .await;
+        assert_never_failed(&fx, &execution.id);
+        assert!(!released(&peer.commands()));
+
+        // The host finally answers, long after the retry bound.
+        let spawn = peer
+            .commands()
+            .into_iter()
+            .find(|c| matches!(c.body, Some(command::Body::Spawn(_))))
+            .unwrap();
+        peer.answer_late(&spawn, answer(&spawn).unwrap()).await;
+        until("the hub to record the late spawn result", || {
+            fx.db.host_command_result(HOST, &spawn.command_id).unwrap().is_some()
+        })
+        .await;
+        until_elapsed_while_idle(
+            "the late spawn result to be reconciled",
+            || fx.db.open_spoke_assignment_for_pane_pid(HOST, 4242).unwrap().is_some(),
+            || command_idle(&fx),
+        )
+        .await;
+        until("the in-doubt attention to resolve", || {
+            !attention_open(&fx, &execution.id)
+        })
+        .await;
+        assert_never_failed(&fx, &execution.id);
+        assert_eq!(
             peer.commands()
                 .iter()
-                .any(|c| matches!(c.body, Some(command::Body::Spawn(_))))
-        },
-        "the unanswered spawn to be parked",
-        || attention_open(&fx, &execution.id),
-    )
-    .await;
-
-    // Parked, not failed: the execution is still running, still has its
-    // workspace, nothing was released, and the pool slot is free.
-    assert_never_failed(&fx, &execution.id);
-    assert_eq!(
-        fx.db.get_execution(&execution.id).unwrap().status,
-        ExecutionStatus::Running
-    );
-    assert!(fx.db.get_execution(&execution.id).unwrap().cube_lease_id.is_some());
-    until_async(
-        "the pool slot must be handed back while the spawn is in doubt",
-        || async { env.pool.busy_count().await == 0 },
-    )
-    .await;
-    drive_poll_deadline_passes(
-        || env.coordinator.spoke_pass_starts(&execution.id),
-        || env.coordinator.spoke_pass_completions(&execution.id),
-        || command_waiting(&fx),
-        || command_idle(&fx),
-        Duration::from_millis(300),
-        MORE_THAN_PRE_START_BUDGET,
-    )
-    .await;
-    assert_never_failed(&fx, &execution.id);
-    assert!(!released(&peer.commands()));
-
-    // The host finally answers, long after the retry bound.
-    let spawn = peer
-        .commands()
-        .into_iter()
-        .find(|c| matches!(c.body, Some(command::Body::Spawn(_))))
-        .unwrap();
-    peer.answer_late(&spawn, answer(&spawn).unwrap()).await;
-    until("the late spawn result to be reconciled", || {
-        fx.db.open_spoke_assignment_for_pane_pid(HOST, 4242).unwrap().is_some()
+                .filter(|c| matches!(c.body, Some(command::Body::Spawn(_))))
+                .count(),
+            1
+        );
     })
     .await;
-    until("the in-doubt attention to resolve", || {
-        !attention_open(&fx, &execution.id)
-    })
-    .await;
-    assert_never_failed(&fx, &execution.id);
-    assert_eq!(
-        peer.commands()
-            .iter()
-            .filter(|c| matches!(c.body, Some(command::Body::Spawn(_))))
-            .count(),
-        1
-    );
 }
 
 #[tokio::test]
 async fn a_settled_indeterminate_spawn_parks_then_an_adopt_that_finds_it_alive_reconciles() {
-    let fx = Fixture::with_frozen_liveness(workspace_slack(300)).await;
-    let env = env(&fx, 1).await;
-    let execution = triage(&fx, &env, "indeterminate spawn");
-    let alive = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&alive);
-    let _clock = FrozenClock::new();
-    let peer = guarded(fx.spoke(
-        Box::new(move |command| match &command.body {
-            Some(command::Body::Spawn(_)) => Some(refused(command, ResultCode::OutcomeUncertain, "interrupted launch")),
-            Some(command::Body::Adopt(_)) if flag.load(Ordering::SeqCst) => {
-                Some(ok(command, Some(pane(PaneLife::Alive))))
-            }
-            Some(command::Body::Adopt(_)) => Some(refused(command, ResultCode::OutcomeUncertain, "no session")),
-            _ => answer(command),
-        }),
-        None,
-        0,
-    ))
-    .await;
-    env.coordinator.kick();
-    until_ready_after_stored(
-        "the indeterminate spawn to be stored",
-        || {
-            peer.commands()
-                .iter()
-                .any(|c| matches!(c.body, Some(command::Body::Spawn(_))))
-        },
-        "the indeterminate spawn to be parked",
-        || attention_open(&fx, &execution.id),
-    )
-    .await;
-    drive_poll_deadline_passes(
-        || env.coordinator.spoke_pass_starts(&execution.id),
-        || env.coordinator.spoke_pass_completions(&execution.id),
-        || command_waiting(&fx),
-        || command_idle(&fx),
-        Duration::from_secs(5),
-        MORE_THAN_PRE_START_BUDGET,
-    )
-    .await;
-    assert_never_failed(&fx, &execution.id);
-    assert!(fx.db.get_execution(&execution.id).unwrap().cube_lease_id.is_some());
-    assert!(!released(&peer.commands()));
+    while_frozen(async {
+        let fx = Fixture::with(workspace_slack(300)).await;
+        let env = env(&fx, 1).await;
+        let execution = triage(&fx, &env, "indeterminate spawn");
+        let alive = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&alive);
+        let peer = fx
+            .spoke(
+                Box::new(move |command| match &command.body {
+                    Some(command::Body::Spawn(_)) => {
+                        Some(refused(command, ResultCode::OutcomeUncertain, "interrupted launch"))
+                    }
+                    Some(command::Body::Adopt(_)) if flag.load(Ordering::SeqCst) => {
+                        Some(ok(command, Some(pane(PaneLife::Alive))))
+                    }
+                    Some(command::Body::Adopt(_)) => Some(refused(command, ResultCode::OutcomeUncertain, "no session")),
+                    _ => answer(command),
+                }),
+                None,
+                0,
+            )
+            .await;
+        env.coordinator.kick();
+        // Every command here is answered; hold the clock while Spawn settles
+        // and Adopt parks the execution so the 300 ms Spawn deadline never
+        // races persist.
+        until("the indeterminate spawn to be parked", || {
+            attention_open(&fx, &execution.id)
+        })
+        .await;
+        let completions_before = env.coordinator.spoke_pass_completions(&execution.id);
+        until_elapsed_while_idle(
+            "settled-uncertain poll passes beyond the pre-start retry budget",
+            || {
+                env.coordinator.spoke_pass_completions(&execution.id)
+                    >= completions_before + MORE_THAN_PRE_START_BUDGET as u64
+            },
+            || command_idle(&fx),
+        )
+        .await;
+        assert_never_failed(&fx, &execution.id);
+        assert!(fx.db.get_execution(&execution.id).unwrap().cube_lease_id.is_some());
+        assert!(!released(&peer.commands()));
 
-    alive.store(true, Ordering::SeqCst);
-    let pane_recorded = || fx.db.open_spoke_assignment_for_pane_pid(HOST, 4242).unwrap().is_some();
-    // Stay frozen: spawn_poll is a tokio timer, persist and Adopt are I/O.
-    let adopt_sends_before = fx.provider.command_sends_for("adopt");
-    let adopt_armed = || {
-        pane_recorded()
-            || (fx.provider.command_waits_for("adopt") >= 1
-                && fx.provider.command_sends_for("adopt") > adopt_sends_before)
-    };
-    let starts_before = env.coordinator.spoke_pass_starts(&execution.id);
-    env.coordinator.kick();
-    // Fire spawn_poll so a new pass starts, then wait on wall time for
-    // send_command. Advancing while Adopt is entering would expire the
-    // 300 ms deadline under load.
-    until_elapsed("a post-alive spawn_poll pass started", || {
-        env.coordinator.spoke_pass_starts(&execution.id) > starts_before || adopt_armed()
+        alive.store(true, Ordering::SeqCst);
+        until_elapsed_while_idle(
+            "the adopt to find the worker",
+            || fx.db.open_spoke_assignment_for_pane_pid(HOST, 4242).unwrap().is_some(),
+            || command_idle(&fx),
+        )
+        .await;
+        until("the in-doubt attention to resolve", || {
+            !attention_open(&fx, &execution.id)
+        })
+        .await;
+        assert_never_failed(&fx, &execution.id);
+        assert_eq!(
+            fx.db.get_execution(&execution.id).unwrap().status,
+            ExecutionStatus::Running
+        );
     })
     .await;
-    until("a post-alive Adopt send", adopt_armed).await;
-    until("the adopt to find the worker", pane_recorded).await;
-    until("the in-doubt attention to resolve", || {
-        !attention_open(&fx, &execution.id)
-    })
-    .await;
-    assert_never_failed(&fx, &execution.id);
-    assert_eq!(
-        fx.db.get_execution(&execution.id).unwrap().status,
-        ExecutionStatus::Running
-    );
 }
 
 #[tokio::test]
 async fn a_settled_uncertain_spawn_the_host_then_reports_absent_fails_and_releases_the_workspace() {
-    let fx = Fixture::with(workspace_slack(300)).await;
-    let env = env(&fx, 1).await;
-    let execution = triage(&fx, &env, "absent after uncertain");
-    let peer = fx
-        .spoke(
-            Box::new(|command| match &command.body {
-                Some(command::Body::Spawn(_)) => {
-                    Some(refused(command, ResultCode::OutcomeUncertain, "interrupted launch"))
-                }
-                Some(command::Body::Adopt(_)) => Some(refused(command, ResultCode::Absent, "no session")),
-                Some(command::Body::Stop(_)) => Some(ok(command, Some(pane(PaneLife::Exited)))),
-                _ => answer(command),
-            }),
-            None,
-            0,
-        )
+    while_frozen(async {
+        let fx = Fixture::with(workspace_slack(300)).await;
+        let env = env(&fx, 1).await;
+        let execution = triage(&fx, &env, "absent after uncertain");
+        let peer = fx
+            .spoke(
+                Box::new(|command| match &command.body {
+                    Some(command::Body::Spawn(_)) => {
+                        Some(refused(command, ResultCode::OutcomeUncertain, "interrupted launch"))
+                    }
+                    Some(command::Body::Adopt(_)) => Some(refused(command, ResultCode::Absent, "no session")),
+                    Some(command::Body::Stop(_)) => Some(ok(command, Some(pane(PaneLife::Exited)))),
+                    _ => answer(command),
+                }),
+                None,
+                0,
+            )
+            .await;
+        env.coordinator.kick();
+        until("definitive evidence to fail the execution", || {
+            fx.db.get_execution(&execution.id).unwrap().status.is_terminal()
+        })
         .await;
-    env.coordinator.kick();
-    until_ready_after_stored(
-        "the uncertain spawn to be stored",
-        || {
-            peer.commands()
-                .iter()
-                .any(|c| matches!(c.body, Some(command::Body::Spawn(_))))
-        },
-        "definitive evidence to fail the execution",
-        || fx.db.get_execution(&execution.id).unwrap().status.is_terminal(),
-    )
+        assert_eq!(
+            fx.db.get_execution(&execution.id).unwrap().status,
+            ExecutionStatus::Failed
+        );
+        until("the workspace to be released", || released(&peer.commands())).await;
+    })
     .await;
-    assert_eq!(
-        fx.db.get_execution(&execution.id).unwrap().status,
-        ExecutionStatus::Failed
-    );
-    until("the workspace to be released", || released(&peer.commands())).await;
 }
 
 #[tokio::test]
 async fn cancelling_while_a_spawn_is_in_doubt_keeps_the_workspace_lease() {
-    let fx = Fixture::with(workspace_slack(300)).await;
-    let env = env(&fx, 1).await;
-    let execution = triage(&fx, &env, "cancel in doubt");
-    let alive = Arc::new(AtomicBool::new(false));
-    let gone = Arc::new(AtomicBool::new(false));
-    let (script_alive, script_gone) = (Arc::clone(&alive), Arc::clone(&gone));
-    let peer = fx
-        .spoke(
-            Box::new(move |command| match &command.body {
-                Some(command::Body::Spawn(_)) => {
-                    Some(refused(command, ResultCode::OutcomeUncertain, "interrupted launch"))
-                }
-                Some(command::Body::Adopt(_)) if script_gone.load(Ordering::SeqCst) => {
-                    Some(ok(command, Some(pane(PaneLife::Exited))))
-                }
-                Some(command::Body::Adopt(_)) if !script_alive.load(Ordering::SeqCst) => {
-                    Some(refused(command, ResultCode::OutcomeUncertain, "no session"))
-                }
-                Some(command::Body::Adopt(_)) => Some(ok(command, Some(pane(PaneLife::Alive)))),
-                Some(command::Body::Stop(_)) => None,
-                _ => answer(command),
-            }),
-            None,
-            0,
+    while_frozen(async {
+        let fx = Fixture::with(workspace_slack(300)).await;
+        let env = env(&fx, 1).await;
+        let execution = triage(&fx, &env, "cancel in doubt");
+        let alive = Arc::new(AtomicBool::new(false));
+        let gone = Arc::new(AtomicBool::new(false));
+        let (script_alive, script_gone) = (Arc::clone(&alive), Arc::clone(&gone));
+        let peer = fx
+            .spoke(
+                Box::new(move |command| match &command.body {
+                    Some(command::Body::Spawn(_)) => {
+                        Some(refused(command, ResultCode::OutcomeUncertain, "interrupted launch"))
+                    }
+                    Some(command::Body::Adopt(_)) if script_gone.load(Ordering::SeqCst) => {
+                        Some(ok(command, Some(pane(PaneLife::Exited))))
+                    }
+                    Some(command::Body::Adopt(_)) if !script_alive.load(Ordering::SeqCst) => {
+                        Some(refused(command, ResultCode::OutcomeUncertain, "no session"))
+                    }
+                    Some(command::Body::Adopt(_)) => Some(ok(command, Some(pane(PaneLife::Alive)))),
+                    Some(command::Body::Stop(_)) => None,
+                    _ => answer(command),
+                }),
+                None,
+                0,
+            )
+            .await;
+        env.coordinator.kick();
+        until("the in-doubt spawn to be parked", || attention_open(&fx, &execution.id)).await;
+        fx.db.lease_persona_for_execution(&execution.id).unwrap();
+        assert!(persona_held(&fx, &execution.id));
+        fx.db
+            .cancel_execution_with(
+                &execution.id,
+                CancelExecutionOpts {
+                    reason: Some("operator cancel".into()),
+                    queued_only: false,
+                    record_failure_reason: false,
+                },
+            )
+            .unwrap();
+        until_elapsed_while_idle(
+            "the in-doubt spawn noticed the cancel",
+            || {
+                fx.db.get_execution(&execution.id).unwrap().status == ExecutionStatus::Cancelled
+                    && !env.coordinator.is_driving_execution(&execution.id)
+            },
+            || command_idle(&fx),
         )
         .await;
-    env.coordinator.kick();
-    until_ready_after_stored(
-        "the in-doubt spawn to be stored",
-        || {
-            peer.commands()
-                .iter()
-                .any(|c| matches!(c.body, Some(command::Body::Spawn(_))))
-        },
-        "the spawn to be parked",
-        || attention_open(&fx, &execution.id),
-    )
-    .await;
-    fx.db.lease_persona_for_execution(&execution.id).unwrap();
-    assert!(persona_held(&fx, &execution.id));
-    fx.db
-        .cancel_execution_with(
-            &execution.id,
-            CancelExecutionOpts {
-                reason: Some("operator cancel".into()),
-                queued_only: false,
-                record_failure_reason: false,
-            },
+        assert_eq!(
+            fx.db.get_execution(&execution.id).unwrap().status,
+            ExecutionStatus::Cancelled
+        );
+        assert!(
+            !released(&peer.commands()),
+            "the stored spawn may still run: no release may be sent"
+        );
+        assert!(
+            persona_held(&fx, &execution.id),
+            "persona stays leased while the spawn is still in doubt"
+        );
+
+        alive.store(true, Ordering::SeqCst);
+        expire_after_stored(
+            "an unconfirmed stop to be stored",
+            || stopped(&peer.commands()),
+            Duration::from_secs(5),
+            env.coordinator.reconcile_ended_in_doubt_spokes(),
         )
-        .unwrap();
-    until("the in-doubt spawn noticed the cancel", || {
-        fx.db.get_execution(&execution.id).unwrap().status == ExecutionStatus::Cancelled
-            && !env.coordinator.is_driving_execution(&execution.id)
+        .await;
+        assert!(
+            persona_held(&fx, &execution.id),
+            "persona stays leased while stop is unconfirmed"
+        );
+        assert!(!released(&peer.commands()));
+        assert!(attention_open(&fx, &execution.id));
+
+        gone.store(true, Ordering::SeqCst);
+        let stop = peer
+            .commands()
+            .into_iter()
+            .find(|c| matches!(c.body, Some(command::Body::Stop(_))))
+            .unwrap();
+        peer.answer_late(&stop, ok(&stop, Some(pane(PaneLife::Exited)))).await;
+        until("the hub to record the late stop result", || {
+            fx.db.host_command_result(HOST, &stop.command_id).unwrap().is_some()
+        })
+        .await;
+        until_async("the workspace and persona to release after confirmed stop", || async {
+            env.coordinator.reconcile_ended_in_doubt_spokes().await;
+            released(&peer.commands()) && !persona_held(&fx, &execution.id)
+        })
+        .await;
+        assert!(released(&peer.commands()), "released after the confirmed stop");
+        assert!(!persona_held(&fx, &execution.id), "persona released with the workspace");
+        assert!(!attention_open(&fx, &execution.id));
     })
     .await;
-    assert_eq!(
-        fx.db.get_execution(&execution.id).unwrap().status,
-        ExecutionStatus::Cancelled
-    );
-    assert!(
-        !released(&peer.commands()),
-        "the stored spawn may still run: no release may be sent"
-    );
-    assert!(
-        persona_held(&fx, &execution.id),
-        "persona stays leased while the spawn is still in doubt"
-    );
-
-    alive.store(true, Ordering::SeqCst);
-    until_async("an unconfirmed stop to be sent", || async {
-        env.coordinator.reconcile_ended_in_doubt_spokes().await;
-        stopped(&peer.commands())
-    })
-    .await;
-    assert!(
-        persona_held(&fx, &execution.id),
-        "persona stays leased while stop is unconfirmed"
-    );
-    assert!(!released(&peer.commands()));
-    assert!(attention_open(&fx, &execution.id));
-
-    gone.store(true, Ordering::SeqCst);
-    let stop = peer
-        .commands()
-        .into_iter()
-        .find(|c| matches!(c.body, Some(command::Body::Stop(_))))
-        .unwrap();
-    peer.answer_late(&stop, ok(&stop, Some(pane(PaneLife::Exited)))).await;
-    for _ in 0..50 {
-        env.coordinator.reconcile_ended_in_doubt_spokes().await;
-        if released(&peer.commands()) && !persona_held(&fx, &execution.id) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(released(&peer.commands()), "released after the confirmed stop");
-    assert!(!persona_held(&fx, &execution.id), "persona released with the workspace");
-    assert!(!attention_open(&fx, &execution.id));
 }
 
 #[tokio::test]
@@ -548,10 +538,10 @@ async fn unanswered_spoke_leases_park_without_holding_capacity_or_spending_the_r
     // re-sends must stay `LeaseOutcomeUncertain` (parked, retry budget
     // untouched). `workspace_slack` would raise the deadline to 5 s and
     // hide that path. The clock is held so only the explicit advances
-    // below expire the unanswered leases.
-    freeze_clock();
-    let (fx, env, executions, peer) = guarded(async {
-        let fx = Fixture::with_frozen_liveness(short(300)).await;
+    // below expire the unanswered leases, never the answered `EnsureRepo`
+    // that precedes each lease attempt.
+    while_frozen(async {
+        let fx = Fixture::with(short(300)).await;
         let env = env(&fx, 2).await;
         let executions = [triage(&fx, &env, "first"), triage(&fx, &env, "second")];
         let peer = fx
@@ -562,22 +552,24 @@ async fn unanswered_spoke_leases_park_without_holding_capacity_or_spending_the_r
             )
             .await;
         env.coordinator.kick();
-        // Observe both lease commands before any virtual time passes.
-        until("an unanswered lease to be stored", || {
-            peer.commands().iter().filter(|c| is_lease(c)).count() == 2
+        // Observe both lease commands and their armed waits before any virtual
+        // time passes.
+        until("both unanswered leases to be stored", || {
+            peer.commands().iter().filter(|c| is_lease(c)).count() == 2 && fx.provider.command_waits_for("lease") == 2
         })
         .await;
-        (fx, env, executions, peer)
-    })
-    .await;
-    guarded(until_elapsed("both leases to be parked with attention", || {
-        executions.iter().all(|e| attention_open(&fx, &e.id))
-    }))
-    .await;
+        // Lease attention is gated on wall-clock assignment age (`attention_after`
+        // = 200 ms). Age past that bound before expiring the first pass so both
+        // park with attention in one deadline step.
+        wall_park(Duration::from_millis(220)).await;
+        elapse(Duration::from_millis(300) + TICK).await;
+        until("both leases to be parked with attention", || {
+            executions.iter().all(|e| attention_open(&fx, &e.id))
+        })
+        .await;
 
-    // Several dispatch passes later (more than the pre-start retry budget),
-    // nothing has failed and nothing holds capacity.
-    guarded(async {
+        // Several dispatch passes later (more than the pre-start retry budget),
+        // nothing has failed and nothing holds capacity.
         let lease_ids: std::collections::BTreeSet<_> = peer
             .commands()
             .iter()
@@ -588,31 +580,40 @@ async fn unanswered_spoke_leases_park_without_holding_capacity_or_spending_the_r
             .iter()
             .map(|e| env.coordinator.spoke_pass_completions(&e.id))
             .collect();
-        drive_kicked_deadline_passes(
-            || env.coordinator.kick(),
-            || {
-                executions
-                    .iter()
-                    .map(|e| env.coordinator.spoke_pass_starts(&e.id))
-                    .sum()
-            },
-            || {
-                executions
-                    .iter()
-                    .map(|e| env.coordinator.spoke_pass_completions(&e.id))
-                    .sum()
-            },
-            || command_waiting(&fx),
-            || command_idle(&fx),
-            Duration::from_millis(300),
-            || {
-                executions.iter().enumerate().all(|(i, e)| {
-                    env.coordinator.spoke_pass_completions(&e.id)
-                        >= completions_before[i] + MORE_THAN_PRE_START_BUDGET as u64
-                })
-            },
-        )
-        .await;
+        while executions.iter().enumerate().any(|(i, e)| {
+            env.coordinator.spoke_pass_completions(&e.id) < completions_before[i] + MORE_THAN_PRE_START_BUDGET as u64
+        }) {
+            env.coordinator.kick();
+            // Wait on wall time until both executions finish their answered
+            // `EnsureRepo` and enter their unanswered `Lease` waits, so virtual
+            // time is never spent against `EnsureRepo` or stranded between the
+            // two commands.
+            until("both executions to arm their lease retry waits", || {
+                assert_parked_never_failed(&fx, &executions);
+                fx.provider.command_waits_for("lease") == executions.len()
+            })
+            .await;
+            let round_before: Vec<u64> = executions
+                .iter()
+                .map(|e| env.coordinator.spoke_pass_completions(&e.id))
+                .collect();
+            elapse(Duration::from_millis(300) + TICK).await;
+            until_async(
+                "both lease retry passes to finish parking and release pool slots",
+                || async {
+                    assert_parked_never_failed(&fx, &executions);
+                    executions
+                        .iter()
+                        .zip(&round_before)
+                        .all(|(e, before)| env.coordinator.spoke_pass_completions(&e.id) > *before)
+                        && command_idle(&fx)
+                        && !env.coordinator.scheduler_is_running()
+                        && !env.coordinator.scheduler_wakeup_pending()
+                        && env.pool.busy_count().await == 0
+                },
+            )
+            .await;
+        }
         for (execution, baseline) in executions.iter().zip(&completions_before) {
             let delta = env.coordinator.spoke_pass_completions(&execution.id) - *baseline;
             assert!(
@@ -652,6 +653,10 @@ async fn unanswered_spoke_leases_park_without_holding_capacity_or_spending_the_r
                 "workspace_path": format!("/hosts/workspaces/worker-{n}"),
             });
             peer.answer_late(&lease, answer_as(&lease, granted).unwrap()).await;
+            until("the hub to record the late lease grant", || {
+                fx.db.host_command_result(HOST, &lease.command_id).unwrap().is_some()
+            })
+            .await;
         }
         env.coordinator.kick();
         until("both parked executions to spawn after the late grants", || {
@@ -674,9 +679,8 @@ async fn unanswered_spoke_leases_park_without_holding_capacity_or_spending_the_r
 /// dispatch passes than the pre-start retry budget allows, and optionally a
 /// second host that every later pass would rank higher.
 async fn a_disconnected_host_is_never_charged_for_an_admitted_lease(other_host: bool) {
-    freeze_clock();
-    let (fx, env, execution, peer, events) = guarded(async {
-        let fx = Fixture::with_frozen_liveness(workspace_slack(300)).await;
+    while_frozen(async {
+        let fx = Fixture::with(workspace_slack(300)).await;
         let mut env = env(&fx, 1).await;
         let events = Arc::new(boss_engine_runtime::dispatch_events::RecordingDispatchEventSink::new());
         Arc::get_mut(&mut env.coordinator)
@@ -685,13 +689,13 @@ async fn a_disconnected_host_is_never_charged_for_an_admitted_lease(other_host: 
         if other_host {
             fx.db.add_host("other", "worker@other", 8, &[]).unwrap();
             fx.db
-            .connect()
-            .unwrap()
-            .execute(
-                "INSERT INTO host_capabilities (host_id, capability, source) VALUES ('other', 'driver=claude', 'auto')",
-                [],
-            )
-            .unwrap();
+                .connect()
+                .unwrap()
+                .execute(
+                    "INSERT INTO host_capabilities (host_id, capability, source) VALUES ('other', 'driver=claude', 'auto')",
+                    [],
+                )
+                .unwrap();
             fx.db.set_host_enabled("other", false).unwrap();
             fx.serve_legacy();
         }
@@ -705,22 +709,21 @@ async fn a_disconnected_host_is_never_charged_for_an_admitted_lease(other_host: 
             .await;
         env.coordinator.kick();
         until("the unanswered lease to be stored", || {
-            peer.commands().iter().any(is_lease)
+            peer.commands().iter().any(is_lease) && fx.provider.command_waits_for("lease") == 1
         })
         .await;
-        (fx, env, execution, peer, events)
-    })
-    .await;
-    // The clock stays held: only the intentionally unanswered lease's command
-    // deadline is advanced, and stream liveness timers cannot fire. Check
-    // the invariant on every step so a charged attempt fails immediately
-    // instead of hanging while its retry waits for a wall-clock backoff.
-    until_elapsed("the unanswered command to park with attention", || {
-        assert_never_failed(&fx, &execution.id);
-        attention_open(&fx, &execution.id)
-    })
-    .await;
-    guarded(async {
+        wall_park(Duration::from_millis(220)).await;
+        elapse(Duration::from_secs(5) + TICK).await;
+        until("the unanswered command to park with attention", || {
+            assert_never_failed(&fx, &execution.id);
+            attention_open(&fx, &execution.id)
+        })
+        .await;
+        until_async("the first pass to release its pool slot", || async {
+            env.pool.busy_count().await == 0
+        })
+        .await;
+
         let seen = peer.commands();
         let cursor = Cursor {
             journal_id: peer.journal.clone(),
@@ -734,29 +737,27 @@ async fn a_disconnected_host_is_never_charged_for_an_admitted_lease(other_host: 
             fx.db.set_host_enabled("other", true).unwrap();
         }
 
-        while fx.manager.host_supports(HOST, "workspace/1").await.is_some() {
-            tokio::task::yield_now().await;
-        }
+        until_async("the disconnected host stream to close", || async {
+            fx.manager.host_supports(HOST, "workspace/1").await.is_none()
+        })
+        .await;
         // Exercise more completed dispatch passes than the pre-start retry budget,
         // without assuming how many passes fit into a wall-clock interval.
         for _ in 0..6 {
             let before = events.events_for(&execution.id).await.len();
             env.coordinator.kick();
-            loop {
+            until_async("the parked pass to return the execution to ready", || async {
                 let requested = events
                     .events_for(&execution.id)
                     .await
                     .into_iter()
                     .skip(before)
                     .any(|e| e.stage == "request_recorded");
-                if requested
+                requested
                     && fx.db.get_execution(&execution.id).unwrap().status == ExecutionStatus::Ready
                     && env.pool.busy_count().await == 0
-                {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
+            })
+            .await;
         }
         assert_never_failed(&fx, &execution.id);
         assert!(fx.legacy_calls().is_empty(), "{:?}", fx.legacy_calls());
@@ -764,6 +765,10 @@ async fn a_disconnected_host_is_never_charged_for_an_admitted_lease(other_host: 
         // The host returns and answers the stored lease: the same command settles.
         let peer = fx.spoke(Box::new(answer), Some(cursor), last_record).await;
         peer.answer_late(&lease, answer(&lease).unwrap()).await;
+        until("the hub to record the late lease grant", || {
+            fx.db.host_command_result(HOST, &lease.command_id).unwrap().is_some()
+        })
+        .await;
         env.coordinator.kick();
         until("the disconnected host's lease to be answered late and spawn", || {
             peer.commands()
@@ -794,9 +799,8 @@ async fn a_better_ranked_host_never_takes_over_an_admitted_lease() {
 /// the host, never a failed start.
 #[tokio::test]
 async fn a_lease_backstop_that_elapses_on_an_admitted_lease_parks_without_spending_the_retry_budget() {
-    freeze_clock();
-    guarded(async {
-        let fx = Fixture::with_frozen_liveness(workspace_slack(300)).await;
+    while_frozen(async {
+        let fx = Fixture::with(workspace_slack(300)).await;
         let mut env = env(&fx, 1).await;
         // Shorter than the adapter's five-second command deadline, so the
         // backstop is what ends the attempt.
@@ -817,12 +821,16 @@ async fn a_lease_backstop_that_elapses_on_an_admitted_lease_parks_without_spendi
         // The lease is stored and on the wire; the attempt now waits on timers
         // alone, so the one advance below cannot overtake work in flight.
         until("the backstop lease to be stored", || {
-            peer.commands().iter().any(is_lease)
+            peer.commands().iter().any(is_lease) && fx.provider.command_waits_for("lease") == 1
         })
         .await;
         tokio::time::advance(Duration::from_secs(2)).await;
         until("the lease backstop to park the execution", || {
             fx.db.get_execution(&execution.id).unwrap().status == ExecutionStatus::Ready
+        })
+        .await;
+        until_async("the parked attempt to release its pool slot", || async {
+            env.pool.busy_count().await == 0
         })
         .await;
 
@@ -839,20 +847,17 @@ async fn a_lease_backstop_that_elapses_on_an_admitted_lease_parks_without_spendi
         // A forced launch of the parked attempt still surfaces the underlying
         // lease cause in its single-line Display (`to_string()`), not just a
         // generic parked-attempt marker.
-        let forced = tokio::spawn({
-            let coordinator = Arc::clone(&env.coordinator);
-            let execution_id = execution.id.clone();
-            async move {
-                coordinator
-                    .force_dispatch(
-                        &execution_id,
-                        boss_execution_contracts::DispatchAdmission::OperatorForced,
-                    )
-                    .await
-            }
-        });
-        until_elapsed("the forced lease backstop to finish", || forced.is_finished()).await;
-        let forced_err = forced.await.unwrap().unwrap_err();
+        let forced_err = expire_after_stored(
+            "the forced lease retry wait to arm",
+            || fx.provider.command_waits_for("lease") >= 1,
+            Duration::from_secs(1),
+            env.coordinator.force_dispatch(
+                &execution.id,
+                boss_execution_contracts::DispatchAdmission::OperatorForced,
+            ),
+        )
+        .await
+        .unwrap_err();
         assert!(
             forced_err
                 .to_string()
@@ -865,502 +870,574 @@ async fn a_lease_backstop_that_elapses_on_an_admitted_lease_parks_without_spendi
 
 #[tokio::test]
 async fn a_local_error_on_a_spawn_retry_does_not_discard_the_earlier_uncertainty() {
-    let fx = Fixture::with(workspace_slack(300)).await;
-    let env = env(&fx, 1).await;
-    let execution = triage(&fx, &env, "local error on retry");
-    let peer = fx
-        .spoke(
-            Box::new(|command| {
-                if matches!(command.body, Some(command::Body::Spawn(_))) {
-                    None
-                } else {
-                    answer(command)
-                }
-            }),
-            None,
-            0,
+    while_frozen(async {
+        let fx = Fixture::with(workspace_slack(300)).await;
+        let env = env(&fx, 1).await;
+        let execution = triage(&fx, &env, "local error on retry");
+        let peer = fx
+            .spoke(
+                Box::new(|command| {
+                    if matches!(command.body, Some(command::Body::Spawn(_))) {
+                        None
+                    } else {
+                        answer(command)
+                    }
+                }),
+                None,
+                0,
+            )
+            .await;
+        env.coordinator.kick();
+        until("the spawn to be sent", || {
+            peer.commands()
+                .iter()
+                .any(|c| matches!(c.body, Some(command::Body::Spawn(_))))
+        })
+        .await;
+        // The stored spawn becomes unreadable: the next retry fails before the host
+        // is asked anything.
+        fx.db
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE host_commands SET wire = x'ff' WHERE command_id LIKE 'spawn-%'",
+                [],
+            )
+            .unwrap();
+        until_elapsed("the spawn to be parked", || attention_open(&fx, &execution.id)).await;
+        let completions_before = env.coordinator.spoke_pass_completions(&execution.id);
+        until_elapsed_while_idle(
+            "local-error poll passes beyond the pre-start retry budget",
+            || {
+                env.coordinator.spoke_pass_completions(&execution.id)
+                    >= completions_before + MORE_THAN_PRE_START_BUDGET as u64
+            },
+            || command_idle(&fx),
         )
         .await;
-    freeze_clock();
-    env.coordinator.kick();
-    until("the spawn to be sent", || {
-        peer.commands()
-            .iter()
-            .any(|c| matches!(c.body, Some(command::Body::Spawn(_))))
+        assert_never_failed(&fx, &execution.id);
+        assert_eq!(
+            fx.db.get_execution(&execution.id).unwrap().status,
+            ExecutionStatus::Running
+        );
+        assert!(!released(&peer.commands()));
     })
     .await;
-    // The stored spawn becomes unreadable: the next retry fails before the host
-    // is asked anything.
-    fx.db
-        .connect()
-        .unwrap()
-        .execute(
-            "UPDATE host_commands SET wire = x'ff' WHERE command_id LIKE 'spawn-%'",
-            [],
-        )
-        .unwrap();
-    until_elapsed("the spawn to be parked", || attention_open(&fx, &execution.id)).await;
-    drive_poll_deadline_passes(
-        || env.coordinator.spoke_pass_starts(&execution.id),
-        || env.coordinator.spoke_pass_completions(&execution.id),
-        || command_waiting(&fx),
-        || command_idle(&fx),
-        Duration::from_millis(300),
-        MORE_THAN_PRE_START_BUDGET,
-    )
-    .await;
-    thaw_clock();
-    assert_never_failed(&fx, &execution.id);
-    assert_eq!(
-        fx.db.get_execution(&execution.id).unwrap().status,
-        ExecutionStatus::Running
-    );
-    assert!(!released(&peer.commands()));
 }
 
 #[tokio::test]
 async fn a_lease_in_doubt_does_not_stop_another_execution_for_the_repo_from_leasing() {
-    let fx = Fixture::with(workspace_slack(300)).await;
-    let env = env(&fx, 3).await;
-    let executions = [
-        triage(&fx, &env, "first"),
-        triage(&fx, &env, "second"),
-        triage(&fx, &env, "third"),
-    ];
-    let third = executions[2].id.clone();
-    let peer = fx
-        .spoke(
-            Box::new(move |command| {
-                if is_lease(command) && run_of(command) != third {
-                    None
-                } else {
-                    answer(command)
-                }
-            }),
-            None,
-            0,
-        )
+    while_frozen(async {
+        let fx = Fixture::with(workspace_slack(300)).await;
+        let env = env(&fx, 3).await;
+        let executions = [
+            triage(&fx, &env, "first"),
+            triage(&fx, &env, "second"),
+            triage(&fx, &env, "third"),
+        ];
+        let third = executions[2].id.clone();
+        let peer = fx
+            .spoke(
+                Box::new(move |command| {
+                    if is_lease(command) && run_of(command) != third {
+                        None
+                    } else {
+                        answer(command)
+                    }
+                }),
+                None,
+                0,
+            )
+            .await;
+        env.coordinator.kick();
+        until("both unanswered leases to be stored", || {
+            assert_parked_never_failed(&fx, &executions[..2]);
+            peer.commands()
+                .iter()
+                .filter(|c| is_lease(c) && run_of(c) != executions[2].id)
+                .count()
+                == 2
+                && fx.provider.command_waits_for("lease") == 2
+        })
         .await;
-    env.coordinator.kick();
-    // Lease deadline is 5s (`workspace_slack`); freeze is not required. The
-    // scheduler may serialize the unanswered leases, so the third spawn can
-    // land only after those 5s waits park — still well inside `until`.
-    until("the third execution to lease and spawn", || {
-        peer.commands()
-            .iter()
-            .any(|c| matches!(c.body, Some(command::Body::Spawn(_))) && run_of(c) == executions[2].id)
+        wall_park(Duration::from_millis(220)).await;
+        elapse(Duration::from_secs(5) + TICK).await;
+        until("both unanswered leases to be parked", || {
+            assert_parked_never_failed(&fx, &executions[..2]);
+            executions[..2].iter().all(|e| attention_open(&fx, &e.id))
+        })
+        .await;
+        until("the third execution to lease and spawn", || {
+            env.coordinator.kick();
+            assert_parked_never_failed(&fx, &executions[..2]);
+            peer.commands()
+                .iter()
+                .any(|c| matches!(c.body, Some(command::Body::Spawn(_))) && run_of(c) == executions[2].id)
+        })
+        .await;
+        assert_parked_never_failed(&fx, &executions[..2]);
     })
     .await;
-    until("both unanswered leases to be parked", || {
-        executions[..2].iter().all(|e| attention_open(&fx, &e.id))
-    })
-    .await;
-    for execution in &executions[..2] {
-        let row = fx.db.get_execution(&execution.id).unwrap();
-        assert!(!row.status.is_terminal(), "{row:?}");
-        assert_eq!(row.pre_start_failure_count, 0, "{row:?}");
-    }
 }
 
 #[tokio::test]
 async fn a_cancelled_unanswered_spawn_is_reconciled_from_stored_state_after_a_restart() {
-    let fx = Fixture::with(workspace_slack(300)).await;
-    let env = env(&fx, 1).await;
-    let execution = triage(&fx, &env, "cancelled unanswered spawn");
-    let started = Arc::new(AtomicBool::new(false));
-    let gone = Arc::new(AtomicBool::new(false));
-    let (script_started, script_gone) = (Arc::clone(&started), Arc::clone(&gone));
-    let peer = fx
-        .spoke(
-            Box::new(move |command| match &command.body {
-                Some(command::Body::Spawn(_)) => None,
-                Some(command::Body::Adopt(_)) if !script_started.load(Ordering::SeqCst) => {
-                    Some(refused(command, ResultCode::Absent, "no session"))
-                }
-                Some(command::Body::Adopt(_)) => {
-                    let life = if script_gone.load(Ordering::SeqCst) {
-                        PaneLife::Exited
-                    } else {
-                        PaneLife::Alive
-                    };
-                    Some(ok(command, Some(pane(life))))
-                }
-                Some(command::Body::Stop(_)) => {
-                    script_gone.store(true, Ordering::SeqCst);
-                    Some(ok(command, Some(pane(PaneLife::Exited))))
-                }
-                _ => answer(command),
-            }),
-            None,
-            0,
-        )
+    while_frozen(async {
+        let fx = Fixture::with(workspace_slack(300)).await;
+        let env = env(&fx, 1).await;
+        let execution = triage(&fx, &env, "cancelled unanswered spawn");
+        let started = Arc::new(AtomicBool::new(false));
+        let gone = Arc::new(AtomicBool::new(false));
+        let (script_started, script_gone) = (Arc::clone(&started), Arc::clone(&gone));
+        let peer = fx
+            .spoke(
+                Box::new(move |command| match &command.body {
+                    Some(command::Body::Spawn(_)) => None,
+                    Some(command::Body::Adopt(_)) if !script_started.load(Ordering::SeqCst) => {
+                        Some(refused(command, ResultCode::Absent, "no session"))
+                    }
+                    Some(command::Body::Adopt(_)) => {
+                        let life = if script_gone.load(Ordering::SeqCst) {
+                            PaneLife::Exited
+                        } else {
+                            PaneLife::Alive
+                        };
+                        Some(ok(command, Some(pane(life))))
+                    }
+                    Some(command::Body::Stop(_)) => {
+                        script_gone.store(true, Ordering::SeqCst);
+                        Some(ok(command, Some(pane(PaneLife::Exited))))
+                    }
+                    _ => answer(command),
+                }),
+                None,
+                0,
+            )
+            .await;
+        env.coordinator.kick();
+        // Cancel as soon as the spawn is out, possibly before it is parked.
+        until("the spawn to be sent", || {
+            peer.commands()
+                .iter()
+                .any(|c| matches!(c.body, Some(command::Body::Spawn(_))))
+        })
         .await;
-    freeze_clock();
-    env.coordinator.kick();
-    // Cancel as soon as the spawn is out, possibly before it is parked.
-    until("the spawn to be sent", || {
-        peer.commands()
-            .iter()
-            .any(|c| matches!(c.body, Some(command::Body::Spawn(_))))
+        fx.db.lease_persona_for_execution(&execution.id).unwrap();
+        assert!(persona_held(&fx, &execution.id));
+        fx.db
+            .cancel_execution_with(
+                &execution.id,
+                CancelExecutionOpts {
+                    reason: Some("operator cancel".into()),
+                    queued_only: false,
+                    record_failure_reason: false,
+                },
+            )
+            .unwrap();
+        until_elapsed("the attention item to be raised", || {
+            attention_open(&fx, &execution.id) && !env.coordinator.is_driving_execution(&execution.id)
+        })
+        .await;
+        assert!(persona_held(&fx, &execution.id));
+
+        // A restarted engine has only stored state to go on. The host says the
+        // session does not exist, but the spawn is unanswered and still deliverable.
+        let restarted = restarted(&fx, &env.coordinator, 1).await;
+        let sends_before = fx.provider.command_sends();
+        restarted.reconcile_ended_in_doubt_spokes().await;
+        assert!(
+            fx.provider.command_sends() > sends_before,
+            "the restart sweep must ask the host about the unanswered spawn"
+        );
+        restarted.reconcile_ended_in_doubt_spokes().await;
+        assert!(!released(&peer.commands()), "no release while the spawn is unanswered");
+        assert!(attention_open(&fx, &execution.id));
+        assert!(persona_held(&fx, &execution.id));
+
+        // The host's late answer shows the worker did start: it is stopped, and
+        // only then is the workspace released.
+        started.store(true, Ordering::SeqCst);
+        let spawn = peer
+            .commands()
+            .into_iter()
+            .find(|c| matches!(c.body, Some(command::Body::Spawn(_))))
+            .unwrap();
+        peer.answer_late(&spawn, answer(&spawn).unwrap()).await;
+        until("the hub to record the late spawn result", || {
+            fx.db.host_command_result(HOST, &spawn.command_id).unwrap().is_some()
+        })
+        .await;
+        until_async("the late worker to be stopped and workspace released", || async {
+            restarted.reconcile_ended_in_doubt_spokes().await;
+            released(&peer.commands())
+        })
+        .await;
+        assert!(stopped(&peer.commands()), "the late worker is stopped");
+        assert!(released(&peer.commands()), "released after the confirmed stop");
+        assert!(!persona_held(&fx, &execution.id), "persona released with the workspace");
+        assert!(!attention_open(&fx, &execution.id));
     })
     .await;
-    thaw_clock();
-    fx.db.lease_persona_for_execution(&execution.id).unwrap();
-    assert!(persona_held(&fx, &execution.id));
-    fx.db
-        .cancel_execution_with(
-            &execution.id,
-            CancelExecutionOpts {
-                reason: Some("operator cancel".into()),
-                queued_only: false,
-                record_failure_reason: false,
-            },
-        )
-        .unwrap();
-    until("the attention item to be raised", || attention_open(&fx, &execution.id)).await;
-    assert!(persona_held(&fx, &execution.id));
-
-    // A restarted engine has only stored state to go on. The host says the
-    // session does not exist, but the spawn is unanswered and still deliverable.
-    let restarted = restarted(&fx, &env.coordinator, 1).await;
-    let sends_before = fx.provider.command_sends();
-    restarted.reconcile_ended_in_doubt_spokes().await;
-    assert!(
-        fx.provider.command_sends() > sends_before,
-        "the restart sweep must ask the host about the unanswered spawn"
-    );
-    restarted.reconcile_ended_in_doubt_spokes().await;
-    assert!(!released(&peer.commands()), "no release while the spawn is unanswered");
-    assert!(attention_open(&fx, &execution.id));
-    assert!(persona_held(&fx, &execution.id));
-
-    // The host's late answer shows the worker did start: it is stopped, and
-    // only then is the workspace released.
-    started.store(true, Ordering::SeqCst);
-    let spawn = peer
-        .commands()
-        .into_iter()
-        .find(|c| matches!(c.body, Some(command::Body::Spawn(_))))
-        .unwrap();
-    peer.answer_late(&spawn, answer(&spawn).unwrap()).await;
-    for _ in 0..50 {
-        restarted.reconcile_ended_in_doubt_spokes().await;
-        if released(&peer.commands()) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(stopped(&peer.commands()), "the late worker is stopped");
-    assert!(released(&peer.commands()), "released after the confirmed stop");
-    assert!(!persona_held(&fx, &execution.id), "persona released with the workspace");
-    assert!(!attention_open(&fx, &execution.id));
 }
 
 #[tokio::test]
 async fn a_parked_running_spawn_is_reconciled_from_stored_state_after_a_restart() {
-    let fx = Fixture::with(workspace_slack(300)).await;
-    let env = env(&fx, 1).await;
-    let execution = triage(&fx, &env, "parked running spawn");
-    let peer = fx
-        .spoke(
-            Box::new(|command| {
-                if matches!(command.body, Some(command::Body::Spawn(_))) {
-                    None
-                } else {
-                    answer(command)
-                }
-            }),
-            None,
-            0,
+    while_frozen(async {
+        let fx = Fixture::with(workspace_slack(300)).await;
+        let env = env(&fx, 1).await;
+        let execution = triage(&fx, &env, "parked running spawn");
+        let peer = fx
+            .spoke(
+                Box::new(|command| {
+                    if matches!(command.body, Some(command::Body::Spawn(_))) {
+                        None
+                    } else {
+                        answer(command)
+                    }
+                }),
+                None,
+                0,
+            )
+            .await;
+        env.coordinator.kick();
+        until_ready_after_stored(
+            "the unanswered spawn to be stored",
+            || {
+                peer.commands()
+                    .iter()
+                    .any(|c| matches!(c.body, Some(command::Body::Spawn(_))))
+            },
+            "the spawn to be parked",
+            || attention_open(&fx, &execution.id),
         )
         .await;
-    env.coordinator.kick();
-    until_ready_after_stored(
-        "the unanswered spawn to be stored",
-        || {
-            peer.commands()
-                .iter()
-                .any(|c| matches!(c.body, Some(command::Body::Spawn(_))))
-        },
-        "the spawn to be parked",
-        || attention_open(&fx, &execution.id),
-    )
-    .await;
-    assert_eq!(
-        fx.db.get_execution(&execution.id).unwrap().status,
-        ExecutionStatus::Running
-    );
+        until_async("the parked launch to release its pool slot", || async {
+            env.pool.busy_count().await == 0
+        })
+        .await;
+        assert_eq!(
+            fx.db.get_execution(&execution.id).unwrap().status,
+            ExecutionStatus::Running
+        );
 
-    let restarted = restarted(&fx, &env.coordinator, 1).await;
-    restarted.reconcile_ended_in_doubt_spokes().await;
-    assert_never_failed(&fx, &execution.id);
-    assert_eq!(
-        fx.db.get_execution(&execution.id).unwrap().status,
-        ExecutionStatus::Running
-    );
-
-    let spawn = peer
-        .commands()
-        .into_iter()
-        .find(|c| matches!(c.body, Some(command::Body::Spawn(_))))
-        .unwrap();
-    peer.answer_late(&spawn, answer(&spawn).unwrap()).await;
-    for _ in 0..100 {
+        let restarted = restarted(&fx, &env.coordinator, 1).await;
         restarted.reconcile_ended_in_doubt_spokes().await;
-        if fx.db.open_spoke_assignment_for_pane_pid(HOST, 4242).unwrap().is_some()
-            && !attention_open(&fx, &execution.id)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(
-        fx.db.open_spoke_assignment_for_pane_pid(HOST, 4242).unwrap().is_some(),
-        "the late spawn result is reconciled onto the pane pid"
-    );
-    assert!(
-        !attention_open(&fx, &execution.id),
-        "the in-doubt attention is resolved"
-    );
-    assert_never_failed(&fx, &execution.id);
-    assert_eq!(
-        fx.db.get_execution(&execution.id).unwrap().status,
-        ExecutionStatus::Running
-    );
+        assert_never_failed(&fx, &execution.id);
+        assert_eq!(
+            fx.db.get_execution(&execution.id).unwrap().status,
+            ExecutionStatus::Running
+        );
+
+        let spawn = peer
+            .commands()
+            .into_iter()
+            .find(|c| matches!(c.body, Some(command::Body::Spawn(_))))
+            .unwrap();
+        peer.answer_late(&spawn, answer(&spawn).unwrap()).await;
+        until("the hub to record the late spawn result", || {
+            fx.db.host_command_result(HOST, &spawn.command_id).unwrap().is_some()
+        })
+        .await;
+        until_elapsed_while_idle(
+            "the resumed driver to reconcile the late spawn result",
+            || {
+                fx.db.open_spoke_assignment_for_pane_pid(HOST, 4242).unwrap().is_some()
+                    && !attention_open(&fx, &execution.id)
+            },
+            || command_idle(&fx),
+        )
+        .await;
+        assert!(
+            fx.db.open_spoke_assignment_for_pane_pid(HOST, 4242).unwrap().is_some(),
+            "the late spawn result is reconciled onto the pane pid"
+        );
+        assert!(
+            !attention_open(&fx, &execution.id),
+            "the in-doubt attention is resolved"
+        );
+        assert_never_failed(&fx, &execution.id);
+        assert_eq!(
+            fx.db.get_execution(&execution.id).unwrap().status,
+            ExecutionStatus::Running
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn a_spawn_that_resolved_alive_is_not_driven_again_by_the_sweep() {
-    let fx = Fixture::with(workspace_slack(300)).await;
-    let env = env(&fx, 1).await;
-    let execution = triage(&fx, &env, "resolved spawn");
-    let peer = fx
-        .spoke(
-            Box::new(|command| {
-                if matches!(command.body, Some(command::Body::Spawn(_))) {
-                    None
-                } else {
-                    answer(command)
-                }
-            }),
-            None,
-            0,
+    while_frozen(async {
+        let fx = Fixture::with(workspace_slack(300)).await;
+        let env = env(&fx, 1).await;
+        let execution = triage(&fx, &env, "resolved spawn");
+        let peer = fx
+            .spoke(
+                Box::new(|command| {
+                    if matches!(command.body, Some(command::Body::Spawn(_))) {
+                        None
+                    } else {
+                        answer(command)
+                    }
+                }),
+                None,
+                0,
+            )
+            .await;
+        env.coordinator.kick();
+        until_ready_after_stored(
+            "the spawn command to reach the spoke",
+            || {
+                peer.commands()
+                    .iter()
+                    .any(|c| matches!(c.body, Some(command::Body::Spawn(_))))
+            },
+            "the spawn to be parked",
+            || attention_open(&fx, &execution.id),
         )
         .await;
-    env.coordinator.kick();
-    until_ready_after_stored(
-        "the spawn command to reach the spoke",
-        || {
-            peer.commands()
-                .iter()
-                .any(|c| matches!(c.body, Some(command::Body::Spawn(_))))
-        },
-        "the spawn to be parked",
-        || attention_open(&fx, &execution.id),
-    )
-    .await;
-    let spawn = peer
-        .commands()
-        .into_iter()
-        .find(|c| matches!(c.body, Some(command::Body::Spawn(_))))
-        .unwrap();
-    peer.answer_late(&spawn, answer(&spawn).unwrap()).await;
-    until("the late spawn result to be reconciled", || {
-        fx.db.open_spoke_assignment_for_pane_pid(HOST, 4242).unwrap().is_some()
-    })
-    .await;
-    until("the in-doubt attention to resolve", || {
-        !attention_open(&fx, &execution.id)
-    })
-    .await;
-    until("the in-doubt flag to clear", || {
-        !fx.db.spoke_execution_in_doubt(&execution.id).unwrap()
-    })
-    .await;
+        let spawn = peer
+            .commands()
+            .into_iter()
+            .find(|c| matches!(c.body, Some(command::Body::Spawn(_))))
+            .unwrap();
+        peer.answer_late(&spawn, answer(&spawn).unwrap()).await;
+        until("the hub to record the late spawn result", || {
+            fx.db.host_command_result(HOST, &spawn.command_id).unwrap().is_some()
+        })
+        .await;
+        until_elapsed_while_idle(
+            "the late spawn result to be reconciled",
+            || fx.db.open_spoke_assignment_for_pane_pid(HOST, 4242).unwrap().is_some(),
+            || command_idle(&fx),
+        )
+        .await;
+        until("the in-doubt attention to resolve", || {
+            !attention_open(&fx, &execution.id)
+        })
+        .await;
+        until("the in-doubt flag to clear", || {
+            !fx.db.spoke_execution_in_doubt(&execution.id).unwrap()
+        })
+        .await;
 
-    let count = |peer: &Peer, f: fn(&Command) -> bool| peer.commands().iter().filter(|c| f(c)).count();
-    let spawns = count(&peer, |c| matches!(c.body, Some(command::Body::Spawn(_))));
-    let adopts = count(&peer, |c| matches!(c.body, Some(command::Body::Adopt(_))));
-    until("the launch run to finish", || {
-        fx.db.active_run_ids_for_execution(&execution.id).unwrap().is_empty()
+        let count = |peer: &Peer, f: fn(&Command) -> bool| peer.commands().iter().filter(|c| f(c)).count();
+        let spawns = count(&peer, |c| matches!(c.body, Some(command::Body::Spawn(_))));
+        let adopts = count(&peer, |c| matches!(c.body, Some(command::Body::Adopt(_))));
+        until("the launch run to finish", || {
+            fx.db.active_run_ids_for_execution(&execution.id).unwrap().is_empty()
+        })
+        .await;
+        let assignment = fx.db.spoke_assignment_for_execution(&execution.id).unwrap().unwrap();
+        let strand_flag = || {
+            fx.db
+                .set_spoke_in_doubt(&execution.id, assignment.assignment_generation, true)
+                .unwrap();
+            fx.db
+                .upsert_execution_attention(&execution.id, IN_DOUBT, "Unconfirmed assignment", "Awaiting host")
+                .unwrap();
+            assert!(attention_open(&fx, &execution.id));
+        };
+        strand_flag();
+        env.coordinator.reconcile_ended_in_doubt_spokes().await;
+        assert!(!fx.db.spoke_execution_in_doubt(&execution.id).unwrap());
+        assert!(!attention_open(&fx, &execution.id));
+        let restarted = restarted(&fx, &env.coordinator, 1).await;
+        strand_flag();
+        restarted.reconcile_ended_in_doubt_spokes().await;
+        assert!(!fx.db.spoke_execution_in_doubt(&execution.id).unwrap());
+        assert!(!attention_open(&fx, &execution.id));
+        // The sweep resumes a live execution's driver asynchronously, so being
+        // idle at this instant proves nothing. A driver that was started would
+        // show as driving or as a counted dispatch pass.
+        assert!(
+            !restarted.is_driving_execution(&execution.id),
+            "the sweep must not drive a worker that resolved alive"
+        );
+        assert_eq!(restarted.spoke_pass_starts(&execution.id), 0);
+        until("the healthy-worker sweep finished asking the host", || {
+            command_idle(&fx)
+        })
+        .await;
+        assert_eq!(
+            count(&peer, |c| matches!(c.body, Some(command::Body::Spawn(_)))),
+            spawns
+        );
+        assert_eq!(
+            count(&peer, |c| matches!(c.body, Some(command::Body::Adopt(_)))),
+            adopts
+        );
+        assert!(
+            !stopped(&peer.commands()),
+            "a healthy worker is not stopped by the sweep"
+        );
+        assert_eq!(
+            fx.db.get_execution(&execution.id).unwrap().status,
+            ExecutionStatus::Running
+        );
+        assert_never_failed(&fx, &execution.id);
     })
     .await;
-    let assignment = fx.db.spoke_assignment_for_execution(&execution.id).unwrap().unwrap();
-    let strand_flag = || {
-        fx.db
-            .set_spoke_in_doubt(&execution.id, assignment.assignment_generation, true)
-            .unwrap();
-        fx.db
-            .upsert_execution_attention(&execution.id, IN_DOUBT, "Unconfirmed assignment", "Awaiting host")
-            .unwrap();
-        assert!(attention_open(&fx, &execution.id));
-    };
-    strand_flag();
-    env.coordinator.reconcile_ended_in_doubt_spokes().await;
-    assert!(!fx.db.spoke_execution_in_doubt(&execution.id).unwrap());
-    assert!(!attention_open(&fx, &execution.id));
-    let restarted = restarted(&fx, &env.coordinator, 1).await;
-    strand_flag();
-    restarted.reconcile_ended_in_doubt_spokes().await;
-    assert!(!fx.db.spoke_execution_in_doubt(&execution.id).unwrap());
-    assert!(!attention_open(&fx, &execution.id));
-    // The sweep resumes a live execution's driver asynchronously, so being
-    // idle at this instant proves nothing. A driver that was started would
-    // show as driving or as a counted dispatch pass.
-    assert!(
-        !restarted.is_driving_execution(&execution.id),
-        "the sweep must not drive a worker that resolved alive"
-    );
-    assert_eq!(restarted.spoke_pass_starts(&execution.id), 0);
-    until("the healthy-worker sweep finished asking the host", || {
-        command_idle(&fx)
-    })
-    .await;
-    assert_eq!(
-        count(&peer, |c| matches!(c.body, Some(command::Body::Spawn(_)))),
-        spawns
-    );
-    assert_eq!(
-        count(&peer, |c| matches!(c.body, Some(command::Body::Adopt(_)))),
-        adopts
-    );
-    assert!(
-        !stopped(&peer.commands()),
-        "a healthy worker is not stopped by the sweep"
-    );
-    assert_eq!(
-        fx.db.get_execution(&execution.id).unwrap().status,
-        ExecutionStatus::Running
-    );
-    assert_never_failed(&fx, &execution.id);
 }
 
 #[tokio::test]
 async fn an_unanswered_spawn_still_in_pre_attention_retries_is_reconciled_after_a_restart() {
-    let fx = Fixture::with(workspace_slack(300)).await;
-    let env = env(&fx, 1).await;
-    let execution = triage(&fx, &env, "pre-attention spawn");
-    let peer = fx
-        .spoke(
-            Box::new(|command| {
-                if matches!(command.body, Some(command::Body::Spawn(_))) {
-                    None
-                } else {
-                    answer(command)
-                }
-            }),
-            None,
-            0,
+    while_frozen(async {
+        let fx = Fixture::with(workspace_slack(300)).await;
+        let env = env(&fx, 1).await;
+        let execution = triage(&fx, &env, "pre-attention spawn");
+        let peer = fx
+            .spoke(
+                Box::new(|command| {
+                    if matches!(command.body, Some(command::Body::Spawn(_))) {
+                        None
+                    } else {
+                        answer(command)
+                    }
+                }),
+                None,
+                0,
+            )
+            .await;
+        env.coordinator.kick();
+        until("the spawn to be sent", || {
+            peer.commands()
+                .iter()
+                .any(|c| matches!(c.body, Some(command::Body::Spawn(_))))
+        })
+        .await;
+        assert!(
+            !attention_open(&fx, &execution.id),
+            "the spawn is still in its pre-attention retries"
+        );
+
+        let restarted = restarted(&fx, &env.coordinator, 1).await;
+        restarted.reconcile_ended_in_doubt_spokes().await;
+        assert!(!attention_open(&fx, &execution.id));
+        assert_never_failed(&fx, &execution.id);
+
+        let spawn = peer
+            .commands()
+            .into_iter()
+            .find(|c| matches!(c.body, Some(command::Body::Spawn(_))))
+            .unwrap();
+        peer.answer_late(&spawn, answer(&spawn).unwrap()).await;
+        until("the hub to record the late spawn result", || {
+            fx.db.host_command_result(HOST, &spawn.command_id).unwrap().is_some()
+        })
+        .await;
+        until_elapsed_while_idle(
+            "the resumed driver to reconcile the late spawn result",
+            || {
+                fx.db.open_spoke_assignment_for_pane_pid(HOST, 4242).unwrap().is_some()
+                    && fx.db.active_run_ids_for_execution(&execution.id).unwrap().is_empty()
+            },
+            || command_idle(&fx),
         )
         .await;
-    freeze_clock();
-    env.coordinator.kick();
-    until("the spawn to be sent", || {
-        peer.commands()
-            .iter()
-            .any(|c| matches!(c.body, Some(command::Body::Spawn(_))))
+        assert_never_failed(&fx, &execution.id);
     })
     .await;
-    assert!(
-        !attention_open(&fx, &execution.id),
-        "the spawn is still in its pre-attention retries"
-    );
-
-    let restarted = restarted(&fx, &env.coordinator, 1).await;
-    restarted.reconcile_ended_in_doubt_spokes().await;
-    assert!(!attention_open(&fx, &execution.id));
-    assert_never_failed(&fx, &execution.id);
-    thaw_clock();
-
-    let spawn = peer
-        .commands()
-        .into_iter()
-        .find(|c| matches!(c.body, Some(command::Body::Spawn(_))))
-        .unwrap();
-    peer.answer_late(&spawn, answer(&spawn).unwrap()).await;
-    for _ in 0..50 {
-        restarted.reconcile_ended_in_doubt_spokes().await;
-        if fx.db.get_execution(&execution.id).unwrap().pre_start_failure_count > 0
-            || fx.db.get_execution(&execution.id).unwrap().status.is_terminal()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert_never_failed(&fx, &execution.id);
 }
 
 #[tokio::test]
 async fn a_cancelled_unanswered_lease_stays_open_until_a_late_grant_is_released() {
-    let fx = Fixture::with_frozen_liveness(workspace_slack(300)).await;
-    let env = env(&fx, 1).await;
-    let execution = triage(&fx, &env, "cancelled unanswered lease");
-    let show_lease = Arc::new(AtomicBool::new(false));
-    let script_show = Arc::clone(&show_lease);
-    let mut clock = FrozenClock::new();
-    let peer = guarded(fx.spoke(
-        Box::new(move |command| {
-            if is_lease(command) {
-                return None;
-            }
-            if matches!(&command.body, Some(command::Body::Workspace(op))
-                    if op.kind == i32::from(WorkspaceKind::ListWorkspaces))
-                && script_show.load(Ordering::SeqCst)
-            {
-                return Some(ok(
-                    command,
-                    Some(workspace(
-                        command,
-                        json!([{
-                            "workspace_id": "worker",
-                            "workspace_path": "/hosts/workspaces/worker",
-                            "state": "leased",
-                            "lease_id": "lease-1"
-                        }]),
-                    )),
-                ));
-            }
-            answer(command)
-        }),
-        None,
-        0,
-    ))
-    .await;
-    env.coordinator.kick();
-    fire_after_stored(
-        "the unanswered lease to be stored",
-        || peer.commands().iter().any(is_lease),
-        Duration::from_secs(5),
-    )
-    .await;
-    // Pulse interval is one hour; thaw so lease attention (assignment age)
-    // can be observed without the 2s pulse closing the stream.
-    clock.thaw();
-    until("the lease to be parked", || attention_open(&fx, &execution.id)).await;
-    fx.db
-        .cancel_execution_with(
-            &execution.id,
-            CancelExecutionOpts {
-                reason: Some("operator cancel".into()),
-                queued_only: false,
-                record_failure_reason: false,
-            },
+    while_frozen(async {
+        let fx = Fixture::with(workspace_slack(300)).await;
+        let env = env(&fx, 1).await;
+        let execution = triage(&fx, &env, "cancelled unanswered lease");
+        let show_lease = Arc::new(AtomicBool::new(false));
+        let script_show = Arc::clone(&show_lease);
+        let peer = fx
+            .spoke(
+                Box::new(move |command| {
+                    if is_lease(command) {
+                        return None;
+                    }
+                    if matches!(&command.body, Some(command::Body::Workspace(op))
+                            if op.kind == i32::from(WorkspaceKind::ListWorkspaces))
+                        && script_show.load(Ordering::SeqCst)
+                    {
+                        return Some(ok(
+                            command,
+                            Some(workspace(
+                                command,
+                                json!([{
+                                    "workspace_id": "worker",
+                                    "workspace_path": "/hosts/workspaces/worker",
+                                    "state": "leased",
+                                    "lease_id": "lease-1"
+                                }]),
+                            )),
+                        ));
+                    }
+                    answer(command)
+                }),
+                None,
+                0,
+            )
+            .await;
+        env.coordinator.kick();
+        until("the unanswered lease to be stored", || {
+            peer.commands().iter().any(is_lease) && fx.provider.command_waits_for("lease") == 1
+        })
+        .await;
+        wall_park(Duration::from_millis(220)).await;
+        elapse(Duration::from_secs(5) + TICK).await;
+        until("the lease to be parked", || attention_open(&fx, &execution.id)).await;
+        until_async("the parked attempt to release its pool slot", || async {
+            env.pool.busy_count().await == 0
+        })
+        .await;
+        fx.db
+            .cancel_execution_with(
+                &execution.id,
+                CancelExecutionOpts {
+                    reason: Some("operator cancel".into()),
+                    queued_only: false,
+                    record_failure_reason: false,
+                },
+            )
+            .unwrap();
+        env.coordinator.abort_driving_runs();
+        // The first pass releasing the per-repo lease permit kicks a second
+        // pass; if that retry already entered its lease wait before the cancel,
+        // drain it so the sweep below owns the stored command waiter.
+        if !command_idle(&fx) {
+            elapse(Duration::from_secs(5) + TICK).await;
+        }
+        until("in-flight pre-cancel lease retry drained", || {
+            command_idle(&fx) && !env.coordinator.scheduler_is_running()
+        })
+        .await;
+        expire_after_stored(
+            "reconcile lease wait armed",
+            || fx.provider.command_waits_for("lease") >= 1,
+            Duration::from_secs(5),
+            env.coordinator.reconcile_ended_in_doubt_spokes(),
         )
-        .unwrap();
-    env.coordinator.abort_driving_runs();
-    env.coordinator.reconcile_ended_in_doubt_spokes().await;
-    assert!(
-        attention_open(&fx, &execution.id),
-        "the lease is still unanswered: keep the item open"
-    );
-    assert!(!released(&peer.commands()));
+        .await;
+        assert!(
+            attention_open(&fx, &execution.id),
+            "the lease is still unanswered: keep the item open"
+        );
+        assert!(
+            fx.db.spoke_execution_in_doubt(&execution.id).unwrap(),
+            "reconciling an unanswered cancelled lease must keep in_doubt set"
+        );
+        assert!(!released(&peer.commands()));
 
-    let lease = peer.commands().into_iter().find(is_lease).unwrap();
-    show_lease.store(true, Ordering::SeqCst);
-    peer.answer_late(&lease, answer(&lease).unwrap()).await;
-    until_async("the late grant is released", || async {
-        env.coordinator.reconcile_ended_in_doubt_spokes().await;
-        released(&peer.commands()) && !attention_open(&fx, &execution.id)
+        let lease = peer.commands().into_iter().find(is_lease).unwrap();
+        show_lease.store(true, Ordering::SeqCst);
+        peer.answer_late(&lease, answer(&lease).unwrap()).await;
+        until("the hub to record the late lease grant", || {
+            fx.db.host_command_result(HOST, &lease.command_id).unwrap().is_some()
+        })
+        .await;
+        until_async("the late grant is released", || async {
+            env.coordinator.reconcile_ended_in_doubt_spokes().await;
+            released(&peer.commands()) && !attention_open(&fx, &execution.id)
+        })
+        .await;
     })
     .await;
 }
@@ -1368,12 +1445,11 @@ async fn a_cancelled_unanswered_lease_stays_open_until_a_late_grant_is_released(
 #[tokio::test]
 async fn a_lease_in_doubt_does_not_stop_another_execution_from_leasing_on_a_second_host() {
     // The clock stays held and the fixture's liveness pulse cannot fire, so
-    // only the explicit advances below expire a command. Firing the 5s lease
-    // deadline on the default 2s pulse would close the stream; the 90s lease
-    // backstop would also fire if virtual time ran ahead of persist.
-    freeze_clock();
-    guarded(async {
-        let fx = Fixture::with_frozen_liveness(workspace_slack(300)).await;
+    // only the explicit advances below expire a command. Both initial attempts
+    // store their lease commands before any virtual time moves, so the 5 s
+    // advance cannot expire a sibling's answered `EnsureRepo`.
+    while_frozen(async {
+        let fx = Fixture::with(workspace_slack(300)).await;
         let env = env(&fx, 3).await;
         let parked = [triage(&fx, &env, "first"), triage(&fx, &env, "second")];
         let peer = fx
@@ -1384,36 +1460,18 @@ async fn a_lease_in_doubt_does_not_stop_another_execution_from_leasing_on_a_seco
             )
             .await;
         env.coordinator.kick();
-        // Observe the first stored lease before any virtual time passes.
-        // HOST_SLOTS is 1: the first attempt must park before the second
-        // persist can start. Advance only until that stored command parks,
-        // then hold the clock while the second persist runs so the 5s
-        // command deadline cannot overtake it.
-        until("the first unanswered lease to be stored", || {
-            peer.commands().iter().any(is_lease)
+        until("both unanswered leases to be stored", || {
+            assert_parked_never_failed(&fx, &parked);
+            peer.commands().iter().filter(|c| is_lease(c)).count() == 2 && fx.provider.command_waits_for("lease") == 2
         })
         .await;
-        until_elapsed("the first unanswered lease to park", || {
+        wall_park(Duration::from_millis(220)).await;
+        elapse(Duration::from_secs(5) + TICK).await;
+        until("both unanswered leases to be parked with attention", || {
             assert_parked_never_failed(&fx, &parked);
-            parked_without_charge(&fx, &parked[0].id)
-        })
-        .await;
-        // The park arms a 100 ms retry kick. Expire that timer, then wait
-        // with the clock held so the second persist cannot be overtaken by
-        // the 5s command deadline. Kick on each poll: a one-shot kick can
-        // be consumed while HOST_SLOTS=1 is still held, and `until` never
-        // moves the clock.
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_millis(100) + TICK).await;
-        until("the second unanswered lease to be stored", || {
-            env.coordinator.kick();
-            assert_parked_never_failed(&fx, &parked);
-            peer.commands().iter().filter(|c| is_lease(c)).count() >= 2
-        })
-        .await;
-        until_elapsed("both unanswered leases to be parked", || {
-            assert_parked_never_failed(&fx, &parked);
-            parked.iter().all(|e| attention_open(&fx, &e.id))
+            parked
+                .iter()
+                .all(|e| parked_without_charge(&fx, &e.id) && attention_open(&fx, &e.id))
         })
         .await;
         fx.db.set_host_enabled(HOST, false).unwrap();
@@ -1421,11 +1479,8 @@ async fn a_lease_in_doubt_does_not_stop_another_execution_from_leasing_on_a_seco
         let other = fx.spoke_as("other", Box::new(answer), None, 0).await;
         let third = triage(&fx, &env, "third");
         // Placement on the second host answers immediately. Hold the clock
-        // across persist and delivery: advancing here would spend virtual
-        // time against the 300 ms Spawn deadline while real I/O is still
-        // in flight. The park-delay timers were expired above. Kick on
-        // each poll so a wake consumed while the first host's slot is
-        // still draining is retried.
+        // across persist and delivery so virtual time is never spent against
+        // the 300 ms Spawn deadline while real I/O is in flight.
         until("the third execution to lease and spawn on the other host", || {
             env.coordinator.kick();
             assert_parked_never_failed(&fx, &parked);
@@ -1449,182 +1504,202 @@ async fn a_lease_in_doubt_does_not_stop_another_execution_from_leasing_on_a_seco
 
 #[tokio::test]
 async fn a_hung_in_doubt_adopt_does_not_stall_the_scheduler_heartbeat() {
-    let fx = Fixture::with_frozen_liveness(short(5_000)).await;
-    let env = env(&fx, 2).await;
-    let first = triage(&fx, &env, "hung adopt");
-    let first_id = first.id.clone();
-    let _clock = FrozenClock::new();
-    let peer = guarded(fx.spoke(
-        Box::new(move |command| match &command.body {
-            Some(command::Body::Spawn(_)) if run_of(command) == first_id => {
-                Some(refused(command, ResultCode::OutcomeUncertain, "interrupted launch"))
-            }
-            Some(command::Body::Adopt(_)) if run_of(command) == first_id => None,
-            _ => answer(command),
-        }),
-        None,
-        0,
-    ))
-    .await;
-    env.coordinator.kick();
-    until("the first spawn to be stored", || {
-        peer.commands()
-            .iter()
-            .any(|c| matches!(c.body, Some(command::Body::Spawn(_))) && run_of(c) == first.id)
-    })
-    .await;
-    until("the launch Adopt wait is armed", || {
-        fx.provider.command_waits_for("adopt") >= 1
-    })
-    .await;
-    elapse(Duration::from_millis(5_000) + TICK).await;
-    until("the first spawn to be parked", || attention_open(&fx, &first.id)).await;
-    fx.db
-        .cancel_execution_with(
-            &first.id,
-            CancelExecutionOpts {
-                reason: Some("operator cancel".into()),
-                queued_only: false,
-                record_failure_reason: false,
-            },
-        )
-        .unwrap();
-    env.coordinator.abort_driving_runs();
-    until_async("the first execution released its pool slot", || async {
-        env.pool.busy_count().await == 0
-    })
-    .await;
-    until("the first execution's commands drained", || command_idle(&fx)).await;
-    until("the scheduler drained after abort", || {
-        !env.coordinator.scheduler_is_running() && !env.coordinator.scheduler_wakeup_pending()
-    })
-    .await;
-    until("the in-doubt sweep is idle before the heartbeat", || {
-        !env.coordinator.in_doubt_sweep_is_running()
-    })
-    .await;
-    until("the first execution is no longer driving", || {
-        !env.coordinator.is_driving_execution(&first.id)
-    })
-    .await;
-    assert!(
-        fx.db.spoke_assignment_needs_recovery(&first.id).unwrap(),
-        "heartbeat reconcile must still see the cancelled in-doubt assignment"
-    );
-    fx.add_spoke_host("other", 8);
-    let other = guarded(fx.spoke_as("other", Box::new(answer), None, 0)).await;
-    let second = triage(&fx, &env, "stranded ready");
-    let spawned = || {
-        other
-            .commands()
-            .iter()
-            .any(|c| matches!(c.body, Some(command::Body::Spawn(_))) && run_of(c) == second.id)
-            || peer
+    while_frozen(async {
+        let fx = Fixture::with(short(5_000)).await;
+        let env = env(&fx, 2).await;
+        let first = triage(&fx, &env, "hung adopt");
+        let first_id = first.id.clone();
+        let peer = fx
+            .spoke(
+                Box::new(move |command| match &command.body {
+                    Some(command::Body::Spawn(_)) if run_of(command) == first_id => {
+                        Some(refused(command, ResultCode::OutcomeUncertain, "interrupted launch"))
+                    }
+                    Some(command::Body::Adopt(_)) if run_of(command) == first_id => None,
+                    _ => answer(command),
+                }),
+                None,
+                0,
+            )
+            .await;
+        env.coordinator.kick();
+        until("the first spawn to be stored", || {
+            peer.commands()
+                .iter()
+                .any(|c| matches!(c.body, Some(command::Body::Spawn(_))) && run_of(c) == first.id)
+        })
+        .await;
+        until("the launch Adopt command to reach the spoke", || {
+            peer.commands()
+                .iter()
+                .any(|c| matches!(c.body, Some(command::Body::Adopt(_))) && run_of(c) == first.id)
+                && fx.provider.command_waits_for("adopt") >= 1
+        })
+        .await;
+        elapse(Duration::from_millis(5_000) + TICK).await;
+        until("the first spawn to be parked", || attention_open(&fx, &first.id)).await;
+        // Wait for `park_in_doubt_spawn` to finish releasing the pool slot
+        // before aborting the driving task: `attention_open` is written
+        // synchronously before `release_worker_if_execution(...).await`, so
+        // aborting earlier strands the pool claim forever.
+        until_async("the first execution released its pool slot", || async {
+            env.pool.busy_count().await == 0
+        })
+        .await;
+        fx.db
+            .cancel_execution_with(
+                &first.id,
+                CancelExecutionOpts {
+                    reason: Some("operator cancel".into()),
+                    queued_only: false,
+                    record_failure_reason: false,
+                },
+            )
+            .unwrap();
+        env.coordinator.abort_driving_runs();
+        until("the first execution's commands drained", || command_idle(&fx)).await;
+        until("the scheduler drained after abort", || {
+            !env.coordinator.scheduler_is_running() && !env.coordinator.scheduler_wakeup_pending()
+        })
+        .await;
+        until("the in-doubt sweep is idle before the heartbeat", || {
+            !env.coordinator.in_doubt_sweep_is_running()
+        })
+        .await;
+        until("the first execution is no longer driving", || {
+            !env.coordinator.is_driving_execution(&first.id)
+        })
+        .await;
+        assert!(
+            fx.db.spoke_assignment_needs_recovery(&first.id).unwrap(),
+            "heartbeat reconcile must still see the cancelled in-doubt assignment"
+        );
+        // Take the original host out of new placement before the heartbeat
+        // kicks `second`, without tearing down the stream the hung Adopt uses.
+        fx.db.set_host_enabled(HOST, false).unwrap();
+        fx.add_spoke_host("other", 8);
+        let other = fx.spoke_as("other", Box::new(answer), None, 0).await;
+        let second = triage(&fx, &env, "stranded ready");
+        let spawned = || {
+            other
                 .commands()
                 .iter()
                 .any(|c| matches!(c.body, Some(command::Body::Spawn(_))) && run_of(c) == second.id)
-    };
-    assert!(
-        !spawned(),
-        "the stranded row must still be undispatched before the heartbeat"
-    );
-    // After drain, no Adopt is in flight. The heartbeat's own reconcile
-    // must enter a new Adopt wait; historical sends from the first launch
-    // do not count.
-    let adopt_sends_before = fx.provider.command_sends_for("adopt");
-    let heartbeat_adopt_wait =
-        || fx.provider.command_waits_for("adopt") >= 1 && fx.provider.command_sends_for("adopt") > adopt_sends_before;
-    let beats_before = env.coordinator.heartbeat_beats();
-    let _handle = env.coordinator.spawn_scheduler_heartbeat(Duration::from_millis(80));
-    let beat = Duration::from_millis(80);
-    // Advance until the heartbeat loop actually runs, then wait on wall
-    // time for send_command. A 1:1 virtual/wall wait would expire the 5s
-    // in-doubt sweep timeout before Adopt is entered under load.
-    until_elapsed("the first heartbeat beat", || {
-        env.coordinator.heartbeat_beats() > beats_before
-    })
-    .await;
-    until("heartbeat Adopt wait to be armed", heartbeat_adopt_wait).await;
-    // Adopt is in flight on the original host. Take that host out of
-    // placement so the stranded row must go to `other`, without tearing
-    // down the stream the hung Adopt still uses.
-    fx.db.set_host_enabled(HOST, false).unwrap();
-    for _ in 0..3 {
+                || peer
+                    .commands()
+                    .iter()
+                    .any(|c| matches!(c.body, Some(command::Body::Spawn(_))) && run_of(c) == second.id)
+        };
+        assert!(
+            !spawned(),
+            "the stranded row must still be undispatched before the heartbeat"
+        );
+        // After drain, no Adopt is in flight. The heartbeat's own reconcile
+        // must enter a new Adopt wait; historical sends from the first launch
+        // do not count. Because the first Adopt is still unanswered and
+        // already receipted on this stream, `refresh_host_probe` reuses that
+        // stored command id rather than delivering a second wire frame.
+        let adopt_sends_before = fx.provider.command_sends_for("adopt");
+        let heartbeat_adopt_wait = || {
+            fx.provider.command_waits_for("adopt") >= 1 && fx.provider.command_sends_for("adopt") > adopt_sends_before
+        };
+        let beats_before = env.coordinator.heartbeat_beats();
+        let handle = env.coordinator.spawn_scheduler_heartbeat(Duration::from_millis(80));
+        let beat = Duration::from_millis(80);
+        // Advance until the heartbeat loop actually runs, then wait on wall
+        // time for send_command. A 1:1 virtual/wall wait would expire the 5s
+        // in-doubt sweep timeout before Adopt is entered under load.
+        until_elapsed("the first heartbeat beat", || {
+            env.coordinator.heartbeat_beats() > beats_before
+        })
+        .await;
+        until("heartbeat Adopt wait to be armed", heartbeat_adopt_wait).await;
+        for _ in 0..3 {
+            assert!(
+                heartbeat_adopt_wait(),
+                "the second row must spawn while the heartbeat's Adopt is still waiting"
+            );
+            elapse(beat).await;
+        }
+        until("a stranded ready row to be re-kicked by the heartbeat", spawned).await;
         assert!(
             heartbeat_adopt_wait(),
             "the second row must spawn while the heartbeat's Adopt is still waiting"
         );
-        elapse(beat).await;
-    }
-    until("a stranded ready row to be re-kicked by the heartbeat", spawned).await;
-    assert!(
-        heartbeat_adopt_wait(),
-        "the second row must spawn while the heartbeat's Adopt is still waiting"
-    );
-    // `until(spawned)` runs under a frozen clock, so the Adopt deadline
-    // cannot expire while that wait is in flight.
+        handle.abort();
+    })
+    .await;
 }
 
 mod recovery;
 
 #[tokio::test]
 async fn rejected_dialog_spawn_parks_task_without_bouncing_to_todo() {
-    let fx = Fixture::with(workspace_slack(300)).await;
-    let env = env(&fx, 1).await;
-    let task = fx
-        .db
-        .create_chore(
-            boss_protocol::CreateChoreInput::builder()
-                .product_id(&env.product_id)
-                .name("Dialog refused spawn")
-                .autostart(false)
-                .build(),
-        )
-        .unwrap();
-    let execution = fx
-        .db
-        .request_execution(
-            boss_protocol::RequestExecutionInput::builder()
-                .work_item_id(&task.id)
-                .build(),
-        )
-        .unwrap();
-    let peer = fx
-        .spoke(
-            Box::new(|command| {
-                if matches!(command.body, Some(command::Body::Spawn(_))) {
-                    let reason = boss_tmux::BlockingDialogOnScreen {
-                        marker: "Do you want to proceed?".into(),
+    while_frozen(async {
+        let fx = Fixture::with(workspace_slack(300)).await;
+        let env = env(&fx, 1).await;
+        let task = fx
+            .db
+            .create_chore(
+                boss_protocol::CreateChoreInput::builder()
+                    .product_id(&env.product_id)
+                    .name("Dialog refused spawn")
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        let execution = fx
+            .db
+            .request_execution(
+                boss_protocol::RequestExecutionInput::builder()
+                    .work_item_id(&task.id)
+                    .build(),
+            )
+            .unwrap();
+        let peer = fx
+            .spoke(
+                Box::new(|command| {
+                    if matches!(command.body, Some(command::Body::Spawn(_))) {
+                        let reason = boss_tmux::BlockingDialogOnScreen {
+                            marker: "Do you want to proceed?".into(),
+                        }
+                        .to_string();
+                        Some(refused(command, ResultCode::Rejected, &reason))
+                    } else if matches!(command.body, Some(command::Body::Stop(_))) {
+                        Some(ok(command, Some(pane(PaneLife::Exited))))
+                    } else {
+                        answer(command)
                     }
-                    .to_string();
-                    Some(refused(command, ResultCode::Rejected, &reason))
-                } else if matches!(command.body, Some(command::Body::Stop(_))) {
-                    Some(ok(command, Some(pane(PaneLife::Exited))))
-                } else {
-                    answer(command)
-                }
-            }),
-            None,
-            0,
-        )
+                }),
+                None,
+                0,
+            )
+            .await;
+        env.coordinator.kick();
+        until("dialog spawn to fail", || {
+            fx.db.get_execution(&execution.id).unwrap().status == ExecutionStatus::Failed
+        })
         .await;
-    env.coordinator.kick();
-    until("dialog spawn to fail", || {
-        fx.db.get_execution(&execution.id).unwrap().status == ExecutionStatus::Failed
+        let boss_protocol::WorkItem::Chore(task) = fx.db.get_work_item(&task.id).unwrap() else {
+            panic!("expected chore")
+        };
+        assert_eq!(task.status, boss_protocol::TaskStatus::Blocked);
+        assert_eq!(task.blocked_reason.as_deref(), Some("worker_failed"));
+        assert_eq!(task.dispatch_failed_reason, None);
+        let basis: String = fx
+            .db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT basis FROM task_status_audit WHERE work_item_id = ?1 AND property = 'blocked_reason' ORDER BY id DESC LIMIT 1",
+                [&task.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(basis, "blocking_dialog_on_screen");
+        assert!(task.blocked_detail.unwrap().contains("Do you want to proceed?"));
+        drop(peer);
+        env.coordinator.abort_driving_runs();
     })
     .await;
-    let boss_protocol::WorkItem::Chore(task) = fx.db.get_work_item(&task.id).unwrap() else {
-        panic!("expected chore")
-    };
-    assert_eq!(task.status, boss_protocol::TaskStatus::Blocked);
-    assert_eq!(task.blocked_reason.as_deref(), Some("worker_failed"));
-    assert_eq!(task.dispatch_failed_reason, None);
-    let basis: String = fx.db.connect().unwrap().query_row(
-        "SELECT basis FROM task_status_audit WHERE work_item_id = ?1 AND property = 'blocked_reason' ORDER BY id DESC LIMIT 1",
-        [&task.id], |row| row.get(0),
-    ).unwrap();
-    assert_eq!(basis, "blocking_dialog_on_screen");
-    assert!(task.blocked_detail.unwrap().contains("Do you want to proceed?"));
-    drop(peer);
-    env.coordinator.abort_driving_runs();
 }

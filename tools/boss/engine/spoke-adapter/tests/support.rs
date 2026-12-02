@@ -121,7 +121,7 @@ impl Drop for FrozenClock {
 /// `tokio::time::sleep` would freeze. A `spawn_blocking` task inhibits tokio's
 /// paused-clock auto-advance for as long as it runs, so awaiting one keeps
 /// virtual time still without keeping the runtime thread busy.
-async fn wall_park(dur: Duration) {
+pub(crate) async fn wall_park(dur: Duration) {
     tokio::task::spawn_blocking(move || std::thread::sleep(dur))
         .await
         .expect("wall-clock park");
@@ -158,10 +158,8 @@ async fn guarded_at<T>(
 pub(crate) fn while_frozen<T>(operation: impl std::future::Future<Output = T>) -> impl std::future::Future<Output = T> {
     let armed_at = std::panic::Location::caller();
     async move {
-        freeze_clock();
-        let result = guarded_at(armed_at, operation).await;
-        thaw_clock();
-        result
+        let _clock = FrozenClock::new();
+        guarded_at(armed_at, operation).await
     }
 }
 
@@ -222,8 +220,9 @@ async fn advance_in_steps(by: Duration) {
     }
 }
 
-/// Advance virtual time by `by` in small steps so pulse I/O can run between
-/// ticks. Pauses if needed and resumes only if this call paused.
+/// Advance virtual time by `by` in small steps so tasks woken by one timer
+/// run before the next fires. Pauses if needed and resumes only if this call
+/// paused.
 pub(crate) async fn elapse(by: Duration) {
     if clock_frozen() {
         advance_in_steps(by).await;
@@ -256,6 +255,49 @@ pub(crate) async fn until_elapsed(what: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
+/// Advance virtual time until `ready`, but only while `idle` says no command
+/// is in flight. Use when every command the wait sends is answered and what
+/// separates one attempt from the next is a poll timer: an answered command
+/// then never has virtual time spent against its deadline, however long its
+/// round trip takes on wall time. The clock must already be paused.
+pub(crate) async fn until_elapsed_while_idle(
+    what: &str,
+    mut ready: impl FnMut() -> bool,
+    mut idle: impl FnMut() -> bool,
+) {
+    debug_assert!(clock_frozen());
+    let deadline = std::time::Instant::now() + WAIT;
+    while !ready() {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+        pace_io().await;
+        if !ready() && idle() {
+            tokio::time::advance(TICK).await;
+        }
+    }
+}
+
+/// Await `call`, which sends a command the scripted host never answers, and
+/// fire that command's `deadline` on virtual time once `stored` says it is on
+/// the wire (or, for a stored command that is not delivered again, that its
+/// wait is armed). Nothing else moves the clock, so every answered command
+/// `call` sends first keeps its whole deadline. The clock must already be
+/// paused.
+pub(crate) async fn expire_after_stored<T>(
+    stored_what: &str,
+    stored: impl FnMut() -> bool,
+    deadline: Duration,
+    call: impl std::future::Future<Output = T>,
+) -> T {
+    debug_assert!(clock_frozen());
+    let fire = async {
+        until(stored_what, stored).await;
+        // Cross the timer wheel's millisecond rounding as well as the deadline.
+        elapse(deadline + TICK).await;
+    };
+    let (result, ()) = tokio::join!(call, fire);
+    result
+}
+
 /// Freeze timers until `stored` (command on the wire), then advance virtual
 /// time until `ready` (retries exhausted, parked, attention). Use when `ready`
 /// is driven by tokio timers, not wall-clock assignment age.
@@ -270,28 +312,18 @@ pub(crate) async fn until_ready_after_stored(
     until_elapsed(ready_what, ready).await;
 }
 
-/// Freeze timers until `stored`, fire `deadline` once, then thaw if this
-/// call paused the clock. Use when the next wait is wall-clock (lease
-/// `attention_after` is assignment age).
-pub(crate) async fn fire_after_stored(stored_what: &str, stored: impl FnMut() -> bool, deadline: Duration) {
-    let _clock = (!clock_frozen()).then(FrozenClock::new);
-    until(stored_what, stored).await;
-    elapse(deadline).await;
-}
-
-/// Freeze until spawn is stored and the pane pid is recorded, then advance
-/// virtual time until the prompt wait arms a Stop send. Persist still runs
-/// on wall time while the clock stays frozen, so the Stop deadline is not
-/// racing persist. Fire `deadline` once the Stop is stored. The returned
-/// guard keeps the clock frozen and thaws on drop.
+/// Wait on a paused clock until spawn is stored and the pane pid is recorded,
+/// then advance virtual time until the prompt wait arms a Stop send. Persist
+/// still runs on wall time while the clock stays frozen, so the Stop deadline
+/// is not racing persist. Fire `deadline` once the Stop is stored.
 pub(crate) async fn fire_unconfirmed_stop_after_answered_spawn(
     mut spawn_stored: impl FnMut() -> bool,
     mut pane_pid: impl FnMut() -> bool,
     mut stop_send_armed: impl FnMut() -> bool,
     mut stop_stored: impl FnMut() -> bool,
     deadline: Duration,
-) -> FrozenClock {
-    let clock = FrozenClock::new();
+) {
+    debug_assert!(clock_frozen());
     until("spawn command stored", &mut spawn_stored).await;
     until("pane pid recorded before prompt wait", &mut pane_pid).await;
     // Pane pid is recorded before `confirm_prompt_accepted_or_reap` starts
@@ -311,69 +343,17 @@ pub(crate) async fn fire_unconfirmed_stop_after_answered_spawn(
     }
     until("unconfirmed stop stored", &mut stop_stored).await;
     elapse(deadline + TICK).await;
-    clock
 }
 
-/// Kick until `done` is true, firing `deadline` once per in-flight command
-/// wait. `started` / `completed` detect that a pass actually ran this kick;
-/// `done` is the outer stop condition (for example every execution's
-/// completion delta reaching the pre-start budget).
-pub(crate) async fn drive_kicked_deadline_passes(
-    kick: impl Fn(),
-    mut started: impl FnMut() -> u64,
-    mut completed: impl FnMut() -> u64,
-    mut waiting: impl FnMut() -> bool,
-    mut idle: impl FnMut() -> bool,
-    deadline: Duration,
-    mut done: impl FnMut() -> bool,
-) {
-    let _clock = (!clock_frozen()).then(FrozenClock::new);
-    while !done() {
-        let start_before = started();
-        let complete_before = completed();
-        kick();
-        until("a dispatch pass started", || {
-            started() > start_before || waiting() || completed() > complete_before
-        })
-        .await;
-        until("the pass armed a command wait or completed", || {
-            waiting() || completed() > complete_before
-        })
-        .await;
-        loop {
-            while waiting() {
-                elapse(deadline + TICK).await;
-            }
-            if completed() > complete_before {
-                break;
-            }
-            until("the dispatch pass finished its command wait or completed", || {
-                idle() || completed() > complete_before || waiting()
-            })
-            .await;
-            if completed() > complete_before {
-                break;
-            }
-            if waiting() {
-                continue;
-            }
-            break;
-        }
-        until("the dispatch pass completed parking or a local failure", || {
-            completed() > complete_before
-        })
-        .await;
-    }
-}
-
-/// Drive `passes` distinct retry/poll cycles. Each cycle waits for a new
-/// pass start, fires any armed command wait, then waits for that pass's
-/// parking/result update (or local failure).
+/// Drive `passes` distinct retry/poll cycles whose retry target is an
+/// unanswered command (`unanswered_waiting`). Each cycle steps virtual time
+/// only until the pass starts, waits on wall time until the unanswered
+/// command's wait is armed, expires `deadline`, and waits on wall time for the
+/// pass to finish parking.
 pub(crate) async fn drive_poll_deadline_passes(
     mut started: impl FnMut() -> u64,
     mut completed: impl FnMut() -> u64,
-    mut waiting: impl FnMut() -> bool,
-    mut idle: impl FnMut() -> bool,
+    mut unanswered_waiting: impl FnMut() -> bool,
     deadline: Duration,
     passes: usize,
 ) {
@@ -383,31 +363,15 @@ pub(crate) async fn drive_poll_deadline_passes(
         let start_before = started();
         let complete_before = completed();
         until_elapsed("a poll pass started", || {
-            started() > start_before || waiting() || completed() > complete_before
+            started() > start_before || unanswered_waiting() || completed() > complete_before
         })
         .await;
-        until("the poll armed a command wait or completed", || {
-            waiting() || completed() > complete_before
+        until("the poll armed its unanswered command wait or completed", || {
+            unanswered_waiting() || completed() > complete_before
         })
         .await;
-        loop {
-            while waiting() {
-                elapse(deadline + TICK).await;
-            }
-            if completed() > complete_before {
-                break;
-            }
-            until("the poll finished its command wait or completed", || {
-                idle() || completed() > complete_before || waiting()
-            })
-            .await;
-            if completed() > complete_before {
-                break;
-            }
-            if waiting() {
-                continue;
-            }
-            break;
+        if unanswered_waiting() {
+            elapse(deadline + TICK).await;
         }
         until("the poll completed parking or a local failure", || {
             completed() > complete_before
@@ -720,7 +684,6 @@ pub struct Fixture {
     pub stop_submissions: Arc<AtomicU64>,
     pub provider: Arc<SpokeHostAdapterProvider>,
     pub manager: StreamManager,
-    frozen_liveness: bool,
     legacy: Arc<Legacy>,
     dialer: Endpoint,
     server: tokio::task::JoinHandle<()>,
@@ -733,12 +696,7 @@ pub struct Fixture {
 
 impl Fixture {
     pub async fn new() -> Self {
-        Self::with(
-            SpokeAdapterConfig::builder()
-                .command_deadline(Duration::from_secs(5))
-                .build(),
-        )
-        .await
+        Self::with(SpokeAdapterConfig::builder().build()).await
     }
 
     pub async fn with(config: SpokeAdapterConfig) -> Self {
@@ -746,18 +704,17 @@ impl Fixture {
     }
 
     /// A hub that offers `contracts` instead of the first-release set.
+    ///
+    /// Stream liveness is not what these tests exercise, and the hub decides
+    /// it on tokio timers, so no fixture leaves it to the wall clock: a stall
+    /// on the test's one runtime thread would otherwise be charged to a spoke
+    /// that answered in time, and the stream every later command needs would
+    /// be closed. Each stream's immediate first pulse is settled on a paused
+    /// clock before its peer is returned (see [`Fixture::spoke_as_contracts`]),
+    /// and the next pulse is an hour away, beyond any test's explicit clock
+    /// advances. `spoke-stream`'s own tests cover periodic pulses and a
+    /// challenge that goes unanswered.
     pub async fn with_hub_contracts(config: SpokeAdapterConfig, contracts: Contracts) -> Self {
-        Self::build(config, contracts, Duration::from_secs(2)).await
-    }
-
-    /// A fixture that drains the immediate first pulse before returning a peer,
-    /// then keeps periodic pulses beyond the test's explicit clock advances.
-    /// The pulse timeout is unchanged.
-    pub async fn with_frozen_liveness(config: SpokeAdapterConfig) -> Self {
-        Self::build(config, Contracts::first_release(), Duration::from_secs(3600)).await
-    }
-
-    async fn build(config: SpokeAdapterConfig, contracts: Contracts, pulse_interval: Duration) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(WorkDb::open(dir.path().join("work.db")).unwrap());
         let mut params = CertificateParams::default();
@@ -797,7 +754,7 @@ impl Fixture {
                 .max_hosts(4)
                 .max_pending(8)
                 .hello_timeout(Duration::from_secs(2))
-                .pulse_interval(pulse_interval)
+                .pulse_interval(Duration::from_secs(3600))
                 .pulse_timeout(Duration::from_secs(1))
                 .contracts(contracts)
                 .build(),
@@ -848,7 +805,6 @@ impl Fixture {
             .db(db)
             .provider(Arc::new(provider))
             .manager(manager)
-            .frozen_liveness(pulse_interval == Duration::from_secs(3600))
             .legacy(legacy)
             .dialer(dialer)
             .server(server)
@@ -979,12 +935,18 @@ impl Fixture {
         })
         .await
         .unwrap();
+        let _clock = (!clock_frozen()).then(FrozenClock::new);
         let channel = connect_within_step(self.dialer.connect()).await;
         let mut incoming =
             connect_within_step(spoke_hub_client::SpokeHubClient::new(channel).connect(ReceiverStream::new(rx)))
                 .await
                 .into_inner();
-        incoming.message().await.unwrap().unwrap().body.expect("hub frame")
+        guarded(incoming.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .body
+            .expect("hub frame")
     }
 
     pub async fn spoke_contracts(
@@ -1050,12 +1012,17 @@ impl Fixture {
         })
         .await
         .unwrap();
+        // The hub bounds the Hello and the first pulse with tokio timers. Hold
+        // the clock from before the dial until that pulse is settled, so only
+        // an explicit advance can expire either, and thaw afterwards if this
+        // call paused it.
+        let _clock = (!clock_frozen()).then(FrozenClock::new);
         let channel = connect_within_step(dialer.connect()).await;
         let mut incoming =
             connect_within_step(spoke_hub_client::SpokeHubClient::new(channel).connect(ReceiverStream::new(rx)))
                 .await
                 .into_inner();
-        let Some(hub_frame::Body::Welcome(welcome)) = incoming.message().await.unwrap().unwrap().body else {
+        let Some(hub_frame::Body::Welcome(welcome)) = guarded(incoming.message()).await.unwrap().unwrap().body else {
             panic!("expected a welcome")
         };
         let seen: Arc<Mutex<Vec<Command>>> = Arc::default();
@@ -1109,11 +1076,7 @@ impl Fixture {
             .task(task)
             .liveness(liveness)
             .build();
-        if self.frozen_liveness {
-            // Settling advances virtual time, so the clock must be paused.
-            let _clock = (!clock_frozen()).then(FrozenClock::new);
-            peer.settle_initial_pulse().await;
-        }
+        peer.settle_initial_pulse().await;
         peer
     }
 }

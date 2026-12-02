@@ -148,58 +148,66 @@ async fn same_workspace_basename_does_not_cross_stores() {
 
 #[tokio::test]
 async fn lost_release_reply_resolves_on_reconnect_without_releasing_again() {
-    for kind in [Kind::Release, Kind::ReleaseWithReset, Kind::ForceRelease] {
-        // Lease is answered; Release is left unanswered so `command_deadline`
-        // must fire before the reconnect path runs. Lease and Release share
-        // that field, so the deadline is load-tolerant (5s) rather than short:
-        // a slow Lease reply must not panic the setup before the unanswered
-        // Release is exercised. The cost is one 5s wait per release kind.
-        let fx = Fixture::with(workspace_slack(5_000)).await;
-        fx.ready(HOST);
-        let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
-        let first = fx
-            .spoke(
-                Box::new(|c| {
-                    if workspace_kind(c) == Some(Kind::Lease) {
-                        standard(c)
-                    } else {
-                        None
-                    }
-                }),
-                None,
-                0,
+    while_frozen(async {
+        for kind in [Kind::Release, Kind::ReleaseWithReset, Kind::ForceRelease] {
+            let fx = Fixture::with(workspace_slack(5_000)).await;
+            fx.ready(HOST);
+            let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
+            let first = fx
+                .spoke(
+                    Box::new(|c| {
+                        if workspace_kind(c) == Some(Kind::Lease) {
+                            standard(c)
+                        } else {
+                            None
+                        }
+                    }),
+                    None,
+                    0,
+                )
+                .await;
+            lease(&adapter).await;
+            let release_err = expire_after_stored(
+                "unanswered release stored",
+                || first.commands().len() >= 2,
+                Duration::from_secs(5),
+                release(&adapter, kind),
             )
             .await;
-        lease(&adapter).await;
-        assert!(release(&adapter, kind).await.is_err());
-        let command = first.wait_for_command(2).await.pop().unwrap();
-        assert_eq!(workspace_kind(&command), Some(kind));
-        // The host performed the release and recorded its success, but the
-        // connection was lost before that result reached the hub.
-        let result = ok(&command, Some(workspace(&command, json!({}))));
-        let journal_id = first.journal.clone();
-        first.disconnect();
-        let second = fx
-            .spoke(Box::new(|_| None), Some(Cursor { journal_id, through: 2 }), 1)
-            .await;
-        let waiting = {
-            let adapter = Arc::clone(&adapter);
-            tokio::spawn(async move { release(&adapter, kind).await })
-        };
-        second.answer_late(&command, result).await;
-        waiting.await.unwrap().unwrap();
-        assert!(
-            fx.db
-                .spoke_assignment_for_execution("exec_1")
-                .unwrap()
-                .unwrap()
-                .resolved
-        );
-        assert!(second.commands().is_empty());
-        // A settled retry also works without a stream.
-        second.disconnect();
-        release(&adapter, kind).await.unwrap();
-    }
+            assert!(release_err.is_err());
+            let command = first.wait_for_command(2).await.pop().unwrap();
+            assert_eq!(workspace_kind(&command), Some(kind));
+            // The host performed the release and recorded its success, but the
+            // connection was lost before that result reached the hub.
+            let result = ok(&command, Some(workspace(&command, json!({}))));
+            let journal_id = first.journal.clone();
+            // The reconnecting host resumes its record journal where the hub
+            // left off; the release result is the next record after that.
+            let last_record = first.last_record();
+            first.disconnect();
+            let second = fx
+                .spoke(Box::new(|_| None), Some(Cursor { journal_id, through: 2 }), last_record)
+                .await;
+            let waiting = {
+                let adapter = Arc::clone(&adapter);
+                tokio::spawn(async move { release(&adapter, kind).await })
+            };
+            second.answer_late(&command, result).await;
+            waiting.await.unwrap().unwrap();
+            assert!(
+                fx.db
+                    .spoke_assignment_for_execution("exec_1")
+                    .unwrap()
+                    .unwrap()
+                    .resolved
+            );
+            assert!(second.commands().is_empty());
+            // A settled retry also works without a stream.
+            second.disconnect();
+            release(&adapter, kind).await.unwrap();
+        }
+    })
+    .await;
 }
 
 async fn release(adapter: &Arc<dyn HostAdapter>, kind: Kind) -> anyhow::Result<()> {
@@ -213,31 +221,48 @@ async fn release(adapter: &Arc<dyn HostAdapter>, kind: Kind) -> anyhow::Result<(
 
 #[tokio::test]
 async fn unanswered_sweep_queries_reuse_their_commands() {
-    let fx = Fixture::with(short(2_000)).await;
-    fx.ready(HOST);
-    let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
-    let peer = fx.spoke(Box::new(standard), None, 0).await;
-    lease(&adapter).await;
-    spawn(&adapter).await.unwrap();
-    for _ in 0..3 {
-        assert!(adapter.probe_remote_worker_alive(4242).await.is_err());
-        assert!(adapter.heartbeat_lease("lease-1", None).await.is_err());
-    }
-    let commands = peer.commands();
-    assert_eq!(
-        commands
-            .iter()
-            .filter(|c| matches!(c.body, Some(command::Body::Adopt(_))))
-            .count(),
-        1
-    );
-    assert_eq!(
-        commands
-            .iter()
-            .filter(|c| workspace_kind(c) == Some(Kind::Status))
-            .count(),
-        1
-    );
+    while_frozen(async {
+        let fx = Fixture::with(short(2_000)).await;
+        fx.ready(HOST);
+        let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
+        let peer = fx.spoke(Box::new(standard), None, 0).await;
+        lease(&adapter).await;
+        spawn(&adapter).await.unwrap();
+        for _ in 0..3 {
+            let adopt_res = expire_after_stored(
+                "adopt probe wait armed",
+                || fx.provider.command_waits_for("adopt") >= 1,
+                Duration::from_millis(2_000),
+                adapter.probe_remote_worker_alive(4242),
+            )
+            .await;
+            assert!(adopt_res.is_err());
+            let status_res = expire_after_stored(
+                "status probe wait armed",
+                || fx.provider.command_waits_for("status") >= 1,
+                Duration::from_millis(2_000),
+                adapter.heartbeat_lease("lease-1", None),
+            )
+            .await;
+            assert!(status_res.is_err());
+        }
+        let commands = peer.commands();
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|c| matches!(c.body, Some(command::Body::Adopt(_))))
+                .count(),
+            1
+        );
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|c| workspace_kind(c) == Some(Kind::Status))
+                .count(),
+            1
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -598,137 +623,144 @@ async fn a_launched_worker_whose_stop_is_not_confirmed_is_settled_uncertain() {
 
 #[tokio::test]
 async fn an_adopt_that_finds_no_session_does_not_end_the_doubt_of_an_unanswered_spawn() {
-    let fx = Fixture::with(short(300)).await;
-    fx.ready(HOST);
-    let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
-    let peer = fx
-        .spoke(
-            Box::new(|c| match &c.body {
-                Some(command::Body::Spawn(_)) => None,
-                Some(command::Body::Adopt(_)) => Some(refused(c, ResultCode::Absent, "no session")),
-                _ => standard(c),
-            }),
-            None,
-            0,
+    while_frozen(async {
+        let fx = Fixture::with(short(300)).await;
+        fx.ready(HOST);
+        let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
+        let peer = fx
+            .spoke(
+                Box::new(|c| match &c.body {
+                    Some(command::Body::Spawn(_)) => None,
+                    Some(command::Body::Adopt(_)) => Some(refused(c, ResultCode::Absent, "no session")),
+                    _ => standard(c),
+                }),
+                None,
+                0,
+            )
+            .await;
+        lease(&adapter).await;
+        let error = expire_after_stored(
+            "unanswered spawn stored",
+            || {
+                peer.commands()
+                    .iter()
+                    .any(|c| matches!(c.body, Some(command::Body::Spawn(_))))
+            },
+            Duration::from_millis(300),
+            spawn(&adapter),
         )
-        .await;
-    lease(&adapter).await;
-    freeze_clock();
-    let waiting = {
-        let adapter = Arc::clone(&adapter);
-        tokio::spawn(async move { spawn(&adapter).await })
-    };
-    until("unanswered spawn stored", || {
-        peer.commands()
-            .iter()
-            .any(|c| matches!(c.body, Some(command::Body::Spawn(_))))
+        .await
+        .unwrap_err();
+        assert!(error.downcast_ref::<SpawnOutcomeUncertain>().is_some(), "{error:#}");
+        // The stored spawn is still deliverable, so a session that does not exist
+        // yet is no evidence that nothing will start.
+        let refused = adapter.release_workspace("lease-1").await.unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("may have started a worker"),
+            "{refused:#}"
+        );
+        assert!(
+            !fx.db
+                .spoke_assignment_for_execution("exec_1")
+                .unwrap()
+                .unwrap()
+                .resolved
+        );
     })
     .await;
-    elapse(Duration::from_millis(300)).await;
-    thaw_clock();
-    let error = waiting.await.unwrap().unwrap_err();
-    assert!(error.downcast_ref::<SpawnOutcomeUncertain>().is_some(), "{error:#}");
-    // The stored spawn is still deliverable, so a session that does not exist
-    // yet is no evidence that nothing will start.
-    let refused = adapter.release_workspace("lease-1").await.unwrap_err();
-    assert!(
-        format!("{refused:#}").contains("may have started a worker"),
-        "{refused:#}"
-    );
-    assert!(
-        !fx.db
-            .spoke_assignment_for_execution("exec_1")
-            .unwrap()
-            .unwrap()
-            .resolved
-    );
 }
 
 #[tokio::test]
 async fn a_stop_that_stays_unconfirmed_is_retried_without_waiting_for_the_prompt_again() {
     // Spawn is answered via `standard`; only Stop is left unanswered. The
-    // spawn deadline is load-tolerant so a loaded worker's Spawn reply cannot
-    // time out before the Stop-retry path runs, while the Stop deadline is
-    // short and is fired with virtual time on a clock that stays frozen
-    // throughout, so the result is independent of sibling-test contention.
-    // The second attempt must retry only the Stop: it neither waits for the
-    // prompt again nor replays the spawn.
-    let fx = Fixture::with(answered_spawn_short_stop(300)).await;
-    fx.ready(HOST);
-    fx.signals.0.store(false, Ordering::SeqCst);
-    let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
-    let peer = fx
-        .spoke(
-            Box::new(|c| match &c.body {
-                Some(command::Body::Stop(_)) => None,
-                _ => standard(c),
-            }),
-            None,
-            0,
+    // clock stays frozen for the entire test so answered commands (`lease`,
+    // `Spawn`, and the final settled retry) never race `command_deadline`
+    // under sibling-test contention, while the unanswered Stop is expired
+    // with virtual time. The second attempt must retry only the Stop: it
+    // neither waits for the prompt again nor replays the spawn.
+    while_frozen(async {
+        let fx = Fixture::with(answered_spawn_short_stop(300)).await;
+        fx.ready(HOST);
+        fx.signals.0.store(false, Ordering::SeqCst);
+        let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
+        let peer = fx
+            .spoke(
+                Box::new(|c| match &c.body {
+                    Some(command::Body::Stop(_)) => None,
+                    _ => standard(c),
+                }),
+                None,
+                0,
+            )
+            .await;
+        lease(&adapter).await;
+        let first_waiting = {
+            let adapter = Arc::clone(&adapter);
+            tokio::spawn(async move { spawn(&adapter).await })
+        };
+        let stop_sends = fx.provider.command_sends_for("stop");
+        fire_unconfirmed_stop_after_answered_spawn(
+            || {
+                peer.commands()
+                    .iter()
+                    .any(|c| matches!(c.body, Some(command::Body::Spawn(_))))
+            },
+            || fx.db.open_spoke_assignment_for_pane_pid(HOST, 4242).unwrap().is_some(),
+            || fx.provider.command_waits_for("stop") >= 1 && fx.provider.command_sends_for("stop") > stop_sends,
+            || {
+                peer.commands()
+                    .iter()
+                    .any(|c| matches!(c.body, Some(command::Body::Stop(_))))
+            },
+            Duration::from_millis(300),
         )
         .await;
-    lease(&adapter).await;
-    let first_waiting = {
-        let adapter = Arc::clone(&adapter);
-        tokio::spawn(async move { spawn(&adapter).await })
-    };
-    let stop_sends = fx.provider.command_sends_for("stop");
-    let clock = fire_unconfirmed_stop_after_answered_spawn(
-        || {
-            peer.commands()
-                .iter()
-                .any(|c| matches!(c.body, Some(command::Body::Spawn(_))))
-        },
-        || fx.db.open_spoke_assignment_for_pane_pid(HOST, 4242).unwrap().is_some(),
-        || fx.provider.command_waits_for("stop") >= 1 && fx.provider.command_sends_for("stop") > stop_sends,
-        || {
-            peer.commands()
-                .iter()
-                .any(|c| matches!(c.body, Some(command::Body::Stop(_))))
-        },
-        Duration::from_millis(300),
-    )
-    .await;
-    let first = first_waiting.await.unwrap().unwrap_err();
-    let uncertain = first.downcast_ref::<SpawnOutcomeUncertain>().expect("stop unconfirmed");
-    assert!(uncertain.settled, "{first:#}");
-    // A later attempt asks only about the stop. The first spawn already
-    // stored one Stop; the retry arms a new Stop send_command (not a spawn
-    // replay), so a send count above this snapshot names the retry directly.
-    let stop_sends_before = fx.provider.command_sends_for("stop");
-    let retry_started = tokio::time::Instant::now();
-    let second_waiting = {
-        let adapter = Arc::clone(&adapter);
-        tokio::spawn(async move { spawn(&adapter).await })
-    };
-    until("retry Stop command timer is armed", || {
-        second_waiting.is_finished()
-            || (fx.provider.command_waits_for("stop") >= 1 && fx.provider.command_sends_for("stop") > stop_sends_before)
-    })
-    .await;
-    if !second_waiting.is_finished() {
-        elapse(Duration::from_millis(320)).await;
-        until("retry finished after the Stop deadline", || {
+        let first = first_waiting.await.unwrap().unwrap_err();
+        let uncertain = first.downcast_ref::<SpawnOutcomeUncertain>().expect("stop unconfirmed");
+        assert!(uncertain.settled, "{first:#}");
+        // A later attempt asks only about the stop. The first spawn already
+        // stored one Stop; the retry arms a new Stop send_command (not a spawn
+        // replay), so a send count above this snapshot names the retry directly.
+        let stop_sends_before = fx.provider.command_sends_for("stop");
+        let retry_started = tokio::time::Instant::now();
+        let second_waiting = {
+            let adapter = Arc::clone(&adapter);
+            tokio::spawn(async move { spawn(&adapter).await })
+        };
+        until("retry Stop command timer is armed", || {
             second_waiting.is_finished()
+                || (fx.provider.command_waits_for("stop") >= 1
+                    && fx.provider.command_sends_for("stop") > stop_sends_before)
         })
         .await;
-    }
-    let second = second_waiting.await.unwrap().unwrap_err();
-    assert!(second.downcast_ref::<SpawnOutcomeUncertain>().is_some(), "{second:#}");
-    // The clock is frozen, so virtual time only moved by the 320 ms stepped
-    // above. A retry that waited out the prompt timeout again would need
-    // another 300 ms on top of the Stop deadline.
-    assert!(
-        tokio::time::Instant::now() - retry_started <= Duration::from_millis(320),
-        "the Stop retry must not wait for the prompt again"
-    );
-    drop(clock);
-    let stop = peer
-        .commands()
-        .into_iter()
-        .find(|c| matches!(c.body, Some(command::Body::Stop(_))))
-        .expect("a stop was sent");
-    peer.answer_late(&stop, ok(&stop, Some(pane(PaneLife::Exited)))).await;
-    let third = spawn(&adapter).await.unwrap_err();
-    assert!(third.downcast_ref::<SpawnOutcomeUncertain>().is_none(), "{third:#}");
+        if !second_waiting.is_finished() {
+            elapse(Duration::from_millis(320)).await;
+            until("retry finished after the Stop deadline", || {
+                second_waiting.is_finished()
+            })
+            .await;
+        }
+        let second = second_waiting.await.unwrap().unwrap_err();
+        assert!(second.downcast_ref::<SpawnOutcomeUncertain>().is_some(), "{second:#}");
+        // The clock is frozen, so virtual time only moved by the 320 ms stepped
+        // above. A retry that waited out the prompt timeout again would need
+        // another 300 ms on top of the Stop deadline.
+        assert!(
+            tokio::time::Instant::now() - retry_started <= Duration::from_millis(320),
+            "the Stop retry must not wait for the prompt again"
+        );
+        let stop = peer
+            .commands()
+            .into_iter()
+            .find(|c| matches!(c.body, Some(command::Body::Stop(_))))
+            .expect("a stop was sent");
+        peer.answer_late(&stop, ok(&stop, Some(pane(PaneLife::Exited)))).await;
+        until("late stop answer recorded", || {
+            fx.db.host_command_result(HOST, &stop.command_id).unwrap().is_some()
+        })
+        .await;
+        let third = spawn(&adapter).await.unwrap_err();
+        assert!(third.downcast_ref::<SpawnOutcomeUncertain>().is_none(), "{third:#}");
+    })
+    .await;
 }

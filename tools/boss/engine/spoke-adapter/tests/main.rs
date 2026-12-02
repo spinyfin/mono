@@ -157,59 +157,53 @@ async fn an_unresolved_assignment_is_never_given_to_a_second_host() {
 
 #[tokio::test]
 async fn a_command_naming_a_run_the_hub_does_not_hold_is_never_stored_or_sent() {
-    let fx = Fixture::new().await;
-    fx.ready(HOST);
-    fx.adapter(HOST, "exec_1").await.unwrap();
-    let peer = fx.spoke(Box::new(standard), None, 0).await;
-    let mut forged = peer_command("forged");
-    forged.run.as_mut().unwrap().spawn_token = "not-the-token".into();
-    let outcome = fx
-        .manager
-        .command(
-            HOST,
-            boss_spoke_stream::store::CommandAdmission::Recovery,
-            forged,
-            Duration::from_secs(2),
+    while_frozen(async {
+        let fx = Fixture::new().await;
+        fx.ready(HOST);
+        fx.adapter(HOST, "exec_1").await.unwrap();
+        let peer = fx.spoke(Box::new(standard), None, 0).await;
+        let mut forged = peer_command("forged");
+        forged.run.as_mut().unwrap().spawn_token = "not-the-token".into();
+        let outcome = fx
+            .manager
+            .command(
+                HOST,
+                boss_spoke_stream::store::CommandAdmission::Recovery,
+                forged,
+                Duration::from_secs(2),
+            )
+            .await;
+        assert_eq!(outcome, Err(boss_spoke_stream::CommandOutcome::NotSubmitted));
+        assert!(fx.db.host_command_wire(HOST, "forged").unwrap().is_none());
+        wall_park(TICK).await;
+        assert!(peer.commands().is_empty());
+
+        // The held run, by contrast, is accepted.
+        let genuine = peer_command("genuine");
+        let held = fx.db.spoke_assignment_for_execution("exec_1").unwrap().unwrap();
+        let mut genuine = genuine;
+        genuine.run.as_mut().unwrap().spawn_token = held.spawn_token;
+        genuine.run.as_mut().unwrap().run_id = held.run_id;
+        let stored = expire_after_stored(
+            "genuine command stored",
+            || fx.db.host_command_wire(HOST, "genuine").unwrap().is_some(),
+            Duration::from_millis(300),
+            fx.manager.command(
+                HOST,
+                boss_spoke_stream::store::CommandAdmission::Recovery,
+                genuine,
+                Duration::from_millis(300),
+            ),
         )
         .await;
-    assert_eq!(outcome, Err(boss_spoke_stream::CommandOutcome::NotSubmitted));
-    assert!(fx.db.host_command_wire(HOST, "forged").unwrap().is_none());
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(peer.commands().is_empty());
-
-    // The held run, by contrast, is accepted.
-    let genuine = peer_command("genuine");
-    let held = fx.db.spoke_assignment_for_execution("exec_1").unwrap().unwrap();
-    let mut genuine = genuine;
-    genuine.run.as_mut().unwrap().spawn_token = held.spawn_token;
-    genuine.run.as_mut().unwrap().run_id = held.run_id;
-    freeze_clock();
-    let waiting = {
-        let manager = fx.manager.clone();
-        tokio::spawn(async move {
-            manager
-                .command(
-                    HOST,
-                    boss_spoke_stream::store::CommandAdmission::Recovery,
-                    genuine,
-                    Duration::from_millis(300),
-                )
-                .await
-        })
-    };
-    until("genuine command stored", || {
-        fx.db.host_command_wire(HOST, "genuine").unwrap().is_some()
+        assert_eq!(
+            stored,
+            Err(boss_spoke_stream::CommandOutcome::OutcomeUncertain),
+            "no answer yet"
+        );
+        assert!(fx.db.host_command_wire(HOST, "genuine").unwrap().is_some());
     })
     .await;
-    elapse(Duration::from_millis(300)).await;
-    thaw_clock();
-    let stored = waiting.await.unwrap();
-    assert_eq!(
-        stored,
-        Err(boss_spoke_stream::CommandOutcome::OutcomeUncertain),
-        "no answer yet"
-    );
-    assert!(fx.db.host_command_wire(HOST, "genuine").unwrap().is_some());
 }
 
 /// `until` parks on wall time under a paused clock. If that park leaves the
@@ -256,66 +250,67 @@ fn peer_command(id: &str) -> Command {
 
 #[tokio::test]
 async fn a_spawn_timeout_is_uncertain_and_a_retry_never_starts_a_second_worker() {
-    let fx = Fixture::with(workspace_slack(500)).await;
-    fx.ready(HOST);
-    fx.ready("other");
-    let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
-    // The spoke takes the spawn and goes quiet.
-    let peer = fx.spoke(Box::new(standard_without_spawn), None, 0).await;
-    lease(&adapter).await;
+    while_frozen(async {
+        let fx = Fixture::with(workspace_slack(500)).await;
+        fx.ready(HOST);
+        fx.ready("other");
+        let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
+        // The spoke takes the spawn and goes quiet.
+        let peer = fx.spoke(Box::new(standard_without_spawn), None, 0).await;
+        lease(&adapter).await;
 
-    freeze_clock();
-    let waiting = {
-        let adapter = Arc::clone(&adapter);
-        tokio::spawn(async move { spawn(&adapter).await })
-    };
-    until("unanswered spawn stored", || {
-        peer.commands()
+        let error = expire_after_stored(
+            "unanswered spawn stored",
+            || {
+                peer.commands()
+                    .iter()
+                    .any(|c| matches!(c.body, Some(command::Body::Spawn(_))))
+            },
+            Duration::from_millis(500),
+            spawn(&adapter),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.downcast_ref::<SpawnOutcomeUncertain>().is_some(), "{error:#}");
+
+        // The execution stays with this host, and its workspace is not released
+        // under a worker that may be running.
+        assert!(fx.adapter("other", "exec_1").await.is_err());
+        let refused = adapter.release_workspace("lease-1").await.unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("may have started a worker"),
+            "{refused:#}"
+        );
+
+        // Dispatching again reaches the same assignment and the same stored spawn.
+        let retry = fx.adapter(HOST, "exec_1").await.unwrap();
+        let waiting = tokio::spawn(async move { spawn(&retry).await });
+        let spawn_command = peer
+            .wait_for_command(2)
+            .await
+            .into_iter()
+            .find(|c| matches!(c.body, Some(command::Body::Spawn(_))))
+            .expect("the spoke saw the spawn");
+        peer.answer_late(&spawn_command, ok(&spawn_command, Some(pane(PaneLife::Alive))))
+            .await;
+        let outcome = waiting.await.unwrap().expect("the late result completes the retry");
+        assert_eq!(outcome.wait_state, RunWaitState::WorkerPaneAlive);
+
+        let spawns = peer
+            .commands()
             .iter()
-            .any(|c| matches!(c.body, Some(command::Body::Spawn(_))))
+            .filter(|c| matches!(c.body, Some(command::Body::Spawn(_))))
+            .count();
+        assert_eq!(spawns, 1, "the retry reused the stored command");
+        assert_eq!(
+            fx.db
+                .open_spoke_assignment_for_pane_pid(HOST, 4242)
+                .unwrap()
+                .map(|a| a.execution_id),
+            Some("exec_1".into())
+        );
     })
     .await;
-    elapse(Duration::from_millis(500)).await;
-    thaw_clock();
-    let error = waiting.await.unwrap().unwrap_err();
-    assert!(error.downcast_ref::<SpawnOutcomeUncertain>().is_some(), "{error:#}");
-
-    // The execution stays with this host, and its workspace is not released
-    // under a worker that may be running.
-    assert!(fx.adapter("other", "exec_1").await.is_err());
-    let refused = adapter.release_workspace("lease-1").await.unwrap_err();
-    assert!(
-        format!("{refused:#}").contains("may have started a worker"),
-        "{refused:#}"
-    );
-
-    // Dispatching again reaches the same assignment and the same stored spawn.
-    let retry = fx.adapter(HOST, "exec_1").await.unwrap();
-    let waiting = tokio::spawn(async move { spawn(&retry).await });
-    let spawn_command = peer
-        .wait_for_command(2)
-        .await
-        .into_iter()
-        .find(|c| matches!(c.body, Some(command::Body::Spawn(_))))
-        .expect("the spoke saw the spawn");
-    peer.answer_late(&spawn_command, ok(&spawn_command, Some(pane(PaneLife::Alive))))
-        .await;
-    let outcome = waiting.await.unwrap().expect("the late result completes the retry");
-    assert_eq!(outcome.wait_state, RunWaitState::WorkerPaneAlive);
-
-    let spawns = peer
-        .commands()
-        .iter()
-        .filter(|c| matches!(c.body, Some(command::Body::Spawn(_))))
-        .count();
-    assert_eq!(spawns, 1, "the retry reused the stored command");
-    assert_eq!(
-        fx.db
-            .open_spoke_assignment_for_pane_pid(HOST, 4242)
-            .unwrap()
-            .map(|a| a.execution_id),
-        Some("exec_1".into())
-    );
 }
 
 fn standard_without_spawn(command: &Command) -> Option<CommandResult> {
@@ -328,57 +323,69 @@ fn standard_without_spawn(command: &Command) -> Option<CommandResult> {
 
 #[tokio::test]
 async fn a_result_that_arrives_after_a_reconnect_answers_the_stored_spawn() {
-    let fx = Fixture::with(workspace_slack(500)).await;
-    fx.ready(HOST);
-    let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
-    let first = fx.spoke(Box::new(standard_without_spawn), None, 0).await;
-    lease(&adapter).await;
-    assert!(
-        spawn(&adapter)
-            .await
-            .unwrap_err()
-            .downcast_ref::<SpawnOutcomeUncertain>()
-            .is_some()
-    );
-    let spawn_command = first
-        .commands()
-        .into_iter()
-        .find(|c| matches!(c.body, Some(command::Body::Spawn(_))))
-        .unwrap();
-    let journal = first.journal.clone();
-    first.disconnect();
-
-    // The spoke reconnects with its command cursor, so the hub does not resend
-    // the spawn, and replays the result it produced meanwhile.
-    let second = fx
-        .spoke(
-            Box::new(|_| None),
-            Some(boss_protocol_spoke::v1::Cursor {
-                journal_id: journal,
-                through: 2,
-            }),
-            1,
-        )
-        .await;
-    let waiting = {
+    while_frozen(async {
+        let fx = Fixture::with(workspace_slack(500)).await;
+        fx.ready(HOST);
         let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
-        tokio::spawn(async move { spawn(&adapter).await })
-    };
-    second
-        .answer_late(&spawn_command, ok(&spawn_command, Some(pane(PaneLife::Alive))))
-        .await;
-    waiting.await.unwrap().expect("the replayed result answers the retry");
-    assert!(second.commands().is_empty(), "a receipted command is not resent");
-    assert_eq!(
-        fx.db
-            .host_command_result(HOST, &spawn_command.command_id)
-            .unwrap()
-            .map(|bytes| {
-                use prost::Message;
-                CommandResult::decode(bytes.as_slice()).unwrap().code
-            }),
-        Some(ResultCode::Ok as i32)
-    );
+        let first = fx.spoke(Box::new(standard_without_spawn), None, 0).await;
+        lease(&adapter).await;
+        let error = expire_after_stored(
+            "unanswered spawn stored",
+            || {
+                first
+                    .commands()
+                    .iter()
+                    .any(|c| matches!(c.body, Some(command::Body::Spawn(_))))
+            },
+            Duration::from_millis(500),
+            spawn(&adapter),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.downcast_ref::<SpawnOutcomeUncertain>().is_some());
+        let spawn_command = first
+            .commands()
+            .into_iter()
+            .find(|c| matches!(c.body, Some(command::Body::Spawn(_))))
+            .unwrap();
+        let journal = first.journal.clone();
+        let last_record = first.last_record();
+        first.disconnect();
+
+        // The spoke reconnects with its command cursor, so the hub does not resend
+        // the spawn, and replays the result it produced meanwhile. Its record
+        // journal resumes where the hub left off.
+        let second = fx
+            .spoke(
+                Box::new(|_| None),
+                Some(boss_protocol_spoke::v1::Cursor {
+                    journal_id: journal,
+                    through: 2,
+                }),
+                last_record,
+            )
+            .await;
+        let waiting = {
+            let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
+            tokio::spawn(async move { spawn(&adapter).await })
+        };
+        second
+            .answer_late(&spawn_command, ok(&spawn_command, Some(pane(PaneLife::Alive))))
+            .await;
+        waiting.await.unwrap().expect("the replayed result answers the retry");
+        assert!(second.commands().is_empty(), "a receipted command is not resent");
+        assert_eq!(
+            fx.db
+                .host_command_result(HOST, &spawn_command.command_id)
+                .unwrap()
+                .map(|bytes| {
+                    use prost::Message;
+                    CommandResult::decode(bytes.as_slice()).unwrap().code
+                }),
+            Some(ResultCode::Ok as i32)
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -540,9 +547,10 @@ async fn control_requests_name_the_run_and_keep_receipt_delivery_and_uncertainty
 
         // With the stream gone nothing is sent, and the answer says so.
         peer.disconnect();
-        while fx.manager.host_supports(HOST, "workspace/1").await.is_some() {
-            tokio::task::yield_now().await;
-        }
+        until_async("the disconnected stream to close", || async {
+            fx.manager.host_supports(HOST, "workspace/1").await.is_none()
+        })
+        .await;
         assert!(matches!(
             adapter.interrupt_worker("exec_1").await.unwrap(),
             ControlOutcome::NotSubmitted(_)
@@ -689,61 +697,83 @@ fn host_call_errors_say_whether_anything_happened() {
 
 #[tokio::test]
 async fn session_start_without_a_turn_stops_the_spoke_worker_and_fails_spawn() {
-    // prompt_timeout is the missing-turn bound (spawn.rs waits on turn
-    // evidence after Spawn returns). spawn_deadline is only the Spawn RPC;
-    // keep it with command_deadline so a loaded integration binary does not
-    // fail the RPC before the prompt wait runs.
-    let fx = Fixture::with(
-        SpokeAdapterConfig::builder()
-            .command_deadline(Duration::from_secs(5))
-            .spawn_deadline(Duration::from_secs(5))
-            .prompt_timeout(Duration::from_millis(100))
-            .build(),
-    )
-    .await;
-    fx.signals.0.store(false, Ordering::SeqCst);
-    fx.ready(HOST);
-    let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
-    let peer = fx
-        .spoke(
-            Box::new(|cmd| {
-                if matches!(cmd.body, Some(command::Body::Stop(_))) {
-                    Some(ok(cmd, Some(pane(PaneLife::Exited))))
-                } else {
-                    standard(cmd)
-                }
-            }),
-            None,
-            0,
+    while_frozen(async {
+        let fx = Fixture::with(
+            SpokeAdapterConfig::builder()
+                .command_deadline(Duration::from_secs(5))
+                .spawn_deadline(Duration::from_secs(5))
+                .prompt_timeout(Duration::from_millis(100))
+                .build(),
         )
         .await;
-    lease(&adapter).await;
-    let error = spawn(&adapter).await.unwrap_err();
-    assert!(format!("{error:#}").contains("prompt"), "{error:#}");
-    assert!(
-        peer.commands()
-            .iter()
-            .any(|cmd| matches!(cmd.body, Some(command::Body::Stop(_))))
-    );
+        fx.signals.0.store(false, Ordering::SeqCst);
+        fx.ready(HOST);
+        let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
+        let peer = fx
+            .spoke(
+                Box::new(|cmd| {
+                    if matches!(cmd.body, Some(command::Body::Stop(_))) {
+                        Some(ok(cmd, Some(pane(PaneLife::Exited))))
+                    } else {
+                        standard(cmd)
+                    }
+                }),
+                None,
+                0,
+            )
+            .await;
+        lease(&adapter).await;
+        let waiting = {
+            let adapter = Arc::clone(&adapter);
+            tokio::spawn(async move { spawn(&adapter).await })
+        };
+        until_elapsed_while_idle(
+            "missing prompt timeout to reap and fail spawn",
+            || waiting.is_finished(),
+            || fx.provider.command_waits() == 0 && fx.provider.stable_callers() == 0,
+        )
+        .await;
+        let error = waiting.await.unwrap().unwrap_err();
+        assert!(format!("{error:#}").contains("prompt"), "{error:#}");
+        assert!(
+            peer.commands()
+                .iter()
+                .any(|cmd| matches!(cmd.body, Some(command::Body::Stop(_))))
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn spoke_spawn_waits_for_turn_evidence_after_the_host_reports_alive() {
-    let fx = Fixture::with(short(1000)).await;
-    fx.signals.0.store(false, Ordering::SeqCst);
-    fx.ready(HOST);
-    let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
-    let peer = fx.spoke(Box::new(standard), None, 0).await;
-    lease(&adapter).await;
-    let waiting = tokio::spawn(async move { spawn(&adapter).await });
-    peer.wait_for_command(2).await;
-    assert!(
-        !waiting.is_finished(),
-        "a live pane and SessionStart cannot complete spawn"
-    );
-    fx.signals.0.store(true, Ordering::SeqCst);
-    assert_eq!(
-        waiting.await.unwrap().unwrap().wait_state,
-        RunWaitState::WorkerPaneAlive
-    );
+    while_frozen(async {
+        let fx = Fixture::with(short(1000)).await;
+        fx.signals.0.store(false, Ordering::SeqCst);
+        fx.ready(HOST);
+        let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
+        let peer = fx.spoke(Box::new(standard), None, 0).await;
+        lease(&adapter).await;
+        let waiting = tokio::spawn(async move { spawn(&adapter).await });
+        peer.wait_for_command(2).await;
+        until("prompt confirmation check entered", || {
+            fx.signals.1.load(Ordering::SeqCst) > 0
+        })
+        .await;
+        assert!(
+            !waiting.is_finished(),
+            "a live pane and SessionStart cannot complete spawn"
+        );
+        fx.signals.0.store(true, Ordering::SeqCst);
+        until_elapsed_while_idle(
+            "prompt confirmation poll to observe accepted turn",
+            || waiting.is_finished(),
+            || fx.provider.command_waits() == 0 && fx.provider.stable_callers() == 0,
+        )
+        .await;
+        assert_eq!(
+            waiting.await.unwrap().unwrap().wait_state,
+            RunWaitState::WorkerPaneAlive
+        );
+    })
+    .await;
 }

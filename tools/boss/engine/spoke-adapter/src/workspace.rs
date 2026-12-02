@@ -327,14 +327,15 @@ impl SpokeHostAdapter {
         let result = match stored.result {
             Some(bytes) => boss_protocol_spoke::v1::CommandResult::decode(bytes.as_slice())?,
             None => {
-                let command = Command::decode(stored.wire.as_slice())?;
+                let mut command = Command::decode(stored.wire.as_slice())?;
+                command.sequence = 0;
                 match self
                     .hub
                     .send_command(self.host_name(), "lease", command, self.hub.config.command_deadline)
                     .await
                 {
                     Ok(result) => result,
-                    Err(HostCallError::Uncertain { reason, .. }) => {
+                    Err(HostCallError::Uncertain { reason, .. } | HostCallError::NotSent { reason, .. }) => {
                         return Err(anyhow::Error::new(LeaseOutcomeUncertain {
                             host_id: self.host_name().to_owned(),
                             command_id: stored.command_id.clone(),

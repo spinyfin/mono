@@ -26,102 +26,120 @@ fn lease_commands(commands: &[Command]) -> Vec<Command> {
 
 #[tokio::test]
 async fn a_lease_retry_resends_the_stored_command_before_and_after_it_settles() {
-    let fx = Fixture::with(short(400)).await;
-    fx.ready(HOST);
-    let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
-    // The spoke takes the lease and says nothing.
-    let peer = fx
-        .spoke(
-            Box::new(|c| (workspace_kind(c) != Some(Kind::Lease)).then(|| standard(c)).flatten()),
-            None,
-            0,
-        )
-        .await;
+    while_frozen(async {
+        let fx = Fixture::with(short(400)).await;
+        fx.ready(HOST);
+        let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
+        // The spoke takes the lease and says nothing.
+        let peer = fx
+            .spoke(
+                Box::new(|c| (workspace_kind(c) != Some(Kind::Lease)).then(|| standard(c)).flatten()),
+                None,
+                0,
+            )
+            .await;
 
-    let first = adapter
-        .lease_workspace("repo", "task", None, false, &[])
+        let first = expire_after_stored(
+            "unanswered lease stored",
+            || !lease_commands(&peer.commands()).is_empty(),
+            Duration::from_millis(400),
+            adapter.lease_workspace("repo", "task", None, false, &[]),
+        )
         .await
         .unwrap_err();
-    assert!(format!("{first:#}").contains("uncertain"), "{first:#}");
+        assert!(format!("{first:#}").contains("uncertain"), "{first:#}");
 
-    // Time passes, so a freshly built command would carry a later expiry and be
-    // refused as a different request under the same id.
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    let retrying = {
-        let adapter = Arc::clone(&adapter);
-        tokio::spawn(async move { adapter.lease_workspace("repo", "task", None, false, &[]).await })
-    };
-    let stored = peer.wait_for_command(1).await.remove(0);
-    peer.answer_late(&stored, ok(&stored, Some(workspace(&stored, lease_json()))))
-        .await;
-    let granted = retrying.await.unwrap().expect("the late result completes the retry");
-    assert_eq!(granted.lease_id, "lease-1");
+        // Wall time passes, so a freshly built command would carry a later expiry
+        // and be refused as a different request under the same id.
+        wall_park(Duration::from_millis(30)).await;
+        let retrying = {
+            let adapter = Arc::clone(&adapter);
+            tokio::spawn(async move { adapter.lease_workspace("repo", "task", None, false, &[]).await })
+        };
+        let stored = peer.wait_for_command(1).await.remove(0);
+        peer.answer_late(&stored, ok(&stored, Some(workspace(&stored, lease_json()))))
+            .await;
+        let granted = retrying.await.unwrap().expect("the late result completes the retry");
+        assert_eq!(granted.lease_id, "lease-1");
 
-    // After settlement the same request is answered from the stored result and
-    // nothing new leaves the hub.
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    let again = adapter.lease_workspace("repo", "task", None, false, &[]).await.unwrap();
-    assert_eq!(again.lease_id, "lease-1");
-    let sent = lease_commands(&peer.commands());
-    assert_eq!(sent.len(), 1, "one lease command in total: {sent:?}");
-    let wire = fx.db.host_command_wire(HOST, &stored.command_id).unwrap().unwrap();
-    assert_eq!(
-        prost::Message::decode(wire.as_slice()).map(|c: Command| c.not_after_unix_ms),
-        Ok(stored.not_after_unix_ms),
-        "the original expiry survives every retry"
-    );
+        // After settlement the same request is answered from the stored result and
+        // nothing new leaves the hub.
+        wall_park(Duration::from_millis(30)).await;
+        let again = adapter.lease_workspace("repo", "task", None, false, &[]).await.unwrap();
+        assert_eq!(again.lease_id, "lease-1");
+        let sent = lease_commands(&peer.commands());
+        assert_eq!(sent.len(), 1, "one lease command in total: {sent:?}");
+        let wire = fx.db.host_command_wire(HOST, &stored.command_id).unwrap().unwrap();
+        assert_eq!(
+            prost::Message::decode(wire.as_slice()).map(|c: Command| c.not_after_unix_ms),
+            Ok(stored.not_after_unix_ms),
+            "the original expiry survives every retry"
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn repeating_a_stop_reuses_durable_state() {
-    // Lease/spawn must succeed under sibling-test load; the unanswered stop
-    // still parks once `command_deadline` elapses (5s via workspace_slack).
-    let fx = Fixture::with(workspace_slack(400)).await;
-    fx.ready(HOST);
-    let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
-    let peer = fx
-        .spoke(
-            Box::new(|c| match &c.body {
-                Some(command::Body::Stop(_)) => None,
-                _ => standard(c),
-            }),
-            None,
-            0,
+    while_frozen(async {
+        let fx = Fixture::with(workspace_slack(400)).await;
+        fx.ready(HOST);
+        let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
+        let peer = fx
+            .spoke(
+                Box::new(|c| match &c.body {
+                    Some(command::Body::Stop(_)) => None,
+                    _ => standard(c),
+                }),
+                None,
+                0,
+            )
+            .await;
+        lease(&adapter).await;
+        spawn(&adapter).await.unwrap();
+
+        // The first stop is accepted and never answered in time (`command_deadline`
+        // + `grace` = 5s + 2s).
+        let grace = Duration::from_secs(2);
+        let first_stop = expire_after_stored(
+            "unanswered stop stored",
+            || {
+                peer.commands()
+                    .iter()
+                    .any(|c| matches!(c.body, Some(command::Body::Stop(_))))
+            },
+            Duration::from_secs(7),
+            adapter.stop_worker("exec_1", grace),
         )
-        .await;
-    lease(&adapter).await;
-    spawn(&adapter).await.unwrap();
-
-    // The first stop is accepted and never answered in time.
-    let grace = Duration::from_secs(2);
-    assert!(matches!(
-        adapter.stop_worker("exec_1", grace).await.unwrap(),
-        ControlOutcome::Uncertain(_)
-    ));
-    let retrying = {
-        let adapter = Arc::clone(&adapter);
-        tokio::spawn(async move { adapter.stop_worker("exec_1", grace).await })
-    };
-    let stop = peer
-        .wait_for_command(3)
         .await
-        .into_iter()
-        .find(|c| matches!(c.body, Some(command::Body::Stop(_))))
-        .expect("the spoke saw the stop");
-    peer.answer_late(&stop, ok(&stop, Some(pane(PaneLife::Exited)))).await;
-    assert!(matches!(retrying.await.unwrap().unwrap(), ControlOutcome::Delivered(_)));
+        .unwrap();
+        assert!(matches!(first_stop, ControlOutcome::Uncertain(_)));
+        let retrying = {
+            let adapter = Arc::clone(&adapter);
+            tokio::spawn(async move { adapter.stop_worker("exec_1", grace).await })
+        };
+        let stop = peer
+            .wait_for_command(3)
+            .await
+            .into_iter()
+            .find(|c| matches!(c.body, Some(command::Body::Stop(_))))
+            .expect("the spoke saw the stop");
+        peer.answer_late(&stop, ok(&stop, Some(pane(PaneLife::Exited)))).await;
+        assert!(matches!(retrying.await.unwrap().unwrap(), ControlOutcome::Delivered(_)));
 
-    // A repeat after success is answered from the stored result.
-    assert!(matches!(
-        adapter.stop_worker("exec_1", grace).await.unwrap(),
-        ControlOutcome::Delivered(_)
-    ));
-    let stops = peer
-        .commands()
-        .iter()
-        .filter(|c| matches!(c.body, Some(command::Body::Stop(_))))
-        .count();
-    assert_eq!(stops, 1, "every attempt reused the one stored stop");
+        // A repeat after success is answered from the stored result.
+        assert!(matches!(
+            adapter.stop_worker("exec_1", grace).await.unwrap(),
+            ControlOutcome::Delivered(_)
+        ));
+        let stops = peer
+            .commands()
+            .iter()
+            .filter(|c| matches!(c.body, Some(command::Body::Stop(_))))
+            .count();
+        assert_eq!(stops, 1, "every attempt reused the one stored stop");
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -167,74 +185,80 @@ async fn a_refused_stop_is_asked_again_as_a_new_request() {
 
 #[tokio::test]
 async fn a_resolved_assignment_admits_no_new_work_but_stays_open_to_recovery() {
-    let fx = Fixture::new().await;
-    fx.ready(HOST);
-    let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
-    let peer = fx.spoke(Box::new(standard), None, 0).await;
-    lease(&adapter).await;
-    adapter.release_workspace("lease-1").await.unwrap();
-    let held = fx.db.spoke_assignment_for_execution("exec_1").unwrap().unwrap();
-    assert!(held.resolved);
+    while_frozen(async {
+        let fx = Fixture::new().await;
+        fx.ready(HOST);
+        let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
+        let peer = fx.spoke(Box::new(standard), None, 0).await;
+        lease(&adapter).await;
+        adapter.release_workspace("lease-1").await.unwrap();
+        let held = fx.db.spoke_assignment_for_execution("exec_1").unwrap().unwrap();
+        assert!(held.resolved);
 
-    let run = boss_protocol_spoke::v1::Run {
-        execution_id: held.execution_id.clone(),
-        run_id: held.run_id.clone(),
-        assignment_generation: held.assignment_generation,
-        spawn_token: held.spawn_token.clone(),
-    };
-    let command_for = |id: &str, body: command::Body| Command {
-        command_id: id.into(),
-        run: Some(run.clone()),
-        not_after_unix_ms: 4_102_444_800_000,
-        body: Some(body),
-        ..Default::default()
-    };
-    // Lease and spawn are fenced in the database, in the append transaction,
-    // so a resolution that lands after the adapter's own check still wins.
-    let new_lease = command_for(
-        "late-lease",
-        command::Body::Workspace(boss_protocol_spoke::v1::WorkspaceOp {
-            kind: Kind::Lease.into(),
-            repo_id: "repo".into(),
+        let run = boss_protocol_spoke::v1::Run {
+            execution_id: held.execution_id.clone(),
+            run_id: held.run_id.clone(),
+            assignment_generation: held.assignment_generation,
+            spawn_token: held.spawn_token.clone(),
+        };
+        let command_for = |id: &str, body: command::Body| Command {
+            command_id: id.into(),
+            run: Some(run.clone()),
+            not_after_unix_ms: 4_102_444_800_000,
+            body: Some(body),
             ..Default::default()
-        }),
-    );
-    let spawn_again = command_for("late-spawn", command::Body::Spawn(Default::default()));
-    for refused in [new_lease, spawn_again] {
-        let id = refused.command_id.clone();
-        assert!(
-            fx.manager
-                .command(
-                    HOST,
-                    boss_spoke_stream::store::CommandAdmission::Start,
-                    refused,
-                    Duration::from_millis(300)
-                )
-                .await
-                .is_err()
+        };
+        // Lease and spawn are fenced in the database, in the append transaction,
+        // so a resolution that lands after the adapter's own check still wins.
+        let new_lease = command_for(
+            "late-lease",
+            command::Body::Workspace(boss_protocol_spoke::v1::WorkspaceOp {
+                kind: Kind::Lease.into(),
+                repo_id: "repo".into(),
+                ..Default::default()
+            }),
         );
-        assert!(fx.db.host_command_wire(HOST, &id).unwrap().is_none(), "{id} was stored");
-    }
-    // Recovery still reaches the resolved attempt.
-    let diff = command_for(
-        "recovery-diff",
-        command::Body::Workspace(boss_protocol_spoke::v1::WorkspaceOp {
-            kind: Kind::ForgetPreserved.into(),
-            repo_id: "repo".into(),
-            ..Default::default()
-        }),
-    );
-    let _ = fx
-        .manager
-        .command(
-            HOST,
-            boss_spoke_stream::store::CommandAdmission::Recovery,
-            diff,
+        let spawn_again = command_for("late-spawn", command::Body::Spawn(Default::default()));
+        for refused in [new_lease, spawn_again] {
+            let id = refused.command_id.clone();
+            assert!(
+                fx.manager
+                    .command(
+                        HOST,
+                        boss_spoke_stream::store::CommandAdmission::Start,
+                        refused,
+                        Duration::from_millis(300)
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(fx.db.host_command_wire(HOST, &id).unwrap().is_none(), "{id} was stored");
+        }
+        // Recovery still reaches the resolved attempt.
+        let diff = command_for(
+            "recovery-diff",
+            command::Body::Workspace(boss_protocol_spoke::v1::WorkspaceOp {
+                kind: Kind::ForgetPreserved.into(),
+                repo_id: "repo".into(),
+                ..Default::default()
+            }),
+        );
+        let _ = expire_after_stored(
+            "recovery command stored",
+            || fx.db.host_command_wire(HOST, "recovery-diff").unwrap().is_some(),
             Duration::from_millis(300),
+            fx.manager.command(
+                HOST,
+                boss_spoke_stream::store::CommandAdmission::Recovery,
+                diff,
+                Duration::from_millis(300),
+            ),
         )
         .await;
-    assert!(fx.db.host_command_wire(HOST, "recovery-diff").unwrap().is_some());
-    assert!(peer.commands().iter().all(|c| c.command_id != "late-lease"));
+        assert!(fx.db.host_command_wire(HOST, "recovery-diff").unwrap().is_some());
+        assert!(peer.commands().iter().all(|c| c.command_id != "late-lease"));
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -277,133 +301,136 @@ async fn every_destination_refuses_an_execution_another_host_holds() {
 
 #[tokio::test]
 async fn operations_without_a_wire_form_follow_the_run_that_owns_them() {
-    let fx = Fixture::with(short(500)).await;
-    fx.serve_legacy();
-    fx.ready(HOST);
-    let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
-    let unbound = fx.provider_adapter(HOST).await;
-    fx.legacy_run(HOST, "exec_other", "/home/u/.claude/projects/-elsewhere/run.jsonl");
-    let peer = fx
-        .spoke(
-            Box::new(|c| match &c.body {
-                Some(command::Body::Adopt(_)) => Some(ok(c, Some(pane(PaneLife::Alive)))),
-                _ => standard(c),
-            }),
-            None,
-            0,
-        )
-        .await;
-    lease(&adapter).await;
-    spawn(&adapter).await.unwrap();
+    while_frozen(async {
+        let fx = Fixture::with(short(500)).await;
+        fx.serve_legacy();
+        fx.ready(HOST);
+        let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
+        let unbound = fx.provider_adapter(HOST).await;
+        fx.legacy_run(HOST, "exec_other", "/home/u/.claude/projects/-elsewhere/run.jsonl");
+        let peer = fx
+            .spoke(
+                Box::new(|c| match &c.body {
+                    Some(command::Body::Adopt(_)) => Some(ok(c, Some(pane(PaneLife::Alive)))),
+                    _ => standard(c),
+                }),
+                None,
+                0,
+            )
+            .await;
+        lease(&adapter).await;
+        spawn(&adapter).await.unwrap();
 
-    // Anything no spoke assignment names is the legacy transport's to answer.
-    assert_eq!(unbound.probe_remote_worker_alive(777).await.unwrap(), Some(true));
-    assert_eq!(
-        unbound.probe_initial_input_alive("elsewhere", "run-9").await.unwrap(),
-        Some(false)
-    );
-    unbound.cleanup_initial_input("elsewhere", "run-9").await.unwrap();
-    assert!(unbound.reattach_events_forward("exec_other", "sock").await.unwrap());
-    assert_eq!(
-        unbound.read_worker_log_tail("/other/ws", 10).await.unwrap().as_deref(),
-        Some("legacy log")
-    );
-    assert_eq!(
-        unbound.probe_workspace_occupancy(Path::new("/other/ws")).await.unwrap(),
-        Occupancy::Occupied
-    );
-    assert_eq!(
+        // Anything no spoke assignment names is the legacy transport's to answer.
+        assert_eq!(unbound.probe_remote_worker_alive(777).await.unwrap(), Some(true));
+        assert_eq!(
+            unbound.probe_initial_input_alive("elsewhere", "run-9").await.unwrap(),
+            Some(false)
+        );
+        unbound.cleanup_initial_input("elsewhere", "run-9").await.unwrap();
+        assert!(unbound.reattach_events_forward("exec_other", "sock").await.unwrap());
+        assert_eq!(
+            unbound.read_worker_log_tail("/other/ws", 10).await.unwrap().as_deref(),
+            Some("legacy log")
+        );
+        assert_eq!(
+            unbound.probe_workspace_occupancy(Path::new("/other/ws")).await.unwrap(),
+            Occupancy::Occupied
+        );
+        assert_eq!(
+            unbound
+                .read_transcript_tail_bytes("/home/u/.claude/projects/-elsewhere/run.jsonl", 10)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("legacy transcript")
+        );
+        let kind = StructuredOutputKind::PrUrl;
+        assert!(matches!(
+            unbound
+                .collect_structured_output("exec_other", kind, Path::new("/tmp/out"))
+                .await
+                .unwrap(),
+            CollectOutcome::Collected
+        ));
+        let other = ExecutionBookmark::builder()
+            .execution_id("exec_other")
+            .repo_path("/legacy/repo".into())
+            .host_id(HOST)
+            .build();
+        let tip = PreservedTip {
+            change_id: "k".repeat(32),
+            commit_id: "a".repeat(40),
+            count: 1,
+        };
+        assert!(unbound.preserved_work_unpublished(&other, &tip).await.unwrap());
         unbound
-            .read_transcript_tail_bytes("/home/u/.claude/projects/-elsewhere/run.jsonl", 10)
+            .forget_preserved_references(&other, PreservedScope::Tip)
             .await
-            .unwrap()
-            .as_deref(),
-        Some("legacy transcript")
-    );
-    let kind = StructuredOutputKind::PrUrl;
-    assert!(matches!(
-        unbound
-            .collect_structured_output("exec_other", kind, Path::new("/tmp/out"))
-            .await
-            .unwrap(),
-        CollectOutcome::Collected
-    ));
-    let other = ExecutionBookmark::builder()
-        .execution_id("exec_other")
-        .repo_path("/legacy/repo".into())
-        .host_id(HOST)
-        .build();
-    let tip = PreservedTip {
-        change_id: "k".repeat(32),
-        commit_id: "a".repeat(40),
-        count: 1,
-    };
-    assert!(unbound.preserved_work_unpublished(&other, &tip).await.unwrap());
-    unbound
-        .forget_preserved_references(&other, PreservedScope::Tip)
-        .await
-        .unwrap();
-    assert_eq!(
-        fx.legacy_calls(),
-        [
-            "probe_remote_worker_alive:777",
-            "probe_initial_input_alive:run-9",
-            "cleanup_initial_input:run-9",
-            "reattach_events_forward:exec_other",
-            "read_worker_log_tail",
-            "probe_workspace_occupancy",
-            "read_transcript_tail_bytes",
-            "collect_structured_output:exec_other",
-            "preserved_work_unpublished:exec_other",
-            "forget_preserved_references:exec_other",
-        ]
-    );
+            .unwrap();
+        assert_eq!(
+            fx.legacy_calls(),
+            [
+                "probe_remote_worker_alive:777",
+                "probe_initial_input_alive:run-9",
+                "cleanup_initial_input:run-9",
+                "reattach_events_forward:exec_other",
+                "read_worker_log_tail",
+                "probe_workspace_occupancy",
+                "read_transcript_tail_bytes",
+                "collect_structured_output:exec_other",
+                "preserved_work_unpublished:exec_other",
+                "forget_preserved_references:exec_other",
+            ]
+        );
 
-    // The spoke's own run is never sent down the legacy path.
-    let before = fx.legacy_calls().len();
-    assert_eq!(unbound.probe_remote_worker_alive(4242).await.unwrap(), Some(true));
-    assert!(!unbound.reattach_events_forward("exec_1", "sock").await.unwrap());
-    assert_eq!(
-        unbound.probe_workspace_occupancy(Path::new(PATH)).await.unwrap(),
-        Occupancy::Unknown
-    );
-    assert!(unbound.read_worker_log_tail(PATH, 10).await.unwrap().is_none());
-    // A transcript under the spoke run's workspace, in either the plain or the
-    // encoded form the driver names its state directories by, is never read
-    // over the legacy transport.
-    for owned in [
-        format!("{PATH}/transcript.jsonl"),
-        "/home/u/.claude/projects/-hosts-workspaces-worker/run.jsonl".to_owned(),
-        // Layouts that name no workspace path at all: per-run homes, the durable
-        // run-based store, an encoding that rewrites characters, and a path that
-        // merely shares a prefix with a workspace.
-        "/state/executions/exec_1-g1/transcripts/codex/sessions/rollout.jsonl".to_owned(),
-        "/state/grok/runs/exec_1-g1/home/sessions/s.jsonl".to_owned(),
-        "/home/u/.claude/projects/-hosts-workspaces-wor_ker/run.jsonl".to_owned(),
-        "/hosts/workspaces/worker-10/transcript.jsonl".to_owned(),
-    ] {
-        assert!(unbound.read_transcript_tail_bytes(&owned, 10).await.is_err(), "{owned}");
-    }
-    assert!(matches!(
-        unbound
-            .collect_structured_output("exec_1", kind, Path::new("/tmp/out"))
-            .await
-            .unwrap(),
-        CollectOutcome::NotAvailable
-    ));
-    assert_eq!(unbound.probe_initial_input_alive(PATH, "exec_1").await.unwrap(), None);
-    unbound.cleanup_initial_input(PATH, "exec_1").await.unwrap();
-    assert_eq!(
-        fx.legacy_calls().len(),
-        before,
-        "a spoke run reached the legacy transport"
-    );
-    assert!(
-        peer.commands()
-            .iter()
-            .any(|c| matches!(c.body, Some(command::Body::Adopt(_)))),
-        "the spoke run's liveness was read from its session"
-    );
+        // The spoke's own run is never sent down the legacy path.
+        let before = fx.legacy_calls().len();
+        assert_eq!(unbound.probe_remote_worker_alive(4242).await.unwrap(), Some(true));
+        assert!(!unbound.reattach_events_forward("exec_1", "sock").await.unwrap());
+        assert_eq!(
+            unbound.probe_workspace_occupancy(Path::new(PATH)).await.unwrap(),
+            Occupancy::Unknown
+        );
+        assert!(unbound.read_worker_log_tail(PATH, 10).await.unwrap().is_none());
+        // A transcript under the spoke run's workspace, in either the plain or the
+        // encoded form the driver names its state directories by, is never read
+        // over the legacy transport.
+        for owned in [
+            format!("{PATH}/transcript.jsonl"),
+            "/home/u/.claude/projects/-hosts-workspaces-worker/run.jsonl".to_owned(),
+            // Layouts that name no workspace path at all: per-run homes, the durable
+            // run-based store, an encoding that rewrites characters, and a path that
+            // merely shares a prefix with a workspace.
+            "/state/executions/exec_1-g1/transcripts/codex/sessions/rollout.jsonl".to_owned(),
+            "/state/grok/runs/exec_1-g1/home/sessions/s.jsonl".to_owned(),
+            "/home/u/.claude/projects/-hosts-workspaces-wor_ker/run.jsonl".to_owned(),
+            "/hosts/workspaces/worker-10/transcript.jsonl".to_owned(),
+        ] {
+            assert!(unbound.read_transcript_tail_bytes(&owned, 10).await.is_err(), "{owned}");
+        }
+        assert!(matches!(
+            unbound
+                .collect_structured_output("exec_1", kind, Path::new("/tmp/out"))
+                .await
+                .unwrap(),
+            CollectOutcome::NotAvailable
+        ));
+        assert_eq!(unbound.probe_initial_input_alive(PATH, "exec_1").await.unwrap(), None);
+        unbound.cleanup_initial_input(PATH, "exec_1").await.unwrap();
+        assert_eq!(
+            fx.legacy_calls().len(),
+            before,
+            "a spoke run reached the legacy transport"
+        );
+        assert!(
+            peer.commands()
+                .iter()
+                .any(|c| matches!(c.body, Some(command::Body::Adopt(_)))),
+            "the spoke run's liveness was read from its session"
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -567,67 +594,92 @@ async fn a_refused_or_uncertain_lease_is_asked_again_as_a_new_attempt() {
 
 #[tokio::test]
 async fn retrying_a_stored_stop_without_a_stream_stays_uncertain() {
-    let fx = Fixture::with(short(400)).await;
-    fx.ready(HOST);
-    let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
-    let peer = fx
-        .spoke(
-            Box::new(|c| match &c.body {
-                Some(command::Body::Stop(_)) => None,
-                _ => standard(c),
-            }),
-            None,
-            0,
-        )
-        .await;
-    lease(&adapter).await;
-    spawn(&adapter).await.unwrap();
+    while_frozen(async {
+        let fx = Fixture::with(short(400)).await;
+        fx.ready(HOST);
+        let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
+        let peer = fx
+            .spoke(
+                Box::new(|c| match &c.body {
+                    Some(command::Body::Stop(_)) => None,
+                    _ => standard(c),
+                }),
+                None,
+                0,
+            )
+            .await;
+        lease(&adapter).await;
+        spawn(&adapter).await.unwrap();
 
-    // The stop is stored and goes unanswered; then the stream drops.
-    let grace = Duration::from_millis(100);
-    assert!(matches!(
-        adapter.stop_worker("exec_1", grace).await.unwrap(),
-        ControlOutcome::Uncertain(_)
-    ));
-    peer.disconnect();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    // The earlier connection may have run it, so "never submitted" would be false.
-    assert!(matches!(
-        adapter.stop_worker("exec_1", grace).await.unwrap(),
-        ControlOutcome::Uncertain(_)
-    ));
+        // The stop is stored and goes unanswered; then the stream drops.
+        let grace = Duration::from_millis(100);
+        let first_stop = expire_after_stored(
+            "unanswered stop stored",
+            || {
+                peer.commands()
+                    .iter()
+                    .any(|c| matches!(c.body, Some(command::Body::Stop(_))))
+            },
+            Duration::from_millis(500),
+            adapter.stop_worker("exec_1", grace),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(first_stop, ControlOutcome::Uncertain(_)));
+        peer.disconnect();
+        until_async("the disconnected stream to close", || async {
+            fx.manager.host_supports(HOST, "workspace/1").await.is_none()
+        })
+        .await;
+        // The earlier connection may have run it, so "never submitted" would be false.
+        assert!(matches!(
+            adapter.stop_worker("exec_1", grace).await.unwrap(),
+            ControlOutcome::Uncertain(_)
+        ));
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn retrying_a_stored_lease_without_a_stream_stays_uncertain() {
-    let fx = Fixture::with(short(400)).await;
-    fx.ready(HOST);
-    let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
-    let peer = fx
-        .spoke(
-            Box::new(|c| (workspace_kind(c) != Some(Kind::Lease)).then(|| standard(c)).flatten()),
-            None,
-            0,
+    while_frozen(async {
+        let fx = Fixture::with(short(400)).await;
+        fx.ready(HOST);
+        let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
+        let peer = fx
+            .spoke(
+                Box::new(|c| (workspace_kind(c) != Some(Kind::Lease)).then(|| standard(c)).flatten()),
+                None,
+                0,
+            )
+            .await;
+        let first = expire_after_stored(
+            "unanswered lease stored",
+            || !lease_commands(&peer.commands()).is_empty(),
+            Duration::from_millis(400),
+            adapter.lease_workspace("repo", "task", None, false, &[]),
         )
-        .await;
-    let first = adapter
-        .lease_workspace("repo", "task", None, false, &[])
         .await
         .unwrap_err();
-    assert!(format!("{first:#}").contains("uncertain"), "{first:#}");
-    peer.disconnect();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let retry = format!(
-        "{:#}",
-        adapter
-            .lease_workspace("repo", "task", None, false, &[])
-            .await
-            .unwrap_err()
-    );
-    assert!(
-        retry.contains("uncertain") && !retry.contains("nothing was sent"),
-        "{retry}"
-    );
+        assert!(format!("{first:#}").contains("uncertain"), "{first:#}");
+        peer.disconnect();
+        until_async("the disconnected stream to close", || async {
+            fx.manager.host_supports(HOST, "workspace/1").await.is_none()
+        })
+        .await;
+        let retry = format!(
+            "{:#}",
+            adapter
+                .lease_workspace("repo", "task", None, false, &[])
+                .await
+                .unwrap_err()
+        );
+        assert!(
+            retry.contains("uncertain") && !retry.contains("nothing was sent"),
+            "{retry}"
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -758,63 +810,77 @@ async fn a_spoke_reporting_only_unowned_occupants_yields_the_typed_report() {
 
 #[tokio::test]
 async fn a_replacement_stop_is_reused_until_it_settles() {
-    let fx = Fixture::with(short(400)).await;
-    fx.ready(HOST);
-    let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
-    let mut stops = 0;
-    let peer = fx
-        .spoke(
-            Box::new(move |c| match &c.body {
-                Some(command::Body::Stop(_)) => {
-                    stops += 1;
-                    // The first is refused; the replacement is never answered in time.
-                    (stops == 1).then(|| refused(c, ResultCode::Rejected, "not yet"))
-                }
-                _ => standard(c),
-            }),
-            None,
-            0,
+    while_frozen(async {
+        let fx = Fixture::with(short(400)).await;
+        fx.ready(HOST);
+        let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
+        let mut stops = 0;
+        let peer = fx
+            .spoke(
+                Box::new(move |c| match &c.body {
+                    Some(command::Body::Stop(_)) => {
+                        stops += 1;
+                        // The first is refused; the replacement is never answered in time.
+                        (stops == 1).then(|| refused(c, ResultCode::Rejected, "not yet"))
+                    }
+                    _ => standard(c),
+                }),
+                None,
+                0,
+            )
+            .await;
+        lease(&adapter).await;
+        spawn(&adapter).await.unwrap();
+        let grace = Duration::from_millis(100);
+        assert!(matches!(
+            adapter.stop_worker("exec_1", grace).await.unwrap(),
+            ControlOutcome::Rejected { .. }
+        ));
+        let second_stop = expire_after_stored(
+            "replacement stop stored",
+            || {
+                peer.commands()
+                    .iter()
+                    .filter(|c| matches!(c.body, Some(command::Body::Stop(_))))
+                    .count()
+                    >= 2
+            },
+            Duration::from_millis(500),
+            adapter.stop_worker("exec_1", grace),
         )
-        .await;
-    lease(&adapter).await;
-    spawn(&adapter).await.unwrap();
-    let grace = Duration::from_millis(100);
-    assert!(matches!(
-        adapter.stop_worker("exec_1", grace).await.unwrap(),
-        ControlOutcome::Rejected { .. }
-    ));
-    assert!(matches!(
-        adapter.stop_worker("exec_1", grace).await.unwrap(),
-        ControlOutcome::Uncertain(_)
-    ));
+        .await
+        .unwrap();
+        assert!(matches!(second_stop, ControlOutcome::Uncertain(_)));
 
-    // The third call retries the replacement under its own id and its late
-    // result completes it; nothing new is sent.
-    let retrying = {
-        let adapter = Arc::clone(&adapter);
-        tokio::spawn(async move { adapter.stop_worker("exec_1", grace).await })
-    };
-    let replacement = peer
-        .commands()
-        .into_iter()
-        .filter(|c| matches!(c.body, Some(command::Body::Stop(_))))
-        .nth(1)
-        .expect("the replacement stop reached the spoke");
-    peer.answer_late(&replacement, ok(&replacement, Some(pane(PaneLife::Exited))))
-        .await;
-    assert!(matches!(retrying.await.unwrap().unwrap(), ControlOutcome::Delivered(_)));
-    // A fourth call is answered by the replacement's stored result.
-    assert!(matches!(
-        adapter.stop_worker("exec_1", grace).await.unwrap(),
-        ControlOutcome::Delivered(_)
-    ));
-    let ids: Vec<_> = peer
-        .commands()
-        .into_iter()
-        .filter(|c| matches!(c.body, Some(command::Body::Stop(_))))
-        .map(|c| c.command_id)
-        .collect();
-    assert_eq!(ids.len(), 2, "{ids:?}");
+        // The third call retries the replacement under its own id and its late
+        // result completes it; nothing new is sent.
+        let retrying = {
+            let adapter = Arc::clone(&adapter);
+            tokio::spawn(async move { adapter.stop_worker("exec_1", grace).await })
+        };
+        let replacement = peer
+            .commands()
+            .into_iter()
+            .filter(|c| matches!(c.body, Some(command::Body::Stop(_))))
+            .nth(1)
+            .expect("the replacement stop reached the spoke");
+        peer.answer_late(&replacement, ok(&replacement, Some(pane(PaneLife::Exited))))
+            .await;
+        assert!(matches!(retrying.await.unwrap().unwrap(), ControlOutcome::Delivered(_)));
+        // A fourth call is answered by the replacement's stored result.
+        assert!(matches!(
+            adapter.stop_worker("exec_1", grace).await.unwrap(),
+            ControlOutcome::Delivered(_)
+        ));
+        let ids: Vec<_> = peer
+            .commands()
+            .into_iter()
+            .filter(|c| matches!(c.body, Some(command::Body::Stop(_))))
+            .map(|c| c.command_id)
+            .collect();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -996,59 +1062,54 @@ async fn recovery_on_the_old_spoke_host_crosses_the_stream_after_a_legacy_handof
 
 #[tokio::test]
 async fn overlapping_stable_requests_share_one_command_and_never_report_not_sent() {
-    let fx = Fixture::with(short(2000)).await;
-    fx.ready(HOST);
-    let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
-    let peer = fx
-        .spoke(
-            Box::new(|c| match &c.body {
-                // The stop is held back so both calls are in flight together.
-                Some(command::Body::Stop(_)) => None,
-                _ => standard(c),
-            }),
-            None,
-            0,
-        )
-        .await;
-    lease(&adapter).await;
-    spawn(&adapter).await.unwrap();
-    let grace = Duration::from_millis(100);
-    let calls: Vec<_> = (0..2)
-        .map(|_| {
-            let adapter = Arc::clone(&adapter);
-            tokio::spawn(async move { adapter.stop_worker("exec_1", grace).await })
-        })
-        .collect();
-    // The first call has stored and sent its stop, and the second is positively
-    // waiting on it at the keyed serialization boundary: only then is the stop
-    // answered, so the overlap is certain rather than assumed.
-    let overlap = async {
-        loop {
-            let stop_sent = peer
-                .commands()
+    while_frozen(async {
+        let fx = Fixture::with(short(2000)).await;
+        fx.ready(HOST);
+        let adapter = fx.adapter(HOST, "exec_1").await.unwrap();
+        let peer = fx
+            .spoke(
+                Box::new(|c| match &c.body {
+                    // The stop is held back so both calls are in flight together.
+                    Some(command::Body::Stop(_)) => None,
+                    _ => standard(c),
+                }),
+                None,
+                0,
+            )
+            .await;
+        lease(&adapter).await;
+        spawn(&adapter).await.unwrap();
+        let grace = Duration::from_millis(100);
+        let calls: Vec<_> = (0..2)
+            .map(|_| {
+                let adapter = Arc::clone(&adapter);
+                tokio::spawn(async move { adapter.stop_worker("exec_1", grace).await })
+            })
+            .collect();
+        // The first call has stored and sent its stop, and the second is positively
+        // waiting on it at the keyed serialization boundary: only then is the stop
+        // answered, so the overlap is certain rather than assumed.
+        until("both stop calls reach the serialization boundary", || {
+            peer.commands()
                 .iter()
-                .any(|c| matches!(c.body, Some(command::Body::Stop(_))));
-            if stop_sent && fx.provider.stable_callers() >= 2 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(10), overlap)
-        .await
-        .expect("both stop calls reach the serialization boundary");
-    let stops: Vec<_> = peer
-        .commands()
-        .into_iter()
-        .filter(|c| matches!(c.body, Some(command::Body::Stop(_))))
-        .collect();
-    assert_eq!(stops.len(), 1, "{stops:?}");
-    peer.answer_late(&stops[0], ok(&stops[0], Some(pane(PaneLife::Exited))))
+                .any(|c| matches!(c.body, Some(command::Body::Stop(_))))
+                && fx.provider.stable_callers() >= 2
+        })
         .await;
-    for call in calls {
-        let outcome = call.await.unwrap().unwrap();
-        assert!(matches!(outcome, ControlOutcome::Delivered(_)), "{outcome:?}");
-    }
+        let stops: Vec<_> = peer
+            .commands()
+            .into_iter()
+            .filter(|c| matches!(c.body, Some(command::Body::Stop(_))))
+            .collect();
+        assert_eq!(stops.len(), 1, "{stops:?}");
+        peer.answer_late(&stops[0], ok(&stops[0], Some(pane(PaneLife::Exited))))
+            .await;
+        for call in calls {
+            let outcome = call.await.unwrap().unwrap();
+            assert!(matches!(outcome, ControlOutcome::Delivered(_)), "{outcome:?}");
+        }
+    })
+    .await;
 }
 
 #[tokio::test]
