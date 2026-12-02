@@ -5,6 +5,7 @@
 //! this enum actually needs.
 
 use super::*;
+use crate::ExperimentListEntry;
 
 // Every payload must explicitly select reviewed pass-through or a typed hook.
 // Revisit worker exposure whenever a payload changes; passthrough is not a
@@ -1249,10 +1250,15 @@ pub enum FrontendEvent {
     },
     /// Response to [`FrontendRequest::ListFeatureFlags`]: a snapshot
     /// of every registered engine feature flag plus its current
-    /// effective value. Order is registry order so the debug pane
-    /// renders flags in a stable, predictable sequence.
+    /// effective value, and the live experiment-state listing computed
+    /// from the engine's registry. Order is registry order so the debug
+    /// pane renders flags in a stable, predictable sequence.
     #[worker(passthrough)]
-    FeatureFlagsList { flags: Vec<FeatureFlagSnapshot> },
+    FeatureFlagsList {
+        flags: Vec<FeatureFlagSnapshot>,
+        #[serde(default)]
+        experiments: Vec<ExperimentListEntry>,
+    },
     /// Response to [`FrontendRequest::SetFeatureFlag`]: the engine has
     /// updated and persisted the named flag to `enabled`. Receiving
     /// this event is the debug pane's "reload confirmed" signal — the

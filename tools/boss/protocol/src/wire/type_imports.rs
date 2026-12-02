@@ -1,5 +1,17 @@
 //! One `use` per name so rustfmt cannot reflow a shared brace list.
 //! This is `wire.rs`'s import list; prune a name here when `wire.rs` stops using it.
+pub(super) use crate::BoardRefusalAction;
+pub(super) use crate::BoardRefusalCode;
+pub(super) use crate::dispatch_focus::DispatchFocusAction;
+pub(super) use crate::dispatch_focus::DispatchFocusState;
+pub(super) use crate::engine_app::EngineToAppRequest;
+pub(super) use crate::engine_app::EngineToAppResponse;
+pub(super) use crate::health_wire::EngineHealthReport;
+pub(super) use crate::host_registry_wire::HostSnapshot;
+pub(super) use crate::hosted_pane_status::HostedPaneStatus;
+pub(super) use crate::live_worker_state::LiveWorkerState;
+pub(super) use crate::metrics_wire::MetricLiveEntry;
+pub(super) use crate::tmux_worker_status::TmuxWorkerStatus;
 pub(super) use crate::types::AddDependencyInput;
 pub(super) use crate::types::AnswerAgentRun;
 pub(super) use crate::types::Attention;
@@ -98,4 +110,18 @@ pub(super) use crate::types::WorkItemPatch;
 pub(super) use crate::types::WorkRun;
 pub(super) use crate::types::WorkerContextBundle;
 pub(super) use crate::types::WorkerProposal;
+
+pub(super) fn default_pool_size() -> i64 {
+    1
+}
+
+/// Serde default for [`super::FrontendRequest::ProbeRun`]'s `interrupt` field.
+///
+/// `true`, so a payload written before the field existed gets the
+/// interrupting behaviour rather than the old wait-for-a-boundary one. That
+/// direction is deliberate: the boundary-only path is the one that silently
+/// lost probes, so an unspecified request must not opt into it by accident.
+pub(super) fn default_probe_interrupt() -> bool {
+    true
+}
 pub(super) use crate::types::WorkerTierDenial;

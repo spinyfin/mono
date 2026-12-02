@@ -158,7 +158,10 @@ fn allowlisted_kinds_are_independent_and_correlated_replies_are_never_coalesced(
             review_slots: 1,
             coordinator_model: "test-model".into(),
         },
-        FrontendEvent::FeatureFlagsList { flags: vec![] },
+        FrontendEvent::FeatureFlagsList {
+            flags: vec![],
+            experiments: vec![],
+        },
         FrontendEvent::DriverQuotaUsageResult {
             snapshot: boss_protocol::DriverQuotaSnapshot::default(),
         },

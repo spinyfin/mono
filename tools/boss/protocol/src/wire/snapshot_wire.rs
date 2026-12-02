@@ -58,9 +58,9 @@ pub struct FeatureFlagSnapshot {
     /// the debug pane shows a warning badge in this state.
     #[serde(default)]
     pub capability_present: Option<bool>,
-    /// Whether the flag has an explicit operator override, as opposed to
-    /// reading `default_enabled`. Absent from an engine that predates the
-    /// field, which reads as `false`.
+    /// Whether the flag has an explicit override, as opposed to reading
+    /// `default_enabled`. Absent from an engine that predates the field,
+    /// which reads as `false`.
     #[serde(default)]
     #[builder(default)]
     pub overridden: bool,

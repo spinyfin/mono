@@ -7,10 +7,9 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result, bail};
 use boss_client::BossClient;
-use boss_engine::feature_flags::{
-    EXPERIMENT_FLAG_CATEGORY, EXPERIMENTS, ExperimentListState, ExperimentListing, ab_split_flag_name, list_experiments,
-};
-use boss_protocol::{FeatureFlagSnapshot, FrontendEvent, FrontendRequest};
+use boss_engine::cost_report::outcomes::experiment_list_entry;
+use boss_engine::feature_flags::{EXPERIMENT_FLAG_CATEGORY, EXPERIMENTS, ab_split_flag_name, list_experiments};
+use boss_protocol::{ExperimentListEntry, FeatureFlagSnapshot, FrontendEvent, FrontendRequest};
 use clap::Subcommand;
 use serde_json::json;
 
@@ -62,12 +61,17 @@ fn parse_flag_value(text: &str) -> std::result::Result<bool, String> {
     }
 }
 
+struct FlagsSnapshot {
+    flags: Vec<FeatureFlagSnapshot>,
+    experiments: Vec<ExperimentListEntry>,
+}
+
 pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: FlagsAction) -> Result<()> {
     let mut client = super::connect(socket_path).await?;
     let output = match action {
         FlagsAction::List => render_list(&fetch(&mut client).await?, json)?,
         FlagsAction::Set { key, value } => {
-            let before = known_flag(&fetch(&mut client).await?, &key)?;
+            let before = known_flag(&fetch(&mut client).await?.flags, &key)?;
             change(
                 &mut client,
                 FrontendRequest::SetFeatureFlag {
@@ -80,7 +84,7 @@ pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: FlagsA
             render_change(&before, &fetch(&mut client).await?, json)?
         }
         FlagsAction::Unset { key } => {
-            let before = known_flag(&fetch(&mut client).await?, &key)?;
+            let before = known_flag(&fetch(&mut client).await?.flags, &key)?;
             change(
                 &mut client,
                 FrontendRequest::UnsetFeatureFlag {
@@ -96,13 +100,21 @@ pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: FlagsA
     Ok(())
 }
 
-async fn fetch(client: &mut BossClient) -> Result<Vec<FeatureFlagSnapshot>> {
+async fn fetch(client: &mut BossClient) -> Result<FlagsSnapshot> {
     match client
         .send_request(&FrontendRequest::ListFeatureFlags)
         .await
         .context("listing feature flags")?
     {
-        FrontendEvent::FeatureFlagsList { flags } => Ok(flags),
+        FrontendEvent::FeatureFlagsList { flags, experiments } => {
+            let experiments = if experiments.is_empty() {
+                // Older engines predate the `experiments` field on FeatureFlagsList.
+                fallback_experiment_entries(&flags)
+            } else {
+                experiments
+            };
+            Ok(FlagsSnapshot { flags, experiments })
+        }
         FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
             bail!("listing feature flags failed: {message}")
         }
@@ -149,39 +161,12 @@ fn on_off(enabled: bool) -> &'static str {
     if enabled { "on" } else { "off" }
 }
 
-fn experiment_listings(flags: &[FeatureFlagSnapshot]) -> Vec<ExperimentListing> {
+fn fallback_experiment_entries(flags: &[FeatureFlagSnapshot]) -> Vec<ExperimentListEntry> {
     let values: HashMap<&str, bool> = flags.iter().map(|flag| (flag.name.as_str(), flag.enabled)).collect();
     list_experiments(EXPERIMENTS, &|name| values.get(name).copied().unwrap_or(false))
-}
-
-fn state_label(state: &ExperimentListState) -> String {
-    match state {
-        ExperimentListState::Off => "off".to_owned(),
-        ExperimentListState::Split => "split".to_owned(),
-        ExperimentListState::All => "all".to_owned(),
-        ExperimentListState::Held { holder } => format!("held (lane held by {holder})"),
-        ExperimentListState::WaitingOn(required) => format!("waiting (needs {} on)", required.join(", ")),
-    }
-}
-
-fn experiment_json(listing: &ExperimentListing) -> serde_json::Value {
-    let (state, held_by, waiting_on): (&str, Option<&str>, Vec<&str>) = match &listing.state {
-        ExperimentListState::Off => ("off", None, vec![]),
-        ExperimentListState::Split => ("split", None, vec![]),
-        ExperimentListState::All => ("all", None, vec![]),
-        ExperimentListState::Held { holder } => ("held", Some(holder), vec![]),
-        ExperimentListState::WaitingOn(required) => ("waiting", None, required.clone()),
-    };
-    json!({
-        "key": listing.key,
-        "state": state,
-        "held_by": held_by,
-        "waiting_on": waiting_on,
-        "lane": listing.lane.map(|lane| lane.as_str()),
-        "requires": listing.requires,
-        "splits": listing.splits,
-        "ab_split_flag": listing.splits.then(|| ab_split_flag_name(listing.key)),
-    })
+        .into_iter()
+        .map(experiment_list_entry)
+        .collect()
 }
 
 fn flag_json(flag: &FeatureFlagSnapshot) -> serde_json::Value {
@@ -196,17 +181,16 @@ fn flag_json(flag: &FeatureFlagSnapshot) -> serde_json::Value {
     })
 }
 
-fn render_list(flags: &[FeatureFlagSnapshot], json: bool) -> Result<String> {
-    let listings = experiment_listings(flags);
+fn render_list(snapshot: &FlagsSnapshot, json: bool) -> Result<String> {
     if json {
         return Ok(serde_json::to_string(&json!({
-            "flags": flags.iter().map(flag_json).collect::<Vec<_>>(),
-            "experiments": listings.iter().map(experiment_json).collect::<Vec<_>>(),
+            "flags": snapshot.flags.iter().map(flag_json).collect::<Vec<_>>(),
+            "experiments": &snapshot.experiments,
         }))?);
     }
-    let width = flags.iter().map(|flag| flag.name.len()).max().unwrap_or(0);
+    let width = snapshot.flags.iter().map(|flag| flag.name.len()).max().unwrap_or(0);
     let mut sections: Vec<&str> = Vec::new();
-    for flag in flags {
+    for flag in &snapshot.flags {
         if !sections.contains(&flag.category.as_str()) {
             sections.push(&flag.category);
         }
@@ -214,7 +198,7 @@ fn render_list(flags: &[FeatureFlagSnapshot], json: bool) -> Result<String> {
     let mut lines = Vec::new();
     for section in sections {
         lines.push(format!("{section}:"));
-        for flag in flags.iter().filter(|flag| flag.category == section) {
+        for flag in snapshot.flags.iter().filter(|flag| flag.category == section) {
             let mut line = format!(
                 "  {:<width$}  {:<3}  default {:<3}",
                 flag.name,
@@ -230,12 +214,22 @@ fn render_list(flags: &[FeatureFlagSnapshot], json: bool) -> Result<String> {
             lines.push(line.trim_end().to_owned());
         }
     }
-    if flags.iter().any(|flag| flag.category == EXPERIMENT_FLAG_CATEGORY) {
+    if snapshot
+        .flags
+        .iter()
+        .any(|flag| flag.category == EXPERIMENT_FLAG_CATEGORY)
+        && !snapshot.experiments.is_empty()
+    {
         lines.push(String::new());
         lines.push("experiments now (from the flags above):".to_owned());
-        let key_width = listings.iter().map(|listing| listing.key.len()).max().unwrap_or(0);
-        for listing in &listings {
-            lines.push(format!("  {:<key_width$}  {}", listing.key, state_label(&listing.state)));
+        let key_width = snapshot
+            .experiments
+            .iter()
+            .map(|entry| entry.key.len())
+            .max()
+            .unwrap_or(0);
+        for entry in &snapshot.experiments {
+            lines.push(format!("  {:<key_width$}  {}", entry.key, entry.state_label()));
         }
     }
     Ok(lines.join("\n"))
@@ -243,35 +237,32 @@ fn render_list(flags: &[FeatureFlagSnapshot], json: bool) -> Result<String> {
 
 /// After a change: `name: off -> on (default off)`, plus where the affected
 /// experiment now stands when the flag is an experiment's switch or split.
-fn render_change(before: &FeatureFlagSnapshot, after_flags: &[FeatureFlagSnapshot], json: bool) -> Result<String> {
-    let after = known_flag(after_flags, &before.name)?;
-    let listing = experiment_listings(after_flags)
-        .into_iter()
-        .find(|listing| listing.key == before.name || ab_split_flag_name(listing.key) == before.name);
+fn render_change(before: &FeatureFlagSnapshot, after: &FlagsSnapshot, json: bool) -> Result<String> {
+    let flag = known_flag(&after.flags, &before.name)?;
+    let entry = after
+        .experiments
+        .iter()
+        .find(|entry| entry.key == before.name || ab_split_flag_name(&entry.key) == before.name);
     if json {
         return Ok(serde_json::to_string(&json!({
-            "name": after.name,
+            "name": flag.name,
             "previous": before.enabled,
-            "enabled": after.enabled,
-            "default": after.default_enabled,
-            "overridden": after.overridden,
-            "experiment": listing.as_ref().map(experiment_json),
+            "enabled": flag.enabled,
+            "default": flag.default_enabled,
+            "overridden": flag.overridden,
+            "experiment": entry,
         }))?);
     }
     let mut text = format!(
         "{}: {} -> {} (default {}{})",
-        after.name,
+        flag.name,
         on_off(before.enabled),
-        on_off(after.enabled),
-        on_off(after.default_enabled),
-        if after.overridden { ", set" } else { "" },
+        on_off(flag.enabled),
+        on_off(flag.default_enabled),
+        if flag.overridden { ", set" } else { "" },
     );
-    if let Some(listing) = listing {
-        text.push_str(&format!(
-            "\nexperiment {} is now: {}",
-            listing.key,
-            state_label(&listing.state)
-        ));
+    if let Some(entry) = entry {
+        text.push_str(&format!("\nexperiment {} is now: {}", entry.key, entry.state_label()));
     }
     Ok(text)
 }
@@ -320,12 +311,13 @@ mod tests {
                                         overridden: snap.overridden,
                                     })
                                     .collect(),
+                                experiments: store
+                                    .list_experiments()
+                                    .into_iter()
+                                    .map(experiment_list_entry)
+                                    .collect(),
                             },
-                            FrontendRequest::SetFeatureFlag {
-                                name,
-                                enabled,
-                                source,
-                            } => {
+                            FrontendRequest::SetFeatureFlag { name, enabled, source } => {
                                 assert_eq!(source.as_deref(), Some("bossctl"));
                                 match store.set(&name, enabled) {
                                     Ok(()) => FrontendEvent::FeatureFlagSet { name, enabled },
@@ -384,10 +376,7 @@ mod tests {
                 value: false
             }
         );
-        assert_eq!(
-            parse(&["unset", "x"]),
-            FlagsAction::Unset { key: "x".into() }
-        );
+        assert_eq!(parse(&["unset", "x"]), FlagsAction::Unset { key: "x".into() });
         assert_eq!(parse(&["list"]), FlagsAction::List);
         assert!(crate::Cli::try_parse_from(["bossctl", "flags", "set", "x", "maybe"]).is_err());
         assert!(crate::Cli::try_parse_from(["bossctl", "flags", "set", "x"]).is_err());
@@ -407,17 +396,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (socket, _store) = spawn_engine(&dir);
         let mut client = super::super::connect(&socket).await.unwrap();
-        let flags = fetch(&mut client).await.unwrap();
-        assert_eq!(flags.len(), boss_engine::feature_flags::REGISTRY.len());
+        let snapshot = fetch(&mut client).await.unwrap();
+        assert_eq!(snapshot.flags.len(), boss_engine::feature_flags::REGISTRY.len());
+        assert_eq!(
+            snapshot.experiments.len(),
+            boss_engine::feature_flags::EXPERIMENTS.len()
+        );
 
-        let text = render_list(&flags, false).unwrap();
+        let text = render_list(&snapshot, false).unwrap();
         assert!(text.contains("experiments:"), "{text}");
         for spec in boss_engine::feature_flags::REGISTRY {
             assert!(text.contains(spec.name), "{} missing from:\n{text}", spec.name);
         }
         assert!(text.contains("experiments now"), "{text}");
 
-        let value: serde_json::Value = serde_json::from_str(&render_list(&flags, true).unwrap()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&render_list(&snapshot, true).unwrap()).unwrap();
         let row = value["flags"]
             .as_array()
             .unwrap()
@@ -435,10 +428,9 @@ mod tests {
             .find(|row| row["name"] == "delta_rereview_ab_split")
             .unwrap();
         assert_eq!(split["default"], true);
-        assert_eq!(
-            value["experiments"].as_array().unwrap().len(),
-            boss_engine::feature_flags::EXPERIMENTS.len()
-        );
+        let experiments: Vec<ExperimentListEntry> =
+            serde_json::from_value(value["experiments"].clone()).expect("experiments serialize as ExperimentListEntry");
+        assert_eq!(experiments.len(), boss_engine::feature_flags::EXPERIMENTS.len());
     }
 
     #[tokio::test]
@@ -543,7 +535,10 @@ mod tests {
         .await
         .unwrap_err()
         .to_string();
-        assert!(err.contains("did you mean:") && err.contains("delta_rereview_ab_split"), "{err}");
+        assert!(
+            err.contains("did you mean:") && err.contains("delta_rereview_ab_split"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -563,12 +558,52 @@ mod tests {
                 .collect()
         };
         let before = flags(false, false).remove(1);
-        let text = render_change(&before, &flags(true, true), false).unwrap();
+        let after_flags = flags(true, true);
+        let after = FlagsSnapshot {
+            experiments: fallback_experiment_entries(&after_flags),
+            flags: after_flags,
+        };
+        let text = render_change(&before, &after, false).unwrap();
         assert!(text.contains("batched_search: off -> on (default off, set)"), "{text}");
         assert!(text.contains("experiment batched_search is now: split"), "{text}");
-        let value: serde_json::Value = serde_json::from_str(&render_change(&before, &flags(true, true), true).unwrap()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&render_change(&before, &after, true).unwrap()).unwrap();
         assert_eq!(value["previous"], false);
         assert_eq!(value["enabled"], true);
-        assert_eq!(value["experiment"]["state"], "split");
+        let entry: ExperimentListEntry =
+            serde_json::from_value(value["experiment"].clone()).expect("experiment serializes as ExperimentListEntry");
+        assert_eq!(entry.state, "split");
+    }
+
+    #[test]
+    fn list_reuses_cost_experiment_state_wording() {
+        let snapshot = FlagsSnapshot {
+            flags: vec![FeatureFlagSnapshot {
+                name: "delta_rereview".into(),
+                description: String::new(),
+                category: EXPERIMENT_FLAG_CATEGORY.into(),
+                default_enabled: false,
+                enabled: true,
+                capability_present: None,
+                overridden: true,
+            }],
+            experiments: vec![
+                ExperimentListEntry::builder()
+                    .key("delta_rereview")
+                    .state("waiting")
+                    .splits(true)
+                    .waiting_on(vec!["review_batch_fanout".into()])
+                    .build(),
+                ExperimentListEntry::builder()
+                    .key("other_exp")
+                    .state("held")
+                    .lane("worker_prompt")
+                    .splits(true)
+                    .held_by("batched_search")
+                    .build(),
+            ],
+        };
+        let text = render_list(&snapshot, false).unwrap();
+        assert!(text.contains("waiting on review_batch_fanout"), "{text}");
+        assert!(text.contains("held by batched_search"), "{text}");
     }
 }

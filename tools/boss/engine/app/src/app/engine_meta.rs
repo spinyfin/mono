@@ -269,7 +269,12 @@ pub(super) async fn handle_list_feature_flags(ctx: Dispatch, req: FrontendReques
     };
     {
         let flags = feature_flags_snapshot_to_wire(&server_state);
-        send_response(&sink, &request_id, FrontendEvent::FeatureFlagsList { flags });
+        let experiments = experiment_listings_to_wire(&server_state);
+        send_response(
+            &sink,
+            &request_id,
+            FrontendEvent::FeatureFlagsList { flags, experiments },
+        );
     }
 }
 
@@ -291,8 +296,8 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
     let before = server_state.feature_flags.get(&name);
     match server_state.feature_flags.set(&name, enabled) {
         Ok(()) => {
-            // Warn the operator when a flag is enabled but its
-            // backing capability is absent from this build.
+            // Warn when a flag is enabled but its backing capability is
+            // absent from this build.
             if enabled
                 && let Some(spec) = boss_feature_flags::REGISTRY.iter().find(|s| s.name == name)
                 && let Some(cap_id) = spec.capability_id
@@ -380,7 +385,21 @@ pub(super) async fn handle_register_capabilities(ctx: Dispatch, req: FrontendReq
     };
     server_state.capability_registry.replace_all(capability_ids);
     let flags = feature_flags_snapshot_to_wire(&server_state);
-    send_response(&sink, &request_id, FrontendEvent::FeatureFlagsList { flags });
+    let experiments = experiment_listings_to_wire(&server_state);
+    send_response(
+        &sink,
+        &request_id,
+        FrontendEvent::FeatureFlagsList { flags, experiments },
+    );
+}
+
+fn experiment_listings_to_wire(server_state: &ServerState) -> Vec<boss_protocol::ExperimentListEntry> {
+    server_state
+        .feature_flags
+        .list_experiments()
+        .into_iter()
+        .map(boss_engine_runtime::cost_report::outcomes::experiment_list_entry)
+        .collect()
 }
 
 /// Build the wire-protocol flag list from the live store + capability

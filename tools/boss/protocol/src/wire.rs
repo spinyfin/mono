@@ -2,17 +2,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::dispatch_focus::{DispatchFocusAction, DispatchFocusState};
-use crate::engine_app::{EngineToAppRequest, EngineToAppResponse};
-use crate::health_wire::EngineHealthReport;
-use crate::host_registry_wire::HostSnapshot;
-use crate::hosted_pane_status::HostedPaneStatus;
-use crate::live_worker_state::LiveWorkerState;
-use crate::metrics_wire::MetricLiveEntry;
-use crate::tmux_worker_status::TmuxWorkerStatus;
-
 mod type_imports;
-use crate::{BoardRefusalAction, BoardRefusalCode};
 use type_imports::*;
 
 mod topics;
@@ -20,20 +10,6 @@ pub use topics::*;
 
 mod envelope;
 pub use envelope::{FrontendEventEnvelope, FrontendRequestEnvelope, TaskListQuery, UnpopulatePreservedTask};
-
-fn default_pool_size() -> i64 {
-    1
-}
-
-/// Serde default for [`FrontendRequest::ProbeRun`]'s `interrupt` field.
-///
-/// `true`, so a payload written before the field existed gets the
-/// interrupting behaviour rather than the old wait-for-a-boundary one. That
-/// direction is deliberate: the boundary-only path is the one that silently
-/// lost probes, so an unspecified request must not opt into it by accident.
-fn default_probe_interrupt() -> bool {
-    true
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1474,8 +1450,10 @@ pub enum FrontendRequest {
         include_revision_chain: bool,
     },
 
-    /// Every registered feature flag and its current value (the debug pane
-    /// and `bossctl flags list`). Replies [`FrontendEvent::FeatureFlagsList`].
+    /// Snapshot of every registered engine feature flag and its current
+    /// value. Backs the macOS app's Feature Flags debug pane (incident
+    /// 001 AI #5) and `bossctl flags list`. Replies with
+    /// [`FrontendEvent::FeatureFlagsList`]. Read-only; no side effects.
     ListFeatureFlags,
 
     /// Read-only query: every slot the app currently hosts a session in,
@@ -2512,8 +2490,13 @@ pub enum FrontendRequest {
         split: DriverTrafficSplit,
     },
 
-    /// Toggle one feature flag; the in-memory map and on-disk file update
-    /// together, so `is_enabled` sees it at once. Replies [`FrontendEvent::FeatureFlagSet`].
+    /// Toggle one feature flag on or off. The engine updates the
+    /// in-memory map and rewrites the on-disk file atomically; the
+    /// new value is visible to consumer-side `is_enabled` calls the
+    /// moment this request returns. The reply
+    /// ([`FrontendEvent::FeatureFlagSet`]) confirms the persisted
+    /// state and is the round-trip "the engine has reloaded" signal
+    /// the debug pane uses to render the toggle as committed.
     /// `source` names the surface making the change (default: the app).
     SetFeatureFlag {
         name: String,
@@ -2888,7 +2871,13 @@ pub enum FrontendRequest {
         run_id: String,
     },
 
-    /// Clear a flag's override so it reads its default; replies like a set.
+    /// Remove the explicit override for one feature flag so it reads its
+    /// registry default again. The engine updates the in-memory map and
+    /// rewrites the on-disk file atomically; when the flag has no override
+    /// the request is a no-op without rewriting the file. Replies with
+    /// [`FrontendEvent::FeatureFlagSet`] carrying the effective value now
+    /// in force. `source` names the surface making the change (default:
+    /// the app).
     UnsetFeatureFlag {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -82,15 +82,34 @@ fn feature_flags_list_event_round_trips() {
         capability_present: None,
         overridden: false,
     };
+    let entry = crate::ExperimentListEntry::builder()
+        .key("batched_search")
+        .state("split")
+        .lane("worker_prompt")
+        .splits(true)
+        .build();
     let original = FrontendEvent::FeatureFlagsList {
         flags: vec![snap.clone()],
+        experiments: vec![entry.clone()],
     };
     let json = serde_json::to_string(&original).unwrap();
     assert!(json.contains("feature_flags_list"));
     let parsed: FrontendEvent = serde_json::from_str(&json).unwrap();
     match parsed {
-        FrontendEvent::FeatureFlagsList { flags } => {
+        FrontendEvent::FeatureFlagsList { flags, experiments } => {
             assert_eq!(flags, vec![snap]);
+            assert_eq!(experiments, vec![entry]);
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+
+    // Payloads from older engines omit `experiments`; it must default to empty.
+    let legacy_json = r#"{"type":"feature_flags_list","flags":[]}"#;
+    let legacy: FrontendEvent = serde_json::from_str(legacy_json).unwrap();
+    match legacy {
+        FrontendEvent::FeatureFlagsList { flags, experiments } => {
+            assert!(flags.is_empty());
+            assert!(experiments.is_empty());
         }
         other => panic!("unexpected variant: {other:?}"),
     }

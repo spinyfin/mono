@@ -304,30 +304,13 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
         master_switch_on: server_state
             .feature_flags
             .is_enabled(boss_feature_flags::TOKEN_EXPERIMENTS_FLAG),
-        experiments: listing.into_iter().map(experiment_list_entry).collect(),
+        experiments: listing
+            .into_iter()
+            .map(boss_engine_runtime::cost_report::outcomes::experiment_list_entry)
+            .collect(),
         outcomes,
     };
     send_response(&sink, &request_id, FrontendEvent::ExperimentOutcomesReport { report });
-}
-
-fn experiment_list_entry(listing: boss_feature_flags::ExperimentListing) -> boss_protocol::ExperimentListEntry {
-    use boss_feature_flags::ExperimentListState as State;
-    let (state, waiting_on, held_by) = match listing.state {
-        State::Off => ("off", Vec::new(), None),
-        State::WaitingOn(flags) => ("waiting", flags.into_iter().map(str::to_owned).collect(), None),
-        State::Held { holder } => ("held", Vec::new(), Some(holder.to_owned())),
-        State::Split => ("split", Vec::new(), None),
-        State::All => ("all", Vec::new(), None),
-    };
-    boss_protocol::ExperimentListEntry::builder()
-        .key(listing.key)
-        .state(state)
-        .maybe_lane(listing.lane.map(|lane| lane.as_str().to_owned()))
-        .splits(listing.splits)
-        .requires(listing.requires.iter().map(|flag| (*flag).to_owned()).collect())
-        .waiting_on(waiting_on)
-        .maybe_held_by(held_by)
-        .build()
 }
 
 /// Run-grain usage rows for the window. The engine constants the report
@@ -1032,6 +1015,7 @@ mod tests {
 
     #[test]
     fn the_listing_entry_carries_what_a_waiting_or_held_experiment_needs() {
+        use boss_engine_runtime::cost_report::outcomes::experiment_list_entry;
         use boss_feature_flags::{ExperimentLane, ExperimentListState, ExperimentListing};
         let listing = |state| ExperimentListing {
             key: "delta",

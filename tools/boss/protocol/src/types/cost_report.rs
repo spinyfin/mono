@@ -380,6 +380,18 @@ pub struct ExperimentListEntry {
     pub held_by: Option<String>,
 }
 
+impl ExperimentListEntry {
+    /// Human-readable state label shared by `boss cost experiment` and
+    /// `bossctl flags list|set|unset`.
+    pub fn state_label(&self) -> String {
+        match self.state.as_str() {
+            "waiting" => format!("waiting on {}", self.waiting_on.join(", ")),
+            "held" => format!("held by {}", self.held_by.as_deref().unwrap_or("another experiment")),
+            other => other.to_owned(),
+        }
+    }
+}
+
 /// Outcome figures for one set of PR families: one arm, or one driver within
 /// an arm. Every ratio and median is `None` when its denominator or sample is
 /// empty, never zero.

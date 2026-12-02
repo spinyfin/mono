@@ -863,9 +863,9 @@ pub struct FeatureFlagSnapshot {
     /// capability is registered. `Some(false)` when the flag declares
     /// a capability but that capability is absent from this build.
     pub capability_present: Option<bool>,
-    /// Whether the operator has explicitly set this flag (it has an entry
-    /// in the on-disk file) rather than it reading its registry default.
-    /// `bossctl flags unset` clears it.
+    /// Whether this flag has an explicit override (an entry in the on-disk
+    /// file) rather than reading its registry default; `bossctl flags unset`
+    /// clears it.
     #[builder(default)]
     pub overridden: bool,
 }
@@ -1030,34 +1030,40 @@ impl FeatureFlagsStore {
     /// Override `name` to `enabled` and atomically persist the new
     /// state to disk. Returns `Err` if `name` is not a registered
     /// flag (the debug pane sends only registered names, so this is
-    /// effectively a programming-error path).
+    /// effectively a programming-error path). If persistence fails,
+    /// the in-memory map is left unchanged so memory and disk stay in
+    /// sync.
     pub fn set(&self, name: &str, enabled: bool) -> Result<()> {
         if !REGISTRY.iter().any(|spec| spec.name == name) {
             anyhow::bail!("unknown feature flag: {name}");
         }
-        {
-            let mut guard = self.state.lock().expect("feature-flags lock poisoned");
-            guard.insert(name.to_owned(), enabled);
-        }
-        self.write_to_disk()
+        let mut guard = self.state.lock().expect("feature-flags lock poisoned");
+        let mut proposed = guard.clone();
+        proposed.insert(name.to_owned(), enabled);
+        self.write_map_to_disk(&proposed)?;
+        *guard = proposed;
+        Ok(())
     }
 
     /// Drop the explicit override on `name` so it reads its registry default
     /// again, and atomically persist the result. Returns `Ok(false)` when the
     /// flag had no override (nothing is rewritten) and `Err` when `name` is
-    /// not a registered flag.
+    /// not a registered flag. If persistence fails, the in-memory override is
+    /// preserved so a retry after fixing the filesystem still persists the
+    /// removal.
     pub fn unset(&self, name: &str) -> Result<bool> {
         if !REGISTRY.iter().any(|spec| spec.name == name) {
             anyhow::bail!("unknown feature flag: {name}");
         }
-        let removed = {
-            let mut guard = self.state.lock().expect("feature-flags lock poisoned");
-            guard.remove(name).is_some()
-        };
-        if removed {
-            self.write_to_disk()?;
+        let mut guard = self.state.lock().expect("feature-flags lock poisoned");
+        if !guard.contains_key(name) {
+            return Ok(false);
         }
-        Ok(removed)
+        let mut proposed = guard.clone();
+        proposed.remove(name);
+        self.write_map_to_disk(&proposed)?;
+        *guard = proposed;
+        Ok(true)
     }
 
     /// Whether `name` has an explicit override (as opposed to reading its
@@ -1098,12 +1104,9 @@ impl FeatureFlagsStore {
             .collect()
     }
 
-    fn write_to_disk(&self) -> Result<()> {
-        let serialized = {
-            let guard = self.state.lock().expect("feature-flags lock poisoned");
-            let shape = FileShape { flags: guard.clone() };
-            toml::to_string_pretty(&shape).context("serialize feature flags to TOML")?
-        };
+    fn write_map_to_disk(&self, flags: &HashMap<String, bool>) -> Result<()> {
+        let shape = FileShape { flags: flags.clone() };
+        let serialized = toml::to_string_pretty(&shape).context("serialize feature flags to TOML")?;
 
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
@@ -1197,7 +1200,12 @@ mod tests {
         store.set("detect_pr_cold_fallback", false).unwrap();
         assert_eq!(store.is_overridden("detect_pr_cold_fallback"), Some(true));
         let snap = store.snapshot_all(None);
-        assert!(snap.iter().find(|s| s.name == "detect_pr_cold_fallback").unwrap().overridden);
+        assert!(
+            snap.iter()
+                .find(|s| s.name == "detect_pr_cold_fallback")
+                .unwrap()
+                .overridden
+        );
 
         assert!(store.unset("detect_pr_cold_fallback").unwrap());
         assert!(store.is_enabled("detect_pr_cold_fallback"));
@@ -1670,5 +1678,48 @@ mod tests {
         assert!(!store.is_enabled(COORDINATOR_NATIVE_CHAT_FLAG));
         store.set(COORDINATOR_NATIVE_CHAT_FLAG, true).unwrap();
         assert!(store.is_enabled(COORDINATOR_NATIVE_CHAT_FLAG));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unset_write_failure_preserves_override_for_retry() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("flags-dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = FeatureFlagsStore::new(dir.join("feature-flags.toml"));
+        store.load().unwrap();
+        store.set("detect_pr_cold_fallback", false).unwrap();
+        assert!(!store.is_enabled("detect_pr_cold_fallback"));
+        assert_eq!(store.is_overridden("detect_pr_cold_fallback"), Some(true));
+
+        // Make the directory read-only so persisting the temp file fails.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let failed = store.unset("detect_pr_cold_fallback");
+        // Always restore write permissions before asserting so TempDir cleans up.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(failed.is_err(), "unset must fail when persistence fails");
+        assert!(
+            !store.is_enabled("detect_pr_cold_fallback"),
+            "in-memory value must remain unchanged after a failed unset write"
+        );
+        assert_eq!(
+            store.is_overridden("detect_pr_cold_fallback"),
+            Some(true),
+            "in-memory override must remain present so a retry persists the removal"
+        );
+
+        // Retry after repairing permissions: unset must now remove and persist.
+        assert!(store.unset("detect_pr_cold_fallback").unwrap());
+        assert!(store.is_enabled("detect_pr_cold_fallback"));
+        assert_eq!(store.is_overridden("detect_pr_cold_fallback"), Some(false));
+
+        // A fresh store loaded from disk must agree that the override is gone.
+        let reloaded = FeatureFlagsStore::new(dir.join("feature-flags.toml"));
+        reloaded.load().unwrap();
+        assert!(reloaded.is_enabled("detect_pr_cold_fallback"));
+        assert_eq!(reloaded.is_overridden("detect_pr_cold_fallback"), Some(false));
     }
 }

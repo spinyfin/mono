@@ -1467,11 +1467,7 @@ fn experiment_outcome_lines(report: &boss_protocol::ExperimentOutcomesReport, tz
         .max()
         .unwrap_or(0);
     for entry in &report.experiments {
-        let state = match entry.state.as_str() {
-            "waiting" => format!("waiting on {}", entry.waiting_on.join(", ")),
-            "held" => format!("held by {}", entry.held_by.as_deref().unwrap_or("another experiment")),
-            other => other.to_owned(),
-        };
+        let state = entry.state_label();
         let lane = entry
             .lane
             .as_deref()
