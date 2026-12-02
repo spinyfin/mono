@@ -14,8 +14,10 @@
 //! Two things — see `tools/boss/engine/feature-flags/README.md` for the
 //! full procedure:
 //!
-//! 1. Append a [`FeatureFlagSpec`] entry to [`REGISTRY`] with the
-//!    flag's name, human-readable description, category, and default.
+//! 1. Add one new file, `src/flags/<name>.rs`, exporting `RANK` (debug-pane
+//!    position) and `SPEC` (a [`FeatureFlagSpec`]: name, description,
+//!    category, default). The build collects every file in `src/flags/`
+//!    into [`REGISTRY`]; no shared file is edited.
 //! 2. In the consumer site, call `feature_flags.is_enabled("name")` —
 //!    one line.
 //!
@@ -99,281 +101,39 @@ pub struct FeatureFlagSpec {
 /// Selects the ACP chat backend for the next coordinator session start or reset.
 pub const COORDINATOR_NATIVE_CHAT_FLAG: &str = "coordinator_native_chat";
 
-/// Single-place registry. Add new flags here, then read them at the
-/// consumer site with [`FeatureFlagsStore::is_enabled`]. The slice is
-/// `const` so the compiler enforces "one place to register a flag" —
-/// there is no other path to introduce a new flag name.
-pub const REGISTRY: &[FeatureFlagSpec] = &[
-    FeatureFlagSpec {
-        name: "review_batch_fanout",
-        description: "Dispatch each eligible pull request to two independent Claude and Codex leaf reviewers, with durable per-role retry state. DEFAULT OFF — retain the established single-reviewer pipeline until the new fan-out path is explicitly enabled.",
-        category: "review",
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: "detect_pr_cold_fallback",
-        description: "Run the `detect_pr` cold-path fallback (gh pr list --head) when the worker-hook \
-             staging cache is empty on Stop. Disable to make empty-staging fall straight to \
-             'no PR pushed' without consulting GitHub — recommended when the merge poller is \
-             producing mis-binds.",
-        category: "completion",
-        default_enabled: true,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: "run_budget_alarm",
-        description: "File a one-time `run_budget_overrun` attention item per execution when a live \
-             run passes 25 million tokens or 150 rounds, read from the tailed cost snapshot. \
-             Informational signal only — never stops the worker. DEFAULT ON; set false as a kill \
-             switch to disable budget-alarm checks immediately.",
-        category: "completion",
-        default_enabled: true,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: "editorial_controls",
-        description: "Enable editorial controls for agent-authored PRs and GitHub comments: injects the \
-             [editorial-rules] block into worker prompts, and gates the PreToolUse \
-             editorial evaluation path so `editorial_actions` audit rows are only written when \
-             this flag is on. Does NOT block or enforce anything — no PreToolUse \
-             hook currently blocks a gh pr|issue call, so a deny verdict is advisory only; \
-             building that enforcement is separate, deferred work. With the flag off there is \
-             no editorial telemetry at all. DEFAULT OFF — set to true to opt in. Kill switch: \
-             set to false to make every editorial surface (prompt injection and audit writes) \
-             a no-op without a rebuild.",
-        category: "editorial",
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: "attentions_questions_backstop",
-        description: "Extraction backstop for the attentions questions pipeline (design: attentions.md). \
-             When a design-doc PR ships no `<slug>.attentions.json` manifest, scan the doc's \
-             'Risks / open questions' section and synthesise `prompt`-type attentions flagged \
-             `confidence_source = extracted`. DEFAULT OFF — lower-trust path, enable once the \
-             primary manifest path is proven stable.",
-        category: "attentions",
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: "attentions_followups_backstop",
-        description: "Extraction backstop for the attentions followups pipeline (design: attentions.md). \
-             When a completing worker emits no structured `FOLLOWUPS:` block, run a lightweight \
-             supervisor LLM pass over the transcript tail to extract candidate followups flagged \
-             `confidence_source = extracted`. DEFAULT OFF — requires an Anthropic API key and \
-             carries model-call cost; enable once the primary sentinel path is proven stable.",
-        category: "attentions",
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: "heuristic_blocker_detection",
-        description: "Best-effort prose scan for worker guidance-asks ('I need explicit direction before \
-             proceeding') on Stop, used only when the worker emitted neither the documented \
-             `[effort-escalation]` nor `[blocked]` marker. Files a low-confidence attention item \
-             flagged for manual verification. DEFAULT OFF — narrow phrase match but still a \
-             heuristic; the marker is the contract, this is a net under it.",
-        category: "completion",
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: "notification_dedup",
-        description: "Run LLM near-duplicate detection when persisting an Attention item \
-             (creation path) and on startup (sweep). Off by default — enable to \
-             opt in; set to false to kill immediately if it misbehaves.",
-        category: "notifications",
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: "notification_dedup_taxonomy",
-        description: "Include non-terminal work items (tasks, chores, revisions, projects) \
-             in the dedup comparison set. Requires notification_dedup. Off by default.",
-        category: "notifications",
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: "notification_dedup_sensibility",
-        description: "Also evaluate whether a candidate Attention is stale or not actionable, \
-             and suppress on High confidence. Requires notification_dedup. Off by default.",
-        category: "notifications",
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: "conflict_ladder_mechanical_rebase",
-        description: "Run engine-direct rebase and deterministic generated-lockfile regeneration before \
-             worker fallback. Enabled by default so lockfile-only conflicts use their owning tools. \
-             Set to false to disable all mechanical remediation, including lockfile regeneration.",
-        category: "conflict",
-        default_enabled: true,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: "speculative_conflict_prediction",
-        description: "Piggyback on the merge poller's sweep to speculatively rebase in-flight (in-review) PR \
-             branches onto main in a leased scratch workspace with `--no-push` — no worker, no push, the real \
-             branch is never touched (design: merge-conflict-reduction-and-fast-resolution-for-parallel-tasks.md, \
-             Layer 4 / T10). A predicted conflict is recorded to `conflict_resolutions` telemetry early, before \
-             the PR would otherwise reach `conflict_watch`; a clean prediction only increments a counter. \
-             Rate-limited per work item and capped per sweep to bound workspace-lease churn. DEFAULT OFF — the \
-             path leases a workspace per candidate; enable per operator once validated in staging. Kill switch: \
-             set false to stop the speculative sweep immediately.",
-        category: "conflict",
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: "project_postmortem_sweep",
-        description: "Run the project-postmortem sweep (project_postmortem_sweep.rs), which \
-             auto-schedules a design_postmortem task — and dispatches a worker for it — whenever a \
-             project's implementation work drains to zero. Kill switch for incident \
-             `postmortem-archived-fanout-2026-07-20`, where the sweep's boot-time backfill pass fanned \
-             out across archived projects, where the resulting work was invisible on the board. DEFAULT ON: the archived-project \
-             filter, bounded backfill, and delete-safe dedup gate this flag guards are the actual fix; \
-             disable only if the sweep needs to be stopped again without a rebuild.",
-        category: "postmortem",
-        default_enabled: true,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: "stacked_pr_auto_structuring",
-        description: "Piggyback on the merge poller's sweep to detect pairs of in-flight (in-review) PR branches \
-             whose changed-file sets overlap on non-mechanical files — i.e. two branches predicted to conflict \
-             with *each other*, not just with main (design: \
-             merge-conflict-reduction-and-fast-resolution-for-parallel-tasks.md, Layer 4 / T11). For each such \
-             pair the engine emits an advisory `StackProposalOffered` frontend event offering to restack the \
-             newer PR onto the older so the (future) auto_rebase machinery keeps them ordered. Detection + offer \
-             only — nothing is mutated and no PR is retargeted (the accept-and-convert step ships with \
-             auto-rebase-stacked-prs.md). Changed-file lists are fetched via `gh pr view --json files`; \
-             rate-limited by a minimum inter-pass interval, a per-pass candidate cap, and a per-pair re-offer \
-             interval to bound `gh` churn. DEFAULT OFF — enable per operator once validated. Kill switch: set \
-             false to stop the stacking sweep immediately.",
-        category: "conflict",
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: "worker_proposals",
-        description: "Master kill switch for the mediated worker-proposal API (design: \
-             worker-proposal-api-replace-fragile-worker-to-engine-seams.md). Every per-seam \
-             migration flag (e.g. `worker_signal_proposals_seam`) is read as `worker_proposals && \
-             <seam flag>` by both halves of its gate — the engine's proposals-first read path and \
-             the worker-facing prompt text that teaches the `boss propose` verbs — so this one \
-             switch takes every seam back to its pre-migration marker-only behavior at once, \
-             independent of each seam's individual rollout state. DEFAULT OFF: flip on only once \
-             `SubmitProposal`/`ListProposals` themselves are validated in \
-             staging. Kill switch: set false to disable every proposal-backed seam immediately, \
-             regardless of their individual flags.",
-        category: "completion",
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: "worker_signal_proposals_seam",
-        description: "Read worker_proposals rows before falling back to the legacy [effort-escalation]/ \
-             [blocked] marker parsers in detect_and_file_worker_signals (design: \
-             worker-proposal-api-replace-fragile-worker-to-engine-seams.md — the seam migration for \
-             effort-escalation + blocked signals — the first seam migration, establishing the recipe later \
-             seams follow). When on, an execution that already carries a worker_proposals row for a given \
-             kind (effort_escalation or blocked) skips that kind's legacy marker parser entirely — \
-             SubmitProposal's synchronous apply pipeline already filed the attention item at submission \
-             time, so re-parsing would just re-file the same event. When no such proposal exists, the \
-             legacy parser still runs exactly as before, and every time it does the matching \
-             worker_proposals.fallback_hit.{effort_escalation,blocked} counter increments and a WARN logs \
-             — the counter is this seam's explicit exit criterion for eventually deleting the marker \
-             parser. The [blocked] marker itself is never deleted (bootstrap fallback of last resort); only \
-             its role as the *primary* channel goes away once this flag is on and fallback goes quiet. \
-             DEFAULT OFF: enable per operator once the proposal path is validated in staging. Kill switch: \
-             set false to restore the pre-migration marker-only detection exactly.",
-        category: "completion",
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: "deferred_scope_proposals_seam",
-        description: "Read worker_proposals rows before falling back to the legacy [deferred-scope] \
-             marker parser in detect_and_record_deferred_scope (design: \
-             worker-proposal-api-replace-fragile-worker-to-engine-seams.md, implementation task 9 — the \
-             deferred-scope seam migration, following the recipe `worker_signal_proposals_seam` \
-             established). When on, an execution that already carries a worker_proposals row of kind \
-             deferred_scope whose summary/reason match a detected marker skips that marker — \
-             SubmitProposal's synchronous apply pipeline already wrote the audit line and attention item \
-             at submission time, so re-parsing would just re-file the same event. When no such proposal \
-             exists, the legacy marker parser still runs exactly as before, and every time it does the \
-             worker_proposals.fallback_hit.deferred_scope counter increments and a WARN logs — the \
-             counter is this seam's explicit exit criterion for eventually deleting the marker parser. \
-             DEFAULT OFF: enable per operator once the proposal path is validated in staging. Kill \
-             switch: set false to restore the pre-migration marker-only detection exactly.",
-        category: "completion",
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: "followup_proposals_seam",
-        description: "Read worker_proposals rows before falling back to the legacy structured-output-artifact / \
-             FOLLOWUPS: sentinel scrape and LLM extraction backstop in reconcile_task_followups (design: \
-             worker-proposal-api-replace-fragile-worker-to-engine-seams.md, implementation task 10 — the \
-             follow-ups seam migration, following the recipe `worker_signal_proposals_seam`/ \
-             `deferred_scope_proposals_seam` established). When on, an execution that already carries at \
-             least one worker_proposals row of kind followup_task skips the legacy artifact/sentinel scrape \
-             and the attentions_followups_backstop LLM pass entirely for that execution — \
-             stage_followup_task_in_transaction already upserted each proposed follow-up into the \
-             originating task's `followup` attention group synchronously at submission time (task 6), so \
-             re-scraping legacy sources would only produce redundant or conflicting members. When no \
-             followup_task proposal exists, the legacy chain still runs exactly as before, and every time it \
-             records a genuinely new follow-up the worker_proposals.fallback_hit.followup_task counter \
-             increments and a WARN logs — the counter is this seam's explicit exit criterion for eventually \
-             deleting the sentinel scrape and LLM backstop. DEFAULT OFF: enable per operator once the \
-             proposal path is validated in staging. Kill switch: set false to restore the pre-migration \
-             artifact/sentinel-only detection exactly.",
-        category: "attentions",
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: "run_done_proposals_seam",
-        description: "Make run completion wait for the worker's own `boss propose done` declaration instead \
-             of inferring it from the bound PR's state (design: \
-             worker-proposal-api-replace-fragile-worker-to-engine-seams.md). Two effects. (1) The \
-             satisfied-deliverable gate's HEALTH-ALONE arm — 'the bound PR is open, mergeable and \
-             CI-clean, so the run must be finished' — additionally requires a run_done declaration. That \
-             predicate is trivially true at t=0 for any run dispatched against an existing open PR, which \
-             is why revisions were being finalized 78s in with nothing pushed; without a declaration the \
-             run is now held by run_done_backstop rather than terminalized. The merged / merge-queue / \
-             conflict-cleared arms are untouched: each is a real delta or proof the deliverable has left \
-             the worker's hands. (2) The no-op terminal reads the `run_done --outcome \
-             no_changes_needed` declaration (the only no-op channel; the legacy NO_CHANGES_NEEDED text \
-             marker is retired and not consulted, with or without this flag), so the declaration also \
-             covers the kinds that never open a PR. DEFAULT OFF: enable per operator once the proposal \
-             path is validated in staging. Kill switch: set false to restore today's inference exactly — the gate stops asking for a \
-             declaration and the backstop never runs.",
-        category: "completion",
-        default_enabled: false,
-        capability_id: None,
-    },
-    FeatureFlagSpec {
-        name: "codex_sandbox_enforced",
-        description: "Run Codex Standard/Triage/AnswerAgent workers under the OS-enforced `--sandbox \
-             workspace-write` seatbelt instead of `--sandbox danger-full-access` (design: \
-             codex-as-a-first-class-agent-driver.md). Codex's seatbelt template hardcodes a mach-service \
-             allowlist that excludes LaunchServices, so `xcode-locator` fails with \
-             kLSExecutableIncorrectFormat and every bazel build using apple_support's crosstool breaks \
-             under it — this blocks Codex workers from building anything in mono. DEFAULT OFF: \
-             danger-full-access puts Codex workers at the same no-OS-sandbox posture Claude workers have \
-             always run at (advisory PATH_GUARD_SCRIPT PreToolUse hook remains either way). Reviewers are \
-             unaffected by this flag: they receive no `--sandbox` at all (see \
-             codex::codex_sandbox_for_worker_kind), and their read-only/no-publish mandate is enforced by \
-             the reviewer_publish_guard PreToolUse hook. Enable to put the kernel-enforced \
-             workspace-write fence back once the LaunchServices allowlist gap is fixed upstream.",
-        category: "codex",
-        default_enabled: false,
-        capability_id: None,
-    },
+/// Rank of the first flag still in [`LEGACY_REGISTRY`]. The migrated flags
+/// carry ranks 10, 20, … (ten per original position), so the remaining
+/// central entries continue the same sequence: entry `i` of
+/// [`LEGACY_REGISTRY`] has rank `LEGACY_RANK_BASE + 10 * i`. Moving one into
+/// its own file means giving it exactly that rank.
+const LEGACY_RANK_BASE: u32 = 210;
+
+/// Per-file flags: one module per `src/flags/<name>.rs`, collected into
+/// `GENERATED` by the build (Bazel genrule, or `build.rs` under Cargo).
+mod generated_flags {
+    include!(env!("BOSS_FEATURE_FLAGS_GENERATED_RS"));
+}
+
+/// Every registered flag, in debug-pane order: per-file flags (see
+/// `src/flags/`) merged with [`LEGACY_REGISTRY`] by rank, ties broken by
+/// name. Read them at the consumer site with
+/// [`FeatureFlagsStore::is_enabled`]. Derefs to a slice, so
+/// `REGISTRY.iter()` / `.len()` work as they did when this was a `const`.
+pub static REGISTRY: std::sync::LazyLock<Vec<FeatureFlagSpec>> = std::sync::LazyLock::new(|| {
+    let mut ranked: Vec<(u32, FeatureFlagSpec)> = generated_flags::GENERATED.to_vec();
+    ranked.extend(
+        LEGACY_REGISTRY
+            .iter()
+            .enumerate()
+            .map(|(index, spec)| (LEGACY_RANK_BASE + 10 * index as u32, spec.clone())),
+    );
+    ranked.sort_by(|(rank_a, a), (rank_b, b)| rank_a.cmp(rank_b).then_with(|| a.name.cmp(b.name)));
+    ranked.into_iter().map(|(_, spec)| spec).collect()
+});
+
+/// Flags not yet migrated to their own file. Do not add to this list: a new
+/// flag is a new file under `src/flags/`.
+const LEGACY_REGISTRY: &[FeatureFlagSpec] = &[
     FeatureFlagSpec {
         name: "automation_outcome_proposals_seam",
         description: "Read the automation_outcome worker_proposals row before falling back to the legacy \
@@ -1112,6 +872,76 @@ impl FeatureFlagsStore {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// First 20 flags, in the order they held in the original central list.
+    const MIGRATED_ORDER: [&str; 20] = [
+        "review_batch_fanout",
+        "detect_pr_cold_fallback",
+        "run_budget_alarm",
+        "editorial_controls",
+        "attentions_questions_backstop",
+        "attentions_followups_backstop",
+        "heuristic_blocker_detection",
+        "notification_dedup",
+        "notification_dedup_taxonomy",
+        "notification_dedup_sensibility",
+        "conflict_ladder_mechanical_rebase",
+        "speculative_conflict_prediction",
+        "project_postmortem_sweep",
+        "stacked_pr_auto_structuring",
+        "worker_proposals",
+        "worker_signal_proposals_seam",
+        "deferred_scope_proposals_seam",
+        "followup_proposals_seam",
+        "run_done_proposals_seam",
+        "codex_sandbox_enforced",
+    ];
+
+    #[test]
+    fn flag_keys_are_unique_across_per_file_and_legacy_sources() {
+        let mut seen = HashSet::new();
+        let all = generated_flags::GENERATED
+            .iter()
+            .map(|(_, spec)| spec.name)
+            .chain(LEGACY_REGISTRY.iter().map(|spec| spec.name));
+        for name in all {
+            assert!(seen.insert(name), "duplicate feature flag key: {name}");
+        }
+        assert_eq!(seen.len(), REGISTRY.len());
+    }
+
+    #[test]
+    fn per_file_flags_keep_their_original_order_ahead_of_legacy_flags() {
+        let names: Vec<&str> = REGISTRY.iter().map(|spec| spec.name).collect();
+        assert_eq!(&names[..MIGRATED_ORDER.len()], &MIGRATED_ORDER);
+        assert_eq!(names[MIGRATED_ORDER.len()], LEGACY_REGISTRY[0].name);
+    }
+
+    #[test]
+    fn every_experiment_has_its_flag_and_ab_split_companion() {
+        for experiment in EXPERIMENTS {
+            assert!(
+                REGISTRY.iter().any(|spec| spec.name == experiment.key),
+                "experiment `{}` has no flag",
+                experiment.key
+            );
+            if experiment.splits {
+                let companion = ab_split_flag_name(experiment.key);
+                assert!(
+                    REGISTRY.iter().any(|spec| spec.name == companion),
+                    "experiment `{}` splits but `{companion}` is not registered",
+                    experiment.key
+                );
+            }
+            for required in experiment.requires {
+                assert!(
+                    REGISTRY.iter().any(|spec| spec.name == *required),
+                    "experiment `{}` requires unregistered flag `{required}`",
+                    experiment.key
+                );
+            }
+        }
+    }
 
     fn make_store(tmp: &TempDir) -> FeatureFlagsStore {
         FeatureFlagsStore::new(tmp.path().join("feature-flags.toml"))

@@ -19,7 +19,7 @@ misbehaving.
 
 ## Architecture
 
-There are three pieces. A `const` **registry** is the single source of truth
+There are three pieces. A **registry** (per-file flags plus a shrinking central list) is the single source of truth
 for which flags exist, their human-readable descriptions, their grouping
 category for the debug pane, and their defaults. A thread-safe **store**
 holds an in-memory map of overrides keyed by flag name, falling back
@@ -41,22 +41,34 @@ a flag needs no protocol or UI change.
 
 ## Adding a flag
 
-Two edits. Both are one line.
+Two steps; the first adds one new file and edits nothing shared.
 
-**1. Register the flag.** Append a `FeatureFlagSpec` to the `REGISTRY`
-slice in this crate's `src/lib.rs`:
+**1. Register the flag.** Create `src/flags/<your_flag_name>.rs`:
 
 ```rust
-pub const REGISTRY: &[FeatureFlagSpec] = &[
-    // … existing entries …
-    FeatureFlagSpec {
-        name: "your_flag_name",
-        description: "What this flag does and what the off-position means.",
-        category: "completion", // group label in the debug pane
-        default_enabled: true,  // see §Safety contract
-    },
-];
+use crate::FeatureFlagSpec;
+
+/// Debug-pane position: lower sorts first, ties break by name.
+pub const RANK: u32 = 1000;
+
+pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
+    name: "your_flag_name",
+    description: "What this flag does and what the off-position means.",
+    category: "completion", // group label in the debug pane
+    default_enabled: true,  // see §Safety contract
+    capability_id: None,
+};
 ```
+
+That is all. The build collects every file in `src/flags/` into `REGISTRY`
+(a Bazel genrule over `glob(["src/flags/*.rs"])`; `build.rs` does the same
+under Cargo), so neither `lib.rs` nor `BUILD.bazel` names the flag and two
+PRs adding flags never conflict. The file name is the module name, so use
+the flag name. Each file is spliced into a module, so use `//` comments, not
+`//!`. `REGISTRY` is the per-file flags merged with the older central list
+by `RANK` (ties by name); pick a rank at or above the current highest to
+append at the end. Do not add to `LEGACY_REGISTRY` in `src/lib.rs`: it holds
+flags not yet moved to their own file, which keep rank `210 + 10 * index`.
 
 **2. Check it at the consumer site.** Anywhere the engine wants to
 gate optional behaviour:
