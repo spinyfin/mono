@@ -1,6 +1,17 @@
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 sh_test(
+    name = "clippy_gate_test",
+    size = "small",
+    srcs = ["clippy_gate_test.sh"],
+    data = [
+        "clippy_gate_test.py",
+        "//.buildkite/steps:bazel-build-test.sh",
+        "//.buildkite/steps:integrity-bazel.sh",
+    ],
+)
+
+sh_test(
     name = "flaky_report_test",
     size = "small",
     srcs = ["flaky_report_test.sh"],

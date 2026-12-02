@@ -314,7 +314,7 @@ async fn remote_worker_is_stopped_then_proven_gone() {
     });
     handler.set_host_adapter_provider(Arc::new(CleaningProvider(adapter.clone())));
     assert!(handler.stop_and_confirm_remote_worker_gone(&id).await);
-    assert_eq!(*adapter.cleanups.lock().unwrap(), [id.clone()]);
+    assert_eq!(adapter.cleanups.lock().unwrap().as_slice(), std::slice::from_ref(&id));
     assert!(lease_attention(&db, &id).is_empty());
 }
 

@@ -20,7 +20,7 @@ The full design is at [`tools/boss/docs/designs/boss-ci-buildkite-pipeline-mirro
   merge-queue-provider-settings.json  # Buildkite GitHub merge_group provider payload (apply via API)
   trunk-temp-branch-filter.json       # Buildkite trunk-temp/* branch/PR filter payload (apply via API)
   steps/
-    bazel-build-test.sh    # bazel build //... then bazel test //... (one agent, reuses build outputs)
+    bazel-build-test.sh    # bazel build + Clippy, then test //... (one agent, reuses build outputs)
     mac-app-build.sh       # macOS app build
     mac-app-build-decide.sh    # decides, on any agent, whether a branch build runs mac-app-build, and uploads the step
     mac_app_build_decision.py  # the rule mac-app-build-decide.sh acts on: changed files against Bazel's dependency graph
@@ -36,7 +36,7 @@ The full design is at [`tools/boss/docs/designs/boss-ci-buildkite-pipeline-mirro
     verify-boss-tag-cache.sh # opt-in sequential cache comparison on two macOS bazel-any agents
     remote-execution.sh    # decides whether a step's bazel actions execute on remote workers (sourced by ci-env.sh)
     integrity-commit-delta.sh # mono-integrity: commit-delta check
-    integrity-bazel.sh        # mono-integrity: full bazel build + test
+    integrity-bazel.sh        # mono-integrity: full bazel build + Clippy + test
     integrity-checkleft.sh    # mono-integrity: checkleft check
   README.md               # this file
   linux-agents-runbook.md # Linux bazel-any host config + maintenance runbook
@@ -123,7 +123,7 @@ CI operators can set `BOSS_VERIFY_TAG_CACHE=1` when creating a build of a specif
 
 ### `ci-env.sh`
 
-Sourced by other steps to set up the shared bazel wrapper and CI config rather than run standalone. Sets `CI_BAZEL_STARTUP_FLAGS` (which carries `--max_idle_secs=300` for every pipeline and OS, CI only, so idle Bazel servers release memory after 5 minutes; local builds get 2 hours from `startup --max_idle_secs=7200` in the root `.bazelrc`, which the command-line flag overrides; the value is computed by `bazel-startup-flags.sh`, the single source of truth for bazel startup options in CI — every code path that shells out to bazel must read from here or the workspace ends up running two daemons at once) and `CI_BAZEL_FLAGS` (the per-command flags: `--config=ci-<os>` plus a `--experimental_disk_cache_gc_max_size` sized to the host — 80% of the filesystem holding the disk cache, computed by `disk-cache-gc-cap.sh` and overriding `.ci.bazelrc`'s fleet-wide `3T`; the step fails if that filesystem cannot be determined, including when a Darwin agent's `/Volumes/<name>` cache volume is not mounted — it never tries to create the mount point; plus the step's analysis flags from `bazel-step-flags.sh` so tool-install uses the same `--config` / `-c` as the main build), detects and recovers from stale-Xcode-cache failures on macOS, stops a bazel server still held by an earlier job's command (`bazel-server-lock.sh`; without it every bazel call waits on the lock until the step timeout), and installs `repobin` tools into `bin/`. `REPOBIN_BAZEL_FLAGS` is set to `CI_BAZEL_FLAGS` before the step flags are appended (OS config, cap, remote; query-safe, passed to every repobin bazel command), and `REPOBIN_BAZEL_BUILD_FLAGS` carries the step's `--compilation_mode` / `--config=ci-strip` / `--define` flags, which repobin appends to `build` and `cquery` only because `bazel query` does not register build-configuration options. Verify-only steps set `CI_BAZEL_VERIFY_ONLY=1` before sourcing so both tool-install and `bazel_verify_only` select `--config=ci-strip` and fastbuild. Checkleft and release steps set `CI_BAZEL_STEP_FLAGS=--compilation_mode=opt`. The Boss.app compile still passes `--config=release` and credential `--define`s on that command only (stamp + secrets) and is the one documented exception that discards the analysis cache.
+Sourced by other steps to set up the shared bazel wrapper and CI config rather than run standalone. Sets `CI_BAZEL_STARTUP_FLAGS` (which carries `--max_idle_secs=300` for every pipeline and OS, CI only, so idle Bazel servers release memory after 5 minutes; local builds get 2 hours from `startup --max_idle_secs=7200` in the root `.bazelrc`, which the command-line flag overrides; the value is computed by `bazel-startup-flags.sh`, the single source of truth for bazel startup options in CI — every code path that shells out to bazel must read from here or the workspace ends up running two daemons at once) and `CI_BAZEL_FLAGS` (the per-command flags: `--config=ci-<os>` plus a `--experimental_disk_cache_gc_max_size` sized to the host — 80% of the filesystem holding the disk cache, computed by `disk-cache-gc-cap.sh` and overriding `.ci.bazelrc`'s fleet-wide `3T`; the step fails if that filesystem cannot be determined, including when a Darwin agent's `/Volumes/<name>` cache volume is not mounted — it never tries to create the mount point; plus the step's analysis flags from `bazel-step-flags.sh` so tool-install uses the same `--config` / `-c` as the main build), detects and recovers from stale-Xcode-cache failures on macOS, stops a bazel server still held by an earlier job's command (`bazel-server-lock.sh`; without it every bazel call waits on the lock until the step timeout), and installs `repobin` tools into `bin/`. `REPOBIN_BAZEL_FLAGS` is set to `CI_BAZEL_FLAGS` before the step flags are appended (OS config, cap, remote; query-safe, passed to every repobin bazel command), and `REPOBIN_BAZEL_BUILD_FLAGS` carries the step's `--compilation_mode` / `--config=ci-strip` / `--define` flags, which repobin appends to `build` and `cquery` only because `bazel query` does not register build-configuration options. Verify-only steps set `CI_BAZEL_VERIFY_ONLY=1` before sourcing so both tool-install and `bazel_verify_only` select `--config=ci-strip` and fastbuild. Checkleft steps set `CI_BAZEL_CHECKLEFT=1` for shared fastbuild and pipelined compilation; `//tools/checkleft:checkleft_opt` keeps the runtime optimized through a target transition. Release steps set `CI_BAZEL_STEP_FLAGS=--compilation_mode=opt`. The Boss.app compile still passes `--config=release` and credential `--define`s on that command only (stamp + secrets) and is the one documented exception that discards the analysis cache.
 
 It also decides whether the step's bazel actions execute on remote workers, and appends the remote flags to `CI_BAZEL_FLAGS` when they do; see "Remote execution on macOS agents" and "Remote execution on Linux agents" below.
 
@@ -135,7 +135,20 @@ For a host that still holds an earlier job's Bazel command lock, the host owner 
 
 ### `bazel-build-test.sh`
 
-Runs `bazel build //...` then `bazel test //...` in one step, on one agent. The build phase catches build-graph rot (visibility violations, missing deps, broken generated files) that cargo cannot see; the test phase is the canonical rust test step and, since it includes `engine_lib_test` (`tools/boss/engine/BUILD.bazel:86` — `rust_test(name = "engine_lib_test", crate = ":engine_lib")`), covers the engine lib tests that the 2026-05-12 drift incident exposed, in addition to the integration test targets. Each phase logs under its own collapsible `---` group (`[bazel-build]` / `[bazel-test]`) so a build breakage vs. a test failure stays distinguishable in the log even though they're one Buildkite step. The step's target GitHub commit status is `buildkite/mono/bazel-build-test` — see `REQUIRED_CHECKS.md`.
+Runs `bazel build` with the rules_rust Clippy aspect, then `bazel test`, in one step on one agent. Both phases select `//...` except `//tools/boss/app-macos/...` and `//tools/boss/installer/...`, which run in `mac-app-build`. The build requests `--aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect --output_groups=+clippy_checks`: the leading `+` preserves normal build outputs while adding Clippy. Wildcard selection includes Rust test targets, so Clippy checks `#[cfg(test)]` code too. A change to a shared type therefore checks affected consumers even when their source files are unchanged; unaffected Clippy actions remain cache hits.
+
+The shared `.bazelrc` policy sets `clippy_flags=-Dwarnings`, disables both diagnostic capture modes, and selects human-readable output. Capture mode caps lints at warnings and would make Bazel succeed on violations. With capture disabled, a lint fails the build action and prints the file, line, lint name and suggested fix directly in the Buildkite log, including under remote execution with minimal downloads. Build and Clippy failures expand the `[bazel-build]` log group; tests use `[bazel-test]`. The GitHub status remains `buildkite/mono/bazel-build-test` — see `REQUIRED_CHECKS.md`.
+
+Clippy shares the build's analysis settings and dependency compilation, and runs as cacheable remote actions alongside ordinary build actions. The following local command matches the PR target set (omit the exclusions on macOS to cover the integrity target set):
+
+```sh
+bazel build --remote_download_outputs=minimal \
+  --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect \
+  --output_groups=+clippy_checks -- \
+  //... -//tools/boss/app-macos/... -//tools/boss/installer/...
+```
+
+`integrity-bazel.sh` uses the same aspect and output group over its full macOS `//...` build, including app and installer targets. Both PR/queue `checks` and scheduled `integrity-checkleft` read mono's root `CHECKS.yaml`, where `lint/rust` is disabled. The bundled check remains available unchanged to other repositories. Other checkleft checks retain their existing scopes, including the scheduled `--all` run.
 
 A test that fails and then passes is retried once (`--flaky_test_attempts=2`), and Bazel counts it as passed: the summary reads "N tests pass" and the step is green. `report-flaky-tests.py` is what keeps such a run from looking clean. It reads the test phase's build events and, for every target Bazel marked `FLAKY`, uploads each attempt's `test.log` and `test.xml` under `flaky-logs/`, uploads `flaky-tests.json`, adds a warning annotation to the build page, and prints an open `+++ [bazel-test] N flaky test target(s)` group in the step's log. Both name the failing test case. For a Rust target that name comes from the failed attempt's log, because the `test.xml` Bazel writes for a test binary names only the wrapper script.
 
@@ -169,7 +182,7 @@ The query runs on the checkout's own bazel server, the one the next step on that
 
 ### `checks.sh`
 
-Runs the `CHECKS.yaml` checks via `checkleft` (or the equivalent runner). Scoped to changed paths on PR builds. Does not invoke `jj`; base-ref detection uses git. checkleft provisions its own SHA-verified, pinned Node runtime.
+Runs the `CHECKS.yaml` checks via `checkleft` (or the equivalent runner). Scoped to changed paths on PR builds. Clippy is gated by `bazel-build-test`, so `lint/rust` is disabled for mono. Does not invoke `jj`; base-ref detection uses git. checkleft provisions its own SHA-verified, pinned Node runtime.
 
 ## Agents and queue
 

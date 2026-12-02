@@ -15,9 +15,9 @@ set -euo pipefail
 # repobin build the tools they then run, which downloads those outputs as usual.
 #
 # Use the same shared checkleft step configuration as checks.sh (fastbuild +
-# pipelined Rust compilation across bootstrap, provisioning, and lint/rust;
+# pipelined Rust compilation across bootstrap and provisioning;
 # //tools/checkleft:checkleft_opt keeps Wasmtime in opt via a target-level
-# transition). Do not set CI_BAZEL_VERIFY_ONLY.
+# transition). Clippy runs in integrity-bazel. Do not set CI_BAZEL_VERIFY_ONLY.
 CI_BAZEL_CHECKLEFT=1
 CI_REMOTE_EXECUTION_ALLOWED=1
 source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"

@@ -16,9 +16,9 @@ set -euo pipefail
 # repobin build the tools they then run, which downloads those outputs as usual.
 #
 # Use the shared checkleft step configuration (fastbuild + pipelined Rust
-# compilation) across repobin bootstrap, checkleft provisioning, and lint/rust's
-# aspect build + artifact query so Bazel never discards its analysis cache
-# mid-step. bin/checkleft points at //tools/checkleft:checkleft_opt, whose
+# compilation) across repobin bootstrap and checkleft provisioning so Bazel
+# retains its analysis cache. Clippy runs in bazel-build-test instead.
+# bin/checkleft points at //tools/checkleft:checkleft_opt, whose
 # target-level transition keeps checkleft's embedded Wasmtime/Cranelift runtime
 # compiled in opt (~17x faster per
 # docs/investigations/checkleft-lib-test-wasm-compile-timeout.md) without

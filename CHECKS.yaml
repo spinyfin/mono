@@ -149,6 +149,9 @@ checks:
       severity: error
 
   - id: lint/rust
+    # Clippy follows dependencies, including diagnostics in unchanged files.
+    # bazel-build-test and integrity-bazel gate it over their full target sets.
+    enabled: false
     policy:
       severity: error
 

@@ -10,15 +10,16 @@ build --jobs=200
 
 # Share Clippy's diagnostic settings with ordinary builds, including CI. These
 # are consumed only by the Clippy aspect; they do not change Rustc actions.
-# Keeping their values identical avoids discarding analysis when checkleft
-# switches between tool provisioning, the aspect build, and artifact cquery.
-# The bundled lint/rust manifest repeats them for use in other workspaces.
-# clippy_flags is repeated in the manifest only when lint/rust severity is
-# error (`{{severity_deny_flag}}` expands to `-Dwarnings`); any other severity
-# drops that flag, so this `.bazelrc` value stands and no configuration
-# change occurs.
-build --@rules_rust//rust/settings:capture_clippy_output=true
-build --@rules_rust//rust/settings:clippy_error_format=json
+# Keeping their values identical preserves analysis across tool provisioning,
+# builds with the aspect, and tests. The bundled lint/rust manifest repeats
+# -Dwarnings only at error severity; other severities leave this shared flag
+# in effect without changing the configuration.
+# Capture modes cap lints at warnings, so leave both off: -Dwarnings must fail
+# the Bazel action. Human diagnostics go straight to the build log with source
+# locations and lint names.
+build --@rules_rust//rust/settings:capture_clippy_output=false
+build --@rules_rust//rust/settings:clippy_output_diagnostics=false
+build --@rules_rust//rust/settings:clippy_error_format=human
 build --@rules_rust//rust/settings:clippy_flags=-Dwarnings
 
 # A `common` line, and above `common --enable_platform_specific_config`, on
