@@ -246,7 +246,7 @@ pub fn flip_in_review_revisions_to_done(conn: &Connection, chain_root_id: &str, 
         return Ok(());
     }
     for rev_id in &revision_ids {
-        crate::task_status_audit::execute(
+        let flipped = crate::task_status_audit::execute(
             conn,
             "flip_in_review_revisions_to_done",
             "engine",
@@ -263,6 +263,14 @@ pub fn flip_in_review_revisions_to_done(conn: &Connection, chain_root_id: &str, 
                AND deleted_at IS NULL",
             params![rev_id, now],
         )?;
+        if flipped > 0 {
+            attentions::lifecycle::dismiss_open_question_groups_for_task_in_tx(
+                conn,
+                rev_id,
+                attentions::lifecycle::REASON_SOURCE_TASK_DONE,
+                now,
+            )?;
+        }
         // Comment-intent-classification design §"Reconciliation" (task
         // 2c): resolve any comments whose `[Revise]` batch was dispatched
         // to this revision — the PR-open vehicle of the revision-vs-chore
@@ -492,6 +500,12 @@ pub fn archive_revision_task_as_actor(
     )?;
     if rows_changed > 0 {
         resolve_attention_kind_in_tx(conn, rev_id, WORKSPACE_POSITIONING_REFUSED)?;
+        attentions::lifecycle::dismiss_open_question_groups_for_task_in_tx(
+            conn,
+            rev_id,
+            attentions::lifecycle::REASON_SOURCE_TASK_ARCHIVED,
+            now,
+        )?;
     }
     Ok(rows_changed)
 }

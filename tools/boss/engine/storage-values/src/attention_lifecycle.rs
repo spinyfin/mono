@@ -748,6 +748,26 @@ pub const ATTENTION_LIFECYCLES: &[AttentionLifecycle] = &[
         "A question posed to the operator, not a failure signal at all. It is lowered by being answered \
          — a later run does not supply the answer it is waiting for.",
     ),
+    entry(
+        ENGINE_HEALTH_COORDINATOR_RESTART_ATTENTION_KIND,
+        ClearedBy::ProducerReconciles,
+        "The coordinator supervisor raises this product-level engine-health notice when restart failures hit \
+         the ceiling, and resolves it automatically as soon as a later supervisor pass observes a healthy or \
+         adopted coordinator.",
+    ),
+    entry(
+        ENGINE_HEALTH_COORDINATOR_RESTART_CHURN_ATTENTION_KIND,
+        ClearedBy::ProducerReconciles,
+        "The coordinator supervisor raises this product-level engine-health notice when coordinator restart \
+         churn trips, and resolves it automatically as soon as a later supervisor pass observes a healthy or \
+         adopted coordinator.",
+    ),
+    entry(
+        ENGINE_HEALTH_TMUX_ATTENTION_KIND,
+        ClearedBy::ProducerReconciles,
+        "Startup tmux preflight raises this product-level engine-health notice when tmux is unavailable, and \
+         startup preflight or the tmux health monitor resolves it once tmux probes healthy.",
+    ),
 ];
 
 /// The declared lifecycle for `kind`, or `None` when the kind is not

@@ -1026,10 +1026,8 @@ pub(crate) struct AttentionListArgs {
     /// Defaults to `open` + `partially_answered` when omitted.
     #[arg(long)]
     pub(crate) state: Option<String>,
-    /// Also expand individual attention members for each group.
-    ///
-    /// Member data is not yet available via the current protocol; this flag
-    /// is reserved for a future protocol update.
+    /// Include each group's members (question text, options, recommendation,
+    /// and status) in both text and `--json` output.
     #[arg(long)]
     pub(crate) members: bool,
 }

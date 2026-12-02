@@ -139,6 +139,7 @@ pub(super) fn spawn_coordinator_supervisor(coordinator_supervisor_state: Arc<Ser
                     chat_service: _,
                 })) => {
                     restart_failures.record_success();
+                    clear_coordinator_restart_health_notices(&coordinator_supervisor_state).await;
                     delay = Duration::from_secs(10);
                     crate::app::sessions::refresh_coordinator_pid(&coordinator_supervisor_state, &active_tmux, &record)
                         .await;
@@ -162,6 +163,7 @@ pub(super) fn spawn_coordinator_supervisor(coordinator_supervisor_state: Arc<Ser
                 }
                 Some(Ok(boss_engine_runtime::coordinator_tmux::CoordinatorSupervisorOutcome::Healthy)) => {
                     restart_failures.record_success();
+                    clear_coordinator_restart_health_notices(&coordinator_supervisor_state).await;
                     delay = Duration::from_secs(10);
                     let app_registered = coordinator_supervisor_state.app_session.lock().await.is_some();
                     let record = coordinator_supervisor_state
@@ -238,88 +240,119 @@ pub(super) async fn note_coordinator_restart_failure(
     decision.delay
 }
 
-/// Shared fan-out for the engine-health attentions below: list active
-/// products/projects, reconcile one attention per project with the given
-/// distinguishing strings, and publish each created attention. `log_context`
-/// prefixes the tracing labels so failures in each caller's log lines stay
-/// distinguishable.
-pub(super) async fn raise_project_scoped_engine_health_attention(
+/// Surface an engine-health condition as at most one product-level operational
+/// alert (`work_attention_items`, `work_item_id = product.id`) per active
+/// product. Never creates per-project `question` attention groups and never
+/// attaches to projects (active, finished, or archived).
+///
+/// Paired with [`clear_engine_health_notice`] so the notice expires as soon as
+/// a later healthy state is observed.
+pub(super) async fn raise_product_engine_health_notice(
     server_state: &Arc<ServerState>,
-    group_key_prefix: &str,
-    source_doc_path: &str,
-    prompt_text: String,
+    kind: &str,
+    title: &str,
+    body_markdown: String,
     log_context: &str,
 ) {
     let products = match server_state.work_db.list_products() {
         Ok(products) => products,
         Err(err) => {
-            tracing::warn!(?err, "{log_context}: failed to list products for attention");
+            tracing::warn!(?err, "{log_context}: failed to list products for health notice");
             return;
         }
     };
     for product in products.into_iter().filter(|product| product.status == "active") {
-        let projects = match server_state.work_db.list_projects(&product.id, None) {
-            Ok(projects) => projects,
+        match server_state
+            .work_db
+            .upsert_work_item_attention(&product.id, kind, title, &body_markdown)
+        {
+            Ok(id) => {
+                if let Ok(item) = server_state.work_db.get_attention_item(&id) {
+                    server_state
+                        .publisher
+                        .publish_frontend_event_on_product(
+                            &product.id,
+                            boss_protocol::FrontendEvent::AttentionItemCreated { item },
+                        )
+                        .await;
+                }
+            }
             Err(err) => {
                 tracing::warn!(
                     product_id = %product.id,
+                    kind,
                     ?err,
-                    "{log_context}: failed to list projects for attention"
+                    "{log_context}: failed to upsert product-level health notice"
                 );
-                continue;
-            }
-        };
-        for project in projects {
-            let input = boss_protocol::CreateAttentionInput::builder()
-                .kind("question")
-                .group_key(format!("{group_key_prefix}|{}", project.id))
-                .association_project_id(project.id.clone())
-                .source_kind("manual")
-                .source_doc_path(source_doc_path)
-                .question_type("prompt")
-                .prompt_text(prompt_text.clone())
-                .build();
-            match server_state.work_db.reconcile_attentions(vec![input]) {
-                Ok(Some((group, attentions))) => {
-                    for attention in attentions {
-                        server_state
-                            .publisher
-                            .publish_frontend_event_on_product(
-                                &group.product_id,
-                                boss_protocol::FrontendEvent::AttentionCreated {
-                                    attention,
-                                    group: group.clone(),
-                                },
-                            )
-                            .await;
-                    }
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    tracing::warn!(
-                        project_id = %project.id,
-                        ?err,
-                        "{log_context}: failed to create attention"
-                    )
-                }
             }
         }
     }
 }
 
-/// Surface a latched coordinator restart ceiling in each active project's
-/// attention feed. The supervisor keeps retrying at the flat `BACKOFF_CAP`
-/// cadence after the ceiling; this publishes the condition in each project's
-/// attention feed as well as tracing.
-pub(super) async fn raise_coordinator_restart_ceiling_attention(server_state: &Arc<ServerState>) {
+/// Expire (resolve) all open product-level engine-health notices of `kind`
+/// once a later healthy state is observed, publishing live updates for each
+/// resolved item.
+pub(super) async fn clear_engine_health_notice(server_state: &Arc<ServerState>, kind: &str, log_context: &str) {
+    match server_state.work_db.resolve_open_work_item_attention_kind(kind) {
+        Ok(resolved) => {
+            for item in resolved {
+                if let Some(product_id) = item.work_item_id.as_deref() {
+                    server_state
+                        .publisher
+                        .publish_frontend_event_on_product(
+                            product_id,
+                            boss_protocol::FrontendEvent::AttentionItemUpdated { item: item.clone() },
+                        )
+                        .await;
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(kind, ?err, "{log_context}: failed to clear health notices");
+        }
+    }
+}
+
+/// Clear both coordinator-restart engine-health notices once the coordinator
+/// supervisor observes a healthy or adopted coordinator pass.
+pub(in crate::app) async fn clear_coordinator_restart_health_notices(server_state: &Arc<ServerState>) {
+    clear_engine_health_notice(
+        server_state,
+        boss_engine_storage_values::attention_kinds::ENGINE_HEALTH_COORDINATOR_RESTART_ATTENTION_KIND,
+        "coordinator restart ceiling",
+    )
+    .await;
+    clear_engine_health_notice(
+        server_state,
+        boss_engine_storage_values::attention_kinds::ENGINE_HEALTH_COORDINATOR_RESTART_CHURN_ATTENTION_KIND,
+        "coordinator restart churn",
+    )
+    .await;
+}
+
+/// Clear the tmux-preflight engine-health notice once tmux probes healthy.
+pub(in crate::app) async fn clear_tmux_preflight_health_notices(server_state: &Arc<ServerState>) {
+    clear_engine_health_notice(
+        server_state,
+        boss_engine_storage_values::attention_kinds::ENGINE_HEALTH_TMUX_ATTENTION_KIND,
+        "tmux preflight",
+    )
+    .await;
+}
+
+/// Surface a latched coordinator restart ceiling as one product-level
+/// engine-health notice per active product. The supervisor keeps retrying at
+/// the flat `BACKOFF_CAP` cadence after the ceiling and clears the notice when
+/// a later pass observes a healthy coordinator.
+pub(in crate::app) async fn raise_coordinator_restart_ceiling_attention(server_state: &Arc<ServerState>) {
     let detail = server_state
         .coordinator_chat_failure_reason()
         .map(|reason| format!(" Latest chat backend error: {reason}"))
         .unwrap_or_default();
-    raise_project_scoped_engine_health_attention(
+    raise_product_engine_health_notice(
         server_state,
-        "engine_health_coordinator_restart",
-        "engine-health/coordinator-restart",
+        boss_engine_storage_values::attention_kinds::ENGINE_HEALTH_COORDINATOR_RESTART_ATTENTION_KIND,
+        "Coordinator recovery hit repeated restart failures",
         format!(
             "Coordinator recovery has hit repeated restart failures. \
              The engine keeps retrying every 60s; check the coordinator model, \
@@ -335,14 +368,15 @@ pub(super) async fn raise_coordinator_restart_ceiling_attention(server_state: &A
 /// tmux session comes back up each pass, but the `claude` child or ACP chat
 /// session inside it keeps dying immediately (bad model, expired auth,
 /// `claude` or adapter missing), so the supervisor churns kill-and-recreate
-/// cycles with no restart-failure counted. Distinct `group_key`/prompt from
+/// cycles with no restart-failure counted. Distinct kind/notice from
 /// [`raise_coordinator_restart_ceiling_attention`] so the two conditions
-/// read as different incidents in the attention feed.
-pub(super) async fn raise_coordinator_restart_churn_attention(server_state: &Arc<ServerState>) {
-    raise_project_scoped_engine_health_attention(
+/// read as different incidents; clears automatically when a later pass is
+/// healthy.
+pub(in crate::app) async fn raise_coordinator_restart_churn_attention(server_state: &Arc<ServerState>) {
+    raise_product_engine_health_notice(
         server_state,
-        "engine_health_coordinator_restart_churn",
-        "engine-health/coordinator-restart-churn",
+        boss_engine_storage_values::attention_kinds::ENGINE_HEALTH_COORDINATOR_RESTART_CHURN_ATTENTION_KIND,
+        "Coordinator keeps dying and being recreated",
         "The coordinator keeps dying and being recreated: the tmux session comes back \
          each pass but the Claude process or chat session inside it exits immediately. \
          Check the coordinator model, auth, and backend configuration."
@@ -352,14 +386,13 @@ pub(super) async fn raise_coordinator_restart_churn_attention(server_state: &Arc
     .await;
 }
 
-/// Surface a failed required-runtime check in each active project's attention
-/// feed. Attentions require a work-item association, so project-scoped items
-/// are the durable global-notification representation available to the app.
-pub(super) async fn raise_tmux_preflight_attention(server_state: &Arc<ServerState>, reason: &str) {
-    raise_project_scoped_engine_health_attention(
+/// Surface a failed required-runtime check as one product-level operational
+/// notice per active product; expires automatically once tmux probes healthy.
+pub(in crate::app) async fn raise_tmux_preflight_attention(server_state: &Arc<ServerState>, reason: &str) {
+    raise_product_engine_health_notice(
         server_state,
-        "engine_health_tmux",
-        "engine-health/tmux",
+        boss_engine_storage_values::attention_kinds::ENGINE_HEALTH_TMUX_ATTENTION_KIND,
+        "Local dispatch is blocked: tmux is unavailable",
         format!("Local dispatch is blocked because tmux is unavailable: {reason}"),
         "tmux preflight",
     )

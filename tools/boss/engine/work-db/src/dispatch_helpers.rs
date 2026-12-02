@@ -2041,6 +2041,11 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
         // retains the explanation, while the new attempt starts without a stale
         // failure blocker. Automatic reconciliation cannot reach this clear.
         super::pr_flow::withdraw_questions(conn, &work_item_id, "restarted_without_answer")?;
+        super::attentions::lifecycle::withdraw_open_worker_question_groups_for_task_in_tx(
+            conn,
+            &work_item_id,
+            "restarted_without_answer",
+        )?;
         let _ = clear_positioning_hold_in_tx(conn, &work_item_id, actor)?;
         crate::task_status_audit::execute(
             conn,

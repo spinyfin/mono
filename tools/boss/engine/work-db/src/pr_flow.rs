@@ -428,6 +428,20 @@ impl WorkDb {
         if new_status != task.status {
             cascade_dependents_after_prereq_status_change(&mut pending, &tx, &task.id, new_status.as_str(), &now)?;
         }
+        if new_status == TaskStatus::Done && !stale_merge {
+            if matches!(target, WorkerPrCompletionTarget::Done)
+                && matches!(task.kind, TaskKind::Design | TaskKind::DesignPostmortem)
+            {
+                attentions::lifecycle::resolve_design_doc_question_groups_for_merge_in_tx(&tx, &task, &now)?;
+            } else if new_status != task.status {
+                attentions::lifecycle::dismiss_open_question_groups_for_task_in_tx(
+                    &tx,
+                    &task.id,
+                    attentions::lifecycle::REASON_SOURCE_TASK_DONE,
+                    &now,
+                )?;
+            }
+        }
 
         // Update the most-recent run for this execution: if a summary is
         // provided and the run's existing summary is empty, capture it.
@@ -641,6 +655,18 @@ impl WorkDb {
         }
         if new_status != task.status {
             cascade_dependents_after_prereq_status_change(&mut pending, &tx, &task.id, new_status.as_str(), &now)?;
+            if new_status == TaskStatus::Done {
+                if confirmed_merged_pr.is_some() && matches!(task.kind, TaskKind::Design | TaskKind::DesignPostmortem) {
+                    attentions::lifecycle::resolve_design_doc_question_groups_for_merge_in_tx(&tx, &task, &now)?;
+                } else {
+                    attentions::lifecycle::dismiss_open_question_groups_for_task_in_tx(
+                        &tx,
+                        &task.id,
+                        attentions::lifecycle::REASON_SOURCE_TASK_DONE,
+                        &now,
+                    )?;
+                }
+            }
         }
 
         // Mirror `record_worker_pr_completion`: a revision's claimed comments
@@ -1754,10 +1780,15 @@ impl WorkDb {
                 params![task.id],
             )?;
             resolve_attention_kind_in_tx(&tx, work_item_id, WORKSPACE_POSITIONING_REFUSED)?;
+            let mut groups_closed = 0;
+            if task.status == TaskStatus::Done && matches!(task.kind, TaskKind::Design | TaskKind::DesignPostmortem) {
+                groups_closed =
+                    attentions::lifecycle::resolve_design_doc_question_groups_for_merge_in_tx(&tx, &task, &now)?;
+            }
             tx.commit()?;
             return Ok(MergeObservation {
                 completed_task: None,
-                changed: evidence_changed || cleared > 0,
+                changed: evidence_changed || cleared > 0 || groups_closed > 0,
                 cleared_queue_state: (cleared > 0).then_some(prior_queue_state).flatten(),
             });
         }
@@ -1823,6 +1854,16 @@ impl WorkDb {
         resolve_attention_kind_in_tx(&tx, &task.id, WORKSPACE_POSITIONING_REFUSED)?;
         // A row held for review can merge before the review was admitted.
         super::pr_terminal_watch::resolve_review_admission_markers_in_tx(&tx, &task.id)?;
+        if matches!(task.kind, TaskKind::Design | TaskKind::DesignPostmortem) {
+            attentions::lifecycle::resolve_design_doc_question_groups_for_merge_in_tx(&tx, &task, &now)?;
+        } else {
+            attentions::lifecycle::dismiss_open_question_groups_for_task_in_tx(
+                &tx,
+                &task.id,
+                attentions::lifecycle::REASON_SOURCE_TASK_DONE,
+                &now,
+            )?;
+        }
         let updated =
             query_task(&tx, work_item_id)?.with_context(|| format!("unknown task after update: {work_item_id}"))?;
         commit_and_publish(tx, pending, self.event_bus())?;
@@ -1927,6 +1968,12 @@ impl WorkDb {
         block_pending_revisions_on_parent_close(&mut pending, &tx, &task.id, &now)?;
         resolve_attention_kind_in_tx(&tx, &task.id, WORKSPACE_POSITIONING_REFUSED)?;
         super::pr_terminal_watch::resolve_review_admission_markers_in_tx(&tx, &task.id)?;
+        attentions::lifecycle::dismiss_open_question_groups_for_task_in_tx(
+            &tx,
+            &task.id,
+            attentions::lifecycle::REASON_SOURCE_TASK_DONE,
+            &now,
+        )?;
         let updated =
             query_task(&tx, work_item_id)?.with_context(|| format!("unknown task after update: {work_item_id}"))?;
         commit_and_publish(tx, pending, self.event_bus())?;

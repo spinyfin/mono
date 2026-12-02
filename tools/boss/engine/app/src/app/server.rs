@@ -734,8 +734,11 @@ async fn serve_scoped(
             .execution_coordinator
             .set_dispatch_preflight_block(Some(reason.to_owned()));
         raise_tmux_preflight_attention(&server_state, reason).await;
-    } else if let boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready { program, version } = &tmux_preflight {
-        tracing::info!(tmux_program = %program.display(), tmux_version_major = version.major, tmux_version_minor = version.minor, "tmux preflight passed");
+    } else {
+        if let boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready { program, version } = &tmux_preflight {
+            tracing::info!(tmux_program = %program.display(), tmux_version_major = version.major, tmux_version_minor = version.minor, "tmux preflight passed");
+        }
+        clear_tmux_preflight_health_notices(&server_state).await;
     }
     *server_state
         .tmux_preflight
@@ -2847,5 +2850,5 @@ mod pr_recovery_sweeps;
 #[cfg(test)]
 mod startup_tests;
 
-mod startup_attentions;
+pub(in crate::app) mod startup_attentions;
 use startup_attentions::*;

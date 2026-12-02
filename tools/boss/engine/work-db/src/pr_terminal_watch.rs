@@ -262,6 +262,12 @@ impl WorkDb {
             comments::reconcile_comments_for_task(&tx, &revision_id, comments, &now)?;
             resolve_attention_kind_in_tx(&tx, &revision_id, WORKSPACE_POSITIONING_REFUSED)?;
             resolve_attention_kind_in_tx(&tx, &revision_id, PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND)?;
+            attentions::lifecycle::dismiss_open_question_groups_for_task_in_tx(
+                &tx,
+                &revision_id,
+                attentions::lifecycle::REASON_SOURCE_TASK_DONE,
+                &now,
+            )?;
             cascade_dependents_after_prereq_status_change(&mut pending, &tx, &revision_id, "done", &now)?;
             settled.push(revision_id);
         }

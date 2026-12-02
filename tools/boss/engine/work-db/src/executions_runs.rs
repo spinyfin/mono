@@ -808,6 +808,43 @@ impl WorkDb {
         Ok(id)
     }
 
+    /// Resolve every open work-item-scoped `work_attention_items` row of
+    /// `kind` (for example, product-level engine-health notices once the
+    /// underlying subsystem reports healthy again). Returns the resolved rows
+    /// so callers can push live updates when needed.
+    pub fn resolve_open_work_item_attention_kind(&self, kind: &str) -> Result<Vec<WorkAttentionItem>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM work_attention_items
+                  WHERE work_item_id IS NOT NULL
+                    AND kind = ?1
+                    AND status = 'open'",
+            )?;
+            collect_rows(stmt.query_map([kind], |row| row.get::<_, String>(0))?)?
+        };
+        if ids.is_empty() {
+            tx.commit()?;
+            return Ok(Vec::new());
+        }
+        let now = now_string();
+        let mut resolved = Vec::with_capacity(ids.len());
+        for id in &ids {
+            tx.execute(
+                "UPDATE work_attention_items
+                    SET status = 'resolved', resolved_at = COALESCE(resolved_at, ?2)
+                  WHERE id = ?1 AND status = 'open'",
+                params![id, now],
+            )?;
+            if let Some(item) = query_attention_item(&tx, id)? {
+                resolved.push(item);
+            }
+        }
+        tx.commit()?;
+        Ok(resolved)
+    }
+
     /// Return the run ids that belong to `execution_id` and have not
     /// yet finished. The cancel-execution flow uses this to find any
     /// tmux pane the execution still backs so the engine can

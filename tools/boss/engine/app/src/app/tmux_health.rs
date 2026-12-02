@@ -32,9 +32,11 @@ impl ServerState {
         use boss_engine_runtime::tmux_health::{SUSTAINED_FAILURE_REFRESHES as N, VersionProbe};
         let mut issues = Vec::new();
         let mut tracker = self.tmux_probe_tracker.lock().await;
+        let mut installed_ok = false;
         match boss_tmux::Tmux::resolve(&self.tmux_socket_path) {
             Ok(tmux) => {
                 let probe = boss_engine_runtime::tmux_health::probe_installed(&tmux).await;
+                installed_ok = matches!(probe, VersionProbe::Version(_));
                 issues.extend(tracker.evaluate("Installed tmux", probe, N));
                 servers.retain(|old| old.socket_path() != tmux.socket_path());
                 servers.push(tmux);
@@ -50,6 +52,9 @@ impl ServerState {
             issues.extend(tracker.evaluate("Running tmux server", probe, N));
         }
         drop(tracker);
+        if installed_ok {
+            crate::app::server::startup_attentions::clear_tmux_preflight_health_notices(self).await;
+        }
         let issues = merge_warnings(issues);
         let changed = {
             let mut current = self.tmux_health_issues.write().expect("tmux health lock poisoned");

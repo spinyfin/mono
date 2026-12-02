@@ -21,7 +21,7 @@ pub struct Attention {
     /// Drives inline placement in the design-doc viewer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_anchor: Option<String>,
-    /// `"open"` | `"answered"` | `"skipped"` | `"dismissed"`.
+    /// `"open"` | `"answered"` | `"skipped"` | `"dismissed"` | `"withdrawn"` | `"merged"`.
     #[builder(default = "open".to_string())]
     pub answer_state: String,
     pub created_at: String,
@@ -131,6 +131,13 @@ pub struct AttentionGroup {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dismissed_at: Option<String>,
+
+    /// Why the group was dismissed (e.g. `"design_pr_merged"`,
+    /// `"project_archived"`, `"source_task_done"`, `"source_task_archived"`,
+    /// `"all_members_dismissed"`, `"all_members_withdrawn"`, or a user-supplied
+    /// dismissal reason).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_reason: Option<String>,
 
     /// Set when the group has been actioned: `"revision"` |
     /// `"design_task"` | `"tasks"`.

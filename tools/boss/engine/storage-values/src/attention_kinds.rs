@@ -570,3 +570,20 @@ pub const ATTENTION_KIND_PR_BINDING_REPAIR: &str = "pr_binding_repair";
 /// Distinct from [`ATTENTION_KIND_PR_BINDING_REPAIR`] so a still-wrong
 /// non-empty binding is not auto-cleared by the generic reconciler.
 pub const ATTENTION_KIND_PR_BINDING_UNRESOLVED: &str = "pr_binding_unresolved";
+
+/// Product-scoped engine-health notice: coordinator recovery hit repeated
+/// restart failures. Filed as at most one operational alert per active product
+/// and resolved automatically when the coordinator later observes a healthy
+/// pass.
+pub const ENGINE_HEALTH_COORDINATOR_RESTART_ATTENTION_KIND: &str = "engine_health_coordinator_restart";
+
+/// Product-scoped engine-health notice: the coordinator keeps dying and being
+/// recreated in a tight loop. Filed as at most one operational alert per active
+/// product and resolved automatically when the coordinator stays healthy.
+pub const ENGINE_HEALTH_COORDINATOR_RESTART_CHURN_ATTENTION_KIND: &str = "engine_health_coordinator_restart_churn";
+
+/// Product-scoped engine-health notice: local dispatch is blocked because tmux
+/// preflight failed. Filed as at most one operational alert per active product
+/// and resolved automatically when tmux preflight or a later health probe
+/// succeeds.
+pub const ENGINE_HEALTH_TMUX_ATTENTION_KIND: &str = "engine_health_tmux";
