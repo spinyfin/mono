@@ -188,6 +188,10 @@ async fn lease_timeout_backs_off_and_releases_the_slot() {
         hang_lease: true,
         ..FakeCubeClient::default()
     });
+    // Nothing here waits the backoff out, so its length is free. An hour is
+    // longer than Bazel lets this test binary run, so the window cannot close
+    // before the last assertion however long a loaded host stalls the test.
+    let backoff = Duration::from_secs(60 * 60);
     let coordinator = Arc::new(
         ExecutionCoordinator::new(
             db.clone(),
@@ -195,14 +199,18 @@ async fn lease_timeout_backs_off_and_releases_the_slot() {
             cube.clone(),
             Arc::new(FakeExecutionRunner::default()),
         )
-        .with_pre_start_retry_delays(vec![Duration::from_secs(5), Duration::from_secs(15)])
+        .with_pre_start_retry_delays(vec![backoff, backoff * 3])
         .with_cube_lease_timeout(Duration::from_millis(80)),
     );
 
+    // The backoff is stamped from the real clock at some point during the
+    // dispatch, so read that clock on both sides of it.
+    let earliest = boss_engine_utils::epoch_time::now_epoch_secs() as i64;
     coordinator.drain_ready_queue_for_test().await;
     wait_for_execution_status(db.as_ref(), &execution_id, ExecutionStatus::Ready).await;
 
     let after = db.get_execution(&execution_id).unwrap();
+    let latest = boss_engine_utils::epoch_time::now_epoch_secs() as i64;
     assert_eq!(after.status, ExecutionStatus::Ready);
     assert_eq!(after.pre_start_failure_count, 1);
     let not_before: i64 = after
@@ -211,10 +219,11 @@ async fn lease_timeout_backs_off_and_releases_the_slot() {
         .expect("timeout must stamp dispatch_not_before")
         .parse()
         .expect("dispatch_not_before is an epoch second");
-    let now = boss_engine_utils::epoch_time::now_epoch_secs() as i64;
+    let backoff_secs = backoff.as_secs() as i64;
     assert!(
-        not_before >= now + 4,
-        "backoff must be at least 5s, got not_before={not_before} now={now}"
+        (earliest + backoff_secs..=latest + backoff_secs).contains(&not_before),
+        "backoff must be the first retry delay ({backoff_secs}s) after the failure, \
+         got not_before={not_before} for a failure between {earliest} and {latest}"
     );
     let idle = coordinator.worker_pool().occupancy().await;
     assert_eq!(idle.working, 0, "the slot must be free while the row is backing off");

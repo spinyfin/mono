@@ -122,6 +122,14 @@ struct CapturingSpawner {
 /// fails with `NotFound`. Holding the override for the whole test (on a helper
 /// thread, because its guard is a blocking lock that must not be held across
 /// `.await`) keeps the brief where the test can read it.
+///
+/// Lock order: the pin holds the Codex homes lock until the test ends, and
+/// the grok and agy homes overrides share one other process-wide lock. A test
+/// that needs both takes the Codex homes lock first, which means building its
+/// test env before calling `agy_homes_override` or `grok_homes_override`. Two
+/// tests that take the pair in opposite orders can each end up holding the
+/// lock the other is waiting for, and then every test queued behind the pin
+/// hangs with them until the binary times out.
 struct HomesPin {
     release: Option<std::sync::mpsc::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -2377,6 +2385,7 @@ fn actual_driver_spawn_prefix_pins_boss_and_cube_before_path_decoys() {
     // for the whole process.
     let _ambient = crate::spawn_flow::BOSS_BIN_DIR_TEST_LOCK.blocking_lock();
     let root = TempDir::new().unwrap();
+    // Codex homes lock first, then the grok one: the lock order on `HomesPin`.
     let _codex = test_support::codex_auth_source_override(&root.path().join("codex"), &root.path().join("auth.json"));
     let _grok = test_support::grok_homes_override(&root.path().join("grok"));
     let bundle = root.path().join("bundle");
