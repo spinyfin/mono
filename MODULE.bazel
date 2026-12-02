@@ -316,21 +316,13 @@ rules_rs_toolchains.host_cargo(
 musl_rust = use_extension("//tools/checkleft/musl:ext.bzl", "musl_rust_toolchain")
 use_repo(
     musl_rust,
-    "rust_musl_aarch64_apple_darwin_aarch64_unknown_linux_musl",
-    "rust_musl_aarch64_apple_darwin_x86_64_unknown_linux_musl",
     "rust_musl_aarch64_unknown_linux_gnu_aarch64_unknown_linux_musl",
     "rust_musl_aarch64_unknown_linux_gnu_x86_64_unknown_linux_musl",
-    "rust_musl_x86_64_apple_darwin_aarch64_unknown_linux_musl",
-    "rust_musl_x86_64_apple_darwin_x86_64_unknown_linux_musl",
     "rust_musl_x86_64_unknown_linux_gnu_aarch64_unknown_linux_musl",
     "rust_musl_x86_64_unknown_linux_gnu_x86_64_unknown_linux_musl",
 )
 
 register_toolchains(
-    "@rust_musl_aarch64_apple_darwin_x86_64_unknown_linux_musl//:toolchain",
-    "@rust_musl_aarch64_apple_darwin_aarch64_unknown_linux_musl//:toolchain",
-    "@rust_musl_x86_64_apple_darwin_x86_64_unknown_linux_musl//:toolchain",
-    "@rust_musl_x86_64_apple_darwin_aarch64_unknown_linux_musl//:toolchain",
     "@rust_musl_aarch64_unknown_linux_gnu_x86_64_unknown_linux_musl//:toolchain",
     "@rust_musl_aarch64_unknown_linux_gnu_aarch64_unknown_linux_musl//:toolchain",
     "@rust_musl_x86_64_unknown_linux_gnu_x86_64_unknown_linux_musl//:toolchain",

@@ -211,18 +211,21 @@ precompiled_cwasm_dir(
     ],
 )
 
-# Statically-linked Linux binary via musl cross-compilation.
-# Builds checkleft for x86_64-unknown-linux-musl using the musl Rust toolchain
-# registered in MODULE.bazel plus the hermetic_cc_toolchain (Zig CC) for any
-# C deps (tree-sitter, wasmtime).  Output: a static ELF with no glibc dependency.
+# Statically-linked Linux musl binary, built natively on Linux.
+# Linux-only (`target_compatible_with = @platforms//os:linux`): skipped by
+# `bazel build //...` on macOS. Builds checkleft for x86_64-unknown-linux-musl
+# using the musl Rust toolchain registered in MODULE.bazel plus the
+# hermetic_cc_toolchain (Zig CC) for any C deps (tree-sitter, wasmtime).
+# Output: a static ELF with no glibc dependency.
 #
-# Usage:
+# Usage (Linux):
 #   bazel build //tools/checkleft:checkleft_musl
 #   file $(bazel cquery --output=files //tools/checkleft:checkleft_musl)
 #     → should report "ELF 64-bit ... statically linked"
 musl_binary(
     name = "checkleft_musl",
     binary = ":checkleft",
+    target_compatible_with = ["@platforms//os:linux"],
     visibility = ["//visibility:public"],
 )
 

@@ -11,9 +11,9 @@ musl_x86_64_transition = transition(
 
 def _musl_binary_impl(ctx):
     # Forward the transitioned binary's output files.
-    # The binary is cross-compiled for Linux musl; it cannot run on the host
-    # (macOS), so we don't declare it executable here — use `bazel build` to
-    # obtain the binary in bazel-bin/.
+    # Built natively on Linux for x86_64-unknown-linux-musl (the wrapping
+    # target is Linux-only via target_compatible_with). Not declared
+    # executable: consume it via `bazel build` and pick it up from bazel-bin/.
     bin_info = ctx.attr.binary[0][DefaultInfo]
     return [
         DefaultInfo(
