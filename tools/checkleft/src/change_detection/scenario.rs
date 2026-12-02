@@ -313,6 +313,27 @@ mod tests {
         );
     }
 
+    /// Trunk merge-queue branches deliberately stay on PushToBranch (merge-base
+    /// against origin/<default>), not MergeQueue (HEAD^1): Trunk does not
+    /// guarantee GitHub's merge-commit parent layout.
+    #[test]
+    fn bk_trunk_merge_branch_is_push_to_branch_not_merge_queue() {
+        for branch in [
+            "trunk-merge/pr-42/550e8400-e29b-41d4-a716-446655440000",
+            "trunk-temp/pr-42/550e8400-e29b-41d4-a716-446655440000",
+            "trunk-conflict-investigation/pr-42/550e8400-e29b-41d4-a716-446655440000/abc123",
+        ] {
+            let env = bk("false", branch);
+            assert_eq!(
+                classify(&env, "main"),
+                Scenario::PushToBranch {
+                    branch: branch.to_owned()
+                },
+                "Trunk branch {branch} must classify as PushToBranch"
+            );
+        }
+    }
+
     // ── Local ─────────────────────────────────────────────────────────────────
 
     #[test]

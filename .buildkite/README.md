@@ -17,6 +17,8 @@ The full design is at [`tools/boss/docs/designs/boss-ci-buildkite-pipeline-mirro
   pipeline-release.yml                # shared release tool: prepare step, fans out to native builds
   pipeline-release-builds.yml         # shared release-tool build fragment, uploaded dynamically by prepare
   REQUIRED_CHECKS.md                  # branch-protection contract for buildkite/mono/<step-key> checks
+  merge-queue-provider-settings.json  # Buildkite GitHub merge_group provider payload (apply via API)
+  trunk-temp-branch-filter.json       # Buildkite trunk-temp/* branch/PR filter payload (apply via API)
   steps/
     bazel-build-test.sh    # bazel build //... then bazel test //... (one agent, reuses build outputs)
     mac-app-build.sh       # macOS app build
@@ -43,7 +45,7 @@ The full design is at [`tools/boss/docs/designs/boss-ci-buildkite-pipeline-mirro
 
 ## Merge queue cancellation
 
-The `flunge/mono` pipeline uses Buildkite's [native GitHub merge queue integration](https://buildkite.com/docs/pipelines/tutorials/github-merge-queue). In **Pipeline Settings > GitHub > Merge queue checks**, enable **Build merge queues** and **Cancel builds for destroyed merge groups**. The repository's Buildkite webhook must subscribe to **Merge groups** (`merge_group`) events.
+When `spinyfin/mono` uses GitHub's native merge queue, the `flunge/mono` pipeline uses Buildkite's [native GitHub merge queue integration](https://buildkite.com/docs/pipelines/tutorials/github-merge-queue). In **Pipeline Settings > GitHub > Merge queue checks**, enable **Build merge queues** and **Cancel builds for destroyed merge groups**. The repository's Buildkite webhook must subscribe to **Merge groups** (`merge_group`) events. (Once `spinyfin/mono` cuts over to the Trunk merge queue per [`tools/boss/docs/runbooks/mono-trunk-cutover.md`](../tools/boss/docs/runbooks/mono-trunk-cutover.md), GitHub stops emitting `merge_group` events and these Buildkite provider settings can be turned off, though they are harmless left on.)
 
 These settings live in Buildkite, outside `pipeline.yml`. The checked-in [`merge-queue-provider-settings.json`](merge-queue-provider-settings.json) is the minimal [pipeline API update](https://buildkite.com/docs/apis/rest-api/pipelines#update-a-pipeline) payload. An administrator with pipeline write access can apply it using `bk` configured for the `flunge` organization:
 
@@ -61,6 +63,37 @@ Buildkite creates native merge queue builds from `merge_group.checks_requested`,
 If a failed check caused GitHub to discard the group, keep that failure as the diagnostic: Buildkite distinguishes a build canceled after reporting a failure in its summary. Do not rewrite commit statuses or cancel builds merely because another build failed. Native cancellation is scoped to the destroyed group. Existing ordinary branch builds from before the settings change are not evidence of native merge queue behavior.
 
 To verify an installation, record a real `merge_group.destroyed` delivery's head SHA and timestamp, then the matching Buildkite build's cancellation and job finish timestamps (target: about a minute). Include a scheduled job that never acquired an agent, and separately record a still-live group's matching GitHub ref and uncanceled build. Inspect commit statuses on both SHAs to confirm cancellation did not affect the live group or hide a previously reported failure. Do not remove unrelated pull requests from the queue to manufacture evidence.
+
+## Trunk `trunk-temp/*` branch filter (required)
+
+Trunk's merge queue pushes two branches that share a construction commit: `trunk-merge/pr-<N>/...` (the gating test branch) and `trunk-temp/pr-<N>/...` (an intermediate assembly branch). Trunk's FAQ ([Common problems](https://docs.trunk.io/merge-queue/reference/common-problems)) says CI must ignore `trunk-temp/*`; Trunk waits only on required statuses from its draft test PRs or `trunk-merge/**` pushes.
+
+If `flunge/mono` builds `trunk-temp/*`, every required context (`buildkite/mono/bazel-build-test`, `buildkite/mono/mac-app-build`, `buildkite/mono/checks`) is posted onto the **same commit** as the `trunk-merge/*` build. GitHub commit statuses are last-writer-wins per context: a later `trunk-temp/*` build overwrites the gating result. On 2026-12-02 that happened on flunge's `flunge-ci` pipeline — a flaky `trunk-temp/*` failure overwrote a passing `trunk-merge/*` status and Trunk ejected a PR whose real merge build had passed.
+
+**The filter is required for correctness**, not an optional capacity knob for the `macos-arm64` queue. Skipping the build from `pipeline.yml` (`if:`), uploading an empty/skipped step, or exiting a step early is not a substitute: those paths still create a build and still post the shared contexts.
+
+Apply the same values that were set on `flunge-ci` on 2026-12-02 to `flunge/mono` **before Trunk starts testing any mono PR**. These settings live in Buildkite, outside `pipeline.yml`. The checked-in [`trunk-temp-branch-filter.json`](trunk-temp-branch-filter.json) is the minimal [pipeline API update](https://buildkite.com/docs/apis/rest-api/pipelines#update-a-pipeline) payload. An administrator with pipeline write access applies it using `bk` configured for the `flunge` organization; committing this file does not apply the settings:
+
+```sh
+bk api /pipelines/mono --method PATCH --data "$(cat .buildkite/trunk-temp-branch-filter.json)"
+bk api /pipelines/mono | jq '{
+  branch_configuration,
+  pull_request_branch_filter_enabled: .provider.settings.pull_request_branch_filter_enabled,
+  pull_request_branch_filter_configuration: .provider.settings.pull_request_branch_filter_configuration
+}'
+```
+
+Read-back must be:
+
+- `branch_configuration` = `* !trunk-temp/*`
+- `pull_request_branch_filter_enabled` = `true`
+- `pull_request_branch_filter_configuration` = `* !trunk-temp/*`
+
+Leave every other pipeline setting unchanged: branch builds, pull-request builds, and GitHub commit-status publishing stay on. Do **not** exclude `trunk-conflict-investigation/*`; Trunk's docs do not define whether it reads statuses on those branches.
+
+Buildkite's branch filter does not apply to builds created from the UI or the REST API. Never create a manual or API build of a `trunk-temp/*` branch.
+
+Cutover ordering, first-queue-entry verification, and rollback are in [`tools/boss/docs/runbooks/mono-trunk-cutover.md`](../tools/boss/docs/runbooks/mono-trunk-cutover.md).
 
 ## Pipeline shape
 
@@ -110,7 +143,7 @@ A test that fails and then passes is retried once (`--flaky_test_attempts=2`), a
 
 `mac-app-build` holds an agent on the `macos-arm64` queue for as long as its bazel actions take on the macOS workers, and a build whose changes are not inputs of the macOS app or the installer learns nothing from it. So in a build that cannot land or release code by itself, `mac-app-build-decide.sh` first decides, on any `bazel-any` agent and without building anything, whether the step is needed.
 
-**Which builds always run it.** `pipeline.yml` gives the `mac-app-build` step an `if` that keeps it, unchanged, in every build of `main`, of a `gh-readonly-queue/...` merge-queue branch, of a `release...` branch and of a tag. Those builds have no `mac-app-build-decide` step: its `if` is the opposite one. A change therefore always passes the full step in the merge queue before it reaches `main`, whatever was decided for its branch builds.
+**Which builds always run it.** `pipeline.yml` gives the `mac-app-build` step an `if` that keeps it, unchanged, in every build of `main`, of a GitHub native merge-queue branch (`gh-readonly-queue/...`), of a `release...` branch and of a tag. Those builds have no `mac-app-build-decide` step: its `if` is the opposite one. Under GitHub's native merge queue, a change therefore always passes the full step in the merge queue before it reaches `main`, whatever was decided for its branch builds. Trunk merge-queue construction branches (`trunk-merge/...`) do not currently match the static `if` and therefore route through `mac-app-build-decide` (which may report `buildkite/mono/mac-app-build` as a skipped pass when no macOS app/installer inputs changed) unless `pipeline.yml` is updated to include `trunk-merge/...` in the static step's `if` (and negate it on `mac-app-build-decide`).
 
 **The rule.** `mac_app_build_decision.py` compares the files the build changes, relative to its merge base with `main` (fetched first; an agent's own copy of `main` can be days old), with what `mac-app-build.sh` builds, `//tools/boss/app-macos/...` and `//tools/boss/installer/...`. The step is skipped only if no changed file is any of:
 
@@ -239,9 +272,9 @@ diff -u /tmp/build-a.txt /tmp/build-b.txt
 
 Look for spawns whose `cache_hit` flipped from `true` to `false`, and compare their `inputs` digests, `command_args`, and `environment_variables` in the diff.
 
-## Required checks (branch protection)
+## Required checks (branch protection and Trunk merge queue)
 
-Required checks are managed via branch protection rules. The check names buildkite reports are `buildkite/mono/<step-key>`, e.g. `buildkite/mono/bazel-build-test`. Treat these as a public contract — renaming a step key in `pipeline.yml` requires updating branch protection in lockstep.
+Required checks are managed via GitHub branch protection rules on `main` (PR head) and the Trunk merge queue's required-status list (construction branches). The check names Buildkite reports are `buildkite/mono/<step-key>` — `buildkite/mono/bazel-build-test`, `buildkite/mono/mac-app-build`, and `buildkite/mono/checks`. Treat these as a public contract — renaming a step key in `pipeline.yml` requires updating [`REQUIRED_CHECKS.md`](REQUIRED_CHECKS.md), GitHub branch protection, and Trunk in lockstep. The same three contexts are last-writer-wins on a shared construction commit, so `flunge/mono` must exclude `trunk-temp/*` at the pipeline level before Trunk tests any mono PR (see "Trunk `trunk-temp/*` branch filter" above). See [`tools/boss/docs/runbooks/mono-trunk-cutover.md`](../tools/boss/docs/runbooks/mono-trunk-cutover.md) for the Trunk queue configuration and cutover steps.
 
 ## Status
 

@@ -4,6 +4,7 @@ pub mod environment;
 pub mod merge_queue;
 pub mod scenario;
 pub mod shallow;
+pub mod trunk_branch;
 
 use std::path::Path;
 use std::process::Command;

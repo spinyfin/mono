@@ -1,8 +1,8 @@
-# Required checks for branch protection
+# Required checks for branch protection and merge queue
 
-This file is the authoritative list of check names wired into GitHub branch protection on `main`. It exists so that **renaming a step key in `pipeline.yml` must be accompanied by a matching branch-protection update** — the two are a paired contract.
+This file is the authoritative list of check names wired into GitHub branch protection on `main` and into the Trunk merge queue for `spinyfin/mono`. It exists so that **renaming a step key in `pipeline.yml` must be accompanied by matching updates in both GitHub branch protection and Trunk** — they are a shared contract.
 
-GitHub's branch protection rule references exact check names. If a step key changes in `pipeline.yml` but this file and branch protection are not updated in lockstep, the gate silently waits forever for a check that will never arrive.
+GitHub's branch protection rule and Trunk's merge queue both reference exact check names. If a step key changes in `pipeline.yml` but this file, branch protection, and Trunk are not updated in lockstep, the gate silently waits forever for a check that will never arrive.
 
 ## Format
 
@@ -10,13 +10,19 @@ Buildkite emits check names in the form `buildkite/mono/<step-key>`, where `<ste
 
 ## Current required checks
 
-These checks are currently **required** by branch protection on `main` (block merge if red):
+These checks are **required** by GitHub branch protection on `main` (on the PR head) and by the Trunk merge queue on `trunk-merge/*` construction branches (block merge if red):
 
 | Check name                        | Step key in pipeline.yml |
 | --------------------------------- | ------------------------ |
 | `buildkite/mono/bazel-build-test` | `bazel-build-test`       |
 | `buildkite/mono/mac-app-build`    | `mac-app-build`          |
 | `buildkite/mono/checks`           | `checks`                 |
+
+## Trunk merge queue
+
+On Trunk, these same three commit statuses (`buildkite/mono/bazel-build-test`, `buildkite/mono/mac-app-build`, and `buildkite/mono/checks`) are configured as the required statuses on the `main` merge queue. Trunk reads them on each `trunk-merge/pr-<N>/<uuid>` construction-branch build, while GitHub branch protection continues to require them on the PR head (with `strict: false`, since the queue owns freshness). `buildkite/mono/mac-app-build` remains required on the Trunk queue just as it is on branch protection.
+
+Those three contexts are last-writer-wins on a shared GitHub commit. Trunk also pushes a non-gating `trunk-temp/pr-<N>/...` assembly branch that often points at the **same commit** as the `trunk-merge/*` build. A `flunge/mono` build of `trunk-temp/*` overwrites the gating statuses (the 2026-12-02 flunge `flunge-ci` failure mode). The `flunge/mono` pipeline must therefore exclude `trunk-temp/*` at the Buildkite pipeline level (`branch_configuration` and the GitHub pull-request branch filter, both `* !trunk-temp/*`) **before** Trunk tests any mono PR. Skipped, empty, or early-exit builds are not a substitute: they still post these contexts. See [`.buildkite/README.md`](README.md) ("Trunk `trunk-temp/*` branch filter") and [`tools/boss/docs/runbooks/mono-trunk-cutover.md`](../tools/boss/docs/runbooks/mono-trunk-cutover.md) for the cutover, read-back, first-queue-entry verification, and rollback steps.
 
 ## How contexts are emitted
 
@@ -87,10 +93,11 @@ If you rename a step key in `pipeline.yml`:
 1. Update the `notify: github_commit_status: { context: ... }` value in that step to match. For `mac-app-build`, the context is also in `pipeline-mac-app-build.yml` and `pipeline-mac-app-build-skipped.yml`, whose own key (`mac-app-build-branch`) is also in `steps/mac-app-build-decide.sh`.
 2. Update the table above.
 3. Update the `required_status_checks` in GitHub branch protection (Settings → Branches → main).
-4. Verify the new check name appears in a real build before the old protection rule is deleted — otherwise the gate silently drops out.
+4. Update the required statuses on the `main` merge queue in the Trunk web app.
+5. Verify the new check name appears in a real build before deleting the old required status from branch protection and Trunk — otherwise the gate silently drops out.
 
 Open a PR that touches both files (`pipeline.yml` and this file) atomically.
 
 ## ci_watch remediation budget
 
-`ci_watch` (engine) acts only on **required** check failures. The per-PR remediation budget defaults to **3 fix attempts** (configurable per-PR via `tasks.ci_attempt_budget` or per-product via `products.ci_attempt_budget`). A `auto_pr_maintenance_disabled` product flag or a per-PR opt-out label silences all automated CI remediation for that scope. See `tools/boss/engine/src/ci_watch.rs` for details.
+`ci_watch` (engine) acts only on **required** check failures. The per-PR remediation budget defaults to **3 fix attempts** (configurable per-PR via `tasks.ci_attempt_budget` or per-product via `products.ci_attempt_budget`). A `auto_pr_maintenance_disabled` product flag or a per-PR opt-out label silences all automated CI remediation for that scope. See [`tools/boss/engine/merge-poller/src/ci_watch.rs`](../tools/boss/engine/merge-poller/src/ci_watch.rs) for details.

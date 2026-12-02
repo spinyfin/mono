@@ -190,6 +190,8 @@ This is the heart of the design. Every row is a unit test (env literal → expec
 
 **The opposite rules (rows 1 vs 2/3) live in exactly one place** — `base.rs::select_base` matching on `Scenario`. There is no shell `if`, and the two rules are adjacent and commented so the asymmetry is impossible to miss.
 
+**Trunk merge-queue branches deliberately stay on row 5, not row 3.** Trunk (`trunk.io`) pushes synthetic branches shaped `trunk-<kind>/pr-<N>/<rest>` (such as `trunk-merge/pr-<N>/<uuid>`, `trunk-temp/pr-<N>/<uuid>`, and `trunk-conflict-investigation/pr-<N>/<uuid>/<sha>`) and triggers them as ordinary branch builds. Row 3's unconditional `HEAD^1` rule is only sound when `HEAD` is guaranteed to be a GitHub merge-queue merge commit whose first parent is the target branch tip, which Trunk does not guarantee. Trunk branches therefore remain classified as `Scenario::PushToBranch` and diff against `merge-base(origin/<default-branch>, HEAD)`. PR-number recovery for PR-description lookup, branch-lookup filtering, and SARIF ref resolution handle Trunk branches separately in `trunk_branch.rs` without changing `Scenario`.
+
 ### Default-branch resolution
 
 `resolve_default_branch(env, prober, override)` tries, in order, and returns the first that resolves to an existing ref:
