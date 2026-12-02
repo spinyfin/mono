@@ -23,7 +23,8 @@ pub struct FindingDispositionFilter {
     /// Only findings of this severity (`critical`, `high`, `medium`, `low`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub severity: Option<String>,
-    /// Only this disposition (`rejected_premise`, `not_reproducible`, `already_handled`).
+    /// Only this disposition (`rejected_premise`, `not_reproducible`,
+    /// `already_handled`, or `scope_disposition`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disposition: Option<String>,
     /// Only findings this reviewer source raised.

@@ -356,11 +356,11 @@ impl WorkDb {
                 .map(|task| parse_revision_findings(&task.description))
                 .unwrap_or_default();
             for row in rows {
-                let title = findings
-                    .iter()
-                    .find(|finding| finding.id == row.finding_id)
+                let matched = findings.iter().find(|finding| finding.id == row.finding_id);
+                let title = matched
                     .map(|finding| finding.title.clone())
                     .filter(|title| !title.is_empty());
+                let resolution_rationale = matched.and_then(|finding| finding.resolution_rationale.clone());
                 let is_resolution = row.disposition == boss_protocol::SCOPE_DISPOSITION;
                 out.push(
                     RejectedFindingContext::builder()
@@ -372,6 +372,7 @@ impl WorkDb {
                         .sources(row.reviewer_sources)
                         .overturned(row.owner_answer.as_deref() == Some(ANSWER_OVERTURNED))
                         .scope_disposition(is_resolution)
+                        .maybe_resolution_rationale(resolution_rationale)
                         .build(),
                 );
             }
@@ -906,5 +907,64 @@ mod tests {
                 .unwrap()
                 .scope_disposition
         );
+    }
+
+    #[test]
+    fn next_round_carries_the_requested_rationale_beside_recorded_evidence() {
+        use super::super::finding_dispositions::tests::fixture_for_review;
+        use boss_pr_review::{
+            RegressionCheck, ReviewFinding, ReviewFindingCategory, ReviewFindingConfidence, ReviewFindingResolution,
+            ReviewFindingSeverity, ReviewResult,
+        };
+
+        let review = ReviewResult {
+            pr_url: "https://github.com/org/repo/pull/42".into(),
+            head_sha: "cafebabe".into(),
+            summary: "One deferral.".into(),
+            revision_warranted: true,
+            findings: vec![
+                ReviewFinding::builder()
+                    .id("C1")
+                    .sources(vec!["claude_reviewer".into()])
+                    .severity(ReviewFindingSeverity::High)
+                    .category(ReviewFindingCategory::DeferredScope)
+                    .file("src/lib.rs")
+                    .title("Case left without a hunk")
+                    .detail("Record that the work was handled by an earlier PR.")
+                    .confidence(ReviewFindingConfidence::High)
+                    .required_resolution(ReviewFindingResolution::ScopeDisposition)
+                    .resolution_rationale("The hunk already landed in mono#3780")
+                    .build(),
+            ],
+            regression_check: RegressionCheck {
+                performed: true,
+                suspected_deletions: vec![],
+            },
+        };
+        let (db, revision_id, execution_id, _) = fixture_for_review("rationale-carry", &review);
+        let payload = serde_json::to_string(&FindingDispositionProposalPayload {
+            finding_id: "C1".into(),
+            disposition: FindingDisposition::ScopeDisposition,
+            evidence: "`git log` shows mono#3780 landed the hunk at src/lib.rs:42".into(),
+        })
+        .unwrap();
+        db.submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id: &execution_id,
+            work_item_id: &revision_id,
+            kind: ProposalKind::FindingDisposition,
+            payload_json: &payload,
+            idempotency_key: "key-carry",
+        })
+        .unwrap()
+        .expect("matching evidence is accepted");
+
+        let context = db.rejected_findings_for_review(&[revision_id]).unwrap();
+        assert_eq!(context.len(), 1);
+        assert!(context[0].scope_disposition);
+        assert_eq!(
+            context[0].resolution_rationale.as_deref(),
+            Some("The hunk already landed in mono#3780")
+        );
+        assert!(context[0].evidence.contains("mono#3780"));
     }
 }

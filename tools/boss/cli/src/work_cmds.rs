@@ -1623,7 +1623,18 @@ pub(crate) async fn run_show_leaf(
             }
         }
         if !finding_dispositions.is_empty() {
-            println!("Rejected review findings:");
+            let has_resolution = finding_dispositions
+                .iter()
+                .any(|row| row.disposition == boss_protocol::SCOPE_DISPOSITION);
+            let has_rejection = finding_dispositions
+                .iter()
+                .any(|row| row.disposition != boss_protocol::SCOPE_DISPOSITION);
+            let heading = match (has_rejection, has_resolution) {
+                (true, true) => "Recorded review findings:",
+                (false, true) => "Findings resolved by a recorded scope disposition:",
+                _ => "Rejected review findings:",
+            };
+            println!("{heading}");
             print!(
                 "{}",
                 boss_client::finding_disposition_report::render_rows(&finding_dispositions)
@@ -1662,7 +1673,7 @@ pub(crate) fn field_audit_from_reply(
     }
 }
 
-/// Rejected review findings are additive: an older engine or a failed read
+/// Recorded review findings are additive: an older engine or a failed read
 /// must not fail `boss task show`. Treat errors as no dispositions and warn.
 pub(crate) fn finding_dispositions_from_reply(
     reply: anyhow::Result<boss_protocol::FindingDispositionReport>,
@@ -1670,7 +1681,7 @@ pub(crate) fn finding_dispositions_from_reply(
     match reply {
         Ok(report) => report.rows,
         Err(err) => {
-            eprintln!("warning: rejected review findings unavailable ({err})");
+            eprintln!("warning: recorded review findings unavailable ({err})");
             Vec::new()
         }
     }

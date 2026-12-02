@@ -235,6 +235,8 @@ pub(crate) struct StandingRejection {
     pub disposition: String,
     pub severity: String,
     pub owner_answer: Option<String>,
+    /// The rationale the finding required, when it asked for a scope disposition.
+    pub resolution_rationale: Option<String>,
 }
 
 impl StandingRejection {
@@ -363,6 +365,7 @@ pub(crate) fn standing_rejections_for_cycle(conn: &Connection, cycle_root_id: &s
             disposition,
             severity,
             owner_answer,
+            resolution_rationale: finding.resolution_rationale.clone(),
         };
         latest.insert(rejection.key(), rejection);
     }
@@ -424,35 +427,86 @@ impl HeldBackRejection {
     }
 }
 
+fn held_all_scope_dispositions(held: &[HeldBackRejection]) -> bool {
+    !held.is_empty()
+        && held
+            .iter()
+            .all(|row| row.prior.disposition == boss_protocol::SCOPE_DISPOSITION)
+}
+
+fn held_any_scope_disposition(held: &[HeldBackRejection]) -> bool {
+    held.iter()
+        .any(|row| row.prior.disposition == boss_protocol::SCOPE_DISPOSITION)
+}
+
+fn held_status(row: &HeldBackRejection) -> &'static str {
+    if row.included_with_new_evidence {
+        "re-filed with new evidence"
+    } else if row.silenced {
+        "held back (no new evidence)"
+    } else if row.prior.disposition == boss_protocol::SCOPE_DISPOSITION {
+        "resolved by a recorded scope disposition"
+    } else {
+        "re-filed; prior rejection is not owner-confirmed"
+    }
+}
+
+fn stored_evidence_line(row: &HeldBackRejection) -> String {
+    let rationale = row
+        .prior
+        .resolution_rationale
+        .as_deref()
+        .map(|r| format!(" Required rationale: {}.", r.trim().replace('\n', " ")))
+        .unwrap_or_default();
+    format!(
+        "{rationale} Stored evidence: {evidence}",
+        evidence = row.prior.evidence.trim().replace('\n', " ")
+    )
+}
+
 /// Section appended to a revision description so the worker can cite the
-/// existing rejection record for a re-raised finding.
+/// existing disposition record for a re-raised finding.
 pub(crate) fn render_previously_rejected_section(held: &[HeldBackRejection]) -> String {
     if held.is_empty() {
         return String::new();
     }
-    let mut out = String::from(
-        "\n---\n\n## Previously rejected findings\n\n\
-         An earlier revision worker already rejected these with evidence. \
-         The engine is holding back a re-raise that does not state new evidence \
-         on a labelled `New evidence:` line; a re-raise that does, or a \
-         critical/high finding whose rejection the owner has not confirmed, \
-         is listed above and also here so you can cite the existing record.\n\n",
-    );
+    let (heading, intro) = if held_all_scope_dispositions(held) {
+        (
+            "Previously resolved findings",
+            "An earlier revision worker already recorded a matching scope disposition for these. \
+             The engine is holding back a re-raise that does not state new evidence \
+             on a labelled `New evidence:` line; a re-raise that does is listed above \
+             and also here so you can cite the existing record.",
+        )
+    } else if held_any_scope_disposition(held) {
+        (
+            "Previously disposed findings",
+            "An earlier revision worker already recorded a disposition for these. \
+             The engine is holding back a re-raise that does not state new evidence \
+             on a labelled `New evidence:` line; a re-raise that does, or a \
+             critical/high finding whose rejection the owner has not confirmed, \
+             is listed above and also here so you can cite the existing record.",
+        )
+    } else {
+        (
+            "Previously rejected findings",
+            "An earlier revision worker already rejected these with evidence. \
+             The engine is holding back a re-raise that does not state new evidence \
+             on a labelled `New evidence:` line; a re-raise that does, or a \
+             critical/high finding whose rejection the owner has not confirmed, \
+             is listed above and also here so you can cite the existing record.",
+        )
+    };
+    let mut out = format!("\n---\n\n## {heading}\n\n{intro}\n\n");
     for row in held {
-        let status = if row.included_with_new_evidence {
-            "re-filed with new evidence"
-        } else if row.silenced {
-            "held back (no new evidence)"
-        } else {
-            "re-filed; prior rejection is not owner-confirmed"
-        };
         out.push_str(&format!(
-            "- `{id}` [{file}] {title} — previously `{disposition}` ({status}). Stored evidence: {evidence}\n",
+            "- `{id}` [{file}] {title} — previously `{disposition}` ({status}).{evidence}\n",
             id = row.prior.finding_id,
             file = row.prior.file,
             title = row.prior.title,
             disposition = row.prior.disposition,
-            evidence = row.prior.evidence.trim().replace('\n', " "),
+            status = held_status(row),
+            evidence = stored_evidence_line(row),
         ));
     }
     out.push('\n');
@@ -462,20 +516,28 @@ pub(crate) fn render_previously_rejected_section(held: &[HeldBackRejection]) -> 
 /// Attention body when every re-raise was silenced and no revision is minted.
 pub(crate) fn render_held_back_attention_body(held: &[HeldBackRejection]) -> String {
     let ids: Vec<&str> = held.iter().map(HeldBackRejection::recorded_id).collect();
-    let mut out = format!(
+    let lead = if held_all_scope_dispositions(held) {
+        "The latest review re-raised findings already resolved by a recorded scope disposition without a labelled \
+         `New evidence:` line, so the engine did not mint another revision."
+    } else if held_any_scope_disposition(held) {
+        "The latest review re-raised previously disposed findings without a labelled \
+         `New evidence:` line, so the engine did not mint another revision."
+    } else {
         "The latest review re-raised previously rejected findings without a labelled \
-         `New evidence:` line, so the engine did not mint another revision.\n\n\
-         Held-back finding ids: {}\n\n",
+         `New evidence:` line, so the engine did not mint another revision."
+    };
+    let mut out = format!(
+        "{lead}\n\nHeld-back finding ids: {}\n\n",
         ids.iter().map(|id| format!("`{id}`")).collect::<Vec<_>>().join(", ")
     );
     for row in held {
         out.push_str(&format!(
-            "- `{id}` [{file}] {title} — previously `{disposition}`. Stored evidence: {evidence}\n",
+            "- `{id}` [{file}] {title} — previously `{disposition}`.{evidence}\n",
             id = row.recorded_id(),
             file = row.prior.file,
             title = row.prior.title,
             disposition = row.prior.disposition,
-            evidence = row.prior.evidence.trim().replace('\n', " "),
+            evidence = stored_evidence_line(row),
         ));
     }
     out
@@ -1382,6 +1444,7 @@ mod tests {
             disposition: "already_handled".into(),
             severity: "high".into(),
             owner_answer: None,
+            resolution_rationale: None,
         };
         let repeat = finding("C9", "src/lib.rs", "Case left without a hunk", false, None);
 
@@ -1395,12 +1458,33 @@ mod tests {
         assert!(!held[0].silenced);
 
         standing.disposition = "scope_disposition".into();
+        standing.resolution_rationale = Some("The hunk already landed in mono#3780".into());
         let (ordinary, held) = hold_back_standing_rejections(&[repeat], std::slice::from_ref(&standing));
         assert!(
             ordinary.is_empty(),
             "a recorded scope disposition satisfies the finding"
         );
         assert!(held[0].silenced);
+        let section = render_previously_rejected_section(&held);
+        assert!(
+            section.contains("## Previously resolved findings"),
+            "a recorded scope disposition is not a rejection: {section}"
+        );
+        assert!(
+            section.contains("resolved by a recorded scope disposition")
+                || section.contains("matching scope disposition"),
+            "{section}"
+        );
+        assert!(
+            section.contains("Required rationale: The hunk already landed in mono#3780"),
+            "{section}"
+        );
+        let attention = render_held_back_attention_body(&held);
+        assert!(
+            attention.contains("already resolved by a recorded scope disposition"),
+            "{attention}"
+        );
+        assert!(!attention.contains("previously rejected findings"), "{attention}");
     }
 
     #[test]
@@ -1413,6 +1497,7 @@ mod tests {
             disposition: "rejected_premise".into(),
             severity: "high".into(),
             owner_answer: Some(ANSWER_CONFIRMED.into()),
+            resolution_rationale: None,
         }];
         let repeat = finding("C9", "src/lib.rs", "Unchecked index", false, None);
         let fresh = finding("C8", "src/other.rs", "New defect", false, None);
@@ -1478,6 +1563,7 @@ mod tests {
             disposition: "rejected_premise".into(),
             severity: "high".into(),
             owner_answer: None,
+            resolution_rationale: None,
         }];
         let unconfirmed_repeat = finding("C9", "src/lib.rs", "Unchecked index", false, None);
         let (ordinary, held) = hold_back_standing_rejections(&[unconfirmed_repeat], &unconfirmed);
@@ -1525,6 +1611,7 @@ mod tests {
             disposition: "rejected_premise".into(),
             severity: "medium".into(),
             owner_answer: None,
+            resolution_rationale: None,
         };
         let mut repeat = finding("C9", "src/lib.rs", "Unchecked index", false, None);
         repeat.severity = ReviewFindingSeverity::Critical;

@@ -499,9 +499,10 @@ pub enum FindingDisposition {
     AlreadyHandled,
     /// The finding asked for a recorded scope disposition as its resolution
     /// and the worker recorded one. Accepted only for a finding whose
-    /// structured `required_resolution` is `scope_disposition`. Not a
-    /// rejection: it never counts toward, or triggers, the owner's
-    /// confirm-or-overturn decision.
+    /// structured `required_resolution` is `scope_disposition`, and only when
+    /// the evidence cites the PR, commit, or `file:line` named in that
+    /// finding's `resolution_rationale`. Not a rejection: it never counts
+    /// toward, or triggers, the owner's confirm-or-overturn decision.
     ScopeDisposition,
 }
 

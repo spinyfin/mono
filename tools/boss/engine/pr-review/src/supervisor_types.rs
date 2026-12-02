@@ -10,7 +10,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{ReviewFindingCategory, ReviewFindingConfidence, ReviewFindingResolution, ReviewFindingSeverity};
+use crate::types::{
+    ReviewFindingCategory, ReviewFindingConfidence, ReviewFindingResolution, ReviewFindingSeverity,
+    resolution_fields_error,
+};
 
 fn join_ids(ids: &[String]) -> String {
     if ids.is_empty() {
@@ -411,20 +414,13 @@ impl SupervisorVerdict {
                 )),
                 (true, Some(_)) | (false, None) => {}
             }
-            match (finding.required_resolution, finding.resolution_rationale.as_deref()) {
-                (Some(_), None) => errors.push(VerdictIdError::new(
+            if let Some(msg) =
+                resolution_fields_error(finding.required_resolution, finding.resolution_rationale.as_deref())
+            {
+                errors.push(VerdictIdError::new(
                     format!("findings[{index}].resolution_rationale"),
-                    "is required when `required_resolution` is set: state the rationale the recorded disposition must give",
-                )),
-                (Some(_), Some(rationale)) if rationale.trim().is_empty() => errors.push(VerdictIdError::new(
-                    format!("findings[{index}].resolution_rationale"),
-                    "must not be empty when `required_resolution` is set",
-                )),
-                (None, Some(_)) => errors.push(VerdictIdError::new(
-                    format!("findings[{index}].resolution_rationale"),
-                    "must be omitted unless `required_resolution` is set",
-                )),
-                (Some(_), Some(_)) | (None, None) => {}
+                    msg,
+                ));
             }
         }
         let mut seen_rejected = std::collections::HashSet::new();

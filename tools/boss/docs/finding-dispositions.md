@@ -10,13 +10,13 @@ For such a finding the worker records `boss propose finding-disposition --findin
 
 - It never counts toward the majority threshold, is never marked `triggered_confirmation`, and is never owed to the owner, so `delivered` is accepted with no confirm/overturn question.
 - It is accepted only for a finding whose description lists `Required resolution: scope_disposition`; for any other finding the proposal is refused. A finding without the structured field still has to be fixed or rejected, and a rejection of it (including `already_handled`) goes through the owner gate below unchanged.
-- The evidence must be checkable, like any disposition.
-- The next review round is told the finding is satisfied and must not be raised again without new evidence, and the engine holds back a re-raise that has no labelled `New evidence:` line whatever its severity.
+- The evidence must be checkable, like any disposition, **and** must cite the PR, commit, or `file:line` named in the finding's resolution rationale. Checkable evidence that is unrelated to or contradicts that rationale is refused, so a real disagreement stays on the rejection path (and the owner gate).
+- The next review round is shown the required rationale beside the worker's evidence and asked to confirm they match. It must not raise the finding again without new evidence when they do; the engine holds back a re-raise that has no labelled `New evidence:` line whatever its severity.
 - `boss report findings` leaves resolutions out of rejection counts and rates; they remain in `rows`.
 
 ## What shows where
 
-- **The work item.** `boss task show <id>` lists the item's rejections with the evidence and how the owner ruled (`finding_dispositions` in `--json`). When run on a PR's chain-root task or chore, it includes rejections recorded on that item's revisions (`include_chain_revisions: true`). Work-item-scoped disposition reads are allowed on worker-tier connections, and `task show` warns to stderr and continues with an empty list if the read fails.
+- **The work item.** `boss task show <id>` lists the item's recorded dispositions with the evidence and how the owner ruled (`finding_dispositions` in `--json`). Rejections print under `Rejected review findings:`; a recorded scope disposition prints under `Findings resolved by a recorded scope disposition:` (or `Recorded review findings:` when both kinds are present). When run on a PR's chain-root task or chore, it includes dispositions recorded on that item's revisions (`include_chain_revisions: true`). Work-item-scoped disposition reads are allowed on worker-tier connections, and `task show` warns to stderr and continues with an empty list if the read fails.
 - **The next review round.** The review brief packet (`ReviewBriefPacket::rejected_findings`, assembled by `WorkDb::rejected_findings_for_review` for the chain root and every revision on it) puts the rejections and their evidence in front of every reviewer, including the post-merge reviewer. A reviewer may raise one again only with new evidence; repeating the finding is not new evidence. Rejections the owner overturned are listed separately and may be raised like any finding.
 
 ## The owner's decision

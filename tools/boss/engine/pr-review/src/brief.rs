@@ -124,6 +124,10 @@ pub struct RejectedFindingContext {
     /// disposition and the worker recorded one. The finding is satisfied.
     #[builder(default)]
     pub scope_disposition: bool,
+    /// The rationale the finding required the recorded disposition to give,
+    /// when it can still be read from the revision brief. Shown next to the
+    /// worker's evidence so the next round can confirm they match.
+    pub resolution_rationale: Option<String>,
 }
 
 impl ReviewBriefPacket {
@@ -457,8 +461,13 @@ fn render_rejected_findings(findings: &[RejectedFindingContext]) -> String {
         } else {
             format!(" (raised by {})", finding.sources.join(", "))
         };
+        let rationale = finding
+            .resolution_rationale
+            .as_deref()
+            .map(|r| format!(" Required rationale: {}.", r.trim().replace('\n', " ")))
+            .unwrap_or_default();
         format!(
-            "- `{}` [{}]{title}{sources} — `{}`. Worker's evidence: {}\n",
+            "- `{}` [{}]{title}{sources} — `{}`.{rationale} Worker's evidence: {}\n",
             finding.finding_id,
             finding.severity,
             finding.disposition,
@@ -471,9 +480,12 @@ fn render_rejected_findings(findings: &[RejectedFindingContext]) -> String {
         out.push_str(
             "**Findings satisfied by a recorded scope disposition** (an earlier review round raised these \
              and asked for a scope disposition instead of a code change; the PR worker recorded one with \
-             evidence). Treat each as satisfied: **do NOT raise any of them again**, the same finding or \
-             the same concern worded differently, unless you can give NEW evidence, in a labelled \
-             `New evidence:` line, that the recorded evidence is wrong or no longer holds:\n",
+             evidence). Confirm the worker's evidence matches the required rationale listed here. Treat \
+             each as satisfied only then: **do NOT raise any of them again**, the same finding or the \
+             same concern worded differently, unless you can give NEW evidence, in a labelled \
+             `New evidence:` line, that the recorded evidence is wrong, does not match the rationale, \
+             or no longer holds. If the evidence is unrelated to or contradicts the rationale, re-raise \
+             with that labelled line:\n",
         );
         for finding in resolved {
             out.push_str(&describe(finding));
@@ -755,12 +767,21 @@ mod tests {
                 .disposition("scope_disposition")
                 .evidence("mono#3780 already landed the hunk")
                 .scope_disposition(true)
+                .resolution_rationale("The hunk already landed in mono#3780")
                 .build(),
         ];
         let block = render_brief_packet_block(&packet);
         assert!(block.contains("satisfied by a recorded scope disposition"), "{block}");
         assert!(block.contains("`C1` [high] Case left without a hunk"), "{block}");
         assert!(block.contains("mono#3780"), "{block}");
+        assert!(
+            block.contains("Required rationale: The hunk already landed in mono#3780"),
+            "the next round must see the rationale beside the evidence: {block}"
+        );
+        assert!(
+            block.contains("Confirm the worker's evidence matches the required rationale"),
+            "the next round must not treat a recorded disposition as unconditionally satisfied: {block}"
+        );
         assert!(
             !block.contains("rejected with evidence"),
             "a resolution must not be presented as a rejection: {block}"

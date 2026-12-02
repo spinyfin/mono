@@ -72,4 +72,7 @@ pub(crate) const SCOPE_DISPOSITION_GUIDANCE: &str = "**Required resolution.** So
             whose `detail` merely mentions a disposition still needs a code change, and the PR worker's \
             matching disposition then goes to the repo owner as a rejection. Omit both fields on every \
             finding that needs a code change. If this brief shows a recorded scope disposition \
-            for a finding, treat it as satisfying that finding and do not re-raise it.\n";
+            for a finding, confirm the worker's evidence matches the required rationale listed there. \
+            Treat it as satisfied only then, and do not re-raise it unless you can give NEW evidence, \
+            in a labelled `New evidence:` line, that the evidence is wrong, does not match the rationale, \
+            or no longer holds.\n";

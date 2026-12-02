@@ -197,10 +197,11 @@ pub fn render_revision_instructions(result: &ReviewResult, origin: ReviewOrigin)
          \n\
          **A finding that lists a `Required resolution` of `scope_disposition`** asks for a recorded\n\
          disposition instead of a code change, and its `Resolution rationale` says what that record\n\
-         must say. Resolve it with `--disposition scope_disposition` and checkable evidence for that\n\
-         rationale. This is the resolution the finding asked for, not a rejection: it does not go to\n\
-         the repo owner. It is accepted only for a finding that lists that resolution; a finding you\n\
-         dispute is still a rejection.\n\
+         must say. Resolve it with `--disposition scope_disposition` and checkable evidence that cites\n\
+         the PR, commit, or `file:line` named in that rationale. Unrelated checkable evidence is refused;\n\
+         a real disagreement is a rejection. This is the resolution the finding asked for, not a rejection:\n\
+         it does not go to the repo owner. It is accepted only for a finding that lists that resolution;\n\
+         a finding you dispute is still a rejection.\n\
          \n",
         origin.describe(),
         findings.len()
@@ -848,6 +849,7 @@ pub fn render_reviewer_initial_prompt(
          backstop the engine uses only if the file is unreadable. No other \
          terminal action is permitted.\n\
          \n\
+         {scope_disposition_guidance}\
          Schema:\n\
          \n\
          ```jsonc\n\
@@ -865,6 +867,7 @@ pub fn render_reviewer_initial_prompt(
                \"title\": \"<short scannable title>\",\n\
                \"detail\": \"<concrete description + what to change>\",\n\
                \"confidence\": \"high | medium | low\"\n\
+               // set `required_resolution`: \"scope_disposition\" and `resolution_rationale` only when the finding accepts a recorded disposition instead of a code change\n\
              }}\n\
            ],\n\
            \"regression_check\": {{\n\
@@ -876,6 +879,9 @@ pub fn render_reviewer_initial_prompt(
          \n\
          Rules:\n\
          \n\
+         - Omit `required_resolution` and `resolution_rationale` unless the finding is satisfied by a \
+           recorded scope disposition instead of a code change. When `required_resolution` is set, \
+           `resolution_rationale` is required and must not be empty.\n\
          - `revision_warranted`: set to `true` when there is at least one \
            finding at `critical`/`high` severity, or any finding with \
            `category: \"regression\"`, `category: \"duplication\"`, \
@@ -895,6 +901,7 @@ pub fn render_reviewer_initial_prompt(
            inside Boss.\n",
         brief_block = brief_block,
         brief_conformance = brief_conformance,
+        scope_disposition_guidance = crate::scope_gate_prompt::SCOPE_DISPOSITION_GUIDANCE,
         pr_url = pr_url,
         output_path = output_path,
         pr_metadata_block = pr_metadata_block,
@@ -1339,6 +1346,29 @@ mod tests {
         assert!(
             prompt.contains("Do **not** trust the PR body"),
             "conformance check must forbid trusting the PR body:\n{prompt}"
+        );
+    }
+
+    #[test]
+    fn reviewer_initial_prompt_includes_scope_disposition_guidance_and_schema_fields() {
+        let prompt = render_reviewer_initial_prompt(
+            "Fix the auth bug",
+            "Auth middleware drops sessions on timeout.",
+            "https://github.com/org/repo/pull/99",
+            "/tmp/bwo/exec.json",
+            ReviewScope::Code,
+            None,
+            "org/repo",
+        );
+        assert!(prompt.contains("**Required resolution.**"), "{prompt}");
+        assert!(
+            prompt.contains("`required_resolution`: \"scope_disposition\""),
+            "{prompt}"
+        );
+        assert!(prompt.contains("resolution_rationale"), "{prompt}");
+        assert!(
+            prompt.contains("When `required_resolution` is set, `resolution_rationale` is required"),
+            "{prompt}"
         );
     }
 

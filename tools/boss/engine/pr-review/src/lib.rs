@@ -76,5 +76,5 @@ pub use supervisor_types::{
 pub use types::{
     PrReviewContext, RegressionCheck, ReviewCoverage, ReviewFinding, ReviewFindingCategory, ReviewFindingConfidence,
     ReviewFindingResolution, ReviewFindingSeverity, ReviewResult, ReviewScope, ReviewerReport, ReviewerReportFinding,
-    leaf_finding_id, leaf_finding_role,
+    evidence_matches_resolution_rationale, leaf_finding_id, leaf_finding_role, resolution_fields_error,
 };

@@ -103,10 +103,14 @@ fn map_finding_disposition(row: &Row<'_>) -> rusqlite::Result<FindingDisposition
 ///
 /// Verifies that `payload.finding_id` is listed in the calling revision's own
 /// description (`parse_revision_findings`). A `scope_disposition` is accepted
-/// only for a finding whose description lists that `Required resolution`; it
-/// is stored as a resolution and never reaches the owner gate. When the
-/// finding id is absent or the disposition is not allowed, returns `ApplyDecision::Rejected(...)`, which `submit_worker_proposal`
-/// converts into a synchronous refusal without storing any row.
+/// only for a finding whose description lists that `Required resolution`, and
+/// only when the evidence cites the PR, commit, or `file:line` named in the
+/// finding's `Resolution rationale`; it is stored as a resolution and never
+/// reaches the owner gate. Unrelated checkable evidence is refused so a real
+/// disagreement stays on the rejection path. When the finding id is absent or
+/// the disposition is not allowed, returns `ApplyDecision::Rejected(...)`,
+/// which `submit_worker_proposal` converts into a synchronous refusal without
+/// storing any row.
 pub(super) fn apply_finding_disposition(
     tx: &Transaction<'_>,
     execution_id: &str,
@@ -137,15 +141,32 @@ pub(super) fn apply_finding_disposition(
     // A scope disposition is the resolution a finding asks for in its own
     // structured fields; it is not a way to dismiss a finding. Without that
     // request the worker must reject (and the owner gate applies) or fix it.
-    if !payload.disposition.is_rejection()
-        && matched.required_resolution != Some(boss_pr_review::ReviewFindingResolution::ScopeDisposition)
-    {
-        return Ok(ApplyDecision::Rejected(format!(
-            "finding `{}` does not ask for a scope disposition, so `{}` cannot resolve it; fix it, or reject it \
-             with `rejected_premise`, `not_reproducible` or `already_handled` and checkable evidence",
-            payload.finding_id,
-            payload.disposition.as_str()
-        )));
+    // When the finding does ask, the evidence must cite the rationale it named.
+    if !payload.disposition.is_rejection() {
+        if matched.required_resolution != Some(boss_pr_review::ReviewFindingResolution::ScopeDisposition) {
+            return Ok(ApplyDecision::Rejected(format!(
+                "finding `{}` does not ask for a scope disposition, so `{}` cannot resolve it; fix it, or reject it \
+                 with `rejected_premise`, `not_reproducible` or `already_handled` and checkable evidence",
+                payload.finding_id,
+                payload.disposition.as_str()
+            )));
+        }
+        let rationale = matched.resolution_rationale.as_deref().unwrap_or("").trim();
+        if rationale.is_empty() {
+            return Ok(ApplyDecision::Rejected(format!(
+                "finding `{}` asks for a scope disposition but lists no resolution rationale, so `{}` cannot resolve it",
+                payload.finding_id,
+                payload.disposition.as_str()
+            )));
+        }
+        if !boss_pr_review::evidence_matches_resolution_rationale(&payload.evidence, rationale) {
+            return Ok(ApplyDecision::Rejected(format!(
+                "finding `{}` asks for a scope disposition whose rationale is `{rationale}`; evidence must cite the \
+                 PR, commit, or file:line that rationale names. Unrelated checkable evidence does not resolve it — \
+                 a real disagreement is `rejected_premise`, `not_reproducible` or `already_handled`",
+                payload.finding_id
+            )));
+        }
     }
 
     if super::finding_confirmation::overturned_finding_ids(tx, &task.id)?.contains(&payload.finding_id) {
@@ -257,8 +278,8 @@ impl WorkDb {
 pub(crate) mod tests {
     use super::*;
     use boss_pr_review::{
-        RegressionCheck, ReviewFinding, ReviewFindingCategory, ReviewFindingConfidence, ReviewFindingSeverity,
-        ReviewOrigin, ReviewResult, render_revision_instructions,
+        RegressionCheck, ReviewFinding, ReviewFindingCategory, ReviewFindingConfidence, ReviewFindingResolution,
+        ReviewFindingSeverity, ReviewOrigin, ReviewResult, render_revision_instructions,
     };
     use boss_protocol::{FindingDispositionProposalPayload, ProposalErrorCode, ProposalKind, ProposalState};
 
@@ -457,5 +478,97 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    fn high_deferred_scope_asking_for_disposition() -> ReviewResult {
+        ReviewResult {
+            pr_url: "https://github.com/org/repo/pull/42".into(),
+            head_sha: "cafebabe".into(),
+            summary: "One deferral.".into(),
+            revision_warranted: true,
+            findings: vec![
+                ReviewFinding::builder()
+                    .id("C1")
+                    .sources(vec!["claude_reviewer".into()])
+                    .severity(ReviewFindingSeverity::High)
+                    .category(ReviewFindingCategory::DeferredScope)
+                    .file("src/lib.rs")
+                    .title("Case left without a hunk")
+                    .detail("Record that the work was handled by an earlier PR.")
+                    .confidence(ReviewFindingConfidence::High)
+                    .required_resolution(ReviewFindingResolution::ScopeDisposition)
+                    .resolution_rationale("The hunk already landed in mono#3780")
+                    .build(),
+            ],
+            regression_check: RegressionCheck {
+                performed: true,
+                suspected_deletions: vec![],
+            },
+        }
+    }
+
+    #[test]
+    fn high_scope_disposition_with_unrelated_checkable_evidence_is_refused() {
+        let (db, revision_id, execution_id, _) =
+            fixture_for_review("mismatch-rationale", &high_deferred_scope_asking_for_disposition());
+        let payload = serde_json::to_string(&FindingDispositionProposalPayload {
+            finding_id: "C1".into(),
+            disposition: FindingDisposition::ScopeDisposition,
+            evidence: "src/lib.rs:42 already guards the empty case".into(),
+        })
+        .unwrap();
+
+        let err = db
+            .submit_worker_proposal(SubmitWorkerProposalInput {
+                execution_id: &execution_id,
+                work_item_id: &revision_id,
+                kind: ProposalKind::FindingDisposition,
+                payload_json: &payload,
+                idempotency_key: "key-mismatch",
+            })
+            .unwrap()
+            .expect_err("unrelated checkable evidence must not resolve a requested rationale");
+
+        assert_eq!(err.code, ProposalErrorCode::NotAccepted);
+        assert!(
+            err.message.contains("mono#3780"),
+            "refusal must name the requested rationale: {}",
+            err.message
+        );
+        assert!(
+            db.list_finding_dispositions_for_work_item(&revision_id)
+                .unwrap()
+                .is_empty(),
+            "a mismatched scope disposition must not store a row"
+        );
+    }
+
+    #[test]
+    fn high_scope_disposition_is_accepted_when_evidence_cites_the_rationale() {
+        let (db, revision_id, execution_id, _) =
+            fixture_for_review("match-rationale", &high_deferred_scope_asking_for_disposition());
+        let evidence = "`git log` shows mono#3780 landed the hunk at src/lib.rs:42";
+        let payload = serde_json::to_string(&FindingDispositionProposalPayload {
+            finding_id: "C1".into(),
+            disposition: FindingDisposition::ScopeDisposition,
+            evidence: evidence.into(),
+        })
+        .unwrap();
+
+        db.submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id: &execution_id,
+            work_item_id: &revision_id,
+            kind: ProposalKind::FindingDisposition,
+            payload_json: &payload,
+            idempotency_key: "key-match",
+        })
+        .unwrap()
+        .expect("evidence that cites the rationale must be accepted");
+
+        let rows = db.list_finding_dispositions_for_work_item(&revision_id).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].disposition, FindingDisposition::ScopeDisposition);
+        assert_eq!(rows[0].evidence, evidence);
+        assert!(!rows[0].triggered_confirmation);
     }
 }
