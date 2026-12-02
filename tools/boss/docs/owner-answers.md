@@ -17,15 +17,15 @@ boss propose done --outcome blocked --summary "A cancelled build-fix blocks the 
 
 `<answer>` is `yes` or `no`, or the option label of a multiple-choice question, verbatim. The changes are:
 
-| Change                                      | What the engine does when the answer is picked                                                                                                             |
-| ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `archive-revision <id>`                     | Closes a revision of the item's own PR chain, withdraws its not-yet-started runs, and releases whatever waited on it.                                      |
-| `start <id>`                                | Starts the row, as an explicit start by the owner.                                                                                                         |
-| `undepend <dependent-id> <prerequisite-id>` | Removes that dependency and unblocks the dependent if nothing else holds it.                                                                               |
-| `set-priority <id> <priority>`              | Sets `low`, `medium`, `high` or `critical`, through the ordinary task update, as the owner. `critical` is allowed because the answerer is the human owner. |
-| `stop-worker <id>`                          | Cancels the execution a worker is on, in the answer's transaction. After the answer commits, the engine releases the worker's pane and workspace lease.    |
-| `merge <id>`                                | Records the owner's request to merge the item's pull request (the item must be `in_review` with a PR), superseding any request already standing.           |
-| Option disposition `park` / `archive`       | Parks or archives the item the question is about. No `--on-answer` binding needed.                                                                         |
+| Change                                      | What the engine does when the answer is picked                                                                                                                                         |
+| ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `archive-revision <id>`                     | Closes a revision of the item's own PR chain, withdraws its not-yet-started runs, and releases whatever waited on it.                                                                  |
+| `start <id>`                                | Starts the row, as an explicit start by the owner.                                                                                                                                     |
+| `undepend <dependent-id> <prerequisite-id>` | Removes that dependency and unblocks the dependent if nothing else holds it.                                                                                                           |
+| `set-priority <id> <priority>`              | Sets `low`, `medium`, `high` or `critical`, through the ordinary task update, as the owner. `critical` is allowed because the answerer is the human owner.                             |
+| `stop-worker <id>`                          | Cancels the execution a worker is on, in the answer's transaction. After the answer commits, the engine releases the worker's pane and workspace lease.                                |
+| `merge <id>`                                | Records the owner's request to merge the item's pull request (the item must be `in_review` with a PR) (an already-standing request leaves the answer recorded with nothing to change). |
+| Option disposition `park` / `archive`       | Parks or archives the item the question is about. No `--on-answer` binding needed.                                                                                                     |
 
 The change is made with the owner's authority. The agent's own `archive-revision` needs proof that a revision is dead (its parent PR green, or the revision already delivered). The owner's answer is the decision that it is not wanted, so no proof is asked for.
 
@@ -86,7 +86,9 @@ The same two functions (`owner_handoff_wording`, `owner_voiced_label` in `boss_p
 
 ### What happens when the board moved since the question was asked
 
-The change is resolved again inside the answer's transaction. If a target was deleted, closed, re-prioritised, already merged-requested, or a worker has started on a revision to be closed, the answer is refused with the reason, nothing is changed, and the question stays open. Only the human owner can make a bound change; any other answerer is refused.
+The change is resolved again inside the answer's transaction. A deleted target is refused for start, stop-worker, priority, or merge, and a deleted or closed dependent for undepend; start and priority also refuse terminal items, and merge requires an in-review item with a pull request. Other refusals include a worker now on a revision to be closed, a start-path refusal, a target outside the run's neighbourhood, or a non-owner answerer. On refusal, nothing is changed and the question stays open.
+
+A deleted or terminal revision to be archived, an already-standing merge request, an unchanged priority, a dependency already removed, a start whose item already has a queued or running run, or a stop-worker with no live worker instead records the answer with “nothing was left to change”. If the priority has changed since the question was asked, the chosen priority overwrites it.
 
 ## Where the code is
 

@@ -1213,8 +1213,25 @@ fn an_answered_question_is_rendered_with_its_answer_and_a_directive_to_act_on_it
     )];
     let text = render_progression_brief(&packet);
     assert!(text.contains("answer: Yes (answered_at=123)"), "{text}");
+    assert!(text.contains("has already been made by the engine"), "{text}");
+    assert!(text.contains("ask a new question that binds"), "{text}");
     assert!(
-        text.contains("This run exists to act on that answer") && text.contains("Do not ask the same question again"),
+        text.contains("--on-answer '<answer>=undepend <dependent> <prerequisite>'"),
+        "{text}"
+    );
+    assert!(text.contains("no live or pending work and a green parent PR"), "{text}");
+    for false_promise in [
+        "One exception: in a run that acts on the owner's answer",
+        "even while that revision has work queued",
+        "if a worker is on it, this item starts when that worker stops",
+    ] {
+        assert!(!text.contains(false_promise), "{text}");
+    }
+
+    assert!(
+        text.contains("This run exists to act on that answer")
+            && text.contains("Do not ask the same question again")
+            && text.contains("An unbound answer grants no additional authority"),
         "{text}"
     );
 

@@ -2479,14 +2479,9 @@ mod tests {
                 serde_json::json!({"reason": "merge_conflict"})
             )
         );
-        let revision = format!("T{}", 9);
+        let revision = "T9";
         assert_eq!(
-            shape(&[
-                "archive-revision",
-                revision.as_str(),
-                "--reason",
-                "dead; parent is green"
-            ]),
+            shape(&["archive-revision", revision, "--reason", "dead; parent is green"]),
             (
                 ProposalKind::ArchiveRevision,
                 serde_json::json!({"revision": revision, "reason": "dead; parent is green"})
@@ -2497,13 +2492,12 @@ mod tests {
 
     #[test]
     fn progression_verbs_reject_malformed_invocations() {
-        let missing_reason = format!("T{}", 1);
         for args in [
             vec!["revise", "--brief", "a", "--brief-file", "b.md"],
             vec!["precursor", "--brief", "no name"],
             vec!["depend"],
             vec!["clear-signal", "--reason", "worker_failed"],
-            vec!["archive-revision", missing_reason.as_str()],
+            vec!["archive-revision", "T1"],
             vec!["redispatch", "--brief-addendum", "a", "--brief-addendum-file", "b.md"],
         ] {
             let mut full = vec!["boss", "propose"];
@@ -2712,7 +2706,7 @@ mod tests {
             "--explanation",
             "Context:\nc\nYes:\nIt is skipped.\nNo:\nIt runs first.\nRecommendation:\nI recommend Yes because CI is green.",
         ];
-        let revision = format!("T{}", 12);
+        let revision = String::from("task-rev");
         let archive = format!("yes=archive-revision {revision}");
         let start = format!("no=start {revision}");
         let mut args = base.to_vec();

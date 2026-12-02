@@ -556,10 +556,11 @@ fn render_questions(out: &mut String, packet: &ProgressionBriefPacket) {
             "\nThe owner has answered a question an earlier progression run asked (listed above with its answer). \
              This run exists to act on that answer: do what it decides, with the verbs below, before anything else. \
              A board change that was bound to the chosen answer has already been made by the engine, and the \
-             item's description says so: do not repeat it. Do not ask the same question again, and do not ask the \
-             owner to make the change the answer decided: if the answer was to stop waiting on another revision \
-             of this PR, `undepend` carries it out in this run even while that revision has work queued or a \
-             worker on it.\n",
+             item's description says so: do not repeat it. Do not ask the same question again. An unbound \
+             answer grants no additional authority to reorder dependencies. The one exception is an unbound \
+             answer that calls for removing a dependency, where `undepend` is refused: ask a new question \
+             that binds `--on-answer '<answer>=undepend <dependent> <prerequisite>'` so the engine can \
+             carry out the owner's choice. Do not ask the owner to make the change manually.\n",
         );
     }
     out.push('\n');
