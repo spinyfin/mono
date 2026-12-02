@@ -171,6 +171,8 @@ mod guidance;
 mod handoff;
 mod idea_args;
 mod idea_commands;
+mod metric_args;
+mod metric_cmds;
 mod operator_question_text;
 mod output;
 mod project_create_args;
@@ -192,6 +194,7 @@ pub(crate) use dependency_filter_args::*;
 pub(crate) use engine_cmds::*;
 pub(crate) use idea_args::*;
 pub(crate) use idea_commands::*;
+pub(crate) use metric_args::*;
 pub(crate) use output::*;
 pub(crate) use project_create_args::*;
 pub(crate) use status_args::*;
@@ -407,6 +410,10 @@ pub(crate) async fn run_cli(cli: Cli) -> Result<(), CliError> {
         Commands::Cost { command } => {
             let ctx = RunContext::from_flags(&cli.global)?;
             cost_cmds::run_cost_command(command, &ctx).await
+        }
+        Commands::Metrics { command } => {
+            let ctx = RunContext::from_flags(&cli.global)?;
+            metric_cmds::run_metric_command(command, &ctx).await
         }
     }
 }

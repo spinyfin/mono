@@ -478,21 +478,10 @@ pub(crate) async fn run_cost_command(command: CostCommand, ctx: &RunContext) -> 
 
 // ── Time-window parsing ──────────────────────────────────────────────
 
-/// Parse a `--since`/`--until` bound: an RFC3339 timestamp, or a
-/// relative duration ago (`24h`, `7d`, `2w`) resolved against `now`.
-pub(crate) fn parse_epoch_bound(input: &str, now: i64) -> Result<i64, CliError> {
-    let trimmed = input.trim();
-    if let Some(epoch) = boss_engine_utils::iso8601::parse_iso8601_lenient(trimmed) {
-        return Ok(epoch);
-    }
-    let secs = boss_engine_utils::duration::parse_compact_duration_secs(trimmed).map_err(|_| {
-        CliError::usage(format!(
-            "could not parse {input:?} as a time bound: expected RFC3339 (e.g. 2026-07-01T00:00:00Z) \
-             or a relative duration like 24h / 7d / 2w"
-        ))
-    })?;
-    Ok(now.saturating_sub(i64::try_from(secs).unwrap_or(i64::MAX)))
-}
+// Shared with `task_list` (main) and `metric_cmds` (this PR). The
+// implementation lives in `time_fmt`; re-export so existing
+// `cost_cmds::parse_epoch_bound` callers keep compiling.
+pub(crate) use crate::time_fmt::parse_epoch_bound;
 
 fn resolve_window_bounds(
     since: Option<&str>,
