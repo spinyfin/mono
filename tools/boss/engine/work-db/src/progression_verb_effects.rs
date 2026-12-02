@@ -34,7 +34,7 @@ fn truncated(text: &str) -> String {
 /// Stamp the row a verb created as the progression agent's own. The insert
 /// helpers record the actor in the status ledger but leave `last_status_actor` at
 /// its column default, so the stamp is written here.
-fn stamp_progression_actor(conn: &Connection, id: &str) -> Result<()> {
+pub(super) fn stamp_progression_actor(conn: &Connection, id: &str) -> Result<()> {
     conn.execute(
         "UPDATE tasks SET last_status_actor = ?2 WHERE id = ?1",
         params![id, PROGRESSION],
@@ -48,7 +48,7 @@ fn stamp_progression_actor(conn: &Connection, id: &str) -> Result<()> {
 /// Revisions are always parented on their chain root. An `in_review` revision
 /// has delivered and no longer blocks a new attempt, unless its implementation
 /// has been restarted. The PR may need another fix before it can merge.
-fn open_progression_revision(conn: &Connection, root: &str) -> Result<Option<String>> {
+pub(super) fn open_progression_revision(conn: &Connection, root: &str) -> Result<Option<String>> {
     let writer = live_chain_writer_sql("t");
     Ok(conn
         .query_row(
@@ -524,17 +524,18 @@ pub(crate) fn restart_item(
                 PROGRESSION,
             ),
         )?;
-        conn.execute(
-            "UPDATE tasks SET last_status_actor = ?2 WHERE id = ?1",
-            params![item.id, PROGRESSION],
-        )?;
+        stamp_progression_actor(conn, &item.id)?;
         execution
     };
     // The churn guard's window and the brief's redispatch allowance count by this
     // stamp; a reused row keeps its own provenance.
     conn.execute(
-        "UPDATE work_executions SET created_via = ?2 WHERE id = ?1 AND (created_via IS NULL OR created_via = 'engine:revision-reconcile')",
-        params![execution.id, created_via],
+        "UPDATE work_executions SET created_via = ?2 WHERE id = ?1 AND (created_via IS NULL OR created_via = ?3)",
+        params![
+            execution.id,
+            created_via,
+            boss_protocol::CREATED_VIA_ENGINE_REVISION_RECONCILE
+        ],
     )?;
     stage_task_board_change(pending, conn, &item.id)?;
     Ok(execution)

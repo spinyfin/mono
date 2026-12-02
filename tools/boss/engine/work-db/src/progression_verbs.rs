@@ -325,12 +325,25 @@ impl VerbContext {
 
     /// Refuse a repeat of `verb` at this run's fingerprint; subject is audit context.
     pub(crate) fn refuse_repeat(&self, conn: &Connection, verb: ProposalKind, subject: &str) -> VerbResult<()> {
+        self.refuse_repeat_on(conn, verb, subject, &self.item.id)
+    }
+
+    /// Same as [`Self::refuse_repeat`], keyed on `item` rather than the run's
+    /// stuck item. Supersede charges the chain root when the target is the
+    /// stuck item itself, so archiving that item cannot reset the bound.
+    pub(crate) fn refuse_repeat_on(
+        &self,
+        conn: &Connection,
+        verb: ProposalKind,
+        subject: &str,
+        item: &str,
+    ) -> VerbResult<()> {
         let prior: Option<String> = conn
             .query_row(
                 "SELECT execution_id FROM progression_actions
                  WHERE work_item_id = ?1 AND fingerprint = ?2 AND verb = ?3
                  ORDER BY rowid LIMIT 1",
-                params![self.item.id, self.fingerprint, verb.as_str()],
+                params![item, self.fingerprint, verb.as_str()],
                 |row| row.get(0),
             )
             .optional()?;
@@ -342,7 +355,7 @@ impl VerbContext {
                 } else {
                     format!(" on {subject}")
                 },
-                item: self.item.id.clone(),
+                item: item.to_owned(),
                 fingerprint: self.fingerprint.clone(),
                 prior_execution,
             }

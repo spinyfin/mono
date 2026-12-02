@@ -1643,8 +1643,8 @@ pub fn reconcile_revision_execution(
                     .build(),
             )?;
             conn.execute(
-                "UPDATE work_executions SET created_via = 'engine:revision-reconcile' WHERE id = ?1",
-                [&created.id],
+                "UPDATE work_executions SET created_via = ?2 WHERE id = ?1",
+                params![created.id, boss_protocol::CREATED_VIA_ENGINE_REVISION_RECONCILE],
             )?;
             // Per-item decision line for the reconcile create path — the
             // "reconciled product executions" summary only carries counts, so
@@ -1749,9 +1749,17 @@ pub(crate) fn request_execution_in_tx_with_pr_checker<F: FnOnce(&str) -> bool>(
     let explicit_start = input.explicit_start;
     let execution = request_execution_in_tx_body(pending, conn, input, is_live, actor, false, pr_checker)?;
     if explicit_start && actor != boss_protocol::LAST_STATUS_ACTOR_PROGRESSION {
+        // An owner or board start labels only rows with no provenance or a
+        // reconcile stamp. A reused pending row already stamped
+        // `progression:<exec>` keeps that stamp, matching restart_item.
         conn.execute(
-            "UPDATE work_executions SET created_via = 'explicit-start' WHERE id = ?1",
-            [&execution.id],
+            "UPDATE work_executions SET created_via = ?2 WHERE id = ?1
+             AND (created_via IS NULL OR created_via = ?3)",
+            params![
+                execution.id,
+                boss_protocol::CREATED_VIA_EXPLICIT_START,
+                boss_protocol::CREATED_VIA_ENGINE_REVISION_RECONCILE
+            ],
         )?;
     }
     if restore_review && execution.kind == ExecutionKind::PrReview {

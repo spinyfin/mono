@@ -1559,3 +1559,106 @@ fn unrelated_stamp_does_not_requeue_a_ci_execution_that_ran() {
     assert_ne!(next.id, ci.id);
     assert_eq!(db.get_execution(&ci.id).unwrap().status, ExecutionStatus::Failed);
 }
+
+#[test]
+fn explicit_start_keeps_progression_provenance_on_a_reused_row() {
+    let db = open_db();
+    let product = product_with_repo(&db, Some("https://github.com/test/repo"));
+    let chore = create_test_chore_manual(&db, product, "Keep progression stamp");
+    let execution = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET created_via = 'progression:exec_prior' WHERE id = ?1",
+            [&execution.id],
+        )
+        .unwrap();
+    let started = db
+        .request_execution_with_live_check(
+            RequestExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .explicit_start(true)
+                .build(),
+            |_| false,
+        )
+        .unwrap();
+    assert_eq!(started.id, execution.id);
+    let stamp = |id: &str| {
+        db.connect()
+            .unwrap()
+            .query_row("SELECT created_via FROM work_executions WHERE id = ?1", [id], |row| {
+                row.get::<_, Option<String>>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(stamp(&started.id).as_deref(), Some("progression:exec_prior"));
+
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET created_via = ?2, started_at = NULL, status = 'ready' WHERE id = ?1",
+            params![execution.id, boss_protocol::CREATED_VIA_ENGINE_REVISION_RECONCILE],
+        )
+        .unwrap();
+    let relabeled = db
+        .request_execution_with_live_check(
+            RequestExecutionInput::builder()
+                .work_item_id(chore.id)
+                .explicit_start(true)
+                .build(),
+            |_| false,
+        )
+        .unwrap();
+    assert_eq!(relabeled.id, execution.id);
+    assert_eq!(
+        stamp(&relabeled.id).as_deref(),
+        Some(boss_protocol::CREATED_VIA_EXPLICIT_START)
+    );
+}
+
+#[test]
+fn board_launch_does_not_overwrite_a_progression_stamp() {
+    let db = open_db();
+    let product = product_with_repo(&db, Some("https://github.com/test/repo"));
+    let chore = create_test_chore_manual(&db, product, "Board keeps progression stamp");
+    let execution = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET created_via = 'progression:exec_prior' WHERE id = ?1",
+            [&execution.id],
+        )
+        .unwrap();
+    let prepared = db
+        .prepare_board_execution(RequestExecutionInput::builder().work_item_id(chore.id).build(), |_| {
+            false
+        })
+        .unwrap();
+    assert_eq!(prepared.execution.id, execution.id);
+    let stamp: Option<String> = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT created_via FROM work_executions WHERE id = ?1",
+            [&prepared.execution.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stamp.as_deref(), Some("progression:exec_prior"));
+}

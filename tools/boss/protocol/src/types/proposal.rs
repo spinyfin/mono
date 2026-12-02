@@ -710,7 +710,8 @@ pub struct SupersedeRevisionProposalPayload {
     pub reason: String,
 }
 
-/// Brief for a new revision.
+/// Payload for [`ProposalKind::Revise`]: the brief of a revision on the item's
+/// own open PR. Counts against the create budget.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReviseProposalPayload {
     pub brief: String,

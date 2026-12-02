@@ -447,10 +447,32 @@ pub const CREATED_VIA_BOOTHBY_PREFIX: &str = "boothby:";
 /// precursor chore, or the execution a `redispatch` minted):
 /// `progression:<progression execution id>`. The execution id is the
 /// back-pointer; the create budget, the redispatch bound and the churn guard
-/// all count work by this stamp.
+/// all count work by this stamp. Cooldown early-end joins on this exact
+/// stamp, and also on [`CREATED_VIA_PROGRESSION_REBASE_PREFIX`] for rebase
+/// replacements (`progression:rebase:<execution id>`).
 pub const CREATED_VIA_PROGRESSION_PREFIX: &str = "progression:";
-/// Automatic rebase replacements use conflict writer ordering.
+/// Automatic rebase replacements: `progression:rebase:<progression execution id>`.
+/// Sub-prefix of [`CREATED_VIA_PROGRESSION_PREFIX`] so budget and GLOB checks
+/// still match. Distinct so conflict writer ordering can recognise a
+/// replacement at insert time; cooldown early-end matches both stamps.
 pub const CREATED_VIA_PROGRESSION_REBASE_PREFIX: &str = "progression:rebase:";
+/// Execution minted by revision reconcile when an open revision has no live
+/// attempt. Overwritten by an owner or board start; a reused row that already
+/// carries progression provenance keeps that stamp.
+pub const CREATED_VIA_ENGINE_REVISION_RECONCILE: &str = "engine:revision-reconcile";
+/// Execution started by an explicit owner or board launch. Written only when
+/// the row has no provenance or still carries
+/// [`CREATED_VIA_ENGINE_REVISION_RECONCILE`], so a reused progression-stamped
+/// pending row keeps the stamp the redispatch bound and churn guard count by.
+pub const CREATED_VIA_EXPLICIT_START: &str = "explicit-start";
+/// Task-provenance prefixes the engine and progression may supersede: never
+/// owner-started work, including `attention` and `attention_conflict_recovery:`.
+pub const AUTOMATIC_REVISION_PREFIXES: &[&str] = &[
+    CREATED_VIA_PROGRESSION_PREFIX,
+    CREATED_VIA_MERGE_CONFLICT_PREFIX,
+    CREATED_VIA_CI_FIX_PREFIX,
+    CREATED_VIA_PR_REVIEW_PREFIX,
+];
 /// Prefix for the chore produced by graduating an idea to a chore
 /// (`FrontendRequest::GraduateIdea`): `idea-graduation:<ideas.id>`. The
 /// idea id is the back-pointer; graduating to a project has no equivalent

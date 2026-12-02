@@ -187,9 +187,16 @@ impl WorkDb {
                 true,
                 self.pr_state_checker.as_ref(),
             )?;
+            // Keep a reused progression stamp: the redispatch bound and churn
+            // guard count by it. Overwrite only unattributed or reconcile rows.
             tx.execute(
-                "UPDATE work_executions SET created_via = 'explicit-start' WHERE id = ?1",
-                [&execution.id],
+                "UPDATE work_executions SET created_via = ?2 WHERE id = ?1
+                 AND (created_via IS NULL OR created_via = ?3)",
+                rusqlite::params![
+                    execution.id,
+                    boss_protocol::CREATED_VIA_EXPLICIT_START,
+                    boss_protocol::CREATED_VIA_ENGINE_REVISION_RECONCILE
+                ],
             )?;
             let mut allocation_refusal = None;
             let claimed = if execution.status == ExecutionStatus::Ready {

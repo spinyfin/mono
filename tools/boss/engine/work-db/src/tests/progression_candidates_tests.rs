@@ -911,6 +911,26 @@ fn clause_6_a_filed_action_reaching_a_terminal_state_ends_the_cooldown() {
 }
 
 #[test]
+fn clause_6_a_supersede_replacement_reaching_a_terminal_state_ends_the_cooldown() {
+    let f = fixture();
+    for (status, extra) in [("archived", ""), ("blocked", ", blocked_reason = 'worker_failed'")] {
+        let id = f.stuck_chore(&format!("Filed a rebase that is {status}"));
+        let run = finished_progression_run(&f, &id, ExecutionStatus::Completed, HOUR);
+        let filed = f.revision_of(&id, &format!("Rebase replacement {status}"));
+        f.sql(&format!(
+            "UPDATE tasks SET created_via = 'progression:rebase:{run}', status = 'todo' WHERE id = '{filed}'"
+        ));
+        f.assert_candidate(&id, false);
+        assert!(f.clauses(&id).in_cooldown, "{status}: not yet terminal");
+        f.sql(&format!(
+            "UPDATE tasks SET status = '{status}'{extra} WHERE id = '{filed}'"
+        ));
+        assert!(!f.clauses(&id).in_cooldown, "{status}");
+        f.assert_candidate(&id, true);
+    }
+}
+
+#[test]
 fn clause_6_a_terminal_filed_action_never_bypasses_the_live_work_exclusion() {
     let f = fixture();
     let id = f.stuck_chore("Filed fix finished but work is live");

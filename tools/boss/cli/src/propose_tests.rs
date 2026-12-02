@@ -837,6 +837,23 @@ fn progression_verbs_pin_their_wire_shapes() {
 }
 
 #[test]
+fn supersede_revision_help_describes_replacement() {
+    use clap::CommandFactory;
+    let mut cmd = Cli::command();
+    let propose = cmd.find_subcommand_mut("propose").expect("propose");
+    let sub = propose
+        .find_subcommand_mut("supersede-revision")
+        .expect("supersede-revision");
+    let mut buf = Vec::new();
+    sub.write_long_help(&mut buf).unwrap();
+    let help = String::from_utf8(buf).unwrap();
+    assert!(help.contains("replace an unstarted automatic revision"), "{help}");
+    assert!(help.contains("queued rebase has made no progress"), "{help}");
+    assert!(!help.contains("Why it is dead."), "{help}");
+    assert!(!help.contains("The revision to archive"), "{help}");
+}
+
+#[test]
 fn progression_verbs_reject_malformed_invocations() {
     for args in [
         vec!["revise", "--brief", "a", "--brief-file", "b.md"],

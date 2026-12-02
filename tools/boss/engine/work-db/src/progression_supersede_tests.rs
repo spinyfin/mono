@@ -18,7 +18,8 @@ fn setup(status: ExecutionStatus) -> (Fx, String, String, String, String) {
         )
         .unwrap();
     f.sql(&format!(
-        "UPDATE work_executions SET created_via = 'engine:revision-reconcile' WHERE id = '{}'",
+        "UPDATE work_executions SET created_via = '{}' WHERE id = '{}'",
+        boss_protocol::CREATED_VIA_ENGINE_REVISION_RECONCILE,
         execution.id
     ));
     let run = f.run(&root, FINGERPRINT, STUCK);
@@ -103,6 +104,7 @@ fn refuses_claimed_running_started_owner_and_unknown_work_without_changes() {
 fn refuses_owner_revision_holds_and_unrelated_chain() {
     for mutation in [
         "created_via = 'cli'",
+        "created_via = 'attention_conflict_recovery:task_x'",
         "deferred = 1",
         "human_driven = 1",
         "blocked_reason = 'question_dismissed'",
@@ -314,6 +316,35 @@ fn accepts_engine_created_work_and_waits_for_a_live_sibling_without_stopping_it(
 }
 
 #[test]
+fn refuses_to_reorder_an_owner_conflict_recovery_sibling() {
+    let (f, root, revision, _, _) = setup(ExecutionStatus::WaitingDependency);
+    let sibling = f.revision_of(&root, "Owner recovery", "todo");
+    f.sql(&format!(
+        "UPDATE tasks SET created_via = 'attention_conflict_recovery:task_x' WHERE id = '{sibling}'"
+    ));
+    let writer =
+        f.db.create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&sibling)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    f.sql(&format!(
+        "UPDATE work_executions SET created_via = '{}' WHERE id = '{}'",
+        boss_protocol::CREATED_VIA_ENGINE_REVISION_RECONCILE,
+        writer.id
+    ));
+    let run = f.run(&root, FINGERPRINT, STUCK);
+    assert!(
+        f.refused(&run, ProposalKind::SupersedeRevision, proposal(&revision))
+            .contains("rebase ordering")
+    );
+    assert_eq!(f.task(&revision).status, TaskStatus::Todo);
+}
+
+#[test]
 fn refuses_to_reorder_an_owner_started_sibling() {
     let (f, root, revision, _, _) = setup(ExecutionStatus::WaitingDependency);
     let sibling = f.revision_of(&root, "Owner's queued writer", "todo");
@@ -337,4 +368,134 @@ fn refuses_to_reorder_an_owner_started_sibling() {
     );
     assert_eq!(f.db.get_execution(&writer.id).unwrap().status, ExecutionStatus::Ready);
     assert_eq!(f.task(&revision).status, TaskStatus::Todo);
+}
+
+#[test]
+fn refuses_an_open_progression_revision_other_than_the_target() {
+    let (f, root, revision, _, _) = setup(ExecutionStatus::WaitingDependency);
+    f.sql(&format!(
+        "UPDATE tasks SET created_via = 'merge-conflict:attempt' WHERE id = '{revision}'"
+    ));
+    let run = f.run(&root, "revise-first", STUCK);
+    f.applied(&run, ProposalKind::Revise, json!({"brief":"Unstick the PR"}));
+    let next = f.run(&root, FINGERPRINT, STUCK);
+    assert!(
+        f.refused(&next, ProposalKind::SupersedeRevision, proposal(&revision))
+            .contains("open progression revision")
+    );
+    assert_eq!(f.task(&revision).status, TaskStatus::Todo);
+}
+
+#[test]
+fn refuses_superseding_a_rebase_replacement_from_a_run_on_the_revision() {
+    let (f, _, revision, _, _) = setup(ExecutionStatus::WaitingDependency);
+    let on_revision = f.run(&revision, FINGERPRINT, STUCK);
+    let replacement = f.applied(&on_revision, ProposalKind::SupersedeRevision, proposal(&revision));
+    assert!(
+        f.task(&replacement)
+            .created_via
+            .starts_with(boss_protocol::CREATED_VIA_PROGRESSION_REBASE_PREFIX)
+    );
+    let next = f.run(&replacement, "next-fingerprint", STUCK);
+    assert!(
+        f.refused(&next, ProposalKind::SupersedeRevision, proposal(&replacement))
+            .contains("rebase replacement")
+    );
+}
+
+#[test]
+fn skips_archived_dependents_and_keeps_live_gates() {
+    let (f, _, revision, _, run) = setup(ExecutionStatus::WaitingDependency);
+    let live = f.chore("Needs the revision's work");
+    let dead = f.chore("Already archived dependent");
+    f.sql(&format!(
+        "INSERT INTO work_item_dependencies VALUES ('{live}', '{revision}', 'blocks', '1');
+         INSERT INTO work_item_dependencies VALUES ('{dead}', '{revision}', 'blocks', '1');
+         UPDATE tasks SET status = 'archived', deleted_at = '1' WHERE id = '{dead}'"
+    ));
+    let replacement = f.applied(&run, ProposalKind::SupersedeRevision, proposal(&revision));
+    let conn = f.db.connect().unwrap();
+    assert!(deps::gating_prereqs_for(&conn, &live).unwrap().contains(&replacement));
+    assert!(!deps::gating_prereqs_for(&conn, &dead).unwrap().contains(&replacement));
+}
+
+#[test]
+fn review_findings_follow_the_replacement_through_implementation() {
+    let (f, root, revision, _, run) = setup(ExecutionStatus::WaitingDependency);
+    let pr_url = f.task(&root).pr_url.clone().unwrap();
+    f.sql(&format!(
+        "UPDATE tasks SET created_via = 'pr_review:exec_review', description = '### [high] Unchecked index
+Keep the original fix' WHERE id = '{revision}'"
+    ));
+    let review =
+        f.db.create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&root)
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Completed)
+                .build(),
+        )
+        .unwrap();
+    f.sql(&format!(
+        "UPDATE work_executions SET pr_url = '{pr_url}' WHERE id = '{}';
+         INSERT INTO pr_review_verdicts (id, execution_id, work_item_id, head_sha, findings_count, revision_warranted, gate_outcome, revision_task_id, created_at)
+         VALUES ('verdict_supersede', '{}', '{root}', 'head-one', 1, 1, 'completed_with_findings', '{revision}', '1')",
+        review.id, review.id
+    ));
+    let before = f.db.review_guide_findings(&root, &pr_url).unwrap().unwrap();
+    assert!(before.addendum_markdown.contains("in progress"));
+    let replacement = f.applied(&run, ProposalKind::SupersedeRevision, proposal(&revision));
+    let linked: String =
+        f.db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT revision_task_id FROM pr_review_verdicts WHERE id = 'verdict_supersede'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+    assert_eq!(linked, replacement);
+    let after = f.db.review_guide_findings(&root, &pr_url).unwrap().unwrap();
+    let label = boss_protocol::short_id_label(f.task(&replacement).short_id).unwrap();
+    assert!(after.addendum_markdown.contains("in progress"));
+    assert!(after.addendum_markdown.contains(&format!("ID {label}")));
+    f.sql(&format!(
+        "UPDATE tasks SET status = 'in_review' WHERE id = '{replacement}';
+         INSERT INTO pr_review_guide_source_series
+           (id, root_task_id, canonical_pr_url, latest_observation_sequence, created_at, updated_at)
+           VALUES ('series_supersede', '{root}', '{pr_url}', 1, '1', '1');
+         INSERT INTO pr_review_guide_source_comparisons
+           (id, series_id, observation_sequence, observed_base_sha, merge_base_sha, head_sha,
+            trigger, packet_hash, complete, captured_at)
+           VALUES ('cmp_supersede', 'series_supersede', 1, 'base', 'base', 'head-one',
+                   'creation', 'hash', 1, '1');
+         INSERT INTO pr_review_guide_attempts
+           (id, series_id, comparison_id, request_epoch, ordinal, status, prompt_version, created_at)
+           VALUES ('att_supersede', 'series_supersede', 'cmp_supersede', 0, 1, 'succeeded', 'v1', '1');
+         INSERT INTO pr_review_guide_versions
+           (id, series_id, comparison_id, attempt_id, markdown, raw_output, content_hash,
+            prompt_version, generated_at)
+           VALUES ('ver_supersede', 'series_supersede', 'cmp_supersede', 'att_supersede',
+                   '# Guide', 'raw', 'hash', 'v1', '1');
+         UPDATE pr_review_guide_source_series SET readable_version_id = 'ver_supersede'
+           WHERE id = 'series_supersede'"
+    ));
+    f.db.record_review_guide_revision_head(&root, &pr_url, "head-one", &replacement, 1)
+        .unwrap();
+    let resolved = f.db.review_guide_findings(&root, &pr_url).unwrap().unwrap();
+    assert!(resolved.addendum_markdown.contains("resolved in published guide"));
+}
+
+#[test]
+fn replacement_keeps_effort_model_driver_and_reasoning() {
+    let (f, _, revision, _, run) = setup(ExecutionStatus::WaitingDependency);
+    f.sql(&format!(
+        "UPDATE tasks SET effort_level = 'large', model_override = 'grok-4', driver = 'codex', reasoning = 'investigation' WHERE id = '{revision}'"
+    ));
+    let replacement = f.applied(&run, ProposalKind::SupersedeRevision, proposal(&revision));
+    let new = f.task(&replacement);
+    assert_eq!(new.effort_level, Some(EffortLevel::Large));
+    assert_eq!(new.model_override.as_deref(), Some("grok-4"));
+    assert_eq!(new.driver.as_deref(), Some("codex"));
+    assert_eq!(new.reasoning, Some(ReasoningMode::Investigation));
 }

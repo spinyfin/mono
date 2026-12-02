@@ -1,7 +1,24 @@
 //! Atomic recovery of an automatic revision that never began work.
 use super::*;
 use crate::chain_helpers::{ArchiveProvenance, archive_revision_task_as_actor};
-use boss_protocol::{CREATED_VIA_PROGRESSION_REBASE_PREFIX, LAST_STATUS_ACTOR_PROGRESSION};
+use boss_protocol::{
+    AUTOMATIC_REVISION_PREFIXES, CREATED_VIA_ENGINE_REVISION_RECONCILE, CREATED_VIA_PROGRESSION_PREFIX,
+    CREATED_VIA_PROGRESSION_REBASE_PREFIX, LAST_STATUS_ACTOR_PROGRESSION,
+};
+
+fn automatic_created_via_sql(expr: &str) -> String {
+    AUTOMATIC_REVISION_PREFIXES
+        .iter()
+        .map(|prefix| format!("{expr} GLOB '{prefix}*'"))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+fn automatic_execution_created_via_sql(expr: &str) -> String {
+    format!(
+        "(COALESCE({expr}, '') = '{CREATED_VIA_ENGINE_REVISION_RECONCILE}' OR COALESCE({expr}, '') GLOB '{CREATED_VIA_PROGRESSION_PREFIX}*')"
+    )
+}
 
 pub(super) fn apply(
     conn: &Connection,
@@ -17,25 +34,32 @@ pub(super) fn apply(
     };
     let target = via_engine_path(verb, resolve_target(conn, &payload.revision))?;
     ctx.scope(conn, &target)?;
-    ctx.refuse_repeat(conn, verb, &target)?;
-    ctx.refuse_over_budget(conn)?;
     let root = chain_root(conn, &ctx.item.id)?;
+    if let Some(open) = effects::open_progression_revision(conn, &root)?
+        && open != target
+    {
+        return Err(ProgressionVerbRefusal::OpenProgressionRevision { revision: open }.into());
+    }
+    let bound_item = if target == ctx.item.id {
+        root.as_str()
+    } else {
+        ctx.item.id.as_str()
+    };
+    ctx.refuse_repeat_on(conn, verb, &target, bound_item)?;
+    refuse_over_create_budget(conn, bound_item)?;
     let revision = query_task(conn, &target)?
         .filter(|t| t.kind == TaskKind::Revision && t.deleted_at.is_none() && !t.status.is_terminal())
         .ok_or_else(|| refuse("target must be an open revision"))?;
     if chain_root(conn, &target)? != root {
         return Err(ProgressionVerbRefusal::NotAChainRevision { target }.into());
     }
-    let automatic = [
-        CREATED_VIA_PROGRESSION_PREFIX,
-        boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX,
-        boss_protocol::CREATED_VIA_CI_FIX_PREFIX,
-        boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX,
-        boss_protocol::CREATED_VIA_CONFLICT_RECOVERY_PREFIX,
-    ]
-    .iter()
-    .any(|prefix| revision.created_via.starts_with(prefix));
-    if !automatic {
+    if revision.created_via.starts_with(CREATED_VIA_PROGRESSION_REBASE_PREFIX) {
+        return Err(refuse("a progression rebase replacement cannot be superseded again").into());
+    }
+    if !AUTOMATIC_REVISION_PREFIXES
+        .iter()
+        .any(|prefix| revision.created_via.starts_with(prefix))
+    {
         return Err(refuse("revision was not created by progression or the engine").into());
     }
     let root_task = query_task(conn, &root)?.context("missing chain root")?;
@@ -63,16 +87,18 @@ pub(super) fn apply(
     // No run, lease, workspace, or prior implementation may be discarded. An
     // explicit start stamps even a reused pending row; legacy NULL provenance
     // cannot prove that the owner did not start it and therefore fails closed.
+    let execution_ok = automatic_execution_created_via_sql("e.created_via");
     let unsafe_history: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM work_executions e WHERE e.work_item_id = ?1
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM work_executions e WHERE e.work_item_id = ?1
          AND e.kind <> 'progression' AND (
              e.status NOT IN ('queued','ready','waiting_dependency','cancelled','abandoned')
              OR e.started_at IS NOT NULL OR e.cube_lease_id IS NOT NULL
              OR e.workspace_path IS NOT NULL OR e.cube_workspace_id IS NOT NULL
              OR e.pr_head_after IS NOT NULL
              OR EXISTS(SELECT 1 FROM work_runs r WHERE r.execution_id = e.id)
-             OR NOT (COALESCE(e.created_via, '') = 'engine:revision-reconcile'
-                     OR COALESCE(e.created_via, '') GLOB 'progression:*')))",
+             OR NOT {execution_ok}))"
+        ),
         [&target],
         |row| row.get(0),
     )?;
@@ -82,18 +108,17 @@ pub(super) fn apply(
     // Conflict ordering also demotes queued sibling writers. Do not use that
     // path if it would move an owner's pending execution (or a legacy row
     // whose origin is unknown). Live siblings are only waited on.
+    let task_ok = automatic_created_via_sql("t.created_via");
     let protected_sibling: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM work_executions e
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM work_executions e
          JOIN progression_chain_roots c ON c.task_id = e.work_item_id
          JOIN tasks t ON t.id = e.work_item_id
          WHERE c.root_id = ?1 AND e.work_item_id <> ?2
            AND e.kind = 'revision_implementation'
            AND e.status IN ('queued','ready','waiting_dependency')
-           AND NOT ((COALESCE(e.created_via, '') = 'engine:revision-reconcile'
-                    OR COALESCE(e.created_via, '') GLOB 'progression:*')
-               AND (t.created_via GLOB 'progression:*' OR t.created_via GLOB 'merge-conflict:*'
-                    OR t.created_via GLOB 'ci-fix:*' OR t.created_via GLOB 'pr_review:*'
-                    OR t.created_via GLOB 'attention_conflict_recovery:*')))",
+           AND NOT ({execution_ok} AND ({task_ok})))"
+        ),
         params![root, target],
         |row| row.get(0),
     )?;
@@ -158,19 +183,37 @@ pub(super) fn apply(
             .description(format!("Rebase the existing PR onto its current default branch, preserving both sides of conflicts, then complete the original revision below.\n\nRecovery reason: {}\n\n{}", payload.reason, revision.description))
             .created_via(format!("{CREATED_VIA_PROGRESSION_REBASE_PREFIX}{}", ctx.execution_id))
             .depends_on(prerequisites)
-            .reasoning(ReasoningMode::Standard)
+            .maybe_effort_level(revision.effort_level)
+            .maybe_effort_matched_rule(revision.effort_matched_rule.clone())
+            .maybe_effort_reasons(revision.effort_reasons.clone())
+            .maybe_model_override(revision.model_override.clone())
+            .maybe_driver(revision.driver.clone())
+            .reasoning(revision.reasoning.unwrap_or(ReasoningMode::Standard))
             .force_duplicate(true)
             .build(), checker, actor,
     ))?;
+    effects::stamp_progression_actor(conn, &replacement.id)?;
+    // Findings stay attached to `pr_review_verdicts.revision_task_id`. Move
+    // them with this supersession so review-state readers follow the live
+    // replacement; `progression_actions.subject`/`result_ref` is the
+    // provenance for the move.
     conn.execute(
-        "UPDATE tasks SET last_status_actor = ?2 WHERE id = ?1",
-        params![replacement.id, actor],
+        "UPDATE pr_review_verdicts SET revision_task_id = ?2 WHERE revision_task_id = ?1",
+        params![target, replacement.id],
     )?;
     // Superseding is not completion: external dependents still need the work
     // carried by the replacement. Install their new edge before the archive
     // cascade can release them. Same-chain dependents also retain that order.
+    // Terminal and tombstoned dependents keep their historical edge on the
+    // archived target; re-adding them would fail closed as unknown.
     for edge in edges {
         if edge.prerequisite_id == target {
+            let Some(dependent) = query_task(conn, &edge.dependent_id)? else {
+                continue;
+            };
+            if dependent.deleted_at.is_some() || dependent.status.is_terminal() {
+                continue;
+            }
             via_engine_path(
                 verb,
                 crate::dep_helpers::add_dependency_edge_in_tx_as_actor(

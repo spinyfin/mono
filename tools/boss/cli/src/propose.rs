@@ -219,8 +219,12 @@ pub(crate) enum ProposeCommand {
     ///
     /// Example: `boss propose archive-revision task_0123abcd --reason "dead; parent is green"`
     ArchiveRevision(ArchiveRevisionArgs),
-    /// Progression only: supersede an unstarted automatic revision and rebase its PR.
-    SupersedeRevision(ArchiveRevisionArgs),
+    /// Progression agents only: replace an unstarted automatic revision with a
+    /// rebase on the same PR. The original is archived in the same transaction.
+    /// Refused for owner-started work, live writers, and unknown provenance.
+    ///
+    /// Example: `boss propose supersede-revision task_0123abcd --reason "queued rebase has made no progress"`
+    SupersedeRevision(SupersedeRevisionArgs),
     /// Progression agents only: move this item `blocked -> todo` (or
     /// `in_review` when it already owns a bound PR) once its block reason is
     /// cleared.
@@ -308,6 +312,20 @@ pub(crate) struct ArchiveRevisionArgs {
     revision: String,
 
     /// Why it is dead.
+    #[arg(long)]
+    reason: String,
+
+    #[command(flatten)]
+    common: IdempotencyArgs,
+}
+
+#[derive(Debug, Clone, Args)]
+pub(crate) struct SupersedeRevisionArgs {
+    /// The automatic revision to replace: a `task_…` id or a short `T<n>` id.
+    #[arg(value_name = "REVISION")]
+    revision: String,
+
+    /// Why the current automatic repair should be replaced.
     #[arg(long)]
     reason: String,
 
