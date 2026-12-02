@@ -10,7 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{ReviewFindingCategory, ReviewFindingConfidence, ReviewFindingSeverity};
+use crate::types::{ReviewFindingCategory, ReviewFindingConfidence, ReviewFindingResolution, ReviewFindingSeverity};
 
 fn join_ids(ids: &[String]) -> String {
     if ids.is_empty() {
@@ -140,6 +140,18 @@ pub struct ConsolidatedFinding {
     /// [`SupervisorVerdict::structural_errors`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_reason: Option<String>,
+    /// Set to `scope_disposition` when this finding is satisfied by the PR
+    /// worker recording an explicit scope disposition instead of a code change
+    /// (e.g. a deferred-scope finding whose work an earlier PR already
+    /// landed). The worker's matching disposition then resolves the finding
+    /// without the repo owner's confirmation. Omit for every finding that
+    /// needs a code change. Requires [`Self::resolution_rationale`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_resolution: Option<ReviewFindingResolution>,
+    /// The rationale the recorded disposition is expected to give. Required
+    /// with [`Self::required_resolution`] and omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_rationale: Option<String>,
 }
 
 /// A leaf finding the supervisor considered and deliberately did not carry
@@ -399,6 +411,21 @@ impl SupervisorVerdict {
                 )),
                 (true, Some(_)) | (false, None) => {}
             }
+            match (finding.required_resolution, finding.resolution_rationale.as_deref()) {
+                (Some(_), None) => errors.push(VerdictIdError::new(
+                    format!("findings[{index}].resolution_rationale"),
+                    "is required when `required_resolution` is set: state the rationale the recorded disposition must give",
+                )),
+                (Some(_), Some(rationale)) if rationale.trim().is_empty() => errors.push(VerdictIdError::new(
+                    format!("findings[{index}].resolution_rationale"),
+                    "must not be empty when `required_resolution` is set",
+                )),
+                (None, Some(_)) => errors.push(VerdictIdError::new(
+                    format!("findings[{index}].resolution_rationale"),
+                    "must be omitted unless `required_resolution` is set",
+                )),
+                (Some(_), Some(_)) | (None, None) => {}
+            }
         }
         let mut seen_rejected = std::collections::HashSet::new();
         for (index, rejected) in self.rejected.iter().enumerate() {
@@ -511,6 +538,8 @@ impl SupervisorVerdict {
                 confidence: finding.confidence.clone(),
                 id: finding.id.clone(),
                 sources: finding.sources.clone(),
+                required_resolution: finding.required_resolution,
+                resolution_rationale: finding.resolution_rationale.clone(),
             })
             .collect::<Vec<_>>();
         let suspected_deletions = findings
@@ -776,6 +805,57 @@ mod tests {
         assert!(rendered.contains("**Finding id:** `C2`"), "{rendered}");
         assert!(rendered.contains("**Sources:** `claude-1`, `codex-1`"), "{rendered}");
         assert!(rendered.contains("**Sources:** `codex-3`"), "{rendered}");
+    }
+
+    #[test]
+    fn required_resolution_needs_a_rationale_and_projects_into_the_review_result() {
+        let mut verdict = parsed_sample();
+        verdict.findings[0].required_resolution = Some(ReviewFindingResolution::ScopeDisposition);
+        assert_eq!(
+            paths(&verdict.structural_errors()),
+            vec!["findings[0].resolution_rationale"]
+        );
+
+        verdict.findings[0].resolution_rationale = Some("  ".to_owned());
+        assert_eq!(
+            paths(&verdict.structural_errors()),
+            vec!["findings[0].resolution_rationale"]
+        );
+
+        verdict.findings[0].resolution_rationale = Some("The hunk landed in mono#3780".to_owned());
+        assert!(verdict.structural_errors().is_empty());
+        let finding = &verdict.to_review_result().findings[0];
+        assert_eq!(
+            finding.required_resolution,
+            Some(ReviewFindingResolution::ScopeDisposition)
+        );
+        assert_eq!(
+            finding.resolution_rationale.as_deref(),
+            Some("The hunk landed in mono#3780")
+        );
+
+        verdict.findings[0].required_resolution = None;
+        assert_eq!(
+            paths(&verdict.structural_errors()),
+            vec!["findings[0].resolution_rationale"],
+            "a rationale without a resolution is a structural error"
+        );
+    }
+
+    #[test]
+    fn required_resolution_parses_from_the_verdict_json() {
+        let mut value = sample_verdict_json();
+        value["findings"][0]["required_resolution"] = serde_json::json!("scope_disposition");
+        value["findings"][0]["resolution_rationale"] = serde_json::json!("Handled in mono#3780");
+        let verdict = SupervisorVerdict::from_json(&value.to_string()).unwrap();
+        assert_eq!(
+            verdict.findings[0].required_resolution,
+            Some(ReviewFindingResolution::ScopeDisposition)
+        );
+        assert!(verdict.structural_errors().is_empty());
+
+        value["findings"][0]["required_resolution"] = serde_json::json!("ignore_it");
+        assert!(SupervisorVerdict::from_json(&value.to_string()).is_err());
     }
 
     #[test]

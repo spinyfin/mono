@@ -297,6 +297,12 @@ fn evidence_body_is_positive(body: &str) -> bool {
 }
 
 fn may_silence_standing_rejection(prior: &StandingRejection, finding: &ConsolidatedFinding) -> bool {
+    // A recorded scope disposition is the resolution the finding asked for,
+    // not a contestable rejection, so a re-raise without new evidence is
+    // always held back, whatever the severity.
+    if prior.disposition == boss_protocol::SCOPE_DISPOSITION {
+        return true;
+    }
     let high_prior = matches!(prior.severity.as_str(), "critical" | "high");
     let high_reraise = matches!(
         finding.severity,
@@ -1364,6 +1370,37 @@ mod tests {
         assert_eq!(partitioned.scoped.len(), 2);
         assert_eq!(partitioned.scoped[0].id.as_deref(), Some("C2"));
         assert_eq!(partitioned.scoped[1].id.as_deref(), Some("C4"));
+    }
+
+    #[test]
+    fn recorded_scope_disposition_holds_back_a_high_re_raise_that_a_rejection_would_not() {
+        let mut standing = StandingRejection {
+            finding_id: "C1".into(),
+            title: "Case left without a hunk".into(),
+            file: "src/lib.rs".into(),
+            evidence: "mono#3780 landed the hunk at src/lib.rs:42".into(),
+            disposition: "already_handled".into(),
+            severity: "high".into(),
+            owner_answer: None,
+        };
+        let repeat = finding("C9", "src/lib.rs", "Case left without a hunk", false, None);
+
+        let (ordinary, held) =
+            hold_back_standing_rejections(std::slice::from_ref(&repeat), std::slice::from_ref(&standing));
+        assert_eq!(
+            ordinary.len(),
+            1,
+            "an unconfirmed high rejection does not silence a re-raise"
+        );
+        assert!(!held[0].silenced);
+
+        standing.disposition = "scope_disposition".into();
+        let (ordinary, held) = hold_back_standing_rejections(&[repeat], std::slice::from_ref(&standing));
+        assert!(
+            ordinary.is_empty(),
+            "a recorded scope disposition satisfies the finding"
+        );
+        assert!(held[0].silenced);
     }
 
     #[test]

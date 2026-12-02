@@ -222,6 +222,8 @@ pub fn render_supervisor_initial_prompt(
             severity.\n\
          5. {scope_gate_guidance}\n\
          \n\
+         6. {scope_disposition_guidance}\n\
+         \n\
          {verdict_submission_block}\
          \n\
          Schema:\n\
@@ -246,6 +248,7 @@ pub fn render_supervisor_initial_prompt(
                \"detail\": \"<your consolidated description + what to change>\",\n\
                \"sources\": [\"{example_first}-1\", \"{example_second}-1\"]\n\
                // set `scope_expanding`: true and `scope_reason`: \"A+C\" only for A–D scope-expanding fixes\n\
+               // set `required_resolution`: \"scope_disposition\" and `resolution_rationale` only when the finding accepts a recorded disposition instead of a code change\n\
              }}\n\
            ],\n\
            \"rejected\": [\n\
@@ -282,6 +285,7 @@ pub fn render_supervisor_initial_prompt(
         example_first = reported_roles.first().copied().unwrap_or(SupervisorSourceRole::Claude),
         example_second = reported_roles.get(1).copied().unwrap_or(SupervisorSourceRole::Codex),
         scope_gate_guidance = crate::scope_gate_prompt::SCOPE_GATE_GUIDANCE,
+        scope_disposition_guidance = crate::scope_gate_prompt::SCOPE_DISPOSITION_GUIDANCE,
         repo_slug = repo_slug,
         brief_block = brief_block,
         brief_conformance = brief_conformance,
@@ -408,6 +412,8 @@ mod tests {
         assert!(prompt.contains("Example (D)"));
         assert!(prompt.contains("max(300, 25% of 2,000 = 500) = 500"));
         assert!(prompt.contains("scope_reason: \"D\""));
+        assert!(prompt.contains("**Required resolution.**"));
+        assert!(prompt.contains("`required_resolution`: \"scope_disposition\""));
         assert!(!prompt.contains("grok"));
         assert!(!prompt.contains("did not report"));
 

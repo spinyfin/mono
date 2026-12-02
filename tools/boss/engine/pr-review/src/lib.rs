@@ -75,6 +75,6 @@ pub use supervisor_types::{
 };
 pub use types::{
     PrReviewContext, RegressionCheck, ReviewCoverage, ReviewFinding, ReviewFindingCategory, ReviewFindingConfidence,
-    ReviewFindingSeverity, ReviewResult, ReviewScope, ReviewerReport, ReviewerReportFinding, leaf_finding_id,
-    leaf_finding_role,
+    ReviewFindingResolution, ReviewFindingSeverity, ReviewResult, ReviewScope, ReviewerReport, ReviewerReportFinding,
+    leaf_finding_id, leaf_finding_role,
 };

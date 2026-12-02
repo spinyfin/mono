@@ -254,6 +254,7 @@ pub fn render_delta_rereviewer_initial_prompt(
          ## Scope gate\n\
          \n\
          {scope_gate_guidance}\n\
+         {scope_disposition_guidance}\n\
          Prior-round findings that were held for a scope decision are not listed above; \
          do not carry them forward or re-raise them.\n\
          \n\
@@ -292,6 +293,7 @@ pub fn render_delta_rereviewer_initial_prompt(
                \"detail\": \"<concrete description + what to change>\",\n\
                \"sources\": [\"claude\"]\n\
                // set `scope_expanding`: true and `scope_reason`: \"A+C\" only for A–D scope-expanding fixes\n\
+               // set `required_resolution`: \"scope_disposition\" and `resolution_rationale` only when the finding accepts a recorded disposition instead of a code change\n\
              }}\n\
            ],\n\
            \"contradictions\": []\n\
@@ -323,6 +325,7 @@ pub fn render_delta_rereviewer_initial_prompt(
         embedded_delta_diff_section = embedded_delta_diff_section,
         rubric = rubric,
         scope_gate_guidance = crate::scope_gate_prompt::SCOPE_GATE_GUIDANCE,
+        scope_disposition_guidance = crate::scope_gate_prompt::SCOPE_DISPOSITION_GUIDANCE,
         clean_subject = clean_subject,
         summary_placeholder = summary_placeholder,
         verdict_submission_block = verdict_submission_block,
@@ -789,6 +792,8 @@ mod tests {
         assert!(prompt.contains("scope_reason: \"A+C\""));
         assert!(prompt.contains("still awaiting a decision"));
         assert!(prompt.contains("held for a scope decision are not listed above"));
+        assert!(prompt.contains("**Required resolution.**"));
+        assert!(prompt.contains("`required_resolution`: \"scope_disposition\""));
     }
 
     fn assert_no_delta_only_restrictions(prompt: &str) {

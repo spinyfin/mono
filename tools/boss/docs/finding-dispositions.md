@@ -2,6 +2,18 @@
 
 A revision worker that has checkable evidence a review finding is wrong can say so instead of building the change: `boss propose finding-disposition --finding <id> --disposition rejected_premise|not_reproducible|already_handled --evidence "<text>"`. The engine stores each rejection in `pr_review_finding_dispositions` (work item, PR, review round, finding id, severity, reviewer sources, disposition, evidence). This page covers what the engine does with those rows afterwards.
 
+## Resolutions: a finding that asks for a recorded disposition
+
+Some findings are not satisfied by a code change but by a recorded scope disposition: typically a `deferred_scope` or brief-conformance finding that says the gap is acceptable once it is recorded as handled elsewhere or intentionally deferred. The review supervisor says so in structured fields, not prose: `required_resolution: "scope_disposition"` and a `resolution_rationale` stating what the record must say. The engine renders them into the revision description as `**Required resolution:**` and `**Resolution rationale:**` lines under the finding header, and reads them back from there (`parse_revision_findings`).
+
+For such a finding the worker records `boss propose finding-disposition --finding <id> --disposition scope_disposition --evidence "<text>"`. That is a **resolution, not a rejection** (`FindingDisposition::is_rejection` is false):
+
+- It never counts toward the majority threshold, is never marked `triggered_confirmation`, and is never owed to the owner, so `delivered` is accepted with no confirm/overturn question.
+- It is accepted only for a finding whose description lists `Required resolution: scope_disposition`; for any other finding the proposal is refused. A finding without the structured field still has to be fixed or rejected, and a rejection of it (including `already_handled`) goes through the owner gate below unchanged.
+- The evidence must be checkable, like any disposition.
+- The next review round is told the finding is satisfied and must not be raised again without new evidence, and the engine holds back a re-raise that has no labelled `New evidence:` line whatever its severity.
+- `boss report findings` leaves resolutions out of rejection counts and rates; they remain in `rows`.
+
 ## What shows where
 
 - **The work item.** `boss task show <id>` lists the item's rejections with the evidence and how the owner ruled (`finding_dispositions` in `--json`). When run on a PR's chain-root task or chore, it includes rejections recorded on that item's revisions (`include_chain_revisions: true`). Work-item-scoped disposition reads are allowed on worker-tier connections, and `task show` warns to stderr and continues with an empty list if the read fails.
@@ -9,7 +21,7 @@ A revision worker that has checkable evidence a review finding is wrong can say 
 
 ## The owner's decision
 
-Rejections are recorded without asking, except when a revision rejects **more than half of its non-overturned findings** or **any critical or high finding**. That marks uncovered rejections `triggered_confirmation`, and the owner is asked for all owed rejections together. Rejections already covered by an open or answered decision are left untouched, so a later high/critical or majority-crossing rejection (after Confirm or Overturn) triggers a fresh decision covering only the new uncovered rejections.
+A rejection (`rejected_premise`, `not_reproducible`, `already_handled`) is recorded without asking, except when a revision rejects **more than half of its non-overturned findings** or **any critical or high finding**. That marks uncovered rejections `triggered_confirmation`, and the owner is asked for all owed rejections together. Rejections already covered by an open or answered decision are left untouched, so a later high/critical or majority-crossing rejection (after Confirm or Overturn) triggers a fresh decision covering only the new uncovered rejections.
 
 The question is an ordinary multiple-choice operator question (`Confirm: the rejections stand` / `Overturn: fix the rejected findings`), so it appears on the board's decision surface and answers like any other. While a decision is owed:
 

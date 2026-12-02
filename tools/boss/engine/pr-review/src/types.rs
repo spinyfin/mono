@@ -203,6 +203,34 @@ pub enum ReviewFindingConfidence {
     Low,
 }
 
+/// A resolution other than a code change that a finding itself accepts as
+/// satisfying it. Emitted by the review supervisor as a structured field, never
+/// parsed out of the finding's prose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewFindingResolution {
+    /// The finding is satisfied by the worker recording an explicit scope
+    /// disposition with checkable evidence (`boss propose finding-disposition
+    /// --disposition scope_disposition`), e.g. a deferral of work that an
+    /// earlier PR already landed. The finding states the expected rationale in
+    /// [`ReviewFinding::resolution_rationale`].
+    ScopeDisposition,
+}
+
+impl ReviewFindingResolution {
+    /// The serialized (snake_case) name, matching the serde representation and
+    /// [`boss_protocol::FindingDisposition::ScopeDisposition`].
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ScopeDisposition => boss_protocol::SCOPE_DISPOSITION,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        (raw == boss_protocol::SCOPE_DISPOSITION).then_some(Self::ScopeDisposition)
+    }
+}
+
 /// A single actionable review finding.
 ///
 /// Every finding must name a file and state concretely what to change.
@@ -235,6 +263,14 @@ pub struct ReviewFinding {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
     pub sources: Vec<String>,
+    /// A non-code resolution this finding accepts as satisfying it. Set by the
+    /// review supervisor only when the finding itself asks for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_resolution: Option<ReviewFindingResolution>,
+    /// What a [`Self::required_resolution`] must say. Present exactly when
+    /// `required_resolution` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_rationale: Option<String>,
 }
 
 /// The submitted report's coverage declaration. A reviewer must make both
@@ -428,6 +464,8 @@ mod tests {
                 confidence: ReviewFindingConfidence::High,
                 id: None,
                 sources: vec![],
+                required_resolution: None,
+                resolution_rationale: None,
             }],
             regression_check: RegressionCheck {
                 performed: true,

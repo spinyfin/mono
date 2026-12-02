@@ -58,3 +58,18 @@ pub(crate) const SCOPE_GATE_GUIDANCE: &str = "**Scope gate.** For each finding, 
             code. If this brief lists prior scope decisions (dropped, routed to \
             separate work, or still awaiting a decision), do not re-raise them, including \
             rephrasings.\n";
+
+/// Guidance for the structured `required_resolution` field, shared by every
+/// prompt that writes a `SupervisorVerdict`.
+pub(crate) const SCOPE_DISPOSITION_GUIDANCE: &str = "**Required resolution.** Some findings are not \
+            satisfied by a code change but by the PR worker recording an explicit scope \
+            disposition with checkable evidence — typically a `deferred_scope` finding, or a \
+            brief-conformance finding, that says the gap is acceptable once it is recorded as \
+            handled elsewhere or intentionally deferred. When a finding itself accepts that, say so in \
+            the structured fields: set `required_resolution` to `\"scope_disposition\"` and \
+            `resolution_rationale` to what the recorded disposition must state (for example the PR that \
+            already landed the work). The engine reads those two fields, not your prose: a finding \
+            whose `detail` merely mentions a disposition still needs a code change, and the PR worker's \
+            matching disposition then goes to the repo owner as a rejection. Omit both fields on every \
+            finding that needs a code change. If this brief shows a recorded scope disposition \
+            for a finding, treat it as satisfying that finding and do not re-raise it.\n";

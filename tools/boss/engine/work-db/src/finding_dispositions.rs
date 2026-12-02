@@ -102,8 +102,10 @@ fn map_finding_disposition(row: &Row<'_>) -> rusqlite::Result<FindingDisposition
 /// Apply a `finding_disposition` proposal inside the submission transaction.
 ///
 /// Verifies that `payload.finding_id` is listed in the calling revision's own
-/// description (`parse_revision_findings`). When the finding id is absent,
-/// returns `ApplyDecision::Rejected(...)`, which `submit_worker_proposal`
+/// description (`parse_revision_findings`). A `scope_disposition` is accepted
+/// only for a finding whose description lists that `Required resolution`; it
+/// is stored as a resolution and never reaches the owner gate. When the
+/// finding id is absent or the disposition is not allowed, returns `ApplyDecision::Rejected(...)`, which `submit_worker_proposal`
 /// converts into a synchronous refusal without storing any row.
 pub(super) fn apply_finding_disposition(
     tx: &Transaction<'_>,
@@ -131,6 +133,20 @@ pub(super) fn apply_finding_disposition(
             payload.finding_id
         )));
     };
+
+    // A scope disposition is the resolution a finding asks for in its own
+    // structured fields; it is not a way to dismiss a finding. Without that
+    // request the worker must reject (and the owner gate applies) or fix it.
+    if !payload.disposition.is_rejection()
+        && matched.required_resolution != Some(boss_pr_review::ReviewFindingResolution::ScopeDisposition)
+    {
+        return Ok(ApplyDecision::Rejected(format!(
+            "finding `{}` does not ask for a scope disposition, so `{}` cannot resolve it; fix it, or reject it \
+             with `rejected_premise`, `not_reproducible` or `already_handled` and checkable evidence",
+            payload.finding_id,
+            payload.disposition.as_str()
+        )));
+    }
 
     if super::finding_confirmation::overturned_finding_ids(tx, &task.id)?.contains(&payload.finding_id) {
         return Ok(ApplyDecision::Rejected(format!(
@@ -190,7 +206,9 @@ pub(super) fn apply_finding_disposition(
         ],
     )?;
 
-    super::finding_confirmation::evaluate_trigger(tx, &task.id, parsed_findings.len(), &matched.severity)?;
+    if payload.disposition.is_rejection() {
+        super::finding_confirmation::evaluate_trigger(tx, &task.id, parsed_findings.len(), &matched.severity)?;
+    }
 
     Ok(ApplyDecision::Applied(ApplyOutcome {
         applied_ref: Some(id),
