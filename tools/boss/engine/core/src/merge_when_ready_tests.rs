@@ -18,6 +18,10 @@ fn gh_output_with_no_answer_is_told_apart_from_a_refusal() {
         "GraphQL: API rate limit already exceeded for user ID 1",
     ] {
         assert!(is_transient_gh_failure(unanswered), "{unanswered}");
+        assert!(
+            matches!(merge_failure_from_gh_output(unanswered), MergeFailure::NotAnswered(_)),
+            "{unanswered} must be NotAnswered"
+        );
     }
     for answered in [
         "Pull request is not mergeable: the base branch policy prohibits the merge",
@@ -25,6 +29,10 @@ fn gh_output_with_no_answer_is_told_apart_from_a_refusal() {
         "Pull request #1 is closed",
     ] {
         assert!(!is_transient_gh_failure(answered), "{answered}");
+        assert!(
+            !matches!(merge_failure_from_gh_output(answered), MergeFailure::NotAnswered(_)),
+            "{answered} must not be NotAnswered"
+        );
     }
 }
 

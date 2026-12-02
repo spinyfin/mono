@@ -571,13 +571,13 @@ fn first_line(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::merge_when_ready::DirectMergeSuccess;
+    use crate::merge_when_ready::{DirectMergeSuccess, MergeNotAnswered};
     use crate::work::{
         AI_REVIEW_STATE_NOT_REVIEWED, AI_REVIEW_STATE_REVIEW_QUEUED, AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS,
         AI_REVIEW_STATE_REVIEWING, CiRemediationInsertInput, ConflictResolutionInsertInput, CreateExecutionInput,
         CreateRevisionInput, ExecutionStatus, FakePrStateChecker, GithubMergeIntentInsertInput, PrOpenState,
         PrPollStateInput, REVIEW_GATE_OUTCOME_COMPLETED_CLEAN, REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS,
-        REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP, REVIEW_GATE_OUTCOME_SKIPPED_NOOP, ReviewVerdictInput, WorkItemPatch,
+        REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP, REVIEW_GATE_OUTCOME_SKIPPED_NOOP, ReviewVerdictInput, WorkItemPatch, WorkerPrCompletionTarget,
     };
     use MergeIntentReviewClearance::{NotCleared, NothingToReview, ReviewedClean};
     use async_trait::async_trait;
@@ -585,7 +585,8 @@ mod tests {
     use boss_protocol::{
         CREATED_VIA_CI_FIX_PREFIX, CREATED_VIA_MERGE_CONFLICT_PREFIX, ExecutionKind, MERGE_BLOCKING_KIND_CONFLICT, MERGE_BLOCKING_KIND_MERGE_BLOCKED, MERGE_INTENT_ACTIVE, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_NO_DECISION,
         MERGE_INTENT_INVALIDATED, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
-        MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE,
+        MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, ProposalKind, ProposalState, QueueCiEvidence, QueueCiRun,
+        RunDoneOutcome, RunDoneProposalPayload, WorkExecution,
     };
     use boss_work_db::test_support::TraceLog;
     use std::sync::Mutex;
@@ -634,7 +635,7 @@ mod tests {
                 if *unanswered > 0 {
                     *unanswered -= 1;
                     return Err(anyhow::Error::new(MergeNotAnswered::new(
-                        "gh pr merge failed: HTTP 502: Bad Gateway",
+                        "Post \"https://api.github.com/graphql\": dial tcp: lookup api.github.com: no such host",
                     )));
                 }
             }
@@ -1036,27 +1037,37 @@ mod tests {
                 .unwrap();
         }
 
-        /// The revision's worker pushed `head` and stopped: the push is
-        /// detected and recorded on the revision's execution, the way a
-        /// worker's pull request completion records it.
-        fn deliver_pushing(&self, revision: &Task, head: &str) {
-            let execution = self
-                .db
+        /// A live execution for the revision, as dispatch leaves it before Stop.
+        fn start_running(&self, revision: &Task) -> WorkExecution {
+            self.db
                 .create_execution(
                     CreateExecutionInput::builder()
                         .work_item_id(&revision.id)
-                        .kind(ExecutionKind::ChoreImplementation)
-                        .status(ExecutionStatus::Ready)
+                        .kind(ExecutionKind::RevisionImplementation)
+                        .status(ExecutionStatus::Running)
                         .build(),
                 )
-                .unwrap();
-            self.db
-                .connect()
                 .unwrap()
-                .execute(
-                    "UPDATE work_executions SET status = 'completed', finished_at = strftime('%s', 'now'),
-                         pr_head_after = ?2 WHERE id = ?1",
-                    rusqlite::params![execution.id, head],
+        }
+
+        /// The revision's worker pushed `head` and stopped: the push is
+        /// recorded on the revision's execution the way a worker's pull
+        /// request completion records it, including filling an attempt that
+        /// already went terminal with no produced head.
+        fn deliver_pushing(&self, revision: &Task, head: &str) {
+            let execution = self.start_running(revision);
+            self.finish_pushing(&execution, revision, head);
+        }
+
+        fn finish_pushing(&self, execution: &WorkExecution, revision: &Task, head: &str) {
+            self.db
+                .record_worker_pr_completion(
+                    &execution.id,
+                    PR,
+                    Some(head),
+                    None,
+                    WorkerPrCompletionTarget::InReview,
+                    None,
                 )
                 .unwrap();
             self.deliver(revision);
@@ -1821,6 +1832,279 @@ mod tests {
         );
         f.settle().await;
         assert_eq!(f.github.merges().len(), 1, "the new submission owns the merge");
+    }
+
+    /// Retirement can run as soon as the push is visible, before Stop marks
+    /// the revision's execution completed. Completing afterwards still fills
+    /// the hop, and the standing request is merged again.
+    #[tokio::test]
+    async fn a_conflict_retired_before_the_revision_finishes_still_remerges() {
+        let f = fixture(APPROVED);
+        let id = &f.candidate.work_item_id;
+        f.request_accepted(APPROVED);
+        f.attempt_ended();
+        let conflict =
+            f.db.insert_conflict_resolution(
+                ConflictResolutionInsertInput::builder()
+                    .product_id(&f.candidate.product_id)
+                    .work_item_id(id)
+                    .pr_url(PR)
+                    .pr_number(42)
+                    .head_branch("feature")
+                    .base_branch("main")
+                    .head_sha_before(APPROVED)
+                    .build(),
+            )
+            .unwrap()
+            .unwrap();
+        let revision = f.revision(&format!("{CREATED_VIA_MERGE_CONFLICT_PREFIX}{}", conflict.id));
+        f.db.set_conflict_resolution_revision_task_id(&conflict.id, &revision.id)
+            .unwrap();
+        let execution = f.start_running(&revision);
+        f.db.clear_resolved_pr_signal(id, PR, false).unwrap();
+        assert_eq!(
+            f.db.get_conflict_resolution(&conflict.id)
+                .unwrap()
+                .unwrap()
+                .head_sha_after
+                .as_deref(),
+            None,
+            "retirement before Stop has no produced head yet"
+        );
+        f.finish_pushing(&execution, &revision, FIXED);
+        assert_eq!(
+            f.db.get_conflict_resolution(&conflict.id)
+                .unwrap()
+                .unwrap()
+                .head_sha_after
+                .as_deref(),
+            Some(FIXED),
+            "completion fills the hop from this execution's delivery"
+        );
+        f.probe(FIXED, "success");
+        f.settle().await;
+        assert_eq!(f.github.merges(), [FIXED]);
+    }
+
+    /// The merge-queue reaper can abandon the attempt on the pushed head while
+    /// the revision is still running. Completing afterwards still fills the hop.
+    #[tokio::test]
+    async fn a_reaper_abandon_before_the_revision_finishes_still_remerges() {
+        let f = fixture(APPROVED);
+        let id = &f.candidate.work_item_id;
+        f.request_accepted(APPROVED);
+        f.attempt_ended();
+        let attempt =
+            f.db.insert_ci_remediation(
+                CiRemediationInsertInput::builder()
+                    .product_id(&f.candidate.product_id)
+                    .work_item_id(id)
+                    .pr_url(PR)
+                    .pr_number(42)
+                    .head_branch("feature")
+                    .head_sha_at_trigger(format!("mq:{APPROVED}"))
+                    .attempt_kind("fix")
+                    .consumes_budget(1)
+                    .failed_checks("[]")
+                    .failure_kind("merge_queue_rebounce")
+                    .before_commit_sha("queue-commit")
+                    .build(),
+            )
+            .unwrap()
+            .unwrap();
+        let revision = f.revision(&format!("{CREATED_VIA_CI_FIX_PREFIX}{}", attempt.id));
+        f.db.set_ci_remediation_revision_task_id(&attempt.id, &revision.id)
+            .unwrap();
+        let execution = f.start_running(&revision);
+        f.db.mark_ci_remediation_abandoned(&attempt.id, "merge_queue_trigger_superseded")
+            .unwrap();
+        assert_eq!(
+            f.db.get_ci_remediation(&attempt.id)
+                .unwrap()
+                .unwrap()
+                .head_sha_after
+                .as_deref(),
+            None,
+            "the reaper ran before the revision recorded a head"
+        );
+        f.finish_pushing(&execution, &revision, FIXED);
+        assert_eq!(
+            f.db.get_ci_remediation(&attempt.id)
+                .unwrap()
+                .unwrap()
+                .head_sha_after
+                .as_deref(),
+            Some(FIXED)
+        );
+        f.probe(FIXED, "success");
+        f.settle().await;
+        assert_eq!(f.github.merges(), [FIXED]);
+    }
+
+    /// An outside push between this execution's delivery and a later teardown
+    /// snapshot is not absorbed into the hop. Settling at that later head
+    /// does not re-merge automatically.
+    #[tokio::test]
+    async fn an_outside_push_after_the_fix_is_not_absorbed_into_it() {
+        let f = fixture(APPROVED);
+        let id = &f.candidate.work_item_id;
+        f.request_accepted(APPROVED);
+        f.attempt_ended();
+        let conflict =
+            f.db.insert_conflict_resolution(
+                ConflictResolutionInsertInput::builder()
+                    .product_id(&f.candidate.product_id)
+                    .work_item_id(id)
+                    .pr_url(PR)
+                    .pr_number(42)
+                    .head_branch("feature")
+                    .base_branch("main")
+                    .head_sha_before(APPROVED)
+                    .build(),
+            )
+            .unwrap()
+            .unwrap();
+        let revision = f.revision(&format!("{CREATED_VIA_MERGE_CONFLICT_PREFIX}{}", conflict.id));
+        f.db.set_conflict_resolution_revision_task_id(&conflict.id, &revision.id)
+            .unwrap();
+        let execution = f.start_running(&revision);
+        f.finish_pushing(&execution, &revision, FIXED);
+        f.db.clear_resolved_pr_signal(id, PR, false).unwrap();
+        assert_eq!(
+            f.db.get_conflict_resolution(&conflict.id)
+                .unwrap()
+                .unwrap()
+                .head_sha_after
+                .as_deref(),
+            Some(FIXED),
+            "the attempt keeps the head this execution pushed"
+        );
+        f.probe(OUTSIDE, "success");
+        f.settle().await;
+        assert!(f.github.merges().is_empty(), "an outside push is not merged as a fix");
+        let shown = f.on_card().unwrap();
+        assert_eq!(
+            shown.reason.as_deref(),
+            Some(MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION)
+        );
+    }
+
+    /// A verified rebounce delivery is a hop in the chain. A later conflict
+    /// fix on that head still re-merges.
+    #[tokio::test]
+    async fn a_verified_requeue_hop_then_another_fix_still_remerges() {
+        let f = fixture(APPROVED);
+        let id = &f.candidate.work_item_id;
+        f.request_accepted(APPROVED);
+        f.attempt_ended();
+        const QUEUE: &str = "cccccccccccccccccccccccccccccccccccccccc";
+        let attempt =
+            f.db.insert_ci_remediation(
+                CiRemediationInsertInput::builder()
+                    .product_id(&f.candidate.product_id)
+                    .work_item_id(id)
+                    .pr_url(PR)
+                    .pr_number(42)
+                    .head_branch("feature")
+                    .head_sha_at_trigger(format!("mq:{APPROVED}"))
+                    .attempt_kind("fix")
+                    .consumes_budget(1)
+                    .failed_checks(r#"[{"name":"bazel-build-test","target_url":"https://buildkite.com/example/1"}]"#)
+                    .failure_kind("merge_queue_rebounce")
+                    .before_commit_sha(QUEUE)
+                    .build(),
+            )
+            .unwrap()
+            .unwrap();
+        let revision = f.revision(&format!("{CREATED_VIA_CI_FIX_PREFIX}{}", attempt.id));
+        f.db.set_ci_remediation_revision_task_id(&attempt.id, &revision.id)
+            .unwrap();
+        let execution = f.start_running(&revision);
+        let now = chrono::DateTime::from_timestamp(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64),
+            0,
+        )
+        .unwrap()
+        .to_rfc3339();
+        let payload = RunDoneProposalPayload {
+            outcome: RunDoneOutcome::Delivered,
+            summary: "Verified and requeued".into(),
+            question: None,
+            queue_ci_evidence: Some(
+                QueueCiEvidence::builder()
+                    .main_sha("dddddddddddddddddddddddddddddddddddddddd")
+                    .verified_head_sha(FIXED)
+                    .queue_sha(QUEUE)
+                    .queue_base_sha("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+                    .runs(vec![QueueCiRun {
+                        check_name: "bazel-build-test".into(),
+                        source_url: "https://buildkite.com/example/1".into(),
+                        command: "bazel test //tools/boss/engine/core:engine_lib_test".into(),
+                        exit_code: 0,
+                        output: "passed".into(),
+                        coverage: "whole job".into(),
+                    }])
+                    .queue_entry_id("MQE_receipt")
+                    .queue_entry_enqueued_at(now)
+                    .build(),
+            ),
+            superseded_by: None,
+        };
+        let applied =
+            f.db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+                execution_id: &execution.id,
+                work_item_id: &revision.id,
+                kind: ProposalKind::RunDone,
+                payload_json: &serde_json::to_string(&payload).unwrap(),
+                idempotency_key: "verified-requeue",
+            })
+            .unwrap()
+            .unwrap()
+            .proposal;
+        assert_eq!(
+            applied.state,
+            ProposalState::Applied,
+            "{}",
+            applied.decision_reason.unwrap_or_default()
+        );
+        assert_eq!(
+            f.db.get_ci_remediation(&attempt.id)
+                .unwrap()
+                .unwrap()
+                .failure_reason
+                .as_deref(),
+            Some("verified_requeue")
+        );
+        assert_eq!(
+            f.db.get_ci_remediation(&attempt.id)
+                .unwrap()
+                .unwrap()
+                .head_sha_after
+                .as_deref(),
+            Some(FIXED)
+        );
+        f.finish_pushing(&execution, &revision, FIXED);
+        let conflict =
+            f.db.insert_conflict_resolution(
+                ConflictResolutionInsertInput::builder()
+                    .product_id(&f.candidate.product_id)
+                    .work_item_id(id)
+                    .pr_url(PR)
+                    .pr_number(42)
+                    .head_branch("feature")
+                    .base_branch("main")
+                    .head_sha_before(FIXED)
+                    .build(),
+            )
+            .unwrap()
+            .unwrap();
+        f.db.mark_conflict_resolution_succeeded(&conflict.id, Some(RESOLVED))
+            .unwrap();
+        f.probe(RESOLVED, "success");
+        f.settle().await;
+        assert_eq!(f.github.merges(), [RESOLVED]);
     }
 
     /// What actually ended the request on mono#3949: the automatic review of

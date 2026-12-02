@@ -486,6 +486,17 @@ pub async fn gh_auto_merge_enabled(pr_url: &str) -> Result<bool> {
     }
 }
 
+/// Classify failed `gh pr merge` output. Unanswered transport, 5xx and
+/// rate-limit output is [`MergeFailure::NotAnswered`]; a refusal is GitHub's
+/// answer.
+fn merge_failure_from_gh_output(output: &str) -> MergeFailure {
+    if is_transient_gh_failure(output) {
+        MergeFailure::NotAnswered(format!("gh pr merge failed: {}", output.trim()))
+    } else {
+        MergeFailure::classify(output)
+    }
+}
+
 async fn run_merge_command(pr_url: &str, head_sha: &str, mode: MergeMode) -> Result<(), MergeFailure> {
     let mut args = vec!["pr", "merge", "--squash", "--match-head-commit", head_sha, pr_url];
     if mode == MergeMode::Auto {
@@ -513,13 +524,7 @@ async fn run_merge_command(pr_url: &str, head_sha: &str, mode: MergeMode) -> Res
         String::from_utf8_lossy(&output.stdout)
     );
     tracing::warn!(pr_url, %output, "GitHub refused merge command");
-    if is_transient_gh_failure(&output) {
-        return Err(MergeFailure::NotAnswered(format!(
-            "gh pr merge failed: {}",
-            output.trim()
-        )));
-    }
-    Err(MergeFailure::classify(&output))
+    Err(merge_failure_from_gh_output(&output))
 }
 
 #[derive(serde::Deserialize, bon::Builder)]

@@ -4,13 +4,15 @@ use super::*;
 /// `(per_pr_override, product_default, attempts_used, status, blocked_reason)`.
 type CiBudgetRow = (Option<i64>, i64, i64, Option<String>, Option<String>);
 
-/// The head a fix's revision pushed, read from the revision's own completed
-/// executions (`work_executions.pr_head_after`, recorded when the push was
-/// detected), when the attempt's `head_sha_after` is still unset. This is the
-/// head the fix produced, not whatever the PR looks like when the attempt is
-/// retired, so a later outside push is never absorbed into the fix. `None`
-/// when the attempt has no revision, the revision pushed nothing, or the head
-/// is already recorded.
+/// The head a fix's revision pushed, read from the revision's own executions
+/// (`work_executions.pr_head_after`, the commit GitHub confirmed for that
+/// revision run), when the attempt's `head_sha_after` is still unset.
+///
+/// When retirement runs before the revision finishes, `pr_head_after` is not
+/// yet written and `record_worker_pr_completion` later copies the confirmed
+/// commit onto the ended attempt (`copy_revision_produced_commit_onto_ended_attempts`).
+/// `None` when the attempt has no revision, the revision pushed nothing, or
+/// the head is already recorded.
 pub(crate) fn revision_pushed_head_for_attempt(
     conn: &Connection,
     table: &str,
@@ -33,8 +35,8 @@ pub(crate) fn revision_pushed_head_for_attempt(
     Ok(conn
         .query_row(
             "SELECT pr_head_after FROM work_executions
-              WHERE work_item_id = ?1 AND status = 'completed' AND NULLIF(pr_head_after, '') IS NOT NULL
-              ORDER BY CAST(finished_at AS INTEGER) DESC, id DESC LIMIT 1",
+              WHERE work_item_id = ?1 AND NULLIF(pr_head_after, '') IS NOT NULL
+              ORDER BY finished_at IS NULL, CAST(finished_at AS INTEGER) DESC, id DESC LIMIT 1",
             [&revision],
             |row| row.get(0),
         )

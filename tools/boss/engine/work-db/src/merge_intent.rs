@@ -998,15 +998,15 @@ impl WorkDb {
 
     /// The heads the PR went through between the one `intent` approved and
     /// `current_head`, if the engine's own fixes account for every step:
-    /// `[approved, .., current]`. Each hop is a fix that succeeded and
-    /// recorded the head it started from and the head it produced, taken
-    /// from `ci_remediations` and `conflict_resolutions`. A merge-queue
-    /// attempt superseded by its own fix's push counts too: that is how the
-    /// reaper ends it, and it records the head the fix pushed. `None` when a step
-    /// is missing or ambiguous (a fix that failed or pushed nothing, a push
-    /// the engine did not make, two fixes from the same head to different
-    /// heads), so a head that moved for any other reason is never put down
-    /// to a fix.
+    /// `[approved, .., current]`. Each hop is a fix that recorded the head it
+    /// started from and the head it produced, taken from `ci_remediations`
+    /// and `conflict_resolutions`. Succeeded attempts count, as do abandoned
+    /// merge-queue attempts the reaper superseded (`merge_queue_trigger_superseded`)
+    /// and verified rebounce deliveries (`verified_requeue`): both recorded the
+    /// head the fix pushed. `None` when a step is missing or ambiguous (a fix
+    /// that failed or pushed nothing, a push the engine did not make, two
+    /// fixes from the same head to different heads), so a head that moved for
+    /// any other reason is never put down to a fix.
     pub fn merge_intent_head_chain(
         &self,
         intent: &MergeIntent,
@@ -1043,7 +1043,8 @@ impl WorkDb {
             "SELECT head_sha_at_trigger, head_sha_after FROM ci_remediations
              WHERE work_item_id = ?1
                AND (status = 'succeeded'
-                    OR (status = 'abandoned' AND failure_reason = 'merge_queue_trigger_superseded'))
+                    OR (status = 'abandoned' AND failure_reason IN (
+                        'merge_queue_trigger_superseded', 'verified_requeue')))
                AND CAST(created_at AS INTEGER) >= CAST(?2 AS INTEGER)",
             true,
         )?;
@@ -1156,7 +1157,10 @@ impl WorkDb {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use boss_protocol::{MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_NO_DECISION};
+    use boss_protocol::{
+        MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_NO_DECISION, ProposalKind, ProposalState, QueueCiEvidence,
+        QueueCiRun, RunDoneOutcome, RunDoneProposalPayload,
+    };
 
     const PR: &str = "https://github.com/example/repo/pull/42";
 
@@ -2257,6 +2261,114 @@ mod tests {
         // Started but never finished: no head was produced either.
         f.ci_fix_from("head-1");
         assert_eq!(chain("head-9"), None);
+    }
+
+    #[test]
+    fn a_verified_requeue_hop_is_accounted_for() {
+        let f = fixture();
+        const FROM: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const TO: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const QUEUE: &str = "cccccccccccccccccccccccccccccccccccccccc";
+        let intent = f.db.record_merge_intent(&f.task, PR, Some(FROM)).unwrap();
+        f.db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE merge_intents SET created_at = CAST(created_at AS INTEGER) - 2 WHERE id = ?1",
+                [&intent.id],
+            )
+            .unwrap();
+        let intent = f.stored(&intent.id);
+        let ci =
+            f.db.insert_ci_remediation(
+                CiRemediationInsertInput::builder()
+                    .product_id(&f.product)
+                    .work_item_id(&f.task)
+                    .pr_url(PR)
+                    .pr_number(42)
+                    .head_branch("feature")
+                    .head_sha_at_trigger(format!("mq:{FROM}"))
+                    .attempt_kind("fix")
+                    .consumes_budget(1)
+                    .failed_checks(r#"[{"name":"bazel-build-test","target_url":"https://buildkite.com/example/1"}]"#)
+                    .failure_kind("merge_queue_rebounce")
+                    .before_commit_sha(QUEUE)
+                    .build(),
+            )
+            .unwrap()
+            .unwrap();
+        let revision =
+            f.db.create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&f.task)
+                    .description("queue fix")
+                    .created_via(format!("{CREATED_VIA_CI_FIX_PREFIX}{}", ci.id))
+                    .build(),
+                &FakePrStateChecker::always(PrOpenState::Open),
+            )
+            .unwrap();
+        f.db.set_ci_remediation_revision_task_id(&ci.id, &revision.id).unwrap();
+        let execution = crate::test_support::create_ready_chore_execution(&f.db, revision.id.clone());
+        let now = chrono::DateTime::from_timestamp(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64),
+            0,
+        )
+        .unwrap()
+        .to_rfc3339();
+        let payload = RunDoneProposalPayload {
+            outcome: RunDoneOutcome::Delivered,
+            summary: "Verified and requeued".into(),
+            question: None,
+            queue_ci_evidence: Some(
+                QueueCiEvidence::builder()
+                    .main_sha("dddddddddddddddddddddddddddddddddddddddd")
+                    .verified_head_sha(TO)
+                    .queue_sha(QUEUE)
+                    .queue_base_sha("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+                    .runs(vec![QueueCiRun {
+                        check_name: "bazel-build-test".into(),
+                        source_url: "https://buildkite.com/example/1".into(),
+                        command: "bazel test //tools/boss/engine/core:engine_lib_test".into(),
+                        exit_code: 0,
+                        output: "passed".into(),
+                        coverage: "whole job".into(),
+                    }])
+                    .queue_entry_id("MQE_receipt")
+                    .queue_entry_enqueued_at(now)
+                    .build(),
+            ),
+            superseded_by: None,
+        };
+        let applied =
+            f.db.submit_worker_proposal(crate::SubmitWorkerProposalInput {
+                execution_id: &execution.id,
+                work_item_id: &revision.id,
+                kind: ProposalKind::RunDone,
+                payload_json: &serde_json::to_string(&payload).unwrap(),
+                idempotency_key: "verified-requeue",
+            })
+            .unwrap()
+            .unwrap()
+            .proposal;
+        assert_eq!(
+            applied.state,
+            ProposalState::Applied,
+            "{}",
+            applied.decision_reason.unwrap_or_default()
+        );
+        assert_eq!(
+            f.db.get_ci_remediation(&ci.id)
+                .unwrap()
+                .unwrap()
+                .failure_reason
+                .as_deref(),
+            Some("verified_requeue")
+        );
+        assert_eq!(
+            f.db.merge_intent_head_chain(&intent, Some(TO)).unwrap(),
+            Some(vec![FROM.to_owned(), TO.to_owned()])
+        );
     }
 
     #[test]

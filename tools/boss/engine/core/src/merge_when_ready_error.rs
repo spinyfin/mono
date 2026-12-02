@@ -10,7 +10,9 @@ pub enum MergeFailure {
     Permission,
     HeadChanged,
     Other,
-    PushRestriction { github_output: String },
+    PushRestriction {
+        github_output: String,
+    },
     BranchRules,
     BehindBase,
     MergeMethodNotAllowed,

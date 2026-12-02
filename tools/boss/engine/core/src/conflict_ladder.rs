@@ -757,7 +757,14 @@ pub(crate) async fn run_rung1_in_lease_with(
             }
             // Rung 1 rebased cleanly and pushed the updated branch — the PR is
             // resolved with no agent. Retire the attempt at rung 1.
-            let pushed_head = pushed_head_after(work_db, cube_client, candidate, pr_number).await;
+            let pushed_head = pushed_head_after(
+                work_db,
+                cube_client,
+                candidate,
+                pr_number,
+                attempt.head_sha_before.as_deref(),
+            )
+            .await;
             retire_attempt_at_rung(
                 work_db,
                 publisher,
@@ -1230,7 +1237,14 @@ pub(crate) async fn attempt_rung0_with(
         return LadderOutcome::HaltedForSignoff { had_conflicts: true };
     }
 
-    let pushed_head = pushed_head_after(work_db, cube_client, candidate, pr_number).await;
+    let pushed_head = pushed_head_after(
+        work_db,
+        cube_client,
+        candidate,
+        pr_number,
+        attempt.head_sha_before.as_deref(),
+    )
+    .await;
     retire_attempt_at_rung(
         work_db,
         publisher,
@@ -1253,21 +1267,40 @@ pub(crate) async fn attempt_rung0_with(
 
 /// The PR head right after a mechanical rung pushed, or `None` when the repo
 /// or the head cannot be resolved (nothing is guessed).
+///
+/// A GitHub read that still shows `head_before` is the pre-push head: GitHub
+/// has not caught up, and storing that value would drop the hop
+/// (`before == after`). Retry, then leave the produced head unknown rather
+/// than recording a no-op.
+fn head_is_the_rung_push(head: &str, head_before: Option<&str>) -> bool {
+    !head.is_empty() && head_before.is_none_or(|before| before.is_empty() || before != head)
+}
+
 async fn pushed_head_after(
     work_db: &WorkDb,
     cube_client: &dyn CubeClient,
     candidate: &PendingMergeCheck,
     pr_number: u64,
+    head_before: Option<&str>,
 ) -> Option<String> {
     let repo_slug = work_db
         .resolve_repo_for_task(&candidate.work_item_id)
         .ok()
         .flatten()
         .and_then(|remote| crate::completion::parse_repo_slug(&remote).ok())?;
-    cube_client
-        .pr_head_sha(&repo_slug, pr_number)
-        .await
-        .filter(|head| !head.is_empty())
+    for attempt in 0..5 {
+        let head = cube_client
+            .pr_head_sha(&repo_slug, pr_number)
+            .await
+            .filter(|head| !head.is_empty())?;
+        if head_is_the_rung_push(&head, head_before) {
+            return Some(head);
+        }
+        if attempt + 1 < 5 {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+    None
 }
 
 /// Retire a `conflict_resolutions` attempt a mechanical rung (0 or 1)
@@ -1348,8 +1381,9 @@ async fn retire_attempt_at_rung(
     };
 
     // The rebase/push payload does not return the pushed head, so the caller
-    // reads it from GitHub right after the push (`pushed_head_after`). When
-    // that read fails the head stays unrecorded: a later outside push must
+    // reads it from GitHub right after the push (`pushed_head_after`). A read
+    // that still shows the pre-push head is treated as unknown and retried;
+    // when the read fails the head stays unrecorded: a later outside push must
     // never be recorded as this fix's result.
     // A concurrent abandon/supersede/success makes the mark a no-op
     // (`Ok(None)`); the signal clear and parent broadcast below must still

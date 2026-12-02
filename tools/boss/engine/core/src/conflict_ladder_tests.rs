@@ -2084,5 +2084,13 @@ fn conflict_rules_are_read_from_beside_the_work_database() {
     assert!(rules.recipes.is_empty());
 }
 
+#[test]
+fn a_github_read_that_still_shows_the_pre_push_head_is_not_the_rung_push() {
+    assert!(!super::head_is_the_rung_push("aaa", Some("aaa")));
+    assert!(super::head_is_the_rung_push("bbb", Some("aaa")));
+    assert!(!super::head_is_the_rung_push("", Some("aaa")));
+    assert!(super::head_is_the_rung_push("bbb", None));
+}
+
 #[path = "conflict_ladder_merge_safety_tests.rs"]
 mod merge_safety;
