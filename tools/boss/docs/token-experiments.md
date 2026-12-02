@@ -14,13 +14,30 @@ The CLI and the Token Usage window can compare recorded token usage, PR-family o
 
 ## Starting, splitting and stopping
 
-All switches are in the macOS app under **Debug → Feature Flags**, section `experiments`. There is no request, command or setting for starting or stopping one; `boss cost experiment` only reads.
+Every switch is a feature flag in the `experiments` section. Change them either in the macOS app under **Debug → Feature Flags**, or from a terminal with `bossctl flags` (below). Both go through the engine's one flag store, so a change made in either place is what the other shows, and the engine reads it live on the next launch. `boss cost experiment` only reads.
 
 | Flag                | Default | Effect                                                                                                |
 | ------------------- | ------- | ----------------------------------------------------------------------------------------------------- |
 | `<key>`             | off     | The experiment's own switch. Off: every family gets today's behaviour and nothing is recorded for it. |
 | `<key>_ab_split`    | on      | On: half of PR families are treated. Off: every family is treated.                                    |
 | `token_experiments` | on      | Master switch. Off: every experiment resolves to off at once.                                         |
+
+### Changing flags from the CLI: `bossctl flags`
+
+```sh
+bossctl flags list                          # every flag: value, default, section; then where each experiment stands
+bossctl --json flags list                   # {"flags": [...], "experiments": [...]}
+bossctl flags set delta_rereview on         # start a half-and-half split
+bossctl flags set delta_rereview_ab_split off   # treat every family (no control)
+bossctl flags set delta_rereview off        # stop it
+bossctl flags unset delta_rereview_ab_split # back to the registry default (on)
+```
+
+- `set <key> <on|off>` refuses a key the engine does not know and names close matches; nothing is written. After a change it prints the flag's old and new value and, for an experiment's switch or split flag, the state the experiment is now in (`off`, `split`, `all`, `held` or `waiting`).
+- `unset <key>` clears an explicit override so the flag reads its default again. In `list`, a flag marked `set` carries an override; the rest read their default.
+- The change takes effect exactly as one made in the app does: the app's pane shows it on its next refresh, and arm resolution and lane holds read it on the next launch.
+- Each change is logged by the engine with the flag, its previous and new value and `source=bossctl`. The app's changes are logged the same way with `source=macos-app`.
+- The same rules about mixing families in flight apply (see below): turn an experiment on once, leave it, and turn it off once.
 
 So there are three states per experiment:
 

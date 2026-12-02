@@ -273,6 +273,10 @@ pub(super) async fn handle_list_feature_flags(ctx: Dispatch, req: FrontendReques
     }
 }
 
+/// Surface a flag change is attributed to when the request names none: the
+/// macOS Feature Flags pane, which predates the `source` field.
+const DEFAULT_FLAG_CHANGE_SOURCE: &str = "macos-app";
+
 pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         server_state,
@@ -280,51 +284,84 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::SetFeatureFlag { name, enabled } = req else {
+    let FrontendRequest::SetFeatureFlag { name, enabled, source } = req else {
         unreachable!()
     };
-    {
-        match server_state.feature_flags.set(&name, enabled) {
-            Ok(()) => {
-                // Warn the operator when a flag is enabled but its
-                // backing capability is absent from this build.
-                if enabled
-                    && let Some(spec) = boss_feature_flags::REGISTRY.iter().find(|s| s.name == name)
-                    && let Some(cap_id) = spec.capability_id
-                    && !server_state.capability_registry.is_present(cap_id)
-                {
-                    tracing::warn!(
-                        flag = %name,
-                        capability = %cap_id,
-                        "feature-flags: flag enabled but its backing capability \
-                         is absent from this build — the flag will have no effect",
-                    );
-                }
-                tracing::info!(
+    let source = source.unwrap_or_else(|| DEFAULT_FLAG_CHANGE_SOURCE.to_owned());
+    let before = server_state.feature_flags.get(&name);
+    match server_state.feature_flags.set(&name, enabled) {
+        Ok(()) => {
+            // Warn the operator when a flag is enabled but its
+            // backing capability is absent from this build.
+            if enabled
+                && let Some(spec) = boss_feature_flags::REGISTRY.iter().find(|s| s.name == name)
+                && let Some(cap_id) = spec.capability_id
+                && !server_state.capability_registry.is_present(cap_id)
+            {
+                tracing::warn!(
                     flag = %name,
-                    enabled,
-                    "feature-flags: toggled via macOS debug pane",
+                    capability = %cap_id,
+                    "feature-flags: flag enabled but its backing capability \
+                     is absent from this build — the flag will have no effect",
                 );
-                // When the chat backend failed without an attached chat session
-                // whose spawn token still matches the metadata record (cold-start
-                // failure, failed terminal -> chat reset, or a supervisor retry
-                // that rotated the intent token), `RecreateCoordinator` cannot
-                // confirm the stale token. Disabling `coordinator_native_chat`
-                // triggers attach recovery immediately so "Switch to terminal
-                // coordinator" starts the terminal backend.
-                let recover_terminal = name == boss_feature_flags::COORDINATOR_NATIVE_CHAT_FLAG
-                    && !enabled
-                    && should_recover_terminal_after_disabling_chat(&server_state);
-                send_response(&sink, &request_id, FrontendEvent::FeatureFlagSet { name, enabled });
-                if recover_terminal && server_state.app_session.lock().await.is_some() {
-                    let state = server_state.clone();
-                    boss_task_scope::spawn(async move {
-                        sessions::attach_coordinator_to_registered_app(state).await;
-                    });
-                }
             }
-            Err(err) => send_work_error(&sink, &request_id, &err),
+            tracing::info!(
+                flag = %name,
+                enabled,
+                previous = ?before,
+                source = %source,
+                "feature-flags: flag set",
+            );
+            // When the chat backend failed without an attached chat session
+            // whose spawn token still matches the metadata record (cold-start
+            // failure, failed terminal -> chat reset, or a supervisor retry
+            // that rotated the intent token), `RecreateCoordinator` cannot
+            // confirm the stale token. Disabling `coordinator_native_chat`
+            // triggers attach recovery immediately so "Switch to terminal
+            // coordinator" starts the terminal backend.
+            let recover_terminal = name == boss_feature_flags::COORDINATOR_NATIVE_CHAT_FLAG
+                && !enabled
+                && should_recover_terminal_after_disabling_chat(&server_state);
+            send_response(&sink, &request_id, FrontendEvent::FeatureFlagSet { name, enabled });
+            if recover_terminal && server_state.app_session.lock().await.is_some() {
+                let state = server_state.clone();
+                boss_task_scope::spawn(async move {
+                    sessions::attach_coordinator_to_registered_app(state).await;
+                });
+            }
         }
+        Err(err) => send_work_error(&sink, &request_id, &err),
+    }
+}
+
+/// Clear a flag's explicit override through the same store as
+/// [`handle_set_feature_flag`], then report the value now in force.
+pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendRequest) {
+    let Dispatch {
+        server_state,
+        sink,
+        request_id,
+        ..
+    } = ctx;
+    let FrontendRequest::UnsetFeatureFlag { name, source } = req else {
+        unreachable!()
+    };
+    let source = source.unwrap_or_else(|| DEFAULT_FLAG_CHANGE_SOURCE.to_owned());
+    let before = server_state.feature_flags.get(&name);
+    match server_state.feature_flags.unset(&name) {
+        Ok(was_overridden) => {
+            let enabled = server_state.feature_flags.get(&name).unwrap_or(false);
+            tracing::info!(
+                flag = %name,
+                enabled,
+                previous = ?before,
+                was_overridden,
+                source = %source,
+                "feature-flags: flag override cleared",
+            );
+            send_response(&sink, &request_id, FrontendEvent::FeatureFlagSet { name, enabled });
+        }
+        Err(err) => send_work_error(&sink, &request_id, &err),
     }
 }
 
@@ -361,6 +398,7 @@ fn feature_flags_snapshot_to_wire(server_state: &ServerState) -> Vec<boss_protoc
             default_enabled: snap.default_enabled,
             enabled: snap.enabled,
             capability_present: snap.capability_present,
+            overridden: snap.overridden,
         })
         .collect()
 }

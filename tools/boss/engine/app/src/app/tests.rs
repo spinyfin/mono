@@ -467,6 +467,7 @@ mod driver_start_signal;
 mod driver_traffic_split;
 mod engine_health_report;
 mod engine_pool_config;
+mod feature_flags;
 mod invalidation_routing;
 mod metadata_persistence;
 mod open_document;

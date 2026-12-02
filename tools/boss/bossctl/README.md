@@ -51,6 +51,13 @@ guess here is worse than a refusal. The selection is in-memory and
 session-scoped, so it dies with the app that reported it rather than
 outliving the UI it describes.
 
+`flags` lists and changes engine feature flags (`flags list`, `flags set <key>
+<on|off>`, `flags unset <key>`), including the token-experiment switches and
+their `<key>_ab_split` splits. It is a thin client over the same engine RPCs
+the macOS Feature Flags pane uses, so the engine's one flag store stays the
+only source of truth; each change is logged by the engine with its source.
+See [token experiments](../docs/token-experiments.md).
+
 The `agents` family steers individual workers — listing live slots (including
 their durable tmux session, token-adoption state, pane-death flag, and last
 terminal output time), showing status, printing the exact safe attach command

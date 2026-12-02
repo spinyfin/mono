@@ -546,6 +546,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         | R::SetOffsiteBackup { .. }
         | R::SetSetting { .. }
         | R::StopRun { .. }
+        | R::UnsetFeatureFlag { .. }
         | R::UpdateDispatchFocus { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 
         // Structural taxonomy changes have no direct worker route. This also

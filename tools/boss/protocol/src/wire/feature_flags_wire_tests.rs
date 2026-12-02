@@ -22,18 +22,53 @@ fn set_feature_flag_request_round_trips() {
     let original = FrontendRequest::SetFeatureFlag {
         name: "detect_pr_cold_fallback".into(),
         enabled: false,
+        source: None,
     };
     let json = serde_json::to_string(&original).unwrap();
     assert!(json.contains("set_feature_flag"));
+    assert!(!json.contains("source"), "an absent source is not serialized: {json}");
     assert!(json.contains("detect_pr_cold_fallback"));
     let parsed: FrontendRequest = serde_json::from_str(&json).unwrap();
     match parsed {
-        FrontendRequest::SetFeatureFlag { name, enabled } => {
+        FrontendRequest::SetFeatureFlag { name, enabled, source } => {
             assert_eq!(name, "detect_pr_cold_fallback");
             assert!(!enabled);
+            assert_eq!(source, None);
         }
         other => panic!("unexpected variant: {other:?}"),
     }
+}
+
+#[test]
+fn set_feature_flag_request_from_the_app_has_no_source() {
+    // The macOS app sends no `source`; it must still parse.
+    let parsed: FrontendRequest =
+        serde_json::from_str(r#"{"type":"set_feature_flag","name":"x","enabled":true}"#).unwrap();
+    assert!(matches!(parsed, FrontendRequest::SetFeatureFlag { source: None, .. }));
+}
+
+#[test]
+fn unset_feature_flag_request_round_trips() {
+    let original = FrontendRequest::UnsetFeatureFlag {
+        name: "delta_rereview".into(),
+        source: Some("bossctl".into()),
+    };
+    let json = serde_json::to_string(&original).unwrap();
+    assert!(json.contains("unset_feature_flag"));
+    match serde_json::from_str::<FrontendRequest>(&json).unwrap() {
+        FrontendRequest::UnsetFeatureFlag { name, source } => {
+            assert_eq!(name, "delta_rereview");
+            assert_eq!(source.as_deref(), Some("bossctl"));
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+}
+
+#[test]
+fn feature_flag_snapshot_overridden_defaults_to_false_on_old_payload() {
+    let json = r#"{"name":"x","description":"d","category":"c","default_enabled":true,"enabled":true}"#;
+    let parsed: FeatureFlagSnapshot = serde_json::from_str(json).unwrap();
+    assert!(!parsed.overridden);
 }
 
 #[test]
@@ -45,6 +80,7 @@ fn feature_flags_list_event_round_trips() {
         default_enabled: true,
         enabled: false,
         capability_present: None,
+        overridden: false,
     };
     let original = FrontendEvent::FeatureFlagsList {
         flags: vec![snap.clone()],
@@ -69,6 +105,7 @@ fn feature_flags_list_event_round_trips_with_capability_present() {
         default_enabled: false,
         enabled: true,
         capability_present: Some(false),
+        overridden: false,
     };
     let json = serde_json::to_string(&snap).unwrap();
     assert!(json.contains("capability_present"));

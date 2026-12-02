@@ -336,6 +336,7 @@ async fn task_show_succeeds_over_worker_tier_connection_while_aggregate_report_i
         .send_request(&boss_protocol::FrontendRequest::SetFeatureFlag {
             name: "worker_rpc_tier".into(),
             enabled: true,
+            source: None,
         })
         .await?;
     engine.register_worker(std::process::id(), execution.id.clone());

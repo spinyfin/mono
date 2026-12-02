@@ -395,6 +395,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
             Box::pin(external_tracker::handle_unlink_work_item_external_ref(ctx, r))
         }
         r @ FrontendRequest::UnpopulateProject { .. } => Box::pin(planner_ops::handle_unpopulate_project(ctx, r)),
+        r @ FrontendRequest::UnsetFeatureFlag { .. } => Box::pin(engine_meta::handle_unset_feature_flag(ctx, r)),
         r @ FrontendRequest::Unsubscribe { .. } => Box::pin(subscriptions::handle_unsubscribe(ctx, r)),
         r @ FrontendRequest::UpdateAutomation { .. } => Box::pin(automations::handle_update_automation(ctx, r)),
         r @ FrontendRequest::UpdateIdea { .. } => Box::pin(ideas::handle_update_idea(ctx, r)),

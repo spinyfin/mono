@@ -1474,10 +1474,8 @@ pub enum FrontendRequest {
         include_revision_chain: bool,
     },
 
-    /// Snapshot of every registered engine feature flag and its current
-    /// value. Backs the macOS app's Feature Flags debug pane (incident
-    /// 001 AI #5). Replies with [`FrontendEvent::FeatureFlagsList`].
-    /// Read-only; no side effects.
+    /// Every registered feature flag and its current value (the debug pane
+    /// and `bossctl flags list`). Replies [`FrontendEvent::FeatureFlagsList`].
     ListFeatureFlags,
 
     /// Read-only query: every slot the app currently hosts a session in,
@@ -2514,16 +2512,14 @@ pub enum FrontendRequest {
         split: DriverTrafficSplit,
     },
 
-    /// Toggle one feature flag on or off. The engine updates the
-    /// in-memory map and rewrites the on-disk file atomically; the
-    /// new value is visible to consumer-side `is_enabled` calls the
-    /// moment this request returns. The reply
-    /// ([`FrontendEvent::FeatureFlagSet`]) confirms the persisted
-    /// state and is the round-trip "the engine has reloaded" signal
-    /// the debug pane uses to render the toggle as committed.
+    /// Toggle one feature flag; the in-memory map and on-disk file update
+    /// together, so `is_enabled` sees it at once. Replies [`FrontendEvent::FeatureFlagSet`].
+    /// `source` names the surface making the change (default: the app).
     SetFeatureFlag {
         name: String,
         enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
     },
 
     /// Enable or disable a registered host. Disabled hosts receive no
@@ -2890,6 +2886,13 @@ pub enum FrontendRequest {
         project_id: String,
         /// The `planner_runs.id` (`run_…`) to undo.
         run_id: String,
+    },
+
+    /// Clear a flag's override so it reads its default; replies like a set.
+    UnsetFeatureFlag {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
     },
 
     Unsubscribe {

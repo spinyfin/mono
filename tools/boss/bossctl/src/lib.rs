@@ -30,6 +30,7 @@ mod dispatch_stats;
 mod doctor;
 mod doctor_spawn;
 mod enrollment;
+mod flags;
 mod focus;
 mod homes;
 mod host_load;
@@ -249,6 +250,13 @@ enum Command {
     Metrics {
         #[command(subcommand)]
         action: MetricsAction,
+    },
+    /// List and change engine feature flags, including token-experiment
+    /// splits, through the same engine store the app's Feature Flags pane
+    /// uses.
+    Flags {
+        #[command(subcommand)]
+        action: flags::FlagsAction,
     },
     /// Register and manage remote SSH hosts in the Boss host registry.
     ///
@@ -1565,6 +1573,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             )
             .await
         }
+        Command::Flags { action } => flags::run(&cli.socket_path, cli.json, action).await,
         Command::Automation {
             action: AutomationAction::Pause { reason },
         } => pause::automation_set_paused(&cli.socket_path, cli.json, Some(reason)).await,
