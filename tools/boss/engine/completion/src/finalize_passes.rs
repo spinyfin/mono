@@ -1123,12 +1123,12 @@ impl WorkerCompletionHandler {
             _ => "primary_push",
         };
 
-        // Look up the producing task to retrieve its pr_url (stamped during
-        // the PendingReview write when the reviewer was enqueued).
+        // Resolve the review PR through the chain root for a revision, while
+        // keeping completion attributed to the producing revision.
         let pr_url = match self.work_db.get_work_item(producing_task_id) {
-            Ok(WorkItem::Task(ref t)) | Ok(WorkItem::Chore(ref t)) => match t.pr_url.as_deref() {
-                Some(url) if !url.is_empty() => url.to_owned(),
-                _ => {
+            Ok(item @ (WorkItem::Task(_) | WorkItem::Chore(_))) => match self.work_db.pr_url_for_review(&item) {
+                Some(url) => url,
+                None => {
                     tracing::warn!(
                         execution_id = %execution.id,
                         producing_task_id,

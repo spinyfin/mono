@@ -56,14 +56,10 @@ pub(crate) fn pr_number_for_workspace_goto(
                     .as_deref()
                     .and_then(boss_github::pr_url::pr_number_from_url)
             }),
-        ExecutionKind::PrReview => match work_item {
-            WorkItem::Task(task) | WorkItem::Chore(task) => task
-                .pr_url
-                .as_deref()
-                .filter(|u| !u.is_empty())
-                .and_then(boss_github::pr_url::pr_number_from_url),
-            _ => None,
-        },
+        ExecutionKind::PrReview => work_db
+            .pr_url_for_review(work_item)
+            .as_deref()
+            .and_then(boss_github::pr_url::pr_number_from_url),
         ExecutionKind::AnswerAgent => {
             let comment = work_db.get_comment(&execution.work_item_id).ok().flatten()?;
             match work_db

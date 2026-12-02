@@ -197,3 +197,54 @@ async fn legacy_marker_text_is_not_a_no_op_signal() {
         other => panic!("expected chore, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn revision_review_finalizes_against_chain_root_pr() {
+    let workspace = tempdir().unwrap();
+    let json = clean_review_result_json("https://github.com/spinyfin/mono/pull/88");
+    let (_dir, db, _product, root, execution_id, pr_url) = pr_review_exec_fixture(workspace.path(), Some(&json));
+    db.update_work_item(
+        &root,
+        crate::work::WorkItemPatch {
+            status: Some("in_review".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let revision = db
+        .create_revision(
+            boss_protocol::CreateRevisionInput::builder()
+                .parent_task_id(&root)
+                .description("Fix review findings")
+                .build(),
+            &crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open),
+        )
+        .unwrap();
+    // Preserve the fixture's running reviewer and transcript, but attribute it
+    // to the revision as progression redispatch does.
+    let conn = rusqlite::Connection::open(db.path()).unwrap();
+    conn.execute(
+        "UPDATE work_executions SET work_item_id = ?1 WHERE id = ?2",
+        rusqlite::params![revision.id, execution_id],
+    )
+    .unwrap();
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_pr_state_checker(open_pr_checker());
+    let outcome = handler.on_stop(&execution_id).await;
+    assert!(
+        matches!(outcome, StopOutcome::ReviewPassCompleted { .. }),
+        "{outcome:?}"
+    );
+    let WorkItem::Task(task) = db.get_work_item(&revision.id).unwrap() else {
+        panic!("expected revision");
+    };
+    assert_eq!(task.status, boss_protocol::TaskStatus::InReview);
+    assert!(task.pr_url.is_none());
+    assert_eq!(db.get_execution(&execution_id).unwrap().work_item_id, revision.id);
+    assert_eq!(
+        db.get_execution(&execution_id).unwrap().status,
+        ExecutionStatus::Completed
+    );
+    assert_eq!(db.pr_url_for_review(&db.get_work_item(&root).unwrap()), Some(pr_url));
+}

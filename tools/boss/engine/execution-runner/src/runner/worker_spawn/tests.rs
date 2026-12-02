@@ -974,6 +974,55 @@ mod compose_worker_spawn_tests {
         );
     }
 
+    #[tokio::test]
+    async fn revision_review_prompt_uses_chain_root_pr() {
+        let workspace = TempDir::new().unwrap();
+        let db = open_memory_db();
+        let product = crate::test_support::create_test_product(&db);
+        let root = crate::test_support::create_test_chore_manual(&db, product.id, "Root brief");
+        let pr_url = "https://github.com/org/repo/pull/42";
+        db.update_work_item(
+            &root.id,
+            boss_protocol::WorkItemPatch {
+                status: Some("in_review".into()),
+                pr_url: Some(pr_url.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let revision = db
+            .create_revision(
+                boss_protocol::CreateRevisionInput::builder()
+                    .parent_task_id(&root.id)
+                    .description("Fix the regression")
+                    .build(),
+                &crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open),
+            )
+            .unwrap();
+        let mut execution = pr_review_execution();
+        execution.work_item_id = revision.id.clone();
+        execution.pr_url = None;
+        let composed = compose_worker_spawn(
+            &db,
+            "review-1",
+            &execution,
+            &db.get_work_item(&revision.id).unwrap(),
+            workspace.path(),
+            None,
+            WorkerSpawnOpts::builder().review_signal_checks(|_| &[]).build(),
+        )
+        .await
+        .unwrap();
+        assert!(composed.prompt_text.contains("# PR review"));
+        assert!(composed.prompt_text.contains(pr_url));
+        assert!(composed.prompt_text.contains("Fix the regression"));
+        assert!(composed.embedded_output_path.is_some());
+        let boss_protocol::WorkItem::Task(task) = db.get_work_item(&revision.id).unwrap() else {
+            panic!("expected revision");
+        };
+        assert!(task.pr_url.is_none());
+    }
+
     fn batch_classification() -> boss_protocol::ReviewClassification {
         boss_protocol::ReviewClassification::builder()
             .changed_files(vec!["tools/boss/engine/pr-review/src/brief.rs".to_owned()])

@@ -22,6 +22,23 @@ impl WorkDb {
             .unwrap_or_default())
     }
 
+    /// Resolve review context without binding a revision to a PR of its own.
+    pub fn pr_url_for_review(&self, item: &WorkItem) -> Option<String> {
+        match item {
+            WorkItem::Task(task) | WorkItem::Chore(task) => task
+                .pr_url
+                .as_deref()
+                .filter(|url| !url.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    (task.kind == TaskKind::Revision)
+                        .then(|| self.get_revision_chain_root_pr_url(&task.id))
+                        .flatten()
+                }),
+            _ => None,
+        }
+    }
+
     /// For a `revision` task, walk the parent chain to the chain root and
     /// return the chain root's bound `pr_url`, or `None` if the chain root
     /// cannot be resolved or has no bound PR yet.

@@ -121,6 +121,10 @@ fn in_review_revision_redispatch_reviews_the_chain_roots_pr() {
     assert_eq!(execution.kind, ExecutionKind::PrReview);
     assert_eq!(execution.work_item_id, revision);
     assert_eq!(
+        fx.db.pr_url_for_review(&fx.db.get_work_item(&revision).unwrap()),
+        Some(root_pr.clone())
+    );
+    assert_eq!(
         fx.task(&revision).pr_url,
         None,
         "the revision is not given a PR of its own"
