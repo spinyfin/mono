@@ -600,7 +600,7 @@ class PipelineTest(unittest.TestCase):
         script = (BUILDKITE / 'steps' / 'mac-app-build.sh').read_text()
         built = set()
         for line in script.splitlines():
-            if line.startswith('bazel_verify_only '):
+            if line.strip().startswith('bazel_verify_only '):
                 built.update(word for word in line.split() if word.startswith('//'))
         self.assertEqual(built, set(decision.ROOT_PATTERNS))
 
