@@ -96,6 +96,8 @@ enum ControlId {
     StableStop {
         grace_ms: u32,
     },
+    /// A workspace cleanup stop: its id is `cleanup-workspace-{run_id}`.
+    StableCleanup,
     Refreshing(String),
 }
 
@@ -463,6 +465,14 @@ impl SpokeHostAdapter {
                     .send_stable(self.host_name(), name, id, Some(run_of(&assignment)), body, deadline)
                     .await
             }
+            ControlId::StableCleanup => {
+                let id = self
+                    .stable_control_id(format!("cleanup-workspace-{}", assignment.run_id))
+                    .await?;
+                self.hub
+                    .send_stable(self.host_name(), name, id, Some(run_of(&assignment)), body, deadline)
+                    .await
+            }
             ControlId::Fresh => {
                 let id = self.hub.unique_id(name, &assignment.run_id);
                 self.hub
@@ -551,15 +561,37 @@ impl SpokeHostAdapter {
     pub(crate) async fn ctl_stop(&self, execution_id: &str, grace: Duration) -> Result<ControlOutcome> {
         let grace_ms = grace.as_millis().min(u128::from(MAX_STOP_GRACE_MS)) as u32;
         let deadline = self.hub.config.command_deadline + Duration::from_millis(u64::from(grace_ms));
+        self.stop_command(
+            execution_id,
+            deadline,
+            command::Body::Stop(Stop { grace_ms }),
+            ControlId::StableStop { grace_ms },
+        )
+        .await
+    }
+
+    /// A stop that also makes the owning host sweep the run's processes and
+    /// prove the workspace holds no other occupant before answering `Delivered`.
+    pub(crate) async fn ctl_cleanup_workspace(&self, execution_id: &str) -> Result<ControlOutcome> {
+        self.stop_command(
+            execution_id,
+            self.hub.config.command_deadline,
+            command::Body::CleanupWorkspace(Empty {}),
+            ControlId::StableCleanup,
+        )
+        .await
+    }
+
+    async fn stop_command(
+        &self,
+        execution_id: &str,
+        deadline: Duration,
+        body: command::Body,
+        control_id: ControlId,
+    ) -> Result<ControlOutcome> {
         Ok(
             match self
-                .control_with(
-                    execution_id,
-                    "stop",
-                    deadline,
-                    command::Body::Stop(Stop { grace_ms }),
-                    ControlId::StableStop { grace_ms },
-                )
+                .control_with(execution_id, "stop", deadline, body, control_id)
                 .await?
             {
                 Ok(result) => Self::control_outcome(result),

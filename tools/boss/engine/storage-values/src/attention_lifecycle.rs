@@ -255,9 +255,10 @@ pub const ATTENTION_LIFECYCLES: &[AttentionLifecycle] = &[
         LEASE_UNRELEASED_ATTENTION_KIND,
         ClearedBy::ProducerReconciles,
         "A finished run's lease is held (worker death is unconfirmed, process cleanup failed or left \
-         occupants, or a remote worker could not be confirmed gone). \
-         The release path resolves it when the lease returns; a run starting elsewhere proves nothing \
-         about this lease.",
+         occupants, the leftover-lease sweep still sees a terminal row with a present pane—a live \
+         registration or a recorded shell PID whose death is unconfirmed—or a remote worker could not \
+         be confirmed gone). The release path resolves it when the lease returns; a run starting \
+         elsewhere proves nothing about this lease.",
     ),
     entry(
         LEASE_RECOVERY_UNAVAILABLE_ATTENTION_KIND,

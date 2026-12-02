@@ -31,6 +31,9 @@ fn answer_as(command: &Command, lease: serde_json::Value) -> Option<CommandResul
     if matches!(command.body, Some(command::Body::Spawn(_))) {
         return Some(ok(command, Some(pane(PaneLife::Alive))));
     }
+    if matches!(command.body, Some(command::Body::CleanupWorkspace(_))) {
+        return Some(ok(command, Some(pane(PaneLife::Exited))));
+    }
     let command::Body::Workspace(op) = command.body.as_ref()? else {
         return None;
     };

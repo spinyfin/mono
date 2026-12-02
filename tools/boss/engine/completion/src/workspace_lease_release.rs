@@ -30,6 +30,8 @@ pub use boss_engine_storage_values::attention_kinds::{
 
 pub use boss_engine_storage_values::attention_kinds::LEASE_RELEASE_FAILED_ATTENTION_KIND;
 
+pub use boss_engine_storage_values::attention_kinds::UNOWNED_OCCUPANTS_RELEASED_ATTENTION_KIND;
+
 use boss_engine_recovery::execution_bookmark::BoundaryOwnership;
 pub use boss_engine_recovery::execution_bookmark::WorkspaceTipSource;
 use boss_execution_contracts::{CubeClient, CubeWorkspaceStatus, HostAdapter};
@@ -341,6 +343,15 @@ pub struct EmptyOccupancy;
 impl WorkspaceOccupancy for EmptyOccupancy {
     fn occupancy(&self, _: &Path) -> Occupancy {
         Occupancy::Empty
+    }
+}
+
+/// Always-occupied occupancy, for tests that inject a process in the workspace.
+pub struct OccupiedOccupancy;
+
+impl WorkspaceOccupancy for OccupiedOccupancy {
+    fn occupancy(&self, _: &Path) -> Occupancy {
+        Occupancy::Occupied
     }
 }
 
@@ -742,7 +753,7 @@ async fn probe_occupancy(
         return (Occupancy::Unknown, None);
     }
     if local && let Some(cleanup) = occupancy.cleanup(db, execution) {
-        return match cleanup.await {
+        return match bound_unowned_occupants(db, execution, cleanup.await) {
             Ok(status) => (status, None),
             Err(err) => {
                 tracing::error!(execution_id = %execution.id, lease_id, error = %err, "workspace process cleanup failed");
@@ -804,6 +815,21 @@ fn occupancy_keep_attention(
     }
 }
 
+/// Durable evidence that a remote worker's lease is being kept, so a recovery
+/// successor fails with a reason once its bounded wait ends instead of holding
+/// forever. Lowered by the release path when the lease returns.
+pub fn keep_remote_lease(db: &WorkDb, execution: &WorkExecution, host_id: Option<&str>, reason: &str) {
+    raise_attention(
+        db,
+        execution,
+        LEASE_UNRELEASED_ATTENTION_KIND,
+        "Remote worker could not be confirmed gone",
+        &format!(
+            "Host {}: {reason}. The workspace lease stays held. Restore connectivity or inspect the worker on that host, then retry recovery.",
+            host_id.unwrap_or("(unrecorded)")
+        ),
+    );
+}
 pub fn raise_attention(db: &WorkDb, execution: &WorkExecution, kind: &str, title: &str, body: &str) {
     match db.list_attention_items(&execution.id) {
         Ok(items) if items.iter().any(|item| item.kind == kind && item.status == "open") => {
@@ -869,8 +895,8 @@ pub fn resolve_unreleased_attention(db: &WorkDb, execution_id: &str) {
 }
 
 /// How long after a run ended unowned occupants may keep its lease. Owned
-/// processes are TERM/KILLed within one cleanup pass (grace 5 s, measured at
-/// tens of milliseconds for a TERM-able child) and the sweep retries every
+/// processes are TERM/KILLed within one cleanup pass (grace 5 s; detached-shell
+/// cleanup has been measured at a 316 ms peak) and the sweep retries every
 /// minute, so a process that survives ten sweeps is not a registration race: it
 /// has no owner that will ever claim it.
 pub const UNOWNED_OCCUPANT_BOUND_SECS: i64 = 10 * 60;
@@ -882,6 +908,84 @@ pub fn settled_for(execution: &WorkExecution, secs: i64) -> bool {
             .duration_since(std::time::UNIX_EPOCH)
             .is_ok_and(|now| i64::try_from(now.as_secs()).is_ok_and(|now| now - finished >= secs))
     })
+}
+
+/// What an owning host's process cleanup left in a workspace, in plain data so
+/// the local scan and the remote report classify through one function.
+pub struct OccupantReport<'a> {
+    pub occupants: &'a [u32],
+    pub owners: &'a std::collections::BTreeMap<String, Vec<u32>>,
+    /// Owned processes that survived TERM/KILL.
+    pub remaining: &'a [u32],
+    /// Processes whose identity could not be read.
+    pub unknown: &'a [u32],
+}
+
+/// True when `owner` is a non-terminal execution, or a terminal one for which
+/// `terminal_owner_alive` still finds the process that carried its identity.
+/// An owner that resolves to no execution is not live.
+pub async fn owner_still_live<F, Fut>(db: &WorkDb, owner: &str, terminal_owner_alive: &F) -> Result<bool>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<bool>>,
+{
+    let Ok(old) = db.get_execution(owner) else {
+        return Ok(false);
+    };
+    if !old.status.is_terminal() {
+        return Ok(true);
+    }
+    terminal_owner_alive(owner.to_owned()).await
+}
+
+/// Classify a cleanup report into the occupancy verdict, identically for local
+/// and remote workspaces. Empty proves the workspace empty. Occupants that all
+/// belong to owners no live run claims are
+/// [`boss_execution_contracts::UnownedOccupants`] (the bounded release applies);
+/// occupants of a live run are [`boss_execution_contracts::WorkspaceOccupied`];
+/// surviving owned or unreadable processes are a plain error that keeps the
+/// lease. `terminal_owner_alive` decides whether a terminal owner's recorded
+/// shell is still running; a host that cannot see it answers `false`.
+pub async fn classify_occupants<F, Fut>(
+    db: &WorkDb,
+    report: OccupantReport<'_>,
+    terminal_owner_alive: F,
+) -> Result<Occupancy>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<bool>>,
+{
+    let mut live_owners = std::collections::BTreeMap::new();
+    let mut stale_owners = Vec::new();
+    for (owner, pids) in report.owners {
+        if owner_still_live(db, owner, &terminal_owner_alive).await? {
+            live_owners.insert(owner.clone(), pids.clone());
+        } else {
+            stale_owners.push(owner.clone());
+        }
+    }
+    anyhow::ensure!(
+        report.remaining.is_empty() && report.unknown.is_empty(),
+        "workspace occupants {:?} (owners {:?}); surviving owned processes {:?}; unreadable processes {:?}",
+        report.occupants,
+        live_owners,
+        report.remaining,
+        report.unknown
+    );
+    if !live_owners.is_empty() {
+        return Err(boss_execution_contracts::WorkspaceOccupied {
+            occupants: report.occupants.to_vec(),
+            owners: live_owners.into_keys().collect(),
+        }
+        .into());
+    }
+    if report.occupants.is_empty() {
+        return Ok(Occupancy::Empty);
+    }
+    Err(anyhow::Error::from(boss_execution_contracts::UnownedOccupants {
+        occupants: report.occupants.to_vec(),
+    })
+    .context(format!("unowned run ids {stale_owners:?}")))
 }
 
 /// Apply the bounded release for unowned occupants to an owning host's cleanup
@@ -914,7 +1018,7 @@ pub fn bound_unowned_occupants(db: &WorkDb, execution: &WorkExecution, result: R
         boss_engine_storage_values::attention_kinds::UNOWNED_OCCUPANTS_RELEASED_ATTENTION_KIND,
         "Workspace lease released with unowned processes inside",
         &format!(
-            "Processes {:?} were still running in {workspace} more than {UNOWNED_OCCUPANT_BOUND_SECS} seconds after this run ended. No run claims them, so the engine did not signal them, and the lease was returned rather than held indefinitely. Inspect them on the owning host and stop them if they are stale.",
+            "Processes {:?} were still running in {workspace} more than {UNOWNED_OCCUPANT_BOUND_SECS} seconds after this run ended. No live run claims them, so the engine did not signal them, and the lease was returned rather than held indefinitely. Inspect them on the owning host and stop them if they are stale. {err:#}",
             unowned.occupants
         ),
     );

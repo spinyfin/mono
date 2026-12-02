@@ -130,7 +130,8 @@ mod commands {
                     command::Body::Spawn(_)
                     | command::Body::Adopt(_)
                     | command::Body::Deliver(_)
-                    | command::Body::Stop(_),
+                    | command::Body::Stop(_)
+                    | command::Body::CleanupWorkspace(_),
                 ) => match &supervisor {
                     Some(supervisor) => match boss_spoke_ingress::provision_rejection(gateway, &command, &observed) {
                         None => supervisor.execute(&command, interrupted, observed.wall_unix_ms).await,

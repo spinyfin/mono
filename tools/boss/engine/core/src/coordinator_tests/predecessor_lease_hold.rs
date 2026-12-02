@@ -840,7 +840,7 @@ async fn terminal_remote_predecessor_with_unreachable_host_fails_the_successor_a
     assert_eq!(
         s.db().get_execution(&successor.id).unwrap().status,
         ExecutionStatus::Ready,
-        "an unswept local predecessor is waited for"
+        "a successor created after the predecessor was already old still gets the full bound"
     );
     assert_eq!(s.wait_reason(&successor.id).as_deref(), Some(HOLD_REASON));
 
@@ -870,7 +870,7 @@ async fn terminal_remote_predecessor_with_unreachable_host_fails_the_successor_a
         &s.stalled(),
         boss_engine_storage_values::attention_kinds::LEASE_RELEASE_FAILED_ATTENTION_KIND,
         "Workspace lease release failed",
-        "remote unavailable",
+        "cube unavailable",
     );
     s.drain().await;
     assert_eq!(
@@ -892,6 +892,39 @@ async fn terminal_remote_predecessor_with_unreachable_host_fails_the_successor_a
     assert_eq!(
         s.db().get_execution(&successor.id).unwrap().status,
         ExecutionStatus::Failed
+    );
+    assert_eq!(s.wait_reason(&successor.id), None);
+}
+
+#[tokio::test]
+async fn terminal_local_predecessor_with_no_cleanup_item_fails_the_successor_after_the_bound() {
+    // A local predecessor that left no cleanup item still ends the wait after
+    // the bound from the later of its finished_at and the successor's first hold.
+    let s = Stalled::new(true).await;
+    s.db().mark_execution_orphaned(&s.stalled_id, "worker gone").unwrap();
+    let successor = s
+        .db()
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(s.stalled().work_item_id)
+                .build(),
+        )
+        .unwrap();
+    age_predecessor(&s);
+    s.drain().await;
+    assert_eq!(
+        s.db().get_execution(&successor.id).unwrap().status,
+        ExecutionStatus::Ready,
+        "a successor created after the predecessor was already old still gets the full bound"
+    );
+    assert_eq!(s.wait_reason(&successor.id).as_deref(), Some(HOLD_REASON));
+
+    age_waits(&s);
+    s.drain().await;
+    assert_eq!(
+        s.db().get_execution(&successor.id).unwrap().status,
+        ExecutionStatus::Failed,
+        "a local predecessor with no cleanup item fails the successor after the bound"
     );
     assert_eq!(s.wait_reason(&successor.id), None);
 }
