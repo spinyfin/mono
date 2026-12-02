@@ -567,7 +567,6 @@ The window is by when a review batch was created. Without `--experiment` there i
 
 **Size eligibility.** Every post-merge batch is also split by whether the post-merge size-eligibility rule (more than 1000 changed lines or 25 changed files, or 2 or more complexity flags and at least 400 changed lines) would still admit it. In the control arm, the _critical-or-high follow-ups merged_ in the `would be excluded` row is the guardrail for that rule: fixes it would have given up. Missing classification or size metadata goes in an `unknown size` bucket, so it does not inflate exclusions.
 
-
 ## Rules for every experiment
 
 - **A hard failure stops an experiment at once.** A treated run that cannot start, loses its hooks, or ends in a state the engine cannot classify is a reason to turn the key off without waiting for a count.
