@@ -297,7 +297,7 @@ fn eligible_drivers_for(
 /// that the same row always gets the same answer. Truncation to the first
 /// 8 bytes (big-endian) before `% 100` introduces negligible bias for this
 /// non-adversarial use.
-fn hash_bucket(work_item_id: &str) -> u8 {
+pub(crate) fn hash_bucket(work_item_id: &str) -> u8 {
     let digest = Sha256::digest(work_item_id.as_bytes());
     let mut first8 = [0u8; 8];
     first8.copy_from_slice(&digest[..8]);

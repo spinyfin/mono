@@ -55,7 +55,7 @@ use serde::{Deserialize, Serialize};
 
 mod experiments;
 pub use experiments::{
-    BATCHED_SEARCH_EXPERIMENT, BLOCKING_WAITS_AB_SPLIT_FLAG, BLOCKING_WAITS_EXPERIMENT,
+    ApplicableDrivers, BATCHED_SEARCH_EXPERIMENT, BLOCKING_WAITS_AB_SPLIT_FLAG, BLOCKING_WAITS_EXPERIMENT,
     CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG, CI_FIX_STANDARD_TIER_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG,
     CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, DELTA_REREVIEW_AB_SPLIT_FLAG, DELTA_REREVIEW_EXPERIMENT,
     EXPERIMENT_FLAG_CATEGORY, EXPERIMENTS, ExperimentArm, ExperimentArmSet, ExperimentLane, ExperimentListState,
@@ -66,8 +66,9 @@ pub use experiments::{
     REVISION_GATE_BAR_AB_SPLIT_FLAG, REVISION_GATE_BAR_EXPERIMENT, RetiredExperiment, RetiredExperimentOutcome,
     SUPERVISOR_STANDARD_TIER_AB_SPLIT_FLAG, SUPERVISOR_STANDARD_TIER_EXPERIMENT, TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG,
     TERSE_WORKER_OUTPUT_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG, TREATMENT_BUCKET_LIMIT, WORKER_AUTOCOMPACT_EXPERIMENT,
-    ab_split_flag_name, assign_arm, experiment_state, is_retired_experiment, is_valid_key, list_experiments,
-    resolve_arms, resolve_coordinator_arms, retired_experiment,
+    ab_split_flag_name, assign_arm, experiment_applicable_drivers, experiment_state, is_retired_experiment,
+    is_valid_key, list_experiments, resolve_arms, resolve_arms_for_driver, resolve_coordinator_arms,
+    retired_experiment,
 };
 
 /// One feature flag entry in the registry. The registry is the
@@ -779,6 +780,7 @@ struct FileShape {
 /// flag name; falls back to the registry default for any flag not in
 /// the map. Backed by a TOML file the engine reads at boot and
 /// rewrites on every `set`.
+#[derive(Debug)]
 pub struct FeatureFlagsStore {
     path: PathBuf,
     state: Mutex<HashMap<String, bool>>,

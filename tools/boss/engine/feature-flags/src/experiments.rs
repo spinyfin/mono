@@ -171,6 +171,42 @@ impl ExperimentLane {
     }
 }
 
+/// Which drivers an experiment applies to.
+///
+/// A driver-scoped experiment only enrols PR families whose first launched
+/// execution runs on an applicable driver (other launches record
+/// [`ExperimentArm::NotApplicable`]), and the outcomes report compares
+/// treatment against control only within those drivers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplicableDrivers {
+    /// Affects launches across every driver, or pipeline stages independent of
+    /// which driver authored the PR (for example review batches or review
+    /// guides).
+    All,
+    /// Affects only PR families whose first launched execution runs on one of
+    /// these driver slugs.
+    Only(&'static [&'static str]),
+}
+
+impl ApplicableDrivers {
+    /// Whether `driver` is inside this experiment's applicable set.
+    pub fn includes(self, driver: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(drivers) => drivers.contains(&driver),
+        }
+    }
+
+    /// The explicit applicable driver slugs when driver-scoped, or `None` when
+    /// all drivers apply.
+    pub fn drivers(self) -> Option<&'static [&'static str]> {
+        match self {
+            Self::All => None,
+            Self::Only(drivers) => Some(drivers),
+        }
+    }
+}
+
 /// One experiment's registry entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExperimentSpec {
@@ -197,11 +233,21 @@ pub struct ExperimentSpec {
     /// invisible there. Every registered value must name a known stage; the
     /// usage-report crate's tests enforce it.
     pub primary_stage: &'static str,
+    /// Which drivers this experiment's treatment actually affects.
+    pub applicable_drivers: ApplicableDrivers,
 }
 
 /// Name of the flag that switches `key` between half of families and all.
 pub fn ab_split_flag_name(key: &str) -> String {
     format!("{key}_ab_split")
+}
+
+/// Applicable drivers declared for a key in the complete experiment registry.
+pub fn experiment_applicable_drivers(key: &str) -> ApplicableDrivers {
+    EXPERIMENT_REGISTRY
+        .iter()
+        .find(|spec| spec.key == key)
+        .map_or(ApplicableDrivers::All, |spec| spec.applicable_drivers)
 }
 
 macro_rules! central_experiments {
@@ -225,6 +271,7 @@ central_experiments! {
         requires: &[],
         splits: true,
         primary_stage: "review_guide",
+        applicable_drivers: ApplicableDrivers::All,
     }),
     (40, ExperimentSpec {
         key: DELTA_REREVIEW_EXPERIMENT,
@@ -232,6 +279,7 @@ central_experiments! {
         requires: &["review_batch_fanout"],
         splits: true,
         primary_stage: "pre_merge_review",
+        applicable_drivers: ApplicableDrivers::All,
     }),
     (50, ExperimentSpec {
         key: CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
@@ -239,6 +287,7 @@ central_experiments! {
         requires: &[],
         splits: true,
         primary_stage: "filed_work",
+        applicable_drivers: ApplicableDrivers::Only(&["claude"]),
     }),
     (60, ExperimentSpec {
         key: SUPERVISOR_STANDARD_TIER_EXPERIMENT,
@@ -246,6 +295,7 @@ central_experiments! {
         requires: &[],
         splits: true,
         primary_stage: "review_supervisor",
+        applicable_drivers: ApplicableDrivers::All,
     }),
     (70, ExperimentSpec {
         key: CI_FIX_STANDARD_TIER_EXPERIMENT,
@@ -253,6 +303,7 @@ central_experiments! {
         requires: &[],
         splits: true,
         primary_stage: "ci_fix_revision",
+        applicable_drivers: ApplicableDrivers::All,
     }),
     (80, ExperimentSpec {
         key: INVESTIGATION_ROUTING_EXPERIMENT,
@@ -260,6 +311,7 @@ central_experiments! {
         requires: &[],
         splits: true,
         primary_stage: "filed_work",
+        applicable_drivers: ApplicableDrivers::Only(&["claude"]),
     }),
     (90, ExperimentSpec {
         key: POST_MERGE_REVIEW_SLIM_EXPERIMENT,
@@ -267,6 +319,7 @@ central_experiments! {
         requires: &["review_batch_fanout"],
         splits: true,
         primary_stage: "post_merge_review",
+        applicable_drivers: ApplicableDrivers::All,
     }),
     (100, ExperimentSpec {
         key: REVISION_GATE_BAR_EXPERIMENT,
@@ -274,6 +327,7 @@ central_experiments! {
         requires: &[],
         splits: true,
         primary_stage: "review_finding_revision",
+        applicable_drivers: ApplicableDrivers::All,
     }),
     (110, ExperimentSpec {
         key: MIN_REVIEW_CHANGED_LINES_EXPERIMENT,
@@ -281,6 +335,7 @@ central_experiments! {
         requires: &[],
         splits: true,
         primary_stage: "pre_merge_review",
+        applicable_drivers: ApplicableDrivers::All,
     }),
     (120, ExperimentSpec {
         key: BLOCKING_WAITS_EXPERIMENT,
@@ -288,6 +343,7 @@ central_experiments! {
         requires: &[],
         splits: true,
         primary_stage: "filed_work",
+        applicable_drivers: ApplicableDrivers::Only(&["claude", "codex"]),
     }),
     (130, ExperimentSpec {
         key: TERSE_WORKER_OUTPUT_EXPERIMENT,
@@ -295,6 +351,7 @@ central_experiments! {
         requires: &[],
         splits: true,
         primary_stage: "filed_work",
+        applicable_drivers: ApplicableDrivers::All,
     }),
 }
 
@@ -380,6 +437,11 @@ pub enum ExperimentArm {
     /// been turned off by a later run's. Such executions, and their families,
     /// are left out of every comparison.
     Stopped,
+    /// The experiment was running at this execution's first launch, but the
+    /// family's first launched execution ran on a driver outside the
+    /// experiment's [`ApplicableDrivers`]. Never treated and never counted as
+    /// control.
+    NotApplicable,
 }
 
 impl ExperimentArm {
@@ -389,6 +451,7 @@ impl ExperimentArm {
             Self::Control => "control",
             Self::Treatment => "treatment",
             Self::Stopped => "stopped",
+            Self::NotApplicable => "not_applicable",
         }
     }
 
@@ -398,6 +461,7 @@ impl ExperimentArm {
             "control" => Some(Self::Control),
             "treatment" => Some(Self::Treatment),
             "stopped" => Some(Self::Stopped),
+            "not_applicable" => Some(Self::NotApplicable),
             _ => None,
         }
     }
@@ -466,10 +530,7 @@ pub enum ExperimentListState {
 /// One registered experiment and its state, for the experiment listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExperimentListing {
-    pub key: &'static str,
-    pub lane: Option<ExperimentLane>,
-    pub requires: &'static [&'static str],
-    pub splits: bool,
+    pub spec: ExperimentSpec,
     pub state: ExperimentListState,
 }
 
@@ -494,13 +555,7 @@ pub fn list_experiments(specs: &[ExperimentSpec], flag: &dyn Fn(&str) -> bool) -
                 ExperimentState::Split => ExperimentListState::Split,
                 ExperimentState::All => ExperimentListState::All,
             };
-            ExperimentListing {
-                key: spec.key,
-                lane: spec.lane,
-                requires: spec.requires,
-                splits: spec.splits,
-                state,
-            }
+            ExperimentListing { spec: *spec, state }
         })
         .collect()
 }
@@ -517,7 +572,7 @@ pub fn assign_arm(state: ExperimentState, bucket: u8) -> Option<ExperimentArm> {
 }
 
 /// The arm set a family launches under: an entry for every running experiment
-/// in `specs` and none for the rest.
+/// in `specs` and none for the rest, without filtering by driver.
 ///
 /// `bucket_for_key` returns the family's bucket for one experiment key. Two
 /// keys hash differently, so two experiments' assignments are independent of
@@ -527,15 +582,35 @@ pub fn resolve_arms(
     flag: &dyn Fn(&str) -> bool,
     bucket_for_key: &dyn Fn(&str) -> u8,
 ) -> ExperimentArmSet {
+    resolve_arms_for_driver(specs, None, flag, bucket_for_key)
+}
+
+/// The arm set a family whose first launch runs on `driver` launches under: an
+/// entry for every running experiment in `specs` and none for the rest.
+///
+/// When `driver` is `Some(slug)` and a running experiment's
+/// [`ExperimentSpec::applicable_drivers`] does not include `slug`, the launch
+/// records [`ExperimentArm::NotApplicable`] without drawing an arm from
+/// `bucket_for_key`.
+pub fn resolve_arms_for_driver(
+    specs: &[ExperimentSpec],
+    driver: Option<&str>,
+    flag: &dyn Fn(&str) -> bool,
+    bucket_for_key: &dyn Fn(&str) -> u8,
+) -> ExperimentArmSet {
     specs
         .iter()
         .filter_map(|spec| {
             let state = experiment_state(specs, spec.key, flag);
-            let bucket = if state.is_running() {
-                bucket_for_key(spec.key)
-            } else {
-                0
-            };
+            if !state.is_running() {
+                return None;
+            }
+            if let Some(driver) = driver
+                && !spec.applicable_drivers.includes(driver)
+            {
+                return Some((spec.key, ExperimentArm::NotApplicable));
+            }
+            let bucket = bucket_for_key(spec.key);
             assign_arm(state, bucket).map(|arm| (spec.key, arm))
         })
         .collect()
@@ -625,7 +700,7 @@ impl ExperimentArmSet {
     }
 
     /// Rewrite every key for which `is_running` is false to
-    /// [`ExperimentArm::Stopped`], whichever arm it held.
+    /// [`ExperimentArm::Stopped`], whichever enrolled arm it held.
     ///
     /// Control is rewritten as well as treatment so both arms lose such
     /// executions alike. A key that is already stopped stays stopped, even if
@@ -634,17 +709,20 @@ impl ExperimentArmSet {
     /// (adopted or dropped) experiment's key keeps its recorded arm because
     /// that arm is history, not a stopped experiment:
     /// [`FeatureFlagsStore::stop_experiments_not_running`] treats those keys
-    /// as still running.
+    /// as still running. A key recorded as [`ExperimentArm::NotApplicable`]
+    /// stays `not_applicable`, because the family was never enrolled in the
+    /// experiment.
     pub fn stop_where_not_running(&mut self, mut is_running: impl FnMut(&str) -> bool) {
         for (key, arm) in &mut self.0 {
-            if *arm != ExperimentArm::Stopped && !is_running(key) {
+            if !matches!(*arm, ExperimentArm::Stopped | ExperimentArm::NotApplicable) && !is_running(key) {
                 *arm = ExperimentArm::Stopped;
             }
         }
     }
 
-    /// Canonical text: a JSON object from key to `control`, `treatment` or
-    /// `stopped`, keys sorted, no whitespace. `{}` for the empty set.
+    /// Canonical text: a JSON object from key to `control`, `treatment`,
+    /// `stopped` or `not_applicable`, keys sorted, no whitespace. `{}` for the
+    /// empty set.
     pub fn encode(&self) -> String {
         let members: Vec<String> = self
             .0
@@ -758,10 +836,27 @@ impl FeatureFlagsStore {
         assign_arm(self.experiment_state(key), bucket) == Some(ExperimentArm::Treatment)
     }
 
-    /// The arm set a family launches under right now. `bucket_for_key` is the
-    /// family's bucket for one experiment key.
+    /// The arm set a family launches under right now, without filtering by
+    /// driver. `bucket_for_key` is the family's bucket for one experiment key.
     pub fn resolve_experiment_arms(&self, bucket_for_key: impl Fn(&str) -> u8) -> ExperimentArmSet {
         resolve_arms(&EXPERIMENT_REGISTRY, &|name| self.is_enabled(name), &bucket_for_key)
+    }
+
+    /// The arm set a family whose first launch runs on `driver` launches under
+    /// right now. Running experiments whose [`ApplicableDrivers`] exclude
+    /// `driver` record [`ExperimentArm::NotApplicable`] instead of drawing an
+    /// arm.
+    pub fn resolve_experiment_arms_for_driver(
+        &self,
+        driver: &str,
+        bucket_for_key: impl Fn(&str) -> u8,
+    ) -> ExperimentArmSet {
+        resolve_arms_for_driver(
+            EXPERIMENTS,
+            Some(driver),
+            &|name| self.is_enabled(name),
+            &bucket_for_key,
+        )
     }
 
     /// The arm set the coordinator session launches under right now.
@@ -792,6 +887,7 @@ mod tests {
         requires: &[],
         splits: true,
         primary_stage: "filed_work",
+        applicable_drivers: ApplicableDrivers::All,
     };
     const BETA: ExperimentSpec = ExperimentSpec {
         key: "beta",
@@ -799,6 +895,7 @@ mod tests {
         requires: &[],
         splits: true,
         primary_stage: "filed_work",
+        applicable_drivers: ApplicableDrivers::All,
     };
     const GAMMA: ExperimentSpec = ExperimentSpec {
         key: "gamma",
@@ -806,6 +903,7 @@ mod tests {
         requires: &["review_batch_fanout"],
         splits: true,
         primary_stage: "filed_work",
+        applicable_drivers: ApplicableDrivers::All,
     };
     const DELTA: ExperimentSpec = ExperimentSpec {
         key: "delta",
@@ -813,6 +911,7 @@ mod tests {
         requires: &[],
         splits: false,
         primary_stage: "filed_work",
+        applicable_drivers: ApplicableDrivers::All,
     };
     const SPECS: &[ExperimentSpec] = &[ALPHA, BETA, GAMMA, DELTA];
 
@@ -830,6 +929,7 @@ mod tests {
         requires: &[],
         splits: false,
         primary_stage: "filed_work",
+        applicable_drivers: ApplicableDrivers::All,
     };
 
     #[test]
@@ -856,6 +956,7 @@ mod tests {
             requires: &[],
             splits: true,
             primary_stage: "filed_work",
+            applicable_drivers: ApplicableDrivers::All,
         };
         let specs = [split_coord];
         let on = [TOKEN_EXPERIMENTS_FLAG, "coord_split", "coord_split_ab_split"];
@@ -984,6 +1085,7 @@ mod tests {
             requires: &["other_flag"],
             splits: false,
             primary_stage: "filed_work",
+            applicable_drivers: ApplicableDrivers::All,
         };
         const LATER: ExperimentSpec = ExperimentSpec {
             key: "later",
@@ -991,6 +1093,7 @@ mod tests {
             requires: &[],
             splits: false,
             primary_stage: "filed_work",
+            applicable_drivers: ApplicableDrivers::All,
         };
         let specs = [NEEDS_FLAG, LATER];
         let on = [TOKEN_EXPERIMENTS_FLAG, "needs_flag", "later"];
@@ -1016,7 +1119,7 @@ mod tests {
     fn listed(on: &[&str], key: &str) -> ExperimentListState {
         list_experiments(SPECS, &|name| on.contains(&name))
             .into_iter()
-            .find(|listing| listing.key == key)
+            .find(|listing| listing.spec.key == key)
             .unwrap_or_else(|| panic!("{key} is listed"))
             .state
     }
@@ -1024,11 +1127,11 @@ mod tests {
     #[test]
     fn the_listing_names_every_experiment_in_registration_order() {
         let listings = list_experiments(SPECS, &|_| false);
-        let keys: Vec<_> = listings.iter().map(|listing| listing.key).collect();
+        let keys: Vec<_> = listings.iter().map(|listing| listing.spec.key).collect();
         assert_eq!(keys, ["alpha", "beta", "gamma", "delta"]);
-        assert_eq!(listings[0].lane, Some(ExperimentLane::WorkerPrompt));
-        assert_eq!(listings[2].requires, ["review_batch_fanout"]);
-        assert!(!listings[3].splits);
+        assert_eq!(listings[0].spec.lane, Some(ExperimentLane::WorkerPrompt));
+        assert_eq!(listings[2].spec.requires, ["review_batch_fanout"]);
+        assert!(!listings[3].spec.splits);
         assert!(listings.iter().all(|listing| listing.state == ExperimentListState::Off));
     }
 
@@ -1070,7 +1173,7 @@ mod tests {
             store
                 .list_experiments()
                 .into_iter()
-                .find(|listing| listing.key == CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT)
+                .find(|listing| listing.spec.key == CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT)
                 .expect("claude_lean_environment is registered")
         };
         assert_eq!(listing().state, ExperimentListState::Off);
@@ -1319,7 +1422,7 @@ mod tests {
         assert!(
             list_experiments(EXPERIMENTS, &|_| true)
                 .iter()
-                .all(|listing| listing.key != BATCHED_SEARCH_EXPERIMENT)
+                .all(|listing| listing.spec.key != BATCHED_SEARCH_EXPERIMENT)
         );
     }
 
@@ -1382,6 +1485,7 @@ mod tests {
         requires: &[],
         splits: false,
         primary_stage: "filed_work",
+        applicable_drivers: ApplicableDrivers::All,
     };
     const COORD_BETA: ExperimentSpec = ExperimentSpec {
         key: "coord_beta",
@@ -1389,6 +1493,7 @@ mod tests {
         requires: &[],
         splits: false,
         primary_stage: "filed_work",
+        applicable_drivers: ApplicableDrivers::All,
     };
     const COORD_SPLIT: ExperimentSpec = ExperimentSpec {
         key: "coord_split",
@@ -1396,6 +1501,7 @@ mod tests {
         requires: &[],
         splits: true,
         primary_stage: "filed_work",
+        applicable_drivers: ApplicableDrivers::All,
     };
     const COORD_SPECS: &[ExperimentSpec] = &[COORD_ALPHA, COORD_BETA, ALPHA, DELTA];
 
@@ -1943,5 +2049,97 @@ mod tests {
             store.experiment_state(TERSE_WORKER_OUTPUT_EXPERIMENT),
             ExperimentState::Off
         );
+    }
+
+    #[test]
+    fn every_registered_experiment_declares_expected_applicable_drivers() {
+        let expected: &[(&str, ApplicableDrivers)] = &[
+            (REVIEW_GUIDE_WHEN_READY_EXPERIMENT, ApplicableDrivers::All),
+            (DELTA_REREVIEW_EXPERIMENT, ApplicableDrivers::All),
+            (CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ApplicableDrivers::Only(&["claude"])),
+            (SUPERVISOR_STANDARD_TIER_EXPERIMENT, ApplicableDrivers::All),
+            (CI_FIX_STANDARD_TIER_EXPERIMENT, ApplicableDrivers::All),
+            (INVESTIGATION_ROUTING_EXPERIMENT, ApplicableDrivers::Only(&["claude"])),
+            (POST_MERGE_REVIEW_SLIM_EXPERIMENT, ApplicableDrivers::All),
+            (REVISION_GATE_BAR_EXPERIMENT, ApplicableDrivers::All),
+            (MIN_REVIEW_CHANGED_LINES_EXPERIMENT, ApplicableDrivers::All),
+            (BLOCKING_WAITS_EXPERIMENT, ApplicableDrivers::Only(&["claude", "codex"])),
+            (TERSE_WORKER_OUTPUT_EXPERIMENT, ApplicableDrivers::All),
+        ];
+        assert_eq!(EXPERIMENTS.len(), expected.len());
+        for (key, drivers) in expected {
+            assert_eq!(experiment_applicable_drivers(key), *drivers, "{key}");
+        }
+        assert_eq!(
+            experiment_applicable_drivers("unregistered_key"),
+            ApplicableDrivers::All
+        );
+    }
+
+    #[test]
+    fn driver_scoped_resolution_records_not_applicable_without_drawing_an_arm() {
+        let (_tmp, store) = store();
+        store.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
+        store.set(REVIEW_GUIDE_WHEN_READY_EXPERIMENT, true).unwrap();
+        store.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
+        // Also test a split-off (All) driver-scoped experiment on an inapplicable driver.
+        store.set(INVESTIGATION_ROUTING_EXPERIMENT, true).unwrap();
+        store.set(INVESTIGATION_ROUTING_AB_SPLIT_FLAG, false).unwrap();
+
+        let grok_arms = store.resolve_experiment_arms_for_driver("grok", |key| {
+            assert_ne!(
+                key, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
+                "inapplicable driver must not draw a bucket for claude_lean_environment"
+            );
+            assert_ne!(
+                key, INVESTIGATION_ROUTING_EXPERIMENT,
+                "inapplicable driver must not draw a bucket for investigation_routing"
+            );
+            0
+        });
+        assert_eq!(
+            grok_arms.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
+            Some(ExperimentArm::NotApplicable)
+        );
+        assert!(!grok_arms.is_treated(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT));
+        assert_eq!(
+            grok_arms.get(INVESTIGATION_ROUTING_EXPERIMENT),
+            Some(ExperimentArm::NotApplicable)
+        );
+        assert!(!grok_arms.is_treated(INVESTIGATION_ROUTING_EXPERIMENT));
+        assert_eq!(
+            grok_arms.get(REVIEW_GUIDE_WHEN_READY_EXPERIMENT),
+            Some(ExperimentArm::Treatment),
+            "all-driver experiment still enrols grok"
+        );
+        // Round-trip encode/decode preserves not_applicable.
+        let encoded = grok_arms.encode();
+        assert_eq!(ExperimentArmSet::decode(&encoded).unwrap(), grok_arms);
+
+        // Claude launches draw treatment/control normally.
+        let claude_treated = store.resolve_experiment_arms_for_driver("claude", |_| 10);
+        assert_eq!(
+            claude_treated.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
+            Some(ExperimentArm::Treatment)
+        );
+        let claude_control = store.resolve_experiment_arms_for_driver("claude", |_| 90);
+        assert_eq!(
+            claude_control.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
+            Some(ExperimentArm::Control)
+        );
+    }
+
+    #[test]
+    fn stopping_an_experiment_keeps_not_applicable_instead_of_marking_stopped() {
+        let mut arms = ExperimentArmSet::new();
+        arms.insert(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ExperimentArm::NotApplicable);
+        arms.insert(BATCHED_SEARCH_EXPERIMENT, ExperimentArm::Treatment);
+        arms.stop_where_not_running(|_| false);
+        assert_eq!(
+            arms.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
+            Some(ExperimentArm::NotApplicable),
+            "a family that was never applicable must not turn into a stopped family"
+        );
+        assert_eq!(arms.get(BATCHED_SEARCH_EXPERIMENT), Some(ExperimentArm::Stopped));
     }
 }

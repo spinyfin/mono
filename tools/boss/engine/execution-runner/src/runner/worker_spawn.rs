@@ -111,15 +111,21 @@ pub struct WorkerSpawnOpts {
     /// Use explicit empty PR templates and manifest hints instead of probing local disk.
     #[builder(default)]
     pub remote_workspace: bool,
-    /// The experiment arms this launch runs under, resolved by the caller
-    /// before composing (see `experiment_arms::resolve_launch_experiment_arms`).
-    /// Composition turns them into plain prompt options and carries the set on
-    /// [`SpawnConfig::experiment_arms`], so the dispatch site records exactly
-    /// what was composed. The empty default is "nothing was running": a caller
-    /// that does not run experiments, such as the remote spawn path, records
-    /// `{}` and is never treated.
+    /// The experiment arms this launch runs under, when pre-resolved by the
+    /// caller (tests and remote spawns). Ignored when [`Self::feature_flags`]
+    /// is `Some`, in which case composition resolves arms once the launch
+    /// driver is known so driver-scoped experiments record `not_applicable`
+    /// for inapplicable families.
+    ///
+    /// Composition turns the resolved set into plain prompt options and carries
+    /// it on [`SpawnConfig::experiment_arms`], so the dispatch site and
+    /// `worker_launch_options` see the exact same set.
     #[builder(default)]
     pub experiment_arms: crate::feature_flags::ExperimentArmSet,
+    /// When `Some`, resolve launch experiment arms inside
+    /// [`compose_worker_spawn`] after the launch driver is known, rather than
+    /// using [`Self::experiment_arms`].
+    pub feature_flags: Option<std::sync::Arc<crate::feature_flags::FeatureFlagsStore>>,
     /// Override for GitHub history and diff fetches on solo delta re-review
     /// spawns. `None` uses the production `gh` helpers.
     pub delta_diff_source: Option<std::sync::Arc<dyn DeltaDiffSource>>,
@@ -842,6 +848,7 @@ pub async fn compose_worker_spawn(
         repo_guidance,
         remote_workspace,
         experiment_arms,
+        feature_flags,
         delta_diff_source,
     } = editorial_opts;
     let batch_member = if execution.kind == ExecutionKind::PrReview {
@@ -851,13 +858,6 @@ pub async fn compose_worker_spawn(
     } else {
         None
     };
-    let slim_post_merge = experiment_arms.is_treated(crate::feature_flags::POST_MERGE_REVIEW_SLIM_EXPERIMENT);
-    let blocking_waits = experiment_arms.is_treated(crate::feature_flags::BLOCKING_WAITS_EXPERIMENT);
-    let terse_worker_output = experiment_arms.is_treated(crate::feature_flags::TERSE_WORKER_OUTPUT_EXPERIMENT);
-    let ci_fix_standard_tier = experiment_arms.is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT);
-    let investigation_routing = experiment_arms.is_treated(crate::feature_flags::INVESTIGATION_ROUTING_EXPERIMENT);
-    let supervisor_standard_tier =
-        experiment_arms.is_treated(crate::feature_flags::SUPERVISOR_STANDARD_TIER_EXPERIMENT);
     // For any project-scoped task (the synthetic `kind = 'design'`
     // task and ordinary `project_task` rows alike), the richer
     // brief — what the project is for, what its goal is — lives
@@ -983,6 +983,93 @@ pub async fn compose_worker_spawn(
         ),
         _ => (None, None, None, None, false),
     };
+    let work_item_kind = work_item_task_kind_enum(work_item);
+    let registry = crate::driver::DriverRegistry::default();
+    // Single resolution point for review/automation dispatch policy — see
+    // `pool_dispatch_policy_for_worker_id`'s doc comment. `None` for
+    // main-pool workers, which dispatch on the row's own `driver` column.
+    let pool_policy = batch_member
+        .is_none()
+        .then(|| pool_dispatch_policy_for_worker_id(worker_id))
+        .flatten();
+    let experiment_arms = if let Some(flags) = feature_flags.as_deref() {
+        let is_no_evidence_ci_fix = execution.kind == ExecutionKind::RevisionImplementation
+            && work_item_created_via(work_item)
+                .is_some_and(|cv| cv.starts_with(boss_protocol::CREATED_VIA_CI_FIX_PREFIX))
+            && row_reasoning == Some(ReasoningMode::Investigation);
+        let launch_driver = if execution.kind == ExecutionKind::PrReviewGuide {
+            REVIEW_GUIDE_DRIVER.to_owned()
+        } else if let Some(member) = batch_member.as_ref() {
+            member.requested_driver.clone()
+        } else {
+            // `ci_fix_standard_tier` applies to all drivers, so its arm does
+            // not depend on the driver; resolve it first for no-evidence CI-fix
+            // revisions so driver tier-eligibility matches
+            // `resolve_spawn_config_in`.
+            let preliminary_reasoning = if is_no_evidence_ci_fix
+                && super::experiment_arms::resolve_launch_experiment_arms(
+                    flags,
+                    work_db,
+                    execution,
+                    boss_engine_effort::ENGINE_DEFAULT_DRIVER,
+                )
+                .is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT)
+            {
+                Some(ReasoningMode::Standard)
+            } else {
+                row_reasoning
+            };
+            let preliminary_model_inputs = model_selection_inputs(
+                &execution.kind,
+                pool_policy.map(|p| p.model_tier),
+                row_model_override.as_deref(),
+                work_item_kind,
+                preliminary_reasoning,
+            );
+            let (eff_task_driver, eff_product_driver) = if pool_policy.is_some() {
+                (row_driver.as_deref(), product_default_driver.as_deref())
+            } else {
+                yield_pins_that_fail_capability_gate(
+                    &execution.id,
+                    &execution.kind,
+                    work_item_kind,
+                    row_driver.as_deref(),
+                    product_default_driver.as_deref(),
+                    boss_engine_effort::is_design_or_investigation_tier(
+                        preliminary_model_inputs.kind,
+                        preliminary_model_inputs.reasoning,
+                    ),
+                )
+            };
+            let driver_input = SpawnResolutionInput::builder()
+                .execution_kind(&execution.kind)
+                .maybe_created_via(work_item_created_via(work_item))
+                .maybe_effort_level(row_effort)
+                .maybe_model_override(preliminary_model_inputs.model_override)
+                .maybe_pool_model_override(preliminary_model_inputs.pool_model_tier)
+                .maybe_product_default_model(product_default_model.as_deref())
+                .maybe_task_driver(eff_task_driver)
+                .maybe_product_default_driver(eff_product_driver)
+                .maybe_pool_policy_driver(pool_policy.map(|policy| policy.driver))
+                .maybe_allocated_driver(allocated_driver.as_deref())
+                .maybe_kind(preliminary_model_inputs.kind)
+                .maybe_reasoning(preliminary_model_inputs.reasoning)
+                .build();
+            resolve_spawn_config_in(&registry, &driver_input)
+                .map(|cfg| cfg.driver)
+                .unwrap_or_else(|_| boss_engine_effort::ENGINE_DEFAULT_DRIVER.to_owned())
+        };
+        super::experiment_arms::resolve_launch_experiment_arms(flags, work_db, execution, &launch_driver)
+    } else {
+        experiment_arms
+    };
+    let slim_post_merge = experiment_arms.is_treated(crate::feature_flags::POST_MERGE_REVIEW_SLIM_EXPERIMENT);
+    let blocking_waits = experiment_arms.is_treated(crate::feature_flags::BLOCKING_WAITS_EXPERIMENT);
+    let terse_worker_output = experiment_arms.is_treated(crate::feature_flags::TERSE_WORKER_OUTPUT_EXPERIMENT);
+    let ci_fix_standard_tier = experiment_arms.is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT);
+    let investigation_routing = experiment_arms.is_treated(crate::feature_flags::INVESTIGATION_ROUTING_EXPERIMENT);
+    let supervisor_standard_tier =
+        experiment_arms.is_treated(crate::feature_flags::SUPERVISOR_STANDARD_TIER_EXPERIMENT);
     // Load the PR template for editorial-rules prompt injection. Uses
     // `WorkItem::product_id()` (total over every variant) rather than a
     // Task/Chore-only match, so a Product-/Project-scoped execution (e.g.
@@ -1547,8 +1634,6 @@ pub async fn compose_worker_spawn(
         ),
         None => prompt_text,
     };
-    let work_item_kind = work_item_task_kind_enum(work_item);
-    let registry = crate::driver::DriverRegistry::default();
     // Fail closed when persisted batch ownership and this execution disagree.
     // Legacy admission rejects live batches transactionally, but retain this
     // last safety check for older inconsistent rows or another producer that
@@ -1573,13 +1658,6 @@ pub async fn compose_worker_spawn(
             );
         }
     }
-    // Single resolution point for review/automation dispatch policy — see
-    // `pool_dispatch_policy_for_worker_id`'s doc comment. `None` for
-    // main-pool workers, which dispatch on the row's own `driver` column.
-    let pool_policy = batch_member
-        .is_none()
-        .then(|| pool_dispatch_policy_for_worker_id(worker_id))
-        .flatten();
     // The `ci_fix_standard_tier` treatment: a no-evidence CI-fix revision is
     // minted with `ReasoningMode::Investigation` (whereas a CI-fix revision
     // with attached failure evidence is minted with `ReasoningMode::Standard`).

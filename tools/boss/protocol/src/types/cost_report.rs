@@ -380,6 +380,10 @@ pub struct ExperimentListEntry {
     pub waiting_on: Vec<String>,
     /// For `held`: the experiment that holds the lane.
     pub held_by: Option<String>,
+    /// Driver slugs this experiment applies to; empty when all drivers apply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub applicable_drivers: Vec<String>,
 }
 
 impl ExperimentListEntry {
@@ -628,6 +632,11 @@ pub struct ExperimentOutcomes {
     /// key. Its tokens delta leads [`ExperimentOutcomeDeltas::stage_tokens`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_stage: Option<String>,
+    /// Driver slugs this experiment applies to; empty when all drivers apply
+    /// or no experiment is selected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub applicable_drivers: Vec<String>,
     /// Inclusive lower bound on family first launch (`opened_at`), in Unix
     /// epoch seconds, when a window was requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -653,6 +662,13 @@ pub struct ExperimentOutcomes {
     #[serde(default)]
     #[builder(default)]
     pub not_enrolled_families: u64,
+    /// Families that launched while this experiment was running, whose first
+    /// launched execution ran on a driver outside the experiment's applicable
+    /// drivers (or whose launches recorded `not_applicable`). Left out of
+    /// `arms`.
+    #[serde(default)]
+    #[builder(default)]
+    pub not_applicable_families: u64,
     /// Families in which no execution recorded this experiment and at least one
     /// launched execution had a missing or unreadable arm set (or no launched
     /// execution existed before merge). Left out of `arms`.
@@ -742,9 +758,11 @@ mod experiment_outcomes_wire_tests {
     fn experiment_outcomes_omits_deltas_when_not_comparable_and_round_trips_when_present() {
         let not_comparable = ExperimentOutcomes::builder()
             .experiment("alpha")
+            .applicable_drivers(vec!["claude".to_owned()])
             .mixed_families(1)
             .stopped_families(2)
             .not_enrolled_families(3)
+            .not_applicable_families(5)
             .not_recorded_families(4)
             .comparable(false)
             .min_comparable_families(15)
@@ -754,6 +772,8 @@ mod experiment_outcomes_wire_tests {
         assert!(json.get("deltas").is_none());
         assert!(json.get("since_epoch_s").is_none());
         assert!(json.get("until_epoch_s").is_none());
+        assert_eq!(json["applicable_drivers"], serde_json::json!(["claude"]));
+        assert_eq!(json["not_applicable_families"], 5);
         assert_eq!(json["not_comparable_reason"], "treatment has 2 families; need 15");
         assert_eq!(
             serde_json::from_value::<ExperimentOutcomes>(json).unwrap(),

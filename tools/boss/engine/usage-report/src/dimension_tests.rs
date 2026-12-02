@@ -112,6 +112,10 @@ fn whole_arm_sets_are_canonical_and_empty_is_distinct_from_not_recorded() {
     assert_eq!(experiment_value(None, None), "not_recorded");
     assert_eq!(experiment_value(Some("broken"), Some("alpha")), "not_recorded");
     assert_eq!(experiment_value(Some("{}"), Some("retired")), "not_enrolled");
+    assert_eq!(
+        experiment_value(Some(r#"{"alpha":"not_applicable"}"#), Some("alpha")),
+        "not_applicable"
+    );
 }
 
 #[test]

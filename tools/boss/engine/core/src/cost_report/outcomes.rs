@@ -41,14 +41,21 @@ pub fn experiment_list_entry(listing: boss_feature_flags::ExperimentListing) -> 
         State::Split => ("split", Vec::new(), None),
         State::All => ("all", Vec::new(), None),
     };
+    let applicable_drivers = listing
+        .spec
+        .applicable_drivers
+        .drivers()
+        .map(|drivers| drivers.iter().map(|driver| (*driver).to_owned()).collect())
+        .unwrap_or_default();
     ExperimentListEntry::builder()
-        .key(listing.key)
+        .key(listing.spec.key)
         .state(state)
-        .maybe_lane(listing.lane.map(|lane| lane.as_str().to_owned()))
-        .splits(listing.splits)
-        .requires(listing.requires.iter().map(|flag| (*flag).to_owned()).collect())
+        .maybe_lane(listing.spec.lane.map(|lane| lane.as_str().to_owned()))
+        .splits(listing.spec.splits)
+        .requires(listing.spec.requires.iter().map(|flag| (*flag).to_owned()).collect())
         .waiting_on(waiting_on)
         .maybe_held_by(held_by)
+        .applicable_drivers(applicable_drivers)
         .build()
 }
 
@@ -81,6 +88,7 @@ pub const MIN_COMPARABLE_FAMILIES_PER_ARM: u64 = 15;
 const TREATMENT: &str = "treatment";
 const CONTROL: &str = "control";
 const STOPPED: &str = "stopped";
+const NOT_APPLICABLE: &str = "not_applicable";
 
 /// Where one family stands for one experiment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +98,10 @@ enum Enrolment<'a> {
     /// No execution recorded this key, and at least one launch had missing or
     /// unreadable arm data (or no execution launched before merge).
     NotRecorded,
+    /// Launched while the experiment was running, on a driver outside the
+    /// experiment's applicable drivers (or every launch recorded
+    /// `not_applicable`).
+    NotApplicable,
     /// Every launched execution recorded this one arm.
     Arm(&'a str),
     /// Launched executions recorded different arms, or some recorded this key
@@ -99,7 +111,7 @@ enum Enrolment<'a> {
     Stopped,
 }
 
-fn enrolment<'a>(family: &'a FamilyOutcomeRecord) -> Enrolment<'a> {
+fn enrolment<'a>(family: &'a FamilyOutcomeRecord, applicable_drivers: Option<&[&str]>) -> Enrolment<'a> {
     let mut recorded = family.launch_arms.iter().filter_map(|arm| match arm {
         RecordedLaunchArm::Arm(value) => Some(value.as_str()),
         RecordedLaunchArm::NotEnrolled | RecordedLaunchArm::NotRecorded => None,
@@ -115,6 +127,22 @@ fn enrolment<'a>(family: &'a FamilyOutcomeRecord) -> Enrolment<'a> {
         }
         return Enrolment::NotRecorded;
     };
+    if let Some(drivers) = applicable_drivers {
+        let applicable = family
+            .first_driver
+            .as_deref()
+            .is_some_and(|driver| drivers.contains(&driver));
+        if !applicable {
+            return Enrolment::NotApplicable;
+        }
+    }
+    if family
+        .launch_arms
+        .iter()
+        .all(|arm| matches!(arm, RecordedLaunchArm::Arm(value) if value == NOT_APPLICABLE))
+    {
+        return Enrolment::NotApplicable;
+    }
     if family
         .launch_arms
         .iter()
@@ -137,14 +165,27 @@ fn enrolment<'a>(family: &'a FamilyOutcomeRecord) -> Enrolment<'a> {
 }
 
 /// Fold the families of `experiment` (or every family, when `None`) into
-/// per-arm outcomes, with no window bounds recorded on the result.
+/// per-arm outcomes, with no window bounds or driver filter.
 pub fn build_experiment_outcomes(experiment: Option<&str>, families: &[FamilyOutcomeRecord]) -> ExperimentOutcomes {
-    build_experiment_outcomes_in_window(experiment, None, families, None, None)
+    build_experiment_outcomes_for_drivers(experiment, None, families, None, None, None)
 }
 
 /// Fold the families of `experiment` (or every family, when `None`) into
 /// per-arm outcomes, echoing optional `[since_epoch_s, until_epoch_s)` window
 /// bounds on the result.
+pub fn build_experiment_outcomes_in_window(
+    experiment: Option<&str>,
+    primary_stage: Option<&str>,
+    families: &[FamilyOutcomeRecord],
+    since_epoch_s: Option<i64>,
+    until_epoch_s: Option<i64>,
+) -> ExperimentOutcomes {
+    build_experiment_outcomes_for_drivers(experiment, primary_stage, families, None, since_epoch_s, until_epoch_s)
+}
+
+/// Fold the families of `experiment` (or every family, when `None`) into
+/// per-arm outcomes, scoping headline arms, comparability and deltas to
+/// `applicable_drivers` when set (`None` means all drivers).
 ///
 /// With an experiment, the arms are `treatment` then `control`, both always
 /// present so an empty arm reads as zero families and not as a missing one.
@@ -154,14 +195,17 @@ pub fn build_experiment_outcomes(experiment: Option<&str>, families: &[FamilyOut
 /// `primary_stage` is the pipeline stage the experiment is expected to move
 /// (from the experiment registry). It is echoed on the result and its tokens
 /// delta is listed first among the per-stage deltas.
-pub fn build_experiment_outcomes_in_window(
+pub fn build_experiment_outcomes_for_drivers(
     experiment: Option<&str>,
     primary_stage: Option<&str>,
     families: &[FamilyOutcomeRecord],
+    applicable_drivers: Option<&[&str]>,
     since_epoch_s: Option<i64>,
     until_epoch_s: Option<i64>,
 ) -> ExperimentOutcomes {
-    let (mut mixed, mut stopped, mut not_enrolled, mut not_recorded) = (0u64, 0u64, 0u64, 0u64);
+    let scoped_drivers = experiment.and(applicable_drivers);
+    let (mut mixed, mut stopped, mut not_enrolled, mut not_applicable, mut not_recorded) =
+        (0u64, 0u64, 0u64, 0u64, 0u64);
     let arm_labels: &[&str] = if experiment.is_some() {
         &[TREATMENT, CONTROL]
     } else {
@@ -174,9 +218,10 @@ pub fn build_experiment_outcomes_in_window(
             cohorts.entry(ALL_FAMILIES_ARM).or_default().push(family);
             continue;
         }
-        match enrolment(family) {
+        match enrolment(family, scoped_drivers) {
             Enrolment::NotEnrolled => not_enrolled += 1,
             Enrolment::NotRecorded => not_recorded += 1,
+            Enrolment::NotApplicable => not_applicable += 1,
             Enrolment::Mixed => mixed += 1,
             Enrolment::Stopped => stopped += 1,
             // An arm this build does not know (a future arm value) is not a
@@ -203,15 +248,20 @@ pub fn build_experiment_outcomes_in_window(
     } else {
         Vec::new()
     };
+    let applicable_driver_list: Vec<String> = scoped_drivers
+        .map(|drivers| drivers.iter().map(|driver| (*driver).to_owned()).collect())
+        .unwrap_or_default();
     ExperimentOutcomes::builder()
         .maybe_experiment(experiment.map(str::to_owned))
         .maybe_primary_stage(experiment.and(primary_stage).map(str::to_owned))
+        .applicable_drivers(applicable_driver_list)
         .maybe_since_epoch_s(since_epoch_s)
         .maybe_until_epoch_s(until_epoch_s)
         .arms(arms)
         .mixed_families(mixed)
         .stopped_families(stopped)
         .not_enrolled_families(not_enrolled)
+        .not_applicable_families(not_applicable)
         .not_recorded_families(not_recorded)
         .comparable(comparable)
         .min_comparable_families(MIN_COMPARABLE_FAMILIES_PER_ARM)
@@ -221,6 +271,7 @@ pub fn build_experiment_outcomes_in_window(
         .notes(notes(
             experiment,
             primary_stage,
+            scoped_drivers,
             since_epoch_s.is_some() || until_epoch_s.is_some(),
         ))
         .build()
@@ -564,11 +615,22 @@ fn ratio(numerator: u64, denominator: u64) -> Option<f64> {
     (denominator != 0).then(|| numerator as f64 / denominator as f64)
 }
 
-fn notes(experiment: Option<&str>, primary_stage: Option<&str>, windowed: bool) -> Vec<String> {
+fn notes(
+    experiment: Option<&str>,
+    primary_stage: Option<&str>,
+    applicable_drivers: Option<&[&str]>,
+    windowed: bool,
+) -> Vec<String> {
     let mut notes = Vec::new();
     match experiment {
         Some(_) => {
-            notes.push("A PR family is in the arm its first launched execution that recorded the experiment drew. Families with conflicting or partial arms are mixed; families with any stopped execution are stopped; families whose launches all recorded arm sets without the key are not enrolled; families with missing or unreadable launch arm data and no recorded arm are not recorded. All four are left out of the arms and counted.".into());
+            notes.push("A PR family is in the arm its first launched execution that recorded the experiment drew. Families with conflicting or partial arms are mixed; families with any stopped execution are stopped; families whose launches all recorded arm sets without the key are not enrolled; families first launched on an inapplicable driver (or recording `not_applicable`) are not applicable; families with missing or unreadable launch arm data and no recorded arm are not recorded. All five are left out of the arms and counted.".into());
+            if let Some(drivers) = applicable_drivers {
+                notes.push(format!(
+                    "Driver-scoped experiment (applicable drivers: {}): headline arms, the comparability gate and treatment-minus-control deltas include only families first launched on an applicable driver; historical families on other drivers are excluded at read time and counted as not applicable.",
+                    drivers.join(", ")
+                ));
+            }
             notes.push(format!(
                 "Treatment-minus-control deltas are emitted only once both arms reach {MIN_COMPARABLE_FAMILIES_PER_ARM} families. That gate counts all families per arm and does not separately gate merged-only metric sample sizes."
             ));
@@ -1196,6 +1258,7 @@ mod tests {
         assert_eq!(deltas.output_tokens_per_merged_family, Some(-200.0));
         assert_eq!(deltas.cache_read_tokens_per_merged_family, Some(-2_000.0));
     }
+
     /// A merged family whose runs are `(kind, stage, tokens)` triples, as the family
     /// outcome read stamps them with a pipeline stage.
     fn staged_family(arm: &str, runs: &[(&str, &str, i64)]) -> FamilyOutcomeRecord {
@@ -1377,5 +1440,109 @@ mod tests {
             "{:?}",
             outcomes.notes
         );
+    }
+
+    #[test]
+    fn driver_scoped_experiment_filters_historical_and_new_inapplicable_drivers_from_arms_and_gate() {
+        let on = |driver: Option<&str>, launch_arm: RecordedLaunchArm, merged: bool, tokens: i64| {
+            let mut record = family(&[launch_arm]);
+            record.first_driver = driver.map(str::to_owned);
+            record.merged = merged;
+            record.runs = vec![run(Some(tokens))];
+            record
+        };
+        let mut records = Vec::new();
+        // Historical Claude-first families: 12 treatment vs 2 control (below 15-family gate).
+        for _ in 0..12 {
+            records.push(on(Some("claude"), arm_val("treatment"), true, 1_000));
+        }
+        for _ in 0..2 {
+            records.push(on(Some("claude"), arm_val("control"), true, 1_000));
+        }
+        // Historical Grok-first families that drew arms before driver-scoped enrolment:
+        // 2 treatment vs 6 control — enough to pollute headline figures if unfiltered.
+        for _ in 0..2 {
+            records.push(on(Some("grok"), arm_val("treatment"), true, 500));
+        }
+        for _ in 0..6 {
+            records.push(on(Some("grok"), arm_val("control"), false, 5_000));
+        }
+        // New Grok-first launch recording `not_applicable`.
+        records.push(on(Some("grok"), arm_val("not_applicable"), true, 500));
+        // Unknown-driver historical family recording `treatment` is also not applicable.
+        records.push(on(None, arm_val("treatment"), true, 500));
+        // Pre-experiment Grok family (`not_enrolled`) stays `not_enrolled`, not `not_applicable`.
+        records.push(on(Some("grok"), RecordedLaunchArm::NotEnrolled, true, 500));
+
+        let outcomes = build_experiment_outcomes_for_drivers(
+            Some("claude_lean_environment"),
+            None,
+            &records,
+            Some(&["claude"]),
+            None,
+            None,
+        );
+        assert_eq!(outcomes.applicable_drivers, vec!["claude"]);
+        assert_eq!(arm(&outcomes, "treatment").outcomes.families, 12);
+        assert_eq!(arm(&outcomes, "control").outcomes.families, 2);
+        assert_eq!(outcomes.not_applicable_families, 10);
+        assert_eq!(outcomes.not_enrolled_families, 1);
+        assert_eq!(outcomes.mixed_families, 0);
+        assert_eq!(outcomes.stopped_families, 0);
+        assert!(!outcomes.comparable);
+        assert_eq!(
+            outcomes.not_comparable_reason.as_deref(),
+            Some("treatment has 12 families and control has 2 families; need 15 per arm")
+        );
+        assert!(outcomes.deltas.is_none());
+        let drivers: Vec<_> = outcomes.by_driver.iter().map(|d| d.driver.as_str()).collect();
+        assert_eq!(drivers, ["claude"]);
+    }
+
+    #[test]
+    fn multi_driver_scoped_experiment_compares_applicable_drivers_and_emits_per_driver_deltas() {
+        let min = MIN_COMPARABLE_FAMILIES_PER_ARM as usize;
+        let on = |driver: &str, arm_name: &str, merged: bool| {
+            let mut record = family(&[arm_val(arm_name)]);
+            record.first_driver = Some(driver.to_owned());
+            record.merged = merged;
+            record
+        };
+        let mut records = Vec::new();
+        for i in 0..min {
+            records.push(on("claude", "treatment", i < 12));
+            records.push(on("claude", "control", i < 9));
+        }
+        // Codex has 2 per arm (applicable, included in headline, individually below gate).
+        for _ in 0..2 {
+            records.push(on("codex", "treatment", true));
+            records.push(on("codex", "control", false));
+        }
+        // Grok is inapplicable and excluded from headline arms and by_driver.
+        for _ in 0..10 {
+            records.push(on("grok", "control", false));
+        }
+
+        let outcomes = build_experiment_outcomes_for_drivers(
+            Some("blocking_waits"),
+            None,
+            &records,
+            Some(&["claude", "codex"]),
+            None,
+            None,
+        );
+        assert_eq!(outcomes.applicable_drivers, vec!["claude", "codex"]);
+        assert_eq!(arm(&outcomes, "treatment").outcomes.families, (min + 2) as u64);
+        assert_eq!(arm(&outcomes, "control").outcomes.families, (min + 2) as u64);
+        assert_eq!(outcomes.not_applicable_families, 10);
+        assert!(outcomes.comparable);
+        assert!(outcomes.deltas.is_some());
+
+        let drivers: Vec<_> = outcomes.by_driver.iter().map(|d| d.driver.as_str()).collect();
+        assert_eq!(drivers, ["claude", "codex"]);
+        assert!(outcomes.by_driver[0].comparable);
+        assert!(outcomes.by_driver[0].deltas.is_some());
+        assert!(!outcomes.by_driver[1].comparable);
+        assert!(outcomes.by_driver[1].deltas.is_none());
     }
 }

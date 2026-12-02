@@ -502,3 +502,79 @@ fn the_bucket_treats_about_half_of_families() {
         "{treated} of 2000 families fell below the treatment limit"
     );
 }
+
+#[test]
+fn experiment_bucket_is_balanced_within_every_allocated_driver() {
+    // Regression check for arm balance within each driver: driver traffic
+    // allocation hashes the raw work_item_id while experiment_bucket hashes
+    // `experiment:<key>:<family_root_id>`. The two hashes must be independent
+    // so arms stay balanced within every driver under any traffic split.
+    let split = boss_protocol::DriverTrafficSplit::new(25, 25, 25, 25);
+    let mut counts: std::collections::BTreeMap<&str, (usize, usize)> = std::collections::BTreeMap::new();
+    for n in 0..8_000usize {
+        let id = format!("task_{n:08x}");
+        let driver = split
+            .driver_for_bucket_among(
+                crate::driver_allocation::hash_bucket(&id),
+                &boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER,
+            )
+            .unwrap();
+        let entry = counts.entry(driver).or_default();
+        if experiment_bucket(&id, "claude_lean_environment") < 50 {
+            entry.0 += 1;
+        } else {
+            entry.1 += 1;
+        }
+    }
+    for (driver, (treatment, control)) in counts {
+        let total = treatment + control;
+        assert!(total > 1_800, "{driver} received only {total} of 8000 items");
+        let share = treatment as f64 / total as f64;
+        assert!(
+            (0.45..=0.55).contains(&share),
+            "{driver} arm balance skewed: {treatment} treatment vs {control} control ({share:.3})"
+        );
+    }
+}
+
+#[test]
+fn not_applicable_arm_round_trips_and_experiment_family_first_driver_resolves() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let root = create_test_chore(&db, &product.id, "root");
+    assert_eq!(db.experiment_family_first_driver(&root.id).unwrap(), None);
+
+    let first = create_ready_chore_execution(&db, &root.id);
+    let arms = r#"{"batched_search":"treatment","claude_lean_environment":"not_applicable"}"#;
+    db.record_execution_launch(&ExecutionLaunchRecord {
+        execution_id: &first.id,
+        driver: "grok",
+        model: "grok-code",
+        effort_level: None,
+        experiment_arms: Some(arms),
+    })
+    .unwrap();
+    assert_eq!(
+        db.stored_experiment_arms(&first.id).unwrap(),
+        StoredExperimentArms::Recorded(arms.to_owned())
+    );
+    assert_eq!(
+        db.experiment_family_first_driver(&root.id).unwrap().as_deref(),
+        Some("grok")
+    );
+
+    // Stopping batched_search leaves claude_lean_environment as not_applicable.
+    let stopped = r#"{"batched_search":"stopped","claude_lean_environment":"not_applicable"}"#;
+    db.record_execution_launch(&ExecutionLaunchRecord {
+        execution_id: &first.id,
+        driver: "grok",
+        model: "grok-code",
+        effort_level: None,
+        experiment_arms: Some(stopped),
+    })
+    .unwrap();
+    assert_eq!(
+        db.stored_experiment_arms(&first.id).unwrap(),
+        StoredExperimentArms::Recorded(stopped.to_owned())
+    );
+}

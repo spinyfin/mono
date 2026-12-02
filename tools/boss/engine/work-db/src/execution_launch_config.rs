@@ -7,7 +7,7 @@ use super::*;
 /// strings because this crate has no dependency on the flags crate; the
 /// runner's tests round-trip every arm through the writer so the two cannot
 /// drift apart unnoticed.
-const ARM_VALUES: [&str; 3] = ["control", "treatment", "stopped"];
+const ARM_VALUES: [&str; 4] = ["control", "treatment", "stopped", "not_applicable"];
 const ARM_STOPPED: &str = "stopped";
 
 /// Everything the launch record stores for one execution, written together in
@@ -20,8 +20,9 @@ pub struct ExecutionLaunchRecord<'a> {
     pub effort_level: Option<EffortLevel>,
     /// Canonical text of the experiment arm set this launch ran under
     /// (`boss_feature_flags::ExperimentArmSet::encode`): a JSON object from
-    /// experiment key to `control`, `treatment` or `stopped`. `{}` records that
-    /// nothing was running. `None` leaves the column NULL, "not recorded".
+    /// experiment key to `control`, `treatment`, `stopped` or `not_applicable`.
+    /// `{}` records that nothing was running. `None` leaves the column NULL,
+    /// "not recorded".
     ///
     /// Written once, with the rest of the tuple. A later launch of the same
     /// execution changes it in one way only: a key it names as `stopped` is
@@ -193,6 +194,42 @@ impl WorkDb {
     pub fn experiment_family_root(&self, execution: &WorkExecution) -> Result<String> {
         let conn = self.connect()?;
         experiment_family_root(&conn, &execution.kind, &execution.work_item_id)
+    }
+
+    /// The driver of `family_root_id`'s first launched execution, or `None`
+    /// when no execution in the family has launched yet.
+    ///
+    /// Reads `pr_family_outcomes.first_driver` first, falling back to the
+    /// earliest launched execution in the family for families that predate the
+    /// outcome ledger.
+    pub fn experiment_family_first_driver(&self, family_root_id: &str) -> Result<Option<String>> {
+        let conn = self.connect()?;
+        let ledger_driver: Option<String> = conn
+            .query_row(
+                "SELECT first_driver FROM pr_family_outcomes WHERE work_item_id = ?1",
+                [family_root_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten()
+            .filter(|driver: &String| !driver.is_empty());
+        if ledger_driver.is_some() {
+            return Ok(ledger_driver);
+        }
+        let sql = format!(
+            "{} SELECT e.driver
+             FROM work_executions e
+             WHERE e.driver IS NOT NULL AND e.driver != ''
+               AND (
+                   e.work_item_id IN (SELECT task_id FROM roots)
+                   OR (e.kind = 'pr_review_guide' AND e.owner_task_id IN (SELECT task_id FROM roots))
+               )
+             ORDER BY CAST(COALESCE(e.started_at, e.created_at) AS INTEGER), e.id
+             LIMIT 1",
+            family_outcomes::family_cte("?1")
+        );
+        let fallback: Option<String> = conn.query_row(&sql, [family_root_id], |row| row.get(0)).optional()?;
+        Ok(fallback)
     }
 }
 

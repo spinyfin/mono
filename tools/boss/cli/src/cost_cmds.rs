@@ -180,7 +180,7 @@ pub(crate) struct CostTopArgs {
 pub(crate) struct CostRowsArgs {
     /// Select the experiment for experiment_arm grouping and filters. Without
     /// this option the dimension is the whole recorded arm set. Selected values:
-    /// treatment, control, stopped, not_enrolled, not_recorded.
+    /// treatment, control, stopped, not_applicable, not_enrolled, not_recorded.
     #[arg(long, value_name = "KEY")]
     pub(crate) experiment: Option<String>,
 
@@ -237,7 +237,7 @@ pub(crate) struct CostRowsArgs {
 pub(crate) struct CostSeriesArgs {
     /// Select the experiment for experiment_arm grouping and filters. Without
     /// this option the dimension is the whole recorded arm set. Selected values:
-    /// treatment, control, stopped, not_enrolled, not_recorded.
+    /// treatment, control, stopped, not_applicable, not_enrolled, not_recorded.
     #[arg(long, value_name = "KEY")]
     pub(crate) experiment: Option<String>,
 
@@ -1474,7 +1474,15 @@ fn experiment_outcome_lines(report: &boss_protocol::ExperimentOutcomesReport, tz
             .map(|lane| format!("lane {lane}"))
             .unwrap_or_else(|| "no lane".to_owned());
         let split = if entry.splits { "splits" } else { "no split" };
-        lines.push(format!("  {:<key_width$}  {state}  ({lane}, {split})", entry.key));
+        let scope = if entry.applicable_drivers.is_empty() {
+            String::new()
+        } else {
+            format!(", drivers: {}", entry.applicable_drivers.join(", "))
+        };
+        lines.push(format!(
+            "  {:<key_width$}  {state}  ({lane}, {split}{scope})",
+            entry.key
+        ));
     }
 
     let outcomes = &report.outcomes;
@@ -1482,6 +1490,12 @@ fn experiment_outcome_lines(report: &boss_protocol::ExperimentOutcomesReport, tz
     match &outcomes.experiment {
         Some(key) => lines.push(format!("Outcomes of {key}:")),
         None => lines.push("Outcomes of every PR family:".to_owned()),
+    }
+    if !outcomes.applicable_drivers.is_empty() {
+        lines.push(format!(
+            "  Applicable drivers: {}",
+            outcomes.applicable_drivers.join(", ")
+        ));
     }
     match (outcomes.since_epoch_s, outcomes.until_epoch_s) {
         (Some(since), Some(until)) => {
@@ -1527,8 +1541,24 @@ fn experiment_outcome_lines(report: &boss_protocol::ExperimentOutcomesReport, tz
         } else if let Some(reason) = &outcomes.not_comparable_reason {
             lines.push(format!("  Not comparable: {reason}."));
         }
+        for driver in &outcomes.by_driver {
+            if driver.comparable
+                && let Some(deltas) = &driver.deltas
+            {
+                lines.push(format!(
+                    "    first launch on {}: {}",
+                    driver.driver,
+                    experiment_delta_line(deltas)
+                ));
+            } else if let Some(reason) = &driver.not_comparable_reason {
+                lines.push(format!(
+                    "    first launch on {}: Not comparable: {reason}.",
+                    driver.driver
+                ));
+            }
+        }
         lines.push(format!(
-            "  Left out: {} mixed {}, {} stopped {}, {} not enrolled, {} not recorded.",
+            "  Left out: {} mixed {}, {} stopped {}, {} not enrolled, {} not applicable, {} not recorded.",
             outcomes.mixed_families,
             if outcomes.mixed_families == 1 {
                 "family"
@@ -1542,6 +1572,7 @@ fn experiment_outcome_lines(report: &boss_protocol::ExperimentOutcomesReport, tz
                 "families"
             },
             outcomes.not_enrolled_families,
+            outcomes.not_applicable_families,
             outcomes.not_recorded_families,
         ));
     }
@@ -2685,6 +2716,7 @@ mod tests {
                 .mixed_families(3)
                 .stopped_families(1)
                 .not_enrolled_families(5)
+                .not_applicable_families(4)
                 .not_recorded_families(2)
                 .comparable(false)
                 .min_comparable_families(15)
@@ -2749,7 +2781,9 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("Left out: 3 mixed families, 1 stopped family, 5 not enrolled, 2 not recorded."),
+            text.contains(
+                "Left out: 3 mixed families, 1 stopped family, 5 not enrolled, 4 not applicable, 2 not recorded."
+            ),
             "{text}"
         );
         // A family count with nothing to divide by is unknown, never 0.00.
@@ -2808,9 +2842,29 @@ mod tests {
                 ])
                 .build(),
         );
+        report.outcomes.by_driver = vec![
+            boss_protocol::DriverComparison {
+                driver: "claude".to_owned(),
+                comparable: true,
+                not_comparable_reason: None,
+                deltas: Some(
+                    boss_protocol::ExperimentOutcomeDeltas::builder()
+                        .merge_rate(0.10)
+                        .tokens_per_merged_family(-100_000.0)
+                        .build(),
+                ),
+            },
+            boss_protocol::DriverComparison {
+                driver: "codex".to_owned(),
+                comparable: false,
+                not_comparable_reason: Some("control has 2 families; need 15".to_owned()),
+                deltas: None,
+            },
+        ];
+        report.outcomes.applicable_drivers = vec!["claude".to_owned(), "codex".to_owned()];
         let text = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
+        assert!(text.contains("Applicable drivers: claude, codex"), "{text}");
         assert!(text.contains("Window:"), "{text}");
-        assert!(!text.contains("Not comparable:"), "{text}");
         assert!(
             text.contains(
                 "Delta (treatment - control): merge rate +12.5pp; first CI -5.0pp; CI-fix loops/family -0.50 (median -1.00); median time to merge -6m 40s; revisions/family -0.25; revisions/merged PR -0.50; review batches/PR +0.00; findings/PR -1.25; post-merge follow-ups/merged PR -0.10; tokens/merged family -250,000 (median -300,000, trimmed mean -280,000); output tokens/merged family -15,000; cache-read tokens/merged family -210,000"
@@ -2826,6 +2880,14 @@ mod tests {
             text.contains(
                 "Delta by stage, tokens/merged family: filed_work -200,000 (median -250,000); pre_merge_review -50,000 (median unknown)"
             ),
+            "{text}"
+        );
+        assert!(
+            text.contains("first launch on claude: Delta (treatment - control): merge rate +10.0pp"),
+            "{text}"
+        );
+        assert!(
+            text.contains("first launch on codex: Not comparable: control has 2 families; need 15."),
             "{text}"
         );
     }

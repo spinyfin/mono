@@ -43,11 +43,21 @@
 use crate::feature_flags::{ExperimentArm, ExperimentArmSet, FeatureFlagsStore};
 use crate::work::{StoredExperimentArms, WorkDb, WorkExecution, experiment_bucket};
 
-/// The arm set `execution` launches under now. See the module docs.
+/// The arm set `execution` launches under now, given the driver this launch
+/// resolved to (`launch_driver`).
+///
+/// For driver-scoped experiments, applicability is decided by the PR family's
+/// first launched execution's driver (`pr_family_outcomes.first_driver`, or
+/// `launch_driver` when this is the family's first launch). A family whose
+/// first launch runs on a driver outside an experiment's applicable set
+/// records [`ExperimentArm::NotApplicable`] instead of drawing an arm, and
+/// later executions in that family inherit the same applicability so mixed
+/// multi-driver families stay consistent.
 pub(crate) fn resolve_launch_experiment_arms(
     flags: &FeatureFlagsStore,
     work_db: &WorkDb,
     execution: &WorkExecution,
+    launch_driver: &str,
 ) -> ExperimentArmSet {
     let stored = match work_db.stored_experiment_arms(&execution.id) {
         Ok(stored) => stored,
@@ -62,7 +72,7 @@ pub(crate) fn resolve_launch_experiment_arms(
     };
     match stored {
         StoredExperimentArms::NotLaunched => {
-            let mut arms = draw_arms(flags, work_db, execution);
+            let mut arms = draw_arms(flags, work_db, execution, launch_driver);
             align_delta_rereview_arm(work_db, execution, &mut arms);
             arms
         }
@@ -116,9 +126,29 @@ fn align_delta_rereview_arm(work_db: &WorkDb, execution: &WorkExecution, arms: &
     }
 }
 
-fn draw_arms(flags: &FeatureFlagsStore, work_db: &WorkDb, execution: &WorkExecution) -> ExperimentArmSet {
+fn draw_arms(
+    flags: &FeatureFlagsStore,
+    work_db: &WorkDb,
+    execution: &WorkExecution,
+    launch_driver: &str,
+) -> ExperimentArmSet {
     match work_db.experiment_family_root(execution) {
-        Ok(family) => flags.resolve_experiment_arms(|key| experiment_bucket(&family, key)),
+        Ok(family) => {
+            let family_driver = match work_db.experiment_family_first_driver(&family) {
+                Ok(Some(driver)) => driver,
+                Ok(None) => launch_driver.to_owned(),
+                Err(error) => {
+                    tracing::warn!(
+                        execution_id = %execution.id,
+                        family_root = %family,
+                        error = %format!("{error:#}"),
+                        "could not read the PR family's first launch driver; using this launch's driver",
+                    );
+                    launch_driver.to_owned()
+                }
+            };
+            flags.resolve_experiment_arms_for_driver(&family_driver, |key| experiment_bucket(&family, key))
+        }
         Err(error) => {
             tracing::warn!(
                 execution_id = %execution.id,
@@ -157,15 +187,23 @@ mod tests {
     }
 
     /// Record `arms` as `execution`'s first launch, the way the dispatch site does.
-    fn launch(db: &WorkDb, execution: &WorkExecution, arms: &ExperimentArmSet) {
+    fn launch_on(db: &WorkDb, execution: &WorkExecution, driver: &str, arms: &ExperimentArmSet) {
         db.record_execution_launch(&ExecutionLaunchRecord {
             execution_id: &execution.id,
-            driver: "claude",
+            driver,
             model: "opus",
             effort_level: None,
             experiment_arms: Some(&arms.encode()),
         })
         .unwrap();
+    }
+
+    fn launch(db: &WorkDb, execution: &WorkExecution, arms: &ExperimentArmSet) {
+        launch_on(db, execution, "claude", arms);
+    }
+
+    fn resolve(flags: &FeatureFlagsStore, db: &WorkDb, execution: &WorkExecution) -> ExperimentArmSet {
+        resolve_launch_experiment_arms(flags, db, execution, "claude")
     }
 
     fn stored(db: &WorkDb, execution: &WorkExecution) -> ExperimentArmSet {
@@ -191,7 +229,7 @@ mod tests {
         let execution = execution(&db);
         let recorded: ExperimentArmSet = [("worker_autocompact", ExperimentArm::Control)].into_iter().collect();
         launch(&db, &execution, &recorded);
-        let arms = resolve_launch_experiment_arms(&flags, &db, &execution);
+        let arms = resolve(&flags, &db, &execution);
         assert_eq!(arms.get("worker_autocompact"), Some(ExperimentArm::Control));
         assert_eq!(
             stored(&db, &execution).get("worker_autocompact"),
@@ -204,7 +242,7 @@ mod tests {
         let (_db_dir, db) = open_db();
         let (_flags_dir, flags) = flags();
         let execution = execution(&db);
-        assert!(resolve_launch_experiment_arms(&flags, &db, &execution).is_empty());
+        assert!(resolve(&flags, &db, &execution).is_empty());
     }
 
     #[test]
@@ -214,7 +252,7 @@ mod tests {
         flags.set(KEY, true).unwrap();
         for _ in 0..8 {
             let execution = execution(&db);
-            let arms = resolve_launch_experiment_arms(&flags, &db, &execution);
+            let arms = resolve(&flags, &db, &execution);
             assert_eq!(arms.get(KEY), Some(drawn_arm(&execution)), "{}", execution.work_item_id);
             assert_eq!(arms.is_treated(KEY), drawn_arm(&execution) == ExperimentArm::Treatment);
         }
@@ -227,7 +265,7 @@ mod tests {
         flags.set(KEY, true).unwrap();
         flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
         for _ in 0..8 {
-            let arms = resolve_launch_experiment_arms(&flags, &db, &execution(&db));
+            let arms = resolve(&flags, &db, &execution(&db));
             assert_eq!(arms.get(KEY), Some(ExperimentArm::Treatment));
         }
     }
@@ -238,7 +276,7 @@ mod tests {
         let (_flags_dir, flags) = flags();
         flags.set(KEY, true).unwrap();
         flags.set(TOKEN_EXPERIMENTS_FLAG, false).unwrap();
-        assert!(resolve_launch_experiment_arms(&flags, &db, &execution(&db)).is_empty());
+        assert!(resolve(&flags, &db, &execution(&db)).is_empty());
     }
 
     #[test]
@@ -247,15 +285,15 @@ mod tests {
         let (_flags_dir, flags) = flags();
         flags.set(KEY, true).unwrap();
         let execution = execution(&db);
-        let first = resolve_launch_experiment_arms(&flags, &db, &execution);
+        let first = resolve(&flags, &db, &execution);
         launch(&db, &execution, &first);
 
         // Every family treated now, which would flip a control execution.
         flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
-        assert_eq!(resolve_launch_experiment_arms(&flags, &db, &execution), first);
+        assert_eq!(resolve(&flags, &db, &execution), first);
         // And with the split back on.
         flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, true).unwrap();
-        assert_eq!(resolve_launch_experiment_arms(&flags, &db, &execution), first);
+        assert_eq!(resolve(&flags, &db, &execution), first);
     }
 
     #[test]
@@ -263,13 +301,13 @@ mod tests {
         let (_db_dir, db) = open_db();
         let (_flags_dir, flags) = flags();
         let execution = execution(&db);
-        let first = resolve_launch_experiment_arms(&flags, &db, &execution);
+        let first = resolve(&flags, &db, &execution);
         assert!(first.is_empty());
         launch(&db, &execution, &first);
 
         flags.set(KEY, true).unwrap();
         flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
-        let later = resolve_launch_experiment_arms(&flags, &db, &execution);
+        let later = resolve(&flags, &db, &execution);
         assert!(later.is_empty());
         assert!(!later.is_treated(KEY));
     }
@@ -284,7 +322,7 @@ mod tests {
         // Launched before arms existed: the four-argument writer records none.
         db.record_execution_launch_config(&execution.id, "claude", "opus", None)
             .unwrap();
-        assert!(resolve_launch_experiment_arms(&flags, &db, &execution).is_empty());
+        assert!(resolve(&flags, &db, &execution).is_empty());
     }
 
     #[test]
@@ -299,7 +337,7 @@ mod tests {
             launch(&db, &execution, &first);
 
             flags.set(KEY, false).unwrap();
-            let later = resolve_launch_experiment_arms(&flags, &db, &execution);
+            let later = resolve(&flags, &db, &execution);
             assert_eq!(later.get(KEY), Some(ExperimentArm::Stopped), "{arm:?} becomes stopped");
             assert!(!later.is_treated(KEY), "a stopped run is not treated");
         }
@@ -316,10 +354,7 @@ mod tests {
         launch(&db, &execution, &first);
 
         flags.set(TOKEN_EXPERIMENTS_FLAG, false).unwrap();
-        assert_eq!(
-            resolve_launch_experiment_arms(&flags, &db, &execution).get(KEY),
-            Some(ExperimentArm::Stopped)
-        );
+        assert_eq!(resolve(&flags, &db, &execution).get(KEY), Some(ExperimentArm::Stopped));
     }
 
     /// The stop reaches the launch record through the writer. This pins the arm
@@ -341,7 +376,7 @@ mod tests {
             // Both are no longer running: the live experiment is off, and the
             // other is not registered at all.
             flags.set(KEY, false).unwrap();
-            let later = resolve_launch_experiment_arms(&flags, &db, &execution);
+            let later = resolve(&flags, &db, &execution);
             launch(&db, &execution, &later);
 
             let recorded = stored(&db, &execution);
@@ -357,6 +392,7 @@ mod tests {
         arms.insert("alpha", ExperimentArm::Control);
         arms.insert("beta", ExperimentArm::Treatment);
         arms.insert("gamma", ExperimentArm::Stopped);
+        arms.insert("delta", ExperimentArm::NotApplicable);
         let execution = execution(&db);
         launch(&db, &execution, &arms);
         assert_eq!(
@@ -382,7 +418,7 @@ mod tests {
                 [&execution.id],
             )
             .unwrap();
-        assert!(resolve_launch_experiment_arms(&flags, &db, &execution).is_empty());
+        assert!(resolve(&flags, &db, &execution).is_empty());
     }
 
     /// Admit a pre-merge review batch for a fresh chore and return its batch id and executions.
@@ -465,7 +501,7 @@ mod tests {
         assert_eq!(executions.len(), 1);
 
         // The flags changed between admission and launch: nothing is running now.
-        let arms = resolve_launch_experiment_arms(&flags, &db, &executions[0]);
+        let arms = resolve(&flags, &db, &executions[0]);
 
         assert_eq!(
             arms.get(crate::feature_flags::DELTA_REREVIEW_EXPERIMENT),
@@ -490,7 +526,7 @@ mod tests {
             .set(crate::feature_flags::DELTA_REREVIEW_AB_SPLIT_FLAG, false)
             .unwrap();
         for exec in [&executions[0], &executions[1], &supervisor] {
-            let arms = resolve_launch_experiment_arms(&flags, &db, exec);
+            let arms = resolve(&flags, &db, exec);
             assert_eq!(
                 arms.get(key),
                 Some(ExperimentArm::Control),
@@ -501,7 +537,7 @@ mod tests {
         // Flip 2: experiment turns off completely before any member launches — live flags would omit the key.
         flags.set(key, false).unwrap();
         for exec in [&executions[0], &executions[1], &supervisor] {
-            let arms = resolve_launch_experiment_arms(&flags, &db, exec);
+            let arms = resolve(&flags, &db, exec);
             assert_eq!(
                 arms.get(key),
                 Some(ExperimentArm::Control),
@@ -519,7 +555,7 @@ mod tests {
         let supervisor = attach_supervisor(&db, &batch_id);
 
         // Leaf 1 launches while the experiment is off and records no `delta_rereview` key.
-        let leaf1_arms = resolve_launch_experiment_arms(&flags, &db, &executions[0]);
+        let leaf1_arms = resolve(&flags, &db, &executions[0]);
         assert_eq!(leaf1_arms.get(key), None);
         launch(&db, &executions[0], &leaf1_arms);
 
@@ -532,11 +568,8 @@ mod tests {
             .unwrap();
 
         // Leaf 2 and the supervisor must still record no `delta_rereview` key.
-        assert_eq!(
-            resolve_launch_experiment_arms(&flags, &db, &executions[1]).get(key),
-            None
-        );
-        assert_eq!(resolve_launch_experiment_arms(&flags, &db, &supervisor).get(key), None);
+        assert_eq!(resolve(&flags, &db, &executions[1]).get(key), None);
+        assert_eq!(resolve(&flags, &db, &supervisor).get(key), None);
     }
 
     #[test]
@@ -556,7 +589,7 @@ mod tests {
         // Both experiments are switched off before the solo execution restarts.
         flags.set(delta_key, false).unwrap();
         flags.set(KEY, false).unwrap();
-        let restarted = resolve_launch_experiment_arms(&flags, &db, solo);
+        let restarted = resolve(&flags, &db, solo);
 
         // The solo batch still runs the delta treatment, so attribution stays `treatment`,
         // while the unrelated experiment transitions to `stopped` as usual.
@@ -575,7 +608,103 @@ mod tests {
         launch(&db, &executions[0], &first);
 
         flags.set(TOKEN_EXPERIMENTS_FLAG, false).unwrap();
-        let restarted = resolve_launch_experiment_arms(&flags, &db, &executions[0]);
+        let restarted = resolve(&flags, &db, &executions[0]);
         assert_eq!(restarted.get(delta_key), Some(ExperimentArm::Control));
+    }
+
+    #[test]
+    fn driver_scoped_experiment_records_not_applicable_for_inapplicable_first_launch_and_later_executions() {
+        use crate::feature_flags::{CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT};
+        let (_db_dir, db) = open_db();
+        let (_flags_dir, flags) = flags();
+        flags.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
+        flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
+        flags
+            .set(crate::feature_flags::REVIEW_GUIDE_WHEN_READY_EXPERIMENT, true)
+            .unwrap();
+
+        let product = create_product(&db);
+        let root = create_test_chore(&db, product, "grok family");
+        let first = create_ready_chore_execution(&db, &root.id);
+
+        // First launch on grok: claude_lean_environment records not_applicable,
+        // review_guide_when_ready (all drivers) still draws an arm.
+        let first_arms = resolve_launch_experiment_arms(&flags, &db, &first, "grok");
+        assert_eq!(
+            first_arms.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
+            Some(ExperimentArm::NotApplicable)
+        );
+        assert!(matches!(
+            first_arms.get(crate::feature_flags::REVIEW_GUIDE_WHEN_READY_EXPERIMENT),
+            Some(ExperimentArm::Treatment | ExperimentArm::Control)
+        ));
+        launch_on(&db, &first, "grok", &first_arms);
+
+        // A later execution in the same Grok-first family running on Claude
+        // (for example a Claude pre-merge review) inherits the family's first
+        // driver ("grok") and still records not_applicable.
+        let later = db
+            .create_execution(
+                boss_protocol::CreateExecutionInput::builder()
+                    .work_item_id(&root.id)
+                    .kind(boss_protocol::ExecutionKind::PrReview)
+                    .repo_remote_url("git@github.com:o/r.git")
+                    .build(),
+            )
+            .unwrap();
+        let later_arms = resolve_launch_experiment_arms(&flags, &db, &later, "claude");
+        assert_eq!(
+            later_arms.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
+            Some(ExperimentArm::NotApplicable)
+        );
+        assert_eq!(
+            later_arms.get(crate::feature_flags::REVIEW_GUIDE_WHEN_READY_EXPERIMENT),
+            first_arms.get(crate::feature_flags::REVIEW_GUIDE_WHEN_READY_EXPERIMENT)
+        );
+
+        // Turning the experiment off and retrying keeps not_applicable.
+        flags.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, false).unwrap();
+        let retry_arms = resolve_launch_experiment_arms(&flags, &db, &first, "grok");
+        assert_eq!(
+            retry_arms.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
+            Some(ExperimentArm::NotApplicable)
+        );
+    }
+
+    #[test]
+    fn claude_first_family_keeps_its_arm_on_later_non_claude_executions() {
+        use crate::feature_flags::{CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT};
+        let (_db_dir, db) = open_db();
+        let (_flags_dir, flags) = flags();
+        flags.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
+        flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
+
+        let product = create_product(&db);
+        let root = create_test_chore(&db, product, "claude family");
+        let first = create_ready_chore_execution(&db, &root.id);
+        let first_arms = resolve_launch_experiment_arms(&flags, &db, &first, "claude");
+        assert_eq!(
+            first_arms.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
+            Some(ExperimentArm::Treatment)
+        );
+        launch_on(&db, &first, "claude", &first_arms);
+
+        // A later Codex execution (e.g. Codex reviewer leaf) in that
+        // Claude-first family records the family's arm instead of
+        // not_applicable so the family does not become mixed.
+        let later = db
+            .create_execution(
+                boss_protocol::CreateExecutionInput::builder()
+                    .work_item_id(&root.id)
+                    .kind(boss_protocol::ExecutionKind::PrReview)
+                    .repo_remote_url("git@github.com:o/r.git")
+                    .build(),
+            )
+            .unwrap();
+        let later_arms = resolve_launch_experiment_arms(&flags, &db, &later, "codex");
+        assert_eq!(
+            later_arms.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
+            Some(ExperimentArm::Treatment)
+        );
     }
 }

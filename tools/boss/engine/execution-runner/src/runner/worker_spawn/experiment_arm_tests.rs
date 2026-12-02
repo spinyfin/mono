@@ -375,7 +375,7 @@ async fn ci_fix_standard_tier_matches_recorded_arm_when_flags_toggle_before_firs
     let (revision, execution) = mint_no_evidence_ci_fix(&db, workspace.path());
     flags.set(CI_FIX_STANDARD_TIER_EXPERIMENT, true).unwrap();
     flags.set(CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG, false).unwrap();
-    let arms = resolve_launch_experiment_arms(&flags, &db, &execution);
+    let arms = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
     assert_eq!(
         arms.get(CI_FIX_STANDARD_TIER_EXPERIMENT),
         Some(ExperimentArm::Treatment)
@@ -409,7 +409,7 @@ async fn ci_fix_standard_tier_matches_recorded_arm_when_flags_toggle_before_firs
         }
     };
     flags.set(CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG, true).unwrap();
-    let arms = resolve_launch_experiment_arms(&flags, &db, &control_exec);
+    let arms = resolve_launch_experiment_arms(&flags, &db, &control_exec, "claude");
     assert_eq!(arms.get(CI_FIX_STANDARD_TIER_EXPERIMENT), Some(ExperimentArm::Control));
     let composed = compose_worker_spawn(
         &db,
@@ -450,7 +450,7 @@ async fn ci_fix_standard_tier_retry_after_stop_reverts_to_investigation_tier() {
         flags.set(CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG, false).unwrap();
 
         let (revision, execution) = mint_no_evidence_ci_fix(&db, workspace.path());
-        let first_arms = resolve_launch_experiment_arms(&flags, &db, &execution);
+        let first_arms = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
         assert_eq!(
             first_arms.get(CI_FIX_STANDARD_TIER_EXPERIMENT),
             Some(ExperimentArm::Treatment)
@@ -480,7 +480,7 @@ async fn ci_fix_standard_tier_retry_after_stop_reverts_to_investigation_tier() {
         .unwrap();
 
         flags.set(stop_flag, false).unwrap();
-        let retry_arms = resolve_launch_experiment_arms(&flags, &db, &execution);
+        let retry_arms = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
         assert_eq!(
             retry_arms.get(CI_FIX_STANDARD_TIER_EXPERIMENT),
             Some(ExperimentArm::Stopped),
@@ -808,20 +808,20 @@ async fn terse_worker_output_arm_assignment_lane_priority_and_kill_switch_reach_
     let work_item = db.get_work_item(&task.id).unwrap();
 
     // Ships inert: default off resolves empty arms and leaves the prompt untouched.
-    let off_arms = resolve_launch_experiment_arms(&flags, &db, &execution);
+    let off_arms = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
     assert!(off_arms.is_empty());
 
     // Held behind blocking_waits in the worker_prompt lane when both are on.
     flags.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
     flags.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
     flags.set(TERSE_WORKER_OUTPUT_EXPERIMENT, true).unwrap();
-    let held_arms = resolve_launch_experiment_arms(&flags, &db, &execution);
+    let held_arms = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
     assert_eq!(held_arms.get(TERSE_WORKER_OUTPUT_EXPERIMENT), None);
     assert!(held_arms.get(BLOCKING_WAITS_EXPERIMENT).is_some());
 
     // Turning blocking_waits off lets terse_worker_output split 50/50 by family bucket.
     flags.set(BLOCKING_WAITS_EXPERIMENT, false).unwrap();
-    let split_arms = resolve_launch_experiment_arms(&flags, &db, &execution);
+    let split_arms = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
     let expected_arm = if experiment_bucket(&task.id, TERSE_WORKER_OUTPUT_EXPERIMENT) < 50 {
         ExperimentArm::Treatment
     } else {
@@ -831,7 +831,7 @@ async fn terse_worker_output_arm_assignment_lane_priority_and_kill_switch_reach_
 
     // With the split off, the first launch is treated and gets the rule.
     flags.set(TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG, false).unwrap();
-    let first_arms = resolve_launch_experiment_arms(&flags, &db, &execution);
+    let first_arms = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
     assert_eq!(
         first_arms.get(TERSE_WORKER_OUTPUT_EXPERIMENT),
         Some(ExperimentArm::Treatment)
@@ -862,7 +862,7 @@ async fn terse_worker_output_arm_assignment_lane_priority_and_kill_switch_reach_
 
     // Flipping the kill switch off stops a retry cleanly and restores today's prompt.
     flags.set(TERSE_WORKER_OUTPUT_EXPERIMENT, false).unwrap();
-    let retry_arms = resolve_launch_experiment_arms(&flags, &db, &execution);
+    let retry_arms = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
     assert_eq!(
         retry_arms.get(TERSE_WORKER_OUTPUT_EXPERIMENT),
         Some(ExperimentArm::Stopped)
@@ -885,5 +885,99 @@ async fn terse_worker_output_arm_assignment_lane_priority_and_kill_switch_reach_
     assert_eq!(
         retry.spawn_config.experiment_arms.as_deref(),
         Some(r#"{"terse_worker_output":"stopped"}"#)
+    );
+}
+
+#[tokio::test]
+async fn compose_worker_spawn_records_not_applicable_for_driver_scoped_experiment_on_other_driver() {
+    use crate::feature_flags::{
+        CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, FeatureFlagsStore,
+    };
+    use boss_protocol::{CreateChoreInput, CreateExecutionInput, ExecutionKind};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let flags_dir = tempfile::tempdir().unwrap();
+    let flags = std::sync::Arc::new(FeatureFlagsStore::new(flags_dir.path().join("feature-flags.toml")));
+    flags.load().unwrap();
+    flags.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
+    flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
+
+    let product = crate::test_support::create_test_product(&db);
+
+    let grok_task = db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Grok work")
+                .driver("grok")
+                .build(),
+        )
+        .unwrap();
+    let grok_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&grok_task.id)
+                .kind(ExecutionKind::ChoreImplementation)
+                .repo_remote_url("git@github.com:org/repo.git")
+                .build(),
+        )
+        .unwrap();
+    let grok_composed = compose_worker_spawn(
+        &db,
+        "worker-1",
+        &grok_exec,
+        &WorkItem::Chore(grok_task),
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .feature_flags(flags.clone())
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(grok_composed.spawn_config.driver, "grok");
+    assert_eq!(
+        grok_composed.spawn_config.experiment_arms.as_deref(),
+        Some(r#"{"claude_lean_environment":"not_applicable"}"#)
+    );
+
+    let claude_task = db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Claude work")
+                .driver("claude")
+                .build(),
+        )
+        .unwrap();
+    let claude_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&claude_task.id)
+                .kind(ExecutionKind::ChoreImplementation)
+                .repo_remote_url("git@github.com:org/repo.git")
+                .build(),
+        )
+        .unwrap();
+    let claude_composed = compose_worker_spawn(
+        &db,
+        "worker-1",
+        &claude_exec,
+        &WorkItem::Chore(claude_task),
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .feature_flags(flags)
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(claude_composed.spawn_config.driver, "claude");
+    assert_eq!(
+        claude_composed.spawn_config.experiment_arms.as_deref(),
+        Some(r#"{"claude_lean_environment":"treatment"}"#)
     );
 }

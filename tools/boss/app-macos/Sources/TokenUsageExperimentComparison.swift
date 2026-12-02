@@ -47,6 +47,7 @@ enum ExperimentStateTone: Equatable, Sendable {
 struct ExperimentExcludedCounts: Equatable, Sendable {
     var stopped: UInt64
     var notEnrolled: UInt64
+    var notApplicable: UInt64 = 0
     var notRecorded: UInt64
     var mixed: UInt64
 }
@@ -73,6 +74,8 @@ struct ExperimentDriverComparison: Identifiable, Equatable, Sendable {
     var label: String
     var treatmentFamilies: UInt64
     var controlFamilies: UInt64
+    var showDeltaColumn: Bool = false
+    var notComparableReason: String? = nil
     var rows: [ExperimentComparisonRow]
 
     var id: String { driver }
@@ -305,6 +308,9 @@ extension TokenUsageFormatter {
         } else {
             parts.append("no lane")
         }
+        if !entry.applicableDrivers.isEmpty {
+            parts.append("drivers: \(entry.applicableDrivers.joined(separator: ", "))")
+        }
         return (parts.joined(separator: " · "), tone)
     }
 
@@ -400,9 +406,17 @@ enum ExperimentComparisonBuilder {
             ExperimentExcludedCounts(
                 stopped: $0.stoppedFamilies,
                 notEnrolled: $0.notEnrolledFamilies,
+                notApplicable: $0.notApplicableFamilies,
                 notRecorded: $0.notRecordedFamilies,
                 mixed: $0.mixedFamilies
             )
+        }
+
+        let applicableDrivers = matchedOutcomes?.applicableDrivers ?? entry?.applicableDrivers ?? []
+        let outcomeSubtitle = if applicableDrivers.isEmpty {
+            "Per-family outcomes from first launch to merge over the selected time range."
+        } else {
+            "Per-family outcomes from first launch to merge over the selected time range (applicable drivers: \(applicableDrivers.joined(separator: ", ")))."
         }
 
         let notComparableReason: String?
@@ -428,7 +442,7 @@ enum ExperimentComparisonBuilder {
             usageSubtitle: "Window-scoped usage grouped by experiment arm. Click a Treatment or Control cell to inspect those runs in Breakdown.",
             usageRows: usage.rows,
             usageWarnings: usage.warnings,
-            outcomeSubtitle: "Per-family outcomes from first launch to merge over the selected time range.",
+            outcomeSubtitle: outcomeSubtitle,
             outcomeRows: outcomeRows,
             comparable: comparable,
             showDeltaColumn: deltas != nil,
@@ -954,12 +968,15 @@ enum ExperimentComparisonBuilder {
         return drivers.map { driver in
             let t = treatmentByDriver[driver]
             let c = controlByDriver[driver]
-            let deltas = comparisonByDriver[driver].flatMap { $0.comparable ? $0.deltas : nil }
+            let comparison = comparisonByDriver[driver]
+            let deltas = comparison.flatMap { $0.comparable ? $0.deltas : nil }
             return ExperimentDriverComparison(
                 driver: driver,
                 label: TokenUsageFormatter.experimentDriverLabel(driver),
                 treatmentFamilies: t?.families ?? 0,
                 controlFamilies: c?.families ?? 0,
+                showDeltaColumn: deltas != nil,
+                notComparableReason: comparison?.comparable == true ? nil : comparison?.notComparableReason,
                 rows: buildOutcomeRows(treatment: t, control: c, deltas: deltas, primaryStage: primaryStage)
             )
         }

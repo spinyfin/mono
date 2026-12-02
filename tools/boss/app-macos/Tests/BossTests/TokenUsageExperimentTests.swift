@@ -832,6 +832,113 @@ final class TokenUsageExperimentTests: XCTestCase {
         )
     }
 
+    func testDriverScopedExperimentDecodesApplicableDriversAndNotApplicableCount() throws {
+        let json = """
+        {
+          "master_switch_on": true,
+          "experiments": [
+            {
+              "key": "claude_lean_environment",
+              "state": "split",
+              "lane": null,
+              "splits": true,
+              "requires": [],
+              "waiting_on": [],
+              "held_by": null,
+              "applicable_drivers": ["claude"]
+            }
+          ],
+          "outcomes": {
+            "experiment": "claude_lean_environment",
+            "applicable_drivers": ["claude"],
+            "arms": [
+              {
+                "arm": "treatment",
+                "outcomes": {
+                  "families": 12,
+                  "merged_families": 10,
+                  "ci_observed_families": 12,
+                  "first_attempt_ci_passes": 9,
+                  "revisions_before_merge": 4,
+                  "review_batches": 12,
+                  "review_findings": 10,
+                  "post_merge_followups": 1,
+                  "merged_cost": {
+                    "agent_active_ms": 0,
+                    "estimated_usd_partial": false,
+                    "runs_measured": 0,
+                    "runs_total": 0,
+                    "runs_unmeasured": 0,
+                    "runs_zero": 0,
+                    "total_tokens": 0
+                  }
+                },
+                "by_driver": []
+              },
+              {
+                "arm": "control",
+                "outcomes": {
+                  "families": 2,
+                  "merged_families": 2,
+                  "ci_observed_families": 2,
+                  "first_attempt_ci_passes": 2,
+                  "revisions_before_merge": 0,
+                  "review_batches": 2,
+                  "review_findings": 1,
+                  "post_merge_followups": 0,
+                  "merged_cost": {
+                    "agent_active_ms": 0,
+                    "estimated_usd_partial": false,
+                    "runs_measured": 0,
+                    "runs_total": 0,
+                    "runs_unmeasured": 0,
+                    "runs_zero": 0,
+                    "total_tokens": 0
+                  }
+                },
+                "by_driver": []
+              }
+            ],
+            "mixed_families": 0,
+            "stopped_families": 0,
+            "not_enrolled_families": 1,
+            "not_applicable_families": 8,
+            "not_recorded_families": 0,
+            "comparable": false,
+            "min_comparable_families": 15,
+            "not_comparable_reason": "treatment has 12 families and control has 2 families; need 15 per arm",
+            "by_driver": [
+              {
+                "driver": "claude",
+                "comparable": false,
+                "not_comparable_reason": "treatment has 12 families and control has 2 families; need 15 per arm"
+              }
+            ],
+            "notes": []
+          }
+        }
+        """
+        let report = try XCTUnwrap(ExperimentOutcomesReport.parse(data: Data(json.utf8)))
+        XCTAssertEqual(report.experiments[0].applicableDrivers, ["claude"])
+        XCTAssertEqual(report.outcomes.applicableDrivers, ["claude"])
+        XCTAssertEqual(report.outcomes.notApplicableFamilies, 8)
+
+        let snapshot = ExperimentComparisonBuilder.buildExperiment(
+            key: "claude_lean_environment",
+            usageReport: nil,
+            outcomesReport: report,
+            estimateUsd: false
+        )
+        XCTAssertEqual(snapshot.stateLabel, "split (50/50) · no lane · drivers: claude")
+        XCTAssertTrue(snapshot.outcomeSubtitle.contains("applicable drivers: claude"))
+        XCTAssertEqual(
+            snapshot.excluded,
+            ExperimentExcludedCounts(stopped: 0, notEnrolled: 1, notApplicable: 8, notRecorded: 0, mixed: 0)
+        )
+        XCTAssertFalse(snapshot.comparable)
+        XCTAssertFalse(snapshot.showDeltaColumn)
+    }
+
     // MARK: - Fixtures
 
     private func measurementJson(totalTokens: Int64, runsMeasured: UInt32, runsTotal: UInt32) -> [String: Any] {
