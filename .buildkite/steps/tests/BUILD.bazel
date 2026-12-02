@@ -160,9 +160,34 @@ sh_test(
     data = [
         "//.buildkite/steps:boss-head-release-tag.sh",
         "//.buildkite/steps:boss-release.sh",
+        "//.buildkite/steps:boss-signing-env.sh",
         "//.buildkite/steps:fetch-boss-tags.sh",
         "//tools:boss/release.toml",
         "//tools/release:src/testdata/boss-version-family-cases.txt",
+    ],
+)
+
+# Script-level test for where boss-release.sh signs the app it publishes: the
+# signing identity is checked before `release prepare` (so a host that cannot
+# sign creates no tag and no draft), the zip that is uploaded is the one
+# sign-boss-app.sh wrote rather than the one bazel built, and a failure of the
+# signer stops the step before upload and publish. It also covers where the
+# identity comes from: the two .p12 secrets are required and settings that
+# name something installed on one Mac are refused, in the release step and in
+# the on-demand pool check (boss-signing-preflight.sh). The real signer is a
+# data dependency only so the test can check it is where the step looks for it.
+sh_test(
+    name = "boss_release_signing_flow_test",
+    size = "small",
+    srcs = ["boss_release_signing_flow_test.sh"],
+    data = [
+        "//.buildkite/steps:boss-head-release-tag.sh",
+        "//.buildkite/steps:boss-release.sh",
+        "//.buildkite/steps:boss-signing-env.sh",
+        "//.buildkite/steps:boss-signing-preflight.sh",
+        "//.buildkite/steps:fetch-boss-tags.sh",
+        "//tools:boss/release.toml",
+        "//tools/boss/installer:sign-boss-app.sh",
     ],
 )
 

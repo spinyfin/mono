@@ -37,6 +37,27 @@ steps:
       os: "${BOSS_TAG_CACHE_OS:-darwin}"
       arch: "${BOSS_TAG_CACHE_ARCH:-arm64}"
 
+  # On-demand check that the release pool can sign and notarize Boss.app from
+  # the Buildkite secrets alone. Runs on whichever Mac in the pool picks it up,
+  # exactly as a release does; it signs nothing that ships and publishes
+  # nothing, and a build that carries the variable skips the release step.
+  #   bk build create -p mono -b main -e BOSS_SIGNING_PREFLIGHT=1
+  # See tools/boss/docs/boss-app-signing.md.
+  - label: ":lock: boss-signing-preflight"
+    key: "boss-signing-preflight"
+    if: build.env("BOSS_SIGNING_PREFLIGHT") == "1"
+    command: ".buildkite/steps/boss-signing-preflight.sh"
+    timeout_in_minutes: 15
+    agents:
+      queue: "${BUILDKITE_MACOS_QUEUE:-macos-arm64}"
+    # Shares the release step's group: both put a temporary keychain on the
+    # agent user's keychain search list, and two jobs doing that at once on
+    # one Mac could each drop the other's entry.
+    concurrency: 1
+    concurrency_group: "mono-boss-release"
+    retry:
+      automatic: false
+
   - label: ":bazel: bazel-build-test"
     key: "bazel-build-test"
     command: ".buildkite/steps/bazel-build-test.sh"
@@ -133,7 +154,9 @@ steps:
 
   - label: ":rocket: boss-release"
     key: "boss-release"
-    if: build.branch == "main" && (build.source == "schedule" || build.source == "ui" || build.source == "api")
+    # A build created only to check signing (BOSS_SIGNING_PREFLIGHT=1, below)
+    # never releases.
+    if: build.branch == "main" && (build.source == "schedule" || build.source == "ui" || build.source == "api") && build.env("BOSS_SIGNING_PREFLIGHT") != "1"
     command: ".buildkite/steps/boss-release.sh"
     timeout_in_minutes: 90
     artifact_paths:

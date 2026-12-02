@@ -22,13 +22,17 @@ import Security
 /// every rebuild, so "Always Allow" never sticks and macOS re-prompts on
 /// each launch and Settings open.
 ///
-///   - **Developer ID release builds** carry the `keychain-access-groups`
-///     entitlement (`installer/entitlements/app.entitlements`) and use the
-///     *data-protection* keychain (`kSecUseDataProtectionKeychain`). Those
-///     items are gated by access-group membership rather than an ACL, so
-///     no password dialog is ever raised regardless of signature.
-///   - **Ad-hoc dev builds** (the bazel `macos_application`, which has no
-///     provisioning profile) MUST NOT carry that entitlement:
+///   - **A build that holds the `keychain-access-groups` entitlement**
+///     uses the *data-protection* keychain (`kSecUseDataProtectionKeychain`).
+///     Those items are gated by access-group membership rather than an ACL,
+///     so no password dialog is ever raised regardless of signature. No
+///     build ships that entitlement today: macOS honours it only together
+///     with an embedded provisioning profile, which the Developer ID signed
+///     release does not carry (`installer/entitlements/app.entitlements`
+///     and `tools/boss/docs/boss-app-signing.md` say why).
+///   - **Builds without a provisioning profile** (the ad-hoc bazel
+///     `macos_application` and the release signed from it) MUST NOT carry
+///     that entitlement:
 ///     `keychain-access-groups` is an Apple *restricted* entitlement and
 ///     AMFI SIGKILLs an ad-hoc binary that declares it at exec (#784 — the
 ///     reason c4e15f51 had to be reverted in #786). Without the
@@ -39,7 +43,7 @@ import Security
 ///     the ad-hoc cdhash changes — and it never raises a dialog at all.
 ///
 /// Selection cannot be a compile-time flag: release builds are the *same*
-/// bazel binary re-signed by `installer/release.sh`, so the running
+/// bazel binary re-signed by `installer/sign-boss-app.sh`, so the running
 /// process checks the `keychain-access-groups` entitlement at runtime via
 /// `SecTaskCopyValueForEntitlement` to discover whether it is entitled.
 /// Note: a `SecItemCopyMatching` read-probe is NOT used here because it

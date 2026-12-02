@@ -1,31 +1,34 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
-<dict>
-    <!-- Required: GhosttyKit loads dylibs signed with the developer cert,
-         not Apple's. Without this, the hardened runtime refuses them. -->
-    <key>com.apple.security.cs.disable-library-validation</key>
-    <true/>
-    <!-- Tentative: Metal shader compilation in GhosttyKit may require JIT.
-         Enable only if notarytool rejects the bundle without it (Q-Risk-1).
-         See design doc §Q2 for the validation plan. -->
-    <key>com.apple.security.cs.allow-jit</key>
-    <true/>
-    <!-- Stable data-protection keychain access group so APIKeyStore reads
-         the Anthropic API key without the legacy interactive password
-         dialog (issue #784). RELEASE ONLY: this is an Apple *restricted*
-         entitlement, so it must NOT be added to the ad-hoc dev build
-         (there is deliberately no tools/boss/app-macos/Boss.entitlements) —
-         AMFI SIGKILLs an ad-hoc binary that carries it at exec, which is
-         exactly why c4e15f51 was reverted in #786. Developer ID-signed
-         release builds (re-signed here by release.sh) carry it safely;
-         ad-hoc dev builds fall back to a 0600 file (see APIKeyStore). Bare
-         access group (no $(TeamIdentifierPrefix)); declaring exactly one
-         group makes it the default, so APIKeyStore needs no explicit
-         kSecAttrAccessGroup. -->
-    <key>keychain-access-groups</key>
-    <array>
-        <string>dev.spinyfin.bossmacapp</string>
-    </array>
-</dict>
+<!--
+    Entitlements for the Developer ID signed Boss.app. Applied to the app
+    bundle only, by sign-boss-app.sh; the bundled command line tools are
+    signed with the hardened runtime and no entitlements at all.
+
+    The list is empty on purpose. Boss runs under the hardened runtime
+    without the App Sandbox, and nothing it does needs an exception to the
+    hardened runtime:
+
+      - Starting the engine, tmux, agents and build tools as child processes,
+        opening pseudo-terminals for the embedded terminals, and talking to
+        the network are not restricted by the hardened runtime. Those need
+        entitlements only inside the App Sandbox, which Boss does not use.
+      - Every Mach-O in the bundle links only system libraries. GhosttyKit is
+        a static library, so no code signed by anyone else is loaded and
+        com.apple.security.cs.disable-library-validation is not needed.
+      - No code is generated at run time. The terminal renderer compiles
+        Metal shaders through the system, and Ghostty's own notarized
+        releases ship without com.apple.security.cs.allow-jit and without
+        com.apple.security.cs.allow-unsigned-executable-memory.
+      - keychain-access-groups is a restricted entitlement: macOS refuses to
+        start a program that claims it unless an embedded provisioning
+        profile authorises it. Boss ships no profile, so claiming it would
+        stop the app from launching. Without it Boss keeps secrets in the
+        same 0600 file store that every release so far has used.
+
+    Add an entry only together with the code that needs it, and record the
+    reason in tools/boss/docs/boss-app-signing.md.
+-->
+<dict/>
 </plist>

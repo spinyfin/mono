@@ -70,6 +70,54 @@ sh_test(
     data = [":boss_pkg_payload"],
 )
 
+# sign-boss-app.sh gives Boss.app its Developer ID signature and notarizes it.
+# The Buildkite release step runs it straight from the checkout, and the
+# release driver below runs it from its runfiles; it is exported so the test
+# of that release step can check the script is where the step looks for it.
+exports_files(
+    ["sign-boss-app.sh"],
+    visibility = ["//.buildkite/steps/tests:__pkg__"],
+)
+
+# Drives sign-boss-app.sh against stand-ins for codesign, security, notarytool,
+# stapler, spctl and ditto: a missing or unusable identity fails loudly with
+# nothing signed, an identity given as a .p12 is imported for the run and
+# leaves no keychain, search-list entry or file behind however the run ends,
+# every Mach-O is signed inside-out with the one identity, a
+# signature that is not the stable Developer ID form is rejected, and a zip
+# only appears once it is notarized, stapled and accepted.
+sh_test(
+    name = "sign_boss_app_test",
+    # About ninety runs of the signer, each starting dozens of short-lived
+    # stand-in tool processes inside the test sandbox: 45-55 s observed, too
+    # close to the 60 s limit of a small test.
+    size = "medium",
+    srcs = ["sign_boss_app_test.sh"],
+    data = [
+        "entitlements/app.entitlements",
+        "sign-boss-app.sh",
+        "testdata/fake_apple_tools.sh",
+    ],
+)
+
+# The same script's signing plan for the real staged Boss.app, so a bundle
+# layout it cannot sign (a nested framework, a tool outside the signed set)
+# fails in CI rather than in a release.
+sh_test(
+    name = "sign_boss_app_plan_test",
+    size = "small",
+    srcs = ["sign_boss_app_plan_test.sh"],
+    args = [
+        "$(location :boss_pkg_payload)/Boss.app",
+        ENGINE_BINARY_BUNDLE_FRAGMENT,
+    ],
+    data = [
+        "sign-boss-app.sh",
+        "testdata/fake_apple_tools.sh",
+        ":boss_pkg_payload",
+    ],
+)
+
 # Unsigned .pkg installer.  Output: boss_pkg_unsigned/Boss-<sha>.pkg.
 # Requires --config=release to embed the git SHA in the filename; without
 # --stamp the output is Boss-unknown.pkg.
@@ -273,7 +321,8 @@ stamp_inputs_analysis_test(
 # CI / sign-only (no notarization):
 #   bazel run //tools/boss/installer:release --config=release -- --skip-notary
 #
-# Required env vars: BOSS_DEVELOPER_ID_APPLICATION, BOSS_DEVELOPER_ID_INSTALLER
+# Required env vars: BOSS_DEVELOPER_ID_APPLICATION, BOSS_DEVELOPER_TEAM_ID,
+# BOSS_DEVELOPER_ID_INSTALLER.
 # See release.sh header for notarization credentials documentation.
 sh_binary(
     name = "release",
@@ -286,9 +335,9 @@ sh_binary(
         ":boss_pkg_payload",
         # Pre/postinstall scripts for pkgbuild --scripts.
         ":installer_scripts",
-        # Entitlements files for codesign invocations.
+        # The shared signer and the entitlements it applies to the app.
         "entitlements/app.entitlements",
-        "entitlements/engine.entitlements",
+        "sign-boss-app.sh",
         # Distribution XML for productbuild (per-user domain configuration).
         "distribution.xml",
         # Canonical engine binary name, so codesigning stays in sync with

@@ -58,16 +58,18 @@ impl KeystoreBackend for KeyringBackend {
 
 /// macOS production backends.
 ///
-/// On release builds (Developer ID-signed with `keychain-access-groups`
-/// entitlement), [`DataProtectionKeychainBackend`] stores the secret in the
+/// In a process that holds the `keychain-access-groups` entitlement,
+/// [`DataProtectionKeychainBackend`] stores the secret in the
 /// data-protection keychain using entitlement-based ACLs rather than
 /// per-binary ACLs. This means a new (re-signed) build of the engine can
 /// read the secret without triggering a macOS keychain prompt.
 ///
-/// On dev builds (ad-hoc signed, no `keychain-access-groups` entitlement),
-/// [`FileBackend`] stores the secret in a 0600-mode file under the Boss
-/// Application Support directory — the same fallback strategy as
-/// `APIKeyStore` in the Swift app.
+/// No build ships that entitlement today. macOS honours it only together
+/// with an embedded provisioning profile, which neither the ad-hoc dev
+/// builds nor the Developer ID signed release carry (see
+/// `tools/boss/docs/boss-app-signing.md`). Without it, [`FileBackend`]
+/// stores the secret in a 0600-mode file under the Boss Application Support
+/// directory — the same fallback strategy as `APIKeyStore` in the Swift app.
 ///
 /// # Why three prompts on the old code path
 ///
@@ -187,8 +189,8 @@ mod macos_backends {
 
     /// Stores the secret in the macOS Data Protection Keychain.
     ///
-    /// Requires the `keychain-access-groups` entitlement (present in Developer
-    /// ID release builds via `engine.entitlements`).
+    /// Requires the `keychain-access-groups` entitlement, which no build
+    /// carries today (see `tools/boss/docs/boss-app-signing.md`).
     pub(super) struct DataProtectionKeychainBackend {
         pub(super) service: String,
         pub(super) account: String,
@@ -220,9 +222,9 @@ mod macos_backends {
 
     /// Stores the secret as a 0600-mode file.
     ///
-    /// Used as a fallback on ad-hoc dev builds that lack the
-    /// `keychain-access-groups` entitlement needed to access the Data
-    /// Protection Keychain.
+    /// Used by every build that lacks the `keychain-access-groups`
+    /// entitlement needed to access the Data Protection Keychain: ad-hoc dev
+    /// builds and, today, the Developer ID signed release as well.
     pub(super) struct FileBackend {
         pub(super) path: PathBuf,
     }
@@ -290,9 +292,9 @@ pub struct KeychainStore {
 impl KeychainStore {
     /// Creates a store backed by the platform's native credential store.
     ///
-    /// On macOS, selects between the data-protection keychain (release builds
-    /// with `keychain-access-groups` entitlement) and a file-based fallback
-    /// (ad-hoc dev builds without the entitlement), writing the fallback file
+    /// On macOS, selects between the data-protection keychain (a process
+    /// holding the `keychain-access-groups` entitlement) and a file-based
+    /// fallback (every build without the entitlement), writing the fallback file
     /// as `~/Library/Application Support/Boss/<file_fallback_name>`. On other
     /// platforms, delegates to `keyring`.
     pub fn new(service: &str, account: &str, file_fallback_name: &str) -> Self {

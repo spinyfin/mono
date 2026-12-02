@@ -220,17 +220,28 @@ mkdir -p "$steps_dir"
 cp "${workspace}/.buildkite/steps/boss-release.sh" "$steps_dir/"
 cp "${workspace}/.buildkite/steps/fetch-boss-tags.sh" "$steps_dir/"
 cp "${workspace}/.buildkite/steps/boss-head-release-tag.sh" "$steps_dir/"
+cp "${workspace}/.buildkite/steps/boss-signing-env.sh" "$steps_dir/"
 printf '%s\n' '#!/bin/bash' 'echo prepare-invoked >> "${TRACE_FILE}"' 'exit 0' > "${tmpdir}/fake-release"
 chmod +x "${tmpdir}/fake-release"
+# boss-release.sh checks the signing identity before `prepare`. A stand-in
+# that reports success lets these cases reach `prepare`;
+# boss_release_signing_flow_test covers what the step does with the real answer.
+printf '%s\n' '#!/bin/bash' 'echo "sign-boss-app invoked: $*" >> "${TRACE_FILE}"' 'exit 0' > "${tmpdir}/fake-sign"
+chmod +x "${tmpdir}/fake-sign"
 printf '%s\n' \
   'echo "ci-env stub sourced" >> "${TRACE_FILE}"' \
-  'mkdir -p bin' \
+  'mkdir -p bin tools/boss/installer' \
   "cp '${tmpdir}/fake-release' bin/release" \
+  "cp '${tmpdir}/fake-sign' tools/boss/installer/sign-boss-app.sh" \
   > "${steps_dir}/ci-env.sh"
 
 export BOSS_SHAKE_APP_ID=test
 export BOSS_SHAKE_INSTALLATION_ID=test
 export BOSS_SHAKE_PRIVATE_KEY_PEM=test
+# The step refuses to go on without the signing identity's two secrets; the
+# stand-in signer never reads them.
+export BOSS_DEVELOPER_ID_P12_BASE64=dGVzdA==
+export BOSS_DEVELOPER_ID_P12_PASSWORD=test
 
 run_stub_step() {
   local repo="$1"
@@ -352,6 +363,11 @@ fi
 if grep -q 'bazel invoked' "$TRACE_FILE"; then
   fail "untagged path invoked bazel: $(cat "$TRACE_FILE")"
 fi
+signing_check_step="$(grep -n 'sign-boss-app invoked: preflight --notary' "$TRACE_FILE" | head -1 | cut -d: -f1)"
+prepare_step="$(grep -n 'prepare-invoked' "$TRACE_FILE" | head -1 | cut -d: -f1)"
+if [[ -z "$signing_check_step" || -z "$prepare_step" ]] || (( signing_check_step >= prepare_step )); then
+  fail "untagged HEAD should check the signing identity before bin/release prepare: $(cat "$TRACE_FILE")"
+fi
 assert_stderr_lacks "release early-skip not taken" "untagged HEAD should not log a family-tag fall-through"
 
 # 9. HEAD carries an older published family tag than GitHub's latest: prepare.
@@ -392,12 +408,16 @@ fetch_line="$(grep -nF 'if ! ci_fetch_boss_tags; then' "$step_sh" | head -1 | cu
 skip_pat='tag="$(ci_boss_head_release_tag)"'
 skip_line="$(grep -nF "$skip_pat" "$step_sh" | head -1 | cut -d: -f1)"
 env_line="$(grep -nF '/ci-env.sh"' "$step_sh" | head -1 | cut -d: -f1)"
+# The signing check sits between them: after ci-env.sh, so the cheap skip stays
+# cheap, and before prepare, which pushes the tag and creates the draft.
+signing_pat='"${SIGN_TOOL}" preflight --notary'
+signing_line="$(grep -nF "$signing_pat" "$step_sh" | head -1 | cut -d: -f1)"
 prepare_pat='TAG="$(bin/release prepare'
 prepare_line="$(grep -nF "$prepare_pat" "$step_sh" | head -1 | cut -d: -f1)"
-if [[ -z "$fetch_line" || -z "$skip_line" || -z "$env_line" || -z "$prepare_line" ]]; then
-  fail "expected fetch, skip, ci-env source, and prepare in boss-release.sh"
-elif (( fetch_line >= skip_line || skip_line >= env_line || env_line >= prepare_line )); then
-  fail "expected fetch (${fetch_line}) < skip (${skip_line}) < ci-env (${env_line}) < prepare (${prepare_line})"
+if [[ -z "$fetch_line" || -z "$skip_line" || -z "$env_line" || -z "$signing_line" || -z "$prepare_line" ]]; then
+  fail "expected fetch, skip, ci-env source, signing check, and prepare in boss-release.sh"
+elif (( fetch_line >= skip_line || skip_line >= env_line || env_line >= signing_line || signing_line >= prepare_line )); then
+  fail "expected fetch (${fetch_line}) < skip (${skip_line}) < ci-env (${env_line}) < signing check (${signing_line}) < prepare (${prepare_line})"
 fi
 
 if ((failures > 0)); then
