@@ -6,6 +6,9 @@ the engine consults it on every consumer-side check, so flipping a flag
 changes behaviour live with no rebuild and no redeploy. Flags surface in the
 macOS app under **Debug → Feature Flags**; toggling one there sends a
 `set_feature_flag` RPC to the engine, which honours the new value immediately.
+Flags can also be inspected and changed from the command line with
+`bossctl flags list`, `bossctl flags set`, and `bossctl flags unset` through
+the same engine RPCs.
 
 This system is the implementation of incident 001 action item #5; see
 `tools/boss/docs/postmortems/incident-001-pr-fan-out.md` §5 for the
@@ -19,19 +22,22 @@ misbehaving.
 There are three pieces. A `const` **registry** is the single source of truth
 for which flags exist, their human-readable descriptions, their grouping
 category for the debug pane, and their defaults. A thread-safe **store**
-holds an in-memory map of human overrides keyed by flag name, falling back
-to the registry default for any flag the human has not touched, and mirrors
-that map to a TOML file. Consumers call one method — `is_enabled("name")` —
-at the site they want to gate.
+holds an in-memory map of overrides keyed by flag name, falling back
+to the registry default for any flag without an entry, and mirrors
+that map to a TOML file. `set` writes an explicit override, `unset` removes
+the override so the flag falls back to its registry default again, and
+`is_overridden` (also surfaced as `overridden` on `FeatureFlagSnapshot`)
+distinguishes an explicit on-disk override from a registry default. Consumers
+call one method — `is_enabled("name")` — at the site they want to gate.
 
 `boss-feature-flags` is a leaf crate with no internal dependencies. It is
 consumed by `boss-engine`, which re-exports it as `crate::feature_flags`,
 constructs the store at boot from the Boss state root, and shares an
 `Arc<FeatureFlagsStore>` across the subsystems that need it (the completion
 handler, the runner, and the `ServerState` that backs the RPC handlers). The
-debug-pane `list_feature_flags` / `set_feature_flag` RPCs operate against the
-registry generically — they never name individual flags, so adding a flag
-needs no protocol or UI change.
+`list_feature_flags` / `set_feature_flag` / `unset_feature_flag` RPCs operate
+against the registry generically — they never name individual flags, so adding
+a flag needs no protocol or UI change.
 
 ## Adding a flag
 

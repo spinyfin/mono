@@ -15,6 +15,7 @@ rust_library(
         "src/doctor_tests.rs",
         "src/enrollment.rs",
         "src/enrollment_tests.rs",
+        "src/flags.rs",
         "src/focus.rs",
         "src/homes.rs",
         "src/host_load.rs",

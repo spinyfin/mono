@@ -1,0 +1,156 @@
+use super::*;
+use boss_feature_flags::ExperimentState;
+
+async fn next_event(sink: &Arc<SessionSink>, request_id: &str) -> FrontendEvent {
+    let envelope = tokio::time::timeout(std::time::Duration::from_secs(10), sink.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(envelope.request_id.as_deref(), Some(request_id));
+    envelope.payload
+}
+
+fn dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>, request_id: &str) -> Dispatch {
+    Dispatch::builder()
+        .server_state(state.clone())
+        .work_db(state.work_db.clone())
+        .sink(sink.clone())
+        .session_id("caller")
+        .request_id(request_id)
+        .recv_instant(std::time::Instant::now())
+        .decode_ms(0.0)
+        .build()
+}
+
+async fn set(
+    state: &Arc<ServerState>,
+    sink: &Arc<SessionSink>,
+    id: &str,
+    name: &str,
+    enabled: bool,
+    source: Option<&str>,
+) {
+    crate::app::engine_meta::handle_set_feature_flag(
+        dispatch(state, sink, id),
+        FrontendRequest::SetFeatureFlag {
+            name: name.to_owned(),
+            enabled,
+            source: source.map(str::to_owned),
+        },
+    )
+    .await;
+    match next_event(sink, id).await {
+        FrontendEvent::FeatureFlagSet { name: n, enabled: e } => assert_eq!((n.as_str(), e), (name, enabled)),
+        other => panic!("expected feature_flag_set, got {other:?}"),
+    }
+}
+
+async fn list(state: &Arc<ServerState>, sink: &Arc<SessionSink>, id: &str) -> Vec<boss_protocol::FeatureFlagSnapshot> {
+    crate::app::engine_meta::handle_list_feature_flags(dispatch(state, sink, id), FrontendRequest::ListFeatureFlags)
+        .await;
+    match next_event(sink, id).await {
+        FrontendEvent::FeatureFlagsList { flags, experiments } => {
+            assert_eq!(experiments.len(), boss_feature_flags::EXPERIMENTS.len());
+            flags
+        }
+        other => panic!("expected feature_flags_list, got {other:?}"),
+    }
+}
+
+fn find<'a>(flags: &'a [boss_protocol::FeatureFlagSnapshot], name: &str) -> &'a boss_protocol::FeatureFlagSnapshot {
+    flags.iter().find(|flag| flag.name == name).unwrap()
+}
+
+#[tokio::test]
+async fn a_cli_set_is_seen_by_the_engine_reader_and_the_app_pane_listing() {
+    let (state, _dir) = test_server_state();
+    let sink = make_session_sink();
+    let before = list(&state, &sink, "before").await;
+    assert!(!find(&before, "batched_search").enabled);
+    assert!(!find(&before, "batched_search").overridden);
+
+    set(&state, &sink, "on", "batched_search", true, Some("bossctl")).await;
+    // The engine's own reader, which every flag consumer goes through.
+    assert!(state.feature_flags.is_enabled("batched_search"));
+    // What the app's Feature Flags pane reads on its next refresh.
+    let after = list(&state, &sink, "after").await;
+    let flag = find(&after, "batched_search");
+    assert!(flag.enabled && flag.overridden && !flag.default_enabled);
+    assert_eq!(flag.category, "experiments");
+    // Consumers that react to the flag see it as they would from the app:
+    // switching the experiment on starts a half-and-half split, and its
+    // `_ab_split` flag then moves it to every family.
+    assert_eq!(
+        state.feature_flags.experiment_state("batched_search"),
+        ExperimentState::Split
+    );
+    set(&state, &sink, "all", "batched_search_ab_split", false, Some("bossctl")).await;
+    assert_eq!(
+        state.feature_flags.experiment_state("batched_search"),
+        ExperimentState::All
+    );
+    set(&state, &sink, "off", "batched_search", false, None).await;
+    assert_eq!(
+        state.feature_flags.experiment_state("batched_search"),
+        ExperimentState::Off
+    );
+}
+
+#[tokio::test]
+async fn unset_returns_a_flag_to_its_default_and_persists() {
+    let (state, _dir) = test_server_state();
+    let sink = make_session_sink();
+    set(&state, &sink, "on", "batched_search", true, Some("bossctl")).await;
+    crate::app::engine_meta::handle_unset_feature_flag(
+        dispatch(&state, &sink, "unset"),
+        FrontendRequest::UnsetFeatureFlag {
+            name: "batched_search".to_owned(),
+            source: Some("bossctl".to_owned()),
+        },
+    )
+    .await;
+    match next_event(&sink, "unset").await {
+        FrontendEvent::FeatureFlagSet { name, enabled } => {
+            assert_eq!((name.as_str(), enabled), ("batched_search", false))
+        }
+        other => panic!("expected feature_flag_set, got {other:?}"),
+    }
+    assert!(!state.feature_flags.is_enabled("batched_search"));
+    let flags = list(&state, &sink, "list").await;
+    assert!(!find(&flags, "batched_search").overridden);
+    let on_disk = std::fs::read_to_string(state.feature_flags.path()).unwrap();
+    assert!(!on_disk.contains("batched_search"), "{on_disk}");
+}
+
+#[tokio::test]
+async fn setting_or_unsetting_an_unknown_flag_is_refused_without_changing_anything() {
+    let (state, _dir) = test_server_state();
+    let sink = make_session_sink();
+    let flags_before = list(&state, &sink, "before").await;
+    crate::app::engine_meta::handle_set_feature_flag(
+        dispatch(&state, &sink, "set"),
+        FrontendRequest::SetFeatureFlag {
+            name: "not_a_real_flag".to_owned(),
+            enabled: true,
+            source: Some("bossctl".to_owned()),
+        },
+    )
+    .await;
+    match next_event(&sink, "set").await {
+        FrontendEvent::WorkError { message } => assert!(message.contains("not_a_real_flag"), "{message}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    crate::app::engine_meta::handle_unset_feature_flag(
+        dispatch(&state, &sink, "unset"),
+        FrontendRequest::UnsetFeatureFlag {
+            name: "not_a_real_flag".to_owned(),
+            source: None,
+        },
+    )
+    .await;
+    match next_event(&sink, "unset").await {
+        FrontendEvent::WorkError { message } => assert!(message.contains("not_a_real_flag"), "{message}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert_eq!(list(&state, &sink, "after").await, flags_before);
+}

@@ -24,9 +24,33 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use boss_protocol::{
-    ArmOutcomes, DriverComparison, DriverOutcomes, ExperimentOutcomeDeltas, ExperimentOutcomes, FamilyOutcomeMetrics,
+    ArmOutcomes, DriverComparison, DriverOutcomes, ExperimentListEntry, ExperimentOutcomeDeltas, ExperimentOutcomes,
+    FamilyOutcomeMetrics,
 };
 use boss_usage_report::{RunFold, median};
+
+/// Map a live [`boss_feature_flags::ExperimentListing`] into the wire
+/// [`ExperimentListEntry`] shape shared by `boss cost experiment` and
+/// `bossctl flags list|set|unset`.
+pub fn experiment_list_entry(listing: boss_feature_flags::ExperimentListing) -> ExperimentListEntry {
+    use boss_feature_flags::ExperimentListState as State;
+    let (state, waiting_on, held_by) = match listing.state {
+        State::Off => ("off", Vec::new(), None),
+        State::WaitingOn(flags) => ("waiting", flags.into_iter().map(str::to_owned).collect(), None),
+        State::Held { holder } => ("held", Vec::new(), Some(holder.to_owned())),
+        State::Split => ("split", Vec::new(), None),
+        State::All => ("all", Vec::new(), None),
+    };
+    ExperimentListEntry::builder()
+        .key(listing.key)
+        .state(state)
+        .maybe_lane(listing.lane.map(|lane| lane.as_str().to_owned()))
+        .splits(listing.splits)
+        .requires(listing.requires.iter().map(|flag| (*flag).to_owned()).collect())
+        .waiting_on(waiting_on)
+        .maybe_held_by(held_by)
+        .build()
+}
 
 use super::fold_record;
 pub use boss_engine_storage_values::{FamilyOutcomeRecord, RecordedLaunchArm};

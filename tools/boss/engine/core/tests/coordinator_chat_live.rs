@@ -268,6 +268,7 @@ async fn live_chat_backend_launch_adopt_and_s16_recovery() {
         app.request(FrontendRequest::SetFeatureFlag {
             name: "coordinator_native_chat".to_owned(),
             enabled: true,
+            source: None,
         })
         .await,
         FrontendEvent::FeatureFlagSet { .. }

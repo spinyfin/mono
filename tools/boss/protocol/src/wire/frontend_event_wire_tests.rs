@@ -1756,7 +1756,10 @@ fn tag_cases() -> Vec<TagCase> {
         // --- Feature flags & settings ---
         TagCase {
             label: "FeatureFlagsList",
-            event: FrontendEvent::FeatureFlagsList { flags: vec![] },
+            event: FrontendEvent::FeatureFlagsList {
+                flags: vec![],
+                experiments: vec![],
+            },
             expected_tag: "feature_flags_list",
         },
         TagCase {

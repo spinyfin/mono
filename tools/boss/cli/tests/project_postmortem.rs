@@ -14,6 +14,7 @@ async fn postmortem_command_refuses_open_work_then_starts_once() -> Result<()> {
         .send_request(&boss_protocol::FrontendRequest::SetFeatureFlag {
             name: "project_postmortem_sweep".into(),
             enabled: false,
+            source: None,
         })
         .await?;
     assert!(
