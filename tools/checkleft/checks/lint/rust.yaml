@@ -2,10 +2,11 @@ id: lint/rust
 mode: declarative
 runtime: declarative-v1
 api_version: v1
-# The ten-minute deadline includes target discovery, the metadata-only Clippy
-# build, artifact lookup, and any shared Bazel server-lock wait.
+# The fifteen-minute deadline (matching the declarative host ceiling) includes
+# target discovery, the metadata-only Clippy build, artifact lookup, and any
+# shared Bazel server-lock wait.
 limits:
-  timeout_ms: 600000
+  timeout_ms: 900000
 include:
   - "**/*.rs"
 
