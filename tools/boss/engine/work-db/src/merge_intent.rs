@@ -650,6 +650,10 @@ fn end_owed_ci_fix(conn: &Connection, work_item_id: &str, pr_url: &str, why: Mer
     end_by_id(conn, &intent.id, &why.end(head))
 }
 
+/// Active-request reason while a Merge press on a queue-parked PR is still
+/// settling the request: background settlement leaves such a request alone.
+pub const MERGE_INTENT_CLAIMED_REASON: &str = "resuming_parked_request";
+
 /// [`WorkDb::record_merge_intent`] inside the caller's transaction, for a
 /// change that must stand or fall with other writes (a person's answer).
 pub(crate) fn record_merge_intent_in_tx(
@@ -729,6 +733,37 @@ impl WorkDb {
         approved_head_sha: Option<&str>,
     ) -> Result<MergeIntent> {
         self.record_merge_request(work_item_id, pr_url, approved_head_sha, false, None)
+    }
+
+    /// [`Self::record_merge_intent`] for a request that a Merge press on a
+    /// queue-parked PR is still settling. The claim is part of the same write
+    /// that records the request, so no background pass can settle the
+    /// request, or the parked submission it resumes, before the press has
+    /// finished. [`Self::release_merge_intent_claim`] lifts it.
+    pub fn record_claimed_merge_intent(&self, work_item_id: &str, pr_url: &str) -> Result<MergeIntent> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let recorded = record_merge_intent_in_tx(&tx, work_item_id, pr_url, None)?;
+        tx.execute(
+            "UPDATE merge_intents SET reason = ?2 WHERE id = ?1",
+            params![recorded.id, MERGE_INTENT_CLAIMED_REASON],
+        )?;
+        let intent = query_intent(&tx, "id = ?1", [&recorded.id])?.context("merge intent vanished after insert")?;
+        tx.commit()?;
+        Ok(intent)
+    }
+
+    /// Lift the claim [`Self::record_claimed_merge_intent`] put on a request,
+    /// leaving it an ordinary standing request. Returns whether a claim was lifted.
+    pub fn release_merge_intent_claim(&self, intent_id: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        Ok(conn.execute(
+            &format!(
+                "UPDATE merge_intents SET reason = NULL
+                 WHERE id = ?1 AND status = '{MERGE_INTENT_ACTIVE}' AND reason = ?2"
+            ),
+            params![intent_id, MERGE_INTENT_CLAIMED_REASON],
+        )? > 0)
     }
 
     /// Hold a merge locally when GitHub cannot queue it. The waiting marker

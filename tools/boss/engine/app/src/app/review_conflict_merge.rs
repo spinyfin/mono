@@ -3,15 +3,7 @@
 
 use super::*;
 
-/// What a Merge gesture knows about a conflict on its PR.
-pub(super) struct ConflictEvidence<'a> {
-    /// The conflict is established (GitHub's mergeability before the request,
-    /// or its typed refusal of it). Otherwise resolution starts only for a
-    /// conflict the ledger was already holding back.
-    pub(super) confirmed: bool,
-    /// The PR's base branch when the caller knows it.
-    pub(super) base_branch: Option<&'a str>,
-}
+pub(super) use boss_engine_runtime::merge_conflict_handoff::ConflictEvidence;
 
 /// Start resolving the merge conflict on `pr_url` because a merge was
 /// requested for it, keep the request standing so the merge continues once
@@ -26,9 +18,8 @@ pub(super) struct ConflictEvidence<'a> {
 /// one is already running or queued, so a repeated press never duplicates
 /// one while the request stays attached.
 ///
-/// Only the request that GitHub refused needs this: an accepted one is
-/// recorded as a merge intent, which the conflict watcher already treats as
-/// the PR being ready.
+/// Returns `false` (and records nothing) when the card could not enter the
+/// resolving state, so the caller keeps reporting the refusal.
 pub(super) async fn start_conflict_resolution_for_merge(
     work_db: &WorkDb,
     publisher: &dyn boss_execution_contracts::ExecutionPublisher,
@@ -36,58 +27,23 @@ pub(super) async fn start_conflict_resolution_for_merge(
     (product_id, work_item_id, pr_url): (&str, &str, &str),
     evidence: ConflictEvidence<'_>,
 ) -> bool {
-    let deferral = match work_db.open_conflict_deferral(work_item_id) {
-        Ok(deferral) => deferral.filter(|deferral| deferral.pr_url == pr_url),
-        Err(err) => {
-            tracing::warn!(%work_item_id, ?err, "merge_when_ready: could not read the deferred conflict");
-            None
-        }
-    };
-    if deferral.is_none() && !evidence.confirmed {
+    let Some(handoff) =
+        boss_engine_runtime::merge_conflict_handoff::start_resolution(work_db, work_item_id, pr_url, &evidence)
+    else {
         return false;
-    }
-    let base_branch = deferral
-        .as_ref()
-        .map(|deferral| deferral.base_branch.as_str())
-        .filter(|base| !base.is_empty())
-        .or(evidence.base_branch.filter(|base| !base.is_empty()))
-        .map(str::to_owned)
-        .or_else(|| {
-            work_db
-                .latest_conflict_attempt_for_work_item(work_item_id)
-                .ok()
-                .flatten()
-                .filter(|attempt| attempt.pr_url == pr_url && !attempt.base_branch.is_empty())
-                .map(|attempt| attempt.base_branch)
-        })
-        .unwrap_or_else(|| "main".to_owned());
-    let started = match work_db.start_merge_conflict_resolution(work_item_id, pr_url, &base_branch) {
-        Ok(started) => started,
-        Err(err) => {
-            tracing::warn!(%work_item_id, ?err, "merge_when_ready: could not retain merge request for resolution");
-            false
-        }
     };
-    if !started && deferral.is_some() {
-        return false;
-    }
-    if deferral.is_some()
-        && let Err(err) = work_db.end_conflict_deferral(work_item_id, boss_work_db::ConflictDeferralEnd::MergeRequested)
-    {
-        // The durable request also releases deferral on the next watcher pass.
-        tracing::warn!(%work_item_id, %pr_url, ?err, "merge_when_ready: deferred conflict will be released by the poller");
-    }
     // GitHub refused the submission, so there is no accepted head to record:
     // the request is for the PR as the merge poller last saw it.
-    let remembered = super::review::remember_merge_request(work_db, work_item_id, pr_url, None);
-    if !started && !remembered {
+    if !super::review::remember_merge_request(work_db, work_item_id, pr_url, None) {
+        // The card is resolving but no request stands to continue from, so
+        // the caller keeps reporting the refusal rather than accepting.
         return false;
     }
     tracing::info!(
         %work_item_id,
         %pr_url,
-        %base_branch,
-        resolution_already_running = work_db.has_live_conflict_revision_for_pr(pr_url).unwrap_or(false),
+        base_branch = %handoff.base_branch,
+        resolution_already_running = handoff.resolution_already_running,
         "merge_when_ready: conflict on a merge request; resolution handed to the conflict watcher",
     );
     publisher
@@ -123,7 +79,16 @@ pub(super) async fn resume_trunk_conflict_resolution(
     work_item_id: String,
     pr_url: String,
 ) {
-    let remembered = super::review::remember_merge_request(work_db, &work_item_id, &pr_url, None);
+    // The request is recorded already claimed: background settlement leaves it
+    // (and the parked submission it resumes) alone until the probe below has
+    // decided what the parked submission is waiting for.
+    let claim = match work_db.record_claimed_merge_intent(&work_item_id, &pr_url) {
+        Ok(intent) => Some(intent.id),
+        Err(err) => {
+            tracing::warn!(%work_item_id, %pr_url, ?err, "merge_when_ready: could not record the standing merge request");
+            None
+        }
+    };
     send_response(
         sink,
         request_id,
@@ -133,7 +98,7 @@ pub(super) async fn resume_trunk_conflict_resolution(
             action: merge_when_ready::MergeAction::Requested.as_str().to_owned(),
         },
     );
-    if remembered {
+    if claim.is_some() {
         server_state
             .publisher
             .publish_work_item_changed(product_id, &work_item_id, "merge_conflict_resolution_requested")
@@ -142,7 +107,16 @@ pub(super) async fn resume_trunk_conflict_resolution(
     let (server_state, work_db) = (server_state.clone(), work_db.clone());
     let product_id = product_id.to_owned();
     boss_task_scope::spawn(async move {
-        settle_parked_trunk_intent(&server_state, &work_db, product_id, &work_item_id, &pr_url).await;
+        settle_parked_trunk_intent(&server_state, &work_db, product_id.clone(), &work_item_id, &pr_url).await;
+        if let Some(claim) = claim
+            && let Err(err) = work_db.release_merge_intent_claim(&claim)
+        {
+            tracing::warn!(%work_item_id, %pr_url, ?err, "merge_when_ready: could not lift the claim on a settled merge request");
+        }
+        server_state
+            .publisher
+            .publish_work_item_changed(&product_id, &work_item_id, "trunk_merge_request_settled")
+            .await;
         server_state.event_bus.publish(Event::PrReconcileRequested { pr_url });
     });
 }
@@ -172,12 +146,35 @@ async fn settle_parked_trunk_intent(
             work_item_id,
             &[boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT],
         );
+        // Show the card as merging at once; the queue poller owns the state
+        // from its next sweep, once it has resubmitted the PR.
+        let detail = boss_engine_merge_poller::trunk_merge::optimistic_pending_detail_json();
+        if let Err(err) = work_db.set_task_merge_queue_state(work_item_id, Some("queued"), Some(&detail)) {
+            tracing::warn!(%work_item_id, ?err, "merge_when_ready: could not show the resubmitted PR as merging");
+        }
         server_state
             .publisher
             .publish_work_item_changed(&product_id, work_item_id, "trunk_merge_resubmit_requested")
             .await;
         tracing::info!(%work_item_id, %pr_url, "merge_when_ready: queue-parked PR is mergeable again; resubmitting it to the merge queue");
         return;
+    }
+    // Show the card as resolving, with no error banner, before the conflict
+    // lane takes over; the queue poller keeps ownership of the resubmission.
+    let projected = boss_engine_runtime::merge_conflict_handoff::start_resolution(
+        work_db,
+        work_item_id,
+        pr_url,
+        &ConflictEvidence {
+            confirmed: true,
+            base_branch: probe.base_ref_name.as_deref(),
+        },
+    );
+    if projected.is_some() {
+        server_state
+            .publisher
+            .publish_work_item_changed(&product_id, work_item_id, "merge_conflict_resolution_requested")
+            .await;
     }
     let candidate = boss_work_db::PendingMergeCheck {
         work_item_id: work_item_id.to_owned(),

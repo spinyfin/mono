@@ -100,7 +100,18 @@ async fn resume(
             return pause(reason);
         }
         forget_streaks(&intent.id);
-        return db.hold_merge_intent_for_repair(&intent.id);
+        let held = db.hold_merge_intent_for_repair(&intent.id)?;
+        let handed = if open.mergeability == OpenPrMergeability::Conflict {
+            hand_conflict_to_resolution(db, candidate, probe.base_ref_name.as_deref())?
+        } else {
+            false
+        };
+        return Ok(held || handed);
+    }
+    // Once a resolution owns the request its own continuation merges the PR
+    // after the fix; the head will have moved, which is not a reason to pause.
+    if db.merge_conflict_resolution_requested(&candidate.work_item_id, &candidate.pr_url)? {
+        return Ok(false);
     }
     let Some(head) = probe.head_ref_oid.as_deref().filter(|head| !head.is_empty()) else {
         return Ok(false);
@@ -194,10 +205,25 @@ async fn resume(
         Err(err) if err.is::<WaitingForChecks>() => {
             pause("Merge paused: GitHub still reports pending checks after they passed. Check the PR on GitHub, then merge again.".into())
         }
-        Err(err) if matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::Conflict | MergeFailure::FailedChecks)) => {
-            if let Some(reason) = repair_unavailable(db, candidate, probe, matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::FailedChecks)))? { return pause(reason); }
+        // GitHub refused for a conflict the probe had not yet shown, or for failed checks.
+        Err(err)
+            if matches!(
+                err.downcast_ref::<MergeFailure>(),
+                Some(MergeFailure::Conflict | MergeFailure::FailedChecks)
+            ) =>
+        {
+            let is_ci_failure = matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::FailedChecks));
+            if let Some(reason) = repair_unavailable(db, candidate, probe, is_ci_failure)? {
+                return pause(reason);
+            }
             forget_streaks(&intent.id);
-            db.hold_merge_intent_for_repair(&intent.id)
+            let held = db.hold_merge_intent_for_repair(&intent.id)?;
+            let handed = if matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::Conflict)) {
+                hand_conflict_to_resolution(db, candidate, probe.base_ref_name.as_deref())?
+            } else {
+                false
+            };
+            Ok(held || handed)
         }
         Err(err)
             if matches!(
@@ -261,6 +287,30 @@ fn repair_unavailable(
     Ok(reason.map(|reason| format!("Merge paused: {reason}. Fix the PR, then merge again.")))
 }
 
+/// Start resolving a conflict on the PR a waiting request is for, keeping the
+/// request. Returns whether anything changed: a conflict already handed over
+/// is left to its resolution.
+fn hand_conflict_to_resolution(db: &WorkDb, candidate: &PendingMergeCheck, base_branch: Option<&str>) -> Result<bool> {
+    if db.merge_conflict_resolution_requested(&candidate.work_item_id, &candidate.pr_url)? {
+        return Ok(false);
+    }
+    let handoff = crate::merge_conflict_handoff::start_resolution(
+        db,
+        &candidate.work_item_id,
+        &candidate.pr_url,
+        &crate::merge_conflict_handoff::ConflictEvidence {
+            confirmed: true,
+            base_branch,
+        },
+    );
+    if handoff.is_none() {
+        tracing::warn!(
+            work_item_id = %candidate.work_item_id,
+            "waiting merge: the PR conflicts but the card could not enter conflict resolution",
+        );
+    }
+    Ok(handoff.is_some())
+}
 #[cfg(test)]
 #[path = "merge_waiting_tests.rs"]
 mod tests;

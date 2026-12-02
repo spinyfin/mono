@@ -353,6 +353,11 @@ async fn settle(
     if intent.reason.as_deref() == Some("waiting_for_checks") {
         return Ok(None);
     }
+    // A Merge press on a queue-parked PR owns the request until it has
+    // settled the parked submission itself.
+    if intent.reason.as_deref() == Some(crate::work::MERGE_INTENT_CLAIMED_REASON) {
+        return Ok(None);
+    }
     if db.is_parked_or_assume_not(&candidate.work_item_id, "settle merge intent") {
         return Ok(None);
     }

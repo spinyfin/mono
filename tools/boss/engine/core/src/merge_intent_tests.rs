@@ -708,6 +708,35 @@ async fn a_queue_parked_request_with_nothing_resolving_it_ends_in_review() {
     }
 }
 
+/// A Merge press on a queue-parked PR claims the request while it settles
+/// the parked submission. A background settle that lands inside that
+/// window (after the press recorded the request, before it acted on the
+/// parked submission) must leave both alone, and settle normally once the
+/// claim is lifted.
+#[tokio::test]
+async fn a_background_settle_leaves_a_claimed_parked_request_alone() {
+    let f = fixture(APPROVED);
+    let id = &f.candidate.work_item_id;
+    park_trunk_intent_for_conflict(&f);
+    let claimed = f.db.record_claimed_merge_intent(id, PR).unwrap();
+    f.probe(APPROVED, "success");
+
+    // Interleaving point: the background pass runs between the claim and
+    // the press's own settlement of the parked submission.
+    f.settle().await;
+    assert!(f.standing().is_some(), "the claimed request stands");
+    assert!(
+        f.db.get_active_trunk_merge_intent(id).unwrap().is_some(),
+        "the parked submission the press is resuming is not retired"
+    );
+
+    // The press finishes and lifts the claim; ordinary settlement resumes.
+    assert!(f.db.release_merge_intent_claim(&claimed.id).unwrap());
+    f.settle().await;
+    assert!(f.standing().is_none());
+    assert!(f.db.get_active_trunk_merge_intent(id).unwrap().is_none());
+}
+
 #[tokio::test]
 async fn a_queue_parked_request_is_kept_while_a_resolution_is_live() {
     let f = fixture(APPROVED);

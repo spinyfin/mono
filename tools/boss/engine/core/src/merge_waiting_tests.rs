@@ -21,6 +21,7 @@ impl DirectMergeExecutor for Executor {
         if let Some(failure) = self.failure {
             return Err(match failure {
                 "permission" => super::super::MergeFailure::Permission.into(),
+                "conflict" => super::super::MergeFailure::Conflict.into(),
                 "policy" => super::super::MergeFailure::BranchRules.into(),
                 "conflict" => MergeFailure::Conflict.into(),
                 "failed" => MergeFailure::FailedChecks.into(),
@@ -233,6 +234,54 @@ async fn changed_or_refused_pr_pauses_visibly() {
         assert!(intent.detail.unwrap().starts_with("Merge paused:"));
         assert_eq!(executor.heads.lock().unwrap().len(), usize::from(case == "permission"));
     }
+}
+
+fn resolving(db: &WorkDb, candidate: &PendingMergeCheck) -> bool {
+    db.merge_conflict_resolution_requested(&candidate.work_item_id, &candidate.pr_url)
+        .unwrap()
+}
+
+fn request_stands(db: &WorkDb, candidate: &PendingMergeCheck) -> bool {
+    db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+        .unwrap()
+        .is_some()
+}
+
+#[tokio::test]
+async fn a_conflict_seen_while_waiting_starts_resolution_and_keeps_the_request() {
+    let (_dir, db, candidate, executor) = fixture();
+    let mut observed = probe(&candidate, OpenPrStatus::conflict_only());
+    observed.base_ref_name = Some("release".into());
+    for _ in 0..3 {
+        resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor).await;
+    }
+    assert!(resolving(&db, &candidate), "the card enters the resolving state");
+    assert!(request_stands(&db, &candidate), "the request is kept");
+    assert!(executor.heads.lock().unwrap().is_empty());
+    let boss_protocol::WorkItem::Chore(task) = db.get_work_item(&candidate.work_item_id).unwrap() else {
+        panic!("chore");
+    };
+    let detail = task.merge_queue_detail.unwrap();
+    assert!(detail.contains("Resolving conflicts with release"), "{detail}");
+    assert!(!detail.contains("resolve the PR conflicts"), "{detail}");
+}
+
+#[tokio::test]
+async fn a_typed_conflict_refusal_from_the_continuation_starts_resolution_and_keeps_the_request() {
+    // GitHub reads the PR as clean and ready, then refuses the merge for a conflict.
+    let (_dir, db, candidate, mut executor) = fixture();
+    executor.failure = Some("conflict");
+    let observed = probe(&candidate, OpenPrStatus::clean());
+    resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor).await;
+    assert_eq!(executor.heads.lock().unwrap().len(), 1);
+    assert!(resolving(&db, &candidate));
+    assert!(request_stands(&db, &candidate));
+    // The resolution owns the request now: a changed head is not a pause.
+    let mut moved = observed.clone();
+    moved.head_ref_oid = Some("resolved-head".into());
+    resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &moved, &executor).await;
+    assert!(request_stands(&db, &candidate));
+    assert_eq!(executor.heads.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

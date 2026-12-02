@@ -1223,8 +1223,8 @@ pub use mappers::ConflictResolutionInsertInput;
 pub use mappers::ProducerConflictInsertInput;
 pub use mappers::SpeculativeConflictInsertInput;
 pub use merge_intent::{
-    MergeIntentCiFixDecline, MergeIntentEnd, MergeIntentRearm, MergeIntentRemediation, MergeIntentReviewClearance,
-    MergeQueueDeparture,
+    MERGE_INTENT_CLAIMED_REASON, MergeIntentCiFixDecline, MergeIntentEnd, MergeIntentRearm, MergeIntentRemediation,
+    MergeIntentReviewClearance, MergeQueueDeparture,
 };
 // Metrics vocabulary, owned by the metrics framework rather than by
 // `work`. Re-exported here so the `WorkDb::metrics_*` signatures read
