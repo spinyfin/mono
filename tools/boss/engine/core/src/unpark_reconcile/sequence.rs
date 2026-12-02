@@ -752,32 +752,32 @@ where
                 format!("scheduled an automated review (execution {})", execution.id),
             )
         }
-        Ok(ReviewAdmission::Batch(crate::work::ReviewBatchDispatch::Created { batch, .. })) => {
-            env.coordinator.kick();
-            StepRecord::ok(
-                Step::AiReview,
-                "scheduled",
-                format!("admitted an automated review batch ({})", batch.id),
-            )
-        }
-        Ok(ReviewAdmission::Batch(
+        Ok(ReviewAdmission::Batch(dispatch)) => match *dispatch {
+            crate::work::ReviewBatchDispatch::Created { batch, .. } => {
+                env.coordinator.kick();
+                StepRecord::ok(
+                    Step::AiReview,
+                    "scheduled",
+                    format!("admitted an automated review batch ({})", batch.id),
+                )
+            }
             crate::work::ReviewBatchDispatch::ExistingBatch { .. }
-            | crate::work::ReviewBatchDispatch::LegacyExecution(_),
-        )) => StepRecord::ok(
-            Step::AiReview,
-            "in_flight",
-            "an automated review of this head is already in flight",
-        ),
-        Ok(ReviewAdmission::Batch(crate::work::ReviewBatchDispatch::AlreadyReviewed)) => StepRecord::ok(
-            Step::AiReview,
-            "current",
-            "an automated review already covers the current head",
-        ),
-        Ok(ReviewAdmission::Batch(other)) => StepRecord::skipped(
-            Step::AiReview,
-            "deferred",
-            format!("review admission was deferred ({other:?}); the deferred-admission sweep retries it"),
-        ),
+            | crate::work::ReviewBatchDispatch::LegacyExecution(_) => StepRecord::ok(
+                Step::AiReview,
+                "in_flight",
+                "an automated review of this head is already in flight",
+            ),
+            crate::work::ReviewBatchDispatch::AlreadyReviewed => StepRecord::ok(
+                Step::AiReview,
+                "current",
+                "an automated review already covers the current head",
+            ),
+            other => StepRecord::skipped(
+                Step::AiReview,
+                "deferred",
+                format!("review admission was deferred ({other:?}); the deferred-admission sweep retries it"),
+            ),
+        },
         Err(err) => StepRecord::error(Step::AiReview, "admission_refused", err),
     }
 }
