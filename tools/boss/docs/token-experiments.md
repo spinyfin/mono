@@ -1,6 +1,6 @@
 # Token experiments: starting, splitting, stopping and reading
 
-A token experiment is a change meant to cut Boss's token spend, shipped behind flags so half of the work gets it and half does not, and so it can be stopped in one click. This page is the operator reference: how to run one, what a launch records about it, and what each experiment changes. The reasoning behind the mechanism, and the list of experiments still to come, is in [the design](designs/token-consumption-reduction-experiments.md).
+A token experiment is a change meant to cut Boss's token spend, shipped behind flags so half of the work gets it and half does not, and so it can be stopped in one click. This page is the operator reference: how to run one, what a launch records about it, and what each experiment changes. The reasoning behind the mechanism, and the list of experiments still to come, is in [the design](designs/token-consumption-reduction-experiments.md). What each experiment has shown so far, and what was decided about it, is in [the outcomes register](token-experiments-outcomes.md).
 
 Every experiment ships **inert**: its flag is off, and a build that contains it behaves exactly as before until you switch it on.
 
