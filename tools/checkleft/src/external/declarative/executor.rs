@@ -571,10 +571,10 @@ fn bazel_query_set(labels: &[String]) -> String {
         .join(" ")
 }
 
-/// Same-package test rdeps of `targets`. Includes opt-in tests (`manual`,
-/// `requires-credentials`) that have their own sources or rustc flags; a
-/// duplicate `crate =` compile of a library already in the lint set belongs
-/// in a `twin_test` of the default test, not in a checkleft tag exclusion.
+/// Same-package direct rdeps of `targets` whose rule kind matches `kinds`,
+/// regardless of tags (`manual` and `requires-credentials` tests are included).
+/// A test that only needs different env or data than the default test should be
+/// a `twin_test` of it, so it adds no second compile to this expansion.
 fn aspect_test_rdeps_query(kinds: &[String], targets: &[String]) -> String {
     let kinds = kinds.join("|");
     format!(

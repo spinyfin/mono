@@ -187,7 +187,7 @@ When a Linux step executes remotely, `CI_BAZEL_FLAGS` gains `--config=ci-remote-
 The things to know when changing a step or a test are the ones listed for the Macs above, with these differences:
 
 - **A test must be able to run on a worker**, as on a Mac: the strategy is `remote` alone, so a test tagged `local`, `no-remote` or `exclusive` cannot be scheduled.
-- **The network opt-in is the environment variable, not the tag.** A worker never sees a target's tags, so `requires-network` does nothing there. The worker's sandbox keeps the network for an action whose environment carries `MONO_TEST_ALLOW_NETWORK=1`, which `network_enabled_rust_test` sets along with the tag.
+- **The network opt-in is the environment variable, not the tag.** A worker never sees a target's tags, so `requires-network` does nothing there. The worker's sandbox keeps the network for an action whose environment carries `MONO_TEST_ALLOW_NETWORK=1`, which `network_enabled_rust_test` and `network_enabled_twin_test` set along with the tag.
 - **A leaked process does not outlive its action.** The action's PID namespace is torn down when its command exits.
 
 The workers compile with the same host C toolchain the agents use (the C/C++ toolchain is the one Bazel detects on the agent, recorded by absolute path), so every Linux agent and worker must have the same compiler at the same paths. That is the same "identical host configuration" rule the Linux hosts already follow; see [`linux-agents-runbook.md`](linux-agents-runbook.md), which also covers where the workers run, how to install the sandbox and restart a worker, and how to switch an agent between remote and local builds.

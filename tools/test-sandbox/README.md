@@ -95,16 +95,16 @@ The wrapper's profile is built the other way round from Bazel's: it enumerates e
 
 ## What is actually enforced, and by what
 
-| Property                             | Linux                                                                   | macOS                                                                                                              | Guard                                                                 |
-| ------------------------------------ | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
-| Writes outside the sandbox denied    | `linux-sandbox` mount namespace                                         | wrapper Seatbelt: `deny file-write*` per top-level root, minus the allow-list                                      | `writes_outside_the_test_sandbox_are_denied`                          |
-| Network denied by default            | `--sandbox_default_allow_network=false` → network namespace             | wrapper Seatbelt `(deny network*)`, localhost + unix sockets still allowed                                         | `network_is_denied_by_the_test_sandbox`                               |
-| Network opt-in works                 | `requires-network` tag from `network_enabled_rust_test`                 | `MONO_TEST_ALLOW_NETWORK=1` read by the wrapper                                                                    | `network_opt_in_test`                                                 |
-| Credentials absent from the env      | wrapper `unset`                                                         | wrapper `unset`                                                                                                    | `credentials_and_host_tools_are_not_in_the_test_environment`          |
-| Host tools unreachable               | wrapper sets `PATH` to the audited runtime only                         | same, **plus** Seatbelt `deny process-exec` — so an absolute path does not help either                             | same guard; macOS additionally `absolute_host_executables_are_denied` |
-| Keychain / `securityd` unreachable   | n/a                                                                     | wrapper Seatbelt `deny file-read*` on Keychain roots + `deny mach-lookup` on securityd                             | `keychain_files_and_securityd_ipc_are_denied`                         |
-| Declared output paths still writable | execroot is writable under `linux-sandbox`                              | wrapper allow-lists `TEST_UNDECLARED_OUTPUTS_DIR`, `COVERAGE_DIR`, `XML_OUTPUT_FILE`, the shard/exit/warning files | `private_and_declared_output_paths_remain_writable`                   |
-| Short, action-private temp root      | `--sandbox_tmpfs_path=/tmp` + wrapper `mktemp -d /tmp/mono-test.XXXXXX` | wrapper `mktemp` under `/private/tmp`, write-protected by the profile and removed on exit                          | `linux_private_temp_root_is_short_and_action_private` (Linux only)    |
+| Property                             | Linux                                                                                 | macOS                                                                                                              | Guard                                                                 |
+| ------------------------------------ | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
+| Writes outside the sandbox denied    | `linux-sandbox` mount namespace                                                       | wrapper Seatbelt: `deny file-write*` per top-level root, minus the allow-list                                      | `writes_outside_the_test_sandbox_are_denied`                          |
+| Network denied by default            | `--sandbox_default_allow_network=false` → network namespace                           | wrapper Seatbelt `(deny network*)`, localhost + unix sockets still allowed                                         | `network_is_denied_by_the_test_sandbox`                               |
+| Network opt-in works                 | `requires-network` tag from `network_enabled_rust_test` / `network_enabled_twin_test` | `MONO_TEST_ALLOW_NETWORK=1` read by the wrapper                                                                    | `network_opt_in_test`                                                 |
+| Credentials absent from the env      | wrapper `unset`                                                                       | wrapper `unset`                                                                                                    | `credentials_and_host_tools_are_not_in_the_test_environment`          |
+| Host tools unreachable               | wrapper sets `PATH` to the audited runtime only                                       | same, **plus** Seatbelt `deny process-exec` — so an absolute path does not help either                             | same guard; macOS additionally `absolute_host_executables_are_denied` |
+| Keychain / `securityd` unreachable   | n/a                                                                                   | wrapper Seatbelt `deny file-read*` on Keychain roots + `deny mach-lookup` on securityd                             | `keychain_files_and_securityd_ipc_are_denied`                         |
+| Declared output paths still writable | execroot is writable under `linux-sandbox`                                            | wrapper allow-lists `TEST_UNDECLARED_OUTPUTS_DIR`, `COVERAGE_DIR`, `XML_OUTPUT_FILE`, the shard/exit/warning files | `private_and_declared_output_paths_remain_writable`                   |
+| Short, action-private temp root      | `--sandbox_tmpfs_path=/tmp` + wrapper `mktemp -d /tmp/mono-test.XXXXXX`               | wrapper `mktemp` under `/private/tmp`, write-protected by the profile and removed on exit                          | `linux_private_temp_root_is_short_and_action_private` (Linux only)    |
 
 Two honest caveats on that table:
 
@@ -218,8 +218,9 @@ A loud failure on a misconfigured agent is the desired outcome. A green build th
 - `test:remote-tests --strategy=TestRunner=remote`, and that it is the only strategy line on that config
 - `test:remote-tests --test_env=MONO_TEST_REMOTE_EXECUTION=1`
 - in `linux_remote_action_sandbox.sh`: the read-only root, the new namespaces, `--unshare-net` as the default, the `MONO_TEST_ALLOW_NETWORK` opt-in, the tmpfs `/tmp` for a test action, and the empty `/run` and `/home`
-- `network_env["MONO_TEST_ALLOW_NETWORK"] = "1"` in `defs.bzl`
-- `network_tags.append("requires-network")` in `defs.bzl`
+- `network_env["MONO_TEST_ALLOW_NETWORK"] = "1"` in `defs.bzl` (`_network_opt_in`)
+- `network_tags.append("requires-network")` in `defs.bzl` (`_network_opt_in`)
+- every `network_enabled_*` macro delegates to `_network_opt_in`
 - `mktemp" -d /tmp/mono-test.XXXXXX` in the wrapper
 - the three `BOSS_SHAKE_*` `--test_env` lines, and their presence in the wrapper's `unset` block
 

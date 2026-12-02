@@ -37,8 +37,14 @@ grep -Fq -- '--tmpfs /run' "${remote_sandbox}"
 grep -Fq -- '--tmpfs /home' "${remote_sandbox}"
 # An action gets the umask a local action has, not the worker's.
 grep -Fqx 'umask 022' "${remote_sandbox}"
-# The opt-in variable the sandbox reads is the one the macro sets.
+# The opt-in variable the sandbox reads is the one the macros set via
+# _network_opt_in. Pin both the helper's env/tag pairing and that every
+# network_enabled_* macro delegates to it.
 grep -Fq 'network_env["MONO_TEST_ALLOW_NETWORK"] = "1"' "${defs}"
+network_macro_defs="$(grep -c -E '^def network_enabled_[a-z0-9_]+\(' "${defs}" || true)"
+network_opt_in_calls="$(grep -c -F 'network_env, network_tags = _network_opt_in(env, tags)' "${defs}" || true)"
+[[ "${network_macro_defs}" -ge 2 ]]
+[[ "${network_opt_in_calls}" == "${network_macro_defs}" ]]
 
 for key in \
   BOSS_SHAKE_APP_ID \

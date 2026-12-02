@@ -94,8 +94,8 @@ common --enable_platform_specific_config
 
 # Test actions start with network access denied. Bazel's darwin-sandbox permits
 # network access by default; Rust tests that truly need it must use
-# `network_enabled_rust_test`, which applies both the Linux execution
-# requirement and the macOS wrapper marker.
+# `network_enabled_rust_test` or `network_enabled_twin_test`, which apply both
+# the Linux execution requirement and the macOS wrapper marker.
 test --sandbox_default_allow_network=false
 
 # Bazel's macOS sandbox profile always permits writes to shared host temp and
