@@ -46,6 +46,30 @@
           "text": ["All"],
           "value": ["$__all"]
         }
+      },
+      {
+        "name": "queue",
+        "label": "Queue",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "PBFA97CFB590B2093"
+        },
+        "query": {
+          "query": "label_values(buildkite_queues_total_agent_count, queue)",
+          "refId": "QueueVariable"
+        },
+        "definition": "label_values(buildkite_queues_total_agent_count, queue)",
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".*",
+        "refresh": 2,
+        "sort": 1,
+        "current": {
+          "selected": true,
+          "text": ["All"],
+          "value": ["$__all"]
+        }
       }
     ]
   },
@@ -2014,6 +2038,153 @@
       }
     },
     {
+      "id": 44,
+      "title": "Agent and job activity",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PBFA97CFB590B2093"
+      },
+      "description": "Jobs running on agents (teal) and queued jobs (orange) stack to show total demand, with connected agents overlaid as a blue capacity line. Filters by the selected queues; queue metrics have been collected since 2026-11-25 and retained for 30 days.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PBFA97CFB590B2093"
+          },
+          "expr": "sum(buildkite_queues_running_jobs_count{queue=~\"$queue\"})",
+          "legendFormat": "Jobs on agents",
+          "refId": "B",
+          "instant": false,
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PBFA97CFB590B2093"
+          },
+          "expr": "sum(buildkite_queues_scheduled_jobs_count{queue=~\"$queue\"})",
+          "legendFormat": "Queued jobs",
+          "refId": "C",
+          "instant": false,
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PBFA97CFB590B2093"
+          },
+          "expr": "sum(buildkite_queues_total_agent_count{queue=~\"$queue\"})",
+          "legendFormat": "Connected agents",
+          "refId": "A",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineWidth": 0,
+            "fillOpacity": 90,
+            "showPoints": "never",
+            "spanNulls": false,
+            "drawStyle": "bars",
+            "stacking": {
+              "mode": "normal",
+              "group": "jobs"
+            }
+          },
+          "decimals": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Jobs on agents"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#26A69A"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Queued jobs"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#FF9830"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Connected agents"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#3274D9"
+                }
+              },
+              {
+                "id": "custom.drawStyle",
+                "value": "line"
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 2
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.stacking",
+                "value": {
+                  "mode": "none",
+                  "group": "agents"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": ["min", "mean", "max"]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 66
+      },
+      "interval": "5m"
+    },
+    {
       "id": 31,
       "title": "Jobs waiting for an agent, by queue",
       "type": "timeseries",
@@ -2064,7 +2235,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 66
+        "y": 74
       }
     },
     {
@@ -2118,7 +2289,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 66
+        "y": 74
       }
     },
     {
@@ -2192,7 +2363,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 74
+        "y": 82
       }
     },
     {
@@ -2276,7 +2447,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 74
+        "y": 82
       }
     },
     {
@@ -2289,7 +2460,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 82
+        "y": 90
       }
     },
     {
@@ -2338,7 +2509,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 83
+        "y": 91
       }
     },
     {
@@ -2387,7 +2558,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 83
+        "y": 91
       }
     },
     {
@@ -2444,7 +2615,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 83
+        "y": 91
       }
     },
     {
@@ -2457,7 +2628,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 91
+        "y": 99
       }
     },
     {
@@ -2522,7 +2693,7 @@
         "h": 5,
         "w": 6,
         "x": 0,
-        "y": 92
+        "y": 100
       }
     },
     {
@@ -2583,7 +2754,7 @@
         "h": 5,
         "w": 6,
         "x": 6,
-        "y": 92
+        "y": 100
       }
     },
     {
@@ -2648,7 +2819,7 @@
         "h": 5,
         "w": 6,
         "x": 12,
-        "y": 92
+        "y": 100
       }
     },
     {
@@ -2709,7 +2880,7 @@
         "h": 5,
         "w": 6,
         "x": 18,
-        "y": 92
+        "y": 100
       }
     }
   ]
