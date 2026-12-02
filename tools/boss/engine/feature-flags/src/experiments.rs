@@ -73,6 +73,13 @@ pub const CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT: &str = "claude_lean_environment";
 /// Splits [`CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT`] between half of families and all.
 pub const CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG: &str = "claude_lean_environment_ab_split";
 
+/// Key of the review-guide experiment: generate one guide per PR when the PR
+/// is ready for a person or first opened, instead of on every new comparison.
+pub const REVIEW_GUIDE_WHEN_READY_EXPERIMENT: &str = "review_guide_when_ready";
+
+/// Splits [`REVIEW_GUIDE_WHEN_READY_EXPERIMENT`] between half of families and all.
+pub const REVIEW_GUIDE_WHEN_READY_AB_SPLIT_FLAG: &str = "review_guide_when_ready_ab_split";
+
 /// Key of the experiment that runs a treated family's review supervisor on the
 /// Balanced model tier whatever the batch's review profile.
 pub const SUPERVISOR_STANDARD_TIER_EXPERIMENT: &str = "supervisor_standard_tier";
@@ -193,6 +200,12 @@ pub const EXPERIMENTS: &[ExperimentSpec] = &[
     },
     ExperimentSpec {
         key: WORKER_AUTOCOMPACT_EXPERIMENT,
+        lane: None,
+        requires: &[],
+        splits: true,
+    },
+    ExperimentSpec {
+        key: REVIEW_GUIDE_WHEN_READY_EXPERIMENT,
         lane: None,
         requires: &[],
         splits: true,
@@ -1335,6 +1348,18 @@ mod tests {
     }
 
     #[test]
+    fn review_guide_when_ready_has_no_lane_and_splits() {
+        let spec = EXPERIMENTS
+            .iter()
+            .find(|spec| spec.key == REVIEW_GUIDE_WHEN_READY_EXPERIMENT)
+            .expect("review_guide_when_ready is registered");
+        assert_eq!(spec.lane, None);
+        assert!(spec.requires.is_empty());
+        assert!(spec.splits);
+        assert_eq!(ab_split_flag_name(spec.key), REVIEW_GUIDE_WHEN_READY_AB_SPLIT_FLAG);
+    }
+
+    #[test]
     fn the_routing_experiments_hold_no_lane_and_split() {
         for key in [
             SUPERVISOR_STANDARD_TIER_EXPERIMENT,
@@ -1478,6 +1503,35 @@ mod tests {
             "worker-lane experiments do not appear on the coordinator arm set"
         );
         assert_eq!(store.resolve_coordinator_experiment_arms().encode(), "{}");
+    }
+
+    #[test]
+    fn review_guide_when_ready_honours_split_and_stop() {
+        let (_tmp, store) = store();
+        store.set(REVIEW_GUIDE_WHEN_READY_EXPERIMENT, true).unwrap();
+        assert_eq!(
+            store.experiment_state(REVIEW_GUIDE_WHEN_READY_EXPERIMENT),
+            ExperimentState::Split
+        );
+        assert!(
+            store
+                .resolve_experiment_arms(|_| 10)
+                .is_treated(REVIEW_GUIDE_WHEN_READY_EXPERIMENT)
+        );
+        assert!(
+            !store
+                .resolve_experiment_arms(|_| 90)
+                .is_treated(REVIEW_GUIDE_WHEN_READY_EXPERIMENT)
+        );
+
+        store.set(REVIEW_GUIDE_WHEN_READY_AB_SPLIT_FLAG, false).unwrap();
+        assert_eq!(
+            store.experiment_state(REVIEW_GUIDE_WHEN_READY_EXPERIMENT),
+            ExperimentState::All
+        );
+
+        store.set(REVIEW_GUIDE_WHEN_READY_EXPERIMENT, false).unwrap();
+        assert!(store.resolve_experiment_arms(|_| 10).is_empty());
     }
 
     #[test]

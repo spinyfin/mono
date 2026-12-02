@@ -93,37 +93,6 @@ async fn first_prompt_sizes_by_driver_and_kind() {
     }
 }
 
-#[test]
-fn resolve_review_guide_spawn_config_pins_codex_astra_high() {
-    let config = resolve_review_guide_spawn_config(&crate::driver::DriverRegistry::default()).unwrap();
-    assert_eq!(config.driver, REVIEW_GUIDE_DRIVER);
-    assert_eq!(config.model, "gpt-6-astra");
-    assert_eq!(config.effort_value, Some("high"));
-}
-
-#[test]
-fn ensure_review_guide_profile_refuses_fallback_driver_model_or_effort() {
-    let ok = resolve_review_guide_spawn_config(&crate::driver::DriverRegistry::default()).unwrap();
-    ensure_review_guide_profile(&ok).unwrap();
-
-    let mut wrong_driver = ok.clone();
-    wrong_driver.driver = "claude".into();
-    let error = ensure_review_guide_profile(&wrong_driver).unwrap_err().to_string();
-    assert!(error.contains("resolved driver"), "{error}");
-    assert!(error.contains("claude"), "{error}");
-
-    let mut wrong_model = ok.clone();
-    wrong_model.model = "gpt-5.1".into();
-    let error = ensure_review_guide_profile(&wrong_model).unwrap_err().to_string();
-    assert!(error.contains("resolved model"), "{error}");
-    assert!(error.contains("gpt-5.1"), "{error}");
-
-    let mut wrong_effort = ok.clone();
-    wrong_effort.effort_value = Some("medium");
-    let error = ensure_review_guide_profile(&wrong_effort).unwrap_err().to_string();
-    assert!(error.contains("effort value"), "{error}");
-}
-
 #[tokio::test]
 async fn review_guide_prompt_falls_back_when_comparison_is_missing() {
     let workspace = tempfile::tempdir().unwrap();

@@ -1027,6 +1027,7 @@ mod review_recovery_eligibility;
 pub use review_guide_recovery::OrphanedGuideSubmission;
 mod review_guide_sources;
 mod review_guide_submission;
+mod review_guide_when_ready;
 mod review_scope_gate;
 mod review_section;
 mod review_verdict_apply;
