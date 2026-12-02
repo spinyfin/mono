@@ -14,6 +14,10 @@ use boss_protocol::CoordinatorBackend;
 /// `coordinator_size_rotation` triggers a handoff rotation.
 pub const COORDINATOR_SIZE_ROTATION_THRESHOLD_TOKENS: i64 = 150_000;
 
+/// [`COORDINATOR_SIZE_ROTATION_THRESHOLD_TOKENS`] as the liveness-evidence
+/// label recorded on a rotation's audit row. A test pins it to the constant.
+pub const COORDINATOR_SIZE_ROTATION_THRESHOLD_LABEL: &str = "150000_tokens";
+
 /// Minimum interval between completed automatic context-size rotations so a
 /// pathological session cannot rotate in a loop.
 pub const COORDINATOR_SIZE_ROTATION_MIN_INTERVAL: Duration = Duration::from_secs(30 * 60);
@@ -64,6 +68,12 @@ pub struct SizeRotationInput<'a> {
     /// Latest observed main-session context reading for `live_spawn_token`, if
     /// available.
     pub observed_context_tokens: Option<i64>,
+    /// When the live coordinator session was spawned (Unix epoch seconds),
+    /// from the durable coordinator record. Unlike the gate's in-memory
+    /// cooldown it survives an engine restart, so a session spawned (by a
+    /// rotation or otherwise) less than the minimum interval ago is not
+    /// rotated again.
+    pub live_spawned_at_epoch_s: Option<i64>,
     /// Current wall-clock time (Unix epoch seconds).
     pub now_epoch_s: i64,
 }
@@ -100,10 +110,6 @@ impl CoordinatorSizeRotationGate {
         }
     }
 
-    pub fn threshold_tokens(&self) -> i64 {
-        self.threshold_tokens
-    }
-
     /// Pure decision: whether the live coordinator should be rotated right now.
     pub fn evaluate(&self, input: SizeRotationInput<'_>) -> SizeRotationDecision {
         if input.backend != CoordinatorBackend::Terminal {
@@ -123,6 +129,14 @@ impl CoordinatorSizeRotationGate {
                 observed_context_tokens: observed,
                 threshold_tokens: self.threshold_tokens,
             };
+        }
+        if let Some(spawned) = input.live_spawned_at_epoch_s {
+            let elapsed = input.now_epoch_s.saturating_sub(spawned);
+            if elapsed < self.min_interval_secs {
+                return SizeRotationDecision::WithinMinInterval {
+                    remaining_secs: self.min_interval_secs - elapsed,
+                };
+            }
         }
         if let Some(last) = self.last_rotated_at_epoch_s {
             let elapsed = input.now_epoch_s.saturating_sub(last);
@@ -170,6 +184,7 @@ mod tests {
             session_enrolled: true,
             flag_active: true,
             observed_context_tokens: observed,
+            live_spawned_at_epoch_s: None,
             now_epoch_s: now,
         }
     }
@@ -218,6 +233,36 @@ mod tests {
                 observed_context_tokens: 180_000,
                 threshold_tokens: 150_000,
             }
+        );
+    }
+
+    #[test]
+    fn a_recently_spawned_session_blocks_rotation_even_with_a_fresh_gate() {
+        // A rebuilt gate (engine restart) has no in-memory rotation history,
+        // but the live record's spawn time still enforces the minimum interval.
+        let gate = CoordinatorSizeRotationGate::default();
+        let mut recent = input(Some(180_000), 10_000);
+        recent.live_spawned_at_epoch_s = Some(10_000 - 1_799);
+        assert_eq!(
+            gate.evaluate(recent),
+            SizeRotationDecision::WithinMinInterval { remaining_secs: 1 }
+        );
+        let mut settled = input(Some(180_000), 10_000);
+        settled.live_spawned_at_epoch_s = Some(10_000 - 1_800);
+        assert_eq!(
+            gate.evaluate(settled),
+            SizeRotationDecision::Rotate {
+                observed_context_tokens: 180_000,
+                threshold_tokens: 150_000,
+            }
+        );
+    }
+
+    #[test]
+    fn threshold_label_matches_the_threshold_constant() {
+        assert_eq!(
+            COORDINATOR_SIZE_ROTATION_THRESHOLD_LABEL,
+            format!("{COORDINATOR_SIZE_ROTATION_THRESHOLD_TOKENS}_tokens")
         );
     }
 

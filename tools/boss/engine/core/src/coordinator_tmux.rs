@@ -584,7 +584,7 @@ pub async fn recreate_after_confirmation_with_chat(
             "context_size_rotation",
             "coordinator_context_size",
             "exceeded".to_owned(),
-            "150000_tokens",
+            size_rotation::COORDINATOR_SIZE_ROTATION_THRESHOLD_LABEL,
         ),
         CoordinatorRecreateReason::ModelMismatch
         | CoordinatorRecreateReason::OperatorReset
