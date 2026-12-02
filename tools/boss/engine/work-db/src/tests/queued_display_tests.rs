@@ -272,6 +272,7 @@ fn queued_variants_and_wait_age_are_engine_selected() {
         ("dispatch_paused", "Queued — dispatch paused"),
         ("automation_paused", "Queued — automation paused"),
         ("pool_exhausted", "Queued — worker pool full"),
+        ("explicit_start_queued", "Queued — waiting for a worker slot"),
         ("blocked by an earlier review", "Queued — blocked by an earlier review"),
     ] {
         db.connect()

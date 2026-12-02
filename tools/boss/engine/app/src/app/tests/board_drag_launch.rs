@@ -11,6 +11,7 @@ use super::*;
 use crate::app::work_items::{handle_move_work_item_on_board, handle_update_work_item};
 use boss_engine_dispatch::coordinator::DispatchPauseOrigin;
 use boss_engine_runtime::test_support::{create_test_product_with_repo, release_finished_execution_lease};
+use boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_EXPLICIT_START_QUEUED;
 use boss_protocol::{
     BoardColumn, BoardDropTarget, BoardRefusalCode, CreateExecutionInput, CreateProjectInput, CreateTaskInput,
     DispatchFocus, DispatchFocusTargetKind, ExecutionKind, ExecutionStatus, FrontendRequest, PauseReason, Task,
@@ -512,7 +513,7 @@ async fn queued_by_the_move(state: &ServerState, seeded: &Seeded) -> WorkExecuti
     for _ in 0..200 {
         if created().iter().all(|execution| {
             execution.status == ExecutionStatus::Ready
-                && execution.dispatch_wait_reason.as_deref() == Some("pool_exhausted")
+                && execution.dispatch_wait_reason.as_deref() == Some(DISPATCH_WAIT_REASON_EXPLICIT_START_QUEUED)
         }) {
             break;
         }
@@ -528,7 +529,7 @@ async fn queued_by_the_move(state: &ServerState, seeded: &Seeded) -> WorkExecuti
     assert_eq!(queued.status, ExecutionStatus::Ready);
     assert_eq!(
         queued.dispatch_wait_reason.as_deref(),
-        Some("pool_exhausted"),
+        Some(DISPATCH_WAIT_REASON_EXPLICIT_START_QUEUED),
         "the card must say it is waiting for a worker slot"
     );
     queued
@@ -550,6 +551,17 @@ async fn moving_a_task_to_doing_with_the_pool_at_its_hard_cap_queues_it_until_a_
     assert_eq!(dispatched_by_the_move(&state, &seeded.task.id), queued.id);
     assert_eq!(current_task(&state, &seeded.task.id).status, TaskStatus::Active);
     assert!(launch_recorded(&state, &seeded, &seeded.task.id));
+    let display = state
+        .work_db
+        .get_task_runtime(&seeded.task.id)
+        .expect("queued start has a runtime")
+        .queued_display
+        .expect("queued start has a card caption");
+    assert!(
+        display.text.contains("Queued — waiting for a worker slot"),
+        "queued explicit start caption: {}",
+        display.text
+    );
 
     // Nothing has freed yet: the start keeps waiting and is not dropped.
     let _ = state.execution_coordinator.drain_ready_queue_for_test().await;

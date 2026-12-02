@@ -6,7 +6,9 @@
 //! to `ready` carrying `explicit_start_queued`, so the drain starts it in the
 //! first slot that frees instead of holding it behind the interactive
 //! concurrency cap an admitted start would have skipped. The marker changes
-//! nothing else: a dispatch pause still holds the row.
+//! nothing else: a dispatch pause still holds the row. Recorded launch intent
+//! already places the row inside any focus set. The wait reason is
+//! `explicit_start_queued` ("waiting for a worker slot").
 use anyhow::Result;
 use rusqlite::{Connection, TransactionBehavior, params};
 

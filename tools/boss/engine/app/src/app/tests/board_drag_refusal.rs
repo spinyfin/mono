@@ -6,6 +6,7 @@ use super::*;
 use crate::app::projects::handle_reorder_project_tasks;
 use crate::app::work_items::{handle_move_work_item_on_board, handle_update_work_item};
 use boss_engine_runtime::test_support::{create_test_chore_manual, create_test_product_with_repo};
+use boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_EXPLICIT_START_QUEUED;
 use boss_protocol::{
     BoardColumn, BoardDropTarget, BoardRefusalAction, BoardRefusalCode, FrontendRequest, TaskStatus, WorkItem,
     WorkItemPatch,
@@ -563,7 +564,10 @@ async fn bounced_review_at_a_full_pool_queues_and_lifts_the_churn_guard_stop() {
         }
         assert_eq!(executions.len(), 1, "no throwaway execution: {executions:#?}");
         assert_eq!(executions[0].status, boss_protocol::ExecutionStatus::Ready);
-        assert_eq!(executions[0].dispatch_wait_reason.as_deref(), Some("pool_exhausted"));
+        assert_eq!(
+            executions[0].dispatch_wait_reason.as_deref(),
+            Some(DISPATCH_WAIT_REASON_EXPLICIT_START_QUEUED)
+        );
 
         // A review slot frees and the queued reviewer takes it.
         let pool = state.execution_coordinator.review_worker_pool();

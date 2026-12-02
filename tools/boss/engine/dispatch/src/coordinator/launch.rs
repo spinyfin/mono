@@ -684,13 +684,13 @@ impl ExecutionCoordinator {
         mut input: RequestExecutionInput,
     ) -> Result<WorkExecution> {
         input.force = true;
-        let queued = self
-            .work_db
-            .queue_board_launch(input, &execution.id, DISPATCH_WAIT_REASON_POOL_EXHAUSTED)?;
+        let queued =
+            self.work_db
+                .queue_board_launch(input, &execution.id, DISPATCH_WAIT_REASON_EXPLICIT_START_QUEUED)?;
         tracing::info!(
             execution_id = %queued.id,
             work_item_id = %queued.work_item_id,
-            "spawn_attempt status=claimed -> ready reason=pool_exhausted (queued from the board)"
+            "spawn_attempt status=claimed -> ready reason=explicit_start_queued (queued from the board)"
         );
         self.publish_dispatch_runtime_changed(std::slice::from_ref(&queued), "board_launch_queued")
             .await;
