@@ -45,9 +45,6 @@ impl CompletionRequests for FanoutHandler {
     async fn recheck_background_nudge(&self, _execution_id: &str) -> Option<StopOutcome> {
         None
     }
-    fn review_batch_fanout_enabled(&self) -> bool {
-        true
-    }
     fn review_pool_size(&self) -> usize {
         16
     }

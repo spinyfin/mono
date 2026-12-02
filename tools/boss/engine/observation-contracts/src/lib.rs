@@ -822,7 +822,6 @@ pub struct DeltaRereviewDecision {
 pub trait CompletionRequests: Send + Sync {
     fn pending_background_nudge_execution_ids(&self) -> Vec<String>;
     async fn recheck_background_nudge(&self, execution_id: &str) -> Option<StopOutcome>;
-    fn review_batch_fanout_enabled(&self) -> bool;
     fn review_pool_size(&self) -> usize;
     async fn force_release(&self, execution_id: &str);
     async fn record_parent_pr_merge_cancellation(
@@ -957,10 +956,6 @@ impl<T: CompletionRequests + ?Sized> CompletionRequests for std::sync::Arc<T> {
 
     async fn recheck_background_nudge(&self, execution_id: &str) -> Option<StopOutcome> {
         T::recheck_background_nudge(self.as_ref(), execution_id).await
-    }
-
-    fn review_batch_fanout_enabled(&self) -> bool {
-        T::review_batch_fanout_enabled(self.as_ref())
     }
 
     fn review_pool_size(&self) -> usize {

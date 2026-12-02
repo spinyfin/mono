@@ -152,7 +152,6 @@ impl Scene {
             self.dirs.0.path().join("flags.toml"),
         ));
         flags.load().unwrap();
-        flags.set("review_batch_fanout", true).unwrap();
         let verifier = StubBranchVerifier::ok("boss/test");
         let head = (*self.head.lock().unwrap()).to_owned();
         *verifier.head_oid_result.try_lock().unwrap() = Ok(head.clone());

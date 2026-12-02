@@ -4,7 +4,7 @@ use super::*;
 
 /// Deferred admission can be the only work in an otherwise empty sweep.
 pub(super) fn has_pending_review_admission(work_db: &WorkDb, handler: Option<&dyn CompletionRequests>) -> bool {
-    if !handler.is_some_and(|handler| handler.review_batch_fanout_enabled()) {
+    if handler.is_none() {
         return false;
     }
     match work_db.list_tasks_awaiting_pre_merge_review_admission() {

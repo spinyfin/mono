@@ -485,7 +485,7 @@ impl ReviewBatchEnqueuer for NoopEnqueuer {
         _pr_url: &str,
         _review_pool_size: usize,
     ) -> Result<ReviewBatchDispatch> {
-        unreachable!("review batch fanout is off in this fixture")
+        unreachable!("review batch admission is not exercised in this fixture")
     }
 }
 
@@ -495,9 +495,6 @@ struct SlowRecheckHandler {
     calls: HandlerCalls,
     pending_nudges: Vec<String>,
     enqueuer: NoopEnqueuer,
-    /// Whether review-batch fanout is on, which turns the deferred review
-    /// admission subphase on; it reads the pool size each time it runs.
-    fanout: bool,
 }
 
 /// What [`SlowRecheckHandler`] finished, recorded after its delay.
@@ -515,13 +512,7 @@ impl SlowRecheckHandler {
             calls: HandlerCalls::default(),
             pending_nudges,
             enqueuer: NoopEnqueuer,
-            fanout: false,
         }
-    }
-
-    fn with_review_fanout(mut self) -> Self {
-        self.fanout = true;
-        self
     }
 
     /// How many times the review admission subphase actually ran.
@@ -539,9 +530,6 @@ impl CompletionRequests for SlowRecheckHandler {
         tokio::time::sleep(UPKEEP).await;
         self.calls.nudges.lock().unwrap().push(execution_id.to_owned());
         None
-    }
-    fn review_batch_fanout_enabled(&self) -> bool {
-        self.fanout
     }
     fn review_pool_size(&self) -> usize {
         self.calls
@@ -641,7 +629,7 @@ async fn slow_open_walk_still_reaches_recheck_late_pr_and_upkeep() {
     }
     let stub = StubProbe::new();
     let publisher = SlowUpkeepPublisher::default();
-    let handler = SlowRecheckHandler::new(Vec::new()).with_review_fanout();
+    let handler = SlowRecheckHandler::new(Vec::new());
     let state = PassState::default();
     let mut upkeep_ran = false;
 

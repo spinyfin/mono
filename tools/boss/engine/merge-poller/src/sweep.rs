@@ -282,9 +282,7 @@ pub async fn reconcile_batch(
     run_merge_queue_rebounce_pass(work_db, publisher, &in_review, &blocked_ci, None, &mut outcome).await;
 
     let reviewer_stale_secs: u64 = 10 * 60;
-    let skip_unbatched_review_holds = completion_handler
-        .map(|handler| handler.review_batch_fanout_enabled())
-        .unwrap_or(false);
+    let skip_unbatched_review_holds = completion_handler.is_some();
     match work_db.list_tasks_with_stalled_reviewer(reviewer_stale_secs) {
         Ok(stalled) => {
             for (task_id, product_id, stalled_pr_url, review_result_written) in

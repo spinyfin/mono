@@ -33,7 +33,7 @@ impl ReviewBatchEnqueuer for NoopReviewBatchEnqueuer {
         _pr_url: &str,
         _review_pool_size: usize,
     ) -> anyhow::Result<ReviewBatchDispatch> {
-        unreachable!("review batch fanout is off in this fixture")
+        unreachable!("review batch admission is not exercised in this fixture")
     }
 }
 
@@ -44,9 +44,6 @@ impl CompletionRequests for RecordingCompletionHandler {
     }
     async fn recheck_background_nudge(&self, _execution_id: &str) -> Option<StopOutcome> {
         None
-    }
-    fn review_batch_fanout_enabled(&self) -> bool {
-        false
     }
     fn review_pool_size(&self) -> usize {
         0
