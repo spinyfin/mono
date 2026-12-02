@@ -1042,6 +1042,7 @@ pub use schema_init::table_exists;
 #[cfg(test)]
 use schema_init::table_has_column;
 mod execution_wait_history;
+mod explicit_start_queue;
 mod progression_brief_reads;
 mod progression_calibration;
 mod progression_calibration_data;

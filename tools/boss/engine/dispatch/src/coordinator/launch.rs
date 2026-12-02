@@ -18,6 +18,9 @@
 //!   that awaited a cube lease would stall every request the app sent behind
 //!   it. It never overrides a pause the owner has not confirmed: a paused
 //!   engine refuses the gesture with the pause's reason.
+//!   A pool at its hard cap queues the gesture instead of refusing it: the
+//!   execution waits `ready`, marked as an explicit start, for the first
+//!   slot that frees.
 use boss_engine_storage_values::dispatch_pause::exempts_work;
 use boss_protocol::{DispatchAdmissionEntryPoint, RequestExecutionInput};
 
@@ -126,6 +129,13 @@ impl std::fmt::Display for ForcedDispatchRefusal {
 
 impl std::error::Error for ForcedDispatchRefusal {}
 
+fn is_pool_at_hard_cap(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<ForcedDispatchRefusal>(),
+        Some(ForcedDispatchRefusal::PoolAtHardCap { .. })
+    )
+}
+
 /// A claimed execution holding everything a forced dispatch takes before it
 /// spawns: the in-flight reservation and a worker slot. CLI launches also hold
 /// the per-repo lease permit; board launches wait for it after admission.
@@ -228,6 +238,9 @@ pub struct BoardLaunchOutcome {
     /// Whether this request claimed a worker for it. `false` when the item
     /// already had a worker, or one being started, and nothing was launched.
     pub launched: bool,
+    /// Whether the start is queued for the next free worker slot because the
+    /// execution's pool was at its hard cap.
+    pub queued: bool,
 }
 
 impl ExecutionCoordinator {
@@ -661,6 +674,30 @@ impl ExecutionCoordinator {
         Ok(())
     }
 
+    /// Queue a board launch whose pool has no slot to give: the move and its
+    /// explicit-start effects commit as they do for an admitted launch, and
+    /// the claimed execution returns to `ready` for the drain to start in
+    /// the first slot that frees.
+    async fn queue_board_launch(
+        self: &Arc<Self>,
+        execution: &WorkExecution,
+        mut input: RequestExecutionInput,
+    ) -> Result<WorkExecution> {
+        input.force = true;
+        let queued = self
+            .work_db
+            .queue_board_launch(input, &execution.id, DISPATCH_WAIT_REASON_POOL_EXHAUSTED)?;
+        tracing::info!(
+            execution_id = %queued.id,
+            work_item_id = %queued.work_item_id,
+            "spawn_attempt status=claimed -> ready reason=pool_exhausted (queued from the board)"
+        );
+        self.publish_dispatch_runtime_changed(std::slice::from_ref(&queued), "board_launch_queued")
+            .await;
+        self.kick();
+        Ok(queued)
+    }
+
     /// Test-only entry point into [`Self::force_dispatch_at_claim`] so
     /// integration tests can verify single-owner claim rollback under
     /// concurrent drains.
@@ -686,6 +723,13 @@ impl ExecutionCoordinator {
     /// override admits only the observed operator-pause generation. A
     /// `critical` item keeps the exemption the drain gives it from a
     /// default-scope operator pause.
+    ///
+    /// A pool at its hard cap does not refuse an unpaused gesture: the start
+    /// is committed exactly as an admitted one is, and its execution is
+    /// queued `ready` with the explicit-start marker so the drain gives it
+    /// the first free slot past the interactive cap. A confirmed pause
+    /// override at a full pool is still refused, because a queued row cannot
+    /// carry the override to a later spawn.
     ///
     /// Refusal happens before any task status write and records no launch
     /// intent. On acceptance, `commit_board_launch` commits the move to
@@ -818,8 +862,10 @@ impl ExecutionCoordinator {
             return Ok(BoardLaunchOutcome {
                 execution,
                 launched: false,
+                queued: false,
             });
         }
+        let queue_input = input.clone();
         match self.force_dispatch_at_claim(&execution.id, input, admission).await {
             Ok(()) => {
                 if let Some(guard) = board_claim.as_mut() {
@@ -832,7 +878,38 @@ impl ExecutionCoordinator {
                 Ok(BoardLaunchOutcome {
                     execution: self.work_db.get_execution(&execution.id).unwrap_or(execution),
                     launched: true,
+                    queued: false,
                 })
+            }
+            // No slot to take is not a refusal: the owner asked for this item
+            // by name, so it waits for the next slot. A confirmed pause
+            // override is still refused, because the queue would hold the
+            // row behind the very pause the owner confirmed past.
+            Err(err) if confirmed_pause.is_none() && is_pool_at_hard_cap(&err) => {
+                match self.queue_board_launch(&execution, queue_input).await {
+                    Ok(queued) => {
+                        if let Some(guard) = board_claim.as_mut() {
+                            guard.disarm();
+                        }
+                        Ok(BoardLaunchOutcome {
+                            execution: queued,
+                            launched: false,
+                            queued: true,
+                        })
+                    }
+                    Err(queue_err) => {
+                        tracing::warn!(
+                            execution_id = %execution.id,
+                            %work_item_id,
+                            ?queue_err,
+                            "failed to queue a board launch for the next free worker slot"
+                        );
+                        if let Some(guard) = board_claim.as_mut() {
+                            guard.rollback_now(&format!("start from the board refused: {err:#}"));
+                        }
+                        Err(err)
+                    }
+                }
             }
             Err(err) => {
                 if let Some(guard) = board_claim.as_mut() {

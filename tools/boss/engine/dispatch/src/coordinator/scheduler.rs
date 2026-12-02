@@ -1025,6 +1025,16 @@ impl ExecutionCoordinator {
                 HashSet::new()
             }
         };
+        // An explicit start that found its pool at the hard cap waits for the
+        // first slot to free, not for the interactive cap it would have
+        // skipped had a slot been free. Pause and focus still apply to it.
+        let explicit_start_queued_ids =
+            self.work_db
+                .explicit_start_queued_ready_execution_ids()
+                .unwrap_or_else(|err| {
+                    tracing::warn!(?err, "failed to list queued explicit starts — treating none as queued");
+                    HashSet::new()
+                });
 
         // Queue-level depth/oldest-wait gauges, sampled here (before the
         // pause gate and any filtering below) so they reflect the true
@@ -1460,6 +1470,7 @@ impl ExecutionCoordinator {
             };
             let capped = !is_critical
                 && !is_operator_forced
+                && !explicit_start_queued_ids.contains(&execution.id)
                 && occupancy_at_cap_check.is_some_and(|occ| occ.working >= self.max_concurrent_interactive_workers());
 
             if capped {

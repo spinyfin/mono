@@ -354,19 +354,33 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut pending = PendingEvents::new();
+        self.commit_board_launch_in_tx(&tx, &mut pending, input, execution_id)?;
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(())
+    }
+
+    /// The writes of [`Self::commit_board_launch`], for a caller that adds
+    /// its own to the same transaction.
+    pub(super) fn commit_board_launch_in_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        pending: &mut PendingEvents,
+        input: RequestExecutionInput,
+        execution_id: &str,
+    ) -> Result<()> {
         let actor = input
             .audit_actor
             .as_deref()
             .unwrap_or(boss_protocol::LAST_STATUS_ACTOR_ENGINE);
         let restore_review = (input.restore_review
-            || super::dispatch_review_recovery::is_bounced_review_in(&tx, &input.work_item_id)?)
-            && query_execution(&tx, execution_id)?.is_some_and(|execution| execution.kind == ExecutionKind::PrReview);
+            || super::dispatch_review_recovery::is_bounced_review_in(tx, &input.work_item_id)?)
+            && query_execution(tx, execution_id)?.is_some_and(|execution| execution.kind == ExecutionKind::PrReview);
         if restore_review {
-            super::dispatch_review_recovery::restore_review_in(&tx, &input.work_item_id, actor)?;
+            super::dispatch_review_recovery::restore_review_in(tx, &input.work_item_id, actor)?;
         } else {
             self.update_task_in_tx(
-                &tx,
-                &mut pending,
+                tx,
+                pending,
                 &input.work_item_id,
                 WorkItemPatch::builder().status("active").build(),
                 crate::task_status_audit::WriteAttribution {
@@ -375,12 +389,11 @@ impl WorkDb {
                 },
             )?;
         }
-        let execution = request_execution_in_tx_with_live_check(&mut pending, &tx, input, |_| true)?;
+        let execution = request_execution_in_tx_with_live_check(pending, tx, input, |_| true)?;
         anyhow::ensure!(
             execution.id == execution_id,
             "board launch execution changed during admission"
         );
-        commit_and_publish(tx, pending, self.event_bus())?;
         Ok(())
     }
 

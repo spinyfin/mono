@@ -480,22 +480,118 @@ async fn fill_pool_to_its_hard_cap(state: &ServerState) {
     assert_eq!(pool.capacity().await, pool.hard_cap(), "precondition: the pool is full");
 }
 
-/// A pool at its hard cap cannot grow, so the launch has no slot to take.
+/// Free the slot `fill_pool_to_its_hard_cap` gave to occupant `index`, and
+/// let the queue react the way it does when a worker finishes.
+async fn free_one_slot(state: &ServerState, index: usize) {
+    let pool = state.execution_coordinator.worker_pool();
+    let occupant = format!("exec-occupant-{index}");
+    let claim = pool
+        .claims()
+        .await
+        .into_iter()
+        .find(|claim| claim.execution_id == occupant)
+        .expect("the occupant holds a slot");
+    assert!(
+        pool.release_worker_if_execution(&claim.worker_id, &occupant, None)
+            .await
+    );
+    let _ = state.execution_coordinator.drain_ready_queue_for_test().await;
+}
+
+/// The execution a queued start left waiting, asserting it is the only one
+/// the move created and that nothing was created only to be cancelled. The
+/// queue pass the start kicks may hold the row for a moment before it finds
+/// the pool full and puts it back, so this waits for the row to settle.
+async fn queued_by_the_move(state: &ServerState, seeded: &Seeded) -> WorkExecution {
+    let created = || -> Vec<WorkExecution> {
+        executions(state, &seeded.task.id)
+            .into_iter()
+            .filter(|execution| !seeded.prior.contains(&execution.id))
+            .collect()
+    };
+    for _ in 0..200 {
+        if created().iter().all(|execution| {
+            execution.status == ExecutionStatus::Ready
+                && execution.dispatch_wait_reason.as_deref() == Some("pool_exhausted")
+        }) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let created = created();
+    assert_eq!(
+        created.len(),
+        1,
+        "a queued start creates exactly one execution and cancels none: {created:?}"
+    );
+    let queued = created.into_iter().next().unwrap();
+    assert_eq!(queued.status, ExecutionStatus::Ready);
+    assert_eq!(
+        queued.dispatch_wait_reason.as_deref(),
+        Some("pool_exhausted"),
+        "the card must say it is waiting for a worker slot"
+    );
+    queued
+}
+
+/// A pool at its hard cap has no slot to give, so the owner's start waits for
+/// one instead of being dropped: the card stays in Doing, the start is
+/// recorded, and the first slot to free runs it, ahead of the interactive cap
+/// that holds automatically dispatched work.
 #[tokio::test]
-async fn moving_a_task_to_doing_with_the_pool_at_its_hard_cap_is_refused_with_the_reason() {
+async fn moving_a_task_to_doing_with_the_pool_at_its_hard_cap_queues_it_until_a_slot_frees() {
     let (state, _dir) = test_server_state_with_fakes();
     let seeded = seed(&state);
     fill_pool_to_its_hard_cap(&state).await;
 
-    let message = assert_refused(drop_on_doing(&state, &seeded.task.id).await, &seeded.task.id);
+    assert_moved_to_active(drop_on_doing(&state, &seeded.task.id).await);
 
-    assert!(message.contains("worker slots are in use"), "{message}");
-    assert_nothing_left_behind(&state, &seeded);
+    let queued = queued_by_the_move(&state, &seeded).await;
+    assert_eq!(dispatched_by_the_move(&state, &seeded.task.id), queued.id);
+    assert_eq!(current_task(&state, &seeded.task.id).status, TaskStatus::Active);
+    assert!(launch_recorded(&state, &seeded, &seeded.task.id));
+
+    // Nothing has freed yet: the start keeps waiting and is not dropped.
+    let _ = state.execution_coordinator.drain_ready_queue_for_test().await;
+    assert_eq!(queued_by_the_move(&state, &seeded).await.id, queued.id);
+
+    // One slot frees. Every other slot is still busy, far past the
+    // interactive cap, and the queued start takes it anyway.
+    free_one_slot(&state, 0).await;
+    let started = wait_until_started(&state, &queued.id).await;
+    assert_eq!(started.kind, ExecutionKind::TaskImplementation);
     assert_eq!(
-        executions(&state, &seeded.task.id).last().map(|e| e.status.clone()),
-        Some(ExecutionStatus::Cancelled),
-        "the execution the refused move created is cancelled, not left to start later"
+        executions(&state, &seeded.task.id).len(),
+        seeded.prior.len() + 1,
+        "the queued execution is the one that runs"
     );
+}
+
+/// A start that queued does not outrank a pause the owner sets afterwards:
+/// it waits for the pause like everything else, and runs once it lifts.
+#[tokio::test]
+async fn a_queued_start_still_honours_a_later_dispatch_pause() {
+    let (state, _dir) = test_server_state_with_fakes();
+    let seeded = seed(&state);
+    fill_pool_to_its_hard_cap(&state).await;
+    assert_moved_to_active(drop_on_doing(&state, &seeded.task.id).await);
+    let queued = queued_by_the_move(&state, &seeded).await;
+
+    state.execution_coordinator.pause_dispatch(
+        1_700_000_000,
+        DispatchPauseOrigin::Operator,
+        PauseReason::new("investigating worker failures").unwrap(),
+    );
+    free_one_slot(&state, 0).await;
+    assert_eq!(
+        state.work_db.get_execution(&queued.id).unwrap().status,
+        ExecutionStatus::Ready,
+        "a paused engine starts nothing, queued start included"
+    );
+
+    state.execution_coordinator.resume_dispatch();
+    let _ = state.execution_coordinator.drain_ready_queue_for_test().await;
+    wait_until_started(&state, &queued.id).await;
 }
 
 /// A refusal cancels only what the move created. An execution that was
@@ -515,7 +611,15 @@ async fn a_refused_move_leaves_an_execution_that_was_already_queued() {
                 .build(),
         )
         .expect("queue an execution before the move");
-    fill_pool_to_its_hard_cap(&state).await;
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_launch BEFORE UPDATE OF explicitly_launched ON tasks
+         BEGIN SELECT RAISE(ABORT, 'launch intent unavailable'); END;",
+        )
+        .unwrap();
 
     assert_refused(drop_on_doing(&state, &seeded.task.id).await, &seeded.task.id);
 
@@ -661,7 +765,15 @@ async fn a_refused_move_restores_a_reused_waiting_dependency_execution() {
                 .build(),
         )
         .unwrap();
-    fill_pool_to_its_hard_cap(&state).await;
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_launch BEFORE UPDATE OF explicitly_launched ON tasks
+         BEGIN SELECT RAISE(ABORT, 'launch intent unavailable'); END;",
+        )
+        .unwrap();
 
     assert_refused(drop_on_doing(&state, &seeded.task.id).await, &seeded.task.id);
 

@@ -1,5 +1,8 @@
 use super::*;
 
+/// A full pool queues the start. If the queued start cannot be recorded
+/// either, and neither can the cleanup, the owner is still told the real
+/// reason nothing started: the pool is full.
 #[tokio::test]
 async fn cleanup_failure_keeps_the_original_hard_cap_refusal() {
     let (state, _dir) = test_server_state_with_fakes();
@@ -10,13 +13,37 @@ async fn cleanup_failure_keeps_the_original_hard_cap_refusal() {
         .connect()
         .unwrap()
         .execute_batch(
-            "CREATE TRIGGER refuse_cancel BEFORE UPDATE OF status ON work_executions
+            "CREATE TRIGGER refuse_intent BEFORE UPDATE OF explicitly_launched ON tasks
+         BEGIN SELECT RAISE(ABORT, 'intent unavailable'); END;
+         CREATE TRIGGER refuse_cancel BEFORE UPDATE OF status ON work_executions
          WHEN NEW.status = 'cancelled' BEGIN SELECT RAISE(ABORT, 'cleanup unavailable'); END;",
         )
         .unwrap();
     let message = assert_refused(drop_on_doing(&state, &seeded.task.id).await, &seeded.task.id);
     assert!(message.contains("worker slots are in use"), "{message}");
     assert!(!message.contains("cleanup unavailable"), "{message}");
+    assert!(!message.contains("intent unavailable"), "{message}");
+}
+
+/// A start that can be neither run nor queued is refused and cleaned up the
+/// way any other refusal is: nothing is left to start later.
+#[tokio::test]
+async fn a_full_pool_start_that_cannot_be_queued_is_refused_and_rolled_back() {
+    let (state, _dir) = test_server_state_with_fakes();
+    let seeded = seed(&state);
+    fill_pool_to_its_hard_cap(&state).await;
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_intent BEFORE UPDATE OF explicitly_launched ON tasks
+         BEGIN SELECT RAISE(ABORT, 'intent unavailable'); END;",
+        )
+        .unwrap();
+    let message = assert_refused(drop_on_doing(&state, &seeded.task.id).await, &seeded.task.id);
+    assert!(message.contains("worker slots are in use"), "{message}");
+    assert_nothing_left_behind(&state, &seeded);
 }
 
 #[tokio::test]
@@ -175,9 +202,13 @@ async fn confirmed_board_launch_bypasses_focus_and_interactive_cap() {
     }
 }
 
+/// The owner's start lifts what was holding the item — a deferral, the
+/// churn-guard stop, an open question — both when a slot is free and when
+/// the start has to queue for one. A churn-guarded item the owner restarts
+/// is therefore not held by the guard again once a slot frees.
 #[tokio::test]
-async fn board_launch_applies_start_effects_only_after_admission() {
-    for refused in [true, false] {
+async fn board_launch_applies_start_effects_whether_it_starts_now_or_queues() {
+    for full in [true, false] {
         let (state, _dir) = test_server_state_with_fakes();
         let mut seeded = seed(&state);
         let conn = state.work_db.connect().unwrap();
@@ -190,18 +221,22 @@ async fn board_launch_applies_start_effects_only_after_admission() {
         conn.execute("INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, created_at) VALUES ('question', ?1, ?2, 'proposal', ?3, 'open', '2026-01-01')", rusqlite::params![seeded.task.id, seeded.prior[0], question.to_string()]).unwrap();
         drop(conn);
         seeded.task = current_task(&state, &seeded.task.id);
-        if refused {
+        if full {
             fill_pool_to_its_hard_cap(&state).await;
-            let message = assert_refused(drop_on_doing(&state, &seeded.task.id).await, &seeded.task.id);
-            assert!(message.contains("worker slots are in use"), "{message}");
-            assert_nothing_left_behind(&state, &seeded);
-        } else {
-            assert_moved_to_active(drop_on_doing(&state, &seeded.task.id).await);
-            let task = current_task(&state, &seeded.task.id);
-            assert!(!task.deferred);
-            assert!(task.dispatch_failed_reason.is_none());
-            wait_until_started(&state, &dispatched_by_the_move(&state, &seeded.task.id)).await;
         }
+        assert_moved_to_active(drop_on_doing(&state, &seeded.task.id).await);
+        let task = current_task(&state, &seeded.task.id);
+        assert!(!task.deferred);
+        assert!(
+            task.dispatch_failed_reason.is_none(),
+            "the owner's start lifts the churn-guard stop whether it runs now or queues"
+        );
+        let execution = dispatched_by_the_move(&state, &seeded.task.id);
+        if full {
+            assert_eq!(queued_by_the_move(&state, &seeded).await.id, execution);
+            free_one_slot(&state, 0).await;
+        }
+        wait_until_started(&state, &execution).await;
         let conn = state.work_db.connect().unwrap();
         let status: String = conn
             .query_row(
@@ -210,7 +245,7 @@ async fn board_launch_applies_start_effects_only_after_admission() {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(status, if refused { "open" } else { "withdrawn" });
+        assert_eq!(status, "withdrawn");
     }
 }
 
@@ -263,7 +298,7 @@ async fn board_launch_refuses_persistent_runtime_preflight_failure_without_mutat
 }
 
 #[tokio::test]
-async fn hard_cap_refusal_restores_stale_ci_remediation_execution_metadata() {
+async fn refusal_restores_stale_ci_remediation_execution_metadata() {
     let (state, _dir) = test_server_state_with_fakes();
     let seeded = seed(&state);
     let ci_exec = state
@@ -292,9 +327,17 @@ async fn hard_cap_refusal_restores_stale_ci_remediation_execution_metadata() {
         )
         .unwrap();
 
-    fill_pool_to_its_hard_cap(&state).await;
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_intent BEFORE UPDATE OF explicitly_launched ON tasks
+         BEGIN SELECT RAISE(ABORT, 'intent unavailable'); END;",
+        )
+        .unwrap();
     let message = assert_refused(drop_on_doing(&state, &seeded.task.id).await, &seeded.task.id);
-    assert!(message.contains("worker slots are in use"), "{message}");
+    assert!(message.contains("intent unavailable"), "{message}");
 
     let after = state.work_db.get_execution(&ci_exec.id).expect("read ci_remediation");
     assert_eq!(after.status, ExecutionStatus::Running);
