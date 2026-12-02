@@ -499,8 +499,8 @@ enum CoordinatorChatMarkdownSplitter {
 /// Owns the read-side conversation projection for the native SwiftUI
 /// coordinator chat panel: subscribes to `coordinator.chat`, fetches the
 /// backlog, applies streaming deltas by UTF-8 byte offset, re-fetches on
-/// gaps or `resync_required`, and bounds streaming tail reparses to the
-/// spike-validated 125 ms publish cadence.
+/// gaps or `resync_required`, and bounds streaming tail reparses to a
+/// 125 ms publish cadence (see `defaultPublishInterval`).
 ///
 /// Bound to `ChatViewModel` via closures (the same pattern as
 /// `RemotePaneViewerModel`) so `ChatViewModel` does not absorb chat state.
@@ -1056,22 +1056,29 @@ final class CoordinatorChatModel: ObservableObject {
         lastSeq = max(generationChanged ? 0 : lastSeq, lastFetchedSeq)
         hasCompletedInitialFetch = true
 
-        let pushedStreamingIsNewer = !generationChanged && (rawStreaming.map { raw in
-            guard let inProgress = snapshot.inProgress else { return raw.updatedSeq > snapshotWatermark }
-            return raw.itemId == inProgress.itemId
-                ? raw.updatedSeq >= inProgress.updatedSeq
-                : raw.updatedSeq > inProgress.updatedSeq
-        } ?? false)
-        if pushedStreamingIsNewer {
-            // The pushed deltas already cover the snapshot's in-progress text.
-        } else if let inProgress = snapshot.inProgress, !items.contains(where: { $0.id == inProgress.itemId }) {
-            rawStreaming = inProgress
-            streamingFlushTask?.cancel()
-            streamingFlushTask = nil
-            flushStreamingDisplayNow()
-        } else {
-            // No in-progress message, or it was already finalized by a push.
+        // A failed connection has no live stream. Do not restore a snapshot's
+        // in-progress tail next to the failure card — the snapshot can lag a
+        // failed state that already cleared streaming.
+        if connectionState.phase.failedReason != nil {
             clearStreaming()
+        } else {
+            let pushedStreamingIsNewer = !generationChanged && (rawStreaming.map { raw in
+                guard let inProgress = snapshot.inProgress else { return raw.updatedSeq > snapshotWatermark }
+                return raw.itemId == inProgress.itemId
+                    ? raw.updatedSeq >= inProgress.updatedSeq
+                    : raw.updatedSeq > inProgress.updatedSeq
+            } ?? false)
+            if pushedStreamingIsNewer {
+                // The pushed deltas already cover the snapshot's in-progress text.
+            } else if let inProgress = snapshot.inProgress, !items.contains(where: { $0.id == inProgress.itemId }) {
+                rawStreaming = inProgress
+                streamingFlushTask?.cancel()
+                streamingFlushTask = nil
+                flushStreamingDisplayNow()
+            } else {
+                // No in-progress message, or it was already finalized by a push.
+                clearStreaming()
+            }
         }
         bumpScrollVersion()
 

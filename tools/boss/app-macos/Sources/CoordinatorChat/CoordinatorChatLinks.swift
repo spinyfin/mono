@@ -78,9 +78,11 @@ enum CoordinatorChatLinks {
         var openFenceChar: Character?
         var openFenceLength = 0
         // Indented (CommonMark) code block tracking: such a block starts after
-        // a blank line (or the document start) outside a list, and continues
-        // through blank and further indented lines.
-        var previousLineBlank = true
+        // a non-paragraph line (blank, document start, ATX heading, fence,
+        // thematic break) outside a list, and continues through blank and
+        // further indented lines. A paragraph continuation indented four
+        // spaces is not code.
+        var previousLineWasParagraph = false
         var inIndentedCode = false
         var inList = false
 
@@ -108,6 +110,7 @@ enum CoordinatorChatLinks {
                     if isClosingFence(trimmedCR, char: fenceChar, minLength: openFenceLength) {
                         openFenceChar = nil
                         openFenceLength = 0
+                        previousLineWasParagraph = false
                     }
                     idx = nextLineStart
                     atLineStart = true
@@ -118,7 +121,7 @@ enum CoordinatorChatLinks {
                     emit(markdown[idx..<nextLineStart])
                     openFenceChar = fence.char
                     openFenceLength = fence.length
-                    previousLineBlank = false
+                    previousLineWasParagraph = false
                     inIndentedCode = false
                     idx = nextLineStart
                     atLineStart = true
@@ -127,23 +130,26 @@ enum CoordinatorChatLinks {
 
                 if trimmedCR.allSatisfy({ $0 == " " || $0 == "\t" }) {
                     emit(markdown[idx..<nextLineStart])
-                    previousLineBlank = true
+                    previousLineWasParagraph = false
                     idx = nextLineStart
                     atLineStart = true
                     continue
                 }
                 let indented = hasCodeIndent(trimmedCR)
-                if indented, inIndentedCode || (previousLineBlank && !inList) {
+                if indented, inIndentedCode || (!previousLineWasParagraph && !inList) {
                     emit(markdown[idx..<nextLineStart])
                     inIndentedCode = true
-                    previousLineBlank = false
+                    previousLineWasParagraph = false
                     idx = nextLineStart
                     atLineStart = true
                     continue
                 }
                 inIndentedCode = false
-                previousLineBlank = false
                 if !indented { inList = startsListItem(trimmedCR) }
+                previousLineWasParagraph = !inList
+                    && !isATXHeading(trimmedCR)
+                    && !isThematicBreak(trimmedCR)
+                    && !isLinkReferenceDefinition(trimmedCR)
 
                 if isLinkReferenceDefinition(trimmedCR) {
                     emit(markdown[idx..<nextLineStart])
@@ -446,6 +452,50 @@ enum CoordinatorChatLinks {
     /// part of an indented code block.
     private static func hasCodeIndent(_ line: Substring) -> Bool {
         line.hasPrefix("\t") || line.hasPrefix("    ")
+    }
+
+    /// CommonMark ATX heading: 0–3 spaces, 1–6 `#`, then end of line or whitespace.
+    private static func isATXHeading(_ line: Substring) -> Bool {
+        var idx = line.startIndex
+        var spaces = 0
+        while idx < line.endIndex, line[idx] == " ", spaces < 4 {
+            spaces += 1
+            idx = line.index(after: idx)
+        }
+        guard spaces < 4 else { return false }
+        var hashes = 0
+        while idx < line.endIndex, line[idx] == "#", hashes < 7 {
+            hashes += 1
+            idx = line.index(after: idx)
+        }
+        guard (1...6).contains(hashes) else { return false }
+        if idx == line.endIndex { return true }
+        return line[idx] == " " || line[idx] == "\t"
+    }
+
+    /// CommonMark thematic break: 0–3 spaces, then three or more of `*`, `-`,
+    /// or `_` with only spaces or tabs between them.
+    private static func isThematicBreak(_ line: Substring) -> Bool {
+        var idx = line.startIndex
+        var spaces = 0
+        while idx < line.endIndex, line[idx] == " ", spaces < 4 {
+            spaces += 1
+            idx = line.index(after: idx)
+        }
+        guard idx < line.endIndex else { return false }
+        let marker = line[idx]
+        guard marker == "*" || marker == "-" || marker == "_" else { return false }
+        var count = 0
+        while idx < line.endIndex {
+            let ch = line[idx]
+            if ch == marker {
+                count += 1
+            } else if ch != " " && ch != "\t" {
+                return false
+            }
+            idx = line.index(after: idx)
+        }
+        return count >= 3
     }
 
     /// True when the line opens a bullet or ordered list item.

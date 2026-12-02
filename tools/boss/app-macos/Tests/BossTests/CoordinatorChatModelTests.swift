@@ -374,7 +374,7 @@ final class CoordinatorChatModelTests: XCTestCase {
         let model = CoordinatorChatModel()
 
         // Agent-initiated turn streams and finishes its coordinator message before
-        // its origin is known (S10 / S14).
+        // its origin is known; the origin only arrives with the turn boundary.
         model.apply(CoordinatorChatTopicEvent(
             generation: "gen-1",
             update: .item(makeMessageItem(id: "msg-10", seq: 10, role: .coordinator, text: "Answering peer."))
@@ -630,6 +630,8 @@ final class CoordinatorChatModelTests: XCTestCase {
         )
         XCTAssertEqual(model.connectionState.lastSeq, 9, "older snapshot state must not replace a newer pushed state")
         XCTAssertEqual(model.failureReason, "adapter exited")
+        XCTAssertNil(model.streamingDisplay, "a failed state must not restore a snapshot in-progress tail")
+        XCTAssertFalse(model.hasPendingStreamingFlushForTesting)
     }
 
     @MainActor

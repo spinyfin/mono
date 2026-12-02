@@ -86,6 +86,27 @@ final class CoordinatorChatLinksTests: XCTestCase {
         XCTAssertEqual(CoordinatorChatLinks.detectIDs(in: "text\n    T8 continues"), ["T8"])
     }
 
+    func testSkipsIndentedCodeBlocksAfterHeadingFenceAndThematicBreak() {
+        let heading = "# Status\n    boss task show T42\nAfter T1."
+        XCTAssertEqual(CoordinatorChatLinks.detectIDs(in: heading), ["T1"])
+        let headingLinked = CoordinatorChatLinks.linkify(heading)
+        XCTAssertTrue(headingLinked.contains("    boss task show T42"))
+        XCTAssertFalse(headingLinked.contains("[T42]"))
+        XCTAssertTrue(headingLinked.contains("[T1](boss-work-item://reveal/T1)"))
+
+        let afterFence = "```\ncode\n```\n    let x = T42\nAfter T1."
+        XCTAssertEqual(CoordinatorChatLinks.detectIDs(in: afterFence), ["T1"])
+        let fenceLinked = CoordinatorChatLinks.linkify(afterFence)
+        XCTAssertTrue(fenceLinked.contains("    let x = T42"))
+        XCTAssertFalse(fenceLinked.contains("[T42]"))
+
+        let afterBreak = "***\n    P7 secret\nAfter T1."
+        XCTAssertEqual(CoordinatorChatLinks.detectIDs(in: afterBreak), ["T1"])
+        let breakLinked = CoordinatorChatLinks.linkify(afterBreak)
+        XCTAssertTrue(breakLinked.contains("    P7 secret"))
+        XCTAssertFalse(breakLinked.contains("[P7]"))
+    }
+
     func testSkipsExistingLinksImagesReferenceDefsAutolinksBareURLsAndEscapes() {
         let input = """
         Existing [T10](https://example.com/T10), ref [T11][ref-1], image ![P3](https://example.com/P3.png),
