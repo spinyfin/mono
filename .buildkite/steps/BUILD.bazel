@@ -16,6 +16,7 @@ exports_files(
         "checkleft-release.sh",
         "checks.sh",
         "ci-execlog.sh",
+        "ci-env.sh",
         "disk-cache-gc-cap.sh",
         "fetch-boss-tags.sh",
         "integrity-bazel.sh",
@@ -41,14 +42,6 @@ filegroup(
 
 exports_files(
     ["linux-sandbox-drift.py"],
-    visibility = [
-        "//.buildkite/steps/tests:__pkg__",
-        "//tools/remote-execution:__pkg__",
-    ],
-)
-
-exports_files(
-    ["ci-env.sh"],
     visibility = [
         "//.buildkite/steps/tests:__pkg__",
         "//tools/remote-execution:__pkg__",

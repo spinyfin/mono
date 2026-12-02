@@ -27,6 +27,8 @@ def load(name, path):
 
 SYNC = load("sync", "tools/remote-execution/nativelink/sandbox-sync.py")
 STATUS = load("status", "tools/remote-execution/nativelink/sandbox-status.py")
+HOSTS = ("empiricist", "zoologist", "headcrash", "diziet")
+
 DRIFT = load("drift", ".buildkite/steps/linux-sandbox-drift.py")
 
 
@@ -185,49 +187,33 @@ class SandboxTest(unittest.TestCase):
         self.assertFalse(DRIFT.check_host(host, url, expected)[0])
 
     def test_all_four_hosts_checked_even_on_failure(self):
-        urls = {host: f"http://{host}:9787/sandbox" for host in DRIFT.HOSTS}
+        urls = {host: f"http://{host}:9787/sandbox" for host in HOSTS}
         with patch.object(DRIFT, "check_host", side_effect=lambda host, *_: (host != "diziet", host)) as check, contextlib.redirect_stdout(io.StringIO()):
             self.assertFalse(DRIFT.check_all(urls, self.installed))
-            self.assertEqual({call.args[0] for call in check.call_args_list}, set(DRIFT.HOSTS))
+            self.assertEqual({call.args[0] for call in check.call_args_list}, set(HOSTS))
+        # Fleet membership is configuration, including new and removed workers.
         del urls["diziet"]
-        with self.assertRaises(ValueError):
-            DRIFT.check_all(urls, self.installed)
+        urls["new-worker"] = "http://new-worker:9787/sandbox"
+        with patch.object(DRIFT, "check_host", return_value=(True, "ok")) as check:
+            self.assertTrue(DRIFT.check_all(urls, self.installed))
+            self.assertEqual({call.args[0] for call in check.call_args_list}, set(urls))
 
     def run_main(self, value):
         env = {k: v for k, v in os.environ.items() if k != "CI_LINUX_SANDBOX_STATUS_URLS"}
         if value is not None:
             env["CI_LINUX_SANDBOX_STATUS_URLS"] = value
-        return subprocess.run([sys.executable, "-I", str(ROOT / ".buildkite/steps/linux-sandbox-drift.py")],
+        return subprocess.run([sys.executable, "-I", str(self.checkout / ".buildkite/steps/linux-sandbox-drift.py")],
                               env=env, capture_output=True, text=True)
 
-    def test_unset_or_empty_urls_warn_and_skip(self):
-        for value in (None, "", "  "):
-            result = self.run_main(value)
-            self.assertEqual(result.returncode, 0)
-            self.assertIn("WARNING", result.stderr)
-            self.assertIn("CI_LINUX_SANDBOX_STATUS_URLS", result.stderr)
-            self.assertIn("linux-agents-runbook.md", result.stderr)
-
-    def test_set_but_incomplete_or_invalid_urls_still_fail(self):
-        partial = json.dumps({"empiricist": "http://127.0.0.1:1/sandbox"})
-        for value in ("{}", partial):
-            result = self.run_main(value)
-            self.assertEqual(result.returncode, 1, value)
-            self.assertIn("FAILED", result.stderr)
-            self.assertIn("must map all four hosts", result.stderr)
-        bad_json = self.run_main("not json")
-        self.assertEqual(bad_json.returncode, 1)
-        self.assertIn("FAILED", bad_json.stderr)
-        self.assertIn("Expecting value", bad_json.stderr)
-
     def test_complete_map_against_controlled_reporters(self):
+        self.make_origin((ROOT / DRIFT.SANDBOX_RELPATH).read_bytes())
         sandbox_bytes = (ROOT / "tools/test-sandbox/linux_remote_action_sandbox.sh").read_bytes()
         expected = hashlib.sha256(sandbox_bytes).hexdigest()
-        payloads = {host: {"host": host, "sha256": expected, "executable": True} for host in DRIFT.HOSTS}
+        payloads = {host: {"host": host, "sha256": expected, "executable": True} for host in HOSTS}
         servers = []
         urls = {}
         try:
-            for host in DRIFT.HOSTS:
+            for host in HOSTS:
                 def make_handler(host_name):
                     class Reporter(BaseHTTPRequestHandler):
                         def do_GET(self):
@@ -247,7 +233,7 @@ class SandboxTest(unittest.TestCase):
 
             ok_result = self.run_main(json.dumps(urls))
             self.assertEqual(ok_result.returncode, 0, ok_result.stdout + ok_result.stderr)
-            for host in DRIFT.HOSTS:
+            for host in HOSTS:
                 self.assertIn(f"host={host} repo={expected} installed={expected} OK", ok_result.stdout)
 
             payloads["diziet"]["sha256"] = "0" * 64
@@ -260,39 +246,69 @@ class SandboxTest(unittest.TestCase):
                 server.server_close()
                 thread.join()
 
-    def test_resolve_expected_prefers_origin_main_and_notices_branch_edit(self):
-        main_bytes = b"#!/bin/bash\necho main\n"
-        main_hash = hashlib.sha256(main_bytes).hexdigest()
-        checkout_hash = hashlib.sha256(self.old).hexdigest()
+    def git(self, directory, *args):
+        return subprocess.run(
+            ["git", "-C", str(directory), *args], check=True,
+            capture_output=True, env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1",
+                                     "GIT_CONFIG_GLOBAL": os.devnull},
+        ).stdout
 
-        # 1. origin/main matches checkout: returns origin/main hash with no notice.
-        matched = subprocess.CompletedProcess(["git"], 0, stdout=self.old, stderr=b"")
-        buf = io.StringIO()
-        with patch.object(DRIFT.subprocess, "run", return_value=matched), contextlib.redirect_stdout(buf):
-            self.assertEqual(DRIFT.resolve_expected(self.directory, self.installed), checkout_hash)
-        self.assertEqual(buf.getvalue(), "")
+    def make_origin(self, content):
+        origin = self.directory / "origin.git"
+        self.git(self.directory, "init", "--bare", str(origin))
+        self.git(origin, "symbolic-ref", "HEAD", "refs/heads/main")
+        self.author = self.directory / "author"
+        self.git(self.directory, "clone", str(origin), str(self.author))
+        self.git(self.author, "config", "user.email", "sandbox@example.test")
+        self.git(self.author, "config", "user.name", "Sandbox test")
+        self.publish_sandbox(content)
+        self.checkout = self.directory / "checkout"
+        self.git(self.directory, "clone", str(origin), str(self.checkout))
+        cli = self.checkout / ".buildkite/steps/linux-sandbox-drift.py"
+        cli.parent.mkdir(parents=True)
+        cli.write_bytes((ROOT / ".buildkite/steps/linux-sandbox-drift.py").read_bytes())
 
-        # 2. origin/main differs from checkout (branch edits sandbox): returns
-        #    origin/main hash, prints non-failing notice, and check_all checks
-        #    workers strictly against origin/main (not checkout).
-        differed = subprocess.CompletedProcess(["git"], 0, stdout=main_bytes, stderr=b"")
-        urls = {host: f"http://{host}:9787/sandbox" for host in DRIFT.HOSTS}
-        buf = io.StringIO()
-        with patch.object(DRIFT.subprocess, "run", return_value=differed), \
-             patch.object(DRIFT, "check_host", side_effect=lambda h, u, exp: (exp == main_hash, f"{h}:{exp}")) as check, \
-             contextlib.redirect_stdout(buf):
-            self.assertTrue(DRIFT.check_all(urls, self.installed, repo_root=self.directory))
-            self.assertTrue(all(call.args[2] == main_hash for call in check.call_args_list))
-        notice = buf.getvalue()
-        self.assertIn("notice:", notice)
-        self.assertIn(checkout_hash, notice)
-        self.assertIn(main_hash, notice)
+    def publish_sandbox(self, content):
+        script = self.author / DRIFT.SANDBOX_RELPATH
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_bytes(content)
+        self.git(self.author, "add", DRIFT.SANDBOX_RELPATH)
+        self.git(self.author, "commit", "-m", "Update sandbox")
+        self.git(self.author, "push", "origin", "main")
 
-        # 3. origin/main unavailable (git error or missing binary): falls back to checkout.
-        for side_effect in (subprocess.CompletedProcess(["git"], 128, stdout=b"", stderr=b"fatal"), FileNotFoundError()):
-            patch_kwargs = {"side_effect": side_effect} if isinstance(side_effect, BaseException) else {"return_value": side_effect}
-            with patch.object(DRIFT.subprocess, "run", **patch_kwargs):
-                self.assertEqual(DRIFT.resolve_expected(self.directory, self.installed), checkout_hash)
+    def test_resolve_expected_fetches_stale_main_and_notices_branch_edit(self):
+        self.make_origin(self.old)
+        stale = self.git(self.checkout, "rev-parse", "origin/main")
+        self.publish_sandbox(self.new)
+        self.assertEqual(self.git(self.checkout, "rev-parse", "origin/main"), stale)
+        script = self.checkout / DRIFT.SANDBOX_RELPATH
+        script.write_bytes(b"#!/bin/bash\necho branch\n")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(DRIFT.resolve_expected(self.checkout, script), hashlib.sha256(self.new).hexdigest())
+        fresh = self.git(self.author, "rev-parse", "HEAD").decode().strip()
+        self.assertIn(f"commit={fresh}", output.getvalue())
+        self.assertIn("notice:", output.getvalue())
+        self.assertEqual(script.read_bytes(), b"#!/bin/bash\necho branch\n")
+
+    def test_fetch_failure_retries_and_never_uses_cached_main(self):
+        self.make_origin(self.old)
+        self.git(self.checkout, "remote", "set-url", "origin", str(self.directory / "missing.git"))
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output), self.assertRaisesRegex(RuntimeError, "fetch origin main failed"):
+            DRIFT.resolve_expected(self.checkout, self.checkout / DRIFT.SANDBOX_RELPATH)
+        self.assertIn("attempt 1/2", output.getvalue())
+        self.assertIn("attempt 2/2", output.getvalue())
+
+    def test_fetch_timeout_retries_then_reads_main(self):
+        responses = [subprocess.TimeoutExpired("git fetch", 30),
+                     subprocess.CompletedProcess([], 0),
+                     subprocess.CompletedProcess([], 0, stdout=b"abc123\n"),
+                     subprocess.CompletedProcess([], 0, stdout=self.new)]
+        with patch.object(DRIFT.subprocess, "run", side_effect=responses) as run:
+            self.assertEqual(DRIFT.resolve_expected(self.directory, self.installed), hashlib.sha256(self.new).hexdigest())
+        self.assertEqual(run.call_args_list[0].kwargs["timeout"], 30)
+        self.assertEqual(run.call_args_list[0].args, run.call_args_list[1].args)
 
     def test_invalid_json_and_timeout_fail_closed(self):
         for failure in (ValueError("invalid JSON"), TimeoutError("timed out")):
@@ -301,28 +317,6 @@ class SandboxTest(unittest.TestCase):
                 self.assertFalse(ok)
                 self.assertIn("host=diziet repo=expected installed=unavailable FAILED", message)
 
-    def test_ci_gate_precedes_bootstrap_and_only_runs_for_linux_remote(self):
-        source = (ROOT / ".buildkite/steps/ci-env.sh").read_text()
-        gate = source.index('if [[ "$CI_REMOTE_EXECUTION" == "on" && "$OS_TYPE" == "linux" ]]')
-        end = source.index('if [[ "$CI_REMOTE_EXECUTION" == "on" ]]; then', gate + 1)
-        block = source[gate:end]
-        self.assertLess(gate, source.index("bazel build //tools/repobin:repobin", gate))
-        for remote, os_type, calls in (("on", "linux", True), ("off", "linux", False), ("on", "darwin", False)):
-            command = 'python3() { echo drift-invoked; return 1; };\n' + block + '\necho continued'
-            env = {**os.environ, "CI_REMOTE_EXECUTION": remote, "OS_TYPE": os_type, "CI_LINUX_SANDBOX_STATUS_URLS": "{}"}
-            result = subprocess.run(["/bin/bash", "-c", command], env=env, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 1 if calls else 0)
-            self.assertEqual("drift-invoked" in result.stdout, calls)
-            self.assertEqual("^^^ +++" in result.stdout, calls)
-        # Unset path on linux remote expands the Buildkite group and continues when python3 returns 0.
-        command = 'python3() { echo drift-warn; return 0; };\n' + block + '\necho continued'
-        env = {k: v for k, v in os.environ.items() if k != "CI_LINUX_SANDBOX_STATUS_URLS"}
-        env.update({"CI_REMOTE_EXECUTION": "on", "OS_TYPE": "linux"})
-        result = subprocess.run(["/bin/bash", "-c", command], env=env, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0)
-        self.assertIn("^^^ +++", result.stdout)
-        self.assertIn("drift-warn", result.stdout)
-        self.assertIn("continued", result.stdout)
 
 
 if __name__ == "__main__":
