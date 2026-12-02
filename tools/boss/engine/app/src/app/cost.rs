@@ -299,8 +299,17 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
     {
         // An experiment that was adopted or dropped leaves its recorded arms
         // behind, so the key still reads; a typo reads as an empty experiment.
-        let note = if boss_feature_flags::is_retired_experiment(key) {
-            format!("`{key}` is retired. The figures are what executions recorded while it ran.")
+        let note = if let Some(retired) = boss_feature_flags::retired_experiment(key) {
+            match retired.outcome {
+                boss_feature_flags::RetiredExperimentOutcome::Adopted => format!(
+                    "`{key}` was adopted on {} and is now permanent. The figures are what executions recorded under that key while the experiment ran.",
+                    retired.on
+                ),
+                boss_feature_flags::RetiredExperimentOutcome::Dropped => format!(
+                    "`{key}` was dropped on {}. The figures are what executions recorded under that key while the experiment ran.",
+                    retired.on
+                ),
+            }
         } else {
             format!(
                 "`{key}` is not a registered experiment. The figures are what executions recorded under that key, which is nothing if it is misspelled."
@@ -1020,6 +1029,45 @@ mod tests {
             panic!("expected WorkError, got {payload:?}");
         };
         assert!(message.contains("lowercase snake case"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn experiment_outcomes_still_reads_retired_worker_autocompact_arms() {
+        let (state, _dir) = test_server_state();
+        let product = boss_work_db::test_support::create_product(&state.work_db);
+        seed_family(
+            &state,
+            &product,
+            "retired treatment",
+            r#"{"worker_autocompact":"treatment"}"#,
+            true,
+        );
+        seed_family(
+            &state,
+            &product,
+            "retired control",
+            r#"{"worker_autocompact":"control"}"#,
+            false,
+        );
+        let (_, payload) = ask_experiment(&state, Some("worker_autocompact"), "req-experiment-retired").await;
+        let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
+            panic!("expected ExperimentOutcomesReport, got {payload:?}");
+        };
+        assert!(
+            report.experiments.iter().all(|entry| entry.key != "worker_autocompact"),
+            "retired keys must not appear in the live listing: {:?}",
+            report.experiments
+        );
+        assert!(
+            report.outcomes.notes[0].contains("`worker_autocompact` was adopted on 2026-12-01 and is now permanent"),
+            "{:?}",
+            report.outcomes.notes
+        );
+        assert_eq!(report.outcomes.experiment.as_deref(), Some("worker_autocompact"));
+        assert_eq!(report.outcomes.arms[0].arm, "treatment");
+        assert_eq!(report.outcomes.arms[0].outcomes.families, 1);
+        assert_eq!(report.outcomes.arms[1].arm, "control");
+        assert_eq!(report.outcomes.arms[1].outcomes.families, 1);
     }
 
     #[tokio::test]

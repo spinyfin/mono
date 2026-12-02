@@ -89,7 +89,7 @@ fn write_workspace_files_creates_claude_dir_and_writes_all_files() {
 }
 
 #[test]
-fn write_workspace_files_with_autocompact_adds_compact_instructions() {
+fn write_workspace_files_for_claude_adds_compact_instructions_with_no_flag() {
     let _shared = lock_shared_settings_dir();
     let _home = ClaudeConfigGuard::new();
     let dir = TempDir::new().unwrap();
@@ -101,18 +101,22 @@ fn write_workspace_files_with_autocompact_adds_compact_instructions() {
         boss_event_path: PathBuf::from("/tmp/boss-event"),
         ..sample_input()
     };
-    let options = crate::driver::LaunchOptions {
-        auto_compact_window: Some(crate::driver::CLAUDE_WORKER_AUTO_COMPACT_WINDOW),
-        ..crate::driver::LaunchOptions::default()
-    };
 
-    let untreated = write_workspace_files(&input, &ClaudeDriver).unwrap();
-    let untreated_rules = std::fs::read_to_string(&untreated.claude_md_path).unwrap();
-    let treated = write_workspace_files_with_options(&input, &ClaudeDriver, &options).unwrap();
-    let treated_rules = std::fs::read_to_string(&treated.claude_md_path).unwrap();
-    assert!(!untreated_rules.contains(COMPACT_INSTRUCTIONS_HEADING));
-    assert!(treated_rules.contains(COMPACT_INSTRUCTIONS_HEADING));
-    assert_eq!(treated_rules, with_compact_instructions(untreated_rules));
+    let written = write_workspace_files(&input, &ClaudeDriver).unwrap();
+    let rules = std::fs::read_to_string(&written.claude_md_path).unwrap();
+    assert!(
+        rules.contains(COMPACT_INSTRUCTIONS_HEADING),
+        "Claude workers must get compact instructions with no experiment flag"
+    );
+    assert_eq!(
+        with_compact_instructions(rules.clone()),
+        rules,
+        "write path must apply compact instructions once"
+    );
+    assert!(
+        !rules.to_lowercase().contains("worker_autocompact"),
+        "worker rules must not mention the retired experiment key"
+    );
 }
 
 #[test]
@@ -137,10 +141,7 @@ fn write_workspace_files_with_lean_environment_writes_permission_acknowledgement
     let treated = write_workspace_files_with_options(
         &input,
         &ClaudeDriver,
-        &crate::driver::LaunchOptions {
-            lean_environment: true,
-            ..crate::driver::LaunchOptions::default()
-        },
+        &crate::driver::LaunchOptions { lean_environment: true },
     )
     .unwrap();
     let treated_settings: serde_json::Value =
@@ -263,6 +264,10 @@ fn write_workspace_files_uses_resolved_non_claude_driver() {
     assert!(
         rules.contains("stub-driver preamble"),
         "agent-rules must include the stub's preamble, not Claude's; got: {rules:?}",
+    );
+    assert!(
+        !rules.contains(COMPACT_INSTRUCTIONS_HEADING),
+        "non-Claude workers must not receive Claude compact instructions"
     );
 
     // StdoutJsonl ingress → no Claude boss-event lifecycle hooks. An empty

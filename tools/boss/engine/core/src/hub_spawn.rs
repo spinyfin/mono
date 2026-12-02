@@ -26,7 +26,8 @@ use crate::driver::{DriverRegistry, EnvDirective};
 use crate::runner::compose_worker_spawn;
 use crate::work::{WorkDb, WorkExecution, WorkItem};
 use crate::worker_setup::{
-    WorkerSetupInput, render_remote_settings_json, worker_boss_invocation, worker_kind_for_execution,
+    WorkerSetupInput, render_remote_settings_json, with_compact_instructions, worker_boss_invocation,
+    worker_kind_for_execution,
 };
 
 /// Shim binary name resolved on the remote PATH by both the SSH and spoke
@@ -211,14 +212,20 @@ pub async fn compose_remote_spawn(request: ComposeRemoteSpawn<'_>) -> Result<Spa
         structured_output_kind,
         pr_url_output,
         permission_mode: settings_input.worker_kind.forced_permission_mode().map(str::to_owned),
-        agent_rules: Some(crate::worker_setup::render_claude_md_with_invocation(
-            &settings_input,
-            // Remote workspace: no REPOBIN.toml to read and no CHECKLEFT_BIN
-            // export, so the repo-neutral checkleft instruction applies.
-            &driver.agent_rules_preamble(false),
-            driver.descriptor().config_dir,
-            worker_boss_invocation(driver.descriptor().name, &settings_input.worker_kind),
-        )),
+        agent_rules: Some({
+            let mut rules = crate::worker_setup::render_claude_md_with_invocation(
+                &settings_input,
+                // Remote workspace: no REPOBIN.toml to read and no CHECKLEFT_BIN
+                // export, so the repo-neutral checkleft instruction applies.
+                &driver.agent_rules_preamble(false),
+                driver.descriptor().config_dir,
+                worker_boss_invocation(driver.descriptor().name, &settings_input.worker_kind),
+            );
+            if driver.descriptor().name == "claude" {
+                rules = with_compact_instructions(rules);
+            }
+            rules
+        }),
         ..Default::default()
     };
     require_launch_inputs(&mut spawn);

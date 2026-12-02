@@ -138,8 +138,10 @@ To add an experiment: append an `ExperimentSpec` to `EXPERIMENTS`, register its
 flags in `REGISTRY` with category `experiments` (a test fails if the two
 registries disagree), and add its section to the operator doc. A key names one
 treatment for its whole life: change a threshold under a new key, and never
-reuse a key. Dropping an experiment removes its treatment, flags, and registry
-entry, and adds the key to `RETIRED_EXPERIMENTS` so recorded arms still read.
+reuse a key. Adopted or dropped experiments move to `RETIRED_EXPERIMENTS`
+(dropping one removes its treatment, flags, and registry entry);
+`boss cost experiment <key>` still reports recorded arms and says the
+experiment is retired.
 
 ## File format and race semantics
 

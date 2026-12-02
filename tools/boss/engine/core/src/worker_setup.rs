@@ -1307,7 +1307,7 @@ pub fn write_workspace_files(
 }
 
 /// [`write_workspace_files`] with the launch knobs the runner resolved
-/// from the arm set. Default options keep today's worker rules.
+/// from the arm set. Claude workers always receive compact instructions.
 pub fn write_workspace_files_with_options(
     input: &WorkerSetupInput,
     driver: &dyn crate::driver::AgentDriver,
@@ -1353,7 +1353,7 @@ pub fn write_workspace_files_with_options(
         descriptor.config_dir,
         worker_boss_invocation(descriptor.name, &input.worker_kind),
     );
-    if options.auto_compact_window.is_some() {
+    if descriptor.name == "claude" {
         rules = with_compact_instructions(rules);
     }
     std::fs::write(&agent_rules_path, rules)?;

@@ -165,7 +165,7 @@ pub fn render_claude_md_with_invocation(
     rules
 }
 
-/// Heading of the compact-instructions block treated Claude workers receive.
+/// Heading of the compact-instructions block every Claude worker receives.
 ///
 /// Matches the `Compact Instructions` section heading documented by Claude Code
 /// for customizing compaction summaries in `CLAUDE.md`.
@@ -178,8 +178,8 @@ If this session is compacted, keep the execution context, the task description, 
 
 /// Append compact-summary instructions to already-rendered worker rules.
 ///
-/// Applied after the kind-specific body so every treated Claude worker
-/// kind (Standard, reviewer, triage, and the rest) carries the same
+/// Applied after the kind-specific body so every Claude worker kind
+/// (Standard, reviewer, triage, and the rest) carries the same
 /// instruction. Idempotent if the heading is already present.
 pub fn with_compact_instructions(rules: String) -> String {
     if rules.contains(COMPACT_INSTRUCTIONS_HEADING) {

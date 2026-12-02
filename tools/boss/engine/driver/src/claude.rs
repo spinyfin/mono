@@ -877,10 +877,8 @@ pub fn claude_spawn_args(request: SpawnRequest<'_>, options: &LaunchOptions) -> 
         args.push("--setting-sources".to_owned());
         args.push(CLAUDE_LEAN_SETTING_SOURCES.to_owned());
     }
-    if let Some(window) = options.auto_compact_window {
-        args.push("--autocompact".to_owned());
-        args.push(window.to_owned());
-    }
+    args.push("--autocompact".to_owned());
+    args.push(crate::CLAUDE_WORKER_AUTO_COMPACT_WINDOW.to_owned());
     args
 }
 
@@ -2655,31 +2653,25 @@ mod tests {
     }
 
     #[test]
-    fn spawn_invocation_with_options_appends_autocompact_and_default_matches_control() {
-        let control = ClaudeDriver.spawn_invocation(spawn_request("sonnet"));
+    fn spawn_invocation_always_passes_autocompact_with_no_flag() {
+        let plan = ClaudeDriver.spawn_invocation(spawn_request("sonnet"));
         assert!(
-            !control.command.contains("--autocompact"),
-            "control launch must not set an auto-compact window; got: {}",
-            control.command
+            plan.command.contains("--autocompact 200k"),
+            "Claude spawn must pass --autocompact 200k with no experiment flag; got: {}",
+            plan.command
         );
         assert_eq!(
             ClaudeDriver
                 .spawn_invocation_with_options(spawn_request("sonnet"), &LaunchOptions::default())
                 .command,
-            control.command,
-            "default launch options must be byte-identical to spawn_invocation",
+            plan.command,
+            "default launch options must match spawn_invocation, including auto-compact",
         );
-
-        let treated = ClaudeDriver.spawn_invocation_with_options(
-            spawn_request("sonnet"),
-            &LaunchOptions {
-                auto_compact_window: Some(crate::CLAUDE_WORKER_AUTO_COMPACT_WINDOW),
-                ..LaunchOptions::default()
-            },
+        assert!(
+            !plan.command.contains("worker_autocompact"),
+            "spawn line must not mention the retired experiment key; got: {}",
+            plan.command
         );
-        let expected = control.command.trim_end_matches('\n').to_owned() + " --autocompact 200k\n";
-        assert_eq!(treated.command, expected);
-        assert_eq!(treated.env, control.env);
     }
 
     #[test]
@@ -2698,13 +2690,7 @@ mod tests {
         assert!(!control.command.contains("--strict-mcp-config"));
         assert!(!control.command.contains("--setting-sources"));
 
-        let treated = ClaudeDriver.spawn_invocation_with_options(
-            req,
-            &LaunchOptions {
-                lean_environment: true,
-                ..LaunchOptions::default()
-            },
-        );
+        let treated = ClaudeDriver.spawn_invocation_with_options(req, &LaunchOptions { lean_environment: true });
         assert!(
             treated.command.contains(
                 "--disallowedTools=AskUserQuestion,Artifact,Workflow,ScheduleWakeup,SendFeedback,ReportFindings"
@@ -2726,17 +2712,10 @@ mod tests {
         assert!(!treated.command.contains("--safe-mode"));
         assert_eq!(treated.env, control.env);
 
-        let both = ClaudeDriver.spawn_invocation_with_options(
-            req,
-            &LaunchOptions {
-                auto_compact_window: Some(crate::CLAUDE_WORKER_AUTO_COMPACT_WINDOW),
-                lean_environment: true,
-                ..LaunchOptions::default()
-            },
-        );
-        assert_eq!(
-            both.command,
-            treated.command.trim_end_matches('\n').to_owned() + " --autocompact 200k\n"
+        assert!(
+            treated.command.contains("--autocompact 200k"),
+            "lean Claude spawn still auto-compacts; got: {}",
+            treated.command
         );
     }
 
