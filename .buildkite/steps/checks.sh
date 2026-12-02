@@ -15,22 +15,31 @@ set -euo pipefail
 # nothing it passes to bazel is a credential. checkleft and
 # repobin build the tools they then run, which downloads those outputs as usual.
 #
-# Build bin/checkleft in opt rather than fastbuild: a fastbuild checkleft is
-# much slower because its embedded wasmtime/Cranelift JIT runs unoptimized
-# (~17x slower per docs/investigations/checkleft-lib-test-wasm-compile-timeout.md),
-# which costs more than the re-analysis a shared fastbuild config would save.
-# checkleft's own bazel invocations read CI_BAZEL_FLAGS. lint/rust overrides
-# compilation_mode to fastbuild for its metadata-only build and artifact query:
-# optimizing dependency MIR adds work even without object code generation.
-# The Checkleft executable and its Wasmtime runtime remain optimized.
+# Use the shared checkleft step configuration (fastbuild + pipelined Rust
+# compilation) across repobin bootstrap, checkleft provisioning, and lint/rust's
+# aspect build + artifact query so Bazel never discards its analysis cache
+# mid-step. bin/checkleft points at //tools/checkleft:checkleft_opt, whose
+# target-level transition keeps checkleft's embedded Wasmtime/Cranelift runtime
+# compiled in opt (~17x faster per
+# docs/investigations/checkleft-lib-test-wasm-compile-timeout.md) without
+# switching the top-level configuration.
 # Do not set CI_BAZEL_VERIFY_ONLY: ci-strip is not used here.
-CI_BAZEL_STEP_FLAGS="--compilation_mode=opt"
+CI_BAZEL_CHECKLEFT=1
 CI_REMOTE_EXECUTION_ALLOWED=1
 source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/checkleft-analysis-log.sh"
+ci_checkleft_analysis_start
 
 echo "--- [checks] running checks"
 # checkleft already defaults --show-progress off outside an interactive
 # terminal (see should_show_progress in tools/checkleft/src/main.rs), which
 # covers CI. Leave it on auto rather than forcing it, so the log stays
 # readable and the automated log-excerpt collector can find the failure.
-CLICOLOR_FORCE=1 bin/checkleft run
+# Retain per-check elapsed_ms in real CI logs for configuration/cache regressions.
+# Manual timing builds can pin the diff base so a shared-crate comparison does
+# not change when main advances; ordinary PR checks use automatic detection.
+checkleft_args=()
+if [[ -n "${CHECKLEFT_TIMING_BASE_REF:-}" ]]; then
+  checkleft_args+=(--base-ref "$CHECKLEFT_TIMING_BASE_REF")
+fi
+RUST_LOG="${RUST_LOG:-checkleft::runner=info}" CLICOLOR_FORCE=1 bin/checkleft run ${checkleft_args[@]+"${checkleft_args[@]}"}

@@ -3,6 +3,7 @@ load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("//tools/checkleft/musl:transition.bzl", "musl_binary")
 load("//tools/checkleft/wasm:defs.bzl", "precompiled_cwasm_dir")
+load(":opt_transition.bzl", "opt_binary")
 
 exports_files(["Cargo.toml"])
 
@@ -128,6 +129,18 @@ rust_binary(
     deps = [
         ":checkleft_lib",
     ] + all_crate_deps(normal = True),
+)
+
+# Optimized wrapper for repobin dispatch (REPOBIN.toml). Transitions `:checkleft`
+# to `-c opt` with pipelining off regardless of the caller's top-level mode.
+# CI can keep fastbuild + pipelining at the top level; local repobin uses opt.
+# A non-opt or pipelined caller gets a separate -ST- output directory, so its
+# transitioned actions are not shared with plain opt release builds.
+# Marked `manual` so wildcard builds do not add an opt compile to fastbuild.
+opt_binary(
+    name = "checkleft_opt",
+    binary = ":checkleft",
+    tags = ["manual"],
 )
 
 # Test-only twin of `:checkleft`, linked against `:checkleft_lib_test_support`

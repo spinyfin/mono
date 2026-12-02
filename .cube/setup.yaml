@@ -36,8 +36,9 @@ steps:
   # exactly as it does in CI (.buildkite/steps/ci-env.sh runs the real
   # `repobin install --bin-dir bin/`). Each shim builds //tools/repobin:repobin
   # with bazel on first use and dispatches through `repobin exec`, so the
-  # checkleft a worker runs is //tools/checkleft:checkleft built from this
-  # checkout — the binary CI runs — and never a PATH copy such as an old
+  # checkleft a worker runs is //tools/checkleft:checkleft_opt built from this
+  # checkout, an opt-transitioned wrapper around //tools/checkleft:checkleft,
+  # also used by CI — and never a PATH copy such as an old
   # `cargo install checkleft`. Only symlinks are written here (the bazel
   # build is deferred to first use, see the lease budget note above), so
   # `run_when: always` is free and self-heals a wiped bin/. The installer

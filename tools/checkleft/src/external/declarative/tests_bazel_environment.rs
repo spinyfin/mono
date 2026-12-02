@@ -200,7 +200,8 @@ fn hostile_home_rc_cannot_override_workspace_pin_or_move_cache() {
 }
 
 #[test]
-fn clippy_manifest_overrides_ci_optimization_for_build_and_lookup() {
+fn clippy_manifest_preserves_ci_configuration_for_build_and_lookup() {
+    // Artifact discovery and the aspect build must agree on their configuration.
     let package = crate::external::parse_declarative_check_manifest(include_str!("../../../checks/lint/rust.yaml"))
         .expect("lint/rust manifest must parse");
     let crate::external::ExternalCheckPackageImplementation::Declarative(package) = package.implementation else {
@@ -209,23 +210,51 @@ fn clippy_manifest_overrides_ci_optimization_for_build_and_lookup() {
     let InvocationKind::BazelAspect(spec) = &package.invocations[0].kind else {
         panic!("expected Clippy aspect");
     };
-    // Both commands must override CI's optimized tool-build mode while keeping
-    // its cache settings. Artifact lookup must use the build's configuration.
-    let ci_flags = vec![
-        "--compilation_mode=opt".to_owned(),
-        "--experimental_disk_cache_gc_max_size=29G".to_owned(),
+    // Linting and artifact lookup must receive CI's step flags unmodified, so
+    // the manifest never adds a configuration change of its own.
+    let cases = [
+        (
+            vec![
+                "--compilation_mode=fastbuild".to_owned(),
+                "--@rules_rust//rust/settings:pipelined_compilation=true".to_owned(),
+                "--experimental_disk_cache_gc_max_size=29G".to_owned(),
+            ],
+            "--compilation_mode=fastbuild",
+            Some("--@rules_rust//rust/settings:pipelined_compilation=true"),
+        ),
+        (
+            vec![
+                "--compilation_mode=opt".to_owned(),
+                "--experimental_disk_cache_gc_max_size=29G".to_owned(),
+            ],
+            "--compilation_mode=opt",
+            None,
+        ),
     ];
-    let flags = aspect_invocation_flags(ci_flags.clone(), spec);
     let targets = vec!["//example:lib".to_owned()];
-    for args in [
-        aspect_build_args(&[], &flags, &spec.build_flags, &targets),
-        aspect_cquery_args(&[], &flags, &spec.build_flags, &targets),
-    ] {
-        assert_eq!(&args[1..3], ci_flags.as_slice());
-        assert_eq!(
-            args.iter().rev().find(|arg| arg.starts_with("--compilation_mode=")),
-            Some(&"--compilation_mode=fastbuild".to_owned()),
-            "linting and artifact lookup must use unoptimized metadata even in CI"
-        );
+    for (ci_flags, expected_mode, expected_pipelined) in cases {
+        let flags = aspect_invocation_flags(ci_flags.clone(), spec);
+        for args in [
+            aspect_build_args(&[], &flags, &spec.build_flags, &targets),
+            aspect_cquery_args(&[], &flags, &spec.build_flags, &targets),
+        ] {
+            assert_eq!(&args[1..=ci_flags.len()], ci_flags.as_slice());
+            assert_eq!(
+                args.iter()
+                    .rev()
+                    .find(|arg| arg.starts_with("--compilation_mode="))
+                    .map(String::as_str),
+                Some(expected_mode),
+                "linting and artifact lookup must retain the step's compilation mode"
+            );
+            assert_eq!(
+                args.iter()
+                    .rev()
+                    .find(|arg| arg.starts_with("--@rules_rust//rust/settings:pipelined_compilation="))
+                    .map(String::as_str),
+                expected_pipelined,
+                "linting and artifact lookup must retain the step's pipelining setting"
+            );
+        }
     }
 }

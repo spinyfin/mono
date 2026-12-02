@@ -67,6 +67,7 @@ sh_test(
     size = "small",
     srcs = ["bazel_step_flags_test.sh"],
     data = [
+        "//:REPOBIN.toml",
         "//.buildkite/steps:bazel-build-test.sh",
         "//.buildkite/steps:bazel-step-flags.sh",
         "//.buildkite/steps:boss-release.sh",
@@ -235,4 +236,11 @@ sh_test(
         "//.buildkite/steps:linux-sandbox-drift.py",
         "//tools/test-sandbox:linux_remote_action_sandbox.sh",
     ],
+)
+
+sh_test(
+    name = "checkleft_analysis_log_test",
+    size = "small",
+    srcs = ["checkleft_analysis_log_test.sh"],
+    data = ["//.buildkite/steps:checkleft-analysis-log.sh"],
 )

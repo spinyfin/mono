@@ -7,6 +7,19 @@
 startup --max_idle_secs=7200
 
 build --jobs=200
+
+# Share Clippy's diagnostic settings with ordinary builds, including CI. These
+# are consumed only by the Clippy aspect; they do not change Rustc actions.
+# Keeping their values identical avoids discarding analysis when checkleft
+# switches between tool provisioning, the aspect build, and artifact cquery.
+# The bundled lint/rust manifest repeats them for use in other workspaces.
+# clippy_flags must match the lint/rust severity in CHECKS.yaml (error =>
+# -Dwarnings); if they diverge, the manifest's value reintroduces a
+# configuration change and discards analysis.
+build --@rules_rust//rust/settings:capture_clippy_output=true
+build --@rules_rust//rust/settings:clippy_error_format=json
+build --@rules_rust//rust/settings:clippy_flags=-Dwarnings
+
 # A `common` line, and above `common --enable_platform_specific_config`, on
 # purpose. `dev-remote` further down switches the disk cache off, and it is
 # reached through the platform config, which Bazel applies where that `common`

@@ -14,13 +14,15 @@ set -euo pipefail
 # nothing it passes to bazel is a credential. checkleft and
 # repobin build the tools they then run, which downloads those outputs as usual.
 #
-# Build bin/checkleft in opt rather than fastbuild: same rationale as checks.sh
-# (embedded wasmtime/Cranelift JIT penalty on unoptimized builds, amplified
-# across --all). checkleft's own bazel invocations read CI_BAZEL_FLAGS, so the
-# analysis cache stays shared. Do not set CI_BAZEL_VERIFY_ONLY.
-CI_BAZEL_STEP_FLAGS="--compilation_mode=opt"
+# Use the same shared checkleft step configuration as checks.sh (fastbuild +
+# pipelined Rust compilation across bootstrap, provisioning, and lint/rust;
+# //tools/checkleft:checkleft_opt keeps Wasmtime in opt via a target-level
+# transition). Do not set CI_BAZEL_VERIFY_ONLY.
+CI_BAZEL_CHECKLEFT=1
 CI_REMOTE_EXECUTION_ALLOWED=1
 source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/checkleft-analysis-log.sh"
+ci_checkleft_analysis_start
 
 echo "--- [integrity-checkleft] running checkleft --all"
-CLICOLOR_FORCE=1 bin/checkleft run --all
+RUST_LOG="${RUST_LOG:-checkleft::runner=info}" CLICOLOR_FORCE=1 bin/checkleft run --all
