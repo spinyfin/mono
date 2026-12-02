@@ -467,6 +467,7 @@ fn member_input(
         .attempt(1)
         .provider_effort("medium")
         .requested_driver(match role {
+            ReviewBatchMemberRole::AgyReviewer => "agy",
             ReviewBatchMemberRole::ClaudeReviewer => "claude",
             ReviewBatchMemberRole::CodexReviewer => "codex",
             ReviewBatchMemberRole::GrokReviewer => "grok",
