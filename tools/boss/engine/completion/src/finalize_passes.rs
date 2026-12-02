@@ -1370,7 +1370,16 @@ impl WorkerCompletionHandler {
 
         // The `revision_gate_bar` experiment raises the bar for a treated family: a finding in an
         // always-on category then mints a revision only at medium severity or above.
-        let revision_bar = super::pr_transition::revision_gate_bar_for_family(&self.feature_flags, &cycle_root_id);
+        // An explicitly launched family (a manual `bossctl review start`) keeps today's gate, as the
+        // batch apply path does for an explicit batch.
+        let explicitly_launched = [producing_task_id.as_str(), cycle_root_id.as_str()]
+            .into_iter()
+            .any(|id| self.work_db.is_explicitly_launched(id).unwrap_or(false));
+        let revision_bar = if explicitly_launched {
+            boss_pr_review::AlwaysOnCategoryBar::Any
+        } else {
+            super::pr_transition::revision_gate_bar_for_family(&self.feature_flags, &cycle_root_id)
+        };
         let original_revision_warranted = review_result
             .as_ref()
             .is_some_and(|result| crate::pr_review::passes_severity_gate_with_bar(result, revision_bar));

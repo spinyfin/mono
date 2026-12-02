@@ -63,15 +63,10 @@ pub fn delta_rereview_decision(
     }
 }
 
-/// The experiment arm `key` assigns the PR family rooted at `cycle_root_id`, or `None` when the
-/// experiment is not running (off, or held by another experiment in its lane).
-fn experiment_arm_for_family(
-    feature_flags: &crate::feature_flags::FeatureFlagsStore,
-    cycle_root_id: &str,
-    key: &str,
-) -> Option<crate::feature_flags::ExperimentArm> {
-    let state = feature_flags.experiment_state(key);
-    crate::feature_flags::assign_arm(state, crate::work::experiment_bucket(cycle_root_id, key))
+/// Whether `key` treats the PR family rooted at `cycle_root_id` right now. Resolved through the
+/// flags store's policy-decision helper so it agrees with the arm the family's launches record.
+fn family_is_treated(feature_flags: &crate::feature_flags::FeatureFlagsStore, cycle_root_id: &str, key: &str) -> bool {
+    feature_flags.is_experiment_treated(key, crate::work::experiment_bucket(cycle_root_id, key))
 }
 
 /// How severe a finding in an always-on category must be to mint a revision for the PR family
@@ -84,13 +79,14 @@ pub fn revision_gate_bar_for_family(
     feature_flags: &crate::feature_flags::FeatureFlagsStore,
     cycle_root_id: &str,
 ) -> boss_pr_review::AlwaysOnCategoryBar {
-    match experiment_arm_for_family(
+    if family_is_treated(
         feature_flags,
         cycle_root_id,
         crate::feature_flags::REVISION_GATE_BAR_EXPERIMENT,
     ) {
-        Some(crate::feature_flags::ExperimentArm::Treatment) => boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove,
-        _ => boss_pr_review::AlwaysOnCategoryBar::Any,
+        boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove
+    } else {
+        boss_pr_review::AlwaysOnCategoryBar::Any
     }
 }
 
@@ -106,15 +102,14 @@ pub fn effective_min_review_changed_lines(
     cycle_root_id: &str,
     configured: u64,
 ) -> u64 {
-    match experiment_arm_for_family(
+    if family_is_treated(
         feature_flags,
         cycle_root_id,
         crate::feature_flags::MIN_REVIEW_CHANGED_LINES_EXPERIMENT,
     ) {
-        Some(crate::feature_flags::ExperimentArm::Treatment) => {
-            configured.max(crate::feature_flags::MIN_REVIEW_CHANGED_LINES_TREATMENT)
-        }
-        _ => configured,
+        configured.max(crate::feature_flags::MIN_REVIEW_CHANGED_LINES_TREATMENT)
+    } else {
+        configured
     }
 }
 
