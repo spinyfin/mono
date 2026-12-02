@@ -362,7 +362,7 @@ async fn only_a_requested_probe_displaces_a_submitted_one() {
     assert_eq!(delivery.interrupt, boss_protocol::ProbeInterruptOutcome::NotAttempted);
     assert_eq!(server.probe_lifecycle_state(&nudge), Some(ProbeDeliveryState::Consumed));
 
-    // An operator's interrupting probe is a deliberate preemption and keeps
+    // An explicitly requested interrupting probe is a deliberate preemption and keeps
     // working as before.
     let requested = server.queue_probe(run_id.clone(), "stop and look at this".into(), false);
     assert!(
@@ -432,6 +432,69 @@ async fn waiting_task_update_notices_are_coalesced() {
     assert_eq!(edit_task(&server, &run_id, described("same", "same")).await, None);
     assert_eq!(edit_task(&server, "no-such-run", described("a", "b")).await, None);
     assert_eq!(server.pending_probe_count("no-such-run"), 0);
+}
+
+/// A claimed notice that goes back on the queue after a declined write is
+/// merged with the edit queued while it was claimed, so a later edit still
+/// leaves one notice ending at the latest description.
+#[tokio::test(start_paused = true)]
+async fn a_returned_notice_merges_with_the_one_queued_meanwhile() {
+    let (server, _dir) = test_server_state();
+    let run_id = register_working_worker_with_driver(&server, SLOT, Some("grok"));
+    install_live_tmux_delivery(&server, &run_id, SLOT, "boss-6");
+
+    let Some(TaskUpdateQueued::Queued(first)) = server.queue_task_update_probe(&run_id, described("a", "b"), true)
+    else {
+        panic!("the first edit queues a notice");
+    };
+    let claimed = server.try_reserve_probe_for_delivery(&run_id, None, 0).unwrap();
+    assert_eq!(claimed.probe_id, first);
+    // An edit arrives while the notice is claimed, then the write is declined.
+    let Some(TaskUpdateQueued::Queued(second)) = server.queue_task_update_probe(&run_id, described("b", "c"), true)
+    else {
+        panic!("nothing is waiting, so the edit queues a notice");
+    };
+    assert!(server.release_probe_reservation(&run_id, claimed));
+    assert_eq!(server.pending_probe_count(&run_id), 1);
+    assert_eq!(server.probe_lifecycle_state(&second), Some(ProbeDeliveryState::Dropped));
+
+    // A third edit folds into the one notice.
+    assert!(
+        server
+            .queue_task_update_probe(&run_id, described("c", "d"), true)
+            .is_some()
+    );
+    assert_eq!(server.pending_probe_count(&run_id), 1);
+    let queued = server.pop_pending_probe(&run_id).unwrap();
+    assert_eq!(queued.probe_id, first);
+    assert!(queued.text.contains("- description: \"a\" → \"d\""), "{}", queued.text);
+    assert_eq!(queued.text.matches("[task-update]").count(), 1);
+}
+
+/// With nothing in flight, an engine message still takes its turn: a nudge
+/// cannot be delivered ahead of a notice queued before it.
+#[tokio::test(start_paused = true)]
+async fn an_engine_message_does_not_overtake_an_earlier_one() {
+    let (server, _dir) = test_server_state();
+    let run_id = register_working_worker_with_driver(&server, SLOT, None);
+    install_live_tmux_delivery(&server, &run_id, SLOT, "boss-6");
+
+    let Some(TaskUpdateQueued::Queued(notice)) = server.queue_task_update_probe(&run_id, described("a", "b"), true)
+    else {
+        panic!("the edit queues a notice");
+    };
+    let nudge = server.queue_engine_probe(run_id.clone(), "push your branch".into(), ProbeOrigin::AutoNudge);
+    assert!(
+        server
+            .try_reserve_specific_probe_for_delivery(&run_id, &nudge, None, 0)
+            .is_none(),
+        "the nudge must wait for the earlier notice",
+    );
+    assert_eq!(server.probe_lifecycle_state(&nudge), Some(ProbeDeliveryState::Queued));
+    let claimed = server
+        .try_reserve_specific_probe_for_delivery(&run_id, &notice, None, 0)
+        .expect("the earliest engine message is eligible");
+    assert_eq!(claimed.probe_id, notice);
 }
 
 /// A worker that cannot be interrupted (a long tool call that ignores
