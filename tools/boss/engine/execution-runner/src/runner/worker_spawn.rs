@@ -855,6 +855,7 @@ pub async fn compose_worker_spawn(
     };
     let slim_post_merge = experiment_arms.is_treated(crate::feature_flags::POST_MERGE_REVIEW_SLIM_EXPERIMENT);
     let batched_search = experiment_arms.is_treated(crate::feature_flags::BATCHED_SEARCH_EXPERIMENT);
+    let blocking_waits = experiment_arms.is_treated(crate::feature_flags::BLOCKING_WAITS_EXPERIMENT);
     let ci_fix_standard_tier = experiment_arms.is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT);
     let investigation_routing = experiment_arms.is_treated(crate::feature_flags::INVESTIGATION_ROUTING_EXPERIMENT);
     let supervisor_standard_tier =
@@ -1733,6 +1734,10 @@ pub async fn compose_worker_spawn(
     // that framing contradicts their mandate. Effort resolution is
     // unchanged (`spawn_config.prompt_addendum` still reflects the
     // level); this is the single prepend gate.
+    // The long-command rule needs the resolved driver, so it is applied here
+    // rather than with the rest of the composed brief.
+    let prompt_text =
+        super::prompt::with_blocking_waits_rule(prompt_text, blocking_waits, &spawn_config.driver, &execution.kind);
     let prompt_text = match prompt_addendum_to_prepend(&execution.kind, spawn_config.prompt_addendum) {
         Some(addendum) => format!("{}\n\n{}", addendum, prompt_text),
         None => prompt_text,

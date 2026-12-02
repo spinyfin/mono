@@ -2731,6 +2731,7 @@ mod tests {
             &LaunchOptions {
                 auto_compact_window: Some(crate::CLAUDE_WORKER_AUTO_COMPACT_WINDOW),
                 lean_environment: true,
+                ..LaunchOptions::default()
             },
         );
         assert_eq!(

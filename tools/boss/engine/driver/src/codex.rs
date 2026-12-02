@@ -67,12 +67,12 @@ use super::claude::{
 };
 use super::{
     AgentDriver, AgentJsonlFileIngress, Capability, CapabilitySet, DriverDescriptor, DriverRuntimeState, EnvDirective,
-    InterruptDelivery, InterruptGesture, InterruptPlan, MidTurnPaneInput, ModelMenu, PermissionArtifacts,
-    PermissionInput, PrUrlCaptureFeed, ProbeDelivery, ProgressFidelity, ProgressIngress, ProgressObservationConfig,
-    ProgressSessionConfig, ProgressSessionNormalizer, ReapDelivery, SpawnPlan, SpawnRequest, StopDelivery,
-    StructuredOutputArtifacts, StructuredOutputRequest, ToolUseInterceptionConfig, ToolUseInterceptionWiring,
-    TranscriptSessionNormalizer, TurnEnd, TurnEndEvidence, WorkerErrorClass, WorkerKind, WorkerProcessLifetime,
-    default_structured_output_wiring,
+    InterruptDelivery, InterruptGesture, InterruptPlan, LaunchOptions, MidTurnPaneInput, ModelMenu,
+    PermissionArtifacts, PermissionInput, PrUrlCaptureFeed, ProbeDelivery, ProgressFidelity, ProgressIngress,
+    ProgressObservationConfig, ProgressSessionConfig, ProgressSessionNormalizer, ReapDelivery, SpawnPlan, SpawnRequest,
+    StopDelivery, StructuredOutputArtifacts, StructuredOutputRequest, ToolUseInterceptionConfig,
+    ToolUseInterceptionWiring, TranscriptSessionNormalizer, TurnEnd, TurnEndEvidence, WorkerErrorClass, WorkerKind,
+    WorkerProcessLifetime, default_structured_output_wiring,
 };
 
 /// Marker prefix on a [`WorkerEvent::Notification`] message emitted by this
@@ -406,6 +406,10 @@ static CODEX_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
 /// The block says nothing to discourage backgrounding: a job deliberately left
 /// running is covered by the engine-wide `propose wait` rule, which the block
 /// points at in one sentence.
+/// Poll yield the rules ask for when the launch leaves Codex's own
+/// `background_terminal_max_timeout` default (300000 ms) in place.
+const CODEX_DEFAULT_POLL_YIELD_MS: u64 = 300_000;
+
 const CODEX_AGENT_RULES_PREAMBLE_TEMPLATE: &str = agent_rules_preamble!(
     "via the Codex rollout JSONL file in this run's isolated CODEX_HOME.",
     "\n\
@@ -439,7 +443,7 @@ const CODEX_AGENT_RULES_PREAMBLE_TEMPLATE: &str = agent_rules_preamble!(
      workdir: \"…\", yield_time_ms: 30000, max_output_tokens: 20000});\n\
      while (!(\"exit_code\" in r)) {\n\
        r = await tools.write_stdin({session_id: r.session_id, chars: \"\",\n\
-         yield_time_ms: 300000, max_output_tokens: 20000});\n\
+         yield_time_ms: {poll_yield_ms}, max_output_tokens: 20000});\n\
      }\n\
      text(JSON.stringify(r));\n\
      ```\n\
@@ -1231,6 +1235,16 @@ fn toml_basic_string(s: &str) -> String {
 /// `--no-daemon` would add nothing on 0.160.1 and is a hard argument error on
 /// 0.153.4, which production hosts may still be running.
 pub fn build_codex_command(request: &SpawnRequest<'_>) -> String {
+    build_codex_command_with_options(request, &LaunchOptions::default())
+}
+
+/// [`build_codex_command`] with the launch knobs the runner resolved from
+/// the arm set. With [`LaunchOptions::default`] the line is byte-identical
+/// to [`build_codex_command`]; a set
+/// [`LaunchOptions::codex_background_terminal_timeout_ms`] appends one
+/// per-launch `-c background_terminal_max_timeout=<ms>` override, which
+/// `--strict-config` accepts on the pinned Codex.
+pub fn build_codex_command_with_options(request: &SpawnRequest<'_>, options: &LaunchOptions) -> String {
     let SpawnRequest {
         model,
         effort,
@@ -1261,6 +1275,9 @@ pub fn build_codex_command(request: &SpawnRequest<'_>) -> String {
         // Per-model effort: `-c model_reasoning_effort=<level>`.
         cmd.push_str(" -c model_reasoning_effort=");
         cmd.push_str(&shell_quote(e));
+    }
+    if let Some(timeout_ms) = options.codex_background_terminal_timeout_ms {
+        cmd.push_str(&format!(" -c background_terminal_max_timeout={timeout_ms}"));
     }
     cmd.push('\n');
     super::initial_prompt::launcher_command(CODEX_DESCRIPTOR.config_dir, &cmd)
@@ -2040,6 +2057,10 @@ impl AgentDriver for CodexDriver {
     }
 
     fn spawn_invocation(&self, request: SpawnRequest<'_>) -> SpawnPlan {
+        self.spawn_invocation_with_options(request, &LaunchOptions::default())
+    }
+
+    fn spawn_invocation_with_options(&self, request: SpawnRequest<'_>, options: &LaunchOptions) -> SpawnPlan {
         // Empty/missing run_id: fall back to a non-empty leaf so CODEX_HOME
         // never resolves to the shared homes root. Production always passes
         // the execution id; fixtures may omit it.
@@ -2048,7 +2069,7 @@ impl AgentDriver for CodexDriver {
             // sanitize_run_id_for_home only fails on empty; unknown-run is safe.
             codex_homes_root().join("unknown-run")
         });
-        let command = build_codex_command(&request);
+        let command = build_codex_command_with_options(&request, options);
         SpawnPlan {
             env: vec![EnvDirective::Set(
                 "CODEX_HOME".to_owned(),
@@ -2401,7 +2422,16 @@ impl AgentDriver for CodexDriver {
     }
 
     fn agent_rules_preamble(&self, checkleft_pinned: bool) -> String {
-        CODEX_AGENT_RULES_PREAMBLE_TEMPLATE.replace("{checkleft}", crate::checkleft_preamble_sentence(checkleft_pinned))
+        self.agent_rules_preamble_with_options(checkleft_pinned, &LaunchOptions::default())
+    }
+
+    fn agent_rules_preamble_with_options(&self, checkleft_pinned: bool, options: &LaunchOptions) -> String {
+        let poll_yield_ms = options
+            .codex_background_terminal_timeout_ms
+            .unwrap_or(CODEX_DEFAULT_POLL_YIELD_MS);
+        CODEX_AGENT_RULES_PREAMBLE_TEMPLATE
+            .replace("{checkleft}", crate::checkleft_preamble_sentence(checkleft_pinned))
+            .replace("{poll_yield_ms}", &poll_yield_ms.to_string())
     }
 
     /// Codex does not read `.codex/AGENTS.md` at all (verified with `codex

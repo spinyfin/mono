@@ -34,3 +34,23 @@ const BATCHED_SEARCH_DIRECTIVE: &str = "\n**Batch independent tool calls.** When
 pub(super) fn with_batched_search_directive(prompt: String) -> String {
     super::insert_under_opening_line(prompt, BATCHED_SEARCH_DIRECTIVE)
 }
+
+/// Worker rule for a command expected to outlast the foreground limit: start
+/// it in the background, declare the wait, and end the turn, so the session
+/// is resumed when the command exits instead of polling it. The wait wording
+/// is the shared declaration fragment, so it cannot drift from the rest of
+/// the brief. It names the habit and the one exception, and nothing about why
+/// it is there.
+pub(super) fn long_command_directive() -> String {
+    let background_wait =
+        crate::prompt_fragments::background_wait_declaration(boss_engine_worker_bin::WORKER_BOSS_INVOCATION);
+    format!(
+        "\n**Long commands.** A command that runs in the foreground is cut off after ten minutes. When you expect a command to outlast that, such as a full test suite or a large build, start it with the Bash tool's `run_in_background` option instead of polling it, sending its output to a log file in your workspace's scratch space. {background_wait} Then end your turn. You are resumed when the background command exits; read its exit code and log at that point. A command you expect to finish within ten minutes stays in the foreground.\n"
+    )
+}
+
+/// Insert [`long_command_directive`] directly under the prompt's opening
+/// line, where the other rules every worker inherits sit.
+pub(super) fn with_long_command_directive(prompt: String) -> String {
+    super::insert_under_opening_line(prompt, &long_command_directive())
+}

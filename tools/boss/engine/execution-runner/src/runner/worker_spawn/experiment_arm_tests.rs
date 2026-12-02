@@ -3,11 +3,12 @@
 //! site records), and the default is "nothing was running".
 
 use super::*;
-use crate::feature_flags::{BATCHED_SEARCH_EXPERIMENT, ExperimentArm, ExperimentArmSet};
+use crate::feature_flags::{BATCHED_SEARCH_EXPERIMENT, BLOCKING_WAITS_EXPERIMENT, ExperimentArm, ExperimentArmSet};
 use crate::work::Task;
 use boss_protocol::{ExecutionStatus, TaskStatus};
 
 const RULE: &str = "**Batch independent tool calls.**";
+const LONG_COMMAND_RULE: &str = "**Long commands.**";
 
 async fn compose_with(arms: Option<ExperimentArmSet>, workspace: &Path) -> ComposedWorkerSpawn {
     let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
@@ -652,5 +653,45 @@ async fn supervisor_standard_tier_reaches_batch_supervisor_launch_through_compos
         let untreated = compose_arm(arm).await;
         assert_eq!(untreated.driver, "claude", "{arm:?}");
         assert_eq!(untreated.model, "opus", "{arm:?}");
+    }
+}
+
+fn blocking_waits_set(arm: ExperimentArm) -> ExperimentArmSet {
+    let mut arms = ExperimentArmSet::new();
+    arms.insert(BLOCKING_WAITS_EXPERIMENT, arm);
+    arms
+}
+
+#[tokio::test]
+async fn blocking_waits_adds_the_long_command_rule_to_a_treated_claude_launch_and_is_recorded() {
+    let workspace = tempfile::tempdir().unwrap();
+    let composed = compose_with(Some(blocking_waits_set(ExperimentArm::Treatment)), workspace.path()).await;
+    assert_eq!(
+        composed.spawn_config.driver, "claude",
+        "the default launch is a Claude one"
+    );
+    assert_eq!(composed.prompt_text.matches(LONG_COMMAND_RULE).count(), 1);
+    assert_eq!(
+        composed.spawn_config.experiment_arms.as_deref(),
+        Some(r#"{"blocking_waits":"treatment"}"#)
+    );
+}
+
+#[tokio::test]
+async fn blocking_waits_control_and_stopped_keep_todays_brief_and_are_recorded() {
+    let workspace = tempfile::tempdir().unwrap();
+    let untreated = compose_with(None, workspace.path()).await;
+    assert_eq!(untreated.prompt_text.matches(LONG_COMMAND_RULE).count(), 0);
+    for (arm, recorded) in [
+        (ExperimentArm::Control, r#"{"blocking_waits":"control"}"#),
+        (ExperimentArm::Stopped, r#"{"blocking_waits":"stopped"}"#),
+    ] {
+        let composed = compose_with(Some(blocking_waits_set(arm)), workspace.path()).await;
+        assert_eq!(composed.prompt_text, untreated.prompt_text, "{arm:?}");
+        assert_eq!(
+            composed.spawn_config.experiment_arms.as_deref(),
+            Some(recorded),
+            "{arm:?}"
+        );
     }
 }
