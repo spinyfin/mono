@@ -1,7 +1,7 @@
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 # The remote-execution deployment: NativeLink configs, units and scripts for
-# the hub and the macOS workers. Nothing here is built by bazel or used by a
+# the hub and the Linux and macOS workers. Nothing here is built by bazel or used by a
 # build; the files are installed on the hosts by hand (README.md). The tests
 # are what keeps them honest with each other and with what reads them.
 
@@ -18,7 +18,6 @@ sh_test(
         "nativelink/sandbox-status.py",
         "nativelink/sandbox-sync.py",
         "tests/sandbox_sync_test.py",
-        "//.buildkite/steps:ci-env.sh",
         "//.buildkite/steps:linux-sandbox-drift.py",
         "//tools/test-sandbox:linux_remote_action_sandbox.sh",
     ],

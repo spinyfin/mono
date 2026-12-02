@@ -379,7 +379,7 @@ The sandbox fails closed. If `bwrap` is missing, or a namespace cannot be create
 
 ### The gate
 
-**The sandbox is not part of any action's cache key.** Linux remote CI checks each worker's live installed hash before building, but a matching file does not prove that the worker actually uses it or enforces its policy. A worker registered without the entrypoint would run every test with no isolation and report the same green result. The guards are the only evidence, and they are evidence about the worker they ran on. So the rule from the macOS section applies per worker: `hermeticity_guard_test` and `network_opt_in_test` passing, uncached, on a given worker is the gate for trusting any test result from that worker.
+**The sandbox is not part of any action's cache key.** When `CI_LINUX_SANDBOX_STATUS_URLS` is configured, Linux remote CI checks each configured worker's live installed hash before building, but a matching file does not prove that the worker actually uses it or enforces its policy. A worker registered without the entrypoint would run every test with no isolation and report the same green result. The guards are the only evidence, and they are evidence about the worker they ran on. So the rule from the macOS section applies per worker: `hermeticity_guard_test` and `network_opt_in_test` passing, uncached, on a given worker is the gate for trusting any test result from that worker.
 
 Each worker declares a `worker-host` platform property with its own name (`.buildkite/linux-agents-runbook.md`, "Remote execution workers"). Adding that property to a remote run pins every action of the run to the one worker:
 

@@ -112,25 +112,25 @@ for case_label in "unset" "empty" "whitespace"; do
   fi
 done
 
-# 2. Set-but-incomplete map: must expand the group, report the missing-hosts
+# 2. Empty or malformed map: must expand the group, report the invalid-map
 #    diagnostic and drift gate FAILED, and exit 1 before reaching bootstrap.
-for bad_map in '{}' '{"empiricist":"http://127.0.0.1:1/sandbox"}'; do
+for bad_map in '{}' '{"empiricist":false}'; do
   rc=0
   run_gate linux on set "$bad_map" || rc=$?
   if [[ "$rc" -ne 1 ]]; then
-    fail "incomplete map (${bad_map}): expected exit 1, got ${rc}"
+    fail "invalid map (${bad_map}): expected exit 1, got ${rc}"
   fi
   if grep -qF "GATE_CONTINUED" "${fixture}/stdout"; then
-    fail "incomplete map (${bad_map}): must not continue to bootstrap"
+    fail "invalid map (${bad_map}): must not continue to bootstrap"
   fi
   if ! grep -qxF "^^^ +++" "${fixture}/stdout"; then
-    fail "incomplete map (${bad_map}): missing Buildkite '^^^ +++' group expander"
+    fail "invalid map (${bad_map}): missing Buildkite '^^^ +++' group expander"
   fi
-  if ! grep -qF "must map all four hosts" "${fixture}/stderr"; then
-    fail "incomplete map (${bad_map}): stderr missing 'must map all four hosts': $(cat "${fixture}/stderr")"
+  if ! grep -qF "must map active hosts" "${fixture}/stderr"; then
+    fail "invalid map (${bad_map}): stderr missing 'must map active hosts': $(cat "${fixture}/stderr")"
   fi
   if ! grep -qF "drift gate FAILED" "${fixture}/stderr"; then
-    fail "incomplete map (${bad_map}): stderr missing 'drift gate FAILED': $(cat "${fixture}/stderr")"
+    fail "invalid map (${bad_map}): stderr missing 'drift gate FAILED': $(cat "${fixture}/stderr")"
   fi
 done
 
