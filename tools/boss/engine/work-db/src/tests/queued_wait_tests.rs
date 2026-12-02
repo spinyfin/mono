@@ -600,6 +600,43 @@ fn every_waiting_state_yields_a_named_reason() {
         ));
     }
 
+    // Provider holds come from recovery, preserve retry budgets, and name
+    // both the driver and the time at which dispatch can try again.
+    for (kind, code) in [
+        (
+            boss_engine_driver::ProviderLimitKind::QuotaExhausted,
+            DISPATCH_WAIT_REASON_DRIVER_QUOTA,
+        ),
+        (
+            boss_engine_driver::ProviderLimitKind::RateLimit,
+            DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT,
+        ),
+    ] {
+        let limit_db = self::db();
+        let product = create_test_product(&limit_db);
+        let (task, execution) = ready_chore(&limit_db, &product.id, "provider availability hold");
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        let signal = boss_engine_driver::ProviderLimitSignal {
+            kind,
+            provider_message: "429 provider limit".to_owned(),
+            reset_epoch_s: Some(now + 600),
+            retry_after_secs: Some(600),
+        };
+        limit_db
+            .requeue_provider_limit(&execution.id, "claude", &signal, now, "provider limit")
+            .unwrap()
+            .unwrap();
+        let runtime = wait_of(&limit_db, &product.id, &task.id);
+        assert_eq!(runtime.dispatch_wait_reason.as_deref(), Some(code));
+        let label = runtime.dispatch_wait_label.as_deref().unwrap();
+        assert!(label.contains("claude"), "{label}");
+        assert!(
+            label.contains(&boss_engine_utils::iso8601::format_epoch_iso8601(now + 600)),
+            "{label}"
+        );
+        covered.insert(code.to_owned());
+    }
+
     // Every reason in the vocabulary is reachable from a state above, so a
     // reason cannot be added without a state that produces it.
     covered.extend(review_states_use_admission_and_current_head_evidence_on_every_surface());

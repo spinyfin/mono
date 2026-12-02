@@ -658,6 +658,7 @@ pub(crate) async fn sweep_pending_pr(handler: &dyn CompletionRequests, execution
         // via `on_stop_inner`'s early gate or a kind finalizer, which `recheck_for_pr` never
         // receives (it has no live Stop event to read a reason from) —
         // covered for exhaustiveness.
+        | StopOutcome::ProviderLimitRequeued { .. }
         | StopOutcome::DriverTerminalError { .. }
         | StopOutcome::RemoteCollectionFailed { .. }
         | StopOutcome::DbError
@@ -783,6 +784,7 @@ pub(crate) async fn sweep_late_pr(
         | StopOutcome::WorkerWaitPending { .. }
         // DriverTerminalError and RemoteCollectionFailed are only reachable
         // from the on-Stop path, never from a late-PR recheck.
+        | StopOutcome::ProviderLimitRequeued { .. }
         | StopOutcome::DriverTerminalError { .. }
         | StopOutcome::RemoteCollectionFailed { .. }
         | StopOutcome::DbError

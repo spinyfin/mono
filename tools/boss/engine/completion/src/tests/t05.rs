@@ -294,7 +294,7 @@ async fn fatal_agy_stop_empty_transcript_records_agy_log_error() {
         .on_stop_with_turn_end(&exec_id, Some(&other_turn_end()))
         .await;
     let detail = match &outcome {
-        StopOutcome::DriverTerminalError { detail } => detail.clone(),
+        StopOutcome::ProviderLimitRequeued { detail } => detail.clone(),
         other => panic!("expected DriverTerminalError, got {other:?}"),
     };
     assert!(
@@ -328,14 +328,11 @@ async fn fatal_agy_stop_empty_transcript_records_agy_log_error() {
 
     let attentions = db.list_attention_items(&exec_id).unwrap();
     assert!(
-        attentions.iter().any(|item| {
-            item.title.contains("agy")
-                && item.title.contains("quota")
-                && item.body_markdown.contains("Individual quota reached")
-                && !item.title.contains("unrecoverable error")
-        }),
-        "attention must name the driver, quota, and provider message; got {attentions:?}"
+        attentions.is_empty(),
+        "quota rerouting must not raise blocking attention"
     );
+    assert_eq!(db.get_execution(&exec_id).unwrap().status, ExecutionStatus::Orphaned);
+    assert!(db.list_driver_exhaustion().unwrap().contains_key("agy"));
 }
 
 #[tokio::test]
@@ -394,7 +391,7 @@ async fn fatal_detail(db: &Arc<WorkDb>, exec_id: &str) -> (String, String) {
         .on_stop_with_turn_end(exec_id, Some(&other_turn_end()))
         .await;
     let detail = match outcome {
-        StopOutcome::DriverTerminalError { detail } => detail,
+        StopOutcome::DriverTerminalError { detail } | StopOutcome::ProviderLimitRequeued { detail } => detail,
         other => panic!("expected DriverTerminalError, got {other:?}"),
     };
     let records = db.usage_records_for_window(0, i64::MAX).unwrap();
@@ -548,7 +545,7 @@ async fn agy_fatal_fixture(transcript: &[serde_json::Value], log: Option<&str>) 
 
 #[tokio::test]
 async fn fatal_agy_log_continuation_retry_after_reaches_the_classifier() {
-    let (detail, _, bodies) = agy_fatal_fixture(
+    let (detail, error_text, bodies) = agy_fatal_fixture(
         &[agy_prose_row(1, "Working.")],
         Some(
             "E1130 20:29:08.193734 errorreport.go:282] agent executor error: rate_limit exceeded\n  Retry-After: 3600\n",
@@ -557,7 +554,11 @@ async fn fatal_agy_log_continuation_retry_after_reaches_the_classifier() {
     .await;
     assert!(detail.contains("agy quota exhausted"), "{detail}");
     assert!(detail.contains("resets at"), "{detail}");
-    assert!(bodies.iter().any(|b| b.contains("resets at")), "{bodies:?}");
+    assert!(error_text.contains("resets at"), "{error_text}");
+    assert!(
+        bodies.is_empty(),
+        "provider-limit recovery must not raise attention: {bodies:?}"
+    );
 }
 
 #[tokio::test]
@@ -646,9 +647,111 @@ async fn fatal_codex_usage_limit_stop_is_recorded_as_codex_quota_exhausted() {
     let harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
     let outcome = harness.handler.on_stop_with_turn_end(&exec_id, Some(&turn_end)).await;
     let detail = match outcome {
-        StopOutcome::DriverTerminalError { detail } => detail,
+        StopOutcome::ProviderLimitRequeued { detail } => detail,
         other => panic!("expected DriverTerminalError, got {other:?}"),
     };
     assert!(detail.contains("codex quota exhausted"), "{detail}");
     assert!(detail.contains("resets at"), "{detail}");
+}
+
+#[tokio::test]
+async fn every_provider_quota_fixture_requeues_with_unchanged_retry_counters() {
+    for (slug, text) in [
+        (
+            "agy",
+            "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1h51m2s.",
+        ),
+        ("claude", "Usage limit reached · resets in 2h"),
+        ("codex", "You've hit your usage limit. Try again at 9:00 PM"),
+        ("grok", "error=rate_limit errorDetails=You hit your weekly limit."),
+    ] {
+        let workspace = tempdir().unwrap();
+        let (_dir, db, _product, chore, exec_id) = fixture(workspace.path());
+        db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(25, 25, 25, 25))
+            .unwrap();
+        let registry = crate::driver::DriverRegistry::default();
+        let driver = registry.get(slug).unwrap();
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        let signal = driver.extract_provider_limit(text, now).unwrap();
+        let execution = db.get_execution(&exec_id).unwrap();
+        let recovered = crate::stop::RecoveredFatalDriverDetail::builder()
+            .detail(crate::driver::format_quota_terminal_detail(slug, &signal))
+            .raw(text)
+            .signal(signal)
+            .driver_name(slug)
+            .now_epoch_s(now)
+            .had_diagnostic(true)
+            .build();
+        let harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+        assert!(matches!(
+            harness
+                .handler
+                .finalize_driver_quota_exhausted(&execution, &recovered)
+                .await,
+            StopOutcome::ProviderLimitRequeued { .. }
+        ));
+        let successor = db
+            .list_ready_executions()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.work_item_id == chore)
+            .unwrap();
+        assert_eq!(successor.transient_failure_count, execution.transient_failure_count);
+        assert_eq!(successor.pre_start_failure_count, execution.pre_start_failure_count);
+        assert_ne!(
+            db.get_execution_driver_decision(&successor.id)
+                .unwrap()
+                .unwrap()
+                .driver
+                .as_deref(),
+            Some(slug)
+        );
+        assert!(db.list_attention_items(&exec_id).unwrap().is_empty());
+        assert_eq!(db.count_recent_terminal_executions(&chore, 0, None).unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+async fn fatal_short_throttle_requeues_on_the_same_driver_without_exhaustion() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _product, chore, exec_id) = fixture(workspace.path());
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(0, 0, 0, 100))
+        .unwrap();
+    db.record_execution_launch_config(&exec_id, "agy", "gemini-3.8-flash-low", None)
+        .unwrap();
+    write_run_transcript(
+        &db,
+        workspace.path(),
+        &exec_id,
+        &[agy_error_row(1, "Quota exceeded for metric per minute. RetryDelay: 8s")],
+    );
+    let observed = boss_engine_utils::epoch_time::now_epoch_secs();
+    let harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    assert!(matches!(
+        harness
+            .handler
+            .on_stop_with_turn_end(&exec_id, Some(&other_turn_end()))
+            .await,
+        StopOutcome::ProviderLimitRequeued { .. }
+    ));
+    let successor = db
+        .list_executions(Some(&chore))
+        .unwrap()
+        .into_iter()
+        .find(|e| e.id != exec_id)
+        .unwrap();
+    assert_eq!(successor.status, ExecutionStatus::Ready);
+    assert_eq!(successor.transient_failure_count, 0);
+    assert_eq!(successor.pre_start_failure_count, 0);
+    assert!(successor.dispatch_not_before.as_ref().unwrap().parse::<i64>().unwrap() >= observed + 8);
+    assert_eq!(
+        db.get_execution_driver_decision(&successor.id)
+            .unwrap()
+            .unwrap()
+            .driver
+            .as_deref(),
+        Some("agy")
+    );
+    assert!(db.list_driver_exhaustion().unwrap().is_empty());
+    assert!(db.list_attention_items(&exec_id).unwrap().is_empty());
 }

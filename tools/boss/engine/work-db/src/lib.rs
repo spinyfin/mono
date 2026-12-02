@@ -929,6 +929,9 @@ mod dispatch_review_recovery;
 #[cfg(test)]
 mod dispatch_review_recovery_tests;
 mod driver_allocation;
+mod driver_exhaustion;
+#[cfg(test)]
+mod driver_exhaustion_tests;
 mod driver_lookup;
 mod editorial;
 mod engine_rebase_hold;
@@ -1097,6 +1100,7 @@ pub use dispatch::{BoardExecutionPreparation, BoardExecutionRollback, ReviewBatc
 pub use dispatch_class::DispatchClass;
 pub use dispatch_helpers::*;
 pub use driver_allocation::*;
+pub use driver_exhaustion::*;
 pub use engine_rebase_hold::{EngineRebaseBlocker, EngineRebaseHold};
 pub use exec_status_helpers::*;
 pub use exec_tail::content_checksum;

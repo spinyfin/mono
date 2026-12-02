@@ -128,6 +128,8 @@ pub const REASON_DEFAULT: &str = "default";
 /// reconciling; claim-time revalidation refuses it and surfaces the failure.
 /// `driver` is `None`, and nothing routes on this reason.
 pub const REASON_ALLOCATION_FAILED: &str = "allocation_failed";
+/// Availability hold, distinct from an invalid allocation configuration.
+pub const REASON_ALLOCATION_WAIT: &str = "allocation_wait";
 
 /// Why allocation refused to choose a driver: no eligible driver holds a
 /// share, the persisted split is unreadable, or the work item's kind is not
@@ -207,7 +209,7 @@ impl DriverDecision {
         }
     }
 
-    fn default_no_override() -> Self {
+    pub(crate) fn default_no_override() -> Self {
         Self {
             model: None,
             driver: None,
@@ -221,6 +223,15 @@ impl DriverDecision {
             model: None,
             driver: None,
             reason: REASON_ALLOCATION_FAILED,
+            split_at_decision: split,
+        }
+    }
+
+    pub(crate) fn allocation_wait(split: Option<DriverTrafficSplit>) -> Self {
+        Self {
+            model: None,
+            driver: None,
+            reason: REASON_ALLOCATION_WAIT,
             split_at_decision: split,
         }
     }
@@ -397,6 +408,7 @@ pub(crate) fn driver_decision_from_columns(
         REASON_POOL => REASON_POOL,
         REASON_LEGACY_PERCENTAGE => REASON_LEGACY_PERCENTAGE,
         REASON_ALLOCATION_FAILED => REASON_ALLOCATION_FAILED,
+        REASON_ALLOCATION_WAIT => REASON_ALLOCATION_WAIT,
         _ => REASON_DEFAULT,
     };
     let split_raw: Option<String> = row.get(first_col + 2)?;
@@ -546,6 +558,18 @@ pub fn pin_is_honourable(
 /// zero means zero. The refusal carries the split that produced it so an
 /// `allocation_failed` decision can persist the 0% exclusions.
 pub fn decide_execution_driver(conn: &Connection, work_item_id: &str, kind: ExecutionKind) -> Result<DriverDecision> {
+    decide_execution_driver_for_probe(conn, work_item_id, kind, None)
+}
+fn decide_execution_driver_for_probe(
+    conn: &Connection,
+    work_item_id: &str,
+    kind: ExecutionKind,
+    probe: Option<&str>,
+) -> Result<DriverDecision> {
+    if let Some(pool_driver) = boss_engine_storage_values::pool_policy::pool_driver_slug_for_execution_kind(&kind) {
+        super::driver_exhaustion::available_drivers(conn, &[pool_driver], probe)?;
+        return Ok(DriverDecision::pool(pool_driver));
+    }
     let row = conn
         .query_row(
             "SELECT t.driver, t.model_override, t.kind, t.reasoning, p.default_driver
@@ -590,9 +614,6 @@ pub fn decide_execution_driver(conn: &Connection, work_item_id: &str, kind: Exec
     // `crate::driver_lookup`'s events-socket resolver uses, so there is
     // one resolution point per pool-bound shape rather than a re-derived
     // constant here.
-    if let Some(pool_driver) = boss_engine_storage_values::pool_policy::pool_driver_slug_for_execution_kind(&kind) {
-        return Ok(DriverDecision::pool(pool_driver));
-    }
     let explicit_driver = row.explicit_driver.filter(|s| !s.trim().is_empty());
     let from_task_pin = explicit_driver.is_some();
     let pinned = explicit_driver.or_else(|| row.product_default_driver.filter(|s| !s.trim().is_empty()));
@@ -611,6 +632,7 @@ pub fn decide_execution_driver(conn: &Connection, work_item_id: &str, kind: Exec
             from_task_pin,
         );
         if pin_honourable {
+            super::driver_exhaustion::available_drivers(conn, &[driver.as_str()], probe)?;
             return Ok(DriverDecision::explicit(driver));
         }
         tracing::info!(
@@ -634,6 +656,24 @@ pub fn decide_execution_driver(conn: &Connection, work_item_id: &str, kind: Exec
         .filter(|model| !model.is_empty());
     let eligible = eligible_drivers_for(&task_kind, &kind, model_override, design_or_investigation_tier);
     let split = load_driver_traffic_split_conn(conn)?;
+    let funded: Vec<_> = eligible
+        .iter()
+        .copied()
+        .filter(|driver| split.driver_for_bucket_among(0, &[*driver]).is_ok())
+        .collect();
+    let eligible = if funded.is_empty() {
+        eligible
+    } else {
+        super::driver_exhaustion::available_drivers(conn, &funded, probe).map_err(|err| {
+            if let Some(wait) = err.downcast_ref::<DriverAllocationWait>() {
+                let mut wait = wait.clone();
+                wait.split = Some(split);
+                anyhow::Error::new(wait)
+            } else {
+                err
+            }
+        })?
+    };
     let exclusions = split.zero_share_exclusions_among(&eligible);
     let driver = allocate_among(split, work_item_id, &task_kind, &eligible).map_err(|err| {
         let message = if exclusions.is_empty() {
@@ -696,10 +736,17 @@ pub(crate) fn record_execution_driver_decision(
 ) -> Result<()> {
     let split_json = decision
         .split_at_decision
-        .map(|split| {
+        .map(|split| -> Result<String> {
             let mut snapshot = serde_json::to_value(split)?;
-            snapshot["exclusions"] = serde_json::to_value(split.zero_share_exclusions())?;
-            serde_json::to_string(&snapshot)
+            let mut exclusions = split.zero_share_exclusions();
+            let now = boss_engine_utils::epoch_time::now_epoch_secs();
+            for (driver, entry) in super::driver_exhaustion::load_exhaustion(conn)? {
+                if entry.until_epoch_s > now {
+                    exclusions.push(format!("{driver}: quota exhausted until {}", entry.until_epoch_s));
+                }
+            }
+            snapshot["exclusions"] = serde_json::to_value(exclusions)?;
+            Ok(serde_json::to_string(&snapshot)?)
         })
         .transpose()?;
     conn.execute(

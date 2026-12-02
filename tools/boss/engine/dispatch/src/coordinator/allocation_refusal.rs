@@ -19,6 +19,13 @@ impl ExecutionCoordinator {
         execution: &WorkExecution,
         err: &anyhow::Error,
     ) -> bool {
+        if let Some(wait) = err.downcast_ref::<crate::work::DriverAllocationWait>() {
+            if let Err(err) = self.work_db.park_driver_allocation(&execution.id, wait) {
+                tracing::error!(?err, "could not park quota wait");
+                return false;
+            }
+            return true;
+        }
         let Some(refusal) = err.downcast_ref::<crate::work::DriverAllocationRefused>() else {
             return false;
         };

@@ -15,8 +15,10 @@ pub(crate) fn claim_execution_in_tx(
         stage_execution_status_changed(pending, &demoted);
         return Ok(DispatchClaimOutcome::Rejected);
     }
+    // Provider holds must survive explicit claim requests too. Other backoff
+    // sources retain their existing scheduler-level admission policy.
     let updated = conn.execute(
-        "UPDATE work_executions SET status = 'claimed' WHERE id = ?1 AND status = 'ready'",
+        "UPDATE work_executions SET status = 'claimed' WHERE id = ?1 AND status = 'ready' AND (COALESCE(dispatch_not_before_source, '') NOT IN ('driver_quota', 'provider_rate_limit') OR dispatch_not_before IS NULL OR CAST(dispatch_not_before AS INTEGER) <= CAST(strftime('%s','now') AS INTEGER))",
         [execution_id],
     )?;
     if updated > 0 {
@@ -26,7 +28,13 @@ pub(crate) fn claim_execution_in_tx(
         // failed-decision audit is committed without the claim so the
         // row stays `ready` and still names the launch exclusions.
         match crate::driver_allocation::dispatch::refresh_execution_driver_decision_conn(conn, execution_id) {
-            Ok(_) => {}
+            Ok(Some(decision)) => {
+                if let Some(driver) = decision.driver {
+                    crate::driver_exhaustion::reserve_probe(conn, execution_id, &driver)?;
+                }
+            }
+            Ok(None) => {}
+            Err(err) if err.is::<DriverAllocationWait>() => return Ok(DispatchClaimOutcome::Rejected),
             Err(err) if err.downcast_ref::<crate::DriverAllocationRefused>().is_some() => {
                 conn.execute(
                     "UPDATE work_executions SET status = 'ready' WHERE id = ?1 AND status = 'claimed'",

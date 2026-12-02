@@ -1983,6 +1983,11 @@ pub fn insert_execution(conn: &Connection, input: CreateExecutionInput) -> Resul
     // fails it visibly. Any other error (database access) still propagates.
     let decision = match decide_execution_driver(conn, &input.work_item_id, input.kind) {
         Ok(decision) => decision,
+        Err(err) if err.is::<DriverAllocationWait>() => {
+            let wait = err.downcast_ref::<DriverAllocationWait>().unwrap();
+            super::driver_exhaustion::park_allocation(conn, &id, wait)?;
+            DriverDecision::allocation_wait(wait.split)
+        }
         Err(err) if err.downcast_ref::<DriverAllocationRefused>().is_some() => {
             tracing::warn!(
                 execution_id = %id,

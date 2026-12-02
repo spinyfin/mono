@@ -1314,6 +1314,16 @@ mod floor_tests {
             Box::new(|c| super::super::finding_dispositions::migrate(c).unwrap()),
         ));
         steps.push((
+            "20261202_0600_execution_provider_limit_cause",
+            Box::new(|c| {
+                c.execute_batch(
+                    "ALTER TABLE work_executions ADD COLUMN terminal_cause TEXT;
+                    ALTER TABLE work_executions ADD COLUMN provider_resume_id TEXT",
+                )
+                .unwrap();
+            }),
+        ));
+        steps.push((
             "20261201_0300_attention_bound_pr_at_raise",
             Box::new(|c| {
                 c.execute_batch("ALTER TABLE work_attention_items ADD COLUMN bound_pr_url_at_raise TEXT")

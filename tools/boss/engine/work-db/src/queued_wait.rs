@@ -324,6 +324,20 @@ fn not_before_wait(conn: &Connection, execution: &WorkExecution) -> Result<Dispa
         [&execution.id],
         |row| row.get(0),
     )?;
+    if matches!(source.as_deref(), Some("driver_quota" | "provider_rate_limit")) {
+        let label = execution.dispatch_wait_reason.clone().unwrap_or_else(|| {
+            format!(
+                "Waiting for provider limit until {}",
+                execution.dispatch_not_before.as_deref().unwrap_or("reset")
+            )
+        });
+        return Ok(DispatchWait::builder()
+            .reason(source.unwrap())
+            .label(label)
+            .failures(Vec::new())
+            .reads_other_items(false)
+            .build());
+    }
     if source.as_deref() == Some(DISPATCH_WAIT_REASON_FAILURE_BACKOFF) {
         let failures = collect_dispatch_failures(conn, execution)?;
         return Ok(DispatchWait::builder()

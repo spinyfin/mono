@@ -226,7 +226,16 @@ impl WorkDb {
                     },
                     _ => Some(BoardExecutionRollback::CancelNew),
                 }
-            } else if is_new && allocation_refusal.is_none() {
+            } else if is_new
+                && allocation_refusal.is_none()
+                && !tx
+                    .query_row(
+                        "SELECT dispatch_not_before_source='driver_quota' FROM work_executions WHERE id=?1",
+                        [&execution.id],
+                        |row| row.get::<_, Option<bool>>(0),
+                    )?
+                    .unwrap_or(false)
+            {
                 Some(BoardExecutionRollback::CancelUnclaimedNew)
             } else {
                 None
@@ -1555,6 +1564,7 @@ impl WorkDb {
                 "SELECT COUNT(*) FROM work_executions
               WHERE id IN ({ids})
                 AND (kind = ?2 OR (?2 IS NULL AND kind <> 'progression'))
+                AND terminal_cause IS NULL
                 AND status IN ('orphaned', 'abandoned', 'failed', 'cancelled')
                 AND CAST(created_at AS INTEGER) >= ?3"
             ),
@@ -1582,7 +1592,8 @@ impl WorkDb {
                  WHERE id IN ({ids})
                    AND kind <> 'progression'
                    AND id NOT IN (SELECT execution_id FROM pr_review_batch_members WHERE execution_id IS NOT NULL)
-                   AND status IN ('orphaned', 'abandoned', 'failed', 'cancelled')
+                   AND terminal_cause IS NULL
+                AND status IN ('orphaned', 'abandoned', 'failed', 'cancelled')
                    AND CAST(created_at AS INTEGER) >= ?2)"
             ),
             params![work_item_id, since_epoch_secs],
@@ -1608,6 +1619,7 @@ impl WorkDb {
             "SELECT id FROM work_executions
               WHERE id IN ({ids})
                 AND (kind = ?2 OR (?2 IS NULL AND kind <> 'progression'))
+                AND terminal_cause IS NULL
                 AND status IN ('orphaned', 'abandoned', 'failed', 'cancelled')
                 AND CAST(created_at AS INTEGER) >= ?3
               ORDER BY created_at DESC, id DESC",
@@ -1668,7 +1680,7 @@ impl WorkDb {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
             "SELECT id, status, CAST(created_at AS INTEGER) FROM work_executions
-              WHERE work_item_id = ?1 AND kind <> 'progression'
+              WHERE work_item_id = ?1 AND kind <> 'progression' AND terminal_cause IS NULL
               ORDER BY created_at DESC, id DESC",
         )?;
         let rows = stmt.query_map(params![work_item_id], |row| {
@@ -1712,6 +1724,7 @@ impl WorkDb {
             "SELECT COUNT(*) FROM work_executions we
              WHERE we.work_item_id = ?1
                AND we.kind = 'pr_review'
+               AND we.terminal_cause IS NULL
                AND CAST(we.created_at AS INTEGER) >= ?2
                AND {dead}"
         );
@@ -1733,6 +1746,7 @@ impl WorkDb {
             "SELECT we.id FROM work_executions we
              WHERE we.work_item_id = ?1
                AND we.kind = 'pr_review'
+               AND we.terminal_cause IS NULL
                AND CAST(we.created_at AS INTEGER) >= ?2
                AND {dead}
              ORDER BY we.created_at DESC, we.id DESC"

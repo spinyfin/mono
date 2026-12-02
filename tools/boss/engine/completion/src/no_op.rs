@@ -429,56 +429,56 @@ impl WorkerCompletionHandler {
         .await
     }
 
-    /// Finalize a fatal Stop whose driver reported a provider quota /
-    /// exhausted-limit signal. The run error and attention name the driver,
-    /// the provider's own message, and the reset time — not "unrecoverable
-    /// error". Other fatal errors keep
+    /// Requeue a provider-limited Stop while preserving the provider message
+    /// and reset on the ended run. Other fatal errors keep
     /// [`Self::finalize_driver_terminal_error`].
     pub(super) async fn finalize_driver_quota_exhausted(
         &self,
         execution: &crate::work::WorkExecution,
         recovered: &crate::stop::RecoveredFatalDriverDetail,
     ) -> StopOutcome {
-        let driver_name = recovered.driver_name.as_deref().unwrap_or("worker");
-        let reset_line = recovered
-            .signal
-            .as_ref()
-            .and_then(|signal| signal.reset_epoch_s)
-            .map(|epoch| {
-                format!(
-                    "\n\n**Quota resets at:** {}",
-                    boss_engine_utils::iso8601::format_epoch_iso8601(epoch)
-                )
-            })
-            .unwrap_or_default();
-        let body = format!(
-            "The worker's {driver_name} driver reported that the provider quota is exhausted, \
-             so the engine failed this execution instead of retrying on the same entitlement.\n\n\
-             **Provider message:**\n\n{message}\n{reset_line}\n\
-             The execution's cube lease and worker slot have been released.",
-            message = recovered
-                .signal
-                .as_ref()
-                .map(|signal| signal.provider_message.as_str())
-                .unwrap_or(recovered.raw.as_str()),
-        );
-        let title = format!("{driver_name} model quota is exhausted; resolve after the quota resets");
-        self.finalize_pane_parked_failure(
-            execution,
-            &recovered.detail,
-            PaneParkedFailure::builder()
-                .teardown_reason("driver_quota_exhausted")
-                .attention_kind(DRIVER_TERMINAL_ERROR_ATTENTION_KIND)
-                .attention_title(title.as_str())
-                .attention_body(body)
-                .publish_event("worker_driver_quota_exhausted")
-                .log_label("driver quota exhausted")
-                .outcome(StopOutcome::DriverTerminalError {
-                    detail: recovered.detail.clone(),
-                })
-                .build(),
+        let Some(signal) = &recovered.signal else {
+            return self.finalize_driver_terminal_error(execution, &recovered.raw).await;
+        };
+        let driver = recovered.driver_name.as_deref().unwrap_or("worker");
+        let detail = format!("Requeued after {driver} provider limit: {}", recovered.detail);
+        let teardown = self.begin_teardown(&execution.id);
+        match self
+            .work_db
+            .requeue_provider_limit(&execution.id, driver, signal, recovered.now_epoch_s, &detail)
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => return StopOutcome::AlreadyTerminal,
+            Err(err) => {
+                tracing::error!(execution_id = %execution.id, ?err, "could not requeue provider-limited worker");
+                return StopOutcome::DbError;
+            }
+        }
+        self.staged_pr_urls.forget(&execution.id);
+        self.nudge_breaker.forget(&execution.id);
+        self.build_wait_tracker.forget(&execution.id);
+        self.background_children_tracker.forget(&execution.id);
+        self.hold_registry.release(&execution.id);
+        crate::structured_output::clear_all(&self.structured_output_dir, &execution.id);
+        self.finish_worker_teardown(
+            &execution.id,
+            &execution.work_item_id,
+            execution.cube_lease_id.as_deref(),
+            execution.workspace_path.as_deref().map(std::path::Path::new),
+            "provider_limit_requeued",
+            teardown,
         )
-        .await
+        .await;
+        self.publisher
+            .publish(
+                &execution.id,
+                &execution.work_item_id,
+                "orphaned",
+                "provider_limit_requeued",
+            )
+            .await;
+        self.publisher.kick_scheduler();
+        StopOutcome::ProviderLimitRequeued { detail }
     }
 
     /// Finalize a completed remote worker whose structured-output artifact

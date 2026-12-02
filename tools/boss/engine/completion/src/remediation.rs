@@ -316,6 +316,7 @@ impl WorkerCompletionHandler {
             // failed too rather than leaving it `running` forever; there is
             // no live worker left to retrigger or push anything.
             StopOutcome::DriverTerminalError { .. } | StopOutcome::RemoteCollectionFailed { .. } => true,
+            StopOutcome::ProviderLimitRequeued { .. } => false,
             // The terminal PR-detection/nudge/park decision was withheld for
             // this boundary because a probe was just delivered — the
             // worker's turn loop is still live and will produce another
