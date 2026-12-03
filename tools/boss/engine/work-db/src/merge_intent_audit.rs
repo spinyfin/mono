@@ -130,7 +130,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
                 json_object('event', {event}, 'intent_id', NEW.id, 'pr_url', NEW.pr_url,
                             'head_sha', {head}, 'surface', 'engine_internal'),
                 COALESCE((SELECT actor FROM task_status_audit_context), 'engine'),
-                strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                strftime('%s', 'now'),
                 COALESCE((SELECT basis FROM task_status_audit_context), {path}), {reason}, {detail});
              END;"
         ))?;
@@ -144,7 +144,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
             json_object('event', 'historical_state', 'intent_id', id, 'pr_url', pr_url,
                         'head_sha', COALESCE(decided_head_sha, approved_head_sha),
                         'surface', 'unknown', 'status', status),
-            'unknown', strftime('%Y-%m-%dT%H:%M:%fZ', CAST(COALESCE(ended_at, created_at) AS INTEGER), 'unixepoch'),
+            'unknown', CAST(CAST(COALESCE(ended_at, created_at) AS INTEGER) AS TEXT),
             'merge_intent_audit::migrate', reason, detail, 1
          FROM merge_intents mi WHERE NOT EXISTS (
             SELECT 1 FROM task_status_audit a WHERE a.work_item_id = mi.work_item_id
@@ -232,7 +232,7 @@ impl WorkDb {
                 (work_item_id, property, new_value, actor, changed_at, basis, reason_code, detail)
              SELECT id, 'merge_intent',
                 json_object('event', ?2, 'pr_url', pr_url, 'head_sha', COALESCE(?8, pr_head_sha),
-                            'surface', ?5), ?4, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?6, ?3, ?7
+                            'surface', ?5), ?4, strftime('%s', 'now'), ?6, ?3, ?7
              FROM tasks WHERE id = ?1 AND (?2 NOT IN ('deferred', 'dequeued') OR NOT EXISTS (
                 SELECT 1 FROM task_status_audit WHERE id = (
                     SELECT MAX(id) FROM task_status_audit WHERE work_item_id = ?1 AND property = 'merge_intent')
@@ -262,13 +262,13 @@ impl WorkDb {
             for (name, index) in [
                 ("work_item_id", 1),
                 ("actor", 3),
-                ("timestamp", 4),
                 ("code_path", 5),
                 ("reason", 6),
                 ("detail", 7),
             ] {
                 event[name] = serde_json::to_value(row.get::<_, Option<String>>(index)?)?;
             }
+            event["timestamp"] = serde_json::to_value(format_audit_timestamp(row.get::<_, Option<String>>(4)?))?;
             batch.push((id, event));
         }
         drop(rows);
@@ -286,6 +286,19 @@ impl WorkDb {
         }
         Ok(())
     }
+}
+
+/// Convert the ledger's decimal Unix epoch-seconds `changed_at` to RFC 3339
+/// UTC for emitted forensic-log events, passing through any non-numeric value.
+fn format_audit_timestamp(raw: Option<String>) -> Option<String> {
+    raw.map(|value| {
+        value
+            .parse::<i64>()
+            .ok()
+            .and_then(|secs| chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0))
+            .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+            .unwrap_or(value)
+    })
 }
 
 #[cfg(test)]

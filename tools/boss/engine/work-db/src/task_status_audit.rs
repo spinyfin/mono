@@ -497,8 +497,9 @@ const ITEM_EVER_RAN_ON_TASK_SQL: &str = "EXISTS (
 
 impl WorkDb {
     /// The recorded history of one task, oldest first: its `deferred` /
-    /// `autostart` changes, every execution abandonment, and the status moves
-    /// that happened in the same operation as one of those.
+    /// `autostart` changes, every execution abandonment, `merge_intent`
+    /// lifecycle events, and the status moves that happened in the same
+    /// operation as a flag change or abandonment.
     pub fn list_task_field_audit(&self, work_item_id: &str) -> Result<Vec<boss_protocol::TaskFieldAuditRow>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(

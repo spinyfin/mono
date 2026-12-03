@@ -83,7 +83,7 @@ fn observations_survive_restart_and_failed_emission_retries() {
     let events: Vec<_> = history.iter().filter(|row| row.property == "merge_intent").collect();
     assert_eq!(events.len(), 2, "unchanged deferral is coalesced");
     assert_eq!(events[0].actor, "human");
-    assert!(events[0].changed_at.ends_with('Z'));
+    assert_epoch_seconds(&events[0].changed_at);
     let mut attempted = 0;
     assert!(
         db.emit_merge_intent_audit(|_| {
@@ -106,6 +106,12 @@ fn observations_survive_restart_and_failed_emission_retries() {
     assert_eq!(emitted.len(), 2);
     assert_eq!(emitted[0]["surface"], "app_button");
     assert_eq!(emitted[0]["code_path"], "handler request=one");
+    let ts = emitted[0]["timestamp"].as_str().unwrap();
+    assert!(
+        ts.ends_with('Z'),
+        "emitted forensic timestamp should be UTC ISO-8601: {ts}"
+    );
+    chrono::DateTime::parse_from_rfc3339(ts).unwrap();
     assert!(emitted[0]["audit_id"].as_i64().unwrap() < emitted[1]["audit_id"].as_i64().unwrap());
     db.emit_merge_intent_audit(|_| panic!("already emitted")).unwrap();
     drop(dir);
@@ -167,7 +173,7 @@ fn rollback_and_task_trigger_clears_are_recorded_atomically() {
         .iter()
         .find(|row| row.reason_code.as_deref() == Some("moved_out_of_review"))
         .unwrap();
-    assert!(ended.basis.contains("update") || ended.basis == "merge_intents_follow_task");
+    assert_eq!(ended.basis, "update_task");
     let event: serde_json::Value = serde_json::from_str(ended.new_value.as_deref().unwrap()).unwrap();
     assert_eq!(event["event"], "cleared");
     assert_eq!(event["head_sha"], "head-a");
@@ -176,26 +182,218 @@ fn rollback_and_task_trigger_clears_are_recorded_atomically() {
 #[test]
 fn upgrade_preserves_old_intents_without_inventing_callers_and_is_idempotent() {
     let (_dir, db, task) = fixture();
+    let merged_product = crate::test_support::create_test_product_named(&db, "Merged audit");
+    let merged_task = crate::test_support::create_test_chore_manual(&db, merged_product.id, "Merged");
+    let merged_pr = "https://github.com/example/repo/pull/2";
+    db.update_work_item(
+        &merged_task.id,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            pr_url: Some(merged_pr.into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let conn = db.connect().unwrap();
     drop_for_upgrade_test(&conn);
     drop(conn);
-    db.record_waiting_merge_intent(&task, "https://github.com/example/repo/pull/1", "old-head")
+    let waiting_intent = db
+        .record_waiting_merge_intent(&task, "https://github.com/example/repo/pull/1", "old-head")
+        .unwrap();
+    db.record_merge_intent(&merged_task.id, merged_pr, Some("approved-head"))
+        .unwrap();
+    db.retire_github_merge_intent(&merged_task.id, merged_pr, "merged")
+        .unwrap();
+    let merged_ended_at: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT ended_at FROM merge_intents WHERE work_item_id = ?1",
+            [&merged_task.id],
+            |row| row.get(0),
+        )
         .unwrap();
     let path = db.path().to_path_buf();
     drop(db);
     let db = WorkDb::open(path.clone()).unwrap();
     drop(db);
     let db = WorkDb::open(path).unwrap();
-    let events: Vec<_> = db
+
+    let waiting_events: Vec<_> = db
         .list_task_field_audit(&task)
         .unwrap()
         .into_iter()
         .filter(|row| row.property == "merge_intent")
         .collect();
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].actor, "unknown");
-    assert!(events[0].age_is_lower_bound);
-    let event: serde_json::Value = serde_json::from_str(events[0].new_value.as_deref().unwrap()).unwrap();
-    assert_eq!(event["event"], "historical_state");
-    assert_eq!(event["head_sha"], "old-head");
+    assert_eq!(waiting_events.len(), 1);
+    assert_eq!(waiting_events[0].actor, "unknown");
+    assert!(waiting_events[0].age_is_lower_bound);
+    assert_eq!(waiting_events[0].reason_code.as_deref(), Some("waiting_for_checks"));
+    assert_eq!(waiting_events[0].changed_at, waiting_intent.requested_at);
+    assert_epoch_seconds(&waiting_events[0].changed_at);
+    let waiting_payload: serde_json::Value =
+        serde_json::from_str(waiting_events[0].new_value.as_deref().unwrap()).unwrap();
+    assert_eq!(waiting_payload["event"], "historical_state");
+    assert_eq!(waiting_payload["status"], "active");
+    assert_eq!(waiting_payload["head_sha"], "old-head");
+
+    let merged_events: Vec<_> = db
+        .list_task_field_audit(&merged_task.id)
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.property == "merge_intent")
+        .collect();
+    assert_eq!(merged_events.len(), 1);
+    assert_eq!(merged_events[0].actor, "unknown");
+    assert!(merged_events[0].age_is_lower_bound);
+    assert_eq!(merged_events[0].reason_code.as_deref(), Some("merged"));
+    assert_eq!(merged_events[0].changed_at, merged_ended_at);
+    assert_epoch_seconds(&merged_events[0].changed_at);
+    let merged_payload: serde_json::Value =
+        serde_json::from_str(merged_events[0].new_value.as_deref().unwrap()).unwrap();
+    assert_eq!(merged_payload["event"], "historical_state");
+    assert_eq!(merged_payload["status"], "merged");
+    assert_eq!(merged_payload["head_sha"], "approved-head");
+}
+
+#[test]
+fn merge_events_keep_epoch_seconds_in_ledger_and_preserve_stuck_report_age() {
+    let (_dir, db, task) = fixture();
+    let pr = "https://github.com/example/repo/pull/1";
+    db.record_merge_intent(&task, pr, Some("head-fresh")).unwrap();
+    db.observe_merge_lifecycle(&task, "deferred", "waiting_for_review");
+
+    let rows: Vec<_> = db
+        .list_task_field_audit(&task)
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.property == "merge_intent")
+        .collect();
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        assert_epoch_seconds(&row.changed_at);
+    }
+
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let report = db.stuck_report(0, now, &|_| false).unwrap();
+    let entry = report
+        .rows
+        .iter()
+        .find(|row| row.work_item_id == task)
+        .expect("in-review item present in unfiltered stuck report");
+    assert!(
+        entry.age_in_state_secs < 60,
+        "fresh merge event must not inflate stuck_report age (got {}s)",
+        entry.age_in_state_secs
+    );
+    assert!(
+        db.stuck_report(3600, now, &|_| false)
+            .unwrap()
+            .rows
+            .iter()
+            .all(|row| row.work_item_id != task),
+        "fresh in-review item must not pass a 1-hour minimum-age filter"
+    );
+
+    let mut emitted = Vec::new();
+    db.emit_merge_intent_audit(|event| {
+        emitted.push(event.clone());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(emitted.len(), 2);
+    for event in &emitted {
+        let ts = event["timestamp"].as_str().unwrap();
+        assert!(ts.ends_with('Z'), "expected UTC ISO-8601 timestamp, got {ts}");
+        chrono::DateTime::parse_from_rfc3339(ts).unwrap();
+    }
+}
+
+#[test]
+fn every_lifecycle_trigger_maps_event_reason_head_sha_and_epoch_timestamp() {
+    let (_dir, db, task) = fixture();
+    let pr = "https://github.com/example/repo/pull/1";
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET pr_head_sha = 'task-head' WHERE id = ?1", [&task])
+        .unwrap();
+
+    // 1. accepted + waiting (record_waiting_merge_intent inserts active then marks waiting_for_checks)
+    db.record_waiting_merge_intent(&task, pr, "approved-head").unwrap();
+    // 2. dequeued
+    let dequeue_at = boss_engine_utils::epoch_time::now_epoch_secs() + 10;
+    db.note_merge_intent_left_queue(&task, pr, "failed_checks", dequeue_at)
+        .unwrap();
+    // 3. github_submitted
+    db.record_github_merge_intent(
+        GithubMergeIntentInsertInput::builder()
+            .work_item_id(&task)
+            .pr_url(pr)
+            .head_sha("gh-head")
+            .build(),
+        "queued",
+    )
+    .unwrap();
+    // 4. github_outcome + ended (retiring as merged ends both github_merge_intents and merge_intents)
+    assert!(db.retire_github_merge_intent(&task, pr, "merged").unwrap());
+    // 5. trunk_recorded
+    let trunk = db
+        .insert_trunk_merge_intent(
+            TrunkMergeIntentInsertInput::builder()
+                .work_item_id(&task)
+                .pr_url(pr)
+                .pr_number(1)
+                .repo("example/repo")
+                .target_branch("main")
+                .build(),
+        )
+        .unwrap()
+        .expect("trunk intent inserted");
+    // 6. trunk_resubmitted (while last_trunk_state is still NULL so trunk_state does not also fire)
+    assert!(db.record_trunk_merge_intent_resubmit(&trunk.id).unwrap().is_some());
+    // 7. trunk_state
+    assert!(db.record_trunk_merge_intent_state(&trunk.id, "testing").unwrap());
+    // 8. trunk_outcome
+    assert!(db.retire_trunk_merge_intent(&trunk.id, "merged").unwrap());
+
+    let expected: &[(&str, &str, &str)] = &[
+        ("accepted", "active", "approved-head"),
+        ("deferred", "waiting_for_checks", "approved-head"),
+        ("dequeued", "failed_checks", "task-head"),
+        ("enqueued", "github_accepted", "gh-head"),
+        ("merged", "merged", "task-head"),
+        ("merged", "merged", "task-head"),
+        ("attempt_recorded", "trunk_submission_pending", "task-head"),
+        ("enqueued", "trunk_resubmitted", "task-head"),
+        ("queue_state", "testing", "task-head"),
+        ("merged", "merged", "task-head"),
+    ];
+
+    let rows: Vec<_> = db
+        .list_task_field_audit(&task)
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.property == "merge_intent")
+        .collect();
+    assert_eq!(rows.len(), expected.len());
+    for (row, (want_event, want_reason, want_head)) in rows.iter().zip(expected) {
+        let payload: serde_json::Value = serde_json::from_str(row.new_value.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["event"].as_str(), Some(*want_event));
+        assert_eq!(row.reason_code.as_deref(), Some(*want_reason));
+        assert_eq!(payload["head_sha"].as_str(), Some(*want_head));
+        assert_epoch_seconds(&row.changed_at);
+    }
+}
+
+fn assert_epoch_seconds(value: &str) {
+    assert!(
+        !value.is_empty() && value.chars().all(|c| c.is_ascii_digit()),
+        "changed_at must be decimal Unix epoch seconds, got {value:?}"
+    );
+    let secs: i64 = value.parse().unwrap();
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    assert!(
+        (now - secs).abs() < 300,
+        "changed_at {secs} should be near current epoch {now}"
+    );
 }
