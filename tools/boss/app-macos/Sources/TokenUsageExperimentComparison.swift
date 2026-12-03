@@ -897,11 +897,10 @@ enum ExperimentComparisonBuilder {
     ) -> [ExperimentComparisonRow] {
         let hasDeltas = deltas != nil
         let reasons = OutcomeUnknownReasons.experiment
-        let stages = Set((treatment?.stageTokens ?? []).map(\.stage))
-            .union((control?.stageTokens ?? []).map(\.stage))
-            .union((deltas?.stageTokens ?? []).map(\.stage))
-        var orderedStages = stages.sorted()
-        if let primaryStage, stages.contains(primaryStage) {
+        var seenStages = Set<String>()
+        var orderedStages = ((treatment?.stageTokens ?? []) + (control?.stageTokens ?? [])
+            + (deltas?.stageTokens ?? [])).map(\.stage).filter { seenStages.insert($0).inserted }
+        if let primaryStage, seenStages.contains(primaryStage) {
             orderedStages.removeAll { $0 == primaryStage }
             orderedStages.insert(primaryStage, at: 0)
         }

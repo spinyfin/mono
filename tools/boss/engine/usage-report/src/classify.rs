@@ -363,8 +363,8 @@ pub fn spend_class(kind: &str) -> SpendClass {
 /// How a driver's token classes read once [`normalise_run_tokens`] has been
 /// applied: whether `input` excludes cache reads (`Net`). Every driver the
 /// engine runs reports (or is normalised to) net, so a sum of the four classes
-/// counts each token once. `Gross` is no longer produced here; it stays on the
-/// wire enum for compatibility. See `tools/boss/docs/run-token-usage.md`.
+/// counts each token once. No driver maps to `Gross`; the variant remains on the
+/// wire enum so older peers can decode it. See `tools/boss/docs/run-token-usage.md`.
 pub fn input_convention(driver: Option<&str>) -> InputConvention {
     match driver {
         Some(DRIVER_SLUG_CLAUDE | DRIVER_SLUG_GROK | DRIVER_SLUG_AGY | DRIVER_SLUG_CODEX) => InputConvention::Net,
