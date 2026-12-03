@@ -13,6 +13,8 @@ mod batched_search;
 mod blocked_recovery;
 #[path = "compose_prompt_tests/blocking_waits.rs"]
 mod blocking_waits;
+#[path = "compose_prompt_tests/ci_as_build.rs"]
+mod ci_as_build;
 #[path = "compose_prompt_tests/invocation.rs"]
 mod invocation;
 #[path = "compose_prompt_tests/non_bazel_gate.rs"]

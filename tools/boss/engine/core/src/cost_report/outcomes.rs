@@ -344,6 +344,10 @@ fn compute_deltas(
             treatment.median_time_to_merge_secs,
             control.median_time_to_merge_secs,
         ))
+        .maybe_median_time_to_ready_secs(delta(
+            treatment.median_time_to_ready_secs,
+            control.median_time_to_ready_secs,
+        ))
         .maybe_revisions_per_family(delta(treatment.revisions_per_family, control.revisions_per_family))
         .maybe_revisions_per_merged_pr(delta(
             treatment.revisions_per_merged_pr,
@@ -500,6 +504,15 @@ pub(super) fn metrics(cohort: &[&FamilyOutcomeRecord]) -> FamilyOutcomeMetrics {
             merged_at.checked_sub(opened).filter(|&secs| secs >= 0)
         })
         .collect();
+    // Start-to-ready needs no merge, so it covers open families too.
+    let mut time_to_ready_secs: Vec<i64> = cohort
+        .iter()
+        .filter_map(|family| {
+            let opened = family.opened_at_epoch_s?;
+            let ready = family.first_green_at_epoch_s?;
+            ready.checked_sub(opened).filter(|&secs| secs >= 0)
+        })
+        .collect();
 
     let mut cost = RunFold::default();
     let mut gaps = BTreeSet::new();
@@ -555,6 +568,7 @@ pub(super) fn metrics(cohort: &[&FamilyOutcomeRecord]) -> FamilyOutcomeMetrics {
         .maybe_ci_fix_loops_per_family(ratio(ci_fix_loops, families))
         .maybe_median_ci_fix_loops_per_family(median(&mut ci_fix_counts))
         .maybe_median_time_to_merge_secs(median(&mut time_to_merge_secs))
+        .maybe_median_time_to_ready_secs(median(&mut time_to_ready_secs))
         .maybe_revisions_per_family(ratio(revisions_all, families))
         .maybe_revisions_per_merged_pr(ratio(revisions_before_merge, merged_families))
         .maybe_review_batches_per_pr(ratio(review_batches, families))
@@ -656,7 +670,7 @@ fn notes(
     notes.extend([
         "Per-driver rows group families by the driver of the family's first launched execution; later executions in the family may have run on another driver.".into(),
         "First-attempt CI is the first terminal CI result on the first head published after the family's first launch. Unobserved families are left out of the rate, with the denominator shown. CI-fix loops count launched CI-fix revisions and `ci_remediation` executions per family, merged or not.".into(),
-        "Revisions per family, review batches and review findings are over every family, merged or not. Revisions per merged PR, post-merge follow-ups and median time to merge (first launch to merge) are over merged families only.".into(),
+        "Revisions per family, review batches and review findings are over every family, merged or not. Revisions per merged PR, post-merge follow-ups and median time to merge (first launch to merge) are over merged families only. Median time to ready (first launch to the first poll that saw the family ready for review: green CI on a head the family published, root in review, no open revision, no block, mergeable PR) is over every family that reached it, merged or not; the review-ready flag is derived on read and never stored, so the ledger re-evaluates it at each PR poll.".into(),
         "Tokens, output tokens and cache-read tokens per merged family average only merged families whose every run, up to the merge, recorded that figure, with excluded counts reported; missing classes and unmeasured runs are never priced as zero. The median and the trimmed mean (highest and lowest 10% of families dropped, rounded down) are over the same families; one runaway family moves the mean but not them. Per-stage means count a family that ran nothing in a stage as zero, so they add up to the mean. Post-merge reviews run after the merge and are not in these figures: read them with `boss cost rows`.".into(),
     ]);
     notes
@@ -981,6 +995,36 @@ mod tests {
         // Batches and findings: over every family, merged or not.
         assert_eq!(treatment.review_batches_per_pr, Some(4.0 / 3.0));
         assert_eq!(treatment.review_findings_per_pr, Some(2.0));
+    }
+
+    #[test]
+    fn median_time_to_ready_covers_open_families_and_skips_missing_or_negative_durations() {
+        let timed = |opened: Option<i64>, green: Option<i64>, merged: bool| {
+            let mut record = family(&[arm_val("treatment")]);
+            record.opened_at_epoch_s = opened;
+            record.first_green_at_epoch_s = green;
+            record.merged = merged;
+            record
+        };
+        // Valid: 600 (merged), 120 (open), 0 (open) -> median 120. Negative skew
+        // and families with no green CI or no start are left out.
+        let outcomes = build_experiment_outcomes(
+            Some("alpha"),
+            &[
+                timed(Some(100), Some(700), true),
+                timed(Some(100), Some(220), false),
+                timed(Some(100), Some(100), false),
+                timed(Some(500), Some(100), true),
+                timed(Some(100), None, true),
+                timed(None, Some(500), true),
+            ],
+        );
+        assert_eq!(
+            arm(&outcomes, "treatment").outcomes.median_time_to_ready_secs,
+            Some(120.0)
+        );
+        let outcomes = build_experiment_outcomes(Some("alpha"), &[timed(Some(1), None, true)]);
+        assert_eq!(arm(&outcomes, "treatment").outcomes.median_time_to_ready_secs, None);
     }
 
     #[test]

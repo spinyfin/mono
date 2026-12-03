@@ -244,6 +244,16 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 - **Outcome so far:** none. Too few families enrolled during the hour it ran for any outcome. Read this paused experiment on output tokens and cache-read tokens per merged family per arm in `boss cost experiment terse_worker_output` and the Token Usage window's Experiments tab.
 - **Decision:** **Paused**, 2026-12-02 (about 21:10 CT), by the repo owner. The directive is inserted into the worker prompt body. In a controlled offline Codex test (codex-cli 0.169.0, gpt-6-astra, 3 runs per arm), the directive only roughly halved narration when placed in the prompt (47 → 24 words between tool calls). Delivered as developer instructions, it eliminated narration (0 words in 3 of 3 runs).
 
+<a id="ci_as_build"></a>
+
+### `ci_as_build`
+
+- **Lane:** `worker_prompt` (registered after `blocking_waits` and `terse_worker_output`, so it is held while either is on).
+- **What it is:** in Bazel repositories with Buildkite CI, treated implementation and conflict-resolution workers skip the full local build and test before pushing; they push and monitor the PR's CI as their build, fixing failures in the same session until it is green. See [`token-experiments.md`](token-experiments.md#ci_as_build).
+- **Status:** registered, `off` (ships inert). The owner switches `ci_as_build` on to start a split.
+- **Outcome so far:** none.
+- **Decision:** none. Compare median time to ready (first poll that saw the PR ready for review) and tokens per merged family per arm, within one driver only.
+
 ## Not yet registered
 
 ### Open pull requests

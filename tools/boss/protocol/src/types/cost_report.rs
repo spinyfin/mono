@@ -468,6 +468,15 @@ pub struct FamilyOutcomeMetrics {
     /// (`merged_at`), over merged families with a valid non-negative duration.
     #[serde(default)]
     pub median_time_to_merge_secs: Option<f64>,
+    /// Median seconds from a family's first launch (`opened_at`) to the first
+    /// first moment the family was ready for review (`first_green_at`), over
+    /// every family that reached one, merged or still open, with a valid
+    /// non-negative duration. The review-ready flag is derived when the board is
+    /// read and never stored, so the ledger stamps the first PR poll that sees
+    /// the same conditions the flag requires: CI green on a head the family
+    /// published, the root in review, no open revision, no block, a mergeable PR.
+    #[serde(default)]
+    pub median_time_to_ready_secs: Option<f64>,
     /// Mean revisions per family over every family (open and merged); distinct
     /// from [`Self::revisions_per_merged_pr`].
     #[serde(default)]
@@ -543,6 +552,8 @@ pub struct ExperimentOutcomeDeltas {
     pub median_ci_fix_loops_per_family: Option<f64>,
     #[serde(default)]
     pub median_time_to_merge_secs: Option<f64>,
+    #[serde(default)]
+    pub median_time_to_ready_secs: Option<f64>,
     #[serde(default)]
     pub revisions_per_family: Option<f64>,
     #[serde(default)]

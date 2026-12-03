@@ -12,6 +12,8 @@
 //! | `first_head`    | the first head published after that                                     |
 //! | `first_ci`      | the first terminal CI result on `first_head`: `success` or `fail`       |
 //! | `merged_at`     | the merge, from the merge poller or a worker that finds its PR merged   |
+//! | `first_green_at`| the first moment the family was ready for review: CI green on a head published after `baseline_head`, with the root in review, no open revision, no block and a mergeable PR; epoch seconds |
+//! | `green_tracked` | `1` for a family opened after `first_green_at` existed; older families stay `0` and are never stamped |
 //!
 //! It is the Sol comparison's ledger (`sol_pr_outcomes`) opened for every family
 //! instead of the Sol-eligible ones. It is a second table, not a shared one,
@@ -30,10 +32,12 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::cost_report_db::{COST_RECORD_COLUMNS, map_staged_cost_run_record};
+use crate::schema_init::table_has_column;
 use boss_engine_storage_values::{CostRunRecord, FamilyOutcomeRecord, RecordedLaunchArm};
 use boss_protocol::CREATED_VIA_CI_FIX_PREFIX;
 
 pub(crate) const MIGRATION_ID: &str = "20261127_2200_pr_family_outcomes";
+pub(crate) const FIRST_GREEN_MIGRATION_ID: &str = "20261203_0100_family_outcomes_first_green_at";
 
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -47,6 +51,21 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             merged_at     TEXT
          )",
     )?;
+    Ok(())
+}
+
+/// Add `first_green_at` (when the family first became ready for review) and
+/// `green_tracked` (whether the family was opened late enough to be measured).
+/// Families opened before these columns existed keep `green_tracked = 0`: their
+/// start is not comparable, so they are left out of the start-to-ready
+/// comparison, not back-filled by the next poll.
+pub(crate) fn migrate_first_green_at(conn: &Connection) -> Result<()> {
+    if !table_has_column(conn, "pr_family_outcomes", "first_green_at")? {
+        conn.execute_batch("ALTER TABLE pr_family_outcomes ADD COLUMN first_green_at TEXT")?;
+    }
+    if !table_has_column(conn, "pr_family_outcomes", "green_tracked")? {
+        conn.execute_batch("ALTER TABLE pr_family_outcomes ADD COLUMN green_tracked INTEGER NOT NULL DEFAULT 0")?;
+    }
     Ok(())
 }
 
@@ -93,8 +112,8 @@ pub(crate) fn open_at_first_launch(
         return Ok(());
     }
     conn.execute(
-        "INSERT OR IGNORE INTO pr_family_outcomes (work_item_id, opened_at, first_driver, baseline_head)
-         VALUES (?1, ?2, ?3, ?4)",
+        "INSERT OR IGNORE INTO pr_family_outcomes (work_item_id, opened_at, first_driver, baseline_head, green_tracked)
+         VALUES (?1, ?2, ?3, ?4, 1)",
         params![root, now, driver, head],
     )?;
     Ok(())
@@ -113,6 +132,58 @@ pub(crate) fn record_merge(conn: &Connection, work_item_id: &str, now: &str) -> 
 /// launch never counts. Two primary-key updates for a family with no row.
 pub(crate) fn observe_ci(conn: &Connection, item: &str, head: Option<&str>, state: &str) -> Result<()> {
     ledger_observe_ci(conn, "pr_family_outcomes", item, head, state)
+}
+
+/// Stamp the first moment the family was ready for review: CI observed green
+/// on a head published after the family's first launch, *and* the family
+/// satisfies the same conditions the board's ready-for-review flag requires
+/// (`review_section::is_ready_ignoring_mergeability` plus a `mergeable` PR):
+/// the root is `in_review` with a PR, is not blocked, and has no revision that
+/// can still change the PR (`todo`, `active` or `blocked`). A green CI while the
+/// worker is still running, or while a revision is open, is not readiness.
+///
+/// Readiness is derived when the board is read and never stored, so this is
+/// evaluated at every PR poll: the stamp lands on the first poll that sees the
+/// family ready, which is at most one poll interval after readiness began. A
+/// head that existed at the first launch never counts, a later poll does not
+/// move the stamp, and a family opened before `green_tracked` existed is never
+/// stamped. A no-op for a family with no row. `mergeable` is the mergeability
+/// the poll is about to store.
+pub(crate) fn observe_green(
+    conn: &Connection,
+    item: &str,
+    head: Option<&str>,
+    state: &str,
+    mergeable: &str,
+    now: &str,
+) -> Result<()> {
+    let Some(head) = head else { return Ok(()) };
+    if state != "success" || !mergeable.eq_ignore_ascii_case("mergeable") {
+        return Ok(());
+    }
+    let root = chain_helpers::chain_root(conn, item)?;
+    conn.execute(
+        "UPDATE pr_family_outcomes SET first_green_at = ?3
+         WHERE work_item_id = ?1 AND first_green_at IS NULL AND green_tracked = 1
+           AND ?2 IS NOT baseline_head
+           AND EXISTS (
+               SELECT 1 FROM tasks t
+               WHERE t.id = ?1 AND t.deleted_at IS NULL AND t.status = 'in_review'
+                 AND t.pr_url IS NOT NULL AND t.blocked_reason IS NULL
+           )
+           AND NOT EXISTS (
+               WITH RECURSIVE open_revisions(id) AS (
+                   SELECT id FROM tasks WHERE parent_task_id = ?1 AND kind = 'revision' AND deleted_at IS NULL
+                   UNION
+                   SELECT c.id FROM tasks c JOIN open_revisions r ON c.parent_task_id = r.id
+                   WHERE c.kind = 'revision' AND c.deleted_at IS NULL
+               )
+               SELECT 1 FROM tasks r JOIN open_revisions o ON o.id = r.id
+               WHERE r.status IN ('todo', 'active', 'blocked')
+           )",
+        params![root, head, now],
+    )?;
+    Ok(())
 }
 
 /// Stamp merge on `table` (`pr_family_outcomes` or `sol_pr_outcomes`).
@@ -177,12 +248,15 @@ fn family_cte_of_bound_roots() -> String {
     family_cte("SELECT value FROM json_each(?1)")
 }
 
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 struct LedgerFamily {
     root: String,
     opened_at_epoch_s: Option<i64>,
     first_driver: Option<String>,
     first_ci: Option<bool>,
     merged_at: Option<String>,
+    first_green_at_epoch_s: Option<i64>,
 }
 
 #[work_db_boundary::instrument]
@@ -238,6 +312,7 @@ fn map_ledger_family(row: &rusqlite::Row<'_>) -> rusqlite::Result<LedgerFamily> 
         first_driver: row.get(2)?,
         first_ci: row.get::<_, Option<String>>(3)?.map(|state| state == "success"),
         merged_at: row.get(4)?,
+        first_green_at_epoch_s: row.get::<_, Option<String>>(5)?.and_then(|at| at.parse::<i64>().ok()),
     })
 }
 
@@ -249,7 +324,7 @@ pub(crate) fn read_family_outcomes(
 ) -> Result<Vec<FamilyOutcomeRecord>> {
     let families: Vec<LedgerFamily> = conn
         .prepare(
-            "SELECT o.work_item_id, o.opened_at, o.first_driver, o.first_ci, o.merged_at
+            "SELECT o.work_item_id, o.opened_at, o.first_driver, o.first_ci, o.merged_at, o.first_green_at
              FROM pr_family_outcomes o JOIN tasks root ON root.id = o.work_item_id
              WHERE root.pr_url IS NOT NULL AND root.deleted_at IS NULL
                AND (?1 IS NULL OR CAST(o.opened_at AS INTEGER) >= ?1)
@@ -274,7 +349,7 @@ pub(crate) fn read_family_outcomes_for_roots(
     let ids = query_ensure::id_array(roots);
     let families: Vec<LedgerFamily> = conn
         .prepare(
-            "SELECT o.work_item_id, o.opened_at, o.first_driver, o.first_ci, o.merged_at
+            "SELECT o.work_item_id, o.opened_at, o.first_driver, o.first_ci, o.merged_at, o.first_green_at
              FROM pr_family_outcomes o JOIN tasks root ON root.id = o.work_item_id
              WHERE o.work_item_id IN (SELECT value FROM json_each(?1))
                AND root.pr_url IS NOT NULL AND root.deleted_at IS NULL
@@ -444,6 +519,7 @@ fn read_family_outcomes_for_ledger(
                 .merged(merged)
                 .maybe_merged_at_epoch_s(merged_at_epoch_s)
                 .maybe_first_ci(family.first_ci)
+                .maybe_first_green_at_epoch_s(family.first_green_at_epoch_s)
                 .ci_fix_loops(ci_fix_loops)
                 .revisions(revisions.remove(&root).unwrap_or(0))
                 .review_batches(review_batches.remove(&root).unwrap_or(0))

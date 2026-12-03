@@ -39,15 +39,32 @@ pub fn boundaries_and_probes_fragment() -> &'static str {
      human reviewer — short, specific answers.\n"
 }
 
+/// The post-rebase verification sentence every worker gets by default.
+const AFTER_REBASE_BUILD_SENTENCE: &str = "After a rebase, re-run the builds and tests affected by the upstream changes and conflict resolutions before pushing, even when the rebase looked clean.";
+
+/// The post-rebase sentence for a `ci_as_build` treated run: resolve, push, and let the PR's CI run be the build.
+const AFTER_REBASE_CI_AS_BUILD_SENTENCE: &str = "After a rebase, do not re-run the full builds and tests before pushing: push the rebased branch and treat the PR's CI run as the build, as the \"CI is your build\" section of this prompt describes. Building or testing an individual target while you resolve a conflict is fine.";
+
 /// Publication-time freshness check shared by PR-producing briefs and driver rules.
 pub fn prepush_rebase_fragment() -> String {
+    prepush_rebase_fragment_for(false)
+}
+
+/// [`prepush_rebase_fragment`], with the post-rebase build-and-test sentence
+/// replaced by the `ci_as_build` treatment's when `ci_as_build` is set.
+pub fn prepush_rebase_fragment_for(ci_as_build: bool) -> String {
+    let after_rebase = if ci_as_build {
+        AFTER_REBASE_CI_AS_BUILD_SENTENCE
+    } else {
+        AFTER_REBASE_BUILD_SENTENCE
+    };
     let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
     format!(
         "### Before every PR branch push\n\n\
          Stacked changes are not supported. Never create, bind, or retarget a PR to any branch other than the repository default branch. If required code exists only in another open PR, stop and declare blocked with `--answer-type link-prerequisite-task --prerequisite-pr <that PR's URL>` so the engine links the task that owns that PR and holds this work until the PR lands in the default branch. Use `create-prerequisite-task` only when no open task owns the PR. Wait until its PR lands in the default branch before continuing; do not base work on its branch, auto-retarget, or treat a merge into another branch as completion.\n\n\
          Before the first push and every later push (`{cube} pr create` or `{cube} pr update`), fetch and compare the branch's base with its current upstream tip; do not rely on the base recorded at dispatch or an earlier check. Use `{cube} workspace local-rebase --pr <bound-pr-number> --json` for an existing PR: it resolves the actual GitHub remote and PR base, which must be the repository default branch. Before a PR exists, use the same flow with `{cube} workspace local-rebase --base <intended-pr-base-branch> --json`, naming the repository default branch: the engine refuses to complete a new PR whose base is any other branch.\n\n\
          The command fetches that remote and rebases the preserved working-copy history onto the freshly fetched tracking ref without publishing, repositioning the working copy, or collapsing commits. Use `jj` and the returned `destination` to compare ancestry and inspect the result. If the base has advanced, the branch must include the latest base before pushing. Resolve every conflicted commit from the base upward, integrating both sides' intent; never discard upstream changes, take either side wholesale, drop commits, squash, or reword existing descriptions. Preserve published PR bookmarks after rebasing.\n\n\
-         After a rebase, re-run the builds and tests affected by the upstream changes and conflict resolutions before pushing, even when the rebase looked clean. Verify with `jj` that no commit to be pushed has unresolved conflicts. If the rebase or resolution cannot be completed cleanly, stop and report the conflicting files and reason; never push a half-resolved branch. Only then publish with the existing PR tooling.\n\n"
+         {after_rebase} Verify with `jj` that no commit to be pushed has unresolved conflicts. If the rebase or resolution cannot be completed cleanly, stop and report the conflicting files and reason; never push a half-resolved branch. Only then publish with the existing PR tooling.\n\n"
     )
 }
 

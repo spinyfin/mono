@@ -1168,3 +1168,135 @@ async fn compose_worker_spawn_with_feature_flags_fails_closed_on_unknown_driver(
         "expected effort/model resolution error, got: {err:#}"
     );
 }
+
+const CI_AS_BUILD_HEADING: &str = "## CI is your build";
+
+async fn compose_ci_as_build(arms: Option<ExperimentArmSet>, workspace: &Path) -> ComposedWorkerSpawn {
+    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let execution = WorkExecution::builder()
+        .id("exec_ci_as_build")
+        .work_item_id("task-ci-as-build")
+        .kind(ExecutionKind::ChoreImplementation)
+        .status(ExecutionStatus::Running)
+        .repo_remote_url("git@github.com:org/repo.git")
+        .workspace_path(workspace.to_string_lossy())
+        .created_at("2026-05-15T00:00:00Z")
+        .build();
+    let task = Task::builder()
+        .id("task-ci-as-build")
+        .product_id("prod-ci-as-build")
+        .kind(TaskKind::Chore)
+        .name("CI as build task")
+        .description("Implement feature.")
+        .driver("claude")
+        .status(TaskStatus::Todo)
+        .created_at("2026-05-15T00:00:00Z")
+        .updated_at("2026-05-15T00:00:00Z")
+        .build();
+    let opts = WorkerSpawnOpts::builder().review_signal_checks(|_| &[]);
+    let opts = match arms {
+        Some(arms) => opts.experiment_arms(arms).build(),
+        None => opts.build(),
+    };
+    compose_worker_spawn(
+        &db,
+        "worker-ci-as-build",
+        &execution,
+        &WorkItem::Chore(task),
+        workspace,
+        None,
+        opts,
+    )
+    .await
+    .unwrap()
+}
+
+/// Only a treated launch in an eligible repository (Bazel plus Buildkite) gets
+/// the "CI is your build" section; control, stopped, unrecorded and ineligible
+/// launches keep today's prompt byte-for-byte, and every launch records its arm.
+#[tokio::test]
+async fn ci_as_build_reaches_the_prompt_only_when_treated_in_an_eligible_repo() {
+    use crate::feature_flags::CI_AS_BUILD_EXPERIMENT;
+
+    let eligible = tempfile::tempdir().unwrap();
+    std::fs::write(eligible.path().join("MODULE.bazel"), "").unwrap();
+    std::fs::create_dir(eligible.path().join(".buildkite")).unwrap();
+    let no_buildkite = tempfile::tempdir().unwrap();
+    std::fs::write(no_buildkite.path().join("MODULE.bazel"), "").unwrap();
+
+    let untreated = compose_ci_as_build(None, eligible.path()).await;
+    assert_eq!(untreated.prompt_text.matches(CI_AS_BUILD_HEADING).count(), 0);
+    assert_eq!(untreated.spawn_config.experiment_arms.as_deref(), Some("{}"));
+
+    let mut treated_arms = ExperimentArmSet::new();
+    treated_arms.insert(CI_AS_BUILD_EXPERIMENT, ExperimentArm::Treatment);
+    let treated = compose_ci_as_build(Some(treated_arms.clone()), eligible.path()).await;
+    assert_eq!(treated.prompt_text.matches(CI_AS_BUILD_HEADING).count(), 1);
+    assert_eq!(
+        treated.spawn_config.experiment_arms.as_deref(),
+        Some(r#"{"ci_as_build":"treatment"}"#)
+    );
+
+    // Treated, but the repo does not run Buildkite CI: the prompt is the control prompt.
+    let ineligible = compose_ci_as_build(Some(treated_arms), no_buildkite.path()).await;
+    assert_eq!(ineligible.prompt_text.matches(CI_AS_BUILD_HEADING).count(), 0);
+
+    for (arm, recorded) in [
+        (ExperimentArm::Control, r#"{"ci_as_build":"control"}"#),
+        (ExperimentArm::Stopped, r#"{"ci_as_build":"stopped"}"#),
+    ] {
+        let mut arms = ExperimentArmSet::new();
+        arms.insert(CI_AS_BUILD_EXPERIMENT, arm);
+        let composed = compose_ci_as_build(Some(arms), eligible.path()).await;
+        assert_eq!(composed.prompt_text, untreated.prompt_text, "{arm:?}");
+        assert_eq!(
+            composed.spawn_config.experiment_arms.as_deref(),
+            Some(recorded),
+            "{arm:?}"
+        );
+    }
+}
+
+/// `ci_as_build` ships off, queues behind every other worker-prompt experiment,
+/// and splits families by bucket once it is the only one on.
+#[tokio::test]
+async fn ci_as_build_ships_off_and_is_held_behind_the_other_worker_prompt_experiments() {
+    use crate::feature_flags::{
+        BLOCKING_WAITS_EXPERIMENT, CI_AS_BUILD_AB_SPLIT_FLAG, CI_AS_BUILD_EXPERIMENT, FeatureFlagsStore,
+        TERSE_WORKER_OUTPUT_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG,
+    };
+    use crate::runner::experiment_arms::resolve_launch_experiment_arms;
+    use crate::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
+    use crate::work::experiment_bucket;
+
+    let (_db_dir, db) = open_db();
+    let flags_dir = tempfile::tempdir().unwrap();
+    let flags = FeatureFlagsStore::new(flags_dir.path().join("feature-flags.toml"));
+    flags.load().unwrap();
+    let product = create_product(&db);
+    let task = create_test_chore(&db, product, "ci as build split");
+    let execution = create_ready_chore_execution(&db, &task.id);
+
+    flags.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
+    assert!(resolve_launch_experiment_arms(&flags, &db, &execution, "claude").is_empty());
+
+    for holder in [BLOCKING_WAITS_EXPERIMENT, TERSE_WORKER_OUTPUT_EXPERIMENT] {
+        flags.set(holder, true).unwrap();
+        flags.set(CI_AS_BUILD_EXPERIMENT, true).unwrap();
+        let held = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
+        assert_eq!(held.get(CI_AS_BUILD_EXPERIMENT), None, "{holder}");
+        flags.set(holder, false).unwrap();
+    }
+
+    let split = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
+    let expected = if experiment_bucket(&task.id, CI_AS_BUILD_EXPERIMENT) < 50 {
+        ExperimentArm::Treatment
+    } else {
+        ExperimentArm::Control
+    };
+    assert_eq!(split.get(CI_AS_BUILD_EXPERIMENT), Some(expected));
+
+    flags.set(CI_AS_BUILD_AB_SPLIT_FLAG, false).unwrap();
+    let all = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
+    assert_eq!(all.get(CI_AS_BUILD_EXPERIMENT), Some(ExperimentArm::Treatment));
+}

@@ -954,8 +954,8 @@ mod tests {
             .collect();
         assert_eq!(
             worker_prompt_holders,
-            ["blocking_waits", "terse_worker_output"],
-            "batched_search must not hold worker_prompt; only blocking_waits and terse_worker_output should, got {:?}",
+            ["blocking_waits", "terse_worker_output", "ci_as_build"],
+            "batched_search must not hold worker_prompt; only blocking_waits, terse_worker_output and ci_as_build should, got {:?}",
             report.experiments
         );
         assert!(
