@@ -1851,11 +1851,8 @@ fn format_optional_signed_tokens(value: Option<f64>) -> String {
     match value {
         Some(v) => {
             let rounded = v.round() as i64;
-            if rounded > 0 {
-                format!("+{}", format_tokens(rounded))
-            } else {
-                format_tokens(rounded)
-            }
+            let sign = if rounded > 0 { "+" } else { "" };
+            format!("{sign}{}", format_tokens(rounded))
         }
         None => "unknown".to_owned(),
     }

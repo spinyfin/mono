@@ -488,7 +488,10 @@ central_experiments! {
         lane: Some(ExperimentLane::WorkerPrompt),
         requires: &[],
         splits: true,
-        primary_stage: "ci_fix_revision",
+        focus: ExperimentFocus {
+            primary_stage: "ci_fix_revision",
+            applicable_drivers: ApplicableDrivers::All,
+        },
     }),
 }
 
@@ -2290,6 +2293,7 @@ mod tests {
             (BLOCKING_WAITS_EXPERIMENT, ApplicableDrivers::Only(&["claude", "codex"])),
             (TERSE_WORKER_OUTPUT_EXPERIMENT, ApplicableDrivers::All),
             (CI_AS_BUILD_EXPERIMENT, ApplicableDrivers::All),
+            (CI_FIX_DETAILED_BRIEF_EXPERIMENT, ApplicableDrivers::All),
         ];
         assert_eq!(EXPERIMENTS.len(), expected.len());
         for (key, drivers) in expected {
