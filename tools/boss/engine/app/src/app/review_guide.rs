@@ -122,6 +122,19 @@ async fn recapture_review_guide_source(
         .await
 }
 
+/// How a requested attempt runs: one model call when the family is treated in
+/// `review_guide_single_call` (`model` is then the resolved model), otherwise
+/// an agent session.
+fn guide_runner(model: Option<&str>) -> boss_work_db::GuideRunner<'_> {
+    match model {
+        Some(model) => boss_work_db::GuideRunner::SingleCall {
+            model,
+            prompt_version: boss_review_guide::SINGLE_CALL_PROMPT_VERSION,
+        },
+        None => boss_work_db::GuideRunner::AgentSession,
+    }
+}
+
 async fn generate_review_guide(
     ctx: &Dispatch,
     task_id: &str,
@@ -189,7 +202,22 @@ async fn generate_review_guide(
             boss_work_db::RetryReviewGuideOutcome::AlreadyRequested(attempt),
         ));
     }
-    let outcome = db.generate_pr_review_guide(&root_id, pr_url, idempotency_token)?;
+    // A family treated in `review_guide_single_call` gets a direct model call
+    // in place of an agent session; the runner picks the attempt up below.
+    let single_call_model = boss_engine_completion::review_guide_single_call::single_call_model(
+        db,
+        &ctx.server_state.feature_flags,
+        &root_id,
+    );
+    let outcome = db.generate_pr_review_guide_on(
+        &root_id,
+        pr_url,
+        idempotency_token,
+        guide_runner(single_call_model.as_deref()),
+    )?;
+    if single_call_model.is_some() {
+        ctx.server_state.completion_handler.run_pending_single_call_guides();
+    }
     anyhow::ensure!(
         !matches!(outcome, boss_work_db::RetryReviewGuideOutcome::NoComparison),
         "source capture did not select a comparison; cannot generate a review guide"
@@ -321,11 +349,21 @@ pub(super) async fn handle_retry_review_guide(ctx: Dispatch, req: FrontendReques
         send_work_error(&sink, &request_id, &err);
         return;
     }
-    match work_db.retry_pr_review_guide(
+    let single_call_model = boss_engine_completion::review_guide_single_call::single_call_model(
+        &work_db,
+        &server_state.feature_flags,
+        &root_task_id,
+    );
+    let retried = work_db.retry_pr_review_guide_on(
         &root_task_id,
         idempotency_token.as_deref(),
         boss_review_guide::PROMPT_VERSION,
-    ) {
+        guide_runner(single_call_model.as_deref()),
+    );
+    if single_call_model.is_some() {
+        server_state.completion_handler.run_pending_single_call_guides();
+    }
+    match retried {
         Ok(boss_work_db::RetryReviewGuideOutcome::Created(attempt)) => {
             boss_engine_completion::execution_publisher::notify_review_guide_changed(
                 &work_db,

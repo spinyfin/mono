@@ -10,6 +10,7 @@ exports_files(["Cargo.toml"])
 COMPLETION_DEPS = [
     "//lib/rust/git_utils",
     "//tools/boss/backoff",
+    "//tools/boss/claude_client",
     "//tools/boss/engine/ci-log-reader",
     "//tools/boss/engine/dispatch-events",
     "//tools/boss/engine/driver",
@@ -31,6 +32,7 @@ COMPLETION_DEPS = [
     "//tools/boss/engine/task-scope",
     "//tools/boss/engine/transcript-markdown:transcript_markdown",
     "//tools/boss/engine/transcript-tail",
+    "//tools/boss/engine/utility-model",
     "//tools/boss/engine/utils",
     "//tools/boss/engine/work-db",
     "//tools/boss/engine/worker-bin",
@@ -77,6 +79,7 @@ FIXTURE_LIBRARY_DEPS = [
 # service library: editing one recompiles only the crate's own test target.
 TEST_CASE_SOURCES = [
     "src/review_guide_capture_tests.rs",
+    "src/review_guide_single_call_tests.rs",
     "src/tests/**",
 ]
 

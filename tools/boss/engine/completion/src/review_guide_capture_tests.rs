@@ -473,13 +473,13 @@ fn enqueue_is_series_scoped_and_cancels_an_obsolete_attempt() {
         panic!("capture must persist")
     };
 
-    admit_review_guide_generation(&db, &capture);
+    admit_review_guide_generation(&db, &default_flags(), &capture);
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert_eq!(live.len(), 1);
     let first_id = live[0].id.clone();
     let first_exec = live[0].execution_id.clone().expect("enqueue must bind an execution");
 
-    admit_review_guide_generation(&db, &capture);
+    admit_review_guide_generation(&db, &default_flags(), &capture);
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert_eq!(
         live.len(),
@@ -495,7 +495,7 @@ fn enqueue_is_series_scoped_and_cancels_an_obsolete_attempt() {
     let PrSourceCapturePersistOutcome::Stored(capture2) = stored2 else {
         panic!("second capture must persist")
     };
-    admit_review_guide_generation(&db, &capture2);
+    admit_review_guide_generation(&db, &default_flags(), &capture2);
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert_eq!(live.len(), 1);
     assert_ne!(live[0].id, first_id);
@@ -535,7 +535,7 @@ fn enqueue_without_repository_does_not_create_an_attempt() {
     else {
         panic!("capture must persist")
     };
-    admit_review_guide_generation(&db, &capture);
+    admit_review_guide_generation(&db, &default_flags(), &capture);
     let count: i64 = db
         .connect()
         .unwrap()
@@ -573,7 +573,7 @@ fn enqueue_resolves_product_repository_and_task_override() {
             panic!("capture must persist")
         };
 
-        admit_review_guide_generation(&db, &capture);
+        admit_review_guide_generation(&db, &default_flags(), &capture);
 
         let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
         assert_eq!(live.len(), 1, "must enqueue with task repository {task_repo:?}");
@@ -651,7 +651,7 @@ async fn auto_run(kind: &str, via_revision: bool) -> (bool, usize) {
     };
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert!(live.is_empty(), "capture alone does not start a guide");
-    assert!(enqueue_review_guide_when_ready(&db, &root, url, "head"));
+    assert!(enqueue_review_guide_when_ready(&db, &default_flags(), &root, url, "head"));
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     for attempt in &live {
         let execution = db
@@ -816,7 +816,7 @@ async fn revision_completion_coalesces_from_published_head_and_failure_keeps_pre
                 .await
                 .unwrap();
             }
-            assert!(enqueue_review_guide_when_ready(&db, &root, url, head));
+            assert!(enqueue_review_guide_when_ready(&db, &default_flags(), &root, url, head));
             let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
             assert_eq!(live.len(), 1);
             let attempt = &live[0];
@@ -1156,7 +1156,7 @@ async fn completion_capture_at_a_confirmed_new_head_starts_exactly_one_attempt()
         .expect("confirmed live head must persist");
     assert_eq!(capture.packet.head_sha, "new-head");
     assert_eq!(capture.trigger, "completion");
-    assert!(enqueue_review_guide_when_ready(&db, &root, url, "new-head"));
+    assert!(enqueue_review_guide_when_ready(&db, &default_flags(), &root, url, "new-head"));
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert_eq!(live.len(), 1);
     assert_eq!(live[0].comparison_id, capture.comparison_id);
@@ -1225,7 +1225,7 @@ async fn force_push_before_completion_defers_stale_rest_and_poller_starts_one_at
         .expect("poller must capture the confirmed new head");
     assert_eq!(capture.packet.head_sha, "new-head");
     assert_eq!(capture.trigger, "poller");
-    assert!(enqueue_review_guide_when_ready(&db, &root, url, "new-head"));
+    assert!(enqueue_review_guide_when_ready(&db, &default_flags(), &root, url, "new-head"));
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert_eq!(live.len(), 1);
     assert_eq!(live[0].comparison_id, capture.comparison_id);
@@ -1269,8 +1269,8 @@ async fn unchanged_head_never_starts_a_second_attempt() {
     run_completion(db.clone(), &root, url, collector).await;
     let capture = db.get_latest_pr_review_guide_source_capture(&root).unwrap().unwrap();
     assert_eq!(capture.packet.head_sha, "head");
-    assert!(enqueue_review_guide_when_ready(&db, &root, url, "head"));
-    assert!(!enqueue_review_guide_when_ready(&db, &root, url, "head"));
+    assert!(enqueue_review_guide_when_ready(&db, &default_flags(), &root, url, "head"));
+    assert!(!enqueue_review_guide_when_ready(&db, &default_flags(), &root, url, "head"));
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert_eq!(live.len(), 1);
     assert_eq!(attempt_count(&db, &capture.series_id), 1);
@@ -1292,7 +1292,7 @@ async fn head_change_while_generating_supersedes_the_old_attempt_and_stops_its_w
     let crate::work::PrSourceCapturePersistOutcome::Stored(capture) = stored else {
         panic!("capture must persist")
     };
-    admit_review_guide_generation(&db, &capture);
+    admit_review_guide_generation(&db, &default_flags(), &capture);
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert_eq!(live.len(), 1);
     let first_id = live[0].id.clone();
@@ -1332,7 +1332,7 @@ async fn head_change_while_generating_supersedes_the_old_attempt_and_stops_its_w
     let crate::work::PrSourceCapturePersistOutcome::Stored(capture2) = stored2 else {
         panic!("second capture must persist")
     };
-    admit_review_guide_generation(&db, &capture2);
+    admit_review_guide_generation(&db, &default_flags(), &capture2);
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert_eq!(live.len(), 1);
     assert_ne!(live[0].id, first_id);
@@ -1472,7 +1472,7 @@ impl ReadyFixture {
     }
 
     fn ready(&self, root: &str, head: &str) -> bool {
-        enqueue_review_guide_when_ready(&self.db, root, READY_PR_URL, head)
+        enqueue_review_guide_when_ready(&self.db, &self.flags, root, READY_PR_URL, head)
     }
 
     fn attempts(&self, series: &str) -> i64 {

@@ -24,6 +24,7 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 bon = { workspace = true }
 boss-backoff = { path = "../../backoff" }
+boss-claude-client = { path = "../../claude_client" }
 boss-ci-log-reader = { path = "../ci-log-reader" }
 boss-dispatch-events = { path = "../dispatch-events" }
 boss-engine-driver = { path = "../driver" }
@@ -36,6 +37,7 @@ boss-engine-structured-output = { path = "../structured-output" }
 boss-engine-recovery-fixtures = { path = "../recovery-fixtures", optional = true }
 boss-engine-test-git = { path = "../test-git", optional = true }
 boss-engine-test-process = { path = "../test-process", optional = true }
+boss-engine-utility-model = { path = "../utility-model" }
 boss-engine-utils = { path = "../utils" }
 boss-engine-worker-bin = { path = "../worker-bin" }
 boss-event-bus = { path = "../event-bus" }

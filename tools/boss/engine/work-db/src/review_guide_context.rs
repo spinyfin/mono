@@ -32,6 +32,34 @@ fn revision_origin(created_via: &str) -> RevisionOrigin {
 
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// The "registered screenshots" block of a guide prompt: a JSON manifest of
+    /// the review metadata for every screenshot on the task chain (revisions
+    /// included), or a sentence saying there are none. Never local paths or
+    /// evidence URLs, and JSON quoting keeps a multiline caption from creating
+    /// headings. Shared by the agent-session prompt and the single-call prompt.
+    pub fn review_guide_screenshot_manifest(&self, root_task_id: &str) -> Result<String> {
+        let attachments = self.list_work_attachments_for_chain(root_task_id)?;
+        if attachments.is_empty() {
+            return Ok("No screenshots are registered for this task or its revisions.\n".to_owned());
+        }
+        let manifest: Vec<_> = attachments
+            .iter()
+            .map(|attachment| {
+                serde_json::json!({
+                    "id": attachment.id,
+                    "caption": attachment.caption,
+                    "pixel_width": attachment.pixel_width,
+                    "pixel_height": attachment.pixel_height,
+                    "image_available": !attachment.is_reclaimed(),
+                })
+            })
+            .collect();
+        Ok(format!(
+            "Screenshots registered for this task and its revisions:\n\n{}\n",
+            serde_json::to_string_pretty(&manifest)?
+        ))
+    }
+
     /// Gather the orientation inputs for the guide on `root_task_id`'s PR,
     /// pinned at `head_sha`. Errors when the root, the project it names, or
     /// any revision row cannot be read.

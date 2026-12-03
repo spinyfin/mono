@@ -21,10 +21,10 @@ use boss_pr_review_sources::{
 };
 use boss_protocol::{ExecutionKind, ExecutionStatus};
 
-use crate::feature_flags::FeatureFlagsStore;
+use crate::feature_flags::{ExperimentArm, FeatureFlagsStore, assign_arm};
 #[cfg(test)]
 use crate::work::PrReviewGuideSourceCapture;
-use crate::work::{PrSourceCapturePersistOutcome, PrSourceCaptureTrigger, WorkDb};
+use crate::work::{PrSourceCapturePersistOutcome, PrSourceCaptureTrigger, WorkDb, experiment_bucket};
 
 type SourcePacketFuture = Pin<Box<dyn Future<Output = Result<SourcePacket>> + Send>>;
 pub type PacketCollectFn = Arc<
@@ -629,11 +629,38 @@ pub fn reconcile_review_guide_source_with_collector(
     }))
 }
 
-/// Bridges a freshly stored or upgraded comparison to a durable generation
-/// attempt plus its execution row. Best-effort: any failure here is logged
-/// and dropped rather than propagated, matching every other outcome in this
-/// reconciler. An explicit retry can recover a missed enqueue;
-/// reconcile recovers only attempts that were durably created.
+/// The arm `root_task_id`'s PR family draws in the experiment `key`, or `None`
+/// when it is not running or the family cannot be resolved. Every
+/// review-guide experiment buckets on the same family root, so a family's
+/// treatment is one coherent population per experiment.
+pub(crate) fn family_arm(
+    work_db: &WorkDb,
+    feature_flags: &FeatureFlagsStore,
+    root_task_id: &str,
+    key: &str,
+) -> Option<ExperimentArm> {
+    let state = feature_flags.experiment_state(key);
+    if !state.is_running() {
+        return None;
+    }
+    let family = match work_db
+        .connect()
+        .and_then(|conn| crate::work::chain_root(&conn, root_task_id))
+    {
+        Ok(family) => family,
+        Err(error) => {
+            tracing::warn!(
+                root_task_id,
+                key,
+                ?error,
+                "review-guide experiment: could not resolve the PR family; treating it as untouched",
+            );
+            return None;
+        }
+    };
+    assign_arm(state, experiment_bucket(&family, key))
+}
+
 /// Generate the guide for a PR the merge poller has just observed ready for a
 /// person: required checks green on `head_sha`, and no live review batch,
 /// review or revision in the family. Returns whether an attempt was admitted.
@@ -641,7 +668,13 @@ pub fn reconcile_review_guide_source_with_collector(
 /// Cheap in steady state (one indexed read once the head has been tried),
 /// because the poller asks on every pass. A comparison that already has any
 /// attempt is left alone, so a failed guide is not relaunched each pass.
-pub fn enqueue_review_guide_when_ready(work_db: &WorkDb, root_task_id: &str, pr_url: &str, head_sha: &str) -> bool {
+pub fn enqueue_review_guide_when_ready(
+    work_db: &WorkDb,
+    feature_flags: &FeatureFlagsStore,
+    root_task_id: &str,
+    pr_url: &str,
+    head_sha: &str,
+) -> bool {
     let (series_id, comparison_id) =
         match work_db.review_guide_untried_comparison_at_head(root_task_id, pr_url, head_sha) {
             Ok(Some(untried)) => untried,
@@ -675,23 +708,31 @@ pub fn enqueue_review_guide_when_ready(work_db: &WorkDb, root_task_id: &str, pr_
         comparison_id,
         "review-guide ready trigger: the PR is ready for a person; generating its guide",
     );
-    admit_review_guide_generation_for(work_db, root_task_id, &series_id, &comparison_id)
+    admit_review_guide_generation_for(work_db, feature_flags, root_task_id, &series_id, &comparison_id)
 }
 
 #[cfg(test)]
-fn admit_review_guide_generation(work_db: &WorkDb, capture: &PrReviewGuideSourceCapture) {
+fn admit_review_guide_generation(
+    work_db: &WorkDb,
+    feature_flags: &FeatureFlagsStore,
+    capture: &PrReviewGuideSourceCapture,
+) {
     admit_review_guide_generation_for(
         work_db,
+        feature_flags,
         &capture.root_task_id,
         &capture.series_id,
         &capture.comparison_id,
     );
 }
 
-/// Admit one durable attempt for the comparison and dispatch its execution.
-/// Returns whether an attempt was created.
-fn admit_review_guide_generation_for(
+/// Admit one durable attempt for the comparison and dispatch its execution, or,
+/// for a family treated in `review_guide_single_call`, start it as a single
+/// model call for the handler's runner to pick up. Returns whether an attempt
+/// was created.
+pub(crate) fn admit_review_guide_generation_for(
     work_db: &WorkDb,
+    feature_flags: &FeatureFlagsStore,
     root_task_id: &str,
     series_id: &str,
     comparison_id: &str,
@@ -733,6 +774,32 @@ fn admit_review_guide_generation_for(
             return false;
         }
     };
+    if let Some(model) = crate::review_guide_single_call::single_call_model(work_db, feature_flags, root_task_id) {
+        match work_db.start_single_call_pr_review_guide_attempt(
+            &attempt.id,
+            &model,
+            boss_review_guide::SINGLE_CALL_PROMPT_VERSION,
+        ) {
+            Ok(Some(started)) => {
+                tracing::info!(
+                    comparison_id,
+                    attempt_id = %started.id,
+                    model,
+                    "review-guide generation: started a single-call attempt",
+                );
+                return true;
+            }
+            // Not a plain full run (an incremental update, or one held for a
+            // revision writer): the agent session handles it.
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                comparison_id,
+                attempt_id = %attempt.id,
+                ?error,
+                "review-guide generation: could not start a single-call attempt; using an agent session",
+            ),
+        }
+    }
     match work_db.dispatch_pr_review_guide_attempt(&attempt.id, root_task_id) {
         Ok(bound) => tracing::info!(
             comparison_id,
