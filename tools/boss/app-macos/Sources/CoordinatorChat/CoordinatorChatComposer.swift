@@ -117,6 +117,8 @@ struct CoordinatorChatComposerTextView: NSViewRepresentable {
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true
+        // Keep the wrapping width identical before and after reaching the cap.
+        scrollView.scrollerStyle = .overlay
 
         let textView = CoordinatorChatComposerNSTextView()
         textView.imagePasteHandler = { [coordinator = context.coordinator] pasteboard in
@@ -159,26 +161,19 @@ struct CoordinatorChatComposerTextView: NSViewRepresentable {
         if textView.string != text, !context.coordinator.isEditing {
             textView.string = text
             textView.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
+            scrollView.invalidateIntrinsicContentSize()
         }
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView scrollView: NSScrollView, context: Context) -> CGSize? {
-        guard let textView = scrollView.documentView as? NSTextView,
-              let container = textView.textContainer,
-              let layoutManager = textView.layoutManager
-        else { return nil }
         let width = max(proposal.width ?? 280, 40)
-        let inset = textView.textContainerInset
-        container.containerSize = NSSize(width: max(width - inset.width * 2, 1), height: .greatestFiniteMagnitude)
-        layoutManager.ensureLayout(for: container)
-        let contentHeight = layoutManager.usedRect(for: container).height + inset.height * 2
-        let height = min(max(contentHeight, Self.minimumHeight), Self.maximumHeight)
-        return CGSize(width: width, height: height)
+        return context.coordinator.measurement.size(for: text, width: width)
     }
 
     @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: CoordinatorChatComposerTextView
+        let measurement = CoordinatorChatComposerMeasurement()
         /// True while a text-view edit is being copied to the binding, so the
         /// resulting update does not write the same string back.
         var isEditing = false
@@ -191,6 +186,7 @@ struct CoordinatorChatComposerTextView: NSViewRepresentable {
             guard let textView = notification.object as? NSTextView else { return }
             isEditing = true
             parent.text = textView.string
+            textView.enclosingScrollView?.invalidateIntrinsicContentSize()
             isEditing = false
         }
 

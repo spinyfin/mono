@@ -1,8 +1,110 @@
-import Foundation
+import AppKit
+import SwiftUI
 import XCTest
 @testable import Boss
 
 final class CoordinatorChatComposerTests: XCTestCase {
+    @MainActor
+    func testMeasurementIncludesEmptyCaretLineAndUsesEveryProposedWidth() {
+        let measurement = CoordinatorChatComposerMeasurement()
+        let font = NSFont.systemFont(ofSize: 13)
+        let lineHeight = NSLayoutManager().defaultLineHeight(for: font)
+        for count in 2...6 {
+            let size = measurement.size(for: String(repeating: "line\n", count: count - 1), width: 300)
+            XCTAssertEqual(size.height, ceil(CGFloat(count) * lineHeight + 14), accuracy: 0.5)
+        }
+        let draft = String(repeating: "Words that wrap. ", count: 8)
+        let wide = measurement.size(for: draft, width: 500)
+        let narrow = measurement.size(for: draft, width: 250)
+        XCTAssertGreaterThan(narrow.height, wide.height)
+        XCTAssertEqual(measurement.size(for: draft, width: 500), wide)
+        XCTAssertEqual(measurement.size(for: "", width: 500).height, 34)
+    }
+
+    @MainActor
+    func testComposerFitsTrailingNewlinesAndShrinksAfterDeletion() throws {
+        let (model, host, textView) = try hostedComposer()
+        for draft in ["first\nsecond", "first\nsecond\n", "first\nsecond\n\n", "short", ""] {
+            model.draft = draft
+            host.layoutSubtreeIfNeeded()
+            XCTAssertEqual(textView.string, draft)
+            try assertComposerFits(textView)
+        }
+    }
+
+    @MainActor
+    func testComposerTracksRapidTypingNewlinesAndMiddleEdits() throws {
+        let (_, host, textView) = try hostedComposer()
+        for character in String(repeating: "wrapping text ", count: 12) {
+            textView.insertText(String(character), replacementRange: textView.selectedRange())
+            host.layoutSubtreeIfNeeded()
+            try assertComposerFits(textView)
+        }
+        textView.setSelectedRange(NSRange(location: 10, length: 0))
+        textView.insertNewlineIgnoringFieldEditor(nil)
+        textView.insertText("Inserted into the middle\nwith another line", replacementRange: textView.selectedRange())
+        host.layoutSubtreeIfNeeded()
+        try assertComposerFits(textView)
+        textView.setSelectedRange(NSRange(location: (textView.string as NSString).length, length: 0))
+        textView.insertNewlineIgnoringFieldEditor(nil)
+        host.layoutSubtreeIfNeeded()
+        try assertComposerFits(textView)
+        // Coalesced edits must also fit on the next layout, without a timer.
+        for character in "a burst of text before SwiftUI lays out again" {
+            textView.insertText(String(character), replacementRange: textView.selectedRange())
+        }
+        host.layoutSubtreeIfNeeded()
+        try assertComposerFits(textView)
+    }
+
+    @MainActor
+    func testComposerReflowsAtNewWidthAndCapsLongDraft() throws {
+        let (model, host, textView) = try hostedComposer()
+        model.draft = String(repeating: "A draft that wraps at the pane width. ", count: 4)
+        host.layoutSubtreeIfNeeded()
+        try assertComposerFits(textView)
+        for width: CGFloat in [280, 600, 380] {
+            host.frame.size.width = width
+            host.layoutSubtreeIfNeeded()
+            try assertComposerFits(textView)
+        }
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        pasteboard.setString(String(repeating: "pasted line\n", count: 30), forType: .string)
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+        XCTAssertTrue(textView.readSelection(from: pasteboard, type: .string))
+        host.layoutSubtreeIfNeeded()
+        try assertComposerFits(textView)
+        let scroll = try XCTUnwrap(textView.enclosingScrollView)
+        XCTAssertEqual(scroll.frame.height, CoordinatorChatComposerTextView.maximumHeight, accuracy: 0.5)
+        XCTAssertGreaterThan(textView.frame.height, scroll.contentSize.height)
+    }
+
+    @MainActor
+    private func hostedComposer() throws -> (CoordinatorChatModel, NSHostingView<some View>, NSTextView) {
+        let model = CoordinatorChatModel()
+        let host = NSHostingView(rootView: CoordinatorChatComposer(model: model).frame(maxHeight: .infinity, alignment: .bottom))
+        host.frame = NSRect(x: 0, y: 0, width: 380, height: 400)
+        host.layoutSubtreeIfNeeded()
+        func findTextView(_ view: NSView) -> NSTextView? {
+            if let text = view as? CoordinatorChatComposerNSTextView { return text }
+            return view.subviews.lazy.compactMap { findTextView($0) }.first
+        }
+        return (model, host, try XCTUnwrap(findTextView(host)))
+    }
+
+    @MainActor
+    private func assertComposerFits(_ textView: NSTextView, file: StaticString = #filePath, line: UInt = #line) throws {
+        let scroll = try XCTUnwrap(textView.enclosingScrollView)
+        let container = try XCTUnwrap(textView.textContainer)
+        let manager = try XCTUnwrap(textView.layoutManager)
+        manager.ensureLayout(for: container)
+        let bottom = max(manager.usedRect(for: container).maxY, manager.extraLineFragmentRect.maxY)
+        let expected = min(150, max(34, ceil(bottom + textView.textContainerInset.height * 2)))
+        XCTAssertEqual(scroll.frame.height, expected, accuracy: 0.5, "draft: \(textView.string.debugDescription)", file: file, line: line)
+        XCTAssertEqual(container.containerSize.width, scroll.contentSize.width - 12, accuracy: 0.5, file: file, line: line)
+    }
+
     // MARK: - Key commands
 
     func testReturnSendsAndShiftReturnInsertsNewline() {

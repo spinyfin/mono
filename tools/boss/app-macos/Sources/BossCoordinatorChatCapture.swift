@@ -17,6 +17,8 @@ import SwiftUI
 ///   not run, nested, truncated output, expanded input/output) and permission
 ///   cards in every outcome (pending, sending, send failed, answered, rejected,
 ///   withdrawn, cancelled with the turn).
+/// Add `--capture-composer-draft=wrapped|newlines|overflow` to inspect composer
+/// growth at the normal pane width, including its internal scrolling cap.
 @MainActor
 enum BossCoordinatorChatCapture {
     static let conversationStateName = "coordinator-chat"
@@ -149,6 +151,19 @@ enum BossCoordinatorChatCapture {
                     ),
                 ]
             )
+        }
+
+        let draftScenario = CommandLine.arguments.first { $0.hasPrefix("--capture-composer-draft=") }
+            .map { String($0.dropFirst("--capture-composer-draft=".count)) }
+        switch draftScenario {
+        case "wrapped":
+            model.draft = "Please check that this longer message grows as the words wrap onto a third line, with the entire final line visible above the bottom border."
+        case "newlines":
+            model.draft = "First line\nSecond line\nThird line\n"
+        case "overflow":
+            model.draft = (1...20).map { "Line \($0): a long draft scrolls internally." }.joined(separator: "\n")
+        default:
+            break
         }
 
         let size: NSSize = switch scenario {
