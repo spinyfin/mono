@@ -2125,7 +2125,7 @@ Before any verdict (including flaky, infra, unfixable or cannot complete):
 1. Read the failing queue build's jobs and logs. Record its queue commit and queue base commit. Fetch the queue commit's parents with `gh api repos/<owner>/<repo>/commits/<queue-sha> --jq '.parents[].sha'` and use the build's checkout/merge metadata to identify the base (a batch can contain sibling PRs). This is the historical queue base, distinct from today's main. Fetch statuses at that queue SHA if the build was not captured: `gh api repos/<owner>/<repo>/commits/<queue-sha>/status`; also inspect `/check-runs`.
 2. Run `"$CUBE_BIN" workspace local-rebase --pr <bound-pr-number>` to fetch the actual GitHub remote and rebase onto the PR's actual base branch. Resolve conflicts by integrating both sides. Record the full destination SHA and the final tested head SHA. Preserve published PR bookmarks after rebasing. Do this even if the base is already an ancestor: verify and record that fact.
 {step3}
-4. Run `checkleft run`. Push substantive changes or a changed rebase through `"$CUBE_BIN" pr update` to the existing PR. If the verified head is unchanged, do not make an empty or cosmetic commit: requeue that same head as described below.
+4. Run `checkleft run`. Push substantive changes or a changed rebase through `"$CUBE_BIN" pr update` to the existing PR. If the verified head is unchanged, do not make an empty or cosmetic commit: hand that same head to the engine as described below.
 
 Write a JSON evidence file, for example `/tmp/queue-ci-evidence.json`:
 ```json
@@ -2151,17 +2151,11 @@ If verification passed but a genuine external blocker prevents recovery, both `"
     ));
     if attempt.failure_kind.as_deref() == Some("merge_queue_rebounce") {
         out.push_str(r#"
-### Re-enqueue the verified GitHub head
+### Hand the verified GitHub head to the engine
 
-Before submitting a changed head, inspect the parent task's `merge_intent` with `boss task show <parent-primary-id> --json`. If it has a standing merge request, do not arm auto-merge or enqueue the changed head yourself: declare the verified revision delivered with the evidence. The engine compares the repaired PR with the original approved PR, waits for review and required checks, and re-enqueues behavior-preserving repairs. A request that was withdrawn must stay withdrawn. This handoff does not waive any verification command or evidence requirement.
+Do not arm auto-merge or enqueue the PR yourself, whether the verified head changed or stayed unchanged. Declare the verified revision delivered with the evidence. Queue repair authorization is owned by the engine, which reads the complete merge-request history for this parent and PR, including withdrawn requests that are absent from the card. It compares repaired code with the originally approved PR and submits only while that request still stands. A withdrawn request stays withdrawn. Do not infer authorization from `boss task show` or a missing on-card `merge_intent`.
 
-Only when the parent has no merge-intent history, if you pushed a changed head and its checks are still pending, arm normal queue entry with `gh pr merge <PR URL> --auto --squash --match-head-commit <verified_head_sha>` (use the repository's configured merge method). A successful request lets GitHub enqueue once checks pass; declare delivered with the verification evidence and stop without waiting for CI. An actual queue-entry receipt is required when delivering an unchanged head, whose already-green checks cannot establish any progress by themselves.
-
-For an unchanged verified head (or a PR with no merge-intent history), GitHub's `enqueuePullRequest` mutation accepts the existing head SHA; a new SHA is not required. Read the PR node ID with `gh pr view <PR URL> --json id,headRefOid`, check that headRefOid equals verified_head_sha, and enqueue once using the tested SHA as the concurrency guard:
-```sh
-gh api graphql -f query='mutation($id: ID!, $head: GitObjectID!) { enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $head}) { mergeQueueEntry { id enqueuedAt } } }' -f id='<PR node ID>' -f head='<verified_head_sha>'
-```
-If already queued, read its existing entry ID with `gh api graphql -f query='query($id: ID!) { node(id: $id) { ... on PullRequest { headRefOid mergeQueueEntry { id enqueuedAt } } } }' -f id='<PR node ID>'`. Put the returned entry ID in `queue_entry_id` and its `enqueuedAt` in `queue_entry_enqueued_at` in the evidence file; the engine checks the receipt against GitHub after you declare and flags a mismatch. A rejected mutation is not a receipt: resolve its error, do not loop enqueue until green. This requests a normal queue build with all checks still required. Do not poll CI to completion.
+This handoff requires all verification commands and successful evidence, but does not require `queue_entry_id` or `queue_entry_enqueued_at`, even for an unchanged head. Do not create an empty commit to manufacture progress. Legacy queue entries are adopted by the engine only when there is no prior merge-request history; workers never create that authorization.
 "#);
     } else {
         out.push_str("\n### Re-enter the Trunk queue\n\nDeclare the verified revision delivered. The engine's existing poller resubmits once the revision is in review and head CI is green; it does not require a changed head SHA. Do not submit a competing queue request.\n");

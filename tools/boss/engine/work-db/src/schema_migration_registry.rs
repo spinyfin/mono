@@ -556,6 +556,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: merge_intent::migrate,
         },
         Migration {
+            id: "20261203_1135_merge_repair_reviews".into(),
+            legacy_version: None,
+            apply: crate::merge_intent_continuation::migrate_review_attempts,
+        },
+        Migration {
             id: "20261117_0212_no_op_completion_ready".into(),
             legacy_version: None,
             apply: |conn| {

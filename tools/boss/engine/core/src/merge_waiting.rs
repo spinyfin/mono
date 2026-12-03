@@ -94,6 +94,11 @@ async fn resume(
         return pause("Merge paused: address the requested review changes, then merge again.".into());
     }
     if open.mergeability == OpenPrMergeability::Conflict || matches!(open.ci, OpenPrCiStatus::Failing { .. }) {
+        if let Some(reason) =
+            repair_unavailable(db, candidate, probe, matches!(open.ci, OpenPrCiStatus::Failing { .. }))?
+        {
+            return pause(reason);
+        }
         forget_streaks(&intent.id);
         return db.hold_merge_intent_for_repair(&intent.id);
     }
@@ -101,8 +106,7 @@ async fn resume(
         return Ok(false);
     };
     if intent.approved_head_sha.as_deref() != Some(head) {
-        let repairs = db.merge_intent_remediation(&intent)?;
-        if repairs.ci_fixes > 0 || repairs.conflict_resolutions > 0 {
+        if db.merge_intent_repaired_head(&intent, head)? || db.merge_intent_repair_pending(&intent)? {
             // A quick automatic repair can finish between two observations,
             // before this local wait ever sees the original CI/conflict failure.
             // Its publication receipt and PR diff belong to the repair gate.
@@ -181,6 +185,7 @@ async fn resume(
             pause("Merge paused: GitHub still reports pending checks after they passed. Check the PR on GitHub, then merge again.".into())
         }
         Err(err) if matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::Conflict | MergeFailure::FailedChecks)) => {
+            if let Some(reason) = repair_unavailable(db, candidate, probe, matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::FailedChecks)))? { return pause(reason); }
             forget_streaks(&intent.id);
             db.hold_merge_intent_for_repair(&intent.id)
         }
@@ -219,6 +224,31 @@ async fn resume(
             Ok(false)
         }
     }
+}
+
+fn repair_unavailable(
+    db: &WorkDb,
+    candidate: &PendingMergeCheck,
+    probe: &PrLifecycleProbe,
+    ci_failure: bool,
+) -> Result<Option<String>> {
+    let reason = if crate::ci_watch::auto_pr_maintenance_disabled(db, candidate, &probe.labels) {
+        Some("automatic PR repairs are disabled")
+    } else if ci_failure
+        && db.is_ci_failure_suppressed(
+            &candidate.work_item_id,
+            probe.head_ref_oid.as_deref().unwrap_or_default(),
+        )?
+    {
+        Some("automatic CI repairs were stopped for this commit")
+    } else if ci_failure
+        && db.get_ci_attempts_used(&candidate.work_item_id)? >= db.effective_ci_budget(&candidate.work_item_id)?
+    {
+        Some("automatic CI repairs have reached their attempt limit")
+    } else {
+        None
+    };
+    Ok(reason.map(|reason| format!("Merge paused: {reason}. Fix the PR, then merge again.")))
 }
 
 #[cfg(test)]

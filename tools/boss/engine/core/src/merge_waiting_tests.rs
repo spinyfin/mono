@@ -487,3 +487,44 @@ async fn an_automatic_push_between_observations_hands_the_wait_to_repair_review(
         "the repaired head needs the semantic gate first"
     );
 }
+
+#[tokio::test]
+async fn disabled_repairs_end_a_check_wait_even_if_checks_later_turn_green() {
+    for disabled in ["maintenance", "suppressed"] {
+        let (_dir, db, candidate, executor) = fixture();
+        if disabled == "maintenance" {
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE products SET auto_pr_maintenance_enabled = 0 WHERE id = ?1",
+                    [&candidate.product_id],
+                )
+                .unwrap();
+        } else {
+            db.connect().unwrap().execute("INSERT INTO ci_failure_suppressions(work_item_id, head_sha, created_at) VALUES (?1, 'approved-head', '1')", [&candidate.work_item_id]).unwrap();
+        }
+        let pending = probe(
+            &candidate,
+            OpenPrStatus {
+                mergeability: OpenPrMergeability::Clean,
+                ci: OpenPrCiStatus::InFlight,
+            },
+        );
+        resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &pending, &executor).await;
+        let mut failed = probe(&candidate, OpenPrStatus::clean());
+        failed.state = PrLifecycleState::Open(OpenPrStatus {
+            mergeability: OpenPrMergeability::Clean,
+            ci: OpenPrCiStatus::Failing { failures: vec![] },
+        });
+        resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &failed, &executor).await;
+        let clean = probe(&candidate, OpenPrStatus::clean());
+        resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &clean, &executor).await;
+        assert!(
+            db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+                .unwrap()
+                .is_none(),
+            "{disabled}"
+        );
+        assert!(executor.heads.lock().unwrap().is_empty());
+    }
+}

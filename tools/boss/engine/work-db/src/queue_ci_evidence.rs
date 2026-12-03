@@ -9,7 +9,7 @@ pub const EVIDENCE_UNAVAILABLE: &str = r#"
 Evidence-unavailable escalation: if an undeclared job has no accepted evidence command, stop as blocked naming the job and its rejected command. Call `"$BOSS_BIN" propose blocked --reason "..."` when worker-signal proposals are enabled; otherwise emit a `[blocked] reason="..."` marker in the final response. This raises attention without a terminal CI verdict. Do not use `propose done --outcome blocked` or `engine ci mark-failed` for this escalation: both still require verification evidence.
 "#;
 
-pub const REQUIRED: &str = "Merge-queue CI verification required: fetch origin, rebase the PR onto current origin/main, and run every command in each failed job's captured verification contract (BOSS_CI_VERIFICATION.json). For jobs without a declaration, the engine accepts as evidence: a Bazel build/test of the job's targets (the full job invocation for whole-job failures), `checkleft run` for a lint job, or the job's own npm/pnpm/yarn invocation. Cargo, go, make, and other undocumented invocations are not evidence; if the job is none of those and has no declaration, call `\"$BOSS_BIN\" propose blocked --reason \"<job and rejected command>\"` when worker-signal proposals are enabled, otherwise emit a `[blocked] reason=\"<job and rejected command>\"` marker. This escalation raises attention without a CI verdict; do not use `propose done --outcome blocked` or `engine ci mark-failed`, which still require evidence. Supply --queue-ci-evidence-file with main_sha, verified_head_sha, queue_sha, queue_base_sha and successful runs (check_name, source_url, command, exit_code, output, coverage). A requeue of an unchanged head also needs queue_entry_id and queue_entry_enqueued_at from the enqueuePullRequest receipt (mergeQueueEntry { id enqueuedAt }). PR-head checks or isolated un-rebased reruns are not evidence. This gate does not expire; continue verification before declaring failure.";
+pub const REQUIRED: &str = "Merge-queue CI verification required: fetch origin, rebase the PR onto current origin/main, and run every command in each failed job's captured verification contract (BOSS_CI_VERIFICATION.json). For jobs without a declaration, the engine accepts as evidence: a Bazel build/test of the job's targets (the full job invocation for whole-job failures), `checkleft run` for a lint job, or the job's own npm/pnpm/yarn invocation. Cargo, go, make, and other undocumented invocations are not evidence; if the job is none of those and has no declaration, call `\"$BOSS_BIN\" propose blocked --reason \"<job and rejected command>\"` when worker-signal proposals are enabled, otherwise emit a `[blocked] reason=\"<job and rejected command>\"` marker. This escalation raises attention without a CI verdict; do not use `propose done --outcome blocked` or `engine ci mark-failed`, which still require evidence. Supply --queue-ci-evidence-file with main_sha, verified_head_sha, queue_sha, queue_base_sha and successful runs (check_name, source_url, command, exit_code, output, coverage). Workers hand both changed and unchanged heads to the engine whenever merge-request history exists, including withdrawn requests; no queue receipt is required for this handoff. Only legacy attempts without request history require queue_entry_id and queue_entry_enqueued_at from their enqueuePullRequest receipt. PR-head checks or isolated un-rebased reruns are not evidence. This gate does not expire; continue verification before declaring failure.";
 
 pub fn queue_ci_verification_required(attempt: &CiRemediation) -> bool {
     // A Trunk construction rejection with no failing build is a conflict or
@@ -381,6 +381,14 @@ fn requeue_receipt_present(evidence: &QueueCiEvidence, attempt: &CiRemediation) 
             .is_some_and(|t| receipt_time_plausible(t, attempt.created_at.trim().parse().ok(), epoch_now()))
 }
 
+fn has_merge_history(conn: &Connection, attempt: &CiRemediation) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM merge_intents WHERE work_item_id = ?1 AND pr_url = ?2)",
+        params![attempt.work_item_id, attempt.pr_url],
+        |row| row.get(0),
+    )?)
+}
+
 pub(crate) fn validate_declaration(
     conn: &Connection,
     execution_id: &str,
@@ -408,6 +416,7 @@ pub(crate) fn validate_declaration(
     );
     if payload.outcome == RunDoneOutcome::Delivered
         && attempt.failure_kind.as_deref() == Some("merge_queue_rebounce")
+        && !has_merge_history(conn, &attempt)?
         && payload
             .queue_ci_evidence
             .as_ref()
@@ -436,7 +445,7 @@ pub(crate) fn record_delivery(conn: &Connection, execution_id: &str, payload: &R
         && attempt.failure_kind.as_deref() == Some("merge_queue_rebounce")
         && let Some(evidence) = &payload.queue_ci_evidence
         && attempt.failure_reason.as_deref() != Some("verified_requeue")
-        && requeue_receipt_present(evidence, &attempt)
+        && (requeue_receipt_present(evidence, &attempt) || has_merge_history(conn, &attempt)?)
     {
         let head = super::merge_queue_rebounce_pr_head(&attempt.head_sha_at_trigger);
         conn.execute(
@@ -745,6 +754,11 @@ mod tests {
         assert_eq!(submit("after-failure", &payload).state, ProposalState::Rejected);
         payload.outcome = RunDoneOutcome::Delivered;
         payload.queue_ci_evidence = Some(proof.clone());
+        // A legacy attempt without standing-request history still needs its receipt.
+        db.connect()
+            .unwrap()
+            .execute("DELETE FROM merge_intents WHERE work_item_id = ?1", [&revision.id])
+            .unwrap();
         assert_eq!(submit("missing-requeue", &payload).state, ProposalState::Rejected);
         proof.queue_entry_id = Some("MQE_receipt".into());
         assert!(

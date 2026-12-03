@@ -1819,12 +1819,12 @@ fn merge_queue_brief_names_failure_source_and_requires_rebased_bazel_evidence() 
         "EVERY failed test target",
         "FULL build/test invocation",
         "--queue-ci-evidence-file",
-        "enqueuePullRequest",
-        "expectedHeadOid",
+        "Do not arm auto-merge or enqueue the PR yourself",
+        "whether the verified head changed or stayed unchanged",
         "no code changed",
-        "do not arm auto-merge or enqueue the changed head yourself",
-        "original approved PR",
-        "withdrawn must stay withdrawn",
+        "complete merge-request history",
+        "originally approved PR",
+        "withdrawn request stays withdrawn",
     ] {
         assert!(prompt.contains(required), "missing {required}: {prompt}");
     }

@@ -40,7 +40,7 @@ impl boss_engine_merge_intent_review::RepairReview for RepairReview {
         _: &str,
         approved: &str,
         repaired: &str,
-    ) -> Result<boss_engine_merge_intent_review::Decision> {
+    ) -> Result<boss_engine_merge_intent_review::Decision, boss_engine_merge_intent_review::TransientFailure> {
         self.heads.lock().unwrap().push((approved.into(), repaired.into()));
         Ok(boss_engine_merge_intent_review::Decision::Equivalent(
             "experiments.rs, cost_report/outcomes.rs, app/cost.rs: reconcile main's stage and the approved driver scope without changing behavior".into()
@@ -115,12 +115,13 @@ async fn run_repair_sequence(number: i64, ci_fix: bool) {
         "{}",
     )
     .unwrap();
+    let epoch_base = boss_engine_utils::epoch_time::now_epoch_secs() - 300;
     // Give timeline events a deterministic ordering without sleeps.
     db.connect()
         .unwrap()
         .execute(
-            "UPDATE merge_intents SET created_at = '100' WHERE id = ?1",
-            [&request.id],
+            "UPDATE merge_intents SET created_at = ?2 WHERE id = ?1",
+            rusqlite::params![request.id, (epoch_base + 100).to_string()],
         )
         .unwrap();
 
@@ -128,8 +129,8 @@ async fn run_repair_sequence(number: i64, ci_fix: bool) {
         db.connect()
             .unwrap()
             .execute(
-                "UPDATE github_merge_intents SET created_at = '100' WHERE work_item_id = ?1",
-                [&id],
+                "UPDATE github_merge_intents SET created_at = ?2 WHERE work_item_id = ?1",
+                rusqlite::params![id, (epoch_base + 100).to_string()],
             )
             .unwrap();
         let mut queued = if ci_fix && round == 0 {
@@ -149,7 +150,11 @@ async fn run_repair_sequence(number: i64, ci_fix: bool) {
                 MergeQueueDequeueEvent {
                     reason: "merge_conflict".into(),
                     pr_head_oid: Some(before.into()),
-                    created_at: Some(format!("1970-01-01T00:0{}:00Z", round + 2)),
+                    created_at: Some(
+                        chrono::DateTime::from_timestamp(epoch_base + 120 + round * 60, 0)
+                            .unwrap()
+                            .to_rfc3339(),
+                    ),
                     before_commit_oid: None,
                     queue_base_oid: None,
                 },
@@ -263,7 +268,7 @@ async fn run_repair_sequence(number: i64, ci_fix: bool) {
             .unwrap()
             .execute(
                 "UPDATE conflict_resolutions SET finished_at = ?2 WHERE id = ?1",
-                rusqlite::params![attempt.id, (150 + round * 60).to_string()],
+                rusqlite::params![attempt.id, (epoch_base + 150 + round * 60).to_string()],
             )
             .unwrap();
         db.clear_chore_blocked_merge_conflict(&id, pr).unwrap();
@@ -273,7 +278,7 @@ async fn run_repair_sequence(number: i64, ci_fix: bool) {
         run_one_pass(&db, probe.as_ref(), &publisher, None, None, Some(&host)).await;
         let held = db.active_merge_intent(&id, pr).unwrap().unwrap();
         assert_eq!(held.id, request.id);
-        assert_eq!(held.requested_at, "100");
+        assert_eq!(held.requested_at, (epoch_base + 100).to_string());
         assert_eq!(held.approved_head_sha.as_deref(), Some("original"));
         assert_eq!(held.automatic_merges, round + 1);
         assert_eq!(

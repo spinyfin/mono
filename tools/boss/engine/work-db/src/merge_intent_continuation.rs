@@ -3,6 +3,29 @@
 use super::*;
 use boss_protocol::MergeIntent;
 
+pub(crate) fn migrate_review_attempts(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS merge_intent_review_attempts (
+        intent_id TEXT NOT NULL, head_sha TEXT NOT NULL, attempts INTEGER NOT NULL,
+        last_attempt INTEGER NOT NULL, error_class TEXT, detail TEXT,
+        PRIMARY KEY(intent_id, head_sha))",
+    )?;
+    Ok(())
+}
+
+/// Preserve authorization from a legacy queue entry without reviving any ended request.
+pub(crate) fn adopt_queue_request(conn: &Connection, id: &str, pr: &str, head: &str) -> Result<()> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM merge_intents WHERE work_item_id = ?1 AND pr_url = ?2)",
+        params![id, pr],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        crate::merge_intent::record_merge_intent_in_tx(conn, id, pr, Some(head))?;
+    }
+    Ok(())
+}
+
 /// End the owner request in the same transaction as a definitive repair stop.
 pub(crate) fn pause_for_owner(conn: &Connection, id: &str, detail: &str) -> Result<()> {
     let intent: Option<String> = conn
@@ -29,6 +52,47 @@ pub(crate) fn pause_for_owner(conn: &Connection, id: &str, detail: &str) -> Resu
 
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// Claim one assessment per head and backoff window, including across restarts.
+    pub fn claim_merge_repair_review(&self, intent_id: &str, head: &str) -> Result<Option<i64>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let count = tx
+            .query_row(
+                "INSERT INTO merge_intent_review_attempts(intent_id, head_sha, attempts, last_attempt)
+             VALUES (?1, ?2, 1, unixepoch())
+             ON CONFLICT(intent_id, head_sha) DO UPDATE SET attempts = attempts + 1, last_attempt = unixepoch()
+             WHERE attempts < 4 AND last_attempt <= unixepoch() - 60 * attempts
+             RETURNING attempts",
+                params![intent_id, head],
+                |row| row.get(0),
+            )
+            .optional()?;
+        tx.commit()?;
+        Ok(count)
+    }
+
+    pub fn record_merge_repair_review_failure(
+        &self,
+        intent_id: &str,
+        head: &str,
+        class: &str,
+        detail: &str,
+    ) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "UPDATE merge_intent_review_attempts SET error_class = ?4, detail = ?3
+                      WHERE intent_id = ?1 AND head_sha = ?2",
+            params![intent_id, head, detail, class],
+        )?;
+        conn.execute(
+            "UPDATE merge_intents SET detail = ?2 WHERE id = ?1 AND status = 'active'",
+            params![
+                intent_id,
+                format!("Merge requested: repair review temporarily unavailable; retrying ({detail})")
+            ],
+        )?;
+        Ok(())
+    }
     /// Hand a completed mechanical repair back to its original merge request
     /// while checks settle, instead of recording a new approval of its head.
     pub fn hold_merge_intent_after_conflict(&self, intent: &MergeIntent) -> Result<bool> {
@@ -66,6 +130,44 @@ impl WorkDb {
             params![id, pr_url],
             |row| row.get(0),
         )?)
+    }
+
+    /// Pending attempts and unfinished linked revisions can still publish a receipt.
+    pub fn merge_intent_repair_pending(&self, intent: &MergeIntent) -> Result<bool> {
+        let conn = self.connect()?;
+        let conflict_owed: bool = conn.query_row(
+            "SELECT last_dequeue_reason = 'merge_conflict'
+                AND last_dequeue_at > unixepoch() - 600
+                AND NOT EXISTS(SELECT 1 FROM conflict_resolutions a
+                    WHERE a.work_item_id = merge_intents.work_item_id AND a.pr_url = merge_intents.pr_url
+                    AND CAST(a.finished_at AS INTEGER) >= last_dequeue_at)
+             FROM merge_intents WHERE id = ?1",
+            [&intent.id],
+            |row| Ok(row.get::<_, Option<bool>>(0)?.unwrap_or(false)),
+        )?;
+        if conflict_owed {
+            return Ok(true);
+        }
+        for table in ["conflict_resolutions", "ci_remediations"] {
+            let pending: bool = conn.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM {table} a
+                 WHERE a.work_item_id = ?1 AND a.pr_url = ?2
+                   AND CAST(a.created_at AS INTEGER) >= CAST(?3 AS INTEGER)
+                   AND (a.status IN ('pending', 'running') OR EXISTS (
+                     SELECT 1 FROM tasks t WHERE t.id = a.revision_task_id
+                       AND t.status IN ('todo', 'active', 'in_review')
+                       AND NOT EXISTS(SELECT 1 FROM work_executions e
+                           WHERE e.work_item_id = t.id AND e.status = 'completed'))))"
+                ),
+                params![intent.work_item_id, intent.pr_url, intent.requested_at],
+                |row| row.get(0),
+            )?;
+            if pending {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// A repair must name the current commit, not merely have run sometime
@@ -113,34 +215,5 @@ impl WorkDb {
              WHERE id = ?1 AND status = 'active'",
             params![intent_id, head, format!("Merge requested: {detail}")],
         )? > 0)
-    }
-
-    /// Commit a continuation only if the same owner request still stands.
-    /// Cancellation during the GitHub call must not resurrect the request.
-    pub fn record_merge_intent_continuation(&self, intent: &MergeIntent, head: &str) -> Result<bool> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if crate::merge_intent::query_active(&tx, &intent.work_item_id, &intent.pr_url)?
-            .is_none_or(|active| active.id != intent.id)
-        {
-            return Ok(false);
-        }
-        let outcome = crate::github_merge_intents::record_github_merge_intent_in_tx(
-            &tx,
-            &GithubMergeIntentInsertInput::builder()
-                .work_item_id(&intent.work_item_id)
-                .pr_url(&intent.pr_url)
-                .head_sha(head)
-                .build(),
-            &boss_engine_storage_values::merge_queue_section::queued_no_position_detail(),
-        )?;
-        tx.execute(
-            "UPDATE merge_intents SET automatic_merges = automatic_merges + ?2,
-                 decided_head_sha = ?3, reason = NULL, detail = NULL, fix_owed_since = NULL
-             WHERE id = ?1 AND status = 'active'",
-            params![intent.id, i64::from(outcome.inserted), head],
-        )?;
-        tx.commit()?;
-        Ok(true)
     }
 }
