@@ -650,89 +650,123 @@ async fn stale_reset_and_authorization_prompts_withdrawn_on_restart_while_other_
     service.shutdown().await;
 }
 
-#[tokio::test]
-async fn prompt_change_nudge_on_chat_backend_is_queued_and_delivered_at_turn_boundary() {
-    let temp = tempfile::tempdir().unwrap();
-    let session_dir = temp.path().join("boss-session");
-    std::fs::create_dir_all(&session_dir).unwrap();
-    std::fs::write(session_dir.join("CLAUDE.md"), "prompt v1").unwrap();
-
-    let sock_dir = temp.path().join("sock");
-    std::fs::create_dir_all(&sock_dir).unwrap();
-    let store_root = temp.path().join("store");
-    let generation = GenerationStore::new(store_root.clone()).create().unwrap();
-    std::fs::write(generation.dir().join("setup-complete"), b"").unwrap();
-    let initial = session_established_records();
-    write_initial_wire_records(&generation.wire_path(), &initial);
-    let host = MockHost::start(&sock_dir, generation.wire_path(), initial, false);
-    let service = start_live_service(generation.clone(), host.socket_path.clone(), ServiceTuning::default()).await;
-
-    // Make the coordinator busy on an operator turn.
-    service
-        .send_operator_message("busy during upgrade".to_owned(), "op-busy".to_owned())
-        .await
+#[test]
+fn prompt_change_nudge_on_chat_backend_is_queued_and_delivered_at_turn_boundary() {
+    let _audit = crate::audit::lock_audit_globals_for_tests();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
         .unwrap();
-    let first = host.wait_for_prompt_count(1).await;
+    rt.block_on(async {
+        let audit_path = crate::audit::default_audit_log_path().unwrap();
+        let before_len = std::fs::read_to_string(&audit_path).map(|s| s.len()).unwrap_or(0);
+        let temp = tempfile::tempdir().unwrap();
+        let session_dir = temp.path().join("boss-session");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        std::fs::write(session_dir.join("CLAUDE.md"), "prompt v1").unwrap();
 
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
-    db.record_coordinator_tmux_spawn_intent_with_backend(
-        COORDINATOR_SESSION_NAME,
-        "tok-nudge",
-        "opus",
-        None,
-        CoordinatorBackend::Chat,
-        (Some(generation.id()), None, None),
-    )
-    .unwrap();
-    db.record_coordinator_tmux_session_created("tok-nudge").unwrap();
-    let hash_v1 = super::super::hash_rendered_prompt(&session_dir).unwrap();
-    db.set_metadata(super::super::PROMPT_NUDGE_HASH_KEY, &hash_v1).unwrap();
+        let sock_dir = temp.path().join("sock");
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        let store_root = temp.path().join("store");
+        let generation = GenerationStore::new(store_root.clone()).create().unwrap();
+        std::fs::write(generation.dir().join("setup-complete"), b"").unwrap();
+        let initial = session_established_records();
+        write_initial_wire_records(&generation.wire_path(), &initial);
+        let host = MockHost::start(&sock_dir, generation.wire_path(), initial, false);
+        let service = start_live_service(generation.clone(), host.socket_path.clone(), ServiceTuning::default()).await;
 
-    // Update CLAUDE.md while the coordinator is mid-turn: the nudge is queued
-    // durably, attach returns without waiting for the turn, and the hash advances.
-    std::fs::write(session_dir.join("CLAUDE.md"), "prompt v2").unwrap();
-    let tmux = stub_tmux("tok-nudge");
-    let docs = Arc::new(boss_engine_design_docs::DesignDocsService::new(
-        temp.path().join("docs-cache"),
-    ));
-    let chat_ctx = ChatLaunchContext::builder()
-        .host_socket_path_override(host.socket_path.clone())
-        .generation_store_root_override(store_root.clone())
-        .preflight_override(Arc::new(DummyPreflight))
-        .live_service(service.clone())
-        .nudge_delivery_timeout(Duration::from_millis(120))
-        .build();
-    let spawn = CoordinatorSpawn::builder()
-        .work_db(&db)
-        .tmux(&tmux)
-        .create_tmux(&tmux)
-        .model("opus")
-        .working_directory(&session_dir)
-        .version_probe(&NoneProbe)
-        .design_docs(&docs)
-        .backend(CoordinatorBackend::Chat)
-        .chat(&chat_ctx)
-        .build();
-    let attach = ensure_for_attach_with_chat(&spawn);
-    tokio::time::timeout(Duration::from_secs(5), attach)
-        .await
-        .expect("attach must not wait on the mid-turn coordinator")
+        // Make the coordinator busy on an operator turn.
+        service
+            .send_operator_message("busy during upgrade".to_owned(), "op-busy".to_owned())
+            .await
+            .unwrap();
+        let first = host.wait_for_prompt_count(1).await;
+
+        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        db.record_coordinator_tmux_spawn_intent_with_backend(
+            COORDINATOR_SESSION_NAME,
+            "tok-nudge",
+            "opus",
+            None,
+            CoordinatorBackend::Chat,
+            (Some(generation.id()), None, None),
+        )
         .unwrap();
-    assert_ne!(
-        db.get_metadata(super::super::PROMPT_NUDGE_HASH_KEY).unwrap(),
-        Some(hash_v1),
-        "queued nudge must advance PROMPT_NUDGE_HASH_KEY"
-    );
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(host.sent_prompts().len(), 1, "nudge must wait for the turn boundary");
+        db.record_coordinator_tmux_session_created("tok-nudge").unwrap();
+        let hash_v1 = super::super::hash_rendered_prompt(&session_dir).unwrap();
+        db.set_metadata(super::super::PROMPT_NUDGE_HASH_KEY, &hash_v1).unwrap();
 
-    // Finish the active turn: the nudge is delivered at the boundary, not withdrawn.
-    host.set_auto_reply(true);
-    host.finish_prompt(first[0].0);
-    let sent = host.wait_for_prompt_count(2).await;
-    assert!(sent[1].1.contains("Your coordinator instructions changed"));
+        // Update CLAUDE.md while the coordinator is mid-turn: the nudge is queued
+        // durably, attach returns without waiting for the turn, and the hash advances.
+        std::fs::write(session_dir.join("CLAUDE.md"), "prompt v2").unwrap();
+        let tmux = stub_tmux("tok-nudge");
+        let docs = Arc::new(boss_engine_design_docs::DesignDocsService::new(
+            temp.path().join("docs-cache"),
+        ));
+        let chat_ctx = ChatLaunchContext::builder()
+            .host_socket_path_override(host.socket_path.clone())
+            .generation_store_root_override(store_root.clone())
+            .preflight_override(Arc::new(DummyPreflight))
+            .live_service(service.clone())
+            .build();
+        let spawn = CoordinatorSpawn::builder()
+            .work_db(&db)
+            .tmux(&tmux)
+            .create_tmux(&tmux)
+            .model("opus")
+            .working_directory(&session_dir)
+            .version_probe(&NoneProbe)
+            .design_docs(&docs)
+            .backend(CoordinatorBackend::Chat)
+            .chat(&chat_ctx)
+            .build();
+        let lock = tokio::sync::Mutex::new(());
+        let guard = lock.lock().await;
+        let attach = ensure_for_attach_with_chat(&spawn);
+        tokio::time::timeout(Duration::from_secs(5), attach)
+            .await
+            .expect("attach must not wait on the mid-turn coordinator")
+            .unwrap();
+        drop(guard);
+        assert!(
+            lock.try_lock().is_ok(),
+            "confirmation must not retain the lifecycle lock"
+        );
+        assert_ne!(
+            db.get_metadata(super::super::PROMPT_NUDGE_HASH_KEY).unwrap(),
+            Some(hash_v1),
+            "queued nudge must advance PROMPT_NUDGE_HASH_KEY"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(host.sent_prompts().len(), 1, "nudge must wait for the turn boundary");
 
-    service.shutdown().await;
+        let log = std::fs::read_to_string(&audit_path).unwrap();
+        let events: Vec<Value> = log[before_len..]
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(
+            events
+                .iter()
+                .any(|v| v["event"] == "coordinator_prompt_nudge" && v["outcome"] == "queued")
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|v| v["event"] == "coordinator_prompt_nudge" && v["outcome"] == "delivered")
+        );
+        assert!(!events.iter().any(|v| v["event"] == CHAT_DELIVERY_STAGE_EVENT
+            && v["spawn_token"] == "tok-nudge"
+            && v["stage"] == "prompt_sent"));
+
+        // Finish the active turn: the nudge is delivered at the boundary, not withdrawn.
+        host.set_auto_reply(true);
+        host.finish_prompt(first[0].0);
+        let sent = host.wait_for_prompt_count(2).await;
+        assert!(sent[1].1.contains("Your coordinator instructions changed"));
+
+        service.shutdown().await;
+    });
 }
 
 #[test]

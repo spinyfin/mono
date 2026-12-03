@@ -205,8 +205,6 @@ pub struct ChatLaunchContext {
     /// still pending in this engine, used to withdraw stale queued
     /// authorization prompts on restart recovery.
     pub is_authorization_pending: Option<super::chat_delivery::AuthorizationPendingChecker>,
-    /// Optional delivery deadline override for prompt-changed nudges (tests).
-    pub nudge_delivery_timeout: Option<Duration>,
 }
 
 impl Default for ChatLaunchContext {

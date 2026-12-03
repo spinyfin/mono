@@ -2,9 +2,12 @@
 //!
 //! Implements [`super::inbox::HandoffDelivery`] over
 //! [`boss_engine_coordinator_chat::ChatService`] so reset requests, handoff
-//! write authorization deliveries/redeliveries, and prompt-changed nudges all
-//! travel through the single-flight engine turn queue with wire-confirmed
-//! delivery and ACP prompt-response turn boundaries.
+//! write authorization deliveries/redeliveries travel through the single-flight
+//! engine turn queue with wire-confirmed delivery and ACP prompt-response turn
+//! boundaries. Prompt-changed nudges return at durable queue acceptance; their
+//! wire confirmation is audited separately without a deadline. The caller advances
+//! the nudge hash at acceptance, preventing duplicate nudges on repeated attach;
+//! a later send failure does not reset that baseline.
 //!
 //! Mapping onto the queue:
 //! - [`HandoffDelivery::deliver`] / [`HandoffDelivery::deliver_locked`]:
@@ -142,17 +145,15 @@ impl ChatDelivery {
                     .await
                     .ok()
                     .and_then(Result::ok);
-                let withdrawal = tokio::time::timeout(
-                    SERVICE_ROUNDTRIP_TIMEOUT,
-                    service.withdraw_engine_prompt(intent_id, WithdrawReason::Timeout),
-                )
-                .await;
+                let withdrawal = stages
+                    .await_withdrawal(service.withdraw_engine_prompt(intent_id, WithdrawReason::Timeout))
+                    .await;
                 match withdrawal {
-                    Ok(Ok(EngineWithdrawal::Withdrawn)) => {
+                    Ok(EngineWithdrawal::Withdrawn) => {
                         stages.reached("prompt_withdrawn");
                         Err(stages.expiry_error(wait_reason.as_ref(), true))
                     }
-                    Ok(Ok(EngineWithdrawal::AlreadyDispatched | EngineWithdrawal::NotPending)) => {
+                    Ok(EngineWithdrawal::AlreadyDispatched | EngineWithdrawal::NotPending) => {
                         // The prompt is already on the wire (or echoed): it cannot be
                         // recalled, so wait briefly for the echo instead of reporting
                         // a withdrawal that did not happen.
@@ -167,10 +168,7 @@ impl ChatDelivery {
                             }
                         }
                     }
-                    Ok(Err(_)) | Err(_) => {
-                        stages.reached("prompt_withdraw_failed");
-                        Err(stages.expiry_error(wait_reason.as_ref(), false))
-                    }
+                    Err(_) => Err(stages.expiry_error(wait_reason.as_ref(), false)),
                 }
             }
         }
@@ -313,11 +311,32 @@ impl Stages {
         }
     }
 
+    async fn await_withdrawal(
+        &self,
+        withdrawal: impl std::future::Future<Output = Result<EngineWithdrawal, boss_engine_coordinator_chat::ChatError>>,
+    ) -> Result<EngineWithdrawal> {
+        let reason = match tokio::time::timeout(SERVICE_ROUNDTRIP_TIMEOUT, withdrawal).await {
+            Ok(Ok(result)) => return Ok(result),
+            Ok(Err(error)) => boss_engine_live_status_redact::redact_text(&format!("withdrawal failed: {error}")),
+            Err(_) => format!(
+                "withdrawal timed out after {} ms",
+                SERVICE_ROUNDTRIP_TIMEOUT.as_millis()
+            ),
+        };
+        self.reached_with_reason("prompt_withdraw_failed", Some(&reason));
+        Err(anyhow!(reason))
+    }
+
     fn reached(&self, stage: &'static str) {
+        self.reached_with_reason(stage, None);
+    }
+
+    fn reached_with_reason(&self, stage: &'static str, reason: Option<&str>) {
         crate::audit::record_event(
             CHAT_DELIVERY_STAGE_EVENT,
             &json!({
                 "stage": stage,
+                "reason": reason,
                 "spawn_token": self.spawn_token,
                 "elapsed_ms": self.started.elapsed().as_millis(),
                 "ts_epoch_ms": boss_engine_utils::epoch_time::now_epoch_ms(),
@@ -325,6 +344,7 @@ impl Stages {
         );
         tracing::info!(
             stage,
+            reason,
             elapsed_ms = self.started.elapsed().as_millis(),
             "coordinator chat delivery"
         );
@@ -423,12 +443,10 @@ pub fn stale_prompt_filter(
 /// detached from the caller (and so from the lifecycle lock).
 pub(super) async fn deliver_prompt_change_nudge(
     service: Option<&ChatService>,
-    _tmux: &Tmux,
     record: &CoordinatorTmuxRecord,
     message: &str,
-    timeout: Option<Duration>,
 ) -> Result<()> {
-    let delivery = ChatDelivery::from_optional(service.cloned(), timeout.unwrap_or(DELIVERY_TIMEOUT));
+    let delivery = ChatDelivery::from_optional(service.cloned(), DELIVERY_TIMEOUT);
     let stages = Arc::new(Stages::new(delivery.timeout, &record.spawn_token));
     let service = delivery.resolve_service(record, &stages)?;
     let mut tracked = service
@@ -448,3 +466,7 @@ pub(super) async fn deliver_prompt_change_nudge(
 #[cfg(test)]
 #[path = "chat_delivery_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "chat_withdrawal_tests.rs"]
+mod withdrawal_tests;
