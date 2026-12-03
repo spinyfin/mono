@@ -467,7 +467,10 @@ pub enum WorkspaceCommand {
     /// remote-bookmark state as its compare-and-swap token — no
     /// destructive `--force` needed as long as nothing else has pushed to
     /// the branch since the workspace's last fetch. Runs the same
-    /// checkleft push gate as `cube pr push` before landing the diff.
+    /// checkleft push gate as `cube pr push` before landing the diff. In a
+    /// Bazel repository, then builds every Rust target, including manual
+    /// targets, while skipping platform-incompatible targets. A failed
+    /// query or build prevents the push.
     ///
     /// Branch resolution matches `cube workspace rebase`: explicit
     /// `--bookmark`, explicit `--pr` (resolves the head branch from

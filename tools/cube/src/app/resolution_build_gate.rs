@@ -1,4 +1,4 @@
-//! Compile Rust mechanical resolutions before publishing, independent of lint policy.
+//! Compile Rust targets before every `cube workspace push` in a Bazel repository.
 
 use std::path::Path;
 
@@ -6,8 +6,10 @@ use crate::app::errors::{CubeError, Result};
 use crate::app::stage::run_stage;
 use crate::command_runner::{CommandRunner, RealCommandRunner};
 
-/// Mechanical resolutions have no worker session to perform the repository's
-/// build gate. Query all Rust targets (including manual tests) so errors in
+/// Every `cube workspace push` in a Bazel repository runs this gate after
+/// checkleft. Mechanical resolutions motivate it because they have no worker
+/// session to perform a build gate. Query all Rust targets (including manual
+/// tests), skipping platform-incompatible targets, so errors in
 /// consumers and files that merged without a conflict are caught too. This
 /// avoids configuring unrelated platform-specific apps in mixed repositories.
 /// Bazel handles caching and compatibility; the gate does not execute tests.
@@ -18,7 +20,7 @@ pub(super) fn run_resolution_build_gate(runner: &dyn CommandRunner, cwd: &Path) 
     {
         return Ok(());
     }
-    run_stage("building mechanical resolution", || {
+    run_stage("building Rust targets before workspace push", || {
         let targets = runner.run(&RealCommandRunner::invocation(
             cwd,
             "bazel",
