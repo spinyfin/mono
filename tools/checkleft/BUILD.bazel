@@ -2,9 +2,9 @@ load("@mono_crates//:defs.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("//tools/checkleft/musl:transition.bzl", "musl_binary")
 load("//tools/checkleft/wasm:defs.bzl", "precompiled_cwasm_dir")
+load("//tools/test-sandbox:defs.bzl", "twin_test")
 load(":opt_transition.bzl", "opt_binary")
 load(":opt_transition_test.bzl", "checkleft_opt_config_test")
-load("//tools/test-sandbox:defs.bzl", "twin_test")
 
 exports_files(["Cargo.toml"])
 

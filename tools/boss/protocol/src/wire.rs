@@ -7,8 +7,6 @@ use type_imports::*;
 
 mod topics;
 pub use topics::*;
-
-// Serde default helpers for request fields: split out to keep this file under the size limit.
 mod serde_defaults;
 
 mod envelope;
@@ -712,11 +710,8 @@ pub enum FrontendRequest {
         attempt_id: String,
     },
 
-    /// Worker → engine, read-only: the conflict rules (recipes and keep-both
-    /// rules) Boss is configured with, so workers never read Boss state files.
-    /// Attribution matches [`Self::GetPrBody`]. Replies with
-    /// [`FrontendEvent::ConflictRulesResult`], or
-    /// [`FrontendEvent::ProposalRejected`] when attribution fails.
+    /// Worker → engine, read-only: configured conflict recipes and keep-both rules.
+    /// Attribution matches [`Self::GetPrBody`]. Replies with [`FrontendEvent::ConflictRulesResult`].
     GetConflictRules {
         run_id: String,
     },
