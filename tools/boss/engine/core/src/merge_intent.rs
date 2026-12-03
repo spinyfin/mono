@@ -283,14 +283,8 @@ enum Settled {
 /// still due for the current head, required CI green. Ready can also hold
 /// a deferred-conflict card that is otherwise reviewable; settling still
 /// requires `pr_mergeable_state == mergeable`, so those cards wait.
-///
-/// A GitHub merge-queue eviction keeps a `queue_rejected_*` badge on the
-/// standing request, which `classify_review_section` places in Blocked even
-/// after the PR is mergeable and green again. Settling still has to run in
-/// that window or the request never ends as `needs_review`. The exception is
-/// "the card would be Ready if the queue-rejection label were absent": AI
-/// review, in-progress revisions, failed CI and other Ready gates stay in
-/// one place. Other Blocked reasons still skip settle.
+/// A queue-rejection badge can outlive its cause. Settle once the card
+/// would otherwise be Ready, preserving every CI, revision and AI-review gate.
 fn review_section_allows_settle(task: &Task) -> bool {
     match task.review_section {
         Some(ReviewSection::Ready) => true,
@@ -407,6 +401,9 @@ async fn settle(
             .active_conflict_resolution_for_work_item(&candidate.work_item_id)?
             .is_some()
     {
+        return Ok(None);
+    }
+    if db.merge_disarm_pending(&candidate.work_item_id, &candidate.pr_url)? {
         return Ok(None);
     }
     let current_head = db
@@ -567,6 +564,9 @@ fn first_line(message: &str) -> String {
         None => line.to_owned(),
     }
 }
+
+#[path = "merge_intent_continuation.rs"]
+mod continuation;
 
 #[cfg(test)]
 mod tests {

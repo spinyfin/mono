@@ -1,0 +1,307 @@
+//! Reproduce the conflict-revision and queue-ejection sequence of mono#4093.
+
+use super::*;
+use crate::merge_when_ready::{DirectMergeExecutor, DirectMergeSuccess};
+use crate::work::{CreateExecutionInput, GithubMergeIntentInsertInput, ReviewVerdictInput};
+use std::sync::Mutex;
+
+#[derive(Default)]
+struct Queue {
+    submitted: Mutex<Vec<String>>,
+    disarmed: Mutex<usize>,
+}
+
+#[async_trait]
+impl DirectMergeExecutor for Queue {
+    async fn execute(&self, _: &str) -> Result<DirectMergeSuccess> {
+        panic!("a resumed merge must pin its repaired head")
+    }
+
+    async fn execute_matching_head(&self, _: &str, head: Option<&str>) -> Result<DirectMergeSuccess> {
+        let head = head.expect("pinned head");
+        self.submitted.lock().unwrap().push(head.into());
+        Ok(DirectMergeSuccess { head_sha: head.into() })
+    }
+
+    async fn disarm(&self, _: &str) -> Result<()> {
+        *self.disarmed.lock().unwrap() += 1;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct RepairReview {
+    heads: Mutex<Vec<(String, String)>>,
+}
+#[async_trait]
+impl boss_engine_merge_intent_review::RepairReview for RepairReview {
+    async fn assess(
+        &self,
+        _: &str,
+        approved: &str,
+        repaired: &str,
+    ) -> Result<boss_engine_merge_intent_review::Decision> {
+        self.heads.lock().unwrap().push((approved.into(), repaired.into()));
+        Ok(boss_engine_merge_intent_review::Decision::Equivalent(
+            "experiments.rs, cost_report/outcomes.rs, app/cost.rs: reconcile main's stage and the approved driver scope without changing behavior".into()
+        ))
+    }
+}
+
+fn reviewed(db: &WorkDb, id: &str, head: &str) {
+    let execution = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(id)
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+        [&execution.id],
+    )
+    .unwrap();
+    WorkDb::insert_review_verdict_in_tx(
+        &conn,
+        &execution.id,
+        id,
+        &ReviewVerdictInput {
+            head_sha: Some(head.to_owned()),
+            gate_outcome: crate::work::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN,
+            findings_count: 0,
+            revision_warranted: false,
+        },
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn one_request_survives_revision_handoff_and_repeated_conflict_ejections_until_merge() {
+    run_repair_sequence(4093, false).await;
+}
+
+#[tokio::test]
+async fn experiment_focus_and_following_ci_repair_keep_the_original_request() {
+    run_repair_sequence(4125, true).await;
+}
+
+async fn run_repair_sequence(number: i64, ci_fix: bool) {
+    let db = WorkDb::open(":memory:".into()).unwrap();
+    let pr_url = format!("https://github.com/foo/bar/pull/{number}");
+    let pr = pr_url.as_str();
+    let (product_id, id) = make_chore_in_review(&db, "Keep merge requested", pr);
+    let candidate = PendingMergeCheck {
+        work_item_id: id.clone(),
+        product_id,
+        pr_url: pr.into(),
+    };
+    let queue = Arc::new(Queue::default());
+    let review = Arc::new(RepairReview::default());
+    let host = core_host()
+        .with_merge_executor(queue.clone())
+        .with_merge_review(review.clone());
+    let publisher = RecordingPublisher::default();
+    let probe = StubProbe::new();
+    let request = db.record_merge_intent(&id, pr, Some("original")).unwrap();
+    db.record_github_merge_intent(
+        GithubMergeIntentInsertInput::builder()
+            .work_item_id(&id)
+            .pr_url(pr)
+            .head_sha("original")
+            .build(),
+        "{}",
+    )
+    .unwrap();
+    // Give timeline events a deterministic ordering without sleeps.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE merge_intents SET created_at = '100' WHERE id = ?1",
+            [&request.id],
+        )
+        .unwrap();
+
+    for (round, before, after) in [(0, "original", "fixed-once"), (1, "fixed-once", "fixed-twice")] {
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE github_merge_intents SET created_at = '100' WHERE work_item_id = ?1",
+                [&id],
+            )
+            .unwrap();
+        let mut queued = if ci_fix && round == 0 {
+            probe_with_queue_fields(false, None, None, None, true, None)
+        } else {
+            probe_with_queue_fields(true, Some("AWAITING_CHECKS"), Some(1), None, true, None)
+        };
+        queued.head_ref_oid = Some(before.into());
+        probe.set_probe(pr, queued);
+        run_one_pass(&db, probe.as_ref(), &publisher, None, None, Some(&host)).await;
+
+        if !ci_fix || round > 0 {
+            boss_engine_merge_poller::test_support::observe_merge_queue_departure(
+                &db,
+                &publisher,
+                &candidate,
+                MergeQueueDequeueEvent {
+                    reason: "merge_conflict".into(),
+                    pr_head_oid: Some(before.into()),
+                    created_at: Some(format!("1970-01-01T00:0{}:00Z", round + 2)),
+                    before_commit_oid: None,
+                    queue_base_oid: None,
+                },
+            )
+            .await;
+            assert!(db.get_active_github_merge_intent(&id, pr).unwrap().is_none());
+            assert_eq!(db.active_merge_intent(&id, pr).unwrap().unwrap().id, request.id);
+
+            // An old successful repair is not permission to undo a new ejection.
+            // Even a stale clean observation must wait for this round's repair.
+            reviewed(&db, &id, before);
+            probe.set_with_base_head(pr, PrLifecycleState::Open(OpenPrStatus::clean()), "base", before);
+            run_one_pass(&db, probe.as_ref(), &publisher, None, None, Some(&host)).await;
+            assert_eq!(queue.submitted.lock().unwrap().len(), round as usize);
+        }
+        db.start_merge_conflict_resolution(&id, pr, "main").unwrap();
+        let attempt = db
+            .insert_conflict_resolution(
+                ConflictResolutionInsertInput::builder()
+                    .product_id(&candidate.product_id)
+                    .work_item_id(&id)
+                    .pr_url(pr)
+                    .pr_number(number)
+                    .head_branch("feature")
+                    .base_branch("main")
+                    .base_sha_at_trigger(format!("base-{round}"))
+                    .head_sha_before(before)
+                    .build(),
+            )
+            .unwrap()
+            .unwrap();
+        let revision = db
+            .create_revision(
+                boss_protocol::CreateRevisionInput::builder()
+                    .parent_task_id(&id)
+                    .description("Resolve the merge conflicts")
+                    .created_via(format!("merge-conflict:{}", attempt.id))
+                    .build(),
+                &crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open),
+            )
+            .unwrap();
+        db.set_conflict_resolution_revision_task_id(&attempt.id, &revision.id)
+            .unwrap();
+        assert_eq!(db.active_merge_intent(&id, pr).unwrap().unwrap().id, request.id);
+        if ci_fix && round == 0 {
+            assert!(db.merge_disarm_pending(&id, pr).unwrap());
+            crate::merge_when_ready::disarm_stopped_merge(&db, &publisher, &candidate, queue.as_ref()).await;
+            assert_eq!(*queue.disarmed.lock().unwrap(), 1);
+            assert_eq!(db.active_merge_intent(&id, pr).unwrap().unwrap().id, request.id);
+        }
+        // The worker's publication receipt, including the race where the
+        // attempt is retired without copying its produced head (mono#4093).
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'completed', pr_head_after = ?2 WHERE work_item_id = ?1",
+                [
+                    revision.id.as_str(),
+                    if ci_fix && round == 1 {
+                        "focus-reconciliation"
+                    } else {
+                        after
+                    },
+                ],
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET status = 'archived' WHERE id = ?1", [&revision.id])
+            .unwrap();
+        db.mark_conflict_resolution_succeeded(&attempt.id, None).unwrap();
+        if ci_fix && round == 1 {
+            let ci = db
+                .insert_ci_remediation(
+                    crate::work::CiRemediationInsertInput::builder()
+                        .product_id(&candidate.product_id)
+                        .work_item_id(&id)
+                        .pr_url(pr)
+                        .pr_number(number)
+                        .head_branch("feature")
+                        .head_sha_at_trigger("focus-reconciliation")
+                        .attempt_kind("fix")
+                        .consumes_budget(1)
+                        .failed_checks("[]")
+                        .failure_kind("head_ci")
+                        .build(),
+                )
+                .unwrap()
+                .unwrap();
+            db.mark_chore_blocked_ci_failure(&id, pr, Some(&ci.id)).unwrap();
+            assert_eq!(db.active_merge_intent(&id, pr).unwrap().unwrap().id, request.id);
+            probe.set_with_base_head(
+                pr,
+                PrLifecycleState::Open(OpenPrStatus {
+                    mergeability: boss_observation_contracts::OpenPrMergeability::Clean,
+                    ci: boss_observation_contracts::OpenPrCiStatus::InFlight,
+                }),
+                "new-base",
+                "focus-reconciliation",
+            );
+            run_one_pass(&db, probe.as_ref(), &publisher, None, None, Some(&host)).await;
+            assert_eq!(
+                queue.submitted.lock().unwrap().len(),
+                round as usize,
+                "an intermediate conflict push must wait for its CI repair"
+            );
+            db.mark_ci_remediation_succeeded(&ci.id, Some(after)).unwrap();
+            db.clear_chore_blocked_ci_failure(&id, pr).unwrap();
+        }
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE conflict_resolutions SET finished_at = ?2 WHERE id = ?1",
+                rusqlite::params![attempt.id, (150 + round * 60).to_string()],
+            )
+            .unwrap();
+        db.clear_chore_blocked_merge_conflict(&id, pr).unwrap();
+        db.clear_merge_conflict_signal_only(&id).unwrap();
+        reviewed(&db, &id, after);
+        probe.set_with_base_head(pr, PrLifecycleState::Open(OpenPrStatus::clean()), "new-base", after);
+        run_one_pass(&db, probe.as_ref(), &publisher, None, None, Some(&host)).await;
+        let held = db.active_merge_intent(&id, pr).unwrap().unwrap();
+        assert_eq!(held.id, request.id);
+        assert_eq!(held.requested_at, "100");
+        assert_eq!(held.approved_head_sha.as_deref(), Some("original"));
+        assert_eq!(held.automatic_merges, round + 1);
+        assert_eq!(
+            db.get_active_github_merge_intent(&id, pr).unwrap().unwrap().head_sha,
+            after
+        );
+        run_one_pass(&db, probe.as_ref(), &publisher, None, None, Some(&host)).await;
+        assert_eq!(queue.submitted.lock().unwrap().len(), (round + 1) as usize);
+    }
+    assert_eq!(*queue.submitted.lock().unwrap(), ["fixed-once", "fixed-twice"]);
+    assert_eq!(
+        *review.heads.lock().unwrap(),
+        [
+            ("original".into(), "fixed-once".into()),
+            ("original".into(), "fixed-twice".into())
+        ],
+        "each round judges the PR against the original approval, never an accumulating series of fixes"
+    );
+    probe.set(pr, PrLifecycleState::Merged);
+    let outcome = run_one_pass(&db, probe.as_ref(), &publisher, None, None, Some(&host)).await;
+    assert_eq!(outcome.merged, 1);
+    assert!(db.active_merge_intent(&id, pr).unwrap().is_none());
+    let status: String = db
+        .connect()
+        .unwrap()
+        .query_row("SELECT status FROM merge_intents WHERE id = ?1", [&request.id], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(status, "merged");
+}

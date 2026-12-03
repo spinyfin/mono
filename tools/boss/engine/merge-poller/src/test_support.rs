@@ -21,6 +21,23 @@ pub use boss_work_db::test_support::{
 /// with a running binary's, only with what the same database recorded.
 const FIXTURE_BUILD_IDENTITY: &str = "merge-poller-test-build";
 
+/// Deliver a scripted GitHub timeline event through the production dequeue
+/// handler, shared with the engine composition tests.
+pub async fn observe_merge_queue_departure(
+    db: &WorkDb,
+    publisher: &dyn boss_execution_contracts::ExecutionPublisher,
+    candidate: &boss_work_db::PendingMergeCheck,
+    event: crate::MergeQueueDequeueEvent,
+) {
+    crate::merge_queue::clear_github_merge_intent_on_observed_dequeue(
+        db,
+        publisher,
+        candidate,
+        &std::collections::HashMap::from([(candidate.pr_url.clone(), vec![event])]),
+    )
+    .await;
+}
+
 /// Drive the production deferred-admission pass with deterministic PR metadata.
 pub async fn sweep_deferred_review_admission(
     db: &WorkDb,

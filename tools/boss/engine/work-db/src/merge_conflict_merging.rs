@@ -312,6 +312,13 @@ const DISARM_ERROR_LABEL_MAX: usize = 120;
 /// explanation stays in `merge_queue_detail`; `blocked_detail` is only filled
 /// for a blocked row that has none.
 pub(crate) fn stop(conn: &Connection, id: &str, reason: &str) -> Result<bool> {
+    if reason == "manual_abandon" {
+        crate::merge_intent_continuation::pause_for_owner(
+            conn,
+            id,
+            "Merge cancelled: conflict resolution was stopped manually.",
+        )?;
+    }
     let human = human_reason(reason);
     let (refusal, standing_request): (Option<String>, Option<String>) = conn
         .query_row(

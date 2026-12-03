@@ -1775,14 +1775,9 @@ fn trunk_eviction_prompt_keeps_the_rebase_playbook_when_a_build_was_captured() {
 
 #[test]
 fn ci_remediation_prompt_omits_mark_noop_for_rebounce() {
-    // A merge_queue_rebounce failure lives on the synthetic merge
-    // commit, so the PR's head-branch checks always read green. The
-    // engine REJECTS a rebounce noop outright
-    // (`handle_mark_ci_remediation_noop`), so the brief must NOT
-    // surface it — as `compose_ci_remediation_fragment` also omits it by
-    // routing every rebounce into the queue CI fragment. (A rebounce normally
-    // delivers via a revision; the stranded-rescue path can still
-    // re-dispatch one through this bespoke prompt.)
+    // Queue failures belong to synthetic commits, so green head checks
+    // cannot authorize mark-noop. Both the usual revision brief and this
+    // stranded-rescue brief must omit the operation the engine rejects.
     let mut attempt = sample_ci_attempt();
     attempt.failure_kind = Some("merge_queue_rebounce".into());
     attempt.before_commit_sha = Some("mergesha999".into());
@@ -1827,6 +1822,9 @@ fn merge_queue_brief_names_failure_source_and_requires_rebased_bazel_evidence() 
         "enqueuePullRequest",
         "expectedHeadOid",
         "no code changed",
+        "do not arm auto-merge or enqueue the changed head yourself",
+        "original approved PR",
+        "withdrawn must stay withdrawn",
     ] {
         assert!(prompt.contains(required), "missing {required}: {prompt}");
     }

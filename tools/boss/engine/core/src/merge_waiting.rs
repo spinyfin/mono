@@ -90,19 +90,25 @@ async fn resume(
             },
         )
     };
-    if open.mergeability == OpenPrMergeability::Conflict {
-        return pause("Merge paused: resolve the PR conflicts, then merge again.".into());
-    }
-    if matches!(open.ci, OpenPrCiStatus::Failing { .. }) {
-        return pause("Merge paused: required checks failed. Fix them, then merge again.".into());
-    }
     if matches!(probe.review, PrReviewState::ChangesRequested { .. }) {
         return pause("Merge paused: address the requested review changes, then merge again.".into());
+    }
+    if open.mergeability == OpenPrMergeability::Conflict || matches!(open.ci, OpenPrCiStatus::Failing { .. }) {
+        forget_streaks(&intent.id);
+        return db.hold_merge_intent_for_repair(&intent.id);
     }
     let Some(head) = probe.head_ref_oid.as_deref().filter(|head| !head.is_empty()) else {
         return Ok(false);
     };
     if intent.approved_head_sha.as_deref() != Some(head) {
+        let repairs = db.merge_intent_remediation(&intent)?;
+        if repairs.ci_fixes > 0 || repairs.conflict_resolutions > 0 {
+            // A quick automatic repair can finish between two observations,
+            // before this local wait ever sees the original CI/conflict failure.
+            // Its publication receipt and PR diff belong to the repair gate.
+            forget_streaks(&intent.id);
+            return db.hold_merge_intent_for_repair(&intent.id);
+        }
         return pause("Merge paused: the PR changed. Review the new commits, then merge again.".into());
     }
     if open.mergeability != OpenPrMergeability::Clean || open.ci != OpenPrCiStatus::Clean {
@@ -174,12 +180,15 @@ async fn resume(
         Err(err) if err.is::<WaitingForChecks>() => {
             pause("Merge paused: GitHub still reports pending checks after they passed. Check the PR on GitHub, then merge again.".into())
         }
+        Err(err) if matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::Conflict | MergeFailure::FailedChecks)) => {
+            forget_streaks(&intent.id);
+            db.hold_merge_intent_for_repair(&intent.id)
+        }
         Err(err)
             if matches!(
                 err.downcast_ref::<MergeFailure>(),
                 Some(
-                    MergeFailure::Conflict
-                        | MergeFailure::Closed
+                    MergeFailure::Closed
                         | MergeFailure::Permission
                         | MergeFailure::HeadChanged
                         | MergeFailure::BranchRules
@@ -189,7 +198,6 @@ async fn resume(
                         | MergeFailure::Draft
                         | MergeFailure::ReviewRequired
                         | MergeFailure::ChangesRequested
-                        | MergeFailure::FailedChecks
                 )
             ) =>
         {

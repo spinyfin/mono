@@ -2153,9 +2153,11 @@ If verification passed but a genuine external blocker prevents recovery, both `"
         out.push_str(r#"
 ### Re-enqueue the verified GitHub head
 
-If you pushed a changed head and its checks are still pending, arm normal queue entry with `gh pr merge <PR URL> --auto --squash --match-head-commit <verified_head_sha>` (use the repository's configured merge method). A successful request lets GitHub enqueue once checks pass; declare delivered with the verification evidence and stop without waiting for CI. An actual queue-entry receipt is required when delivering an unchanged head, whose already-green checks cannot establish any progress by themselves.
+Before submitting a changed head, inspect the parent task's `merge_intent` with `boss task show <parent-primary-id> --json`. If it has a standing merge request, do not arm auto-merge or enqueue the changed head yourself: declare the verified revision delivered with the evidence. The engine compares the repaired PR with the original approved PR, waits for review and required checks, and re-enqueues behavior-preserving repairs. A request that was withdrawn must stay withdrawn. This handoff does not waive any verification command or evidence requirement.
 
-GitHub's `enqueuePullRequest` mutation accepts the existing head SHA; a new SHA is not required. Read the PR node ID with `gh pr view <PR URL> --json id,headRefOid`, check that headRefOid equals verified_head_sha, and enqueue once using the tested SHA as the concurrency guard:
+Only when the parent has no merge-intent history, if you pushed a changed head and its checks are still pending, arm normal queue entry with `gh pr merge <PR URL> --auto --squash --match-head-commit <verified_head_sha>` (use the repository's configured merge method). A successful request lets GitHub enqueue once checks pass; declare delivered with the verification evidence and stop without waiting for CI. An actual queue-entry receipt is required when delivering an unchanged head, whose already-green checks cannot establish any progress by themselves.
+
+For an unchanged verified head (or a PR with no merge-intent history), GitHub's `enqueuePullRequest` mutation accepts the existing head SHA; a new SHA is not required. Read the PR node ID with `gh pr view <PR URL> --json id,headRefOid`, check that headRefOid equals verified_head_sha, and enqueue once using the tested SHA as the concurrency guard:
 ```sh
 gh api graphql -f query='mutation($id: ID!, $head: GitObjectID!) { enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $head}) { mergeQueueEntry { id enqueuedAt } } }' -f id='<PR node ID>' -f head='<verified_head_sha>'
 ```
