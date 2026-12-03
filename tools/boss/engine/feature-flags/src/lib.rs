@@ -56,18 +56,19 @@ use serde::{Deserialize, Serialize};
 mod experiments;
 pub use experiments::{
     BATCHED_SEARCH_EXPERIMENT, BLOCKING_WAITS_AB_SPLIT_FLAG, BLOCKING_WAITS_EXPERIMENT,
-    CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG, CI_FIX_STANDARD_TIER_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG,
-    CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, DELTA_REREVIEW_AB_SPLIT_FLAG, DELTA_REREVIEW_EXPERIMENT,
-    EXPERIMENT_FLAG_CATEGORY, EXPERIMENTS, ExperimentArm, ExperimentArmSet, ExperimentLane, ExperimentListState,
-    ExperimentListing, ExperimentSpec, ExperimentState, INVESTIGATION_ROUTING_AB_SPLIT_FLAG,
-    INVESTIGATION_ROUTING_EXPERIMENT, MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG, MIN_REVIEW_CHANGED_LINES_EXPERIMENT,
-    MIN_REVIEW_CHANGED_LINES_TREATMENT, POST_MERGE_REVIEW_SLIM_AB_SPLIT_FLAG, POST_MERGE_REVIEW_SLIM_EXPERIMENT,
-    RETIRED_EXPERIMENTS, REVIEW_GUIDE_WHEN_READY_AB_SPLIT_FLAG, REVIEW_GUIDE_WHEN_READY_EXPERIMENT,
-    REVISION_GATE_BAR_AB_SPLIT_FLAG, REVISION_GATE_BAR_EXPERIMENT, RetiredExperiment, RetiredExperimentOutcome,
-    SUPERVISOR_STANDARD_TIER_AB_SPLIT_FLAG, SUPERVISOR_STANDARD_TIER_EXPERIMENT, TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG,
-    TERSE_WORKER_OUTPUT_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG, TREATMENT_BUCKET_LIMIT, WORKER_AUTOCOMPACT_EXPERIMENT,
-    ab_split_flag_name, assign_arm, experiment_state, is_retired_experiment, is_valid_key, list_experiments,
-    resolve_arms, resolve_coordinator_arms, retired_experiment,
+    CI_FIX_STANDARD_TIER_AB_SPLIT_FLAG, CI_FIX_STANDARD_TIER_EXPERIMENT, CI_WATCH_GUARD_AB_SPLIT_FLAG,
+    CI_WATCH_GUARD_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
+    DELTA_REREVIEW_AB_SPLIT_FLAG, DELTA_REREVIEW_EXPERIMENT, EXPERIMENT_FLAG_CATEGORY, EXPERIMENTS, ExperimentArm,
+    ExperimentArmSet, ExperimentLane, ExperimentListState, ExperimentListing, ExperimentSpec, ExperimentState,
+    INVESTIGATION_ROUTING_AB_SPLIT_FLAG, INVESTIGATION_ROUTING_EXPERIMENT, MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG,
+    MIN_REVIEW_CHANGED_LINES_EXPERIMENT, MIN_REVIEW_CHANGED_LINES_TREATMENT, POST_MERGE_REVIEW_SLIM_AB_SPLIT_FLAG,
+    POST_MERGE_REVIEW_SLIM_EXPERIMENT, RANGED_READS_AB_SPLIT_FLAG, RANGED_READS_EXPERIMENT, RETIRED_EXPERIMENTS,
+    REVIEW_GUIDE_WHEN_READY_AB_SPLIT_FLAG, REVIEW_GUIDE_WHEN_READY_EXPERIMENT, REVISION_GATE_BAR_AB_SPLIT_FLAG,
+    REVISION_GATE_BAR_EXPERIMENT, RetiredExperiment, RetiredExperimentOutcome, SUPERVISOR_STANDARD_TIER_AB_SPLIT_FLAG,
+    SUPERVISOR_STANDARD_TIER_EXPERIMENT, TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG, TERSE_WORKER_OUTPUT_EXPERIMENT,
+    TOKEN_EXPERIMENTS_FLAG, TREATMENT_BUCKET_LIMIT, WORKER_AUTOCOMPACT_EXPERIMENT, ab_split_flag_name, assign_arm,
+    experiment_state, is_retired_experiment, is_valid_key, list_experiments, resolve_arms, resolve_coordinator_arms,
+    retired_experiment,
 };
 
 /// One feature flag entry in the registry. The registry is the
@@ -613,6 +614,67 @@ const LEGACY_REGISTRY: &[(u32, FeatureFlagSpec)] = &[
                  the PR family and the experiment key. A work item and all of its revisions, reviews and guides share \
                  one arm. On: half of families are treated and the rest are control. Off: every family is treated. Has \
                  no effect while `blocking_waits` is off. DEFAULT ON, so switching `blocking_waits` on starts the \
+                 split; turn this off to treat every family.",
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: true,
+            capability_id: None,
+        },
+    ),
+    (
+        530,
+        FeatureFlagSpec {
+            name: RANGED_READS_EXPERIMENT,
+            description: "Experiment `ranged_reads` (token-consumption investigation R7 step 1; no lane). Treated Claude \
+                 Standard workers have a `Read` of a file over 350 lines refused unless it carries both an `offset` and \
+                 a `limit`; the refusal says to locate the lines with a line-numbered search (`rg -n`) first. Treated \
+                 launches also lower the per-read output cap (`CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS`, default \
+                 25,000) as a backstop. Reviewers are never treated. Control launches are unchanged. Which PR families \
+                 are treated is decided by `ranged_reads_ab_split`. Has no effect while `token_experiments` is off. \
+                 DEFAULT OFF: ships inert. Kill switch: set false and the next launch carries no guard; a worker \
+                 already running keeps the one it started with.",
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: false,
+            capability_id: None,
+        },
+    ),
+    (
+        540,
+        FeatureFlagSpec {
+            name: RANGED_READS_AB_SPLIT_FLAG,
+            description: "Run `ranged_reads` as an A/B experiment on half of PR families, chosen by a stable hash of \
+                 the PR family and the experiment key. A work item and all of its revisions, reviews and guides share \
+                 one arm. On: half of families are treated and the rest are control. Off: every family is treated. Has \
+                 no effect while `ranged_reads` is off. DEFAULT ON, so switching `ranged_reads` on starts the split; \
+                 turn this off to treat every family.",
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: true,
+            capability_id: None,
+        },
+    ),
+    (
+        550,
+        FeatureFlagSpec {
+            name: CI_WATCH_GUARD_EXPERIMENT,
+            description: "Experiment `ci_watch_guard` (token-consumption investigation R4 step 2; no lane). Treated \
+                 Claude Standard workers have `gh pr checks --watch` and `gh run watch` refused, with a pointer to the \
+                 rule that the engine watches CI. The CI-remediation brief kind is exempt, because that brief \
+                 instructs `gh pr checks --watch`. Control launches are unchanged. Which PR families are treated is \
+                 decided by `ci_watch_guard_ab_split`. Has no effect while `token_experiments` is off. DEFAULT OFF: \
+                 ships inert. Kill switch: set false and the next launch carries no guard; a worker already running \
+                 keeps the one it started with.",
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: false,
+            capability_id: None,
+        },
+    ),
+    (
+        560,
+        FeatureFlagSpec {
+            name: CI_WATCH_GUARD_AB_SPLIT_FLAG,
+            description: "Run `ci_watch_guard` as an A/B experiment on half of PR families, chosen by a stable hash of \
+                 the PR family and the experiment key. A work item and all of its revisions, reviews and guides share \
+                 one arm. On: half of families are treated and the rest are control. Off: every family is treated. Has \
+                 no effect while `ci_watch_guard` is off. DEFAULT ON, so switching `ci_watch_guard` on starts the \
                  split; turn this off to treat every family.",
             category: EXPERIMENT_FLAG_CATEGORY,
             default_enabled: true,

@@ -22,6 +22,7 @@ use boss_protocol::{
 
 mod bounded_command;
 pub mod discovery;
+pub mod experiment_guards;
 pub mod git_store_guard;
 pub mod hook_settings;
 pub mod initial_prompt;
@@ -1957,14 +1958,11 @@ pub const CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS: u64 = 900_000;
 /// existing call sites on the control path.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LaunchOptions {
-    /// Launch Claude without the personal environment: disable skills and
-    /// slash commands, ignore inherited MCP servers, exclude the user-level
-    /// `CLAUDE.md` and `~/.claude/settings.json` via `--setting-sources
-    /// project,local` (user `permissions` / `autoMode` settings are dropped;
-    /// the worker `--settings` file supplies the bypass/auto acknowledgement
-    /// keys so treated interactive launches do not stop on "Yes, I accept"),
-    /// and remove unused built-in tools by name. `false` keeps today's launch
-    /// line.
+    /// Launch Claude without the personal environment: disable skills and slash commands, ignore inherited MCP
+    /// servers, exclude the user-level `CLAUDE.md` and `~/.claude/settings.json` via `--setting-sources project,local`
+    /// (user `permissions` / `autoMode` settings are dropped; the worker `--settings` file supplies the bypass/auto
+    /// acknowledgement keys so treated interactive launches do not stop on "Yes, I accept"), and remove unused
+    /// built-in tools by name. `false` keeps today's launch line.
     pub lean_environment: bool,
     /// Codex `background_terminal_max_timeout` in milliseconds: the longest
     /// an empty `write_stdin` poll may wait for a running command. `None`
@@ -1972,6 +1970,10 @@ pub struct LaunchOptions {
     /// the rules preamble as the poll yield, so the agent is asked for a
     /// yield the setting actually allows.
     pub codex_background_terminal_timeout_ms: Option<u64>,
+    /// Lower the per-read output cap (see [`experiment_guards`]); the engine arms the ranged-read gate.
+    pub ranged_reads: bool,
+    /// The engine arms the CI-watch gate (see [`experiment_guards`]).
+    pub ci_watch_guard: bool,
 }
 
 /// Driver-neutral inputs for the [`Capability::Spawn`] capability. Every
