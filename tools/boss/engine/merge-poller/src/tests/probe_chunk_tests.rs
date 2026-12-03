@@ -467,10 +467,13 @@ async fn a_rate_limit_rejection_stops_the_remaining_chunks() {
         )
     }));
 
-    let results = probe.probe_batch(&urls(125)).await;
-    // A rejection records an empty quota in a process-wide gauge that stretches
-    // every poll interval; put it back so it cannot leak into other tests.
-    crate::record_rate_limit_remaining(i64::MAX, "test_reset");
+    let results = crate::poll_metrics::TEST_RATE_LIMIT_REMAINING
+        .scope(std::sync::atomic::AtomicI64::new(i64::MAX), async {
+            let results = probe.probe_batch(&urls(125)).await;
+            assert_eq!(rate_limit_throttle_factor(), 8.0);
+            results
+        })
+        .await;
 
     assert_eq!(queries.lock().unwrap().len(), 1, "one rejected query, nothing after it");
     assert_eq!(results.len(), 125);

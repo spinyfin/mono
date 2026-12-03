@@ -2,6 +2,8 @@ use super::*;
 
 #[cfg(test)]
 tokio::task_local! {
+    pub(crate) static TEST_DEQUEUE_RUNNER: crate::probe::TestProbeRunner;
+    pub(crate) static TEST_QUEUE_FAILURES: Vec<RequiredCheckFailure>;
     pub(crate) static TEST_DEQUEUE_EVENTS: HashMap<String, Vec<MergeQueueDequeueEvent>>;
     pub(crate) static TEST_REBOUNCE_CONFIRMATIONS: Mutex<Vec<String>>;
 }
@@ -21,26 +23,16 @@ pub(crate) const DEQUEUE_EVENTS_FIELDS: &str = concat!(
     "... on RemovedFromMergeQueueEvent { reason createdAt beforeCommit { oid parents(first: 1) { nodes { oid } } } } } }",
 );
 
-/// Batch-fetch merge-queue dequeue events for every PR in `pr_urls` with
-/// one GraphQL round trip per pass — one `repository(...)` alias per
-/// distinct repo, one `pullRequest(...)` alias per PR inside it, the same
-/// grouping [`build_batch_query`] uses for the lifecycle probe — instead of
-/// one `gh api graphql` call per PR. This is what collapses
-/// [`check_merge_queue_rebounce`]'s per-candidate polling from O(open rows)
-/// requests per pass down to O(1): previously every `in_review` /
-/// `blocked_ci` candidate got its own unbatched timeline query on every
-/// full sweep, which was the dominant per-pass request volume behind the
-/// hourly quota exhaustion this batching fixes.
-///
-/// Best-effort like the lifecycle probe's degradation path, but stricter:
-/// on ANY failure (spawn error, non-zero exit, unparseable body, top-level
-/// GraphQL `errors`) this returns an empty map for the whole batch rather
-/// than falling back to per-PR fetches. Unlike PR-lifecycle probing, a
-/// missed pass of dequeue detection is harmless — the next pass re-queries
-/// the same 20-item timeline window — so spending N extra requests on a
-/// per-PR fallback is never worth it, and would specifically defeat the
-/// point when the failure IS the rate limit (a fallback would turn one
-/// rejected batch into N more rejected requests).
+/// Keep timeline queries small: GitHub can silently omit dequeue nodes in
+/// large batches even when it returns HTTP success and no GraphQL errors.
+/// For mono#4181, a 94-PR query returned 12 dequeue events; the same PRs in
+/// chunks of 25 returned 19, including the missing failed-checks departure.
+pub(crate) const DEQUEUE_CHUNK_SIZE: usize = 25;
+
+/// Fetch each unique PR in bounded batches, sharing the lifecycle probe
+/// query builder and error scoping. A failed chunk does not discard earlier
+/// observations or prevent later chunks from being read. Rate-limit rejection
+/// stops the remaining requests; no per-PR fallback amplifies failures.
 pub(crate) async fn fetch_merge_queue_dequeue_events_batch(
     pr_urls: &[String],
 ) -> HashMap<String, Vec<MergeQueueDequeueEvent>> {
@@ -64,72 +56,87 @@ pub(crate) async fn fetch_merge_queue_dequeue_events_batch(
         return out;
     }
 
-    let (query, alias_map) = build_batch_query(&order, &parsed, DEQUEUE_EVENTS_FIELDS);
-    // Its own bucket rather than the enclosing sweep's: this is a
-    // second, separately-shaped GraphQL query issued per pass, and
-    // folding it into the sweep's total would hide a distinct cost
-    // behind an aggregate.
-    let output = gh_scope(
-        callers::MERGE_POLLER_MERGE_QUEUE,
-        gh_output(&["api", "graphql", "-f", &format!("query={query}")]),
-    )
-    .await;
-    let body: serde_json::Value = match output {
-        Ok(o) if o.status.success() => match serde_json::from_slice(&o.stdout) {
-            Ok(v) => v,
-            Err(err) => {
-                tracing::debug!(
-                    ?err,
-                    "merge poller: failed to parse batched dequeue-events graphql response"
-                );
-                return out;
-            }
-        },
-        Ok(o) => {
-            let stderr = String::from_utf8_lossy(&o.stderr);
-            if is_rate_limit_error(&stderr) {
-                tracing::warn!(
-                    stderr = %stderr.trim(),
-                    pr_count = order.len(),
-                    "merge poller: batched dequeue-events graphql call rejected — GitHub API rate limit exceeded; skipping this pass",
-                );
-                RATE_LIMIT_REMAINING.store(0, Ordering::Relaxed);
-            } else {
-                tracing::debug!(
-                    stderr = %stderr.trim(),
-                    "merge poller: batched dequeue-events graphql call failed",
-                );
-            }
-            return out;
+    for chunk in order.chunks(DEQUEUE_CHUNK_SIZE) {
+        let (query, alias_map) = build_batch_query(chunk, &parsed, DEQUEUE_EVENTS_FIELDS);
+        let output = gh_scope(callers::MERGE_POLLER_MERGE_QUEUE, dequeue_output(&query)).await;
+        match parse_dequeue_output(output, &alias_map) {
+            Ok(events) => out.extend(events),
+            Err(()) => break,
         }
-        Err(err) => {
-            tracing::debug!(
-                ?err,
-                "merge poller: failed to spawn batched dequeue-events `gh api graphql`"
-            );
-            return out;
-        }
-    };
-
-    record_rate_limit(&body);
-
-    if body
-        .get("errors")
-        .and_then(|e| e.as_array())
-        .is_some_and(|errors| !errors.is_empty())
-    {
-        tracing::debug!(
-            errors = %body["errors"],
-            "merge poller: batched dequeue-events graphql response carried errors",
-        );
-        return out;
-    }
-
-    for (url, pr_node) in walk_batch_response(&body, &alias_map) {
-        let nodes = pr_node.and_then(|node| node["timelineItems"]["nodes"].as_array());
-        out.insert(url, nodes.map(|n| parse_dequeue_event_nodes(n)).unwrap_or_default());
     }
     out
+}
+
+async fn dequeue_output(query: &str) -> std::io::Result<std::process::Output> {
+    let query_arg = format!("query={query}");
+    let args = ["api", "graphql", "-f", &query_arg];
+    #[cfg(test)]
+    if let Ok(runner) = TEST_DEQUEUE_RUNNER.try_with(Clone::clone) {
+        return runner(args.iter().map(|arg| (*arg).to_owned()).collect()).await;
+    }
+    gh_output(&args).await
+}
+
+/// A rate-limit rejection stops the batch walk. Other failures leave only
+/// their affected URLs unobserved, for the next pass to retry.
+fn parse_dequeue_output(
+    output: std::io::Result<std::process::Output>,
+    alias_map: &BatchAliasMap,
+) -> std::result::Result<HashMap<String, Vec<MergeQueueDequeueEvent>>, ()> {
+    let mut out = HashMap::new();
+    let output = match output {
+        Ok(output) => output,
+        Err(err) => {
+            tracing::warn!(
+                ?err,
+                "merge poller: failed to spawn dequeue-events query; retrying next pass"
+            );
+            return Ok(out);
+        }
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && is_rate_limit_error(&stderr) {
+        tracing::warn!(stderr = %stderr.trim(), "merge poller: dequeue-events rate limited; stopping batch walk");
+        record_rate_limit_remaining(0, "dequeue_rate_limit_rejection");
+        return Err(());
+    }
+    let body: serde_json::Value = match serde_json::from_slice(&output.stdout) {
+        Ok(body) => body,
+        Err(err) => {
+            tracing::warn!(?err, stderr = %stderr.trim(), "merge poller: invalid dequeue-events response; retrying next pass");
+            return Ok(out);
+        }
+    };
+    record_rate_limit(&body);
+    let scope = crate::probe::batch_error_scope(&body, alias_map);
+    if scope == crate::probe::BatchErrorScope::Whole
+        || (!output.status.success() && scope == crate::probe::BatchErrorScope::Clean)
+    {
+        tracing::warn!(errors = %body["errors"], stderr = %stderr.trim(),
+            "merge poller: dequeue-events chunk failed; retrying next pass");
+        return Ok(out);
+    }
+    if let crate::probe::BatchErrorScope::Urls(urls) = &scope {
+        tracing::warn!(errors = %body["errors"], affected_pr_count = urls.len(),
+            "merge poller: dequeue-events errors isolated to affected PRs; retaining sibling events");
+    }
+    for (url, pr_node) in walk_batch_response(&body, alias_map) {
+        if matches!(&scope, crate::probe::BatchErrorScope::Urls(urls) if urls.contains(&url)) {
+            continue;
+        }
+        if let Some(nodes) = pr_node.and_then(|node| node["timelineItems"]["nodes"].as_array()) {
+            out.insert(url, parse_dequeue_event_nodes(nodes));
+        }
+    }
+    Ok(out)
+}
+
+async fn queue_commit_failures(owner_repo: &str, commit_sha: &str) -> Vec<RequiredCheckFailure> {
+    #[cfg(test)]
+    if let Ok(failures) = TEST_QUEUE_FAILURES.try_with(Clone::clone) {
+        return failures;
+    }
+    fetch_failing_checks_for_commit(owner_repo, commit_sha).await
 }
 
 /// Shared node-level parser for an ordered `timelineItems.nodes` array.
@@ -343,8 +350,8 @@ pub(crate) async fn clear_github_merge_intent_on_observed_dequeue(
 /// events and fire [`ci_watch::on_merge_queue_rebounce_detected`] for
 /// any event whose attributed PR head is not yet recorded in
 /// `ci_remediations` (with a transition-safe match against the synthetic
-/// `beforeCommit` for pre-head-key rows). Best-effort: a failed GraphQL
-/// call is logged at debug and skipped; the next sweep will retry.
+/// `beforeCommit` for pre-head-key rows). Failed query chunks are logged at
+/// warning level and retried next sweep.
 pub(crate) async fn check_merge_queue_rebounce(
     work_db: &WorkDb,
     context: crate::queue_ci_contract::DetectionContext<'_>,
@@ -487,7 +494,7 @@ pub(crate) async fn check_merge_queue_rebounce(
         // Reads both check-runs and legacy commit statuses (Buildkite on
         // mono posts only the latter — see `fetch_failing_checks_for_commit`).
         let failures = match repo_from_pr_url(&candidate.pr_url) {
-            Some(owner_repo) => fetch_failing_checks_for_commit(owner_repo, before_commit_sha).await,
+            Some(owner_repo) => queue_commit_failures(owner_repo, before_commit_sha).await,
             None => Vec::new(),
         };
         tracing::debug!(
