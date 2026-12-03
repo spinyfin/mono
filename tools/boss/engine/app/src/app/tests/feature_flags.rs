@@ -66,40 +66,40 @@ async fn a_cli_set_is_seen_by_the_engine_reader_and_the_app_pane_listing() {
     let (state, _dir) = test_server_state();
     let sink = make_session_sink();
     let before = list(&state, &sink, "before").await;
-    assert!(!find(&before, "claude_lean_environment").enabled);
-    assert!(!find(&before, "claude_lean_environment").overridden);
+    assert!(!find(&before, "claude_lean_environment_v2").enabled);
+    assert!(!find(&before, "claude_lean_environment_v2").overridden);
 
-    set(&state, &sink, "on", "claude_lean_environment", true, Some("bossctl")).await;
+    set(&state, &sink, "on", "claude_lean_environment_v2", true, Some("bossctl")).await;
     // The engine's own reader, which every flag consumer goes through.
-    assert!(state.feature_flags.is_enabled("claude_lean_environment"));
+    assert!(state.feature_flags.is_enabled("claude_lean_environment_v2"));
     // What the app's Feature Flags pane reads on its next refresh.
     let after = list(&state, &sink, "after").await;
-    let flag = find(&after, "claude_lean_environment");
+    let flag = find(&after, "claude_lean_environment_v2");
     assert!(flag.enabled && flag.overridden && !flag.default_enabled);
     assert_eq!(flag.category, "experiments");
     // Consumers that react to the flag see it as they would from the app:
     // switching the experiment on starts a half-and-half split, and its
     // `_ab_split` flag then moves it to every family.
     assert_eq!(
-        state.feature_flags.experiment_state("claude_lean_environment"),
+        state.feature_flags.experiment_state("claude_lean_environment_v2"),
         ExperimentState::Split
     );
     set(
         &state,
         &sink,
         "all",
-        "claude_lean_environment_ab_split",
+        "claude_lean_environment_v2_ab_split",
         false,
         Some("bossctl"),
     )
     .await;
     assert_eq!(
-        state.feature_flags.experiment_state("claude_lean_environment"),
+        state.feature_flags.experiment_state("claude_lean_environment_v2"),
         ExperimentState::All
     );
-    set(&state, &sink, "off", "claude_lean_environment", false, None).await;
+    set(&state, &sink, "off", "claude_lean_environment_v2", false, None).await;
     assert_eq!(
-        state.feature_flags.experiment_state("claude_lean_environment"),
+        state.feature_flags.experiment_state("claude_lean_environment_v2"),
         ExperimentState::Off
     );
 }
@@ -108,26 +108,26 @@ async fn a_cli_set_is_seen_by_the_engine_reader_and_the_app_pane_listing() {
 async fn unset_returns_a_flag_to_its_default_and_persists() {
     let (state, _dir) = test_server_state();
     let sink = make_session_sink();
-    set(&state, &sink, "on", "claude_lean_environment", true, Some("bossctl")).await;
+    set(&state, &sink, "on", "claude_lean_environment_v2", true, Some("bossctl")).await;
     crate::app::engine_meta::handle_unset_feature_flag(
         dispatch(&state, &sink, "unset"),
         FrontendRequest::UnsetFeatureFlag {
-            name: "claude_lean_environment".to_owned(),
+            name: "claude_lean_environment_v2".to_owned(),
             source: Some("bossctl".to_owned()),
         },
     )
     .await;
     match next_event(&sink, "unset").await {
         FrontendEvent::FeatureFlagSet { name, enabled } => {
-            assert_eq!((name.as_str(), enabled), ("claude_lean_environment", false))
+            assert_eq!((name.as_str(), enabled), ("claude_lean_environment_v2", false))
         }
         other => panic!("expected feature_flag_set, got {other:?}"),
     }
-    assert!(!state.feature_flags.is_enabled("claude_lean_environment"));
+    assert!(!state.feature_flags.is_enabled("claude_lean_environment_v2"));
     let flags = list(&state, &sink, "list").await;
-    assert!(!find(&flags, "claude_lean_environment").overridden);
+    assert!(!find(&flags, "claude_lean_environment_v2").overridden);
     let on_disk = std::fs::read_to_string(state.feature_flags.path()).unwrap();
-    assert!(!on_disk.contains("claude_lean_environment"), "{on_disk}");
+    assert!(!on_disk.contains("claude_lean_environment_v2"), "{on_disk}");
 }
 
 #[tokio::test]

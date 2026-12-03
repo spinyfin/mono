@@ -12,7 +12,8 @@
 //!   so the record stays true across a retry, with one change: a key whose
 //!   experiment is no longer running becomes `stopped`, whichever arm it held,
 //!   and is not treated. A retired (adopted or dropped) experiment's key keeps
-//!   its recorded arm because that arm is history, not a stopped experiment.
+//!   its recorded arm because that arm is history. A restarted experiment
+//!   stops the old key on retry, leaving completed launches unchanged.
 //!   A key that started after the first launch is not added.
 //! - **Later run of an execution that recorded no arms** (it launched before the
 //!   column existed). Nothing is treated and nothing is added: a run that cannot
@@ -285,6 +286,22 @@ mod tests {
             stored(&db, &execution).get("worker_autocompact"),
             Some(ExperimentArm::Control)
         );
+    }
+
+    #[test]
+    fn lean_environment_retry_does_not_join_the_new_version() {
+        let (_db_dir, db) = open_db();
+        let (_flags_dir, flags) = flags();
+        flags.set(KEY, true).unwrap();
+        let execution = execution(&db);
+        let old = "claude_lean_environment";
+        let recorded: ExperimentArmSet = [(old, ExperimentArm::Treatment)].into_iter().collect();
+        launch(&db, &execution, &recorded);
+        let arms = resolve(&flags, &db, &execution);
+        assert_eq!(arms.get(old), Some(ExperimentArm::Stopped));
+        assert_eq!(arms.get(KEY), None);
+        // Resolving a retry never rewrites the previous launch record.
+        assert_eq!(stored(&db, &execution), recorded);
     }
 
     #[test]

@@ -313,6 +313,10 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
                     "`{key}` was adopted on {} and is now permanent. The figures are what executions recorded under that key while the experiment ran.",
                     retired.on
                 ),
+                boss_feature_flags::RetiredExperimentOutcome::Restarted => format!(
+                    "`{key}` was closed on {} and restarted under a new key, without an outcome decision. These figures include only launches recorded under the old key.",
+                    retired.on
+                ),
                 boss_feature_flags::RetiredExperimentOutcome::Dropped => format!(
                     "`{key}` was dropped on {}. The figures are what executions recorded under that key while the experiment ran.",
                     retired.on
@@ -970,10 +974,10 @@ mod tests {
         let listed = report
             .experiments
             .iter()
-            .find(|entry| entry.key == "claude_lean_environment")
-            .expect("claude_lean_environment is listed");
+            .find(|entry| entry.key == "claude_lean_environment_v2")
+            .expect("claude_lean_environment_v2 is listed");
         assert_eq!(listed.state, "off", "experiments ship inert");
-        state.feature_flags.set("claude_lean_environment", true).unwrap();
+        state.feature_flags.set("claude_lean_environment_v2", true).unwrap();
         let (_, payload) = ask_experiment(&state, Some("batched_search"), "req-experiment-2").await;
         let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
             panic!("expected ExperimentOutcomesReport, got {payload:?}");
@@ -982,13 +986,13 @@ mod tests {
             report
                 .experiments
                 .iter()
-                .find(|entry| entry.key == "claude_lean_environment")
+                .find(|entry| entry.key == "claude_lean_environment_v2")
                 .map(|entry| entry.state.as_str()),
             Some("split")
         );
         // Switching a live experiment on changes the listing, not what the families recorded.
         assert_eq!(report.outcomes.arms[0].outcomes.families, 2);
-        state.feature_flags.set("claude_lean_environment", false).unwrap();
+        state.feature_flags.set("claude_lean_environment_v2", false).unwrap();
         let (_, payload) = ask_experiment(&state, Some("batched_search"), "req-experiment-3").await;
         let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
             panic!("expected ExperimentOutcomesReport, got {payload:?}");
@@ -997,7 +1001,7 @@ mod tests {
             report
                 .experiments
                 .iter()
-                .find(|entry| entry.key == "claude_lean_environment")
+                .find(|entry| entry.key == "claude_lean_environment_v2")
                 .map(|entry| entry.state.as_str()),
             Some("off")
         );
@@ -1151,23 +1155,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lean_environment_versions_have_separate_readouts() {
+        let (state, _dir) = test_server_state();
+        let product = boss_work_db::test_support::create_product(&state.work_db);
+        for (name, arms) in [
+            ("old treatment", r#"{"claude_lean_environment":"treatment"}"#),
+            ("old control", r#"{"claude_lean_environment":"control"}"#),
+            ("new treatment", r#"{"claude_lean_environment_v2":"treatment"}"#),
+            ("new control", r#"{"claude_lean_environment_v2":"control"}"#),
+        ] {
+            seed_family(&state, &product, name, arms, false);
+        }
+        let spanning = seed_family(
+            &state,
+            &product,
+            "spanning versions",
+            r#"{"claude_lean_environment":"treatment"}"#,
+            false,
+        );
+        let later = boss_work_db::test_support::create_ready_chore_execution(&state.work_db, &spanning);
+        state
+            .work_db
+            .record_execution_launch(&boss_work_db::ExecutionLaunchRecord {
+                execution_id: &later.id,
+                driver: "claude",
+                model: "model",
+                effort_level: None,
+                experiment_arms: Some(r#"{"claude_lean_environment_v2":"treatment"}"#),
+            })
+            .unwrap();
+        for key in ["claude_lean_environment", "claude_lean_environment_v2"] {
+            let (_, payload) = ask_experiment(&state, Some(key), key).await;
+            let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
+                panic!("expected ExperimentOutcomesReport, got {payload:?}");
+            };
+            assert_eq!(report.outcomes.arms[0].outcomes.families, 1);
+            assert_eq!(report.outcomes.arms[1].outcomes.families, 1);
+            assert_eq!(report.outcomes.not_enrolled_families, 2);
+            assert_eq!(
+                report.outcomes.mixed_families, 1,
+                "families spanning versions leave both comparisons"
+            );
+            if key == "claude_lean_environment" {
+                assert!(
+                    report
+                        .outcomes
+                        .notes
+                        .iter()
+                        .any(|note| note.contains("without an outcome decision"))
+                );
+                assert!(report.experiments.iter().all(|entry| entry.key != key));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn experiment_outcomes_applies_declared_driver_scope_to_historical_records() {
         let (state, _dir) = test_server_state();
         let product = boss_work_db::test_support::create_product(&state.work_db);
         // Seed one Claude-first family and one historical Grok-first family that both
-        // recorded `treatment` for `claude_lean_environment`.
+        // recorded `treatment` for `claude_lean_environment_v2`.
         let claude_root = seed_family(
             &state,
             &product,
             "claude",
-            r#"{"claude_lean_environment":"treatment"}"#,
+            r#"{"claude_lean_environment_v2":"treatment"}"#,
             false,
         );
         let grok_root = seed_family(
             &state,
             &product,
             "grok",
-            r#"{"claude_lean_environment":"control"}"#,
+            r#"{"claude_lean_environment_v2":"control"}"#,
             false,
         );
         state
@@ -1181,14 +1240,14 @@ mod tests {
             .unwrap();
         assert_ne!(claude_root, grok_root);
 
-        let (_, payload) = ask_experiment(&state, Some("claude_lean_environment"), "req-driver-scope").await;
+        let (_, payload) = ask_experiment(&state, Some("claude_lean_environment_v2"), "req-driver-scope").await;
         let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
             panic!("expected ExperimentOutcomesReport, got {payload:?}");
         };
         let entry = report
             .experiments
             .iter()
-            .find(|e| e.key == "claude_lean_environment")
+            .find(|e| e.key == "claude_lean_environment_v2")
             .unwrap();
         assert_eq!(entry.applicable_drivers, ["claude"]);
         assert_eq!(report.outcomes.applicable_drivers, ["claude"]);

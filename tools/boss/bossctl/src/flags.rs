@@ -546,22 +546,22 @@ mod tests {
         let flags = |enabled: bool, overridden: bool| -> Vec<FeatureFlagSnapshot> {
             [
                 "token_experiments",
-                "claude_lean_environment",
-                "claude_lean_environment_ab_split",
+                "claude_lean_environment_v2",
+                "claude_lean_environment_v2_ab_split",
             ]
             .iter()
             .map(|name| FeatureFlagSnapshot {
                 name: (*name).to_owned(),
                 description: String::new(),
                 category: "experiments".to_owned(),
-                default_enabled: *name != "claude_lean_environment",
-                enabled: if *name == "claude_lean_environment" {
+                default_enabled: *name != "claude_lean_environment_v2",
+                enabled: if *name == "claude_lean_environment_v2" {
                     enabled
                 } else {
                     true
                 },
                 capability_present: None,
-                overridden: overridden && *name == "claude_lean_environment",
+                overridden: overridden && *name == "claude_lean_environment_v2",
             })
             .collect()
         };
@@ -573,11 +573,11 @@ mod tests {
         };
         let text = render_change(&before, &after, false).unwrap();
         assert!(
-            text.contains("claude_lean_environment: off -> on (default off, set)"),
+            text.contains("claude_lean_environment_v2: off -> on (default off, set)"),
             "{text}"
         );
         assert!(
-            text.contains("experiment claude_lean_environment is now: split"),
+            text.contains("experiment claude_lean_environment_v2 is now: split"),
             "{text}"
         );
         let value: serde_json::Value = serde_json::from_str(&render_change(&before, &after, true).unwrap()).unwrap();

@@ -20,20 +20,21 @@ Every figure below comes from `boss cost experiment <key>`. Its definitions are 
 
 ## Summary
 
-| Experiment                 | Status (2026-12-02)             | Decision                                                                                  | One-line outcome                                                                                                            |
-| -------------------------- | ------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `worker_autocompact`       | Retired (permanent)             | Adopted and made permanent, 2026-12-01                                                    | About −40% tokens per merged family at the decision (−30% now), quality neutral to better.                                  |
-| `batched_search`           | retired                         | Failed, 2026-12-01; dropped from the registry                                             | Tokens per merged family +11% (+3.0M); the rule barely changed behaviour and the excess was Codex polling outliers.         |
-| `delta_rereview`           | `split` (re-enabled 2026-12-01) | Failure call withdrawn after postmortem; re-running until the token-measurement fix lands | +41% tokens per merged family on the mean, but review-stage tokens fell as designed; the excess is outliers outside review. |
-| `supervisor_standard_tier` | `all`                           | Adopted, on for all, 2026-12-02                                                           | About −9% tokens per merged family (−3.8M); quality neutral. Findings per PR rose slightly without more revisions.          |
-| `claude_lean_environment`  | `split`                         | None yet                                                                                  | Split turned on 2026-12-01; no outcome yet.                                                                                 |
-| `ci_fix_standard_tier`     | `split`                         | None yet                                                                                  | Split turned on 2026-12-01; no outcome yet.                                                                                 |
-| `investigation_routing`    | `off`                           | None                                                                                      | Never enabled; no family has recorded an arm.                                                                               |
-| `post_merge_review_slim`   | `off`                           | None                                                                                      | Never enabled; its guardrail report has not landed.                                                                         |
-| `revision_gate_bar`        | Not in the running build        | None                                                                                      | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                    |
-| `min_review_changed_lines` | Not in the running build        | None                                                                                      | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                    |
-| `terse_worker_output`      | `off` (paused)                  | Paused, 2026-12-02                                                                        | Split ran about an hour; too few families. Off. A later developer/system-instructions version needs a new key.              |
-| Others                     | Open PR or proposed             | None                                                                                      | See [Not yet registered](#not-yet-registered).                                                                              |
+| Experiment                   | Status (2026-12-03)             | Decision                                                                                  | One-line outcome                                                                                                            |
+| ---------------------------- | ------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `worker_autocompact`         | Retired (permanent)             | Adopted and made permanent, 2026-12-01                                                    | About −40% tokens per merged family at the decision (−30% now), quality neutral to better.                                  |
+| `batched_search`             | retired                         | Failed, 2026-12-01; dropped from the registry                                             | Tokens per merged family +11% (+3.0M); the rule barely changed behaviour and the excess was Codex polling outliers.         |
+| `delta_rereview`             | `split` (re-enabled 2026-12-01) | Failure call withdrawn after postmortem; re-running until the token-measurement fix lands | +41% tokens per merged family on the mean, but review-stage tokens fell as designed; the excess is outliers outside review. |
+| `supervisor_standard_tier`   | `all`                           | Adopted, on for all, 2026-12-02                                                           | About −9% tokens per merged family (−3.8M); quality neutral. Findings per PR rose slightly without more revisions.          |
+| `claude_lean_environment`    | Retired (restarted)             | Closed 2026-12-03; no outcome decision                                                    | Driver mix and arm imbalance; replaced by a fresh Claude-only window.                                                       |
+| `claude_lean_environment_v2` | `off`                           | None                                                                                      | Same treatment, Claude-only enrollment; ships inert.                                                                        |
+| `ci_fix_standard_tier`       | `split`                         | None yet                                                                                  | Split turned on 2026-12-01; no outcome yet.                                                                                 |
+| `investigation_routing`      | `off`                           | None                                                                                      | Never enabled; no family has recorded an arm.                                                                               |
+| `post_merge_review_slim`     | `off`                           | None                                                                                      | Never enabled; its guardrail report has not landed.                                                                         |
+| `revision_gate_bar`          | Not in the running build        | None                                                                                      | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                    |
+| `min_review_changed_lines`   | Not in the running build        | None                                                                                      | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                    |
+| `terse_worker_output`        | `off` (paused)                  | Paused, 2026-12-02                                                                        | Split ran about an hour; too few families. Off. A later developer/system-instructions version needs a new key.              |
+| Others                       | Open PR or proposed             | None                                                                                      | See [Not yet registered](#not-yet-registered).                                                                              |
 
 ## Registered experiments
 
@@ -177,13 +178,21 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 
 - **Decision:** **Adopted, on for all**, 2026-12-02 (about 21:30 CT), by the repo owner. Cheaper, with no measurable quality regression; findings per PR rose slightly without raising revisions or follow-ups. The flag reads `all`. Removing the split code is a separate change.
 
-### `claude_lean_environment`
+### `claude_lean_environment` (retired: restarted 2026-12-03)
 
 - **Lane:** none.
 - **What it is:** Claude workers launch without skills or slash commands, without inherited MCP servers, without the user-level instruction and settings files, and with unused built-in tools disallowed; project instructions and hooks stay. From R3 step 1; see design section 9 and [`token-experiments.md`](token-experiments.md#claude_lean_environment).
-- **Status:** `split`, turned on 2026-12-01 (about 20:10 CT) by the repo owner. Merged inert in mono#3958 on 2026-11-30 (evening CT); design section 10 places it in wave 1.
-- **Outcome so far:** none yet; the split started at 20:10 CT and no family had recorded an arm at the 20:25 CT readout. Its effect is read per run (first-call context and cache write, `boss cost rows`, driver `claude`), not only from whole-family tokens.
-- **Decision:** none yet. Running.
+- **Status:** closed on 2026-12-03, retired as `Restarted`. The split began 2026-12-01 (about 20:10 CT).
+- **Closing readout:** 66 treatment versus 37 control families overall, 20 versus 7 among Claude-first families, and 50 mixed families excluded. Enrollment included Codex, Grok and agy families that the treatment does not affect.
+- **Decision:** no outcome decision. Driver mix and arm imbalance make this window unsuitable for deciding the treatment. Historical records remain readable with `boss cost experiment claude_lean_environment`.
+
+### `claude_lean_environment_v2`
+
+- **Lane:** none.
+- **What it is:** the same lean-environment treatment as the original window, with Claude-only enrollment: only families first launched on Claude draw treatment or control. The fresh key keeps the original window's families out of this comparison.
+- **Status:** `off`; ships inert. The repo owner can enable `claude_lean_environment_v2` in Feature Flags with `token_experiments` on; `claude_lean_environment_v2_ab_split` defaults on for a half-and-half split.
+- **Outcome so far:** none. Read the new window with `boss cost experiment claude_lean_environment_v2`; see [`token-experiments.md`](token-experiments.md#claude_lean_environment) for treatment details and per-run readout commands.
+- **Decision:** none.
 
 ### `ci_fix_standard_tier`
 
