@@ -613,25 +613,10 @@ fn refresh_quota_waiters(conn: &Connection, pending: &mut PendingEvents) -> Resu
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for id in ids {
-        let Some(execution) = query_execution(conn, &id)? else {
-            continue;
-        };
-        match super::driver_allocation::decide_execution_driver_for_probe(
-            conn,
-            &execution.work_item_id,
-            execution.kind,
-            Some(&id),
-        ) {
-            Ok(_) => {
-                conn.execute("UPDATE work_executions SET dispatch_not_before=NULL, dispatch_not_before_source=NULL, dispatch_wait_reason=NULL WHERE id=?1", [&id])?;
-            }
-            Err(err) => {
-                if let Some(wait) = err.downcast_ref::<DriverAllocationWait>() {
-                    park_allocation(conn, &id, wait)?;
-                } else if !err.is::<super::driver_allocation::DriverAllocationRefused>() {
-                    return Err(err);
-                }
-            }
+        match super::driver_allocation::dispatch::refresh_execution_driver_decision_conn(conn, &id) {
+            Ok(_) => {}
+            Err(err) if err.is::<DriverAllocationWait>() || err.is::<DriverAllocationRefused>() => {}
+            Err(err) => return Err(err),
         }
         if let Some(updated) = query_execution(conn, &id)? {
             stage_execution_status_changed(pending, &updated);

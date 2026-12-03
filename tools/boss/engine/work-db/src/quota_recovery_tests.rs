@@ -68,6 +68,10 @@ async fn recovered_quota_releases_parked_work_and_shorter_reset_updates_deadline
         db.claim_execution_for_dispatch(&exec.id).unwrap(),
         DispatchClaimOutcome::Rejected
     );
+    assert_eq!(
+        db.get_execution_driver_decision(&exec.id).unwrap().unwrap().reason,
+        "allocation_wait"
+    );
     let mut sub = db.event_bus().subscribe(boss_event_bus::TopicFilter::kind(
         boss_event_bus::EventKind::ExecutionStatusChanged,
     ));
@@ -75,6 +79,9 @@ async fn recovered_quota_releases_parked_work_and_shorter_reset_updates_deadline
         .unwrap();
     let recovered = db.get_execution(&exec.id).unwrap();
     assert!(recovered.dispatch_not_before.is_none());
+    let decision = db.get_execution_driver_decision(&exec.id).unwrap().unwrap();
+    assert_ne!(decision.reason, "allocation_wait");
+    assert_eq!(decision.driver.as_deref(), Some("agy"));
     assert_eq!(recovered.pre_start_failure_count, 2);
     assert_eq!(recovered.transient_failure_count, 3);
     let event = tokio::time::timeout(std::time::Duration::from_secs(1), sub.recv())

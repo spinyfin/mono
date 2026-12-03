@@ -44,9 +44,10 @@ pub(crate) fn claude(report: &str, now: i64) -> DriverQuotaOutcome {
                 .label(label)
                 .maybe_model_group(group.map(str::to_owned))
                 // Only the default Sonnet/Opus table gates driver-wide routing.
-                .applies_to_dispatch(
-                    group.is_none_or(|g| matches!(g.to_ascii_lowercase().as_str(), "all models" | "sonnet" | "opus")),
-                )
+                .applies_to_dispatch(group.is_none_or(|g| {
+                    let group = g.to_ascii_lowercase();
+                    group == "all models" || group.contains("sonnet") || group.contains("opus")
+                }))
                 .used_percent(used)
                 .window(window)
                 .maybe_resets_at_epoch_s(reset)
@@ -212,6 +213,20 @@ mod tests {
                 .iter()
                 .any(|w| w.applies_to_dispatch && w.exhausted_at(100))
         );
+    }
+
+    #[test]
+    fn claude_family_label_variants_gate_dispatch() {
+        // These family labels are synthetic, not taken from a captured /usage fixture.
+        for family in ["Sonnet only", "Opus only", "SONNET"] {
+            let report = format!("Current week ({family}): 100% used");
+            let DriverQuotaOutcome::Reading(reading) = claude(&report, 100) else {
+                panic!("expected reading")
+            };
+            assert_eq!(reading.windows.len(), 1);
+            assert!(reading.windows[0].applies_to_dispatch);
+            assert!(reading.windows[0].exhausted_at(100));
+        }
     }
 
     #[test]
