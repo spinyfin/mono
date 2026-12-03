@@ -23,9 +23,6 @@ steps:
       queue: "macos-arm64"
     artifact_paths:
       - "bazel-execlogs/**/*"
-      - "bazel-out/**/extra_action_outputs/**/*"
-      - "bazel-testlogs/**/test.log"
-      - "bazel-testlogs/**/test.xml"
 
   - label: ":white_check_mark: integrity-checkleft"
     key: "integrity-checkleft"

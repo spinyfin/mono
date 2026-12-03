@@ -261,3 +261,13 @@ sh_test(
     srcs = ["checkleft_analysis_log_test.sh"],
     data = ["//.buildkite/steps:checkleft-analysis-log.sh"],
 )
+
+sh_test(
+    name = "failed_test_logs_test",
+    size = "small",
+    srcs = ["failed_test_logs_test.sh"],
+    data = [
+        "failed_test_logs_test.py",
+        "//.buildkite/steps:upload-failed-test-logs.py",
+    ],
+)

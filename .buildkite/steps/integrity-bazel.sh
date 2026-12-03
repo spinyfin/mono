@@ -46,6 +46,17 @@ if ! clippy_manual_targets; then
 fi
 
 echo "--- [integrity-bazel] bazel test //..."
-bazel_verify_only test --test_output=errors --keep_going //...
+report_dir=$(mktemp -d "${TMPDIR:-/tmp}/bazel-failed.XXXXXX")
+test_status=0
+bazel_verify_only test --remote_download_regex='.*testlogs/.*\.(log|xml)$' --build_event_json_file="${report_dir}/events.json" --nobuild_event_json_file_path_conversion --test_output=errors --keep_going //... || test_status=$?
+upload_status=0
+python3 "$(dirname "${BASH_SOURCE[0]}")/upload-failed-test-logs.py" "${report_dir}/events.json" "${report_dir}/failed-test-logs" || upload_status=$?
+if ((upload_status == 0)); then
+  rm -rf "$report_dir"
+fi
+if ((test_status != 0 || upload_status != 0)); then
+  echo "[integrity-bazel] tests or log upload FAILED"
+  exit 1
+fi
 
 echo "[integrity-bazel] ok"

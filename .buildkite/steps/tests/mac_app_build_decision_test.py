@@ -612,6 +612,7 @@ class AssemblySelectionTest(unittest.TestCase):
             root = Path(directory)
             script = BUILDKITE / 'steps' / script_name
             (root / script.name).write_text(script.read_text())
+            (root / 'upload-failed-test-logs.py').write_text('')
             shutil.copyfile(BUILDKITE / 'steps' / 'clippy-manual-targets.sh',
                             root / 'clippy-manual-targets.sh')
             (root / 'ci-env.sh').write_text(

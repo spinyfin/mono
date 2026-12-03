@@ -30,6 +30,7 @@ exports_files(
         "remote-execution.sh",
         "repobin-release.sh",
         "report-flaky-tests.py",
+        "upload-failed-test-logs.py",
         "spoke-release.sh",
         "verify-boss-tag-cache.sh",
     ],

@@ -89,6 +89,7 @@ bazel_verify_only() {
 }
 ''')
                         (root / 'report-flaky-tests.py').write_text('')
+                        (root / 'upload-failed-test-logs.py').write_text('')
                         stub = root / 'tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh'
                         stub.parent.mkdir(parents=True)
                         stub.write_text('#!/bin/bash\nexit 0\n')
