@@ -580,10 +580,13 @@ async fn all_trigger_sites_agree_on_round_1_full_batch_and_round_2_delta_routing
     .await
     .unwrap();
     match unpark_admission {
-        ReviewAdmission::Batch(ReviewBatchDispatch::Created { batch, executions }) => {
-            assert!(batch.single_reviewer);
-            assert_eq!(executions.len(), 1);
-        }
+        ReviewAdmission::Batch(dispatch) => match *dispatch {
+            ReviewBatchDispatch::Created { batch, executions } => {
+                assert!(batch.single_reviewer);
+                assert_eq!(executions.len(), 1);
+            }
+            _ => panic!("expected solo batch from unpark admission"),
+        },
         _ => panic!("expected solo batch from unpark admission"),
     }
 
