@@ -17,7 +17,13 @@ class ClippyGateTest(unittest.TestCase):
                     with tempfile.TemporaryDirectory() as temp:
                         root = Path(temp)
                         shutil.copyfile(steps / name, root / name)
-                        (root / 'ci-env.sh').write_text('''bazel_verify_only() {
+                        shutil.copyfile(steps / 'clippy-manual-targets.sh',
+                                        root / 'clippy-manual-targets.sh')
+                        (root / 'ci-env.sh').write_text('''bazel() {
+  printf 'query %s\\n' "$*" >> "$QUERIES"
+  echo //tools/boss/engine/core:tmux_recovery_integration_test
+}
+bazel_verify_only() {
   printf '%s\\n' "$*" >> "$CALLS"
   if [[ "$1" == build ]]; then
     if ((BUILD_STATUS != 0)); then
@@ -34,7 +40,8 @@ class ClippyGateTest(unittest.TestCase):
                         stub.write_text('#!/bin/bash\nexit 0\n')
                         stub.chmod(0o755)
                         calls = root / 'calls'
-                        env = dict(os.environ, CALLS=str(calls),
+                        queries = root / 'queries'
+                        env = dict(os.environ, CALLS=str(calls), QUERIES=str(queries),
                                    BUILD_STATUS=str(build_status), TEST_STATUS=str(test_status))
                         result = subprocess.run(['bash', str(root / name)], cwd=root,
                                                 env=env, capture_output=True, text=True)
@@ -42,6 +49,8 @@ class ClippyGateTest(unittest.TestCase):
                                          result.stdout + result.stderr)
                         invocations = [line.split() for line in calls.read_text().splitlines()]
                         build = invocations[0]
+                        manual = [line for line in invocations[1:]
+                                  if '--output_groups=clippy_checks' in line]
                         self.assertEqual(build[0], 'build')
                         self.assertIn('--aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect', build)
                         self.assertIn('--output_groups=+clippy_checks', build)
@@ -55,12 +64,26 @@ class ClippyGateTest(unittest.TestCase):
                                          expected_targets)
                         if build_status:
                             self.assertEqual(len(invocations), 1)
+                            self.assertFalse(queries.exists())
                             self.assertIn('src/lib.rs:12:5: error: clippy::large_enum_variant',
                                           result.stderr)
                             self.assertIn('^^^ +++', result.stdout)
                         else:
-                            self.assertEqual(len(invocations), 2)
-                            test = invocations[1]
+                            # Manual-tagged Rust targets are linted, not built by default.
+                            query = queries.read_text()
+                            self.assertIn("attr(tags, '\\bmanual\\b'", query)
+                            self.assertIn('rust_', query)
+                            self.assertEqual(len(manual), 1)
+                            self.assertEqual(manual[0][0], 'build')
+                            self.assertIn('--output_groups=clippy_checks', manual[0])
+                            self.assertNotIn('--output_groups=+clippy_checks', manual[0])
+                            self.assertIn('//tools/boss/engine/core:tmux_recovery_integration_test',
+                                          manual[0])
+                            if name == 'bazel-build-test.sh':
+                                self.assertIn('except //tools/boss/app-macos/...', query)
+                                self.assertIn('except //tools/boss/installer/...', query)
+                            self.assertEqual(len(invocations), 3)
+                            test = invocations[2]
                             self.assertEqual(test[0], 'test')
                             self.assertEqual([arg for arg in test if arg.startswith(('//', '-//'))],
                                              expected_targets)

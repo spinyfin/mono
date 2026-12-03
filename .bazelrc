@@ -17,6 +17,10 @@ build --jobs=200
 # Capture modes cap lints at warnings, so leave both off: -Dwarnings must fail
 # the Bazel action. Human diagnostics go straight to the build log with source
 # locations and lint names.
+# This intentionally diverges from checkleft's bundled lint/rust check, which
+# expects capture=true and JSON diagnostics; lint/rust is disabled in
+# CHECKS.yaml because enabling it would discard this analysis cache and cap
+# lints at warnings.
 build --@rules_rust//rust/settings:capture_clippy_output=false
 build --@rules_rust//rust/settings:clippy_output_diagnostics=false
 build --@rules_rust//rust/settings:clippy_error_format=human
