@@ -84,6 +84,11 @@ pub const SUPERVISOR_STANDARD_TIER_EXPERIMENT: &str = "supervisor_standard_tier"
 /// Splits [`SUPERVISOR_STANDARD_TIER_EXPERIMENT`] between half of families and all.
 pub const SUPERVISOR_STANDARD_TIER_AB_SPLIT_FLAG: &str = "supervisor_standard_tier_ab_split";
 
+/// Codex Light/Standard pre-merge leaf reviewers use Sol, at unchanged effort.
+pub const CODEX_REVIEW_SOL_EXPERIMENT: &str = "codex_review_sol";
+/// Splits [`CODEX_REVIEW_SOL_EXPERIMENT`] independently of delta re-review.
+pub const CODEX_REVIEW_SOL_AB_SPLIT_FLAG: &str = "codex_review_sol_ab_split";
+
 /// Key of the experiment that gives a treated family's CI-fix revision, minted
 /// with no failure evidence, standard reasoning at `medium` effort.
 pub const CI_FIX_STANDARD_TIER_EXPERIMENT: &str = "ci_fix_standard_tier";
@@ -265,10 +270,11 @@ macro_rules! central_experiments {
         /// Central experiments awaiting migration to per-file declarations.
         /// Explicit priorities determine lane precedence in [`crate::EXPERIMENT_REGISTRY`].
         ///
-        /// The three routing experiments hold no lane: they change the model or the
+        /// The routing experiments hold no lane: they change the model or the
         /// reasoning tier of disjoint populations (a review supervisor, a CI-fix
-        /// revision with no failure evidence, a Claude design or investigation run), so
-        /// no run can receive two of them and independent assignment is enough.
+        /// revision with no failure evidence, a Claude design or investigation run,
+        /// or a Codex leaf reviewer), so no run can receive two of them and
+        /// independent assignment is enough.
         pub const EXPERIMENTS: &[ExperimentSpec] = &[$($spec),*];
     };
 }
@@ -311,6 +317,18 @@ central_experiments! {
         splits: true,
         focus: ExperimentFocus {
             primary_stage: "review_supervisor",
+            applicable_drivers: ApplicableDrivers::All,
+        },
+    }),
+    (65, ExperimentSpec {
+        key: CODEX_REVIEW_SOL_EXPERIMENT,
+        lane: None,
+        requires: &["review_batch_fanout"],
+        splits: true,
+        focus: ExperimentFocus {
+            primary_stage: "pre_merge_review",
+            // Review providers are independent of the family's author driver.
+            // Enrol every family; only eligible Codex members change model.
             applicable_drivers: ApplicableDrivers::All,
         },
     }),
@@ -2111,6 +2129,7 @@ mod tests {
             (DELTA_REREVIEW_EXPERIMENT, ApplicableDrivers::All),
             (CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ApplicableDrivers::Only(&["claude"])),
             (SUPERVISOR_STANDARD_TIER_EXPERIMENT, ApplicableDrivers::All),
+            (CODEX_REVIEW_SOL_EXPERIMENT, ApplicableDrivers::All),
             (CI_FIX_STANDARD_TIER_EXPERIMENT, ApplicableDrivers::All),
             (INVESTIGATION_ROUTING_EXPERIMENT, ApplicableDrivers::Only(&["claude"])),
             (POST_MERGE_REVIEW_SLIM_EXPERIMENT, ApplicableDrivers::All),
