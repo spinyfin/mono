@@ -915,6 +915,22 @@ enum AgentsAction {
         #[arg(long, default_value_t = false)]
         no_tools: bool,
     },
+    /// Print the prompt a run was handed, as persisted at launch.
+    ///
+    /// Shows the launch's recorded token-experiment outcomes (applied, or
+    /// drawn but not applied and why) above the prompt body. Reads only what
+    /// the engine stored when the run launched; nothing is re-composed. Prompt
+    /// bodies are kept for a limited time, after which only the outcomes
+    /// remain. With `--json`, prints the stored record as one JSON object.
+    Prompt {
+        /// Worker reference: run id (`run_*`), execution id (`exec_*`),
+        /// slot id, or crew name.
+        agent: String,
+        /// Read this launch of the execution (the `launch_id` shown in an
+        /// earlier read) instead of the newest one.
+        #[arg(long)]
+        launch: Option<i64>,
+    },
     /// Mark an execution as `orphaned` (terminal) without releasing
     /// its cube workspace lease. Used to recover from a Boss app
     /// crash where the worker pane died but the engine still treats
@@ -1340,6 +1356,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     no_tools,
                 },
         } => agents::agents_transcript(&cli.socket_path, cli.json, agent, lines, format, no_tools).await,
+        Command::Agents {
+            action: AgentsAction::Prompt { agent, launch },
+        } => agents::agents_prompt(&cli.socket_path, cli.json, agent, launch).await,
         Command::Agents {
             action: AgentsAction::Reap { agent },
         } => agents::agents_reap(&cli.socket_path, cli.json, agent).await,

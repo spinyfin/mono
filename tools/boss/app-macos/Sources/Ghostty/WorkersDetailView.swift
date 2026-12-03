@@ -465,6 +465,16 @@ struct WorkerSlotView: View, @MainActor Equatable {
                 if let links = snapshot.headerWorkLinks {
                     slotWorkLinks(links)
                 }
+
+                if let experiments = snapshot.live?.experiments, !snapshot.isPlaceholder {
+                    Text(experiments.caption)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(experiments.tooltip)
+                        .accessibilityLabel(experiments.tooltip)
+                }
             }
 
             Spacer(minLength: 0)

@@ -1,0 +1,317 @@
+//! `bossctl agents` rendering of the token-experiment arms the engine recorded
+//! for a run, and the `agents prompt` verb that reads back a launch prompt.
+//!
+//! Everything shown here was recorded when the run launched and is read back
+//! as stored: this module never draws an arm and never interprets feature
+//! flags.
+
+use super::*;
+use boss_protocol::{
+    ExecutionExperiments, ExperimentApplication, ExperimentFamily, FamilyEnrolmentStatus, LaunchPromptState,
+    LaunchPromptSummary,
+};
+use std::collections::BTreeMap;
+
+/// A one-letter code for the `agents list` column: `T` treatment, `C`
+/// control, `S` stopped, `N` not applicable to the driver. A treatment that
+/// was drawn but not applied to the launch is `T!`.
+fn arm_code(arm: &str, application: Option<&ExperimentApplication>) -> String {
+    let code = match arm {
+        "treatment" => "T",
+        "control" => "C",
+        "stopped" => "S",
+        "not_applicable" => "N",
+        other => return other.to_owned(),
+    };
+    if arm == "treatment" && application.is_some_and(|a| !a.applied) {
+        format!("{code}!")
+    } else {
+        code.to_owned()
+    }
+}
+
+fn application_for<'a>(experiments: &'a ExecutionExperiments, key: &str) -> Option<&'a ExperimentApplication> {
+    experiments
+        .launch
+        .as_ref()
+        .and_then(|launch| launch.applications.get(key))
+}
+
+/// The compact `agents list` column, e.g. `exp=terse_worker_output:T,delta_rereview:C`.
+/// `exp=not_recorded` means no arm set was stored for the run; `exp=none`
+/// means one was stored and it was empty.
+pub(super) fn short_label(experiments: &ExecutionExperiments) -> String {
+    let Some(arms) = &experiments.arms else {
+        return "exp=not_recorded".to_owned();
+    };
+    if arms.is_empty() {
+        return "exp=none".to_owned();
+    }
+    let parts: Vec<String> = arms
+        .iter()
+        .map(|(key, arm)| format!("{key}:{}", arm_code(arm, application_for(experiments, key))))
+        .collect();
+    format!("exp={}", parts.join(","))
+}
+
+/// A recorded not-applied reason in plain words. Unknown reasons are shown
+/// as recorded, with underscores read as spaces.
+pub(super) fn reason_text(reason: &str) -> String {
+    match reason {
+        "review_role" => "reviewer worker kind".to_owned(),
+        "worker_kind" => "this worker kind does not take it".to_owned(),
+        "worker_kind_or_driver" => "this worker kind or driver does not take it".to_owned(),
+        "worker_kind_or_repository" => "this worker kind or repository does not take it".to_owned(),
+        "driver" => "this driver does not take it".to_owned(),
+        "driver_not_applicable" => "experiment does not apply to this driver".to_owned(),
+        "not_a_launch_phase_treatment" => "not decided at launch".to_owned(),
+        "no_launch_treatment" => "no launch-time change for this experiment".to_owned(),
+        "launch_experiments_unconfigured" => "launch experiments are not configured on this launcher".to_owned(),
+        "remote_launch_options_unsupported" => "remote launcher cannot apply it".to_owned(),
+        "retired_adopted_unconditionally" => "experiment retired; adopted for every run".to_owned(),
+        "retired_dropped" => "experiment retired; dropped".to_owned(),
+        "retired_restarted" => "experiment retired; restarted under a new key".to_owned(),
+        other => other.replace('_', " "),
+    }
+}
+
+fn family_text(status: FamilyEnrolmentStatus, counted_arm: Option<&str>) -> String {
+    match (status, counted_arm) {
+        (FamilyEnrolmentStatus::Enrolled, Some(arm)) => format!("counts as {arm} in `boss cost experiment`"),
+        (FamilyEnrolmentStatus::Enrolled, None) => {
+            "enrolled, not in `boss cost experiment` yet (no PR family row)".to_owned()
+        }
+        (FamilyEnrolmentStatus::Mixed, _) => {
+            "mixed arms across launches, excluded from `boss cost experiment`".to_owned()
+        }
+        (FamilyEnrolmentStatus::Stopped, _) => "experiment stopped, excluded from `boss cost experiment`".to_owned(),
+        (FamilyEnrolmentStatus::NotEnrolled, _) => "not enrolled".to_owned(),
+        (FamilyEnrolmentStatus::NotApplicable, _) => "not applicable to the family's driver".to_owned(),
+        (FamilyEnrolmentStatus::NotRecorded, _) => "launch arms not recorded for the family".to_owned(),
+    }
+}
+
+fn run_arm_text(experiments: &ExecutionExperiments, key: &str, arm: &str) -> String {
+    if arm != "treatment" {
+        return arm.replace('_', " ");
+    }
+    match (&experiments.launch, application_for(experiments, key)) {
+        (_, Some(application)) if application.applied => "treatment, applied to this run's launch".to_owned(),
+        (_, Some(application)) => format!(
+            "treatment drawn, not applied: {}",
+            reason_text(application.reason.as_deref().unwrap_or("no reason recorded"))
+        ),
+        (Some(_), None) => "treatment, application not recorded for this launch".to_owned(),
+        (None, None) => "treatment, no launch record to say whether it was applied".to_owned(),
+    }
+}
+
+/// The `agents status` lines for a run's recorded experiments and its PR
+/// family's cost-report attribution. Always at least one line, so an absent
+/// record is stated rather than silently omitted.
+pub(super) fn status_lines(experiments: &ExecutionExperiments) -> Vec<String> {
+    let mut lines = Vec::new();
+    let Some(arms) = &experiments.arms else {
+        lines.push("  experiments:   not recorded (no experiment arm set was stored for this run)".to_owned());
+        if let Some(family) = &experiments.family {
+            family_lines(&mut lines, family, &BTreeMap::new());
+        }
+        return lines;
+    };
+    if arms.is_empty() {
+        lines.push("  experiments:   none (an arm set was recorded and it is empty)".to_owned());
+    } else {
+        lines.push(format!("  experiments:   {} recorded", arms.len()));
+        for (key, arm) in arms {
+            let family = experiments
+                .family
+                .as_ref()
+                .and_then(|family| family.experiments.get(key))
+                .map(|entry| format!("; family: {}", family_text(entry.status, entry.counted_arm.as_deref())))
+                .unwrap_or_default();
+            lines.push(format!("    {key}: {}{family}", run_arm_text(experiments, key, arm)));
+        }
+    }
+    if let Some(family) = &experiments.family {
+        family_lines(&mut lines, family, arms);
+    }
+    lines
+}
+
+/// Family-level lines: the cost-report eligibility, the arm the family's
+/// first launched execution drew, and keys only other launches recorded.
+fn family_lines(lines: &mut Vec<String>, family: &ExperimentFamily, run_arms: &BTreeMap<String, String>) {
+    let eligibility = if family.report_eligible {
+        "in the cost report"
+    } else {
+        "not in the cost report (no PR yet, or deleted)"
+    };
+    lines.push(format!("  pr family:     {} ({eligibility})", family.root_id));
+    match (&family.first_execution_id, &family.first_launch_arms) {
+        (Some(id), Some(arms)) if !arms.is_empty() => {
+            let drawn: Vec<String> = arms.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            lines.push(format!("    first launch {id} drew: {}", drawn.join(", ")));
+        }
+        (Some(id), Some(_)) => lines.push(format!("    first launch {id} drew no experiments")),
+        (Some(id), None) => lines.push(format!("    first launch {id} has no arm set recorded")),
+        (None, _) => lines.push("    no launched execution recorded for the family".to_owned()),
+    }
+    for (key, entry) in &family.experiments {
+        if !run_arms.contains_key(key) {
+            lines.push(format!(
+                "    {key}: not drawn by this run; family: {}",
+                family_text(entry.status, entry.counted_arm.as_deref())
+            ));
+        }
+    }
+}
+
+/// `agents prompt` output: a header naming the launch and its recorded
+/// experiment outcomes, then the prompt body exactly as persisted.
+pub(super) fn prompt_text(
+    execution_id: &str,
+    state: LaunchPromptState,
+    launch: Option<&LaunchPromptSummary>,
+    prompt: Option<&str>,
+    json: bool,
+) -> String {
+    let mut out = String::new();
+    if json {
+        outln!(
+            out,
+            "{}",
+            serde_json::json!({
+                "execution_id": execution_id,
+                "state": state,
+                "launch": launch,
+                "prompt": prompt,
+            })
+        );
+        return out;
+    }
+    match launch {
+        None => {
+            outln!(
+                out,
+                "execution {execution_id}: no launch prompt was recorded (it launched before prompts were recorded, or never reached launch)"
+            );
+            return out;
+        }
+        Some(launch) => {
+            outln!(
+                out,
+                "execution {execution_id} launch {} ({} / {} / {}, {} bytes, recorded {})",
+                launch.launch_id,
+                launch.driver,
+                launch.model,
+                launch.transport,
+                launch.prompt_bytes,
+                launch.created_at
+            );
+            match &launch.arms {
+                None => outln!(out, "experiments: not recorded for this launch"),
+                Some(arms) if arms.is_empty() => outln!(out, "experiments: none"),
+                Some(arms) => {
+                    outln!(out, "experiments:");
+                    for (key, arm) in arms {
+                        let detail = match (arm.as_str(), launch.applications.get(key)) {
+                            ("treatment", Some(a)) if a.applied => "treatment, applied".to_owned(),
+                            ("treatment", Some(a)) => format!(
+                                "treatment drawn, not applied: {}",
+                                reason_text(a.reason.as_deref().unwrap_or("no reason recorded"))
+                            ),
+                            ("treatment", None) => "treatment, application not recorded".to_owned(),
+                            (other, _) => other.replace('_', " "),
+                        };
+                        outln!(out, "  {key}: {detail}");
+                    }
+                }
+            }
+        }
+    }
+    match (state, prompt) {
+        (LaunchPromptState::Recorded, Some(text)) => {
+            outln!(out, "---");
+            out.push_str(text);
+            if !text.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        (LaunchPromptState::Pruned, _) => outln!(out, "(prompt body removed by retention; the outcomes above remain)"),
+        _ => outln!(out, "(no prompt body recorded)"),
+    }
+    out
+}
+
+/// Map a worker reference to the execution whose launch prompt to read.
+async fn resolve_execution_id(client: &mut BossClient, agent: &str, states: &[LiveWorkerState]) -> Result<String> {
+    if looks_like_execution_id(agent) {
+        return Ok(agent.to_owned());
+    }
+    match resolve_agent_ref(agent, states) {
+        Ok(state) => Ok(state.execution_id.clone().unwrap_or_else(|| state.run_id.clone())),
+        Err(err) => {
+            if agent.starts_with("run_") {
+                let response = client
+                    .send_request(&FrontendRequest::GetRun { id: agent.to_owned() })
+                    .await
+                    .context("sending GetRun")?;
+                return match response {
+                    FrontendEvent::RunResult { run } => Ok(run.execution_id),
+                    FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
+                        bail!("engine rejected run lookup: {message}")
+                    }
+                    other => bail!("engine returned unexpected response: {other:?}"),
+                };
+            }
+            let hosted = fetch_hosted_pane_statuses(client).await?;
+            if let Some(pane) = resolve_hosted_pane_ref(agent, &hosted)? {
+                return Ok(pane.run_id.clone());
+            }
+            if work_item_fallback_eligible(agent)
+                && let Some(state) = resolve_tnnn_to_live_worker(client, agent, states).await?
+            {
+                return Ok(state.execution_id.clone().unwrap_or_else(|| state.run_id.clone()));
+            }
+            Err(err)
+        }
+    }
+}
+
+/// `bossctl agents prompt <run> [--launch N]`: the prompt a run was handed,
+/// as persisted at launch, with the launch's recorded experiment outcomes.
+pub(crate) async fn agents_prompt(
+    socket_path: &Option<String>,
+    json: bool,
+    agent: String,
+    launch: Option<i64>,
+) -> Result<()> {
+    let mut client = connect(socket_path).await?;
+    let states = fetch_live_states(&mut client).await?;
+    let execution_id = resolve_execution_id(&mut client, &agent, &states).await?;
+    let response = client
+        .send_request(&FrontendRequest::GetExecutionLaunchPrompt {
+            execution_id,
+            launch_id: launch,
+        })
+        .await
+        .context("sending GetExecutionLaunchPrompt")?;
+    match response {
+        FrontendEvent::ExecutionLaunchPrompt {
+            execution_id,
+            state,
+            launch,
+            prompt,
+        } => {
+            print!(
+                "{}",
+                prompt_text(&execution_id, state, launch.as_ref(), prompt.as_deref(), json)
+            );
+            Ok(())
+        }
+        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
+            bail!("engine rejected prompt read: {message}")
+        }
+        other => bail!("engine returned unexpected response: {other:?}"),
+    }
+}

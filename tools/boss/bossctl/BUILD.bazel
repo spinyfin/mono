@@ -5,6 +5,8 @@ rust_library(
     name = "bossctl_lib",
     srcs = [
         "src/agents.rs",
+        "src/agents_experiments.rs",
+        "src/agents_experiments_tests.rs",
         "src/agents_tests.rs",
         "src/command_types.rs",
         "src/comments.rs",

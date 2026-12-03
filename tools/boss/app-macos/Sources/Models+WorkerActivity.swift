@@ -102,6 +102,8 @@ struct WorkerLiveState {
     /// GitHub PR URL bound to the work item; updates when a PR is opened
     /// mid-run.
     let prURL: String?
+    /// Token-experiment arms recorded when the run launched.
+    let experiments: WorkerExperiments
 
     /// Wire value the engine stamps on local workers. Keep in lock-step
     /// with `boss_protocol::LOCAL_HOST_ID`.
@@ -156,7 +158,8 @@ struct WorkerLiveState {
         workItemShortId: Int? = nil,
         productId: String? = nil,
         productName: String? = nil,
-        prURL: String? = nil
+        prURL: String? = nil,
+        experiments: WorkerExperiments = .notRecorded
     ) {
         self.hungSince = hungSince
         self.name = name
@@ -191,6 +194,7 @@ struct WorkerLiveState {
         self.productId = productId
         self.productName = productName
         self.prURL = prURL
+        self.experiments = experiments
     }
 
     /// False when two entries share a `runId` or a `slotId`. A snapshot
@@ -270,6 +274,7 @@ extension WorkerLiveState: Hashable {
             && lhs.productId == rhs.productId
             && lhs.productName == rhs.productName
             && lhs.prURL == rhs.prURL
+            && lhs.experiments == rhs.experiments
     }
 
     func hash(into hasher: inout Hasher) {
@@ -304,6 +309,7 @@ extension WorkerLiveState: Hashable {
         hasher.combine(productId)
         hasher.combine(productName)
         hasher.combine(prURL)
+        hasher.combine(experiments)
     }
 }
 
