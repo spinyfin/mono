@@ -338,7 +338,7 @@ Likely changed files:
 - `tools/boss/engine/driver/src/agy/hooks.rs`
 - `tools/boss/engine/driver/src/agy/adapter.py`
 - `tools/boss/engine/driver/src/agy/turn_boundary.rs`
-- `tools/boss/engine/driver/src/agy/testdata/*` (~6 new fixture files)
+- `tools/boss/engine/driver/src/agy/testdata/*` (~6 files)
 - `tools/boss/engine/driver/BUILD.bazel`
 - `tools/boss/engine/core/src/conformance/agy_goldens.rs`
 - `tools/boss/engine/core/src/conformance/fixtures.rs`
@@ -526,7 +526,7 @@ Likely changed files:
 - `tools/boss/docs/driver-traffic-and-api-key-settings.md`
 - `tools/boss/docs/agy-driver-quota.md`
 - `tools/boss/docs/agy-worker-credentials.md`
-- `tools/boss/engine/driver/src/agy/*` (~4 files)
+- `tools/boss/engine/driver/src/agy/*` (~4 files) only if faults are found
 
 Estimated size: ~9 files / ~600 changed lines
 
@@ -587,6 +587,7 @@ Likely changed files:
 - `tools/boss/engine/work-db/src/cost_report_db.rs`
 - `tools/boss/cli/src/cost_cmds.rs`
 - `tools/boss/app-macos/Sources/TokenUsageFormatter.swift`
+- `tools/boss/app-macos/Sources/TokenUsageModels.swift`
 - `tools/boss/app-macos/Sources/TokenUsageSeriesMapper.swift`
 - `tools/boss/protocol/src/types.rs`
 - `tools/boss/engine/core/src/cost_report.rs`
@@ -616,7 +617,7 @@ Likely changed files:
 
 - `tools/boss/engine/driver/src/agy/model_menu_3p.rs`
 - `tools/boss/engine/driver/src/agy/classify_error.rs`
-- `tools/boss/engine/driver/src/agy/testdata/*` (~4 new fixture files)
+- `tools/boss/engine/driver/src/agy/testdata/*` (~4 files)
 - `tools/boss/engine/core/src/conformance/agy_goldens.rs`
 - `tools/boss/docs/investigations/agy-claude-model-qualification.md`
 
