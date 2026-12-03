@@ -1486,6 +1486,7 @@ mod tests {
                 driver: driver.to_owned(),
                 observed_at_epoch_s: at,
                 outcome: DriverQuotaOutcome::Reading(boss_protocol::DriverQuotaReading {
+                    windows: Vec::new(),
                     used_percent: percent,
                     window,
                     resets_at_epoch_s: None,
