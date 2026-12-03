@@ -64,11 +64,30 @@ enum BossCardStatusCapture {
             recoveryStatus: nil, tmuxHosted: true
         ) : nil
         if index == 6 { task.status = "active" }
-        return WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(
+        var context = WorkCardSnapshotContext(
             column: index == 6 ? .doing : index == 0 ? .backlog : .review,
             projectName: "Boss", liveState: worker, liveStatus: worker?.liveStatus,
             showsTerminalButton: index > 0, showsMergeWhenReady: index > 0 && index != 6
-        ))
+        )
+        if index == 10 {
+            task.name = "Ready with every footer action"
+            task.mergeBlockingState = nil
+            task.hasAttachments = true
+            task.reviewGuideLifecycle = "generating"
+            task.reviewGuideReadableVersionId = "previous-guide"
+            context.designDocPresentation = ProjectDesignDocAffordancePresentation(
+                systemImage: "doc.text", tooltip: "Design doc",
+                accessibilityLabel: "Open design doc", kind: .resolved
+            )
+            context.deferredScopeItems = [DeferredScopeAttention(
+                item: WorkAttentionItem(
+                    id: "attention", executionID: "fixture", workItemID: nil,
+                    kind: "deferred_scope", status: "open", title: "Scope decision",
+                    bodyMarkdown: "", createdAt: "", resolvedAt: nil, convertedTaskID: nil
+                ), sourceWorkItemID: task.id
+            )]
+        }
+        return WorkCardSnapshot.build(task: task, context: context)
     }
 
     static func start(path: String) {

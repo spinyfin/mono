@@ -67,7 +67,7 @@ struct DeferredScopeCardBadge: View {
             isPopoverPresented.toggle()
         } label: {
             HStack(spacing: 3) {
-                Image(systemName: "scissors")
+                FooterActionSymbol(systemName: "scissors")
                 Text("\(items.count)")
             }
             .font(.caption2.weight(.semibold))

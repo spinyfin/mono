@@ -17,10 +17,11 @@ final class RevisionFooterRenderTests: XCTestCase {
         var mergeArmed = false
         var allActions = false
         var requestingMerge = false
+        var width: CGFloat = 252
         var guideLifecycle = "generating"
     }
 
-    private func render(_ fixture: Fixture) throws -> (height: CGFloat, idFrames: [CGRect], prFrames: [CGRect], overflowFrames: [CGRect], png: Data) {
+    private func render(_ fixture: Fixture) throws -> (height: CGFloat, idFrames: [CGRect], prFrames: [CGRect], overflowFrames: [CGRect], actionFrames: [String: CGRect], symbolFrames: [CGRect], png: Data) {
         var task = WorkTask(
             id: "footer-fixture", productID: "fixture", projectID: nil,
             kind: fixture.parentPR ? "revision" : "chore",
@@ -82,6 +83,8 @@ final class RevisionFooterRenderTests: XCTestCase {
         var idFrames: [CGRect] = []
         var prFrames: [CGRect] = []
         var overflowFrames: [CGRect] = []
+        var actionFrames: [String: CGRect] = [:]
+        var symbolFrames: [CGRect] = []
         let card = WorkBoardCardView(
             snapshot: snapshot, onOpenDesignDoc: {}, onRevisionBadgeTap: {},
             onOpenTerminal: {}, onMergeWhenReady: {},
@@ -89,12 +92,14 @@ final class RevisionFooterRenderTests: XCTestCase {
             onOpenReviewGuide: {}, onRetryReviewGuide: {}, onOpenAttachments: {},
             onAcceptDeferredScope: { _ in }, onCreateTaskFromDeferredScope: { _ in }
         )
-            .frame(width: 252)
+            .frame(width: fixture.width)
             .padding(14)
             .background(Color(nsColor: .windowBackgroundColor))
             .onPreferenceChange(ShortIDFramePreferenceKey.self) { idFrames = $0 }
             .onPreferenceChange(FooterPRFramePreferenceKey.self) { prFrames = $0 }
             .onPreferenceChange(FooterOverflowFramePreferenceKey.self) { overflowFrames = $0 }
+            .onPreferenceChange(FooterActionFramePreferenceKey.self) { actionFrames = $0 }
+            .onPreferenceChange(FooterSymbolFramePreferenceKey.self) { symbolFrames = $0 }
         let host = NSHostingView(rootView: card)
         host.appearance = NSAppearance(named: .aqua)
         host.frame = NSRect(origin: .zero, size: host.fittingSize)
@@ -106,7 +111,7 @@ final class RevisionFooterRenderTests: XCTestCase {
         if let output = ProcessInfo.processInfo.environment["TEST_UNDECLARED_OUTPUTS_DIR"] {
             try data.write(to: URL(fileURLWithPath: output).appendingPathComponent(fixture.name + ".png"))
         }
-        return (host.bounds.height, idFrames, prFrames, overflowFrames, data)
+        return (host.bounds.height, idFrames, prFrames, overflowFrames, actionFrames, symbolFrames, data)
     }
 
     func testAllActionsStayWithinSingleFooterRow() throws {
@@ -127,11 +132,54 @@ final class RevisionFooterRenderTests: XCTestCase {
                 XCTAssertEqual(pr.minX, plainPR.minX, accuracy: 0.5)
                 XCTAssertGreaterThan(pr.width, 20)
                 XCTAssertLessThan(pr.maxX, id.minX)
-                let overflow = try XCTUnwrap(result.overflowFrames.first, "All actions must use overflow")
+                let merge = try XCTUnwrap(result.actionFrames["merge"])
+                XCTAssertGreaterThanOrEqual(merge.minX, pr.maxX)
+                for frame in result.actionFrames.values {
+                    XCTAssertEqual(frame.midY, id.midY, accuracy: 0.5)
+                    XCTAssertEqual(frame.height, 24, accuracy: 0.5)
+                }
+                XCTAssertFalse(result.symbolFrames.isEmpty)
+                for frame in result.symbolFrames {
+                    XCTAssertEqual(frame.midY, id.midY, accuracy: 0.5)
+                    XCTAssertEqual(frame.size, CGSize(width: 16, height: 16))
+                }
+                XCTAssertEqual(pr.midY, id.midY, accuracy: 0.5)
+                XCTAssertNotNil(result.actionFrames["reviewGuide"])
+                XCTAssertNil(result.actionFrames["deferredScope"])
+                let overflow = try XCTUnwrap(result.overflowFrames.first, "Lower priority actions use overflow")
+                XCTAssertGreaterThanOrEqual(overflow.width, 24)
+                XCTAssertGreaterThanOrEqual(overflow.height, 24)
+                XCTAssertEqual(overflow.midY, id.midY, accuracy: 0.5)
                 XCTAssertGreaterThanOrEqual(overflow.minX, pr.maxX)
                 XCTAssertLessThanOrEqual(overflow.maxX, id.minX)
                 XCTAssertEqual(id.maxX, 254, accuracy: 1)
                 XCTAssertEqual(id.maxY, try XCTUnwrap(plain.idFrames.first).maxY, accuracy: 0.5)
+            }
+        }
+    }
+
+    func testAvailableWidthKeepsActionsInlineInPriorityOrder() throws {
+        let priority = ["merge", "reviewGuide", "terminal", "designDoc", "attachments", "deferredScope"]
+        var previousCount = 0
+        for width: CGFloat in [252, 280, 320, 380, 440] {
+            var fixture = Fixture(name: "footer-width-\(width)", inRevision: false, review: false, rollups: false)
+            fixture.allActions = true
+            fixture.width = width
+            let result = try render(fixture)
+            let visible = priority.filter { result.actionFrames[$0] != nil }
+            XCTAssertEqual(visible, Array(priority.prefix(visible.count)))
+            XCTAssertGreaterThanOrEqual(visible.count, previousCount)
+            previousCount = visible.count
+            let id = try XCTUnwrap(result.idFrames.first)
+            let pr = try XCTUnwrap(result.prFrames.first)
+            for frame in result.actionFrames.values {
+                XCTAssertEqual(frame.midY, id.midY, accuracy: 0.5)
+                XCTAssertGreaterThanOrEqual(frame.minX, pr.maxX)
+                XCTAssertLessThanOrEqual(frame.maxX, id.minX)
+            }
+            if width >= 280 {
+                XCTAssertEqual(visible, priority)
+                XCTAssertTrue(result.overflowFrames.isEmpty)
             }
         }
     }

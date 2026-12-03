@@ -86,7 +86,7 @@ struct MergeWhenReadyControl: View {
         } label: {
             if style == .compact {
                 ZStack {
-                    Image(systemName: "arrow.triangle.merge")
+                    FooterActionSymbol(systemName: "arrow.triangle.merge")
                         .font(.caption)
                         .foregroundStyle(Color.secondary)
                         .opacity(isRequesting ? 0 : 1)
