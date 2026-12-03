@@ -184,7 +184,7 @@ private struct EngineConfigPane: View {
                 Text("Driver Traffic")
             } footer: {
                 HStack(alignment: .top) {
-                    Text("Sets the percentage of new work sent to each driver; PR reviews and automation always use their own pinned driver, not this split.")
+                    Text("Sets the percentage of new work sent to each driver. Quota exhaustion changes effective routing beside the steppers without editing these shares. PR reviews and automation always use their own pinned driver, not this split.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -310,7 +310,14 @@ struct DriverTrafficSplitRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             DriverTrafficSplitBar(split: chatModel.driverTrafficSplit)
-            Text("Work-kind and model requirements may further restrict allocation. Explicit pins still run on a driver at 0%.")
+            if chatModel.driverEffectiveRouting.allUnavailable {
+                Text("Effective routing: none — every funded driver is exhausted; new work waits for a quota reset.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel("Effective routing unavailable")
+            }
+            Text("Work-kind capabilities and explicit pins can further restrict routing. Explicit pins still run on a driver at 0%.")
                 .font(.caption).foregroundStyle(.secondary)
             ForEach(DriverSlug.allCases, id: \.self) { driver in
                 Stepper(
@@ -330,12 +337,36 @@ struct DriverTrafficSplitRow: View {
                         Text("\(chatModel.driverTrafficSplit.share(for: driver))%")
                             .font(.body.monospacedDigit())
                             .frame(minWidth: 48, alignment: .leading)
+                        if let effectiveLabel = effectiveShareLabel(for: driver) {
+                            Text(effectiveLabel)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(minWidth: 96, alignment: .leading)
+                        }
                     }
                 }
-                .accessibilityLabel("\(driver.displayName) traffic share")
+                .accessibilityLabel(accessibilityLabel(for: driver))
             }
         }
         .padding(.vertical, 2)
+    }
+
+    private func effectiveShareLabel(for driver: DriverSlug) -> String? {
+        if chatModel.driverEffectiveRouting.allUnavailable {
+            return "effective none"
+        }
+        guard let effective = chatModel.driverEffectiveRouting.effective else {
+            return nil
+        }
+        return "effective \(effective.share(for: driver))%"
+    }
+
+    private func accessibilityLabel(for driver: DriverSlug) -> String {
+        let configured = "\(driver.displayName) traffic share"
+        guard let effectiveLabel = effectiveShareLabel(for: driver) else {
+            return configured
+        }
+        return "\(configured), \(effectiveLabel)"
     }
 }
 

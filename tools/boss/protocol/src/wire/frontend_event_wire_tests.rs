@@ -2349,6 +2349,7 @@ fn tag_cases() -> Vec<TagCase> {
             label: "DriverTrafficSplitResult",
             event: FrontendEvent::DriverTrafficSplitResult {
                 split: DriverTrafficSplit::new(10, 60, 30, 0),
+                routing: DriverEffectiveRouting::default(),
             },
             expected_tag: "driver_traffic_split_result",
         },
@@ -2691,6 +2692,7 @@ fn hello_pins_session_id_field() {
 fn driver_traffic_split_result_pins_nested_share_field_names() {
     let v = serde_json::to_value(FrontendEvent::DriverTrafficSplitResult {
         split: DriverTrafficSplit::new(10, 20, 30, 40),
+        routing: DriverEffectiveRouting::default(),
     })
     .unwrap();
     assert_eq!(v["type"], "driver_traffic_split_result");
@@ -2698,6 +2700,56 @@ fn driver_traffic_split_result_pins_nested_share_field_names() {
     assert_eq!(v["split"]["claude"], 20);
     assert_eq!(v["split"]["codex"], 30);
     assert_eq!(v["split"]["agy"], 40);
+    assert!(v.get("effective").is_none(), "{v}");
+    assert!(v.get("exclusions").is_none(), "{v}");
+    assert!(v.get("all_unavailable").is_none(), "{v}");
+}
+
+#[test]
+fn driver_traffic_split_result_decodes_legacy_payloads_without_routing_fields() {
+    let event: FrontendEvent = serde_json::from_value(serde_json::json!({
+        "type": "driver_traffic_split_result",
+        "split": {"grok": 10, "claude": 20, "codex": 30, "agy": 40}
+    }))
+    .unwrap();
+    match event {
+        FrontendEvent::DriverTrafficSplitResult { split, routing } => {
+            assert_eq!(split, DriverTrafficSplit::new(10, 20, 30, 40));
+            assert_eq!(routing, DriverEffectiveRouting::default());
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn driver_traffic_split_result_round_trips_effective_routing() {
+    let event = FrontendEvent::DriverTrafficSplitResult {
+        split: DriverTrafficSplit::new(10, 20, 30, 40),
+        routing: DriverEffectiveRouting {
+            effective: Some(DriverTrafficSplit::new(0, 33, 67, 0)),
+            exclusions: vec!["agy excluded: quota exhausted until 2026-01-01T00:00:00Z".into()],
+            all_unavailable: false,
+        },
+    };
+    let v = serde_json::to_value(&event).unwrap();
+    assert_eq!(v["effective"]["codex"], 67);
+    assert_eq!(
+        v["exclusions"][0],
+        "agy excluded: quota exhausted until 2026-01-01T00:00:00Z"
+    );
+    assert!(v.get("all_unavailable").is_none(), "{v}");
+    match serde_json::from_value::<FrontendEvent>(v).unwrap() {
+        FrontendEvent::DriverTrafficSplitResult { split, routing } => {
+            assert_eq!(split, DriverTrafficSplit::new(10, 20, 30, 40));
+            assert_eq!(routing.effective, Some(DriverTrafficSplit::new(0, 33, 67, 0)));
+            assert_eq!(
+                routing.exclusions,
+                vec!["agy excluded: quota exhausted until 2026-01-01T00:00:00Z"]
+            );
+            assert!(!routing.all_unavailable);
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]

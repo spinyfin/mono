@@ -57,6 +57,7 @@ pub(super) use crate::types::DesignDocContent;
 pub(super) use crate::types::DesignDocTreeState;
 pub(super) use crate::types::DispatchAdmission;
 pub(super) use crate::types::DispatchPauseScope;
+pub(super) use crate::types::DriverEffectiveRouting;
 pub(super) use crate::types::DriverQuotaSnapshot;
 pub(super) use crate::types::DriverTrafficSplit;
 pub(super) use crate::types::EditorialAction;

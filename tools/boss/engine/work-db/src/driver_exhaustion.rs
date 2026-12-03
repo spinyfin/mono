@@ -25,6 +25,38 @@ pub struct DriverExhaustion {
     pub probe_execution_id: Option<String>,
 }
 
+/// One driver currently withheld from allocated work, matching
+/// [`available_drivers`] with no probe owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveDriverBlock {
+    pub driver: String,
+    pub provider_message: String,
+    pub until_epoch_s: i64,
+    pub probing: bool,
+}
+
+/// Operator split plus the routing that allocation actually uses after
+/// active exhaustion and probe holds. Expired diagnostic rows from
+/// [`WorkDb::list_driver_exhaustion`] are not treated as blocked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverAvailability {
+    pub configured: boss_protocol::DriverTrafficSplit,
+    pub effective: Option<boss_protocol::DriverTrafficSplit>,
+    pub all_unavailable: bool,
+    pub exclusions: Vec<String>,
+    pub blocked: Vec<ActiveDriverBlock>,
+}
+
+impl DriverAvailability {
+    pub fn routing(&self) -> boss_protocol::DriverEffectiveRouting {
+        boss_protocol::DriverEffectiveRouting {
+            effective: self.effective,
+            exclusions: self.exclusions.clone(),
+            all_unavailable: self.all_unavailable,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriverAllocationWait {
     pub drivers: Vec<String>,
@@ -284,6 +316,52 @@ pub(crate) fn link_provider_resume(
     Ok(())
 }
 
+/// Presentation read model: the same availability gate dispatch uses, plus
+/// the configured split renormalised over still-routable drivers.
+pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailability> {
+    let configured = super::driver_allocation::load_driver_traffic_split_conn(conn)?;
+    let entries = load_and_reconcile_exhaustion(conn)?;
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let mut blocked = Vec::new();
+    let mut exclusions = configured.zero_share_exclusions();
+    for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
+        let Some(entry) = entries.get(driver) else {
+            continue;
+        };
+        if entry.until_epoch_s <= now {
+            continue;
+        }
+        let probing = entry.probe_execution_id.is_some();
+        blocked.push(ActiveDriverBlock {
+            driver: driver.to_owned(),
+            provider_message: entry.provider_message.clone(),
+            until_epoch_s: entry.until_epoch_s,
+            probing,
+        });
+        let until = boss_engine_utils::iso8601::format_epoch_iso8601(entry.until_epoch_s);
+        exclusions.push(if probing {
+            format!("{driver} excluded: quota probe until {until}")
+        } else {
+            format!("{driver} excluded: quota exhausted until {until}")
+        });
+    }
+    let available: Vec<&str> = boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER
+        .into_iter()
+        .filter(|driver| blocked.iter().all(|block| block.driver != *driver))
+        .collect();
+    let (effective, all_unavailable) = match configured.renormalised_over(&available) {
+        Ok(split) => (Some(split), false),
+        Err(_) => (None, true),
+    };
+    Ok(DriverAvailability {
+        configured,
+        effective,
+        all_unavailable,
+        exclusions,
+        blocked,
+    })
+}
+
 pub(crate) fn park_allocation(conn: &Connection, id: &str, wait: &DriverAllocationWait) -> Result<()> {
     conn.execute(
         "UPDATE work_executions SET status=CASE WHEN status='claimed' THEN 'ready' ELSE status END,
@@ -303,6 +381,13 @@ impl WorkDb {
     pub fn list_driver_exhaustion(&self) -> Result<BTreeMap<String, DriverExhaustion>> {
         let conn = self.connect()?;
         load_exhaustion(&conn)
+    }
+
+    /// Active exhaustion, probe holds, and effective routing. Expired
+    /// diagnostic rows are not blocked.
+    pub fn driver_availability(&self) -> Result<DriverAvailability> {
+        let conn = self.connect()?;
+        driver_availability(&conn)
     }
     /// Final resolved driver gate, including synthetic work without a task row.
     pub fn check_provider_before_launch(&self, execution_id: &str, driver: &str) -> Result<()> {

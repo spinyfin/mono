@@ -36,6 +36,31 @@ pub const DRIVER_SLUG_CLAUDE: &str = "claude";
 pub const DRIVER_SLUG_GROK: &str = "grok";
 pub const DRIVER_SLUG_AGY: &str = "agy";
 
+/// `EngineHealthIssue.kind` for one exhausted or probe-held driver.
+pub const DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND: &str = "driver_quota_exhausted";
+
+/// Additive routing snapshot on [`crate::FrontendEvent::DriverTrafficSplitResult`].
+/// Missing on older payloads; defaults keep those decoding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DriverEffectiveRouting {
+    /// Configured split renormalised over drivers that are still
+    /// allocatable. `None` when every funded driver is exhausted or
+    /// held for a probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective: Option<DriverTrafficSplit>,
+    /// 0% shares and active quota / probe exclusions. Empty on older
+    /// payloads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclusions: Vec<String>,
+    /// True when no funded driver remains allocatable.
+    #[serde(default, skip_serializing_if = "crate::types::driver_split::is_false")]
+    pub all_unavailable: bool,
+}
+
+pub(crate) fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Default proxy base URL compiled into the Grok CLI.
 pub const GROK_DEFAULT_BASE_URL: &str = "https://cli-chat-proxy.grok.com/v1";
 /// Environment override used by the Grok CLI and its quota probe.

@@ -236,10 +236,11 @@ enum EngineEvent {
     /// silently broke summarization with no UI affordance.
     case engineHealthResult(apiKeyPresent: Bool, issues: [EngineHealthIssue])
     /// Response to `get_driver_traffic_split` / `set_driver_traffic_split`
-    /// — the current effective four-way allocation of eligible,
-    /// `standard`-reasoning implementation work between the `grok`,
-    /// `claude`, `codex`, and `agy` drivers. Its shares always sum to 100.
-    case driverTrafficSplitResult(split: DriverTrafficSplit)
+    /// — `split` is the stored configured allocation (shares always sum
+    /// to 100). `routing` is additive: older engines omit it, in which
+    /// case it is empty. Effective shares are that split after quota
+    /// holds, using the same allocation math.
+    case driverTrafficSplitResult(split: DriverTrafficSplit, routing: DriverEffectiveRouting)
     case codexSolPercentage(percentage: Int)
     /// Response to `get_driver_quota_usage` — one entry per implemented
     /// driver, each either the provider's own reported figure or an explicit

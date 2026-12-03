@@ -731,6 +731,7 @@ pub(super) async fn handle_get_driver_quota_usage(ctx: Dispatch, req: FrontendRe
 
 pub(super) async fn handle_get_driver_traffic_split(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
+        server_state,
         work_db,
         sink,
         request_id,
@@ -739,10 +740,11 @@ pub(super) async fn handle_get_driver_traffic_split(ctx: Dispatch, req: Frontend
     let FrontendRequest::GetDriverTrafficSplit = req else {
         unreachable!()
     };
-    match work_db.get_driver_traffic_split() {
-        Ok(split) => send_response(&sink, &request_id, FrontendEvent::DriverTrafficSplitResult { split }),
-        Err(err) => send_work_error(&sink, &request_id, err),
+    if let Err(err) = work_db.get_driver_traffic_split() {
+        send_work_error(&sink, &request_id, err);
+        return;
     }
+    send_response(&sink, &request_id, server_state.traffic_split_event());
 }
 
 pub(super) async fn handle_sol_comparison_report(ctx: Dispatch, req: FrontendRequest) {
@@ -829,16 +831,8 @@ async fn reply_driver_traffic_split(
     match result {
         Ok(applied) => {
             log_driver_traffic_split(applied, None);
-            send_response(
-                &sink,
-                &request_id,
-                FrontendEvent::DriverTrafficSplitResult { split: applied },
-            );
-            let envelope = FrontendEventEnvelope::push(FrontendEvent::DriverTrafficSplitResult { split: applied });
-            server_state
-                .topic_broker
-                .publish(boss_protocol::TOPIC_DRIVER_TRAFFIC_SPLIT, envelope)
-                .await;
+            server_state.publish_driver_availability_if_changed().await;
+            send_response(&sink, &request_id, server_state.traffic_split_event());
         }
         Err(err) => {
             log_driver_traffic_split(proposed, Some(&err));

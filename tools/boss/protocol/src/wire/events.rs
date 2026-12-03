@@ -1393,9 +1393,14 @@ pub enum FrontendEvent {
     /// [`FrontendRequest::GetDriverTrafficSplit`], and published on
     /// `TOPIC_DRIVER_TRAFFIC_SPLIT` to subscribed sessions after a successful
     /// set. `split` is the stored configured split; its four shares sum to
-    /// exactly 100 and a 0% share is off.
+    /// exactly 100 and a 0% share is off. Flattened [`DriverEffectiveRouting`]
+    /// fields are additive: older payloads omit them.
     #[worker(passthrough)]
-    DriverTrafficSplitResult { split: DriverTrafficSplit },
+    DriverTrafficSplitResult {
+        split: DriverTrafficSplit,
+        #[serde(flatten, default)]
+        routing: DriverEffectiveRouting,
+    },
     /// Response to [`FrontendRequest::GetDriverQuotaUsage`]. Carries one
     /// entry per implemented driver — each either a provider-reported
     /// figure or a typed failure, never a blank that reads as headroom.

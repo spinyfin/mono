@@ -19,7 +19,7 @@ final class EngineClientLifecycleOrderingTests: XCTestCase {
         client.onEvent = { event in
             switch event {
             case .connected: connected.fulfill()
-            case .driverTrafficSplitResult(let split):
+            case .driverTrafficSplitResult(let split, _):
                 values.withLock { $0.append(split) }
                 received.fulfill()
             default: break
@@ -57,6 +57,59 @@ final class EngineClientLifecycleOrderingTests: XCTestCase {
         wait(for: [received], timeout: 5)
         let legacy = DriverTrafficSplit(grok: 10, claude: 20, codex: 30, agy: 40)
         XCTAssertEqual(values.withLock { $0 }, [split, legacy, .engineDefault, .engineDefault, .engineDefault])
+    }
+
+    func testEngineClientDecodesEffectiveRoutingBesideConfiguredSplit() throws {
+        let path = socketPath()
+        defer { unlink(path) }
+        let server = try TestSocketServer(path: path)
+        let client = EngineClient(socketPath: path)
+        let connected = expectation(description: "connected")
+        let received = expectation(description: "split replies")
+        received.expectedFulfillmentCount = 2
+        let values = OSAllocatedUnfairLock(initialState: [(DriverTrafficSplit, DriverEffectiveRouting)]())
+        client.onEvent = { event in
+            switch event {
+            case .connected: connected.fulfill()
+            case .driverTrafficSplitResult(let split, let routing):
+                values.withLock { $0.append((split, routing)) }
+                received.fulfill()
+            default: break
+            }
+        }
+        client.start()
+        defer { client.stop() }
+        let peer = try XCTUnwrap(server.accept(timeout: 5))
+        defer { peer.close() }
+        wait(for: [connected], timeout: 5)
+        let replies: [[String: Any]] = [
+            [
+                "type": "driver_traffic_split_result",
+                "split": ["grok": 0, "claude": 50, "codex": 0, "agy": 50],
+            ],
+            [
+                "type": "driver_traffic_split_result",
+                "split": ["grok": 0, "claude": 50, "codex": 0, "agy": 50],
+                "effective": ["grok": 0, "claude": 100, "codex": 0, "agy": 0],
+                "exclusions": ["agy excluded: quota exhausted until 2026-01-01T00:00:00Z"],
+                "all_unavailable": false,
+            ],
+        ]
+        for payload in replies {
+            var data = try JSONSerialization.data(withJSONObject: ["payload": payload])
+            data.append(0x0A)
+            peer.sendBytes(data)
+        }
+        wait(for: [received], timeout: 5)
+        let decoded = values.withLock { $0 }
+        XCTAssertEqual(decoded.count, 2)
+        let configured = DriverTrafficSplit(grok: 0, claude: 50, codex: 0, agy: 50)
+        XCTAssertEqual(decoded[0].0, configured)
+        XCTAssertEqual(decoded[0].1, .empty)
+        XCTAssertEqual(decoded[1].0, configured)
+        XCTAssertEqual(decoded[1].1.effective, DriverTrafficSplit(grok: 0, claude: 100, codex: 0, agy: 0))
+        XCTAssertEqual(decoded[1].1.exclusions, ["agy excluded: quota exhausted until 2026-01-01T00:00:00Z"])
+        XCTAssertFalse(decoded[1].1.allUnavailable)
     }
 
     func testAcceptedQueuedWritesReserveCapacityAcrossDisconnect() throws {

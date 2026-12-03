@@ -616,8 +616,13 @@ final class ChatViewModel: ObservableObject {
     /// implementation work is allocated between the `grok`, `claude`, `codex`,
     /// and `agy` drivers. Sourced from `driver_traffic_split_result`, fetched
     /// on Settings-pane appear and confirmed after every
-    /// `setDriverTrafficShare` call.
+    /// `setDriverTrafficShare` call. This is the operator-configured split;
+    /// quota holds do not edit it.
     @Published var driverTrafficSplit: DriverTrafficSplit = .engineDefault
+    /// Effective routing after quota holds, decoded from the same
+    /// `driver_traffic_split_result`. Empty on older engines. Work-kind
+    /// capabilities and explicit pins can restrict routing further.
+    @Published var driverEffectiveRouting: DriverEffectiveRouting = .empty
     @Published var codexSolPercentage: Int = 100
 
     /// Per-driver provider quota usage, sourced from

@@ -2,8 +2,8 @@
 
 use anyhow::{Context, Result, bail};
 use boss_protocol::{
-    DRIVER_SLUG_AGY, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DriverTrafficSplit, FrontendEvent,
-    FrontendRequest,
+    DRIVER_SLUG_AGY, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DriverEffectiveRouting,
+    DriverTrafficSplit, FrontendEvent, FrontendRequest,
 };
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -77,22 +77,33 @@ fn parse_set_spec(spec: &str) -> Result<DriverTrafficSplit> {
     ))
 }
 
-async fn read(socket_path: &Option<String>) -> Result<DriverTrafficSplit> {
+#[derive(Debug)]
+struct TrafficSplitView {
+    split: DriverTrafficSplit,
+    routing: DriverEffectiveRouting,
+}
+
+async fn read(socket_path: &Option<String>) -> Result<TrafficSplitView> {
     request(socket_path, FrontendRequest::GetDriverTrafficSplit).await
 }
 
-async fn request(socket_path: &Option<String>, request: FrontendRequest) -> Result<DriverTrafficSplit> {
+async fn request(socket_path: &Option<String>, request: FrontendRequest) -> Result<TrafficSplitView> {
     let mut client = super::connect(socket_path).await?;
     match client
         .send_request(&request)
         .await
         .context("sending driver traffic split request")?
     {
-        FrontendEvent::DriverTrafficSplitResult { split } => {
+        FrontendEvent::DriverTrafficSplitResult { split, routing } => {
             split
                 .validate()
                 .context("engine returned an invalid driver traffic split")?;
-            Ok(split)
+            if let Some(effective) = routing.effective.as_ref() {
+                effective
+                    .validate()
+                    .context("engine returned an invalid effective driver traffic split")?;
+            }
+            Ok(TrafficSplitView { split, routing })
         }
         FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
             bail!("driver traffic split request failed: {message}")
@@ -101,30 +112,59 @@ async fn request(socket_path: &Option<String>, request: FrontendRequest) -> Resu
     }
 }
 
-fn render(split: DriverTrafficSplit, json: bool) -> Result<String> {
+fn exclusions(view: &TrafficSplitView) -> Vec<String> {
+    if view.routing.exclusions.is_empty() {
+        view.split.zero_share_exclusions()
+    } else {
+        view.routing.exclusions.clone()
+    }
+}
+
+fn render(view: &TrafficSplitView, json: bool) -> Result<String> {
+    let exclusions = exclusions(view);
     if json {
-        let mut result = serde_json::to_value(split)?;
-        result["exclusions"] = serde_json::to_value(split.zero_share_exclusions())?;
+        let mut result = serde_json::to_value(view.split)?;
+        result["exclusions"] = serde_json::to_value(&exclusions)?;
+        if let Some(effective) = view.routing.effective {
+            result["effective"] = serde_json::to_value(effective)?;
+        }
+        if view.routing.all_unavailable {
+            result["all_unavailable"] = serde_json::Value::Bool(true);
+        }
         Ok(serde_json::to_string(&result)?)
     } else {
         let mut lines = vec![
-            "Driver traffic split (0% is off for allocated work; work-kind/model restrictions may narrow further):"
+            "Configured driver traffic split (0% is off for allocated work; work-kind/model restrictions and quota exhaustion may narrow further):"
                 .to_owned(),
         ];
         for driver in DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
-            lines.push(format!("{driver}: {}%", split.share_for(driver).unwrap()));
+            lines.push(format!("{driver}: {}%", view.split.share_for(driver).unwrap()));
         }
-        lines.extend(split.zero_share_exclusions());
+        if view.routing.all_unavailable {
+            lines.push(
+                "Effective routing: none — every funded driver is exhausted; new work waits for a quota reset."
+                    .to_owned(),
+            );
+        } else if let Some(effective) = view.routing.effective {
+            lines.push(
+                "Effective routing (after quota holds; work-kind capabilities and explicit pins can restrict further):"
+                    .to_owned(),
+            );
+            for driver in DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
+                lines.push(format!("  {driver}: {}%", effective.share_for(driver).unwrap()));
+            }
+        }
+        lines.extend(exclusions);
         Ok(lines.join("\n"))
     }
 }
 
 pub(crate) async fn run(socket_path: &Option<String>, json: bool, args: TrafficSplitArgs) -> Result<()> {
-    let split = match args.into_target_split()? {
+    let view = match args.into_target_split()? {
         Some(target) => request(socket_path, FrontendRequest::SetDriverTrafficSplit { split: target }).await?,
         None => read(socket_path).await?,
     };
-    println!("{}", render(split, json)?);
+    println!("{}", render(&view, json)?);
     Ok(())
 }
 
@@ -134,19 +174,70 @@ mod tests {
     use clap::Parser;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+    fn configured_view(split: DriverTrafficSplit) -> TrafficSplitView {
+        TrafficSplitView {
+            split,
+            routing: DriverEffectiveRouting::default(),
+        }
+    }
+
     #[test]
     fn zero_share_exclusions_are_visible() {
         assert!(crate::Cli::try_parse_from(["bossctl", "dispatch", "traffic-split", "--disable", "agy"]).is_err());
         assert!(crate::Cli::try_parse_from(["bossctl", "dispatch", "traffic-split", "--enable", "agy"]).is_err());
         let split = DriverTrafficSplit::new(54, 16, 30, 0);
-        let text = render(split, false).unwrap();
+        let text = render(&configured_view(split), false).unwrap();
         assert!(text.contains("agy: 0%"));
         assert!(text.contains("agy excluded: 0% share"));
-        let json: serde_json::Value = serde_json::from_str(&render(split, true).unwrap()).unwrap();
+        assert!(text.contains("Configured driver traffic split"));
+        let json: serde_json::Value = serde_json::from_str(&render(&configured_view(split), true).unwrap()).unwrap();
         assert_eq!(json["agy"], 0);
         assert_eq!(json["exclusions"][0], "agy excluded: 0% share");
         assert!(json.get("launch_enabled").is_none());
         assert!(json.get("effective_split").is_none());
+        assert!(json.get("effective").is_none());
+    }
+
+    #[test]
+    fn render_shows_configured_and_effective_shares_separately() {
+        let view = TrafficSplitView {
+            split: DriverTrafficSplit::new(0, 50, 0, 50),
+            routing: DriverEffectiveRouting {
+                effective: Some(DriverTrafficSplit::new(0, 100, 0, 0)),
+                exclusions: vec!["agy excluded: quota exhausted until 2026-01-01T00:00:00Z".into()],
+                all_unavailable: false,
+            },
+        };
+        let text = render(&view, false).unwrap();
+        assert!(text.contains("agy: 50%"));
+        assert!(text.contains("  claude: 100%"));
+        assert!(text.contains("agy excluded: quota exhausted until"));
+        assert!(!text.contains("Effective routing: none"));
+        let json: serde_json::Value = serde_json::from_str(&render(&view, true).unwrap()).unwrap();
+        assert_eq!(json["agy"], 50);
+        assert_eq!(json["effective"]["claude"], 100);
+        assert_eq!(json["effective"]["agy"], 0);
+        assert!(json.get("all_unavailable").is_none());
+    }
+
+    #[test]
+    fn render_names_the_all_drivers_unavailable_case_without_editing_configured() {
+        let view = TrafficSplitView {
+            split: DriverTrafficSplit::new(25, 25, 25, 25),
+            routing: DriverEffectiveRouting {
+                effective: None,
+                exclusions: vec!["claude excluded: quota exhausted until 2026-01-01T00:00:00Z".into()],
+                all_unavailable: true,
+            },
+        };
+        let text = render(&view, false).unwrap();
+        assert!(text.contains("claude: 25%"));
+        assert!(text.contains("Effective routing: none"));
+        assert!(!text.contains("  claude:"));
+        let json: serde_json::Value = serde_json::from_str(&render(&view, true).unwrap()).unwrap();
+        assert_eq!(json["claude"], 25);
+        assert!(json.get("effective").is_none());
+        assert_eq!(json["all_unavailable"], true);
     }
 
     #[test]
@@ -165,12 +256,12 @@ mod tests {
             }
         ));
         let split = DriverTrafficSplit::new(0, 30, 70, 0);
-        let rendered = render(split, false).unwrap();
+        let rendered = render(&configured_view(split), false).unwrap();
         for (driver, share) in [("grok", 0), ("claude", 30), ("codex", 70), ("agy", 0)] {
             assert!(rendered.contains(&format!("{driver}: {share}%")));
         }
         assert_eq!(
-            serde_json::from_str::<DriverTrafficSplit>(&render(split, true).unwrap()).unwrap(),
+            serde_json::from_str::<DriverTrafficSplit>(&render(&configured_view(split), true).unwrap()).unwrap(),
             split
         );
     }
@@ -306,7 +397,10 @@ mod tests {
             assert_eq!(split, DriverTrafficSplit::new(10, 60, 30, 0));
             let event = boss_protocol::FrontendEventEnvelope::response(
                 request.request_id,
-                FrontendEvent::DriverTrafficSplitResult { split },
+                FrontendEvent::DriverTrafficSplitResult {
+                    split,
+                    routing: DriverEffectiveRouting::default(),
+                },
             );
             let mut bytes = serde_json::to_vec(&event).unwrap();
             bytes.push(b'\n');
@@ -346,6 +440,7 @@ mod tests {
         for response in [
             FrontendEvent::DriverTrafficSplitResult {
                 split: DriverTrafficSplit::new(0, 30, 70, 0),
+                routing: DriverEffectiveRouting::default(),
             },
             FrontendEvent::WorkError {
                 message: "persisted split is invalid".to_owned(),
@@ -374,7 +469,9 @@ mod tests {
             let result = read(&Some(socket.to_string_lossy().into_owned())).await;
             server.await.unwrap();
             match expected {
-                FrontendEvent::DriverTrafficSplitResult { split } => assert_eq!(result.unwrap(), split),
+                FrontendEvent::DriverTrafficSplitResult { split, .. } => {
+                    assert_eq!(result.unwrap().split, split)
+                }
                 FrontendEvent::WorkError { message } => assert!(result.unwrap_err().to_string().contains(&message)),
                 _ => unreachable!(),
             }

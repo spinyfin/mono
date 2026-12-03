@@ -1,0 +1,233 @@
+//! Engine-level quota notices and effective driver routing.
+//!
+//! Presentation only: dispatch already withholds exhausted drivers. This
+//! module turns that same availability read model into health issues and
+//! traffic-split snapshots, and pushes both when exhaustion is recorded,
+//! changes, enters a probe, or clears — including when a reset deadline
+//! elapses without anyone reopening Settings.
+
+use super::*;
+use boss_protocol::{DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND, DriverEffectiveRouting, DriverTrafficSplit, EngineHealthIssue};
+use boss_work_db::DriverAvailability;
+
+const RESET_DEADLINE_ID: &str = "driver_availability_reset";
+
+#[derive(Debug, Default)]
+pub(super) struct PublishedAvailability {
+    last: StdMutex<Option<AvailabilityFingerprint>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AvailabilityFingerprint {
+    configured: DriverTrafficSplit,
+    effective: Option<DriverTrafficSplit>,
+    all_unavailable: bool,
+    exclusions: Vec<String>,
+    issues: Vec<(String, String)>,
+}
+
+impl AvailabilityFingerprint {
+    fn of(availability: &DriverAvailability, issues: &[EngineHealthIssue]) -> Self {
+        Self {
+            configured: availability.configured,
+            effective: availability.effective,
+            all_unavailable: availability.all_unavailable,
+            exclusions: availability.exclusions.clone(),
+            issues: issues
+                .iter()
+                .map(|issue| (issue.title.clone(), issue.body.clone()))
+                .collect(),
+        }
+    }
+}
+
+pub(super) fn traffic_split_event(availability: &DriverAvailability) -> FrontendEvent {
+    FrontendEvent::DriverTrafficSplitResult {
+        split: availability.configured,
+        routing: availability.routing(),
+    }
+}
+
+pub(super) fn quota_health_issues(availability: &DriverAvailability, now_epoch_s: i64) -> Vec<EngineHealthIssue> {
+    availability
+        .blocked
+        .iter()
+        .map(|block| {
+            let when = if block.probing {
+                format!("A re-probe is held {}", due_phrase(block.until_epoch_s, now_epoch_s))
+            } else {
+                format!("Quota resets {}", due_phrase(block.until_epoch_s, now_epoch_s))
+            };
+            let routing = if availability.all_unavailable {
+                "No allocated driver remains available; new work waits until a quota resets.".to_owned()
+            } else {
+                format!(
+                    "Allocated work is using {} until then. Work-kind capabilities and explicit pins can still restrict routing further.",
+                    format_effective(availability.effective.as_ref())
+                )
+            };
+            EngineHealthIssue {
+                kind: DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND.to_owned(),
+                severity: if availability.all_unavailable {
+                    "error".to_owned()
+                } else {
+                    "warning".to_owned()
+                },
+                title: format!("{} quota exhausted", driver_display_name(&block.driver)),
+                body: format!("{}\n\n{when}. {routing}", block.provider_message),
+            }
+        })
+        .collect()
+}
+
+fn driver_display_name(driver: &str) -> &str {
+    match driver {
+        boss_protocol::DRIVER_SLUG_CODEX => "Codex",
+        boss_protocol::DRIVER_SLUG_CLAUDE => "Claude",
+        boss_protocol::DRIVER_SLUG_GROK => "Grok",
+        boss_protocol::DRIVER_SLUG_AGY => "Antigravity",
+        other => other,
+    }
+}
+
+fn format_effective(split: Option<&DriverTrafficSplit>) -> String {
+    let Some(split) = split else {
+        return "no remaining drivers".to_owned();
+    };
+    let parts: Vec<_> = DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER
+        .into_iter()
+        .filter_map(|driver| {
+            let share = split.share_for(driver)?;
+            (share > 0).then(|| format!("{} ({share}%)", driver_display_name(driver)))
+        })
+        .collect();
+    match parts.as_slice() {
+        [] => "no remaining drivers".to_owned(),
+        [only] => only.clone(),
+        [first, second] => format!("{first} and {second}"),
+        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+    }
+}
+
+fn due_phrase(epoch_s: i64, now_epoch_s: i64) -> String {
+    let secs = epoch_s.saturating_sub(now_epoch_s);
+    let plural = |n: i64, unit: &str| format!("in about {n} {unit}{}", if n == 1 { "" } else { "s" });
+    match secs {
+        ..=0 => "now".to_owned(),
+        1..=59 => "in under a minute".to_owned(),
+        60..=5399 => plural((secs + 30) / 60, "minute"),
+        _ => plural((secs + 1800) / 3600, "hour"),
+    }
+}
+
+impl ServerState {
+    pub(super) fn traffic_split_event(&self) -> FrontendEvent {
+        match self.work_db.driver_availability() {
+            Ok(availability) => traffic_split_event(&availability),
+            Err(error) => {
+                tracing::warn!(?error, "driver availability: falling back to the configured split");
+                FrontendEvent::DriverTrafficSplitResult {
+                    split: self.work_db.get_driver_traffic_split().unwrap_or_default(),
+                    routing: DriverEffectiveRouting::default(),
+                }
+            }
+        }
+    }
+
+    pub(super) fn quota_health_issues(&self) -> Vec<EngineHealthIssue> {
+        match self.work_db.driver_availability() {
+            Ok(availability) => quota_health_issues(&availability, boss_engine_utils::epoch_time::now_epoch_secs()),
+            Err(error) => {
+                tracing::warn!(?error, "driver availability: could not load quota health");
+                Vec::new()
+            }
+        }
+    }
+
+    pub(super) async fn publish_driver_availability_if_changed(self: &Arc<Self>) {
+        let availability = match self.work_db.driver_availability() {
+            Ok(availability) => availability,
+            Err(error) => {
+                tracing::warn!(?error, "driver availability: could not load routing snapshot");
+                return;
+            }
+        };
+        let issues = quota_health_issues(&availability, boss_engine_utils::epoch_time::now_epoch_secs());
+        let fingerprint = AvailabilityFingerprint::of(&availability, &issues);
+        {
+            let mut last = self
+                .driver_availability
+                .last
+                .lock()
+                .expect("driver availability lock poisoned");
+            if *last == Some(fingerprint.clone()) {
+                self.reschedule_reset_deadline(&availability);
+                return;
+            }
+            *last = Some(fingerprint);
+        }
+        self.reschedule_reset_deadline(&availability);
+        self.broadcast_engine_health().await;
+        let envelope = FrontendEventEnvelope::push(traffic_split_event(&availability));
+        self.topic_broker.publish(TOPIC_DRIVER_TRAFFIC_SPLIT, envelope).await;
+    }
+
+    fn reschedule_reset_deadline(&self, availability: &DriverAvailability) {
+        let Some(wheel) = self.timer_wheel.get() else {
+            return;
+        };
+        match availability.blocked.iter().map(|block| block.until_epoch_s).min() {
+            Some(until) => {
+                let now = boss_engine_utils::epoch_time::now_epoch_secs();
+                let delay = Duration::from_secs(u64::try_from(until.saturating_sub(now).max(0)).unwrap_or(0));
+                wheel.schedule_after(RESET_DEADLINE_ID, delay);
+            }
+            None => wheel.cancel(RESET_DEADLINE_ID),
+        }
+    }
+
+    /// Push health and traffic-split snapshots when exhaustion changes, and
+    /// when a reset or probe hold elapses so the display updates without a
+    /// Settings reopen.
+    pub fn spawn_driver_availability_broadcaster(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let weak_state = Arc::downgrade(self);
+        boss_event_bus::spawn_supervised("engine_driver_availability", move || {
+            let weak_state = weak_state.clone();
+            async move {
+                let Some(state) = weak_state.upgrade() else {
+                    return;
+                };
+                let mut events = state.event_bus.subscribe(TopicFilter::kinds([
+                    EventKind::ExecutionTerminal,
+                    EventKind::ExecutionStatusChanged,
+                    EventKind::DispatchReady,
+                    EventKind::Timer,
+                ]));
+                state.publish_driver_availability_if_changed().await;
+                drop(state);
+                loop {
+                    tokio::select! {
+                        event = events.recv() => {
+                            let Some(event) = event else {
+                                tracing::warn!(
+                                    "driver-availability broadcaster: event bus closed; quota notices will no longer push"
+                                );
+                                return;
+                            };
+                            if let Event::Timer { deadline_id } = &event
+                                && deadline_id != RESET_DEADLINE_ID
+                            {
+                                continue;
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                    }
+                    let Some(state) = weak_state.upgrade() else {
+                        return;
+                    };
+                    state.publish_driver_availability_if_changed().await;
+                }
+            }
+        })
+    }
+}
