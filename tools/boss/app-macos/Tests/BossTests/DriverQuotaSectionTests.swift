@@ -8,6 +8,51 @@ import XCTest
 /// **a failed, missing, or stale reading must never render as a healthy
 /// figure.** Each test below pins one way that could go wrong.
 final class DriverQuotaSectionTests: XCTestCase {
+    @MainActor
+    func testHealthyWeekDoesNotHideExhaustedFiveHourWindow() {
+        let now = Date(timeIntervalSince1970: 1000)
+        let snapshot = BossDriverQuotaCapture.snapshot(now: 1000)
+        guard case .reading(var reading) = snapshot.entries[0].outcome else { return XCTFail("reading") }
+        XCTAssertEqual(reading.displayWindows.count, 4)
+        let pending = DriverQuotaSection.roster(from: snapshot).filter { $0.driver != "agy" }
+        XCTAssertEqual(pending.count, 3)
+        for entry in pending {
+            XCTAssertEqual(entry.outcome, .pending)
+            XCTAssertEqual(entry.outcome.headline(checking: true), "Checking…")
+        }
+        XCTAssertEqual(reading.usedPercent, 26.3)
+        XCTAssertEqual(reading.bindingWindow(now: now, observedAtEpochS: 1000)?.id, "gemini-5h")
+        XCTAssertEqual(reading.windows[1].title, "Gemini Models · Five-hour")
+        XCTAssertNotNil(reading.windows[1].reading.resetsText(now: now))
+        reading.windows[0].reading.usedPercent = 100
+        XCTAssertEqual(reading.bindingWindow(now: now, observedAtEpochS: 1000)?.id, "gemini-weekly")
+        reading.windows[0].reading.usedPercent = 26.3
+        reading.windows[1].reading.resetsAtEpochS = 999
+        reading.windows[2].reading.usedPercent = 100
+        XCTAssertNil(reading.bindingWindow(now: now, observedAtEpochS: 1000), "unused model group must not block Gemini")
+    }
+
+    func testMultipleWindowWirePayloadAndMalformedExtraWindow() {
+        var payload: [String: Any] = ["state": "reading", "used_percent": 26.3,
+            "window": ["kind": "weekly"], "source": "fixture",
+            "windows": [["id": "gemini-5h", "label": "5h", "model_group": "Gemini Models",
+                         "applies_to_dispatch": true, "used_percent": 100,
+                         "window": ["kind": "other", "minutes": 300], "resets_at_epoch_s": 5000,
+                         "source": "agy --print /usage"]]]
+        guard case .reading(let reading) = DriverQuotaOutcome.decode(payload) else { return XCTFail("reading") }
+        XCTAssertEqual(reading.windows.count, 1)
+        XCTAssertEqual(reading.windows[0].reading.usedPercent, 100)
+        XCTAssertEqual(reading.windows[0].reading.resetsAtEpochS, 5000)
+        payload["windows"] = [["id": "broken"]]
+        XCTAssertNil(DriverQuotaOutcome.decode(payload), "never show a healthy partial quota")
+    }
+
+    func testUnknownResetStopsClaimingAnActiveBlockAfterTheReprobeInterval() {
+        let reading = reading(percent: 100)
+        XCTAssertNotNil(reading.bindingWindow(now: Date(timeIntervalSince1970: 1100), observedAtEpochS: 1000))
+        XCTAssertNil(reading.bindingWindow(now: Date(timeIntervalSince1970: 1900), observedAtEpochS: 1000))
+    }
+
     private func snapshot(_ json: [String: Any]) -> DriverQuotaSnapshot {
         DriverQuotaSnapshot.decode(json)
     }

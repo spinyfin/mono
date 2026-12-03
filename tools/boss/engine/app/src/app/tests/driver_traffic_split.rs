@@ -3,6 +3,65 @@ use boss_engine_runtime::test_support::create_test_product_with_repo;
 use boss_protocol::{CreateChoreInput, CreateExecutionInput};
 use boss_work_db::DispatchClaimOutcome;
 
+#[tokio::test]
+async fn fresh_quota_windows_update_routing_and_publish_one_shared_notice() {
+    let (state, _dir) = test_server_state();
+    let subscriber = make_session_sink();
+    state
+        .topic_broker
+        .register_session("quota-reader", subscriber.clone())
+        .await;
+    state
+        .topic_broker
+        .subscribe("quota-reader", &[boss_protocol::TOPIC_DRIVER_TRAFFIC_SPLIT.to_owned()])
+        .await;
+    let split = boss_protocol::DriverTrafficSplit::new(0, 50, 0, 50);
+    state.work_db.set_driver_traffic_split(split).unwrap();
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let snapshot = boss_protocol::DriverQuotaSnapshot {
+        entries: vec![boss_protocol::DriverQuotaEntry {
+            driver: "agy".into(),
+            observed_at_epoch_s: now,
+            outcome: boss_protocol::DriverQuotaOutcome::Reading(boss_protocol::DriverQuotaReading::from_windows(
+                vec![
+                    boss_protocol::DriverQuotaLimit::builder()
+                        .id("gemini-5h")
+                        .label("Five-hour")
+                        .model_group("Gemini Models")
+                        .applies_to_dispatch(true)
+                        .used_percent(100.0)
+                        .window(boss_protocol::DriverQuotaWindow::from_minutes(300))
+                        .resets_at_epoch_s(now + 6662)
+                        .source("agy --print /usage")
+                        .build(),
+                ],
+                0,
+            )),
+        }],
+        generated_at_epoch_s: Some(now),
+        ..Default::default()
+    };
+    for _ in 0..3 {
+        super::super::engine_meta::apply_quota_availability(&state, &snapshot);
+    }
+    state.publish_driver_availability_if_changed().await;
+    let envelope = subscriber.next().await.unwrap();
+    let FrontendEvent::DriverTrafficSplitResult {
+        split: configured,
+        routing,
+    } = envelope.payload
+    else {
+        panic!("split")
+    };
+    assert_eq!(configured, split);
+    assert_eq!(routing.effective.unwrap().claude, 100);
+    let availability = state.work_db.driver_availability().unwrap();
+    let issues = super::super::driver_availability::quota_health_issues(&availability, now);
+    assert_eq!(issues.len(), 1);
+    assert!(issues[0].body.contains("Gemini Models: Five-hour quota exhausted"));
+    assert_eq!(availability.blocked[0].until_epoch_s, now + 6662);
+}
+
 async fn next_split(sink: &SessionSink, request_id: Option<&str>) -> boss_protocol::DriverTrafficSplit {
     let envelope = tokio::time::timeout(std::time::Duration::from_secs(10), sink.next())
         .await

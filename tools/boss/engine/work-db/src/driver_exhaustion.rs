@@ -110,7 +110,10 @@ pub(crate) fn record_exhaustion(
         .reset_epoch_s
         .unwrap_or_else(|| now.saturating_add(DRIVER_REPROBE_SECS))
         .max(now.saturating_add(DRIVER_PROBE_HOLD_SECS));
-    let until = entries.get(driver).map_or(until, |old| old.until_epoch_s.max(until));
+    let longer = entries.get(driver).filter(|old| old.until_epoch_s > until);
+    let reset_reported = longer.map_or(signal.reset_epoch_s.is_some(), |old| old.reset_reported);
+    let window_label = longer.and_then(|old| old.window_label.clone());
+    let until = longer.map_or(until, |old| old.until_epoch_s);
     entries.insert(
         driver.to_owned(),
         DriverExhaustion::builder()
@@ -119,7 +122,8 @@ pub(crate) fn record_exhaustion(
             .source(DriverExhaustionSource::FailedRun {
                 execution_id: execution_id.to_owned(),
             })
-            .reset_reported(signal.reset_epoch_s.is_some())
+            .reset_reported(reset_reported)
+            .maybe_window_label(window_label)
             .build(),
     );
     store(conn, &entries)
@@ -398,6 +402,119 @@ pub(crate) fn park_allocation(conn: &Connection, id: &str, wait: &DriverAllocati
 }
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// Apply each fresh, completed provider sample once. A cached response is
+    /// never allowed to renew an unknown reset or overwrite a newer failure.
+    pub fn record_quota_snapshot(&self, snapshot: &boss_protocol::DriverQuotaSnapshot, now: i64) -> Result<bool> {
+        const OBSERVATIONS: &str = "driver_quota_observations";
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut entries = load_exhaustion(&tx)?;
+        let before = entries.clone();
+        let raw: Option<String> = tx
+            .query_row("SELECT value FROM metadata WHERE key=?1", [OBSERVATIONS], |r| r.get(0))
+            .optional()?;
+        let mut observed: BTreeMap<String, i64> = raw
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default();
+        for entry in &snapshot.entries {
+            if !boss_protocol::DRIVER_QUOTA_ORDER.contains(&entry.driver.as_str())
+                || snapshot.pending_drivers.contains(&entry.driver)
+                || entry.observed_at_epoch_s > now
+                || now.saturating_sub(entry.observed_at_epoch_s) > DRIVER_REPROBE_SECS
+                || observed
+                    .get(&entry.driver)
+                    .is_some_and(|old| *old >= entry.observed_at_epoch_s)
+            {
+                continue;
+            }
+            observed.insert(entry.driver.clone(), entry.observed_at_epoch_s);
+            let boss_protocol::DriverQuotaOutcome::Reading(reading) = &entry.outcome else {
+                continue;
+            };
+            // Old wire payloads have no complete list and cannot establish
+            // that every applicable window is healthy.
+            if reading.windows.is_empty() {
+                continue;
+            }
+            let binding = reading
+                .windows
+                .iter()
+                .filter(|w| w.applies_to_dispatch && w.exhausted_at(now))
+                .map(|w| {
+                    (
+                        w,
+                        w.resets_at_epoch_s
+                            .unwrap_or(entry.observed_at_epoch_s.saturating_add(DRIVER_REPROBE_SECS)),
+                    )
+                })
+                .filter(|(_, until)| *until > now)
+                .max_by_key(|(_, until)| *until);
+            let old = entries.get(&entry.driver);
+            if let Some((window, until)) = binding {
+                let label = window
+                    .model_group
+                    .as_ref()
+                    .map_or_else(|| window.label.clone(), |group| format!("{group}: {}", window.label));
+                let message = format!("{label} quota exhausted ({}% used)", window.used_percent);
+                if let Some(old) = old.filter(|old| {
+                    (matches!(old.source, DriverExhaustionSource::FailedRun { .. }) && old.until_epoch_s > now)
+                        || old.probe_execution_id.is_some()
+                }) {
+                    let mut preserved = old.clone();
+                    // A fresh exhausted reading revokes the old reservation.
+                    // Its worker must not bypass or clear this new evidence.
+                    preserved.probe_execution_id = None;
+                    if until > preserved.until_epoch_s {
+                        preserved.until_epoch_s = until;
+                        preserved.window_label = Some(label.clone());
+                        preserved.provider_message = message.clone();
+                        preserved.reset_reported = window.resets_at_epoch_s.is_some();
+                    }
+                    entries.insert(entry.driver.clone(), preserved);
+                    continue;
+                }
+                entries.insert(
+                    entry.driver.clone(),
+                    DriverExhaustion::builder()
+                        .provider_message(message)
+                        .until_epoch_s(until)
+                        .source(DriverExhaustionSource::QuotaRead)
+                        .window_label(label)
+                        .reset_reported(window.resets_at_epoch_s.is_some())
+                        .build(),
+                );
+            } else if reading.windows.iter().any(|w| w.applies_to_dispatch)
+                && reading
+                    .windows
+                    .iter()
+                    .filter(|w| w.applies_to_dispatch)
+                    .all(|w| w.used_percent.is_finite() && w.used_percent < 100.0)
+                && old.is_some_and(|old| {
+                    matches!(old.source, DriverExhaustionSource::QuotaRead) && old.probe_execution_id.is_none()
+                })
+            {
+                entries.remove(&entry.driver);
+            }
+        }
+        let changed = before != entries;
+        let mut pending = PendingEvents::new();
+        if changed {
+            store(&tx, &entries)?;
+            refresh_quota_waiters(&tx, &mut pending)?;
+        }
+        tx.execute(
+            "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![OBSERVATIONS, serde_json::to_string(&observed)?],
+        )?;
+        tx.commit()?;
+        for event in pending.into_events() {
+            self.event_bus().publish(event);
+        }
+        Ok(changed)
+    }
+
     /// Includes expired entries for diagnostics; expiry is applied lazily by allocation.
     pub fn list_driver_exhaustion(&self) -> Result<BTreeMap<String, DriverExhaustion>> {
         let conn = self.connect()?;
@@ -452,8 +569,11 @@ impl WorkDb {
         signal: &boss_engine_driver::ProviderLimitSignal,
         now: i64,
     ) -> Result<()> {
-        let conn = self.connect()?;
-        record_exhaustion(&conn, driver, execution_id, signal, now)
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        record_exhaustion(&tx, driver, execution_id, signal, now)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// A launch-time availability change happened before worker spawn. Keep
@@ -482,3 +602,29 @@ impl WorkDb {
         park_allocation(&conn, execution_id, wait)
     }
 }
+
+/// Only quota-owned ready rows may lose their deadline. Reuse allocation so
+/// explicit pins, pool drivers, capability gates and the split remain authoritative.
+fn refresh_quota_waiters(conn: &Connection, pending: &mut PendingEvents) -> Result<()> {
+    let ids = {
+        let mut stmt =
+            conn.prepare("SELECT id FROM work_executions WHERE status='ready' AND dispatch_not_before_source=?1")?;
+        stmt.query_map([DISPATCH_WAIT_REASON_DRIVER_QUOTA], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for id in ids {
+        match super::driver_allocation::dispatch::refresh_execution_driver_decision_conn(conn, &id) {
+            Ok(_) => {}
+            Err(err) if err.is::<DriverAllocationWait>() || err.is::<DriverAllocationRefused>() => {}
+            Err(err) => return Err(err),
+        }
+        if let Some(updated) = query_execution(conn, &id)? {
+            stage_execution_status_changed(pending, &updated);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "quota_recovery_tests.rs"]
+mod quota_recovery_tests;

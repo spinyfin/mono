@@ -15,7 +15,7 @@
 //!
 //! Antigravity uses its local `agy --print /usage --output-format json` command
 //! through the driver crate's isolated-home runner. See [`agy`] and the quota
-//! source documentation for the Gemini weekly bucket and captured fixture.
+//! source documentation for all model groups and windows in the captured fixture.
 //!
 //! # What this must never become
 //!
@@ -37,6 +37,7 @@
 
 pub mod agy;
 pub mod cache;
+mod windows;
 pub mod parse {
     //! Pure parsers turning each driver's raw probe output into a
     //! [`DriverQuotaOutcome`]. No IO here — this is the half that a change in a
@@ -49,8 +50,9 @@ pub mod parse {
     //! [`DriverQuotaFailureKind::Unparseable`], which the UI renders as an
     //! explicit failure for that driver.
 
-    use boss_engine_utils::reset_time::parse_claude_reset_epoch;
-    use boss_protocol::{DriverQuotaFailureKind, DriverQuotaOutcome, DriverQuotaReading, DriverQuotaWindow};
+    use boss_protocol::{
+        DriverQuotaFailureKind, DriverQuotaLimit, DriverQuotaOutcome, DriverQuotaReading, DriverQuotaWindow,
+    };
 
     /// Provenance strings shown in the UI next to each figure.
     pub const SOURCE_CLAUDE: &str = "claude -p /usage";
@@ -67,13 +69,6 @@ pub mod parse {
     // ---------------------------------------------------------------------------
     // Claude
     // ---------------------------------------------------------------------------
-
-    /// Line prefix Claude Code's `/usage` prints for the all-models weekly
-    /// window. The session ("Current session:") and per-model ("Current week
-    /// (Fable)") lines are deliberately ignored: the pane compares the weekly
-    /// window across drivers, and silently substituting a different window would
-    /// be exactly the misleading-number failure this parser exists to prevent.
-    const CLAUDE_WEEK_PREFIX: &str = "Current week (all models):";
 
     /// Validate login independently of the quota windows or percentage format.
     pub fn claude_usage_authenticated(stdout: &str) -> bool {
@@ -98,7 +93,7 @@ pub mod parse {
     /// the provider, not computed by Boss.
     ///
     /// `now_epoch_s` is used only to disambiguate the year in the provider's
-    /// reset clause (see [`parse_claude_reset_epoch`]) — passed in rather than
+    /// reset clause (see [`boss_engine_utils::reset_time::parse_claude_reset_epoch`]) — passed in rather than
     /// read from the wall clock so this parser stays a pure, deterministic
     /// function of its inputs.
     pub fn parse_claude_usage_json(stdout: &str, now_epoch_s: i64) -> DriverQuotaOutcome {
@@ -132,121 +127,12 @@ pub mod parse {
     /// `Current week (all models): 3% used · resets Aug 25 at 7pm (America/Chicago)`
     /// — with the reset clause sometimes absent entirely.
     pub fn parse_claude_usage_report(report: &str, now_epoch_s: i64) -> DriverQuotaOutcome {
-        let Some(line) = report
-            .lines()
-            .map(str::trim)
-            .find(|line| line.starts_with(CLAUDE_WEEK_PREFIX))
-        else {
-            if report.contains("not logged in") || report.contains("/login") {
-                return unavailable(
-                    DriverQuotaFailureKind::NotAuthenticated,
-                    "Claude Code is not logged in".to_owned(),
-                );
-            }
-            return unavailable(
-                DriverQuotaFailureKind::Unparseable,
-                format!("`/usage` output had no \"{CLAUDE_WEEK_PREFIX}\" line"),
-            );
-        };
-        let rest = line[CLAUDE_WEEK_PREFIX.len()..].trim();
-        // "3% used · resets Aug 25 at 7pm (America/Chicago)" — split the
-        // percentage off the front, keep the reset clause verbatim.
-        let Some((percent_text, tail)) = rest.split_once('%') else {
-            return unavailable(
-                DriverQuotaFailureKind::Unparseable,
-                format!("no percentage in `/usage` weekly line: {rest:?}"),
-            );
-        };
-        let Ok(used_percent) = percent_text.trim().parse::<f64>() else {
-            return unavailable(
-                DriverQuotaFailureKind::Unparseable,
-                format!("weekly percentage was not a number: {percent_text:?}"),
-            );
-        };
-        let resets_clause = tail
-            .split_once("resets")
-            .map(|(_, after)| after.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        // Normalise to an instant here, at the parse boundary, so the view
-        // never has to know Claude phrases its own reset time as text. The
-        // raw clause survives only as a fallback for a shape this parser
-        // does not recognise.
-        let (resets_at_epoch_s, resets_at_text) = match &resets_clause {
-            Some(clause) => match parse_claude_reset_epoch(clause, now_epoch_s) {
-                Some(epoch) => (Some(epoch), None),
-                None => (None, Some(clause.clone())),
-            },
-            None => (None, None),
-        };
-
-        DriverQuotaOutcome::Reading(DriverQuotaReading {
-            used_percent,
-            window: DriverQuotaWindow::Weekly,
-            resets_at_epoch_s,
-            resets_at_text,
-            source: SOURCE_CLAUDE.to_owned(),
-        })
+        crate::windows::claude(report, now_epoch_s)
     }
 
-    // ---------------------------------------------------------------------------
-    // Codex
-    // ---------------------------------------------------------------------------
-
-    /// Parse the `result` payload of Codex's `account/rateLimits/read`.
-    ///
-    /// Shape (fields Boss reads only):
-    /// ```json
-    /// { "rateLimits": { "primary": { "usedPercent": 5,
-    ///                                "windowDurationMins": 10080,
-    ///                                "resetsAt": 1787346271 } } }
-    /// ```
-    /// `primary` is the plan-level limit — the one `/status` shows as the weekly
-    /// limit. Per-model sub-limits under `rateLimitsByLimitId` are not merged in:
-    /// they measure different windows and averaging them would invent a figure
-    /// no provider reported.
+    /// Preserve primary, secondary, and per-limit windows without averaging.
     pub fn parse_codex_rate_limits(result: &serde_json::Value) -> DriverQuotaOutcome {
-        let Some(primary) = result.pointer("/rateLimits/primary") else {
-            // A logged-out app-server answers with a null/absent primary rather
-            // than an error, so this is the shape "not authenticated" arrives in.
-            if result.pointer("/rateLimits").is_some() {
-                return unavailable(
-                    DriverQuotaFailureKind::NotAuthenticated,
-                    "Codex reported no plan rate limit — sign in with `codex login`".to_owned(),
-                );
-            }
-            return unavailable(
-                DriverQuotaFailureKind::Unparseable,
-                "app-server reply had no `rateLimits` object".to_owned(),
-            );
-        };
-        if primary.is_null() {
-            return unavailable(
-                DriverQuotaFailureKind::NotAuthenticated,
-                "Codex reported no plan rate limit — sign in with `codex login`".to_owned(),
-            );
-        }
-        let Some(used_percent) = primary.get("usedPercent").and_then(serde_json::Value::as_f64) else {
-            return unavailable(
-                DriverQuotaFailureKind::Unparseable,
-                "`rateLimits.primary` had no numeric `usedPercent`".to_owned(),
-            );
-        };
-        let window = primary
-            .get("windowDurationMins")
-            .and_then(serde_json::Value::as_u64)
-            .map(|m| DriverQuotaWindow::from_minutes(m.min(u64::from(u32::MAX)) as u32))
-            // Absent window: report the length we did not get rather than
-            // asserting a week Codex never claimed.
-            .unwrap_or(DriverQuotaWindow::Other { minutes: 0 });
-        let resets_at_epoch_s = primary.get("resetsAt").and_then(serde_json::Value::as_i64);
-
-        DriverQuotaOutcome::Reading(DriverQuotaReading {
-            used_percent,
-            window,
-            resets_at_epoch_s,
-            resets_at_text: None,
-            source: SOURCE_CODEX.to_owned(),
-        })
+        crate::windows::codex(result)
     }
 
     // ---------------------------------------------------------------------------
@@ -318,13 +204,21 @@ pub mod parse {
             None => (None, None),
         };
 
-        DriverQuotaOutcome::Reading(DriverQuotaReading {
-            used_percent,
-            window,
-            resets_at_epoch_s,
-            resets_at_text,
-            source: SOURCE_GROK.to_owned(),
-        })
+        DriverQuotaOutcome::Reading(DriverQuotaReading::from_windows(
+            vec![
+                DriverQuotaLimit::builder()
+                    .id("billing")
+                    .label("Billing period")
+                    .applies_to_dispatch(true)
+                    .used_percent(used_percent)
+                    .window(window)
+                    .maybe_resets_at_epoch_s(resets_at_epoch_s)
+                    .maybe_resets_at_text(resets_at_text)
+                    .source(SOURCE_GROK)
+                    .build(),
+            ],
+            0,
+        ))
     }
 
     fn grok_object_keys(value: &serde_json::Value) -> String {
@@ -417,6 +311,12 @@ pub mod parse {
             assert_eq!((local.year(), local.month(), local.day()), (2026, 8, 25));
             assert_eq!((local.hour(), local.minute()), (19, 0));
             assert_eq!(r.source, SOURCE_CLAUDE);
+            assert_eq!(r.windows.len(), 3);
+            assert_eq!(r.windows[0].window, DriverQuotaWindow::from_minutes(300));
+            assert_eq!(r.windows[0].used_percent, 4.0);
+            assert!(r.windows[0].resets_at_epoch_s.is_some());
+            assert_eq!(r.windows[2].model_group.as_deref(), Some("Fable"));
+            assert_eq!(r.windows[2].used_percent, 0.0);
         }
 
         #[test]
@@ -444,14 +344,12 @@ pub mod parse {
         }
 
         #[test]
-        fn claude_session_line_is_never_mistaken_for_the_weekly_one() {
-            // Session line present, weekly line absent: must fail, not fall back
-            // to the 4% session figure.
+        fn claude_session_only_report_is_a_five_hour_window_not_weekly() {
             let report = "Current session: 4% used · resets Aug 19 at 3:40am (America/Chicago)\n";
-            assert_eq!(
-                failure_kind(&parse_claude_usage_report(report, fixed_now_epoch_s())),
-                DriverQuotaFailureKind::Unparseable
-            );
+            let outcome = parse_claude_usage_report(report, fixed_now_epoch_s());
+            assert_eq!(reading(&outcome).window, DriverQuotaWindow::from_minutes(300));
+            assert_ne!(reading(&outcome).window, DriverQuotaWindow::Weekly);
+            assert_eq!(reading(&outcome).windows.len(), 1);
         }
 
         #[test]
@@ -578,6 +476,9 @@ pub mod parse {
             );
             assert_eq!(r.resets_at_epoch_s, Some(1_787_350_962));
             assert_eq!(r.source, SOURCE_GROK);
+            assert_eq!(r.windows.len(), 1);
+            assert_eq!(r.windows[0].label, "Billing period");
+            assert_eq!(r.windows[0].resets_at_epoch_s, Some(1_787_350_962));
         }
 
         #[test]
@@ -639,6 +540,8 @@ pub mod probes;
 
 #[cfg(test)]
 mod grok_tests;
+#[cfg(test)]
+mod window_tests;
 
 pub use cache::{DEFAULT_MIN_REFRESH_INTERVAL, DEFAULT_TTL, QuotaCache, QuotaLookup, QuotaProbeSet};
 pub use probes::grok::{GrokCredentialRefresher, GrokRefreshOutcome};

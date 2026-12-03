@@ -60,7 +60,8 @@ impl DriverQuotaWindow {
 pub const MINUTES_PER_WEEK: u32 = 7 * 24 * 60;
 
 /// One driver's successfully-read provider figure.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
 pub struct DriverQuotaReading {
     /// Percentage of the window consumed, as the provider reported it.
     /// Not rounded, not clamped, not derived from anything else.
@@ -83,6 +84,50 @@ pub struct DriverQuotaReading {
     /// answered, and never has to wonder whether a number is Boss's own
     /// accounting wearing a provider label.
     pub source: String,
+    /// Every reported window. The scalar fields above remain the legacy
+    /// summary for older clients; new clients render this list instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub windows: Vec<DriverQuotaLimit>,
+}
+
+/// One independent allowance, retaining the provider's window and group.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct DriverQuotaLimit {
+    pub id: String,
+    pub label: String,
+    pub model_group: Option<String>,
+    /// False for a group that Boss does not dispatch through this driver.
+    pub applies_to_dispatch: bool,
+    pub used_percent: f64,
+    pub window: DriverQuotaWindow,
+    pub resets_at_epoch_s: Option<i64>,
+    pub resets_at_text: Option<String>,
+    pub source: String,
+}
+
+impl DriverQuotaLimit {
+    pub fn exhausted_at(&self, now: i64) -> bool {
+        self.used_percent.is_finite()
+            && self.used_percent >= 100.0
+            && self.resets_at_epoch_s.is_none_or(|reset| reset > now)
+    }
+}
+
+impl DriverQuotaReading {
+    /// Retain a provider window as the compatibility summary, never an average.
+    pub fn from_windows(windows: Vec<DriverQuotaLimit>, summary: usize) -> Self {
+        let first = &windows[summary];
+        Self {
+            used_percent: first.used_percent,
+            window: first.window,
+            resets_at_epoch_s: first.resets_at_epoch_s,
+            resets_at_text: first.resets_at_text.clone(),
+            source: first.source.clone(),
+            windows,
+        }
+    }
 }
 
 /// Why a driver's quota could not be read. Distinct variants because the
@@ -207,8 +252,20 @@ mod tests {
     }
 
     #[test]
+    fn old_single_reading_payload_remains_readable() {
+        let old = r#"{"state":"reading","used_percent":26.3,"window":{"kind":"weekly"},"source":"probe"}"#;
+        let outcome: DriverQuotaOutcome = serde_json::from_str(old).unwrap();
+        let DriverQuotaOutcome::Reading(reading) = outcome else {
+            panic!("reading")
+        };
+        assert_eq!(reading.used_percent, 26.3);
+        assert!(reading.windows.is_empty());
+    }
+
+    #[test]
     fn healthy_zero_and_failure_are_different_wire_shapes() {
         let healthy = serde_json::to_value(DriverQuotaOutcome::Reading(DriverQuotaReading {
+            windows: Vec::new(),
             used_percent: 0.0,
             window: DriverQuotaWindow::Weekly,
             resets_at_epoch_s: None,
@@ -248,6 +305,7 @@ mod tests {
                     driver: "claude".to_owned(),
                     observed_at_epoch_s: 1_787_000_000,
                     outcome: DriverQuotaOutcome::Reading(DriverQuotaReading {
+                        windows: Vec::new(),
                         used_percent: 3.0,
                         window: DriverQuotaWindow::Weekly,
                         resets_at_epoch_s: None,

@@ -2395,7 +2395,29 @@ fn tag_cases() -> Vec<TagCase> {
         TagCase {
             label: "DriverQuotaUsageResult",
             event: FrontendEvent::DriverQuotaUsageResult {
-                snapshot: DriverQuotaSnapshot::default(),
+                snapshot: DriverQuotaSnapshot {
+                    entries: vec![crate::DriverQuotaEntry {
+                        driver: "agy".into(),
+                        observed_at_epoch_s: 1000,
+                        outcome: crate::DriverQuotaOutcome::Reading(crate::DriverQuotaReading::from_windows(
+                            vec![
+                                crate::DriverQuotaLimit::builder()
+                                    .id("gemini-5h")
+                                    .label("5h")
+                                    .model_group("Gemini Models")
+                                    .applies_to_dispatch(true)
+                                    .used_percent(100.0)
+                                    .window(crate::DriverQuotaWindow::from_minutes(300))
+                                    .resets_at_epoch_s(2000)
+                                    .source("agy --print /usage")
+                                    .build(),
+                            ],
+                            0,
+                        )),
+                    }],
+                    generated_at_epoch_s: Some(1000),
+                    ..Default::default()
+                },
             },
             expected_tag: "driver_quota_usage_result",
         },
