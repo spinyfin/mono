@@ -3,8 +3,7 @@
 use super::*;
 use crate::initial_prompt::{self, LAUNCHER};
 
-#[test]
-fn relay_checks_settings_before_brief_and_rechecks_after_initialization() {
+fn run_settings_relay_mode(mode: &str) {
     let root = tempfile::tempdir().unwrap();
     let settings = render_settings(&SettingsPlan {
         worker_kind: WorkerKind::Standard,
@@ -84,51 +83,73 @@ if mode == 'after-delivery-missing':
     raise AssertionError('relay did not terminate after the log disappeared')
 "#;
     fs::write(root.path().join("stub.py"), code).unwrap();
-    for mode in [
-        "valid",
-        "split-write",
-        "mismatch",
-        "invalid",
-        "late-invalid",
-        "grant-store-delay",
-        "after-delivery-invalid",
-        "after-delivery-missing",
-    ] {
-        for name in [
-            "agy.log",
-            initial_prompt::DELIVERED_MARKER,
-            initial_prompt::UNDELIVERED_MARKER,
-        ] {
-            let _ = fs::remove_file(root.path().join(name));
-        }
-        let output = boss_command_runner::output_blocking_timeout(
-            std::process::Command::new("python3")
-                .arg(root.path().join("initial-prompt.py"))
-                .arg("python3")
-                .arg(root.path().join("stub.py"))
-                .arg(mode)
-                .arg(&expected)
-                .stdin(std::process::Stdio::null()),
-            std::time::Duration::from_secs(15),
-        )
-        .unwrap();
-        if mode == "valid" || mode == "split-write" {
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-            assert!(root.path().join(initial_prompt::DELIVERED_MARKER).exists());
-        } else if mode == "after-delivery-invalid" {
-            assert_eq!(output.status.code(), Some(1));
-            assert!(root.path().join(initial_prompt::DELIVERED_MARKER).exists());
-            assert!(String::from_utf8_lossy(&output.stderr).contains("dropped rendered permission rules"));
-        } else if mode == "after-delivery-missing" {
-            assert_eq!(output.status.code(), Some(1));
-            assert!(root.path().join(initial_prompt::DELIVERED_MARKER).exists());
-            assert!(String::from_utf8_lossy(&output.stderr).contains("disappeared"));
-        } else {
-            assert_eq!(output.status.code(), Some(initial_prompt::BRIEF_NOT_DELIVERED_EXIT));
-            assert!(!root.path().join(initial_prompt::DELIVERED_MARKER).exists());
-            assert!(root.path().join(initial_prompt::UNDELIVERED_MARKER).exists());
-        }
+    let output = boss_command_runner::output_blocking_timeout(
+        std::process::Command::new("python3")
+            .arg(root.path().join("initial-prompt.py"))
+            .arg("python3")
+            .arg(root.path().join("stub.py"))
+            .arg(mode)
+            .arg(&expected)
+            .stdin(std::process::Stdio::null()),
+        std::time::Duration::from_secs(15),
+    )
+    .unwrap();
+    if mode == "valid" || mode == "split-write" {
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(root.path().join(initial_prompt::DELIVERED_MARKER).exists());
+    } else if mode == "after-delivery-invalid" {
+        assert_eq!(output.status.code(), Some(1));
+        assert!(root.path().join(initial_prompt::DELIVERED_MARKER).exists());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("dropped rendered permission rules"));
+    } else if mode == "after-delivery-missing" {
+        assert_eq!(output.status.code(), Some(1));
+        assert!(root.path().join(initial_prompt::DELIVERED_MARKER).exists());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("disappeared"));
+    } else {
+        assert_eq!(output.status.code(), Some(initial_prompt::BRIEF_NOT_DELIVERED_EXIT));
+        assert!(!root.path().join(initial_prompt::DELIVERED_MARKER).exists());
+        assert!(root.path().join(initial_prompt::UNDELIVERED_MARKER).exists());
     }
+}
+
+#[test]
+fn relay_checks_settings_valid_admits_brief() {
+    run_settings_relay_mode("valid");
+}
+
+#[test]
+fn relay_checks_settings_split_write_admits_brief() {
+    run_settings_relay_mode("split-write");
+}
+
+#[test]
+fn relay_checks_settings_mismatch_blocks_brief() {
+    run_settings_relay_mode("mismatch");
+}
+
+#[test]
+fn relay_checks_settings_invalid_blocks_brief() {
+    run_settings_relay_mode("invalid");
+}
+
+#[test]
+fn relay_checks_settings_late_invalid_blocks_brief() {
+    run_settings_relay_mode("late-invalid");
+}
+
+#[test]
+fn relay_checks_settings_grant_store_delay_blocks_brief() {
+    run_settings_relay_mode("grant-store-delay");
+}
+
+#[test]
+fn relay_checks_settings_after_delivery_invalid_terminates() {
+    run_settings_relay_mode("after-delivery-invalid");
+}
+
+#[test]
+fn relay_checks_settings_after_delivery_missing_terminates() {
+    run_settings_relay_mode("after-delivery-missing");
 }
 
 #[test]
@@ -348,8 +369,7 @@ assert b"input refused" in stderr
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
-#[test]
-fn relay_holds_the_brief_until_the_cli_log_shows_the_hooks_loaded() {
+fn run_hooks_loaded_relay_mode(mode: &str) {
     let root = tempfile::tempdir().unwrap();
     let settings = render_settings(&SettingsPlan {
         worker_kind: WorkerKind::Standard,
@@ -410,59 +430,73 @@ os.write(1, b'\r\nprivate sentinel')
 assert os.read(0, 1) == b'\r'
 "#;
     fs::write(root.path().join("stub.py"), code).unwrap();
-    for mode in [
-        "loaded",
-        "missing",
-        "absent",
-        "unparseable",
-        "auth-missing",
-        "auth-delayed",
-    ] {
-        for name in [
-            "agy.log",
-            initial_prompt::DELIVERED_MARKER,
-            initial_prompt::UNDELIVERED_MARKER,
-        ] {
-            let _ = fs::remove_file(root.path().join(name));
-        }
-        let output = boss_command_runner::output_blocking_timeout(
-            std::process::Command::new("python3")
-                .arg(root.path().join("initial-prompt.py"))
-                .arg("python3")
-                .arg(root.path().join("stub.py"))
-                .arg(mode)
-                .arg(&expected)
-                .stdin(std::process::Stdio::null()),
-            std::time::Duration::from_secs(20),
-        )
-        .unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if mode == "loaded" || mode == "auth-delayed" {
-            assert!(output.status.success(), "{stderr}");
-            assert!(root.path().join(initial_prompt::DELIVERED_MARKER).exists());
-        } else {
-            assert_eq!(
-                output.status.code(),
-                Some(initial_prompt::BRIEF_NOT_DELIVERED_EXIT),
-                "{mode}: {stderr}"
+    let output = boss_command_runner::output_blocking_timeout(
+        std::process::Command::new("python3")
+            .arg(root.path().join("initial-prompt.py"))
+            .arg("python3")
+            .arg(root.path().join("stub.py"))
+            .arg(mode)
+            .arg(&expected)
+            .stdin(std::process::Stdio::null()),
+        std::time::Duration::from_secs(20),
+    )
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if mode == "loaded" || mode == "auth-delayed" {
+        assert!(output.status.success(), "{stderr}");
+        assert!(root.path().join(initial_prompt::DELIVERED_MARKER).exists());
+    } else {
+        assert_eq!(
+            output.status.code(),
+            Some(initial_prompt::BRIEF_NOT_DELIVERED_EXIT),
+            "{mode}: {stderr}"
+        );
+        assert!(!root.path().join(initial_prompt::DELIVERED_MARKER).exists(), "{mode}");
+        assert!(root.path().join(initial_prompt::UNDELIVERED_MARKER).exists(), "{mode}");
+        if mode == "auth-missing" {
+            assert!(
+                stderr.contains("agy credentials missing or invalid in worker home"),
+                "{stderr}"
             );
-            assert!(!root.path().join(initial_prompt::DELIVERED_MARKER).exists(), "{mode}");
-            assert!(root.path().join(initial_prompt::UNDELIVERED_MARKER).exists(), "{mode}");
-            if mode == "auth-missing" {
-                assert!(
-                    stderr.contains("agy credentials missing or invalid in worker home"),
-                    "{stderr}"
-                );
-            }
-            if mode == "absent" {
-                assert!(
-                    stderr.contains("startup failure that disarms the guards"),
-                    "absent hooks must fail immediately, not as a readiness timeout: {stderr}"
-                );
-                assert!(stderr.contains("loaded 0 named hooks"), "{stderr}");
-            }
+        }
+        if mode == "absent" {
+            assert!(
+                stderr.contains("startup failure that disarms the guards"),
+                "absent hooks must fail immediately, not as a readiness timeout: {stderr}"
+            );
+            assert!(stderr.contains("loaded 0 named hooks"), "{stderr}");
         }
     }
+}
+
+#[test]
+fn relay_holds_brief_until_hooks_loaded() {
+    run_hooks_loaded_relay_mode("loaded");
+}
+
+#[test]
+fn relay_holds_brief_when_hooks_missing() {
+    run_hooks_loaded_relay_mode("missing");
+}
+
+#[test]
+fn relay_holds_brief_when_hooks_absent() {
+    run_hooks_loaded_relay_mode("absent");
+}
+
+#[test]
+fn relay_holds_brief_when_hooks_unparseable() {
+    run_hooks_loaded_relay_mode("unparseable");
+}
+
+#[test]
+fn relay_holds_brief_when_auth_missing() {
+    run_hooks_loaded_relay_mode("auth-missing");
+}
+
+#[test]
+fn relay_holds_brief_when_auth_delayed() {
+    run_hooks_loaded_relay_mode("auth-delayed");
 }
 
 /// The relay's screen emulator runs for the worker's whole life, so a stream

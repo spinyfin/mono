@@ -75,18 +75,54 @@ tradeoff, not a claim that the counts are optimal.
 | core:engine_lib_test          | 7 → 12                | 51.576, 73.5, 62.5    | 34.618, 32.2, 24.9  | 62.5 → 32.2           |
 | core:engine_lib_jj_046_test   | 7 → 12                | 54.565, 92.0, 63.6    | 35.026, 36.1, 25.5  | 63.6 → 35.0           |
 | driver:driver_test            | 16 → 32               | 88.031, 86.5, 61.1    | 44.500, 54.8, 46.6  | 86.5 → 46.6           |
-| recovery:recovery_test        | 1 → 6                 | 43.048, 58.6, 52.9    | 33.834, 64.1, 43.7  | 52.9 → 43.7           |
-| recovery:recovery_jj_046_test | 1 → 6                 | 101.958, 133.5, 105.1 | 25.977, 50.6, 51.8  | 105.1 → 50.6          |
+| recovery:recovery_test        | 1 → 6 (final: 8)      | 43.048, 58.6, 52.9    | 33.834, 64.1, 43.7  | 52.9 → 43.7           |
+| recovery:recovery_jj_046_test | 1 → 6 (final: 8)      | 101.958, 133.5, 105.1 | 25.977, 50.6, 51.8  | 105.1 → 50.6          |
 | spoke:spoke_test              | 1 → 4                 | 45.846, 40.6, 20.7    | 15.507, 23.6, 15.6  | 40.6 → 15.6           |
 | work-db:work_db_test          | 1 → 8                 | 122.453, 135.9, 49.0  | 29.466, 38.0, 37.8  | 122.5 → 37.8          |
 | worker-bin:worker-bin_test    | 1 → 1                 | 1.242, 1.061, 1.663   | 1.636, 1.756, 1.712 | 1.242 → 1.712         |
 | core:no_gh_pr_merge_test      | 1 → 1                 | 1.076, 0.882, 1.485   | 0.950, 1.623, 0.620 | 1.076 → 0.950         |
 
 Worker-bin and the no-merge guard are included explicitly: neither is a tail
-target in these measurements, and neither warrants more shards. Recovery's
-proposed shard 6 remains a tail in two runs; adding shards does not guarantee
-shorter duration when a shard contains a slow individual test. Work-db's third
+target in these measurements, and neither warrants more shards. Work-db's third
 baseline is much faster than the first two; the full range remains visible.
+The initial 6-shard recovery layout and 32-shard driver layout still had hot
+shards (recovery shards 5/6 and driver shard 23); the rebalancing investigation
+and post-rebalance measurements below address those directly.
+
+## Hot-shard rebalancing
+
+Per-test timing (measured individually via `bazel test --test_sharding_strategy=disabled --test_filter=<name>` on the same macOS remote executor) identified the slow tests in the hot shards:
+
+### `driver:driver_test` (shard 23 and shard 25)
+
+Because `driver_test` runs with `--test-threads=1`, multi-case loops inside a single `#[test]` serialize on one shard:
+
+- `agy::permissions::relay_tests::relay_checks_settings_before_brief_and_rechecks_after_initialization` (shard 23): **17.6 s solo**. Looped sequentially through 8 independent PTY admission modes (`valid`, `split-write`, `mismatch`, `invalid`, `late-invalid`, `grant-store-delay`, `after-delivery-invalid`, `after-delivery-missing`), each with real `select`/`sleep` waits (`0.35 s` pre-init hold plus `1.5 s` rejection hold or `0.7–1.0 s` delay). **Split into 8 `#[test]` functions** sharing `run_settings_relay_mode(mode)`.
+- `agy::permissions::relay_tests::relay_holds_the_brief_until_the_cli_log_shows_the_hooks_loaded` (shard 25): **14.5 s solo**. Looped sequentially through 6 independent PTY modes (`loaded`, `missing`, `absent`, `unparseable`, `auth-missing`, `auth-delayed`) with `2.5 s` and `3.5 s` waits. **Split into 6 `#[test]` functions** sharing `run_hooks_loaded_relay_mode(mode)`.
+- `agy::hooks::tests::protected_operand_tests::dynamic_execution_is_denied_without_enumerating_spellings` (shard 23): **3.7 s solo**. Ran 34 hook subprocesses across both `WorkerKind::Standard` and `WorkerKind::Reviewer` (68 `python3` invocations) in one test. **Split into 2 `#[test]` functions** sharing `assert_dynamic_execution_denied(kind)`.
+
+### `recovery:recovery_test` and `recovery:recovery_jj_046_test` (shards 5 and 6)
+
+Four scale acceptance tests in `execution_bookmark::legacy_cleanup_tests::acceptance` dominated shards 4, 5, and 6:
+
+- `distinct_published_heads_shrink_view_and_git_refs_and_stay_gone_on_import` (was shard 6, sorted index 11): **11.3 s solo** (`recovery_test`) / **9.2 s solo** (`recovery_jj_046_test`). Inherently slow: constructs 6,000 distinct published heads via `git fast-import`, `git pack-refs --all`, and `jj git import` to exceed the `> 100 KB` jj view and `> 500 KB` `packed-refs` thresholds, runs `cleanup_legacy_store` (forgetting 6,000 bookmarks, deleting 6,000 Git refs, re-importing, and abandoning 6,000 heads), and verifies shrinkage and non-resurrection. No sleeps, timeouts, or redundant setup; cannot be split without weakening the 6,000-head scale assertion.
+- `two_thousand_archives_use_bounded_transport_arguments_and_one_import` (was shard 5, sorted index 16): **5.9 s solo** / **5.1 s solo**. Inherently slow: creates 2,000 distinct unpublished heads via `git fast-import` and `jj git import`, then verifies `cleanup_legacy_store` archives all 2,000 in `<= 8` operations with `max_argv < 32 KiB` and `3` imports.
+- `many_work_holding_names_are_archived_in_batches_after_the_view_shrinks` (was shard 4, sorted index 15): **1.9 s solo**. Creates 1,200 dead and 800 work-holding bookmarks to verify 6-operation batching.
+- `deep_published_history_with_unrelated_unpublished_work_reads_a_bounded_number_of_evologs` (was shard 5, sorted index 10): **1.7 s solo** / **2.1 s solo**. Creates 400 trunk commits and 300 three-commit branches (1,300 commits) to verify bounded evolog reads (`<= 5`).
+
+With 6 shards, `two_thousand_archives` (index 16) and `deep_published_history` (index 10) collided on shard 5 (`10 % 6 == 16 % 6 == 4`), while `distinct_published_heads` (index 11) shared shard 6 with 20 other concurrent `jj`-spawning tests. Increasing `shard_count` from **6 to 8** separates all four scale tests onto distinct shards (shards 1, 3, 4, and 8) and reduces per-shard concurrency from 22 to 16 tests.
+
+### Post-rebalance per-shard timings
+
+Measured with normal caching (`bazel test //tools/boss/engine/recovery:recovery_test //tools/boss/engine/recovery:recovery_jj_046_test //tools/boss/engine/driver:driver_test`; all 48 shards executed remotely with zero cache hits). Because this targeted 3-target run ran without the 201-action full-suite load, absolute wall times are lower than full-suite load runs; the key signal is the intra-target spread:
+
+| Target                        | Shards | Min (s) | Avg (s) | Max (s) | Std dev (s) | Per-shard seconds (one-based)                                                                                                                                                                                                                                                                                                            |
+| ----------------------------- | -----: | ------: | ------: | ------: | ----------: | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| driver:driver_test            |     32 |   6.260 |  10.913 |  19.176 |         3.1 | 1:10.810; 2:16.351; 3:12.038; 4:8.402; 5:12.296; 6:8.652; 7:7.644; 8:10.263; 9:6.714; 10:8.809; 11:11.577; 12:6.260; 13:13.475; 14:12.364; 15:7.346; 16:13.681; 17:9.626; 18:10.420; 19:14.093; 20:12.119; 21:18.361; 22:7.118; 23:9.248; 24:14.085; 25:10.526; 26:10.633; 27:7.401; 28:9.388; 29:10.791; 30:19.176; 31:10.294; 32:9.265 |
+| recovery:recovery_test        |      8 |   2.106 |   7.688 |  19.755 |         5.5 | 1:8.152; 2:2.147; 3:7.176; 4:19.755; 5:2.106; 6:5.427; 7:4.856; 8:11.885                                                                                                                                                                                                                                                                 |
+| recovery:recovery_jj_046_test |      8 |   4.202 |  10.240 |  19.770 |         4.9 | 1:14.044; 2:4.202; 3:10.640; 4:19.770; 5:6.841; 6:5.207; 7:8.271; 8:12.942                                                                                                                                                                                                                                                               |
+
+In `driver_test`, shard 23 dropped from the persistent target maximum (44.5–54.8 s) to 9.248 s and shard 25 to 10.526 s, bringing all 32 shards into a 6.3–19.2 s band (std dev 3.1 s vs 8.2 s before rebalancing). In both recovery targets, shard 4 now holds only `distinct_published_heads` among the scale tests (19.8 s), while `two_thousand_archives` (shard 1), `deep_published_history` (shard 3), and `many_work_holding_names` (shard 8) no longer collide.
 
 ## Complete target and shard data
 

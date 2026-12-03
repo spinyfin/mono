@@ -52,7 +52,7 @@ rust_test(
         proc_macro = True,
         proc_macro_dev = True,
     ),
-    shard_count = 6,
+    shard_count = 8,
     deps = [
         "//tools/boss/engine/test-git",
     ] + all_crate_deps(
@@ -69,7 +69,7 @@ twin_test(
     binary = ":recovery_test",
     data = ["@jj_upgrade_test_tools//:jj"],
     env = {"BOSS_JJ_BIN": "$(rootpath @jj_upgrade_test_tools//:jj)"},
-    shard_count = 6,
+    shard_count = 8,
 )
 
 # Share the pinned recovery fixture tool without widening its repository exports.
