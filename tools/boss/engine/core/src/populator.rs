@@ -53,8 +53,8 @@ use async_trait::async_trait;
 use boss_protocol::{
     CreateAttentionInput, DocRef, FrontendEvent, PLANNER_OUTCOME_DOC_MISSING, PLANNER_OUTCOME_FETCH_FAILED,
     PLANNER_OUTCOME_NO_BREAKDOWN, PLANNER_OUTCOME_PLANNER_FAILED, PLANNER_OUTCOME_REJECTED_CYCLE,
-    PLANNER_OUTCOME_REJECTED_TOO_MANY, PLANNER_OUTCOME_SKIPPED_PRE_SEEDED, PLANNER_OUTCOME_STAGED, PlannerInput,
-    PlannerOutput, ProductContext, ProjectContext, TaskBrief, TaskKind, WorkItem,
+    PLANNER_OUTCOME_REJECTED_INVALID_BREAKDOWN, PLANNER_OUTCOME_REJECTED_TOO_MANY, PLANNER_OUTCOME_SKIPPED_PRE_SEEDED,
+    PLANNER_OUTCOME_STAGED, PlannerInput, PlannerOutput, ProductContext, ProjectContext, TaskBrief, TaskKind, WorkItem,
 };
 
 use crate::materializer::Materializer;
@@ -193,6 +193,9 @@ pub enum PopulateOutcome {
     /// Proposal's graph was cyclic, or referenced an unknown/duplicate
     /// handle. Rejected whole.
     RejectedBadGraph,
+    /// The design doc's author-declared breakdown failed footprint
+    /// validation, or the planner output did not match those entries.
+    RejectedInvalidBreakdown,
     /// The design doc pointer is unset or the file 404'd at the merged ref.
     DocMissing,
     /// The doc fetch exhausted its retries (transient GitHub / transport).
@@ -223,6 +226,7 @@ impl PopulateOutcome {
             PopulateOutcome::EmptyBreakdown => "empty_breakdown",
             PopulateOutcome::RejectedTooMany { .. } => "rejected_too_many",
             PopulateOutcome::RejectedBadGraph => "rejected_cycle",
+            PopulateOutcome::RejectedInvalidBreakdown => "rejected_invalid_breakdown",
             PopulateOutcome::DocMissing => "doc_missing",
             PopulateOutcome::FetchFailed => "fetch_failed",
             PopulateOutcome::PlannerFailed => "planner_failed",
@@ -818,18 +822,22 @@ impl Populator {
     }
 
     fn bad_breakdown_attempt(reason: String) -> PlanAttempt {
-        let mut attempt = Self::bad_graph_attempt(reason.clone());
-        if let PlanAttempt::Terminal { title, body, .. } = &mut attempt {
-            *title = "Auto-populate rejected: revise design breakdown";
-            *body = format!(
+        tracing::warn!(reason, "populator: rejected invalid design breakdown");
+        PlanAttempt::Terminal {
+            outcome: PopulateOutcome::RejectedInvalidBreakdown,
+            patch: PlannerRunPatch::builder()
+                .outcome(PLANNER_OUTCOME_REJECTED_INVALID_BREAKDOWN)
+                .result_summary(format!("rejected: {reason}"))
+                .build(),
+            title: "Auto-populate rejected: revise design breakdown",
+            body: format!(
                 "Return the design doc to its author. No tasks were created. Fix these entries:\n{reason}\n\n\
                  Add numbered Major deliverables, Likely changed files (explicit paths or globs with \
                  approximate counts), and Estimated size: ~N files / ~M changed lines. Split entries \
                  exceeding 3 deliverables, 25 files, or 1,500 changed lines along capability boundaries, \
                  then re-run `boss project plan <project>`. The planner never splits entries."
-            );
+            ),
         }
-        attempt
     }
 
     /// Build the terminal [`PlanAttempt`] for a rejected malformed graph

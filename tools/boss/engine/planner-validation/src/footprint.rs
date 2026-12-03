@@ -106,7 +106,9 @@ pub fn parse_task_footprint(body: &str) -> Result<TaskFootprint, String> {
     let mut listed_files = 0usize;
     for item in &files {
         let (path, rest) = if let Some(quoted) = item.strip_prefix('`') {
-            quoted.split_once('`').ok_or("unclosed backtick in file path")?
+            quoted
+                .split_once('`')
+                .ok_or_else(|| format!("unclosed backtick in file path: {item}"))?
         } else {
             item.split_once(' ').unwrap_or((item, ""))
         };
@@ -117,8 +119,7 @@ pub fn parse_task_footprint(body: &str) -> Result<TaskFootprint, String> {
             return Err(format!("expected explicit file path or glob, got {item}"));
         }
         let count = if path.contains(['*', '?', '[']) {
-            let count = rest.trim().trim_start_matches('(').split(')').next().unwrap_or("");
-            parse_count(count.strip_suffix(" files").ok_or("file glob needs (~N files)")?)?
+            parse_glob_file_count(rest, item)?
         } else {
             1
         };
@@ -152,6 +153,25 @@ fn parse_estimate(value: &str) -> Result<(usize, usize), String> {
         .strip_suffix(" changed lines")
         .ok_or("estimate must include changed lines")?;
     Ok((parse_count(files)?, parse_count(lines)?))
+}
+
+/// Read the approximate count from a glob's parenthetical, e.g. `(~3 files)`,
+/// `(~3 new files)`, or `(~6 new evidence files)`. Extra words before `files`
+/// are allowed; the first integer is the count.
+fn parse_glob_file_count(rest: &str, item: &str) -> Result<usize, String> {
+    let inner = rest
+        .trim()
+        .trim_start_matches('(')
+        .split(')')
+        .next()
+        .unwrap_or("")
+        .trim();
+    let inner = inner.trim_start_matches('~').trim();
+    let Some(before_files) = inner.strip_suffix(" files") else {
+        return Err(format!("file glob needs (~N files), could not parse {item}"));
+    };
+    let number = before_files.split_whitespace().next().unwrap_or("");
+    parse_count(number).map_err(|reason| format!("{reason} on {item}"))
 }
 
 fn parse_count(value: &str) -> Result<usize, String> {

@@ -122,6 +122,10 @@ pub const PLANNER_OUTCOME_NO_BREAKDOWN: &str = "no_breakdown";
 pub const PLANNER_OUTCOME_REJECTED_TOO_MANY: &str = "rejected_too_many";
 /// Proposal contained a dependency cycle; rejected whole.
 pub const PLANNER_OUTCOME_REJECTED_CYCLE: &str = "rejected_cycle";
+/// Author-declared breakdown failed validation (malformed footprint fields,
+/// unparseable glob counts, or planner output that does not match design
+/// entries); rejected whole.
+pub const PLANNER_OUTCOME_REJECTED_INVALID_BREAKDOWN: &str = "rejected_invalid_breakdown";
 /// Design doc fetch failed after bounded retries.
 pub const PLANNER_OUTCOME_FETCH_FAILED: &str = "fetch_failed";
 /// Design doc returned 404 (moved or deleted since merge).
