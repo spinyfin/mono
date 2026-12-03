@@ -55,14 +55,8 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
                 canAnswer: canAnswerPermission,
                 onAnswer: { onAnswerPermission(request.requestId, $0) }
             )
-        case let .usage(usage):
-            CoordinatorChatGenericCollapsedRow(
-                icon: "chart.bar",
-                iconColor: .secondary,
-                title: "Context usage",
-                subtitle: Self.usageSubtitle(usage),
-                detailSections: Self.usageDetailSections(usage)
-            )
+        case .usage:
+            EmptyView()
         case let .unknown(rawType):
             CoordinatorChatGenericCollapsedRow(
                 icon: "ellipsis.circle",
@@ -72,24 +66,6 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
                 detailSections: [("Metadata", "id: \(item.id)\nseq: \(item.seq)\nupdated_seq: \(item.updatedSeq)")]
             )
         }
-    }
-
-    private static func usageSubtitle(_ usage: CoordinatorChatUsage) -> String {
-        guard usage.size > 0 else { return "\(usage.used) tokens" }
-        let percent = Int((Double(usage.used) / Double(usage.size) * 100.0).rounded())
-        return "\(percent)% (\(usage.used) / \(usage.size))"
-    }
-
-    private static func usageDetailSections(_ usage: CoordinatorChatUsage) -> [(String, String)] {
-        var lines = ["Used: \(usage.used)", "Window: \(usage.size)"]
-        if let model = usage.model, !model.isEmpty {
-            lines.append("Model: \(model)")
-        }
-        if let cost = usage.costAmount {
-            let currency = usage.costCurrency ?? "USD"
-            lines.append(String(format: "Cost: %.4f %@", cost, currency))
-        }
-        return [("Usage", lines.joined(separator: "\n"))]
     }
 }
 

@@ -490,6 +490,16 @@ final class CoordinatorChatModel: ObservableObject {
 
     @Published private(set) var generation: String?
     @Published private(set) var items: [CoordinatorChatItem] = []
+
+    /// Items rendered in the transcript list. Context-usage updates are
+    /// internal telemetry (surfaced in the status footer via `state.usage`)
+    /// and must not appear as transcript rows.
+    var transcriptItems: [CoordinatorChatItem] {
+        items.filter { item in
+            if case .usage = item.kind { return false }
+            return true
+        }
+    }
     @Published private(set) var connectionState: CoordinatorChatConnectionState = .initial
     @Published private(set) var streamingDisplay: CoordinatorChatStreamingDisplay?
     @Published private(set) var failureReason: String?

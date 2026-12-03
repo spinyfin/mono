@@ -766,4 +766,86 @@ final class CoordinatorChatModelTests: XCTestCase {
         model.apply(.backendNotRunning(reason: "adapter crashed earlier"), requestId: nil)
         XCTAssertFalse(model.shouldShowInWorkPanel)
     }
+
+    @MainActor
+    func testTranscriptItemsExcludesUsageWhileFooterReflectsLatestUsage() {
+        let model = CoordinatorChatModel()
+        let usage1 = CoordinatorChatUsage(
+            size: 1_000_000,
+            used: 134_968,
+            costAmount: nil,
+            costCurrency: nil,
+            model: "claude-opus-4-6"
+        )
+        let usage2 = CoordinatorChatUsage(
+            size: 1_000_000,
+            used: 250_000,
+            costAmount: nil,
+            costCurrency: nil,
+            model: "claude-opus-4-6"
+        )
+        let toolItem = CoordinatorChatItem(
+            id: "tool-1",
+            seq: 2,
+            updatedSeq: 2,
+            tsMs: 1_795_000_000_002,
+            kind: .toolCall(CoordinatorChatToolCallItem(
+                toolCallId: "tc-1",
+                blockedByAutoMode: false,
+                status: .completed,
+                title: "Read file",
+                toolKind: .read,
+                input: nil,
+                nonExecutionKind: nil,
+                output: nil,
+                parentToolCallId: nil,
+                toolName: nil
+            ))
+        )
+        let usageItem1 = CoordinatorChatItem(
+            id: "usage-1",
+            seq: 3,
+            updatedSeq: 3,
+            tsMs: 1_795_000_000_003,
+            kind: .usage(usage1)
+        )
+        let usageItem2 = CoordinatorChatItem(
+            id: "usage-2",
+            seq: 5,
+            updatedSeq: 5,
+            tsMs: 1_795_000_000_005,
+            kind: .usage(usage2)
+        )
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-1",
+            update: .item(makeMessageItem(id: "msg-1", seq: 1, role: .operator, text: "Check status"))
+        ))
+        model.apply(CoordinatorChatTopicEvent(generation: "gen-1", update: .item(toolItem)))
+        model.apply(CoordinatorChatTopicEvent(generation: "gen-1", update: .item(usageItem1)))
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-1",
+            update: .item(makeMessageItem(id: "msg-2", seq: 4, role: .coordinator, text: "All good."))
+        ))
+        model.apply(CoordinatorChatTopicEvent(generation: "gen-1", update: .item(usageItem2)))
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-1",
+            update: .state(CoordinatorChatConnectionState(
+                authState: .authenticated,
+                cancelRequested: false,
+                lastSeq: 5,
+                phase: .idle,
+                supportsAsyncTasks: true,
+                supportsBackgroundSubagents: true,
+                agentName: "claude-agent-acp",
+                agentVersion: nil,
+                mode: nil,
+                model: "claude-opus-4-6",
+                sessionId: "sess-1",
+                usage: usage2
+            ))
+        ))
+
+        XCTAssertEqual(model.transcriptItems.map(\.id), ["msg-1", "tool-1", "msg-2"])
+        XCTAssertEqual(model.connectionState.usage, usage2)
+    }
 }
