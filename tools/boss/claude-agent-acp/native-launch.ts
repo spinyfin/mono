@@ -1,9 +1,21 @@
+/** Advertised under `_meta.jetbrains.air.capabilities` so clients can detect this extension. */
+export const NATIVE_SUBAGENT_LAUNCH_MODE_CAPABILITY = "nativeSubagentLaunchMode";
+
 /** Boss extension: facts about the launch, never deductions from child lifetime. */
 export type NativeLaunch = {
   launchMode: "foreground" | "background" | "unknown";
   launchTool?: string;
   launchToolCallId?: string;
 };
+
+/** Authoritative SDK `task_started.is_backgrounded` flag, when boolean. */
+export function sdkLaunchMode(
+  isBackgrounded: unknown,
+): Exclude<NativeLaunch["launchMode"], "unknown"> | undefined {
+  if (isBackgrounded === true) return "background";
+  if (isBackgrounded === false) return "foreground";
+  return undefined;
+}
 
 /** Called only for complete Agent/Task input; omission uses the tool's default. */
 export function launchMode(input: unknown): NativeLaunch["launchMode"] {

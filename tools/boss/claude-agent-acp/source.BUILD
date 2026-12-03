@@ -6,6 +6,6 @@ filegroup(
 )
 
 exports_files(
-    ["src/binary-entry.ts", "src/boss-contract.ts", "node_modules/typescript/bin/tsc", "tsconfig.boss.json"],
+    ["package.json", "src/binary-entry.ts", "node_modules/typescript/bin/tsc", "tsconfig.boss.json"],
     visibility = ["@@//tools/boss/claude-agent-acp:__pkg__"],
 )

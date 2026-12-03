@@ -8,7 +8,8 @@ adapter="$1"
 # that this works even though the archive's sibling Claude is not packaged.
 export CLAUDE_CODE_EXECUTABLE=/usr/bin/true
 "${adapter}" --cli --version
-response="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}' | "${adapter}")"
+response="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"_meta":{"jetbrains":{"air":{"version":1,"capabilities":["nativeSubagentSessions"]}}}}}}' | "${adapter}")"
 [[ "${response}" == *'"version":"0.110.0-boss.1"'* ]]
 [[ "${response}" == *'"protocolVersion":1'* ]]
+[[ "${response}" == *'"nativeSubagentLaunchMode"'* ]]
 echo 'PASS: standalone adapter version, installed CLI override and ACP initialize'

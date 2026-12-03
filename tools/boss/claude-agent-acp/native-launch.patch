@@ -2,20 +2,28 @@ diff --git a/src/native-subagents.ts b/src/native-subagents.ts
 --- a/src/native-subagents.ts
 +++ b/src/native-subagents.ts
 @@ -1,3 +1,4 @@
-+import { type NativeLaunch, nativeLaunch } from "./native-launch.js";
++import { type NativeLaunch, nativeLaunch, sdkLaunchMode } from "./native-launch.js";
  import {
    RequestError,
    type SessionConfigOption,
-@@ -16,7 +17,7 @@
+@@ -16,7 +17,8 @@
    Extract<SessionNotification["update"], { sessionUpdate: "subagent_update" }>["state"]
  >;
  
 -export type NativeSubagent = {
 +export type NativeSubagent = Partial<NativeLaunch> & {
++  sdkLaunchMode?: "foreground" | "background";
    sessionId: string;
    parentSessionId: string;
    parentToolUseId?: string;
-@@ -242,6 +243,7 @@
+@@ -148,4 +150,6 @@
+   launchTool?: string;
+   /** The task of the subagent that started this one. None means the root session. */
+   parentTaskId?: string;
++  /** Authoritative SDK `task_started.is_backgrounded` flag, when present. */
++  isBackgrounded?: boolean;
+ };
+@@ -242,6 +246,7 @@
    private readonly children: Map<string, NativeSubagent>;
    private readonly taskByToolUse: Map<string, string>;
    private readonly parentByToolUse: Map<string, string>;
@@ -23,7 +31,7 @@ diff --git a/src/native-subagents.ts b/src/native-subagents.ts
    private readonly identityByToolUse = new Map<string, SubagentIdentity>();
    private readonly controlByToolUse = new Map<string, AcpSessionNotification>();
    private readonly configBySession = new Map<string, ChildConfiguration>();
-@@ -627,6 +629,11 @@
+@@ -627,6 +632,11 @@
        if (update.sessionUpdate === "tool_call") {
          this.controlByToolUse.set(toolCallId, notification);
        }
@@ -35,44 +43,56 @@ diff --git a/src/native-subagents.ts b/src/native-subagents.ts
        const identity = subagentIdentity(update.rawInput);
        if (identity) {
          this.identityByToolUse.set(
-@@ -647,7 +654,22 @@
+@@ -647,7 +657,26 @@
        // parent, once the child is announced.
        const parentPending =
          this.form === "rfd" && !!claudeMeta?.parentToolUseId && !parentChild?.announced;
 -      const child = this.childByParentToolUse.get(toolCallId);
 +      if (child && child.launchToolCallId === toolCallId && this.form === "air") {
 +        if (child.announcePromise) await child.announcePromise;
-+        const changed = child.launchMode !== launch.launchMode ||
-+          child.launchTool !== launch.launchTool || child.launchToolCallId !== launch.launchToolCallId;
++        const effectiveLaunch = child.sdkLaunchMode
++          ? { ...launch, launchMode: child.sdkLaunchMode }
++          : launch;
++        const changed = child.launchMode !== effectiveLaunch.launchMode ||
++          child.launchTool !== effectiveLaunch.launchTool ||
++          child.launchToolCallId !== effectiveLaunch.launchToolCallId;
 +        if (changed && child.announced) {
 +          await this.publish({
 +            sessionId: child.parentSessionId,
 +            update: {
 +              sessionUpdate: "subagent_launch_update",
 +              subagentSessionId: child.sessionId,
-+              ...launch,
++              ...effectiveLaunch,
 +            },
 +          });
 +        }
-+        Object.assign(child, launch);
++        Object.assign(child, effectiveLaunch);
 +      }
        if (!parentPending) {
          this.parentByToolUse.set(toolCallId, parentSessionId ?? this.rootSessionId);
          if (child && !child.announced) {
-@@ -879,6 +901,12 @@
+@@ -879,6 +908,20 @@
        task.taskId,
        previous,
        {
-+        // A resumed generation can reuse its original launch id. Facts of
-+        // that old call describe the old generation, not the resumed work.
-+        ...(previous && previous.parentToolUseId === task.toolUseId ? {} : {
-+          ...(task.toolUseId ? { launchToolCallId: task.toolUseId, ...this.launchByToolUse.get(task.toolUseId) } : {}),
-+          ...(task.launchTool ? { launchTool: task.launchTool } : {}),
-+        }),
++        // A resumed generation can reuse its original launch id and the SDK
++        // reports resumed subagents as backgrounded; keep resumed generations
++        // unknown. For new generations, SDK `is_backgrounded` is authoritative
++        // over tool input when present.
++        ...(() => {
++          const sdkMode = previous ? undefined : sdkLaunchMode(task.isBackgrounded);
++          return {
++            ...(previous && previous.parentToolUseId === task.toolUseId ? {} : {
++              ...(task.toolUseId ? { launchToolCallId: task.toolUseId, ...this.launchByToolUse.get(task.toolUseId) } : {}),
++              ...(task.launchTool ? { launchTool: task.launchTool } : {}),
++            }),
++            ...(sdkMode ? { launchMode: sdkMode, sdkLaunchMode: sdkMode } : {}),
++          };
++        })(),
          parentSessionId: knownParentSessionId ?? this.rootSessionId,
          parentToolUseId: task.toolUseId ?? undefined,
          name: subagentDisplayName(
-@@ -1125,6 +1153,7 @@
+@@ -1125,6 +1168,7 @@
        this.pending.clear();
        this.pendingCount = 0;
        this.identityByToolUse.clear();
@@ -80,7 +100,7 @@ diff --git a/src/native-subagents.ts b/src/native-subagents.ts
        this.controlByToolUse.clear();
        this.configBySession.clear();
        this.parentByToolUse.clear();
-@@ -1804,6 +1833,7 @@
+@@ -1804,6 +1848,7 @@
      this.taskByToolUse.clear();
      this.parentByToolUse.clear();
      this.identityByToolUse.clear();
@@ -88,7 +108,7 @@ diff --git a/src/native-subagents.ts b/src/native-subagents.ts
      this.controlByToolUse.clear();
      this.configBySession.clear();
      this.cwdBySession.clear();
-@@ -1872,6 +1902,7 @@
+@@ -1872,6 +1917,7 @@
  
    private cleanupControl(toolUseId: string): void {
      this.identityByToolUse.delete(toolUseId);
@@ -96,17 +116,18 @@ diff --git a/src/native-subagents.ts b/src/native-subagents.ts
      this.controlByToolUse.delete(toolUseId);
      this.parentByToolUse.delete(toolUseId);
    }
-@@ -1910,6 +1941,9 @@
+@@ -1910,6 +1956,10 @@
        | "role"
        | "description"
        | "launchShown"
 +      | "launchMode"
 +      | "launchTool"
 +      | "launchToolCallId"
++      | "sdkLaunchMode"
      >,
      announce: boolean,
      deliver: Publish,
-@@ -2068,6 +2102,9 @@
+@@ -2068,6 +2118,9 @@
        sessionId: child.parentSessionId,
        update: {
          sessionUpdate: "subagent_spawned",
@@ -219,11 +240,28 @@ diff --git a/src/v1/acp-agent.ts b/src/v1/acp-agent.ts
 --- a/src/v1/acp-agent.ts
 +++ b/src/v1/acp-agent.ts
 @@ -1,3 +1,4 @@
-+import { type NativeLaunch, replayedLaunch } from "../native-launch.js";
++import { NATIVE_SUBAGENT_LAUNCH_MODE_CAPABILITY, type NativeLaunch, replayedLaunch } from "../native-launch.js";
  import {
    agent as acpAgent,
    AgentApp,
-@@ -8091,6 +8092,7 @@
+@@ -1921,6 +1922,7 @@
+                 AIR_DIFF_PATCH_CAPABILITY,
+                 AIR_PLAN_FILE_CAPABILITY,
+                 AIR_BACKGROUND_SUBAGENTS_CAPABILITY,
++                NATIVE_SUBAGENT_LAUNCH_MODE_CAPABILITY,
+                 ...this.sessionIndex.capabilities(),
+               ),
+               AIR_GOAL_KEY,
+@@ -5329,7 +5331,8 @@
+                     launchTool: message.tool_use_id
+                       ? session.toolUseCache[message.tool_use_id]?.name
+                       : undefined,
+                     parentTaskId: message.parent_task_id,
++                    isBackgrounded: message.is_backgrounded,
+                   },
+                   sendUpdate,
+                 );
+@@ -8091,6 +8094,7 @@
          parentToolUseId?: string;
          name: string;
          task: string;
@@ -231,7 +269,7 @@ diff --git a/src/v1/acp-agent.ts b/src/v1/acp-agent.ts
          reconstructable: boolean;
          announced: boolean;
          terminalState?: "completed" | "failed" | "cancelled";
-@@ -8161,6 +8163,7 @@
+@@ -8161,6 +8165,7 @@
              ...(ownerToolUseId ? { parentToolUseId: ownerToolUseId } : {}),
              name,
              task,
@@ -239,7 +277,7 @@ diff --git a/src/v1/acp-agent.ts b/src/v1/acp-agent.ts
              reconstructable: true,
              announced: false,
              terminalState: replayTerminalStates.get(block.id),
-@@ -8208,6 +8211,8 @@
+@@ -8208,6 +8213,8 @@
              sessionId: parentSessionId,
              update: {
                sessionUpdate: "subagent_spawned",

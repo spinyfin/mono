@@ -8,7 +8,6 @@ exports_files(
         "source.BUILD",
         "native-launch.patch",
         "native-launch.ts",
-        "contract.ts",
     ],
     visibility = ["//:__pkg__"],
 )
@@ -72,7 +71,8 @@ compile_binary(
 compile_binary(
     name = "compiled_contract",
     testonly = True,
-    entry = "@claude_agent_acp_source//:src/boss-contract.ts",
+    entry = ":contract.ts",
+    overlay_entry = True,
 )
 
 # No network/package-manager steps in build actions. Bun compiles with its

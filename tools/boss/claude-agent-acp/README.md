@@ -1,8 +1,10 @@
 # Bundled Claude ACP adapter
 
 Boss ships `0.110.0-boss.1`, a maintained patch of upstream
-`agentclientprotocol/claude-agent-acp` v0.110.0. The repo owner approved
-building the patched adapter in mono. `MODULE.bazel` pins the source archive
+`agentclientprotocol/claude-agent-acp` v0.110.0. Boss maintains this patch
+because no upstream release emits an authoritative launch mode for native
+subagents; see [Native launch contract](#native-launch-contract) below.
+`MODULE.bazel` pins the source archive
 and Bun 1.4.5 with SHA-256 digests. `repositories.bzl` applies
 `native-launch.patch` and downloads runtime dependencies using the exact URLs,
 SHA-512 integrity values and nested paths in the pinned upstream npm lockfile.
@@ -19,25 +21,37 @@ CLI override, and ACP initialization without a Claude login.
 
 ## Native launch contract
 
+For AIR clients, the `initialize` response advertises `nativeSubagentLaunchMode`
+under `_meta.jetbrains.air.capabilities`. Clients use this capability (not only
+the semver prefix) to distinguish the patched adapter from stock `0.110.0`, and
+should fall back to `unknown` explicitly when the capability is absent.
+
 For the AIR `nativeSubagentSessions` route, `subagent_spawned` includes:
 
 - `launchMode`: `foreground`, `background`, or `unknown` (always present).
 - `launchTool`: the actual tool name when observed, normally `Agent` or `Task`.
 - `launchToolCallId`: the corresponding tool call ID when known.
 
-Only complete Agent/Task input establishes mode. Boolean `run_in_background`
-selects background or foreground; omission in a complete object means the
-foreground default. Missing input, malformed input, partial streaming input,
-and restored launches without their original input remain unknown. Saved-history
-replay uses the persisted launch input when it is available. Neither
-turn completion nor task duration establishes launch mode. A resumed generation
-does not inherit its previous generation's mode.
+For non-resumed launches, the SDK's `task_started.is_backgrounded` boolean is
+authoritative: `true` yields `background` and `false` yields `foreground`,
+winning over any tool-input value (including late or conflicting input). When
+`is_backgrounded` is absent, complete Agent/Task input establishes mode: boolean
+`run_in_background` selects `background` or `foreground`, and omission in a
+complete object means the `foreground` default. Missing input, malformed input,
+partial streaming input, and restored launches without their original input
+remain `unknown`. Saved-history replay uses the persisted launch input when it
+is available. Neither turn completion nor task duration establishes launch mode.
+A resumed generation always reports `unknown` and does not inherit its previous
+generation's mode (the SDK reports resumed subagents as backgrounded regardless
+of how they originally launched).
 
 If input arrives after the spawn, `subagent_launch_update` carries
 `subagentSessionId` and the same launch fields, addressed to the child's
 immediate parent. Consumers merge these fields into the existing native row;
 it is not another spawn and does not reopen or finish the child. A late update
-can enrich a finished row. Repeated identical facts produce no extra update.
+can enrich a finished row. When `task_started.is_backgrounded` already set an
+authoritative mode, late input may still populate `launchTool` but never
+overrides `launchMode`. Repeated identical facts produce no extra update.
 The existing `subagent_state_update` remains authoritative for child completion.
 Agent/Task calls remain suppressed in the native route.
 
@@ -50,11 +64,15 @@ bazel build //tools/boss/claude-agent-acp:adapter //tools/boss/claude-agent-acp:
 bazel test //tools/boss/claude-agent-acp:contract_test //tools/boss/claude-agent-acp:adapter_test //tools/boss/claude-agent-acp:live_test_adapter_test
 ```
 
-The contract executable compiles the patched renderer, field tracker and native
-runtime from the same external source tree used for the distribution. It checks
-both tools, explicit/default/unknown modes, partial and late input, nested child
-ownership, restoration, and native terminal events. It needs no credentials.
-The packaged executable tests run on macOS; the contract also builds on Linux.
+The contract executable overlays `contract.ts` onto the patched external source
+tree at build time (keeping test-only code out of the production adapter inputs)
+and compiles the patched renderer, field tracker, native runtime, and
+`ClaudeAcpAgent` (`initialize` and `replaySessionHistory`). It checks capability
+advertisement, `task_started.is_backgrounded` precedence, both tools,
+explicit/default/unknown modes, partial and late input, nested child ownership,
+restoration, saved-history replay wiring, and native terminal events. It needs
+no credentials. The packaged executable tests run on macOS; the contract also
+builds on Linux.
 
 On upgrade, update the source URL/digest and Bun pins deliberately, rebase the
 patch against upstream, review lockfile dependencies and licenses, update the

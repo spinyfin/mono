@@ -9,7 +9,6 @@ def _source_impl(ctx):
     )
     ctx.patch(ctx.attr.patch, strip = 1)
     ctx.file("src/native-launch.ts", ctx.read(ctx.attr.launch))
-    ctx.file("src/boss-contract.ts", ctx.read(ctx.attr.contract))
     lock = json.decode(ctx.read("package-lock.json"))
     typecheck_packages = [
         "node_modules/typescript",
@@ -41,7 +40,6 @@ acp_source = repository_rule(
     attrs = {
         "patch": attr.label(mandatory = True),
         "launch": attr.label(mandatory = True),
-        "contract": attr.label(mandatory = True),
         "build_file": attr.label(mandatory = True),
     },
 )

@@ -2,8 +2,10 @@
 import assert from "node:assert/strict";
 import { NativeSubagentRuntime, type NativeSubagentSession } from "./native-subagents.js";
 import type { AcpSessionNotification } from "./acp-subagents.js";
+import { NATIVE_SUBAGENT_LAUNCH_MODE_CAPABILITY } from "./native-launch.js";
 import { AcpToolCallRenderer } from "./tool-calls/renderer.js";
 import { ToolCallFieldTracker } from "./tool-calls/field-tracker.js";
+import { ClaudeAcpAgent } from "./v1/acp-agent.js";
 
 const renderer = AcpToolCallRenderer.for({
   _meta: { jetbrains: { air: { version: 1, nativeSubagentSessions: true } } },
@@ -50,12 +52,17 @@ function fixture(restored = false) {
       if (routed) await publish(routed);
     }
   };
-  const start = async (id: string, call?: string) =>
+  const start = async (
+    id: string,
+    call?: string,
+    extra?: { isBackgrounded?: boolean; launchTool?: string },
+  ) =>
     runtime.taskStarted(
       {
         taskId: id,
         toolUseId: call,
         subagentType: "Explore",
+        ...extra,
       },
       publish,
     );
@@ -221,9 +228,196 @@ console.log("PASS: replay uses persisted launch input and keeps missing input un
     status: "completed",
     _meta: { claudeCode: { toolName: "Agent" } },
   });
-  await f.start("child", "original");
+  await f.start("child", "original", { isBackgrounded: true });
   assert.equal(launch(f.events.at(-1)).launchMode, "unknown");
   assert.equal(launch(f.events.at(-1)).launchTool, undefined);
   assert.equal(launch(f.events.at(-1)).launchToolCallId, undefined);
-  console.log("PASS: task_started with a reused launch ID does not inherit original launch facts");
+  console.log(
+    "PASS: task_started with a reused launch ID does not inherit original launch facts or SDK backgrounded flag",
+  );
+}
+
+// SDK task_started.is_backgrounded is authoritative for non-resumed generations.
+{
+  const fBg = fixture();
+  await fBg.route(renderer.toolCall({ id: "sdk-bg", name: "Agent", input: {} }));
+  await fBg.start("child", "sdk-bg", { isBackgrounded: true });
+  assert.equal(launch(fBg.events[0]).launchMode, "background");
+  assert.equal(launch(fBg.events[0]).launchTool, "Agent");
+
+  const fFg = fixture();
+  await fFg.route(renderer.toolCall({ id: "sdk-fg", name: "Agent", input: {} }));
+  await fFg.start("child", "sdk-fg", { isBackgrounded: false });
+  assert.equal(launch(fFg.events[0]).launchMode, "foreground");
+
+  // Disagreement rule: SDK is_backgrounded wins over tool input.
+  const fDisagree = fixture();
+  await fDisagree.route(
+    renderer.toolCall({ id: "sdk-wins", name: "Task", input: { run_in_background: true } }),
+  );
+  await fDisagree.start("child", "sdk-wins", { isBackgrounded: false });
+  assert.equal(launch(fDisagree.events[0]).launchMode, "foreground");
+
+  // SDK is_backgrounded with partial/late input emits authoritative mode at spawn
+  // and is not overwritten by late complete input.
+  const fLate = fixture();
+  const lateCall = { id: "sdk-late", name: "Agent", input: {} };
+  await fLate.route(renderer.toolCall(lateCall, { inputComplete: false }));
+  await fLate.start("child", "sdk-late", { isBackgrounded: true });
+  assert.equal(launch(fLate.events[0]).launchMode, "background");
+  await fLate.route(renderer.refinement({ ...lateCall, input: {} }));
+  assert.equal(fLate.events.length, 1, "late input must not override authoritative SDK launchMode");
+
+  // SDK task_started before tool_call: late tool_call adds launchTool while keeping SDK mode.
+  const fLateTool = fixture();
+  await fLateTool.start("child", "sdk-before-tool", { isBackgrounded: true });
+  await fLateTool.route(renderer.toolCall({ id: "sdk-before-tool", name: "Task", input: {} }));
+  const spawned = fLateTool.events.find((e) => e.update.sessionUpdate === "subagent_spawned");
+  assert.equal(launch(spawned).launchMode, "background");
+  assert.equal(launch(spawned).launchTool, "Task");
+
+  // toolUseCache fallback path: task.launchTool populates launchTool without any routed tool_call.
+  const fCacheTool = fixture();
+  await fCacheTool.start("child", undefined, { isBackgrounded: true, launchTool: "Agent" });
+  assert.equal(fCacheTool.events.length, 1);
+  assert.equal(launch(fCacheTool.events[0]).launchMode, "background");
+  assert.equal(launch(fCacheTool.events[0]).launchTool, "Agent");
+  console.log("PASS: SDK is_backgrounded is authoritative over empty, conflicting, and late input");
+}
+
+// Capability advertisement in initialize response and saved-history replay wiring.
+{
+  const replayed: AcpSessionNotification[] = [];
+  const agent = new ClaudeAcpAgent(
+    {
+      sessionUpdate: async (update: AcpSessionNotification) => {
+        replayed.push(update);
+      },
+    } as unknown as ConstructorParameters<typeof ClaudeAcpAgent>[0],
+    { log() {}, error() {} },
+  );
+
+  const plainInit = await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+  const plainMeta = (plainInit._meta ?? {}) as { jetbrains?: unknown };
+  assert.equal(plainMeta.jetbrains, undefined);
+
+  const airInit = await agent.initialize({
+    protocolVersion: 1,
+    clientCapabilities: {
+      _meta: {
+        jetbrains: {
+          air: { version: 1, capabilities: ["nativeSubagentSessions"] },
+        },
+      },
+    },
+  });
+  const airCaps =
+    (airInit._meta as { jetbrains?: { air?: { capabilities?: string[] } } } | undefined)?.jetbrains
+      ?.air?.capabilities ?? [];
+  assert(
+    airCaps.includes(NATIVE_SUBAGENT_LAUNCH_MODE_CAPABILITY),
+    `expected ${NATIVE_SUBAGENT_LAUNCH_MODE_CAPABILITY} in AIR capabilities: ${JSON.stringify(airCaps)}`,
+  );
+  console.log("PASS: initialize advertises nativeSubagentLaunchMode for AIR clients only");
+
+  const history = [
+    {
+      type: "assistant",
+      uuid: "root-launches",
+      session_id: "s-replay",
+      message: {
+        id: "msg-root",
+        role: "assistant",
+        type: "message",
+        content: [
+          {
+            type: "tool_use",
+            id: "replay-bg",
+            name: "Agent",
+            input: { run_in_background: true, prompt: "Inspect logs" },
+          },
+          {
+            type: "tool_use",
+            id: "replay-no-input",
+            name: "Task",
+          },
+        ],
+      },
+    },
+    {
+      type: "assistant",
+      uuid: "child-bg-msg",
+      session_id: "s-replay",
+      parent_tool_use_id: "replay-bg",
+      message: {
+        id: "msg-child-bg",
+        role: "assistant",
+        type: "message",
+        content: [{ type: "text", text: "bg progress" }],
+      },
+    },
+    {
+      type: "assistant",
+      uuid: "child-no-input-msg",
+      session_id: "s-replay",
+      parent_tool_use_id: "replay-no-input",
+      message: {
+        id: "msg-child-no-input",
+        role: "assistant",
+        type: "message",
+        content: [{ type: "text", text: "no-input progress" }],
+      },
+    },
+    {
+      type: "assistant",
+      uuid: "child-orphan-msg",
+      session_id: "s-replay",
+      parent_tool_use_id: "replay-orphan",
+      message: {
+        id: "msg-child-orphan",
+        role: "assistant",
+        type: "message",
+        content: [{ type: "text", text: "orphan progress" }],
+      },
+    },
+  ];
+  await (
+    agent as unknown as {
+      replaySessionHistory(sessionId: string, messages: unknown[], pending: unknown): Promise<void>;
+    }
+  ).replaySessionHistory("s-replay", history, {
+    state: { cwd: "/tmp", taskState: new Map(), messageIdToUuid: new Map() },
+    stopped: false,
+  });
+
+  const spawns = replayed
+    .map((e) => e.update)
+    .filter(
+      (u): u is Extract<AcpSessionNotification["update"], { sessionUpdate: "subagent_spawned" }> =>
+        u.sessionUpdate === "subagent_spawned",
+    );
+  const bgSpawn = spawns.find((u) => u.subagentSessionId === "s-replay:replay-subagent:replay-bg");
+  assert(bgSpawn, "expected replayed subagent_spawned for replay-bg");
+  assert.equal(bgSpawn.launchMode, "background");
+  assert.equal(bgSpawn.launchTool, "Agent");
+  assert.equal(bgSpawn.launchToolCallId, "replay-bg");
+
+  const noInputSpawn = spawns.find(
+    (u) => u.subagentSessionId === "s-replay:replay-subagent:replay-no-input",
+  );
+  assert(noInputSpawn, "expected replayed subagent_spawned for replay-no-input");
+  assert.equal(noInputSpawn.launchMode, "unknown");
+  assert.equal(noInputSpawn.launchTool, "Task");
+  assert.equal(noInputSpawn.launchToolCallId, "replay-no-input");
+
+  const orphanSpawn = spawns.find(
+    (u) => u.subagentSessionId === "s-replay:replay-subagent:replay-orphan",
+  );
+  assert(orphanSpawn, "expected replayed subagent_spawned for replay-orphan");
+  assert.equal(orphanSpawn.launchMode, "unknown");
+  assert.equal(orphanSpawn.launchTool, undefined);
+  assert.equal(orphanSpawn.launchToolCallId, undefined);
+  console.log(
+    "PASS: replaySessionHistory emits persisted launch metadata and keeps missing input unknown",
+  );
 }
