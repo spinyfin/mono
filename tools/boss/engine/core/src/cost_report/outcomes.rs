@@ -1602,7 +1602,7 @@ mod tests {
             records.push(control);
         }
 
-        let outcomes = build_experiment_outcomes(Some("terse_worker_output"), &records);
+        let outcomes = build_experiment_outcomes(Some("terse_worker_output_instructions"), &records);
         assert!(outcomes.comparable);
         let treatment = &arm(&outcomes, "treatment").outcomes;
         assert_eq!(treatment.output_tokens_per_merged_family, Some(300.0));

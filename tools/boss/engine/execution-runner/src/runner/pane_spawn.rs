@@ -391,10 +391,11 @@ mod apply_permission_extra_args_tests {
 mod pty_initial_input_tests;
 
 /// Launch knobs for this spawn: only a treated Claude worker gets the
-/// lean environment, and only a treated Codex Standard worker gets the
-/// longer background-terminal timeout. Auto-compaction is unconditional
-/// on Claude's spawn line. Other drivers, and control/stopped/unrecorded
-/// Claude launches, stay off the remaining launch experiments.
+/// lean environment, only a treated Codex Standard worker gets the longer
+/// background-terminal timeout, and only a treated Standard worker on a driver
+/// with an instruction channel (Claude, Codex, Grok) gets the terse output
+/// directive there. Auto-compaction is unconditional on Claude's spawn line.
+/// Other drivers, and control/stopped/unrecorded launches, stay on today's line.
 fn worker_launch_options(
     driver: &str,
     standard_worker: bool,
@@ -407,6 +408,10 @@ fn worker_launch_options(
             && standard_worker
             && arms.is_treated(crate::feature_flags::BLOCKING_WAITS_EXPERIMENT))
         .then_some(crate::driver::CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS),
+        worker_output_directive: (standard_worker
+            && super::prompt::driver_has_worker_instruction_channel(driver)
+            && arms.is_treated(crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT))
+        .then_some(super::prompt::TERSE_WORKER_OUTPUT_DIRECTIVE),
     }
 }
 
@@ -415,6 +420,7 @@ mod launch_options_tests {
     use super::worker_launch_options;
     use crate::feature_flags::{
         BLOCKING_WAITS_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ExperimentArm, ExperimentArmSet,
+        TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
     };
 
     fn arms_for(key: &str, arm: ExperimentArm) -> ExperimentArmSet {
@@ -498,6 +504,129 @@ mod launch_options_tests {
             worker_launch_options("codex", true, &ExperimentArmSet::new()),
             Default::default()
         );
+    }
+
+    #[test]
+    fn only_a_treated_standard_worker_with_an_instruction_channel_gets_the_directive() {
+        let treated_arms = arms_for(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, ExperimentArm::Treatment);
+        for driver in ["claude", "codex", "grok"] {
+            let options = worker_launch_options(driver, true, &treated_arms);
+            assert_eq!(
+                options.worker_output_directive,
+                Some(crate::runner::prompt::TERSE_WORKER_OUTPUT_DIRECTIVE),
+                "{driver}"
+            );
+            // Not a Standard worker: no directive anywhere.
+            assert_eq!(
+                worker_launch_options(driver, false, &treated_arms).worker_output_directive,
+                None,
+                "{driver} non-standard"
+            );
+            for arm in [ExperimentArm::Control, ExperimentArm::Stopped] {
+                assert_eq!(
+                    worker_launch_options(
+                        driver,
+                        true,
+                        &arms_for(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, arm)
+                    ),
+                    worker_launch_options(driver, true, &ExperimentArmSet::new()),
+                    "{driver} {arm:?}"
+                );
+            }
+            assert_eq!(
+                worker_launch_options(driver, true, &ExperimentArmSet::new()).worker_output_directive,
+                None,
+                "{driver} unrecorded"
+            );
+        }
+        // Agy has no instruction channel, so its launch line never carries it.
+        assert_eq!(worker_launch_options("agy", true, &treated_arms), Default::default());
+        // The retired prompt-placement key no longer treats anything.
+        assert_eq!(
+            worker_launch_options(
+                "claude",
+                true,
+                &arms_for(
+                    crate::feature_flags::TERSE_WORKER_OUTPUT_EXPERIMENT,
+                    ExperimentArm::Treatment
+                )
+            ),
+            Default::default()
+        );
+    }
+
+    /// The directive text as each driver's launch line carries it, per driver
+    /// through its real argument builder: Claude `--append-system-prompt`,
+    /// Codex `-c developer_instructions=`, Grok `--rules`. Control, stopped and
+    /// unrecorded launches carry it nowhere, and an existing instruction
+    /// argument is appended to rather than replaced.
+    #[test]
+    fn launch_lines_carry_the_directive_in_the_instruction_channel_only_when_treated() {
+        use crate::driver::{AgentDriver, SpawnRequest};
+
+        let directive = crate::runner::prompt::TERSE_WORKER_OUTPUT_DIRECTIVE;
+        let request = |model| SpawnRequest {
+            model,
+            effort: Some("high"),
+            settings_path: None,
+            non_opus_auto_mode: false,
+            permission_mode_override: None,
+            run_id: Some("run-launch-line"),
+        };
+        let line = |driver: &str, arms: &ExperimentArmSet| -> String {
+            let options = worker_launch_options(driver, true, arms);
+            match driver {
+                "claude" => {
+                    crate::driver::claude::ClaudeDriver
+                        .spawn_invocation_with_options(request("sonnet"), &options)
+                        .command
+                }
+                "codex" => {
+                    crate::driver::codex::CodexDriver::default()
+                        .spawn_invocation_with_options(request("gpt-5.6-terra"), &options)
+                        .command
+                }
+                "grok" => crate::driver::grok::build_grok_pane_command_with_options(
+                    &request("grok-4"),
+                    std::path::Path::new("/tmp/ws"),
+                    "session-1",
+                    &options,
+                ),
+                other => panic!("no launch-line builder for {other}"),
+            }
+        };
+        let treated_arms = arms_for(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, ExperimentArm::Treatment);
+        for (driver, flag) in [
+            ("claude", " --append-system-prompt "),
+            ("codex", " -c 'developer_instructions="),
+            ("grok", " --rules "),
+        ] {
+            let control = line(driver, &ExperimentArmSet::new());
+            assert!(!control.contains("Do not narrate"), "{driver} control: {control}");
+            assert!(!control.contains(flag.trim()), "{driver} control: {control}");
+            for arm in [ExperimentArm::Control, ExperimentArm::Stopped] {
+                assert_eq!(
+                    line(driver, &arms_for(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, arm)),
+                    control,
+                    "{driver} {arm:?}"
+                );
+            }
+            let treated = line(driver, &treated_arms);
+            assert!(treated.contains(flag), "{driver}: {treated}");
+            assert!(
+                treated.contains("Do not narrate between tool calls"),
+                "{driver}: {treated}"
+            );
+            // Everything the control launch line carried is still there.
+            assert!(
+                treated.starts_with(control.trim_end_matches('\n')),
+                "{driver} must append to, not replace, its launch line: {treated}"
+            );
+            if driver != "codex" {
+                // Claude and Grok take the text verbatim as one quoted argument.
+                assert!(treated.contains(&format!("'{directive}'")), "{driver}: {treated}");
+            }
+        }
     }
 }
 

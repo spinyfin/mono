@@ -1202,7 +1202,8 @@ pub async fn compose_worker_spawn(
     };
     let slim_post_merge = experiment_arms.is_treated(crate::feature_flags::POST_MERGE_REVIEW_SLIM_EXPERIMENT);
     let blocking_waits = experiment_arms.is_treated(crate::feature_flags::BLOCKING_WAITS_EXPERIMENT);
-    let terse_worker_output = experiment_arms.is_treated(crate::feature_flags::TERSE_WORKER_OUTPUT_EXPERIMENT);
+    let terse_worker_output =
+        experiment_arms.is_treated(crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT);
     let ci_as_build = experiment_arms.is_treated(crate::feature_flags::CI_AS_BUILD_EXPERIMENT);
     let ci_fix_standard_tier = experiment_arms.is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT);
     let ci_fix_detailed_brief = experiment_arms.is_treated(crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT);
@@ -1739,7 +1740,6 @@ pub async fn compose_worker_spawn(
                 .merge_order_preservation(&merge_order_preservation)
                 .maybe_bazel_workspace(bazel_workspace)
                 .remote_workspace(remote_workspace)
-                .terse_worker_output(terse_worker_output)
                 .ci_as_build(ci_as_build)
                 .ci_fix_detailed_brief(ci_fix_detailed_brief)
                 .build(),
@@ -1904,6 +1904,18 @@ pub async fn compose_worker_spawn(
     // rather than with the rest of the composed brief.
     let prompt_text =
         super::prompt::with_blocking_waits_rule(prompt_text, blocking_waits, &spawn_config.driver, &execution.kind);
+    // The terse-output rule rides the driver's instruction channel when it has
+    // one (applied to the launch line at spawn). Only a driver without one
+    // gets it here, at the top of the prompt. Either way the run records
+    // which channel carried it.
+    let prompt_text = super::prompt::with_terse_worker_output_rule(
+        prompt_text,
+        terse_worker_output,
+        &spawn_config.driver,
+        &execution.kind,
+    );
+    spawn_config.worker_output_channel =
+        super::prompt::worker_output_channel(terse_worker_output, &spawn_config.driver, &execution.kind);
     let prompt_text = match prompt_addendum_to_prepend(&execution.kind, spawn_config.prompt_addendum) {
         Some(addendum) => format!("{}\n\n{}", addendum, prompt_text),
         None => prompt_text,

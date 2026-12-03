@@ -22,24 +22,25 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 
 ## Summary
 
-| Experiment                   | Status (2026-12-03)             | Decision                                                                                  | One-line outcome                                                                                                            |
-| ---------------------------- | ------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `worker_autocompact`         | Retired (permanent)             | Adopted and made permanent, 2026-12-01                                                    | About −40% tokens per merged family at the decision (−30% now), quality neutral to better.                                  |
-| `batched_search`             | retired                         | Failed, 2026-12-01; dropped from the registry                                             | Tokens per merged family +11% (+3.0M); the rule barely changed behaviour and the excess was Codex polling outliers.         |
-| `delta_rereview`             | `split` (re-enabled 2026-12-01) | Failure call withdrawn after postmortem; re-running until the token-measurement fix lands | +41% tokens per merged family on the mean, but review-stage tokens fell as designed; the excess is outliers outside review. |
-| `supervisor_standard_tier`   | `all`                           | Adopted, on for all, 2026-12-02                                                           | About −9% tokens per merged family (−3.8M); quality neutral. Findings per PR rose slightly without more revisions.          |
-| `claude_lean_environment`    | Retired (restarted)             | Closed 2026-12-03; no outcome decision                                                    | Driver mix and arm imbalance; replaced by a fresh Claude-only window.                                                       |
-| `claude_lean_environment_v2` | `off`                           | None                                                                                      | Same treatment, Claude-only enrollment; ships inert.                                                                        |
-| `ci_fix_standard_tier`       | `split`                         | None yet                                                                                  | Split turned on 2026-12-01; no outcome yet.                                                                                 |
-| `ci_fix_detailed_brief`      | `off`                           | None                                                                                      | Ships inert; no family has recorded an arm.                                                                                 |
-| `investigation_routing`      | `off`                           | None                                                                                      | Never enabled; no family has recorded an arm.                                                                               |
-| `post_merge_review_slim`     | `all`                           | Adopted, on for all, 2026-12-03                                                           | Tokens per review about −32% mean / −33% median; quality monitored after adoption.                                          |
-| `review_guide_when_ready`    | `all`                           | Adopted, on for all, 2026-12-03                                                           | Review-guide stage tokens per merged family about −43% mean / −29% median.                                                  |
-| `blocking_waits`             | `off` (paused)                  | Paused, no outcome called, 2026-12-03                                                     | Sparse Claude traffic; median execution duration is not reported.                                                           |
-| `revision_gate_bar`          | Not in the running build        | None                                                                                      | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                    |
-| `min_review_changed_lines`   | Not in the running build        | None                                                                                      | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                    |
-| `terse_worker_output`        | `off` (paused)                  | Paused, 2026-12-02                                                                        | Split ran about an hour; too few families. Off. A later developer/system-instructions version needs a new key.              |
-| Others                       | Open PR or proposed             | None                                                                                      | See [Not yet registered](#not-yet-registered).                                                                              |
+| Experiment                         | Status (2026-12-03)             | Decision                                                                                  | One-line outcome                                                                                                            |
+| ---------------------------------- | ------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `worker_autocompact`               | Retired (permanent)             | Adopted and made permanent, 2026-12-01                                                    | About −40% tokens per merged family at the decision (−30% now), quality neutral to better.                                  |
+| `batched_search`                   | retired                         | Failed, 2026-12-01; dropped from the registry                                             | Tokens per merged family +11% (+3.0M); the rule barely changed behaviour and the excess was Codex polling outliers.         |
+| `delta_rereview`                   | `split` (re-enabled 2026-12-01) | Failure call withdrawn after postmortem; re-running until the token-measurement fix lands | +41% tokens per merged family on the mean, but review-stage tokens fell as designed; the excess is outliers outside review. |
+| `supervisor_standard_tier`         | `all`                           | Adopted, on for all, 2026-12-02                                                           | About −9% tokens per merged family (−3.8M); quality neutral. Findings per PR rose slightly without more revisions.          |
+| `claude_lean_environment`          | Retired (restarted)             | Closed 2026-12-03; no outcome decision                                                    | Driver mix and arm imbalance; replaced by a fresh Claude-only window.                                                       |
+| `claude_lean_environment_v2`       | `off`                           | None                                                                                      | Same treatment, Claude-only enrollment; ships inert.                                                                        |
+| `ci_fix_standard_tier`             | `split`                         | None yet                                                                                  | Split turned on 2026-12-01; no outcome yet.                                                                                 |
+| `ci_fix_detailed_brief`            | `off`                           | None                                                                                      | Ships inert; no family has recorded an arm.                                                                                 |
+| `investigation_routing`            | `off`                           | None                                                                                      | Never enabled; no family has recorded an arm.                                                                               |
+| `post_merge_review_slim`           | `all`                           | Adopted, on for all, 2026-12-03                                                           | Tokens per review about −32% mean / −33% median; quality monitored after adoption.                                          |
+| `review_guide_when_ready`          | `all`                           | Adopted, on for all, 2026-12-03                                                           | Review-guide stage tokens per merged family about −43% mean / −29% median.                                                  |
+| `blocking_waits`                   | `off` (paused)                  | Paused, no outcome called, 2026-12-03                                                     | Sparse Claude traffic; median execution duration is not reported.                                                           |
+| `revision_gate_bar`                | Not in the running build        | None                                                                                      | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                    |
+| `min_review_changed_lines`         | Not in the running build        | None                                                                                      | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                    |
+| `terse_worker_output`              | retired                         | Replaced by `terse_worker_output_instructions`, 2026-12-02                                | Prompt placement was weak in a controlled Codex test: narration −50%, not −100%. Recorded arms still read.                  |
+| `terse_worker_output_instructions` | Not in the running build        | None                                                                                      | Registered; ships inert in the `worker_prompt` lane, held behind `blocking_waits`.                                          |
+| Others                             | Open PR or proposed             | None                                                                                      | See [Not yet registered](#not-yet-registered).                                                                              |
 
 ## Registered experiments
 
@@ -269,13 +270,28 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 
 <a id="terse_worker_output"></a>
 
-### `terse_worker_output` (paused 2026-12-02)
+### `terse_worker_output` (retired)
 
-- **Lane:** `worker_prompt` (registered after `batched_search` and `blocking_waits`, so it is held while either earlier experiment in the lane is on).
-- **What it is:** treated Standard workers on every driver are told not to narrate, announce next steps, or recap between tool calls, while keeping PR descriptions, commit messages, requested documents, required structured markers, and answers to questions. See [`token-experiments.md`](token-experiments.md#terse_worker_output).
-- **Status:** `off` (paused). The split was turned on about 20:00 CT on 2026-12-02 and turned off about 21:10 CT the same day by the repo owner. It stays off. A later version that delivers the directive through each driver's developer/system instructions is a new key; do not re-enable this one.
-- **Outcome so far:** none. Too few families enrolled during the hour it ran for any outcome. Read this paused experiment on output tokens and cache-read tokens per merged family per arm in `boss cost experiment terse_worker_output` and the Token Usage window's Experiments tab.
-- **Decision:** **Paused**, 2026-12-02 (about 21:10 CT), by the repo owner. The directive is inserted into the worker prompt body. In a controlled offline Codex test (codex-cli 0.169.0, gpt-6-astra, 3 runs per arm), the directive only roughly halved narration when placed in the prompt (47 → 24 words between tool calls). Delivered as developer instructions, it eliminated narration (0 words in 3 of 3 runs).
+- **Lane:** none; replaced on 2026-12-02 by `terse_worker_output_instructions`.
+- **What it was:** the terse-output rule placed in the worker prompt body, directly under the opening line, for Standard workers on every driver. See [`token-experiments.md`](token-experiments.md#retired-terse_worker_output).
+- **Status:** retired and dropped from the registry. The split ran from about 20:00 to 21:10 CT on 2026-12-02 before the repo owner paused it. Too few families enrolled for an outcome. Recorded arms still read, and the report names the replacement.
+- **Outcome:** a controlled test of the placement, not a production result (2026-12-02, codex-cli 0.169.0, gpt-6-astra, three runs per arm; the same text each time):
+
+  | Arm                            | Tool calls (mean) | Messages before final | Narration words | Final message words |
+  | ------------------------------ | ----------------- | --------------------- | --------------- | ------------------- |
+  | Control                        | 13.3              | 2.0                   | 47.3            | 39.7                |
+  | Directive prepended to prompt  | 13.3              | 1.7                   | 23.7            | 27.7                |
+  | Directive as developer message | 12.7              | 0.0                   | 0.0             | 31.7                |
+
+- **Decision:** move the directive to each driver's instruction channel under a new key.
+
+### `terse_worker_output_instructions`
+
+- **Lane:** `worker_prompt` (registered after `blocking_waits`, so it is held while that experiment is on).
+- **What it is:** the same terse-output rule, delivered through the driver's developer/system instruction channel (Claude `--append-system-prompt`, Codex `developer_instructions`, Grok `--rules`; Agy has none and keeps the prompt top), appended to the driver's existing instructions. See [`token-experiments.md`](token-experiments.md#terse_worker_output_instructions).
+- **Status:** registered, ships inert (`off`). Not yet in a released build. Turn it on only with `blocking_waits` off, or the lane hold records nothing for it.
+- **Outcome so far:** none. Judge it on output tokens and cache-read tokens per merged family per arm in `boss cost experiment terse_worker_output_instructions` and the Token Usage window's Experiments tab, compared within one driver.
+- **Decision:** none.
 
 <a id="ci_as_build"></a>
 

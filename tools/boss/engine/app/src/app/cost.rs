@@ -322,7 +322,7 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
         // An experiment that was adopted or dropped leaves its recorded arms
         // behind, so the key still reads; a typo reads as an empty experiment.
         let note = if let Some(retired) = boss_feature_flags::retired_experiment(key) {
-            match retired.outcome {
+            let mut note = match retired.outcome {
                 boss_feature_flags::RetiredExperimentOutcome::Adopted => format!(
                     "`{key}` was adopted on {} and is now permanent. The figures are what executions recorded under that key while the experiment ran.",
                     retired.on
@@ -335,7 +335,13 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
                     "`{key}` was dropped on {}. The figures are what executions recorded under that key while the experiment ran.",
                     retired.on
                 ),
+            };
+            if let Some(successor) = retired.successor {
+                note.push_str(&format!(
+                    " It was replaced by a new version, so runs under the replacement are reported separately, under `{successor}`."
+                ));
             }
+            note
         } else {
             format!(
                 "`{key}` is not a registered experiment. The figures are what executions recorded under that key, which is nothing if it is misspelled."
@@ -982,7 +988,7 @@ mod tests {
             worker_prompt_holders,
             [
                 "blocking_waits",
-                "terse_worker_output",
+                "terse_worker_output_instructions",
                 "ci_as_build",
                 "ci_fix_detailed_brief"
             ],
@@ -1037,6 +1043,113 @@ mod tests {
             Some("off")
         );
         assert_eq!(report.outcomes.arms[0].outcomes.families, 2);
+    }
+
+    /// The terse-output directive moved from the prompt body to each driver's
+    /// instruction channel under a new key. Families recorded under the old key
+    /// and the new one read as separate experiments, never mixed, and the old
+    /// key says where its successor is reported.
+    #[tokio::test]
+    async fn experiment_outcomes_report_the_prompt_and_instruction_placements_separately() {
+        let (state, _dir) = test_server_state();
+        let product = boss_work_db::test_support::create_product(&state.work_db);
+        seed_family(
+            &state,
+            &product,
+            "old, treated",
+            r#"{"terse_worker_output":"treatment"}"#,
+            true,
+        );
+        seed_family(
+            &state,
+            &product,
+            "old, control",
+            r#"{"terse_worker_output":"control"}"#,
+            true,
+        );
+        seed_family(
+            &state,
+            &product,
+            "new, treated 1",
+            r#"{"terse_worker_output_instructions":"treatment"}"#,
+            true,
+        );
+        seed_family(
+            &state,
+            &product,
+            "new, treated 2",
+            r#"{"terse_worker_output_instructions":"treatment"}"#,
+            true,
+        );
+        seed_family(
+            &state,
+            &product,
+            "new, control",
+            r#"{"terse_worker_output_instructions":"control"}"#,
+            true,
+        );
+
+        let counts = |report: &boss_protocol::ExperimentOutcomesReport| {
+            let families = |arm: &str| {
+                report
+                    .outcomes
+                    .arms
+                    .iter()
+                    .find(|a| a.arm == arm)
+                    .unwrap()
+                    .outcomes
+                    .families
+            };
+            (
+                families("treatment"),
+                families("control"),
+                report.outcomes.not_enrolled_families,
+            )
+        };
+
+        let (_, payload) = ask_experiment(&state, Some("terse_worker_output"), "req-terse-old").await;
+        let FrontendEvent::ExperimentOutcomesReport { report: old } = payload else {
+            panic!("expected ExperimentOutcomesReport, got {payload:?}");
+        };
+        assert_eq!(
+            counts(&old),
+            (1, 1, 3),
+            "new-placement families are not enrolled in the old key"
+        );
+        assert!(
+            old.outcomes
+                .notes
+                .iter()
+                .any(|note| note.contains("`terse_worker_output` was dropped on 2026-12-02")
+                    && note.contains("`terse_worker_output_instructions`")),
+            "{:?}",
+            old.outcomes.notes
+        );
+        assert!(
+            old.experiments.iter().all(|entry| entry.key != "terse_worker_output"),
+            "the retired key holds no lane and is not listed as running"
+        );
+
+        let (_, payload) = ask_experiment(&state, Some("terse_worker_output_instructions"), "req-terse-new").await;
+        let FrontendEvent::ExperimentOutcomesReport { report: new } = payload else {
+            panic!("expected ExperimentOutcomesReport, got {payload:?}");
+        };
+        assert_eq!(
+            counts(&new),
+            (2, 1, 2),
+            "old-placement families are not enrolled in the new key"
+        );
+        assert!(
+            new.outcomes.notes.iter().all(|note| !note.contains("was dropped")),
+            "{:?}",
+            new.outcomes.notes
+        );
+        assert!(
+            new.experiments
+                .iter()
+                .any(|entry| entry.key == "terse_worker_output_instructions" && entry.state == "off"),
+            "the new experiment is listed and ships off"
+        );
     }
 
     #[tokio::test]

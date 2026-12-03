@@ -1972,6 +1972,13 @@ pub struct LaunchOptions {
     /// the rules preamble as the poll yield, so the agent is asked for a
     /// yield the setting actually allows.
     pub codex_background_terminal_timeout_ms: Option<u64>,
+    /// Text the driver delivers through its own developer/system instruction
+    /// channel, appended to whatever instructions the driver already carries:
+    /// Claude `--append-system-prompt`, Codex `-c developer_instructions=`,
+    /// Grok `--rules`. `None` keeps today's launch line. A driver with no
+    /// such channel (Agy) ignores it, so the runner must not set it for one
+    /// (see `worker_output_directive_channel` in the execution runner).
+    pub worker_output_directive: Option<&'static str>,
 }
 
 /// Driver-neutral inputs for the [`Capability::Spawn`] capability. Every
@@ -2121,7 +2128,9 @@ pub trait AgentDriver: Send + Sync {
     /// launch line, so the many `SpawnRequest` struct-literal sites stay
     /// on the control path. Claude always passes `--autocompact` with
     /// [`CLAUDE_WORKER_AUTO_COMPACT_WINDOW`] and applies
-    /// [`LaunchOptions::lean_environment`].
+    /// [`LaunchOptions::lean_environment`]; Claude, Codex and Grok apply
+    /// [`LaunchOptions::worker_output_directive`] through their own
+    /// instruction channels.
     fn spawn_invocation_with_options(&self, request: SpawnRequest<'_>, options: &LaunchOptions) -> SpawnPlan {
         let _ = options;
         self.spawn_invocation(request)

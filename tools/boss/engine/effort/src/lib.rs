@@ -344,7 +344,22 @@ pub struct SpawnConfig {
     /// `Some(vec![])` records that predicates were evaluated and none matched;
     /// `None` leaves `work_runs.experiment_matches` NULL.
     pub matched_experiments: Option<Vec<String>>,
+    /// Where a treated launch's worker output directive was delivered: the
+    /// driver's developer/system instruction channel
+    /// ([`WORKER_OUTPUT_CHANNEL_INSTRUCTIONS`]) or the top of the prompt for
+    /// a driver with no such channel ([`WORKER_OUTPUT_CHANNEL_PROMPT`]).
+    /// `None` when the launch carried no directive (control, stopped,
+    /// unrecorded, or a non-Standard worker). Carried to the `pane_spawned`
+    /// dispatch event so each run records the placement it ran under.
+    pub worker_output_channel: Option<&'static str>,
 }
+
+/// [`SpawnConfig::worker_output_channel`] value: the directive rode the
+/// driver's developer/system instruction channel.
+pub const WORKER_OUTPUT_CHANNEL_INSTRUCTIONS: &str = "instructions";
+/// [`SpawnConfig::worker_output_channel`] value: the driver has no
+/// instruction channel, so the directive stayed at the top of the prompt.
+pub const WORKER_OUTPUT_CHANNEL_PROMPT: &str = "prompt";
 
 impl SpawnConfig {
     /// Worker spawn line sent into the worker's tmux pane as its
@@ -785,6 +800,7 @@ pub fn resolve_spawn_config_in(
         prompt_addendum: effort_level.and_then(|l| (menu.prompt_addendum_for_level)(l)),
         experiment_arms: None,
         matched_experiments: None,
+        worker_output_channel: None,
     })
 }
 
@@ -1555,6 +1571,7 @@ mod tests {
                     prompt_addendum: None,
                     experiment_arms: None,
                     matched_experiments: None,
+                    worker_output_channel: None,
                 };
                 let inv = cfg.claude_invocation(non_opus_auto_mode, None);
                 assert!(
@@ -1584,6 +1601,7 @@ mod tests {
                 prompt_addendum: None,
                 experiment_arms: None,
                 matched_experiments: None,
+                worker_output_channel: None,
             };
             let inv = cfg.claude_invocation(false, None);
             assert!(
@@ -1612,6 +1630,7 @@ mod tests {
                 prompt_addendum: None,
                 experiment_arms: None,
                 matched_experiments: None,
+                worker_output_channel: None,
             };
             let inv = cfg.claude_invocation(true, None);
             assert!(
@@ -1674,6 +1693,7 @@ mod tests {
                     prompt_addendum: None,
                     experiment_arms: None,
                     matched_experiments: None,
+                    worker_output_channel: None,
                 };
                 let inv = cfg.claude_invocation(non_opus_auto_mode, None);
                 assert!(

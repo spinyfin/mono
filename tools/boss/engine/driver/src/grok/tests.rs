@@ -2009,3 +2009,34 @@ fn prepare_interrupt_recovery_returns_none_for_an_unprovisioned_run() {
             .is_none()
     );
 }
+
+/// Free text with the characters a pane shell would otherwise interpret.
+const TRICKY_DIRECTIVE: &str = "Do not narrate; it's \"quiet\" time. Use $HOME and `tick` verbatim -m -- \\ end.";
+
+#[test]
+fn worker_output_directive_is_delivered_as_a_rules_argument() {
+    let request = spawn_request("grok-4", "run-directive-grok");
+    let workspace = Path::new("/tmp/ws");
+    let control = build_grok_pane_command(&request, workspace, "session-1");
+    assert!(!control.contains("--rules"), "{control}");
+    assert_eq!(
+        control,
+        build_grok_pane_command_with_options(&request, workspace, "session-1", &LaunchOptions::default()),
+        "default launch options must be byte-identical to the plain builder"
+    );
+    let treated = build_grok_pane_command_with_options(
+        &request,
+        workspace,
+        "session-1",
+        &LaunchOptions {
+            worker_output_directive: Some(TRICKY_DIRECTIVE),
+            ..LaunchOptions::default()
+        },
+    );
+    let expected = format!(
+        "{} --rules {}\n",
+        control.trim_end_matches('\n'),
+        shell_quote(TRICKY_DIRECTIVE)
+    );
+    assert_eq!(treated, expected);
+}

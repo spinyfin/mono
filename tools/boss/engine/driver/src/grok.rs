@@ -79,11 +79,12 @@ use turn_end_recovery::{is_cancelled_turn_end, prepare_snapshot};
 
 use super::{
     AgentDriver, Capability, CapabilitySet, DriverDescriptor, DriverRuntimeState, HookWiringDestination,
-    InterruptDelivery, InterruptGesture, InterruptPlan, InterruptRecoverySnapshot, ModelMenu, PermissionArtifacts,
-    PermissionInput, PrUrlCaptureFeed, ProbeDelivery, ProgressFidelity, ProgressIngress, ProgressObservationConfig,
-    ProgressObservationWiring, ProgressSessionNormalizer, ReapDelivery, SpawnPlan, SpawnRequest, StopDelivery,
-    StructuredOutputArtifacts, StructuredOutputRequest, ToolUseInterceptionConfig, ToolUseInterceptionWiring,
-    TranscriptSessionNormalizer, TurnEnd, TurnEndEvidence, WorkerErrorClass, default_structured_output_wiring,
+    InterruptDelivery, InterruptGesture, InterruptPlan, InterruptRecoverySnapshot, LaunchOptions, ModelMenu,
+    PermissionArtifacts, PermissionInput, PrUrlCaptureFeed, ProbeDelivery, ProgressFidelity, ProgressIngress,
+    ProgressObservationConfig, ProgressObservationWiring, ProgressSessionNormalizer, ReapDelivery, SpawnPlan,
+    SpawnRequest, StopDelivery, StructuredOutputArtifacts, StructuredOutputRequest, ToolUseInterceptionConfig,
+    ToolUseInterceptionWiring, TranscriptSessionNormalizer, TurnEnd, TurnEndEvidence, WorkerErrorClass,
+    default_structured_output_wiring,
 };
 
 // ---------------------------------------------------------------------------
@@ -217,6 +218,20 @@ pub struct GrokDriver {
 /// restricted session that also carried it would run any command no `--deny`
 /// rule names. See [`permissions::render_restricted_claude_settings`].
 pub fn build_grok_pane_command(request: &SpawnRequest<'_>, workspace: &Path, session_id: &str) -> String {
+    build_grok_pane_command_with_options(request, workspace, session_id, &LaunchOptions::default())
+}
+
+/// [`build_grok_pane_command`] with the launch knobs the runner resolved from
+/// the arm set. With [`LaunchOptions::default`] the line is byte-identical to
+/// [`build_grok_pane_command`]; a set [`LaunchOptions::worker_output_directive`]
+/// appends `--rules <text>`, which Grok appends to its system prompt (the
+/// worker rules in `$GROK_HOME/AGENTS.md` are untouched).
+pub fn build_grok_pane_command_with_options(
+    request: &SpawnRequest<'_>,
+    workspace: &Path,
+    session_id: &str,
+    options: &LaunchOptions,
+) -> String {
     let SpawnRequest {
         model,
         effort,
@@ -279,6 +294,10 @@ pub fn build_grok_pane_command(request: &SpawnRequest<'_>, workspace: &Path, ses
     // investigation's "What would have to change" section.
     cmd.push_str(" --no-subagents");
     cmd.push_str(" --no-memory");
+    if let Some(directive) = options.worker_output_directive {
+        cmd.push_str(" --rules ");
+        cmd.push_str(&shell_quote(directive));
+    }
     cmd.push('\n');
     super::initial_prompt::launcher_command(GROK_DESCRIPTOR.config_dir, &cmd)
 }
@@ -407,6 +426,10 @@ impl AgentDriver for GrokDriver {
     }
 
     fn spawn_invocation(&self, request: SpawnRequest<'_>) -> SpawnPlan {
+        self.spawn_invocation_with_options(request, &LaunchOptions::default())
+    }
+
+    fn spawn_invocation_with_options(&self, request: SpawnRequest<'_>, options: &LaunchOptions) -> SpawnPlan {
         let run_id = request.run_id.filter(|id| !id.is_empty()).unwrap_or("unknown-run");
         let grok_home =
             grok_home_for_run(run_id).unwrap_or_else(|_| grok_homes_root().join("unknown-run").join("grok-home"));
@@ -435,7 +458,7 @@ impl AgentDriver for GrokDriver {
         });
         let workspace_for_cwd = read_workspace_path_stamp(&grok_home).unwrap_or_else(|_| PathBuf::from("."));
 
-        let command = build_grok_pane_command(&request, &workspace_for_cwd, &session_id);
+        let command = build_grok_pane_command_with_options(&request, &workspace_for_cwd, &session_id, options);
 
         // Defence-in-depth: never emit worktree flags (cube owns workspaces).
         debug_assert!(!command.contains("--worktree") && !command.contains(" -w ") && !command.contains("\t-w "));
