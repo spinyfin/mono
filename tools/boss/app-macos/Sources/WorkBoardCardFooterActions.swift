@@ -88,8 +88,6 @@ struct WorkBoardCardFooterActions: View, @MainActor Equatable {
     private func overflowButton(actions: [Action]) -> some View {
         Button { showsOverflow = true } label: {
             FooterActionSymbol(systemName: "ellipsis")
-                .font(.caption)
-                .imageScale(.medium)
                 .frame(width: 24, height: 24)
                 .contentShape(Rectangle())
         }
@@ -119,7 +117,6 @@ struct WorkBoardCardFooterActions: View, @MainActor Equatable {
         case .terminal:
             Button { onOpenTerminal?() } label: {
                 FooterActionSymbol(systemName: "terminal")
-                    .font(.caption)
                     .foregroundStyle(Color.secondary)
                     .accessibilityLabel(slice.terminalTooltip)
             }
@@ -129,7 +126,6 @@ struct WorkBoardCardFooterActions: View, @MainActor Equatable {
             if let presentation = slice.designDocPresentation {
                 Button { onOpenDesignDoc?() } label: {
                     FooterActionSymbol(systemName: presentation.systemImage)
-                        .font(.caption)
                         .foregroundStyle(presentation.tint)
                         .accessibilityLabel(presentation.accessibilityLabel)
                 }
@@ -139,7 +135,6 @@ struct WorkBoardCardFooterActions: View, @MainActor Equatable {
         case .attachments:
             Button { onOpenAttachments?() } label: {
                 FooterActionSymbol(systemName: "photo.on.rectangle.angled")
-                    .font(.caption)
                     .foregroundStyle(Color.secondary)
                     .accessibilityLabel("View screenshots")
             }
@@ -164,7 +159,6 @@ struct FooterActionFramePreferenceKey: PreferenceKey {
 private extension View {
     func footerActionFrame(_ name: String) -> some View {
         self
-            .imageScale(.medium)
             .frame(minWidth: 16, minHeight: 24)
             .background(GeometryReader { proxy in
                 Color.clear.preference(key: FooterActionFramePreferenceKey.self,

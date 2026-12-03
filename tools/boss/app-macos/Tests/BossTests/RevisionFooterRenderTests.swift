@@ -7,7 +7,7 @@ import XCTest
 @MainActor
 final class RevisionFooterRenderTests: XCTestCase {
     private struct Fixture {
-        let name: String
+        var name: String
         let inRevision: Bool
         let review: Bool
         let rollups: Bool
@@ -16,6 +16,7 @@ final class RevisionFooterRenderTests: XCTestCase {
         var conflictDeferred = false
         var mergeArmed = false
         var allActions = false
+        var mergeOnly = false
         var requestingMerge = false
         var width: CGFloat = 252
         var guideLifecycle = "generating"
@@ -52,6 +53,7 @@ final class RevisionFooterRenderTests: XCTestCase {
                 ),
             ]
         }
+        context.showsMergeWhenReady = fixture.mergeOnly
         if fixture.allActions {
             task.hasAttachments = true
             task.reviewGuideLifecycle = fixture.guideLifecycle
@@ -115,7 +117,9 @@ final class RevisionFooterRenderTests: XCTestCase {
     }
 
     func testAllActionsStayWithinSingleFooterRow() throws {
-        let plain = try render(Fixture(name: "no-actions", inRevision: false, review: false, rollups: false))
+        var baseline = Fixture(name: "merge-only", inRevision: false, review: false, rollups: false)
+        baseline.mergeOnly = true
+        let plain = try render(baseline)
         let plainPR = try XCTUnwrap(plain.prFrames.first)
         for lifecycle in ["generating", "failed"] {
             for requesting in [false, true] {
@@ -161,11 +165,16 @@ final class RevisionFooterRenderTests: XCTestCase {
     func testAvailableWidthKeepsActionsInlineInPriorityOrder() throws {
         let priority = ["merge", "reviewGuide", "terminal", "designDoc", "attachments", "deferredScope"]
         var previousCount = 0
-        for width: CGFloat in [252, 280, 320, 380, 440] {
+        for width: CGFloat in [180, 200, 252, 280, 320, 380, 440] {
             var fixture = Fixture(name: "footer-width-\(width)", inRevision: false, review: false, rollups: false)
             fixture.allActions = true
             fixture.width = width
             let result = try render(fixture)
+            fixture.allActions = false
+            fixture.name += "-merge-only"
+            fixture.mergeOnly = true
+            let plain = try render(fixture)
+            XCTAssertEqual(result.height, plain.height, accuracy: 0.5)
             let visible = priority.filter { result.actionFrames[$0] != nil }
             XCTAssertEqual(visible, Array(priority.prefix(visible.count)))
             XCTAssertGreaterThanOrEqual(visible.count, previousCount)
@@ -177,11 +186,39 @@ final class RevisionFooterRenderTests: XCTestCase {
                 XCTAssertGreaterThanOrEqual(frame.minX, pr.maxX)
                 XCTAssertLessThanOrEqual(frame.maxX, id.minX)
             }
+            XCTAssertNotNil(result.actionFrames["merge"])
+            if width <= 200 {
+                XCTAssertEqual(visible, ["merge"])
+                let overflow = try XCTUnwrap(result.overflowFrames.first)
+                XCTAssertEqual(overflow.midY, id.midY, accuracy: 0.5)
+            }
             if width >= 280 {
                 XCTAssertEqual(visible, priority)
                 XCTAssertTrue(result.overflowFrames.isEmpty)
             }
         }
+    }
+
+    func testNoActionsPreservesCompactFooterHeight() throws {
+        var task = WorkTask(
+            id: "compact-footer", productID: "fixture", projectID: nil,
+            kind: "chore", name: "Compact footer", description: "", status: "in_review",
+            priority: "medium", ordinal: nil, prURL: nil,
+            deletedAt: nil, createdAt: "", updatedAt: ""
+        )
+        task.shortID = 1234
+        for prURL in [nil, "https://github.com/spinyfin/mono/pull/3040"] {
+            task.prURL = prURL
+            let snapshot = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: .review))
+            let footer = WorkBoardCardFooter(slice: WorkBoardCardFooterSlice(snapshot: snapshot))
+            XCTAssertEqual(NSHostingView(rootView: footer.frame(width: 252)).fittingSize.height, 16, accuracy: 0.5)
+        }
+        var fixture = Fixture(name: "compact-no-actions", inRevision: false, review: false, rollups: false)
+        let plain = try render(fixture)
+        fixture.mergeOnly = true
+        fixture.name = "compact-merge-only"
+        let merge = try render(fixture)
+        XCTAssertEqual(merge.height - plain.height, 8, accuracy: 0.5)
     }
 
     func testCompactMergeRequestKeepsIconDimensions() {

@@ -103,7 +103,7 @@ struct WorkBoardCardFooter: View, @MainActor Equatable {
                 }
                 if let id = slice.shortID { shortIDLabel(id) }
             }
-            .frame(minHeight: 24)
+            .frame(minHeight: (actions?.hasActions ?? false) ? 24 : 16)
         }
     }
 }
