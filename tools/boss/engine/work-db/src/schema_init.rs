@@ -1378,6 +1378,21 @@ mod floor_tests {
             super::super::question_dedup::MIGRATION_ID,
             Box::new(|c| super::super::question_dedup::migrate(c).unwrap()),
         ));
+        steps.push((
+            "20261203_0721_pr_head_observation_generation",
+            Box::new(|c| {
+                c.execute_batch(
+                    "ALTER TABLE tasks ADD COLUMN pr_head_observation_generation INTEGER NOT NULL DEFAULT 0;
+                    CREATE TRIGGER IF NOT EXISTS tasks_pr_head_observation_generation
+                    AFTER UPDATE OF pr_head_sha, ci_required_state, pr_status_observed_at ON tasks
+                    BEGIN
+                        UPDATE tasks SET pr_head_observation_generation = pr_head_observation_generation + 1
+                        WHERE id = NEW.id;
+                    END;",
+                )
+                .unwrap();
+            }),
+        ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {
             apply(&expected);

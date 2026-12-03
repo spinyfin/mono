@@ -297,6 +297,7 @@ fn apply_verdict(db: &WorkDb, proposal_id: &str, freshness: PreMergeTargetFreshn
         proposal_id,
         &FakePrStateChecker::always(PrOpenState::Open),
         ReviewVerdictObservation {
+            head_observation_generation: db.pr_head_observation_generation(&inputs.cycle_root_id).unwrap(),
             inputs,
             freshness: Some(freshness),
             deletions,

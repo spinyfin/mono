@@ -802,6 +802,7 @@ fn apply_verdict_superseding_before_commit(
 ) -> anyhow::Result<Option<String>> {
     let inputs = db.review_verdict_comparison(proposal_id)?;
     let observation = crate::work::ReviewVerdictObservation {
+        head_observation_generation: db.pr_head_observation_generation(&inputs.cycle_root_id).unwrap(),
         inputs,
         freshness: Some(crate::work::PreMergeTargetFreshness::Current),
         deletions: Some(Vec::new()),

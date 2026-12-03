@@ -478,6 +478,24 @@ const PRODUCERS: &[Producer] = &[
         seed: seed_stuck_todo_execution,
         nominated: |db| db.promote_todo_autostart_stuck_executions().unwrap(),
     },
+    Producer {
+        name: "reviewed-head CI refresh (list_reviewed_heads_awaiting_ci)",
+        stance: Stance::Excludes,
+        seed: |db, product| {
+            let id = seed_in_review(db, product);
+            set_row(
+                db,
+                &id,
+                "pr_head_sha = 'reviewed-head', last_reviewed_sha = 'reviewed-head', ci_required_state = NULL",
+            );
+            id
+        },
+        nominated: |db| {
+            ids(db.list_reviewed_heads_awaiting_ci().unwrap(), |c| {
+                c.work_item_id.clone()
+            })
+        },
+    },
     // Listings shared with recording facts: still nominate a parked row; the
     // consumer withholds the upkeep half (see `boss_engine_merge_poller`).
     Producer {

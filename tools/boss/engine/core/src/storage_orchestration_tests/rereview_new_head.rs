@@ -104,8 +104,8 @@ fn revision_pushes_head_b(db: &WorkDb, revision: &str) {
     .unwrap();
 }
 
-#[test]
-fn clean_rereview_of_the_revision_head_leaves_ai_review_and_reaches_ready() {
+#[tokio::test]
+async fn clean_rereview_of_the_revision_head_leaves_ai_review_and_reaches_ready() {
     let (_dir, db) = open_db();
     let (root, revision) = findings_at_head_a(&db);
     revision_pushes_head_b(&db, &revision);
@@ -127,10 +127,35 @@ fn clean_rereview_of_the_revision_head_leaves_ai_review_and_reaches_ready() {
     assert!(badge.tooltip.contains(HEAD_B), "{badge:?}");
     assert_eq!(after.review_section, Some(ReviewSection::Pending));
 
-    // The poller reports CI for HEAD_B.
-    raw(&db)
-        .execute("UPDATE tasks SET ci_required_state = 'success' WHERE id = ?1", [&root])
-        .unwrap();
+    // Keep a different product active and drive the actual tier selection and full probe.
+    let active_product = crate::test_support::create_test_product_named(&db, "Other");
+    let state = crate::merge_poller::PassState::default();
+    state.set_active_products(Some(std::collections::HashSet::from([active_product.id])));
+    let probe = crate::merge_poller::tests::StubProbe::new();
+    probe.set_with_base_head(
+        PR_URL,
+        crate::merge_poller::PrLifecycleState::Open(crate::merge_poller::OpenPrStatus::clean()),
+        "base",
+        HEAD_B,
+    );
+    crate::merge_poller::run_one_pass_tracked(
+        &db,
+        probe.as_ref(),
+        &crate::merge_poller::test_support::RecordingPublisher::default(),
+        crate::merge_poller::SweepHandlers {
+            cube_client: None,
+            completion_handler: None,
+            host: None,
+            parked_ids: None,
+        },
+        &state,
+        std::time::Duration::MAX,
+    )
+    .await;
+    assert_eq!(
+        stored_head_and_ci(&db, &root),
+        (Some(HEAD_B.to_owned()), Some("success".to_owned()))
+    );
     let ready = card(&db, &root);
     assert_eq!(ready.ai_review_state.as_deref(), Some("reviewed_all_clear"));
     assert_eq!(ready.review_section, Some(ReviewSection::Ready));
@@ -168,20 +193,27 @@ fn verdict_apply_does_not_replace_a_head_the_poller_recorded_since() {
     let (_dir, db) = open_db();
     let (root, revision) = findings_at_head_a(&db);
     revision_pushes_head_b(&db, &revision);
-    // Between the apply's live check (which saw HEAD_B) and its commit, the
-    // poller observed a later push no review batch has seen yet.
-    raw(&db)
-        .execute(
-            "UPDATE tasks SET pr_head_sha = 'head-c', ci_required_state = 'pending' WHERE id = ?1",
-            [&root],
-        )
-        .unwrap();
-
     let (_, proposal) = stage_clean_verdict_with_key(&db, &root, HEAD_B, "verdict-2");
-    apply_review_verdict(&db, &proposal, &checker_at(HEAD_B)).unwrap();
+    let inputs = db.review_verdict_comparison(&proposal).unwrap();
+    let observation = crate::work::ReviewVerdictObservation {
+        head_observation_generation: db.pr_head_observation_generation(&root).unwrap(),
+        inputs,
+        freshness: Some(crate::work::PreMergeTargetFreshness::Current),
+        deletions: Some(Vec::new()),
+        revision_gate_bar: Default::default(),
+    };
+    db.test_apply_observed_review_verdict_proposal_before_commit(&proposal, &checker_at(HEAD_B), observation, || {
+        // The force-push restores a previously reviewed SHA after the live check.
+        db.set_pr_status_observation(&root, "mergeable", None, Some(HEAD_A), "2026-12-03T18:00:00Z")
+            .unwrap();
+        raw(&db)
+            .execute("UPDATE tasks SET ci_required_state = 'success' WHERE id = ?1", [&root])
+            .unwrap();
+    })
+    .unwrap();
 
     assert_eq!(
         stored_head_and_ci(&db, &root),
-        (Some("head-c".to_owned()), Some("pending".to_owned()))
+        (Some(HEAD_A.to_owned()), Some("success".to_owned()))
     );
 }

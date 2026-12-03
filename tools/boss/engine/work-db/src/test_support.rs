@@ -139,6 +139,7 @@ pub fn apply_review_verdict_without_freshness(
         checker,
         super::review_verdict_apply::ReviewVerdictObservation {
             inputs: db.review_verdict_comparison(proposal_id)?,
+            head_observation_generation: 0,
             freshness: None,
             deletions: Some(vec![]),
             revision_gate_bar: Default::default(),
