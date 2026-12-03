@@ -1639,6 +1639,16 @@ pub enum FrontendEvent {
         workspace_path: String,
         lease_id: String,
     },
+    /// Response to [`FrontendRequest::SetReviewDrivers`] and
+    /// [`FrontendRequest::GetReviewDrivers`], and published on
+    /// `TOPIC_REVIEW_DRIVERS` to subscribed sessions after a successful set.
+    /// `current` is the stored pair; `eligible` is the sorted list of
+    /// review-capable drivers that may occupy a slot.
+    #[worker(passthrough)]
+    ReviewDriversResult {
+        current: ReviewDrivers,
+        eligible: Vec<String>,
+    },
     /// Response to [`FrontendRequest::GetReviewGuideSummary`]. `None` when
     /// no comparison has been captured for this root task yet — distinct
     /// from an unknown/deleted root task, which replies `WorkError`.

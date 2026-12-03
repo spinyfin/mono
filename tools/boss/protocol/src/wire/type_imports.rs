@@ -86,6 +86,7 @@ pub(super) use crate::types::RemoveDependencyInput;
 pub(super) use crate::types::RequestExecutionInput;
 pub(super) use crate::types::ResolveProjectDesignDocOutput;
 pub(super) use crate::types::ResolvedComment;
+pub(super) use crate::types::ReviewDrivers;
 pub(super) use crate::types::ReviewGuideAttempt;
 pub(super) use crate::types::ReviewGuideSummary;
 pub(super) use crate::types::ReviewGuideVersion;
@@ -112,17 +113,4 @@ pub(super) use crate::types::WorkRun;
 pub(super) use crate::types::WorkerContextBundle;
 pub(super) use crate::types::WorkerProposal;
 
-pub(super) fn default_pool_size() -> i64 {
-    1
-}
-
-/// Serde default for [`super::FrontendRequest::ProbeRun`]'s `interrupt` field.
-///
-/// `true`, so a payload written before the field existed gets the
-/// interrupting behaviour rather than the old wait-for-a-boundary one. That
-/// direction is deliberate: the boundary-only path is the one that silently
-/// lost probes, so an unspecified request must not opt into it by accident.
-pub(super) fn default_probe_interrupt() -> bool {
-    true
-}
 pub(super) use crate::types::WorkerTierDenial;

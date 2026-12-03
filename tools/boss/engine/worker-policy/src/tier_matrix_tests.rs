@@ -247,6 +247,9 @@ fn seed(variant: &str) -> serde_json::Value {
         }),
         "EngineResponse" => json!({"type": tag, "response": {"kind": "focus_worker_pane", "result": {"Ok": {}}}}),
         "CoordinatorChat" => json!({"type": tag, "op": "fetch", "after_seq": 0}),
+        // `[String; 2]` is not among the synthesizer candidates (`[]` is the
+        // only array), so a valid pair has to be seeded.
+        "SetReviewDrivers" => json!({"type": tag, "drivers": {"drivers": ["claude", "codex"]}}),
         _ => json!({ "type": tag }),
     }
 }

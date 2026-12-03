@@ -430,6 +430,17 @@ mod tests {
         );
         assert!(legacy_prompt.contains("grok did not report"));
         assert!(legacy_prompt.contains("reported role: `claude`, `codex`"));
+
+        let agy_prompt = super::render_supervisor_initial_prompt(
+            &ReviewBriefPacket::from_task("Review change", "Inspect the implementation."),
+            &destination,
+            &reports,
+            &[SupervisorSourceRole::Claude, SupervisorSourceRole::Agy],
+            "org/repo",
+        );
+        assert!(agy_prompt.contains("agy did not report"));
+        assert!(agy_prompt.contains("### claude reviewer"));
+        assert!(agy_prompt.contains("### codex reviewer"));
     }
 
     #[test]
@@ -456,6 +467,31 @@ mod tests {
         assert!(!prompt.contains("did not report"));
         assert!(prompt.contains("### grok reviewer"));
         assert!(prompt.contains("reported role: `claude`, `codex`, `grok`"));
+    }
+
+    #[test]
+    fn supervisor_prompt_renders_an_agy_leaf_report() {
+        let destination = ReviewerReportDestination::builder()
+            .batch_id("rvb_1")
+            .pr_url("https://github.com/org/repo/pull/7")
+            .target_sha("head_7")
+            .phase(boss_protocol::ReviewBatchPhase::PreMerge)
+            .body_path("/tmp/boss-worker-output/exec_sup.verdict.json")
+            .build();
+        let reports = vec![
+            sample_report(SupervisorSourceRole::Claude),
+            sample_report(SupervisorSourceRole::Agy),
+        ];
+        let prompt = render_supervisor_initial_prompt(
+            "Review change",
+            "Inspect the implementation.",
+            &destination,
+            &reports,
+            "org/repo",
+        );
+        assert!(prompt.contains("### agy reviewer"));
+        assert!(prompt.contains("\"id\": \"agy-1\""));
+        assert!(!prompt.contains("did not report"));
     }
 
     #[test]

@@ -11,6 +11,9 @@ pub use topics::*;
 mod envelope;
 pub use envelope::{FrontendEventEnvelope, FrontendRequestEnvelope, TaskListQuery, UnpopulatePreservedTask};
 
+mod request_defaults;
+use request_defaults::{default_pool_size, default_probe_interrupt};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FrontendRequest {
@@ -910,6 +913,9 @@ pub enum FrontendRequest {
         #[serde(default)]
         refresh: bool,
     },
+
+    /// Read the pre-merge reviewer pair. Replies with [`FrontendEvent::ReviewDriversResult`].
+    GetReviewDrivers,
 
     /// One immutable review-guide version's full Markdown content, by id.
     /// Fetched only when a viewer actually opens the guide — board/task
@@ -2614,6 +2620,13 @@ pub enum FrontendRequest {
         input: SetProjectDesignDocInput,
     },
 
+    /// Persist two distinct registered review-capable drivers for newly dispatched pre-merge batches.
+    /// Batches already collecting keep their persisted members.
+    /// Replies with [`FrontendEvent::ReviewDriversResult`].
+    SetReviewDrivers {
+        drivers: ReviewDrivers,
+    },
+
     /// Set one per-installation setting. The engine persists to
     /// `settings.toml` atomically; consumer-side reads see the new
     /// value the moment this returns. The reply
@@ -2936,21 +2949,12 @@ pub enum FrontendRequest {
         authorization: bool,
     },
 
-    /// Snapshot every engine worker pool's (main, automation, review)
-    /// own claimed-slot bookkeeping — capacity, idle count, and each
-    /// held slot's `worker_id → execution_id` mapping — cross-referenced
-    /// against `LiveWorkerStateRegistry` so a claim with no backing live
-    /// worker is flagged. Read-only. This is the diagnostic surface for
-    /// "pool reports N/M busy but `bossctl agents list` shows fewer live
-    /// workers": before this existed, diagnosing a leaked claim required
-    /// manually diffing `agents list` against `pool_capacity` from
-    /// `dispatch.jsonl` rejections.
+    /// Read-only main/automation/review pool capacity, idle counts, and `worker_id → execution_id` claims.
+    /// Flags claims absent from `LiveWorkerStateRegistry`, diagnosing disagreements between
+    /// `bossctl agents list` and `pool_capacity` in `dispatch.jsonl` rejections.
     WorkerPoolSummary,
 
-    /// Snapshot the cube workspace pool. Proxies to
-    /// `cube --json workspace list`; the engine adds no editorial — the
-    /// returned vector mirrors cube's view, optionally annotated with
-    /// the engine's own knowledge of which leases back which executions.
+    /// Snapshot `cube --json workspace list` without editorial, optionally annotated with known lease/execution links.
     WorkspacePoolSummary,
 }
 

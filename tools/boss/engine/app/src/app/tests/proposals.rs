@@ -26,6 +26,7 @@ use boss_protocol::{
 };
 use serde_json::{Value, json};
 
+mod agy_review_loop;
 mod gated_answer;
 mod review_guide_loop;
 
