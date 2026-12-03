@@ -20,7 +20,8 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
     var onRevealFindings: (() -> Void)? = nil
     var onRevealRevision: (() -> Void)? = nil
     var onRevisionHover: ((Bool) -> Void)? = nil
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// Optional counter for tooltip-bearing button body evaluations.
+    var didEvaluateStatus: ((WorkCardStatus.Kind) -> Void)? = nil
     @State private var presented: WorkCardStatus.Kind?
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.statuses == rhs.statuses }
@@ -28,61 +29,92 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
     var body: some View {
         HStack(spacing: 12) {
             ForEach(statuses) { status in
-                Button { presented = status.id } label: {
-                    Image(systemName: status.symbol)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(status.tone.color)
-                        // The default layer pulse leaves filled enclosed glyphs visually static.
-                        // Pulse the whole symbol consistently for every progress status.
-                        .symbolEffect(.pulse.wholeSymbol, options: .repeating, isActive: status.tone == .progress && !reduceMotion)
-                        .overlay(alignment: .topTrailing) {
-                            if let position = status.position {
-                                Text(String(position)).font(.system(size: 8, weight: .bold))
-                                    .padding(2).background(.background, in: Circle()).offset(x: 5, y: -5)
-                            }
-                        }
-                        .frame(width: 24, height: 18)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help(status.summary)
-                .accessibilityLabel(status.summary)
-                .accessibilityHint("Show status details")
-                .popover(isPresented: Binding(
-                    get: { presented == status.id },
-                    set: { if !$0 { presented = nil } }
-                )) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Label(status.summary, systemImage: status.symbol)
-                            .font(.headline)
-                            .foregroundStyle(status.tone.color)
-                        if !status.detail.isEmpty && status.detail != status.summary {
-                            Text(status.detail).font(.caption).textSelection(.enabled)
-                        }
-                        ForEach(status.builds, id: \.url) { build in
-                            Link(build.name, destination: build.url)
-                        }
-                        if let url = status.link {
-                            Link(status.linkTitle, destination: url)
-                        }
-                        if status.id == .worker, status.tone != .neutral, let onFocusAgent {
-                            Button("View agent") { presented = nil; onFocusAgent() }
-                        }
-                        if status.id == .aiReview, let onRevealFindings {
-                            Button("Read findings") { presented = nil; onRevealFindings() }
-                        }
-                        if status.id == .revision, status.tone != .neutral, let onRevealRevision {
-                            Button("Show revisions") { presented = nil; onRevealRevision() }
-                        }
-                    }
-                    .padding(14)
-                    .frame(width: 320, alignment: .leading)
-                }
-                .onHover { hovering in
-                    if status.id == .revision && status.tone != .neutral { onRevisionHover?(hovering) }
-                }
+                WorkBoardCardStatusButton(
+                    status: status, isPresented: presented == status.id, presented: $presented,
+                    onFocusAgent: onFocusAgent, onRevealFindings: onRevealFindings,
+                    onRevealRevision: onRevealRevision, onRevisionHover: onRevisionHover,
+                    didEvaluateStatus: didEvaluateStatus
+                )
+                .equatable()
             }
             Spacer(minLength: 0)
+        }
+    }
+}
+
+/// A live worker status changes frequently. Compare each icon separately so
+/// rebuilding that status does not rebuild its siblings' native help modifiers.
+/// Keep the row's shared popover selection; action closures follow the row's
+/// existing equality convention and do not participate in rendering equality.
+private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
+    let status: WorkCardStatus
+    let isPresented: Bool
+    @Binding var presented: WorkCardStatus.Kind?
+    let onFocusAgent: (() -> Void)?
+    let onRevealFindings: (() -> Void)?
+    let onRevealRevision: (() -> Void)?
+    let onRevisionHover: ((Bool) -> Void)?
+    let didEvaluateStatus: ((WorkCardStatus.Kind) -> Void)?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.status == rhs.status && lhs.isPresented == rhs.isPresented
+    }
+
+    var body: some View {
+        let _ = didEvaluateStatus?(status.id)
+        Button { presented = status.id } label: {
+            Image(systemName: status.symbol)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(status.tone.color)
+                // The default layer pulse leaves filled enclosed glyphs visually static.
+                // Pulse the whole symbol consistently for every progress status.
+                .symbolEffect(.pulse.wholeSymbol, options: .repeating, isActive: status.tone == .progress && !reduceMotion)
+                .overlay(alignment: .topTrailing) {
+                    if let position = status.position {
+                        Text(String(position)).font(.system(size: 8, weight: .bold))
+                            .padding(2).background(.background, in: Circle()).offset(x: 5, y: -5)
+                    }
+                }
+                .frame(width: 24, height: 18)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(status.summary)
+        .accessibilityLabel(status.summary)
+        .accessibilityHint("Show status details")
+        .popover(isPresented: Binding(
+            get: { isPresented },
+            set: { if !$0 { presented = nil } }
+        )) {
+            VStack(alignment: .leading, spacing: 10) {
+                Label(status.summary, systemImage: status.symbol)
+                    .font(.headline)
+                    .foregroundStyle(status.tone.color)
+                if !status.detail.isEmpty && status.detail != status.summary {
+                    Text(status.detail).font(.caption).textSelection(.enabled)
+                }
+                ForEach(status.builds, id: \.url) { build in
+                    Link(build.name, destination: build.url)
+                }
+                if let url = status.link {
+                    Link(status.linkTitle, destination: url)
+                }
+                if status.id == .worker, status.tone != .neutral, let onFocusAgent {
+                    Button("View agent") { presented = nil; onFocusAgent() }
+                }
+                if status.id == .aiReview, let onRevealFindings {
+                    Button("Read findings") { presented = nil; onRevealFindings() }
+                }
+                if status.id == .revision, status.tone != .neutral, let onRevealRevision {
+                    Button("Show revisions") { presented = nil; onRevealRevision() }
+                }
+            }
+            .padding(14)
+            .frame(width: 320, alignment: .leading)
+        }
+        .onHover { hovering in
+            if status.id == .revision && status.tone != .neutral { onRevisionHover?(hovering) }
         }
     }
 }
