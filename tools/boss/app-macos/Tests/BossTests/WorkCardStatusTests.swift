@@ -154,11 +154,52 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(status(task, .merge).tone, .attention, "Failed resolution must outrank a leftover deferred flag")
     }
 
+    func testUnrequestedMergeUsesOnlyReportedMergeability() {
+        var task = task()
+        for raw in [nil, "unknown", "computing", "future_state", "clean", "blocked"] as [String?] {
+            task.prMergeableState = raw
+            let merge = status(task, .merge)
+            XCTAssertEqual(merge.tone, .neutral, raw ?? "nil")
+            XCTAssertEqual(merge.summary, "Merge: mergeability unknown")
+            XCTAssertTrue(merge.detail.contains("Merge has not been requested yet."))
+        }
+        task.prMergeableState = "mergeable"
+        let merge = status(task, .merge)
+        XCTAssertEqual(merge.tone, .good)
+        XCTAssertEqual(merge.symbol, "arrow.triangle.branch")
+        XCTAssertEqual(merge.summary, "Merge: no conflicts")
+        XCTAssertTrue(merge.detail.contains("Merge has not been requested yet."))
+        XCTAssertEqual(merge.link?.absoluteString, task.prURL)
+        task.prURL = nil
+        XCTAssertEqual(status(task, .merge).tone, .neutral)
+        XCTAssertEqual(status(task, .merge).summary, "Merge: no pull request")
+    }
+
+    func testReportedMergeabilityDoesNotChangeExistingMergeRequests() {
+        var task = task()
+        task.prMergeableState = "mergeable"
+        for state in ["active", "needs_review", "lapsed", "invalidated"] {
+            task.mergeIntent = .init(status: state)
+            let merge = status(task, .merge)
+            XCTAssertEqual(merge.tone, state == "active" ? .progress : .neutral)
+            XCTAssertEqual(merge.summary, state == "active" ? "Merge: requested, waiting for readiness" : "Merge: not requested")
+        }
+        task.mergeIntent = nil
+        task.mergeBlockingState = .init(kind: MergeBlockingKind.queueRejectedCi,
+            badgeLabel: "CI", statusLine: "CI failed", tooltip: "Build failed")
+        XCTAssertEqual(status(task, .merge).tone, .neutral)
+        XCTAssertEqual(status(task, .merge).summary, "Merge: not requested")
+        task.mergeBlockingState = nil
+        task.mergeQueueDetail = #"{"state":"merged"}"#
+        XCTAssertEqual(status(task, .merge).summary, "Merge: merged")
+        XCTAssertEqual(status(task, .merge).tone, .good)
+    }
+
     func testMergeResolutionQueueReadinessAndUnknownCompletion() {
         var task = task()
         XCTAssertEqual(status(task, .merge).tone, .neutral)
         task.prMergeableState = "mergeable"
-        XCTAssertEqual(status(task, .merge).tone, .neutral)
+        XCTAssertEqual(status(task, .merge).tone, .good)
         task.mergeQueueState = "queued"
         XCTAssertEqual(status(task, .merge).summary, "Merge: in queue")
         XCTAssertEqual(status(task, .merge).tone, .progress)
@@ -172,7 +213,7 @@ final class WorkCardStatusTests: XCTestCase {
         task.mergeBlockingState = nil
         task.mergeQueueState = nil
         task.status = "done"
-        XCTAssertEqual(status(task, .merge).tone, .neutral, "Closing a work item does not prove a PR merged")
+        XCTAssertEqual(status(task, .merge).summary, "Merge: no conflicts", "Closing a work item does not prove a PR merged")
     }
 
     func testWorkerIdentityActivityAndExit() {

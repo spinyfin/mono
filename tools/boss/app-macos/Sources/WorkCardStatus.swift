@@ -119,7 +119,11 @@ struct WorkCardStatus: Equatable, Identifiable {
         let resolving = blocking?.kind == MergeBlockingKind.resolvingConflict || task.mergeQueueState == "resolving_conflicts"
             || (context.column == .doing && task.status == "blocked" && task.blockedReason == "merge_conflict")
         var result = Self(id: .merge, tone: .neutral, symbol: symbol, summary: "Merge: not requested", link: pr)
-        guard pr != nil else { return result }
+        guard pr != nil else {
+            result.summary = "Merge: no pull request"
+            result.detail = "Merge has not been requested yet."
+            return result
+        }
         if let error = queue?.disarmError {
             result = Self(id: .merge, tone: .attention, symbol: "nosign", summary: "Merge: could not pause merging", detail: error)
         } else if queue?.state == "merged" {
@@ -161,6 +165,14 @@ struct WorkCardStatus: Equatable, Identifiable {
         }
         if let reviewState = task.reviewRequiredState {
             result.detail += "\n" + PrReviewIndicator(state: reviewState, detail: task.reviewRequiredDetail).tooltipText
+        }
+        // Preserve every requested/ended intent and queue outcome. Only an
+        // unrequested PR uses GitHub's structured conflict signal here.
+        if result.summary == "Merge: not requested" && task.mergeIntent == nil
+            && task.mergeQueueState == nil && queue == nil && blocking == nil {
+            result.tone = task.prMergeableState == "mergeable" ? .good : .neutral
+            result.summary = task.prMergeableState == "mergeable" ? "Merge: no conflicts" : "Merge: mergeability unknown"
+            result.detail = (["Merge has not been requested yet."] + [result.detail].filter { !$0.isEmpty }).joined(separator: "\n")
         }
         result.link = pr
         return result
