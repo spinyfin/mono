@@ -382,6 +382,9 @@ pub struct CoordinatorChatTurnBoundaryItem {
     pub origin: Option<CoordinatorChatTurnOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
+    /// Redacted source metadata, including sender and message body, encoded as JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_detail: Option<String>,
 }
 
 /// What triggered a coordinator turn.
@@ -533,6 +536,7 @@ mod tests {
             updated_seq: 45,
             ts_ms: 1_795_000_000_044,
             kind: CoordinatorChatItemKind::TurnBoundary(CoordinatorChatTurnBoundaryItem {
+                origin_detail: None,
                 agent_initiated: true,
                 error: None,
                 origin: Some(CoordinatorChatTurnOrigin::TaskNotification),

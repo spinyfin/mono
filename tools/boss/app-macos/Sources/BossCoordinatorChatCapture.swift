@@ -40,7 +40,9 @@ enum BossCoordinatorChatCapture {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
         let model = CoordinatorChatModel()
         let captureAgents = CommandLine.arguments.contains("--capture-background-agents")
-        if captureAgents || CommandLine.arguments.contains("--capture-foreground-agents") {
+        if CommandLine.arguments.contains("--capture-agent-messages") {
+            model.loadFixture(items: BossCoordinatorChatSourceFixtures.items())
+        } else if captureAgents || CommandLine.arguments.contains("--capture-foreground-agents") {
             BossCoordinatorChatAgentFixtures.load(
                 into: model, foreground: CommandLine.arguments.contains("--capture-foreground-agents")
             )

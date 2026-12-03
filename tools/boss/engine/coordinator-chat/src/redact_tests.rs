@@ -86,6 +86,7 @@ fn redacts_every_chat_item_kind_and_text_field() {
             updated_seq: 7,
             ts_ms: 7,
             kind: CoordinatorChatItemKind::TurnBoundary(CoordinatorChatTurnBoundaryItem {
+                origin_detail: Some(format!(r#"{{"name":"reporter","body":"{TEST_SECRET}"}}"#)),
                 agent_initiated: false,
                 origin: None,
                 stop_reason: Some(format!("err-{TEST_SECRET}")),

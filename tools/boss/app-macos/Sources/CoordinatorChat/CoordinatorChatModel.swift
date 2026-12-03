@@ -273,6 +273,8 @@ struct CoordinatorChatTurnBoundaryItem: Equatable, Sendable {
     let error: String?
     let origin: CoordinatorChatTurnOrigin?
     let stopReason: String?
+    var originDetail: String? = nil
+    var sourceHasResponse = false
 }
 
 /// Category of a notice item in the conversation timeline.
@@ -492,18 +494,26 @@ final class CoordinatorChatModel: ObservableObject {
     static let defaultPublishInterval: Duration = .milliseconds(125)
 
     @Published private(set) var generation: String?
-    @Published private(set) var items: [CoordinatorChatItem] = []
+    @Published private(set) var items: [CoordinatorChatItem] = [] {
+        didSet { cachedTranscriptItems = nil }
+    }
+    private var cachedTranscriptItems: [CoordinatorChatItem]?
 
     /// Items rendered in the transcript list. Context-usage updates are
     /// internal telemetry (surfaced in the status footer via `state.usage`)
     /// and must not appear as transcript rows.
     var transcriptItems: [CoordinatorChatItem] {
-        let agentIds = Set(items.compactMap { $0.agent?.sessionId })
-        return items.filter { item in
+        if let cachedTranscriptItems { return cachedTranscriptItems }
+        let agents = items.compactMap(\.agent)
+        let agentIds = Set(agents.map(\.sessionId))
+        let visible = items.filter { item in
             if case .usage = item.kind { return false }
             if let owner = item.owningAgentId, agentIds.contains(owner) { return false }
             return true
         }
+        let transcript = CoordinatorChatTurnSource.transcript(visible, agents: agents)
+        cachedTranscriptItems = transcript
+        return transcript
     }
     @Published private(set) var connectionState: CoordinatorChatConnectionState = .initial
     @Published private(set) var streamingDisplay: CoordinatorChatStreamingDisplay?
@@ -540,12 +550,6 @@ final class CoordinatorChatModel: ObservableObject {
     /// Explicit sends re-pin the transcript even while reading older replies.
     /// Echoes, reconnect retries and ordinary content updates must not do so.
     @Published private(set) var sendScrollVersion: UInt64 = 0
-
-    /// Coordinator message item ids belonging to an agent-initiated turn whose
-    /// `TurnBoundary` has reported `origin == .peer`. Computed as items arrive
-    /// so a peer turn's label appears once its origin lands at turn end (the origin
-    /// is only known then).
-    @Published private(set) var peerTurnMessageIDs: Set<String> = []
 
     /// Wired to `EngineClient` / `ChatViewModel`.
     var subscribe: ([String]) -> Void = { _ in }
@@ -1382,7 +1386,6 @@ final class CoordinatorChatModel: ObservableObject {
     ) {
         self.generation = generation
         self.items = Self.sortedDeduplicated(items)
-        self.peerTurnMessageIDs = Self.computePeerTurnMessageIDs(self.items)
         self.permissionAnswers = [:]
         self.acknowledgedPermissionAnswers = []
         self.connectionState = state
@@ -1476,7 +1479,6 @@ final class CoordinatorChatModel: ObservableObject {
         permissionAnswers = [:]
         pendingPermissionAnswerRequests = [:]
         acknowledgedPermissionAnswers = []
-        peerTurnMessageIDs = []
         lastSeq = 0
         lastFetchedSeq = 0
         hasCompletedInitialFetch = false
@@ -1522,7 +1524,6 @@ final class CoordinatorChatModel: ObservableObject {
             items.append(item)
             items.sort(by: Self.itemOrder)
         }
-        peerTurnMessageIDs = Self.computePeerTurnMessageIDs(items)
         lastSeq = max(lastSeq, item.updatedSeq)
         reconcileDeliveredSends()
         reconcilePermissionAnswers()
@@ -1656,7 +1657,6 @@ final class CoordinatorChatModel: ObservableObject {
             }
             items = byId.values.sorted(by: Self.itemOrder)
         }
-        peerTurnMessageIDs = Self.computePeerTurnMessageIDs(items)
         reconcileDeliveredSends()
         reconcilePermissionAnswers()
         awaitingPostReconnectFetch = false
@@ -1782,36 +1782,6 @@ final class CoordinatorChatModel: ObservableObject {
             byId[item.id] = item
         }
         return byId.values.sorted(by: itemOrder)
-    }
-
-    /// Identifies coordinator messages that belong to a turn whose closing
-    /// `TurnBoundary` has received `origin == .peer`.
-    private static func computePeerTurnMessageIDs(_ items: [CoordinatorChatItem]) -> Set<String> {
-        var result: Set<String> = []
-        for index in items.indices {
-            guard case let .turnBoundary(boundary) = items[index].kind,
-                  boundary.origin == .peer
-            else { continue }
-            var cursor = index - 1
-            while cursor >= 0 {
-                switch items[cursor].kind {
-                case .turnBoundary:
-                    cursor = -1
-                case let .message(msg):
-                    if msg.role == .operator || msg.role == .engine {
-                        cursor = -1
-                    } else {
-                        if msg.role == .coordinator {
-                            result.insert(items[cursor].id)
-                        }
-                        cursor -= 1
-                    }
-                default:
-                    cursor -= 1
-                }
-            }
-        }
-        return result
     }
 
     private static func cleanSendError(_ message: String) -> String {

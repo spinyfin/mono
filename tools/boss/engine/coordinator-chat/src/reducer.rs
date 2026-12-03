@@ -147,6 +147,8 @@ pub(crate) struct TurnOriginTracker {
     #[serde(default)]
     pub(crate) current_turn_origin_from_intent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) current_turn_origin_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_turn_boundary_idx: Option<usize>,
 }
 
@@ -499,6 +501,7 @@ impl ConversationReducer {
                     // it, so the queue must stay busy until its response.
                     self.queue_state.queue.on_wire_prompt_unbound(id);
                     self.wire.turns.current_turn_origin = None;
+                    self.wire.turns.current_turn_origin_detail = None;
                     self.wire.turns.current_turn_origin_from_intent = false;
                 }
                 self.recompute_phase();
@@ -970,6 +973,7 @@ impl ConversationReducer {
                     self.queue_state.queue.on_agent_turn_started(task_id);
                     self.wire.turns.last_turn_boundary_idx = None;
                     self.wire.turns.current_turn_origin = None;
+                    self.wire.turns.current_turn_origin_detail = None;
                     self.wire.turns.current_turn_origin_from_intent = false;
                     self.recompute_phase();
                 }
@@ -1408,11 +1412,17 @@ impl ConversationReducer {
         };
         self.state.usage = Some(summary.clone());
 
-        if let Some(origin_kind) = meta.pointer("/_claude~1origin/kind").and_then(Value::as_str) {
+        if let Some(source) = meta.get("_claude/origin") {
+            let origin_kind = source.get("kind").and_then(Value::as_str).unwrap_or("unknown");
             let origin = map_turn_origin(origin_kind);
+            let detail = Some(self.redactor.redact_str(&source.to_string()));
+            if origin == CoordinatorChatTurnOrigin::Unknown {
+                tracing::warn!(origin_kind = %self.redactor.redact_str(origin_kind), "Unrecognized coordinator turn source");
+            }
             if self.has_active_turn() {
                 if !self.wire.turns.current_turn_origin_from_intent {
                     self.wire.turns.current_turn_origin = Some(origin);
+                    self.wire.turns.current_turn_origin_detail = detail.clone();
                 }
             } else if let Some(idx) = self.wire.turns.last_turn_boundary_idx
                 && let Some(item) = self.items.items.get_mut(idx)
@@ -1420,6 +1430,7 @@ impl ConversationReducer {
                 && boundary.origin.is_none()
             {
                 boundary.origin = Some(origin);
+                boundary.origin_detail = detail;
                 item.updated_seq = record.seq;
                 delta.upserted_item_ids.push(item.id.clone());
             }
@@ -1474,6 +1485,7 @@ impl ConversationReducer {
         error: Option<String>,
         delta: &mut ReduceDelta,
     ) {
+        let origin_detail = self.wire.turns.current_turn_origin_detail.take();
         let item_id = format!("turn-{}", record.seq);
         let idx = self.insert_item(CoordinatorChatItem {
             id: item_id.clone(),
@@ -1482,6 +1494,7 @@ impl ConversationReducer {
             ts_ms: record.ts_ms,
             kind: CoordinatorChatItemKind::TurnBoundary(CoordinatorChatTurnBoundaryItem {
                 agent_initiated,
+                origin_detail,
                 origin,
                 stop_reason: self.redactor.redact_opt_str(stop_reason),
                 error: self.redactor.redact_opt_str(error),

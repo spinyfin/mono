@@ -75,7 +75,6 @@ struct CoordinatorChatPanel: View {
                                 agentItems: model.agentDescendants(of: item),
                                 coordinatorIsWaiting: item.agent.map { waitingAgentIds.contains($0.sessionId) } ?? false,
                                 generation: model.generation,
-                                isPeerAttributedTurn: model.peerTurnMessageIDs.contains(item.id),
                                 permissionAnswer: permissionAnswer(for: item),
                                 canAnswerPermission: canAnswerPermission(for: item),
                                 onAnswerPermission: { requestId, optionId in

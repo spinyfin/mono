@@ -15,6 +15,48 @@ impl ConversationReducer {
         )
     }
 
+    fn handle_incoming_agent_message(&mut self, record: &WireRecord, update: &Value, delta: &mut ReduceDelta) {
+        let sender_id = update["senderSessionId"].as_str().filter(|id| !id.trim().is_empty());
+        let sender = sender_id.map(|id| {
+            self.agent_index(id)
+                .and_then(|idx| match &self.items.items[idx].kind {
+                    CoordinatorChatItemKind::Agent(agent) => Some(agent.name.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| self.redactor.redact_str(id))
+        });
+        let text = update["content"]
+            .as_array()
+            .map(|content| {
+                content
+                    .iter()
+                    .filter_map(|block| block["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        if sender.is_none() {
+            tracing::warn!("Incoming coordinator session message has no senderSessionId");
+        }
+        self.flush_streams(record.seq, delta);
+        let id = format!("peer-{}", record.seq);
+        self.insert_item(CoordinatorChatItem {
+            id: id.clone(),
+            seq: record.seq,
+            updated_seq: record.seq,
+            ts_ms: record.ts_ms,
+            kind: CoordinatorChatItemKind::Message(
+                CoordinatorChatMessageItem::builder()
+                    .role(CoordinatorChatMessageRole::Peer)
+                    .text(self.redact_and_bound(&text))
+                    .maybe_message_id(update["messageId"].as_str().map(|id| self.redactor.redact_str(id)))
+                    .maybe_sender(sender)
+                    .build(),
+            ),
+        });
+        delta.upserted_item_ids.push(id);
+    }
+
     pub(super) fn handle_agent_session_update(
         &mut self,
         record: &WireRecord,
@@ -26,6 +68,17 @@ impl ConversationReducer {
         let owner = params["sessionId"].as_str().unwrap_or_default();
         // Unannounced sessions cannot own coordinator activity or lifecycle events.
         if self.is_child_session(owner) && self.agent_index(owner).is_none() {
+            return true;
+        }
+        // Native reports have an outgoing child view and an incoming parent
+        // view. Only the incoming root view belongs in the main transcript.
+        if kind == "session_message" {
+            if !self.is_child_session(owner)
+                && update["recipientSessionId"].as_str() == Some(owner)
+                && update["senderSessionId"].as_str() != Some(owner)
+            {
+                self.handle_incoming_agent_message(record, update, delta);
+            }
             return true;
         }
         if matches!(

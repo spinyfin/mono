@@ -181,13 +181,13 @@ final class CoordinatorChatToolRowTests: XCTestCase {
                 title: "ls", toolKind: .execute, input: nil, toolCallId: nil
             ))
         )
-        let base = CoordinatorChatItemRow(item: item, isPeerAttributedTurn: false)
+        let base = CoordinatorChatItemRow(item: item)
         let sending = CoordinatorChatItemRow(
-            item: item, isPeerAttributedTurn: false,
+            item: item,
             permissionAnswer: .sending(optionId: "allow-once")
         )
-        let available = CoordinatorChatItemRow(item: item, isPeerAttributedTurn: false, canAnswerPermission: true)
-        XCTAssertTrue(base == CoordinatorChatItemRow(item: item, isPeerAttributedTurn: false))
+        let available = CoordinatorChatItemRow(item: item, canAnswerPermission: true)
+        XCTAssertTrue(base == CoordinatorChatItemRow(item: item))
         XCTAssertFalse(base == sending)
         XCTAssertFalse(base == available)
     }
@@ -198,8 +198,8 @@ final class CoordinatorChatToolRowTests: XCTestCase {
             id: "tool-1", seq: 1, updatedSeq: 1, tsMs: 1,
             kind: .toolCall(makeTool())
         )
-        let disabled = CoordinatorChatItemRow(item: item, isPeerAttributedTurn: false, canAnswerPermission: false)
-        let enabled = CoordinatorChatItemRow(item: item, isPeerAttributedTurn: false, canAnswerPermission: true)
+        let disabled = CoordinatorChatItemRow(item: item, canAnswerPermission: false)
+        let enabled = CoordinatorChatItemRow(item: item, canAnswerPermission: true)
         XCTAssertTrue(disabled == enabled)
     }
 }
