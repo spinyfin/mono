@@ -57,6 +57,7 @@ fn clippy_manifest_parses_as_bazel_aspect() {
             "--@rules_rust//rust/settings:capture_clippy_output=true",
             "--@rules_rust//rust/settings:clippy_error_format=json",
             "--@rules_rust//rust/settings:clippy_flags={{severity_deny_flag}}",
+            r#"--remote_download_regex=.*\.clippy\.out$"#,
         ],
         "Clippy must inherit compilation mode and pipelining from ordinary builds"
     );
