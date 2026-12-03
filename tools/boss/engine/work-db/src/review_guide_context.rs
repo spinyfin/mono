@@ -36,6 +36,17 @@ impl WorkDb {
     /// pinned at `head_sha`. Errors when the root, the project it names, or
     /// any revision row cannot be read.
     pub fn review_guide_task_context(&self, root_task_id: &str, pr_url: &str, head_sha: &str) -> Result<GuideContext> {
+        self.review_guide_task_context_for_launch(root_task_id, pr_url, head_sha, false)
+    }
+
+    /// Gather context using the arm chosen for this launch, never live flags.
+    pub fn review_guide_task_context_for_launch(
+        &self,
+        root_task_id: &str,
+        pr_url: &str,
+        head_sha: &str,
+        slim: bool,
+    ) -> Result<GuideContext> {
         let conn = self.connect()?;
         let root = query_task(&conn, root_task_id)
             .with_context(|| format!("loading the originating task {root_task_id} for its review guide"))?
@@ -92,7 +103,7 @@ impl WorkDb {
                 Revision::builder()
                     .origin(revision_origin(&task.created_via))
                     .name(task.name)
-                    .description(task.description)
+                    .description(context_description(task.description, slim))
                     .status(task.status.as_str())
                     .produced_pinned_head(head_revision.as_deref() == Some(id.as_str()))
                     .build(),
@@ -101,7 +112,7 @@ impl WorkDb {
         revisions.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut project = match root.project_id.as_deref() {
-            Some(project_id) => Some(self.project_context(&conn, project_id, root_task_id)?),
+            Some(project_id) => Some(self.project_context(&conn, project_id, root_task_id, slim)?),
             None => None,
         };
         // Resolving the design document connects again; release this
@@ -112,10 +123,11 @@ impl WorkDb {
         }
 
         Ok(GuideContext::builder()
+            .slim_project(slim)
             .root(
                 RootTask::builder()
                     .name(root.name)
-                    .description(root.description)
+                    .description(context_description(root.description, slim))
                     .build(),
             )
             .revisions(revisions.into_iter().map(|(_, revision)| revision).collect())
@@ -128,6 +140,7 @@ impl WorkDb {
         conn: &Connection,
         project_id: &str,
         root_task_id: &str,
+        slim: bool,
     ) -> Result<boss_review_guide::Project> {
         let project = query_project(conn, project_id)
             .with_context(|| format!("loading project {project_id} for the review guide of task {root_task_id}"))?
@@ -139,28 +152,37 @@ impl WorkDb {
 
         // Declared dependencies say which pieces came before and after.
         let mut related: Vec<RelatedWork> = Vec::new();
+        let mut related_ids = HashSet::new();
         for (relation, sql) in [
             (
                 Relation::BuildsOn,
-                "SELECT t.name, t.status FROM work_item_dependencies d
+                "SELECT DISTINCT t.name, t.status, t.id FROM work_item_dependencies d
                  JOIN tasks t ON t.id = d.prerequisite_id
-                 WHERE d.dependent_id = ?1 AND d.relation = 'blocks' AND t.deleted_at IS NULL
+                 WHERE d.dependent_id = ?1 AND (d.relation = 'blocks' OR (?2 AND d.relation = 'merge_order')) AND t.deleted_at IS NULL
+                   AND (NOT ?2 OR t.project_id = ?3)
                  ORDER BY t.created_at",
             ),
             (
                 Relation::Enables,
-                "SELECT t.name, t.status FROM work_item_dependencies d
+                "SELECT DISTINCT t.name, t.status, t.id FROM work_item_dependencies d
                  JOIN tasks t ON t.id = d.dependent_id
-                 WHERE d.prerequisite_id = ?1 AND d.relation = 'blocks' AND t.deleted_at IS NULL
+                 WHERE d.prerequisite_id = ?1 AND (d.relation = 'blocks' OR (?2 AND d.relation = 'merge_order')) AND t.deleted_at IS NULL
+                   AND (NOT ?2 OR t.project_id = ?3)
                  ORDER BY t.created_at",
             ),
         ] {
             let mut stmt = conn.prepare(sql)?;
-            let rows = stmt.query_map([root_task_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            let rows = stmt.query_map(params![root_task_id, slim, project_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
             })?;
             for row in rows {
-                let (name, status) = row.with_context(|| format!("loading project work related to {root_task_id}"))?;
+                let (name, status, id) =
+                    row.with_context(|| format!("loading project work related to {root_task_id}"))?;
+                related_ids.insert(id);
                 related.push(
                     RelatedWork::builder()
                         .name(name)
@@ -171,17 +193,25 @@ impl WorkDb {
             }
         }
         let mut stmt = conn.prepare(
-            "SELECT name, status FROM tasks
+            "SELECT name, status, id FROM tasks
              WHERE project_id = ?1 AND id <> ?2 AND deleted_at IS NULL
-               AND kind NOT IN ('revision', 'design_postmortem') AND status <> 'archived'
+               AND (?3 OR (kind NOT IN ('revision', 'design_postmortem') AND status <> 'archived'))
              ORDER BY COALESCE(ordinal, 0), created_at",
         )?;
-        let rows = stmt.query_map(params![project_id, root_task_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        let rows = stmt.query_map(params![project_id, root_task_id, slim], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
         })?;
         for row in rows {
-            let (name, status) = row.with_context(|| format!("loading the tasks of project {project_id}"))?;
-            if !related.iter().any(|work| work.name == name) {
+            let (name, status, id) = row.with_context(|| format!("loading the tasks of project {project_id}"))?;
+            if if slim {
+                !related_ids.contains(&id)
+            } else {
+                !related.iter().any(|work| work.name == name)
+            } {
                 related.push(
                     RelatedWork::builder()
                         .name(name)
@@ -191,14 +221,27 @@ impl WorkDb {
                 );
             }
         }
-        related.truncate(MAX_RELATED_WORK);
+        if !slim {
+            related.truncate(MAX_RELATED_WORK);
+        }
 
         Ok(boss_review_guide::Project::builder()
+            .id(project_id)
             .name(project.name)
             .goal(project.goal)
-            .description(project.description)
+            .description(context_description(project.description, slim))
             .related_work(related)
             .build())
+    }
+
+    /// Compact context for a project-scoped implementation task, including both
+    /// directions of declared dependencies and the full sibling census.
+    pub fn slim_project_prompt_context(&self, project_id: &str, task_id: &str) -> Result<String> {
+        let conn = self.connect()?;
+        let mut project = self.project_context(&conn, project_id, task_id, true)?;
+        drop(conn);
+        project.design_doc = self.design_doc_reference(project_id)?;
+        Ok(boss_review_guide::render_slim_project(&project))
     }
 
     /// The design document as a sentence the guide worker can act on. A
@@ -221,10 +264,102 @@ impl WorkDb {
     }
 }
 
+fn context_description(description: String, slim: bool) -> String {
+    if slim {
+        boss_engine_storage_values::audit_text::strip_engine_audit_lines(&description)
+    } else {
+        description
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::{create_product, open_db};
+
+    #[test]
+    fn slim_context_counts_beyond_the_control_cap_and_strips_only_treated_notes() {
+        let (_dir, db) = open_db();
+        let product = create_product(&db);
+        let project = db
+            .create_project(CreateProjectInput {
+                product_id: product.clone(),
+                name: "Large project".into(),
+                description: Some("[doc-detector] no pointer".into()),
+                goal: Some("Ship the project".into()),
+                autostart: false,
+                no_design_task: true,
+                design_reasoning_effort_xhigh: false,
+            })
+            .unwrap();
+        let create = |name: &str| {
+            db.create_task(
+                CreateTaskInput::builder()
+                    .product_id(&product)
+                    .project_id(&project.id)
+                    .name(name)
+                    .description("Human brief.\n[doc-detector] no pointer\n[parking] audit trail")
+                    .build(),
+            )
+            .unwrap()
+        };
+        let root = create("Root");
+        for i in 0..45 {
+            let sibling = create(&format!("Sibling {i}"));
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET status='done', name='Duplicate name' WHERE id=?1",
+                    [&sibling.id],
+                )
+                .unwrap();
+        }
+        let control = db
+            .review_guide_task_context(&root.id, "https://github.com/acme/widget/pull/4", "head")
+            .unwrap();
+        let treated = db
+            .review_guide_task_context_for_launch(&root.id, "https://github.com/acme/widget/pull/4", "head", true)
+            .unwrap();
+        let rendered = boss_review_guide::render_guide_context(&treated);
+        assert!(
+            rendered.contains("45 other items in this project (45 done)"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Human brief."));
+        assert!(!rendered.contains("[doc-detector]"));
+        assert!(!rendered.contains("[parking]"));
+        assert!(!rendered.contains("Summary:"));
+        assert!(boss_review_guide::render_guide_context(&control).contains("[doc-detector] no pointer"));
+        assert_eq!(
+            control,
+            db.review_guide_task_context_for_launch(&root.id, "https://github.com/acme/widget/pull/4", "head", false)
+                .unwrap()
+        );
+
+        let prerequisite = create("Prerequisite");
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET name='Duplicate name' WHERE id=?1", [&prerequisite.id])
+            .unwrap();
+        let dependent = create("Dependent");
+        let conn = db.connect().unwrap();
+        for (before, after, relation) in [
+            (&prerequisite.id, &root.id, "blocks"),
+            (&prerequisite.id, &root.id, "merge_order"),
+            (&root.id, &dependent.id, "merge_order"),
+        ] {
+            conn.execute("INSERT INTO work_item_dependencies (prerequisite_id, dependent_id, relation, created_at) VALUES (?1,?2,?3,'1')", params![before, after, relation]).unwrap();
+        }
+        drop(conn);
+        let rendered = db.slim_project_prompt_context(&project.id, &root.id).unwrap();
+        assert!(
+            rendered.contains("Duplicate name (todo) — builds on (earlier piece)"),
+            "{rendered}"
+        );
+        assert_eq!(rendered.matches("builds on (earlier piece)").count(), 1);
+        assert!(rendered.contains("Dependent (todo) — enabled by this change (later piece)"));
+        assert!(rendered.contains("45 other items in this project (45 done)"));
+    }
 
     #[test]
     fn rendered_context_omits_work_item_kind_labels() {

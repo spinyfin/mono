@@ -633,6 +633,10 @@ fn outcome_facts_are_counted_per_family_up_to_the_merge() {
     assert_eq!(record.ci_fix_loops, 0, "ordinary revisions are not CI-fix loops");
     assert_eq!(record.review_batches, 2, "pre-merge batches, whatever their status");
     assert_eq!(
+        record.accepted_reviews, 1,
+        "only informative verdicts before merge count"
+    );
+    assert_eq!(
         record.findings, 3,
         "the accepted verdict before the merge; stale and later verdicts are not counted"
     );

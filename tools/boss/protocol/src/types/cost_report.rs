@@ -766,6 +766,9 @@ pub struct FamilyOutcomeMetrics {
     pub revisions_per_merged_pr: Option<f64>,
     pub review_batches_per_pr: Option<f64>,
     pub review_findings_per_pr: Option<f64>,
+    /// Findings per informative accepted review verdict; absent when no review completed.
+    #[serde(default)]
+    pub review_findings_per_review: Option<f64>,
     pub post_merge_followups_per_merged_pr: Option<f64>,
     /// Mean tokens over merged families whose every run was measured; `None`
     /// when no merged family is fully measured.
@@ -938,6 +941,9 @@ pub struct ExperimentOutcomeDeltas {
     pub review_batches_per_pr: Option<f64>,
     #[serde(default)]
     pub review_findings_per_pr: Option<f64>,
+    /// Findings per informative accepted review verdict; absent when no review completed.
+    #[serde(default)]
+    pub review_findings_per_review: Option<f64>,
     #[serde(default)]
     pub post_merge_followups_per_merged_pr: Option<f64>,
     #[serde(default)]
