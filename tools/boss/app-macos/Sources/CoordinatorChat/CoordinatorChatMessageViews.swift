@@ -11,6 +11,7 @@ import Textual
 struct CoordinatorChatItemRow: View, @MainActor Equatable {
     let item: CoordinatorChatItem
     var agentItems: [CoordinatorChatItem] = []
+    var coordinatorIsWaiting = false
     var generation: String? = nil
     let isPeerAttributedTurn: Bool
     /// This app's in-flight or failed answer to the item's permission request.
@@ -24,6 +25,7 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool {
         guard lhs.item == rhs.item
             && lhs.agentItems == rhs.agentItems
+            && lhs.coordinatorIsWaiting == rhs.coordinatorIsWaiting
             && lhs.generation == rhs.generation
             && lhs.isPeerAttributedTurn == rhs.isPeerAttributedTurn
             && lhs.permissionAnswer == rhs.permissionAnswer
@@ -47,10 +49,10 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
         case let .notice(notice):
             CoordinatorChatNoticeView(notice: notice)
         case let .agent(agent):
-            CoordinatorChatAgentRow(item: item, agent: agent, items: agentItems)
+            CoordinatorChatAgentRow(item: item, agent: agent, items: agentItems, coordinatorIsWaiting: coordinatorIsWaiting)
         case let .toolCall(tool):
             if let agent = CoordinatorChatAgentItem.legacy(tool) {
-                CoordinatorChatAgentRow(item: item, agent: agent, items: agentItems)
+                CoordinatorChatAgentRow(item: item, agent: agent, items: agentItems, coordinatorIsWaiting: coordinatorIsWaiting)
             } else {
                 CoordinatorChatToolRow(tool: tool)
             }

@@ -3,14 +3,14 @@ import Foundation
 /// Quiet capture of agent rows before and after coordinator turn completion.
 @MainActor
 enum BossCoordinatorChatAgentFixtures {
-    static func load(into model: CoordinatorChatModel) {
+    static func load(into model: CoordinatorChatModel, foreground: Bool = false) {
         let now = UInt64(Date().timeIntervalSince1970 * 1000)
         func item(_ id: String, _ seq: UInt64, _ kind: CoordinatorChatItemKind) -> CoordinatorChatItem {
             CoordinatorChatItem(id: id, seq: seq, updatedSeq: seq, tsMs: now - 42_000, kind: kind)
         }
         func agent(_ id: String, name: String, status: CoordinatorChatAgentStatus) -> CoordinatorChatItemKind {
             let activity: String = switch status {
-            case .running: "Read build output · running"
+            case .running: foreground ? "Search quota notices · running" : "Read build output · running"
             case .completed: "Inspect source files · completed"
             case .failed: "Could not start dependency check"
             case .stopped: "Stopped before first tool call"
@@ -19,7 +19,7 @@ enum BossCoordinatorChatAgentFixtures {
             return .agent(CoordinatorChatAgentItem(
                 sessionId: id, name: name, status: status, parentSessionId: nil,
                 endedTsMs: status == .running ? nil : now - 12_000,
-                latestActivity: activity
+                latestActivity: activity, launchMode: foreground ? .foreground : .background
             ))
         }
         func tool(_ id: String, owner: String, title: String, status: CoordinatorChatToolStatus) -> CoordinatorChatItemKind {
@@ -36,6 +36,25 @@ enum BossCoordinatorChatAgentFixtures {
                 nonExecutionKind: status == .failed ? "refused" : nil, output: output,
                 parentToolCallId: nil, toolName: "Agent"
             ))
+        }
+        if foreground {
+            model.loadFixture(items: [
+                item("question", 1, .message(CoordinatorChatMessageItem(
+                    role: .operator, text: "Find where quota notices live.",
+                    clientMessageId: nil, messageId: nil, sender: nil
+                ))),
+                item("agent-running", 2, agent("running", name: "Find where quota notices live", status: .running)),
+                item("tool-a", 3, tool("a", owner: "running", title: "Search quota notices", status: .inProgress)),
+            ], state: CoordinatorChatConnectionState(
+                authState: .authenticated, cancelRequested: false, lastSeq: 3, phase: .working,
+                supportsAsyncTasks: true, supportsBackgroundSubagents: true,
+                agentName: "claude-agent-acp", agentVersion: nil, mode: "auto", model: nil,
+                sessionId: "capture-agents", usage: nil
+            ))
+            model.loadSendFixture(draft: "", outgoing: [CoordinatorChatOutgoingMessage(
+                clientMessageId: "queued", text: "Also check the warning text.", status: .queued
+            )])
+            return
         }
         model.loadFixture(items: [
             item("agent-running", 1, agent("running", name: "Check the build and test results", status: .running)),

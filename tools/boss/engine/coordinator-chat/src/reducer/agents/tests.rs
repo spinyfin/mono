@@ -254,3 +254,87 @@ fn unannounced_session_traffic_never_becomes_coordinator_activity() {
     assert_eq!(reducer.in_progress_message(), stream);
     assert!(reducer.agent_index("missing").is_none());
 }
+
+#[test]
+fn launch_modes_and_late_updates_survive_snapshots_without_changing_lifecycle() {
+    for capability in [false, true] {
+        for mode in ["foreground", "background", "unknown", "future"] {
+            let mut reducer = ConversationReducer::new(CredentialRedactor::none());
+            reducer.state.supports_native_subagent_launch_mode = capability;
+            let frames = [
+                json!({"sessionUpdate":"subagent_spawned","subagentSessionId":"child","name":"Inspect source","launchMode":mode}),
+                json!({"sessionUpdate":"subagent_state_update","subagentSessionId":"child","state":"completed"}),
+                json!({"sessionUpdate":"subagent_launch_update","subagentSessionId":"child","launchMode":"foreground"}),
+            ];
+            for (index, frame) in frames.into_iter().enumerate() {
+                let record = WireRecord {
+                    seq: index as u64 + 1,
+                    ts_ms: 1000 * (index as u64 + 1),
+                    dir: Direction::FromAgent,
+                    line: update("root", frame).to_string(),
+                    invalid: None,
+                };
+                reducer.apply_record(&record);
+                let CoordinatorChatItemKind::Agent(agent) = &reducer.items()[0].kind else {
+                    panic!()
+                };
+                let expected = if !capability {
+                    CoordinatorChatAgentLaunchMode::Unknown
+                } else if index == 2 || mode == "foreground" {
+                    CoordinatorChatAgentLaunchMode::Foreground
+                } else if mode == "background" {
+                    CoordinatorChatAgentLaunchMode::Background
+                } else {
+                    CoordinatorChatAgentLaunchMode::Unknown
+                };
+                assert_eq!(agent.launch_mode, expected);
+                assert_eq!(
+                    agent.status,
+                    if index == 0 {
+                        CoordinatorChatAgentStatus::Running
+                    } else {
+                        CoordinatorChatAgentStatus::Completed
+                    }
+                );
+                assert_eq!(agent.ended_ts_ms, if index == 0 { None } else { Some(2000) });
+                assert_eq!(reducer.items().len(), 1);
+                let encoded = serde_json::to_vec(&reducer.snapshot()).unwrap();
+                reducer = ConversationReducer::from_snapshot(
+                    serde_json::from_slice(&encoded).unwrap(),
+                    CredentialRedactor::none(),
+                )
+                .unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn native_launch_capability_is_read_from_initialize_and_defaults_to_false() {
+    for capabilities in [json!([]), json!(["nativeSubagentLaunchMode"])] {
+        let mut reducer = ConversationReducer::new(CredentialRedactor::none());
+        let messages = [
+            (
+                Direction::ToAgent,
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}),
+            ),
+            (
+                Direction::FromAgent,
+                json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"_meta":{"jetbrains":{"air":{"capabilities":capabilities}}}}}),
+            ),
+        ];
+        for (index, (dir, message)) in messages.into_iter().enumerate() {
+            reducer.apply_record(&WireRecord {
+                seq: index as u64 + 1,
+                ts_ms: 1000,
+                dir,
+                line: message.to_string(),
+                invalid: None,
+            });
+        }
+        assert_eq!(
+            reducer.state.supports_native_subagent_launch_mode,
+            capabilities.as_array().unwrap().len() == 1
+        );
+    }
+}

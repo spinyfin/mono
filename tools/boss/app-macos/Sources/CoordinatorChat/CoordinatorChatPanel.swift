@@ -64,7 +64,8 @@ struct CoordinatorChatPanel: View {
     // MARK: - Conversation List
 
     private var conversationList: some View {
-        ScrollViewReader { proxy in
+        let waitingAgentIds = Set(model.waitingAgents.map(\.sessionId))
+        return ScrollViewReader { proxy in
             ZStack(alignment: .bottomTrailing) {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
@@ -72,6 +73,7 @@ struct CoordinatorChatPanel: View {
                             CoordinatorChatItemRow(
                                 item: item,
                                 agentItems: model.agentDescendants(of: item),
+                                coordinatorIsWaiting: item.agent.map { waitingAgentIds.contains($0.sessionId) } ?? false,
                                 generation: model.generation,
                                 isPeerAttributedTurn: model.peerTurnMessageIDs.contains(item.id),
                                 permissionAnswer: permissionAnswer(for: item),
@@ -93,6 +95,7 @@ struct CoordinatorChatPanel: View {
                         ForEach(model.outgoing) { message in
                             CoordinatorChatOutgoingRow(
                                 message: message,
+                                queuedLabel: model.queuedMessageLabel,
                                 onRetry: { model.retrySend(clientMessageId: message.clientMessageId) },
                                 onEdit: { model.editFailedSend(clientMessageId: message.clientMessageId) },
                                 onDismiss: { model.dismissFailedSend(clientMessageId: message.clientMessageId) }

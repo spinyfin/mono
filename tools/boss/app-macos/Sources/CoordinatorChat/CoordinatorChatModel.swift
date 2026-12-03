@@ -793,7 +793,9 @@ final class CoordinatorChatModel: ObservableObject {
             isConnected: isConnected,
             queuedCount: sendLedger.queuedCount,
             isStopPending: isStopPending,
-            runningAgentCount: runningAgentCount
+            unknownRunningAgentCount: unknownRunningAgentCount,
+            backgroundAgentCount: backgroundAgentCount,
+            isWaitingOnAgent: !waitingAgents.isEmpty
         )
     }
 

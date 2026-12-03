@@ -276,6 +276,7 @@ final class CoordinatorChatComposerNSTextView: NSTextView {
 /// pending, queued behind the running turn, or failed with a way back.
 struct CoordinatorChatOutgoingRow: View {
     let message: CoordinatorChatOutgoingMessage
+    var queuedLabel = "Queued — sent when the coordinator finishes its current turn"
     let onRetry: () -> Void
     let onEdit: () -> Void
     let onDismiss: () -> Void
@@ -329,7 +330,7 @@ struct CoordinatorChatOutgoingRow: View {
             }
             .accessibilityIdentifier("coordinator-chat-outgoing-pending")
         case .queued:
-            Label("Queued — sent when the coordinator finishes its current turn", systemImage: "clock")
+            Label(queuedLabel, systemImage: "clock")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

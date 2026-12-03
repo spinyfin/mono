@@ -63,6 +63,9 @@ pub struct CoordinatorChatConnectionState {
     #[serde(default)]
     #[builder(default)]
     pub supports_background_subagents: bool,
+    #[serde(default)]
+    #[builder(default)]
+    pub supports_native_subagent_launch_mode: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -401,6 +404,9 @@ pub struct CoordinatorChatUsage {
 pub struct CoordinatorChatAgentItem {
     pub session_id: String,
     pub name: String,
+    #[serde(default)]
+    #[builder(default)]
+    pub launch_mode: CoordinatorChatAgentLaunchMode,
     pub status: CoordinatorChatAgentStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
@@ -408,6 +414,17 @@ pub struct CoordinatorChatAgentItem {
     pub ended_ts_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_activity: Option<String>,
+}
+
+/// Launch mode reported by the adapter; never inferred from child lifetime.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordinatorChatAgentLaunchMode {
+    Foreground,
+    Background,
+    #[default]
+    #[serde(other)]
+    Unknown,
 }
 
 /// Lifecycle status; Unknown covers non-terminal or unrecognised adapter states.

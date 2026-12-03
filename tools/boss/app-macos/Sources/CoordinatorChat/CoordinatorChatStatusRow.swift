@@ -16,7 +16,9 @@ struct CoordinatorChatStatusSummary: Equatable, Sendable {
     }
 
     let activity: Activity
-    let runningAgentCount: Int
+    let unknownRunningAgentCount: Int
+    let backgroundAgentCount: Int
+    let isWaitingOnAgent: Bool
     /// Messages the engine accepted that the conversation has not shown yet.
     let queuedCount: Int
     let usage: CoordinatorChatUsage?
@@ -27,9 +29,13 @@ struct CoordinatorChatStatusSummary: Equatable, Sendable {
         isConnected: Bool,
         queuedCount: Int,
         isStopPending: Bool,
-        runningAgentCount: Int = 0
+        unknownRunningAgentCount: Int = 0,
+        backgroundAgentCount: Int = 0,
+        isWaitingOnAgent: Bool = false
     ) {
-        self.runningAgentCount = runningAgentCount
+        self.unknownRunningAgentCount = unknownRunningAgentCount
+        self.backgroundAgentCount = backgroundAgentCount
+        self.isWaitingOnAgent = isWaitingOnAgent
         self.queuedCount = queuedCount
         self.usage = connectionState.usage
         // claude-agent-acp v0.110.0 seeds size with DEFAULT_CONTEXT_WINDOW,
@@ -64,7 +70,7 @@ struct CoordinatorChatStatusSummary: Equatable, Sendable {
         case .disconnected: "Disconnected"
         case .starting: "Starting…"
         case .idle: "Idle"
-        case .working: "Working"
+        case .working: isWaitingOnAgent ? "Working (waiting on agent)" : "Working"
         case .waitingForPermission: "Waiting for permission"
         case .stopping: "Stopping…"
         case .failed: "Stopped"
@@ -77,7 +83,14 @@ struct CoordinatorChatStatusSummary: Equatable, Sendable {
     }
 
     var runningAgentsLabel: String? {
-        runningAgentCount > 0 ? "\(runningAgentCount) agent\(runningAgentCount == 1 ? "" : "s") running" : nil
+        var labels: [String] = []
+        if backgroundAgentCount > 0 {
+            labels.append("\(backgroundAgentCount) background agent\(backgroundAgentCount == 1 ? "" : "s") running")
+        }
+        if unknownRunningAgentCount > 0 {
+            labels.append("\(unknownRunningAgentCount) agent\(unknownRunningAgentCount == 1 ? "" : "s") running (launch mode unavailable)")
+        }
+        return labels.isEmpty ? nil : labels.joined(separator: " · ")
     }
 
     /// Stop applies while a turn is running or blocked on a permission answer,
