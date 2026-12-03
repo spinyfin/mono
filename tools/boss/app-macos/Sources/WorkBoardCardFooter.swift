@@ -96,11 +96,14 @@ struct WorkBoardCardFooter: View, @MainActor Equatable {
                 if slice.hasRevisionParentPRRow, slice.hasPRRow, let parent = slice.revisionParentPrUrl {
                     PRURLLink(urlString: parent, font: .caption, ambiguousRepoNames: slice.ambiguousRepoNames)
                 }
-                Spacer(minLength: 0)
-                if let actions { actions }
+                if let actions, actions.hasActions {
+                    actions
+                } else {
+                    Spacer(minLength: 0)
+                }
                 if let id = slice.shortID { shortIDLabel(id) }
             }
-            .frame(minHeight: 16)
+            .frame(minHeight: (actions?.hasActions ?? false) ? 24 : 16)
         }
     }
 }

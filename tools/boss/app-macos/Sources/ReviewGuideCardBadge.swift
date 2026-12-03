@@ -20,16 +20,14 @@ struct ReviewGuideCardBadge: View {
         HStack(spacing: 4) {
             if presentation.showsDocumentButton {
                 Button(action: onOpen) {
-                    Image(systemName: "doc.text.magnifyingglass")
-                        .font(.caption)
+                    FooterActionSymbol(systemName: "doc.text.magnifyingglass")
                         .foregroundStyle(presentation.kind == .refreshFailed ? Color.orange : Color.secondary)
                         .accessibilityLabel(presentation.accessibilityLabel)
                 }
                 .buttonStyle(.plain)
                 .help(presentation.tooltip)
             } else if presentation.kind == .failed {
-                Image(systemName: "exclamationmark.triangle")
-                    .font(.caption)
+                FooterActionSymbol(systemName: "exclamationmark.triangle")
                     .foregroundStyle(.orange)
                     .accessibilityLabel(presentation.accessibilityLabel)
                     .help(presentation.tooltip)
