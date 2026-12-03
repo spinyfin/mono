@@ -1593,87 +1593,101 @@ async fn retry_after_head_wait_timeout_arms_rebased_pr_without_rebasing_again() 
     assert_eq!(rebase.rebased_head_sha.as_deref(), Some("head-rebased"));
 }
 
-/// A Merge click must not retire an active `boss:withdraw` intent while its
-/// `cancelPullRequest` is still owed by the poller, and must refuse before
-/// force-pushing a rebase that could never be submitted.
+/// Pending withdrawal and conflict handoff both prevent another rebase.
+/// Only withdrawal asks for a retry; conflict resolution retains the request
+/// and resumes it automatically.
 #[tokio::test]
-async fn trunk_merge_refuses_before_rebasing_while_withdraw_cancel_is_pending() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/submitPullRequest"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-        .expect(0)
-        .mount(&server)
+async fn trunk_merge_preserves_pending_cancellation_before_rebasing() {
+    for stored_state in [
+        boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_WITHDRAW,
+        boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT,
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/submitPullRequest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let pr_url = "https://github.com/spinyfin/mono/pull/417";
+        let direct_executor = Arc::new(FakeDirectMergeExecutor::returning("head-rebased"));
+        let cube = RebaseCube::clean_pushed();
+        let probe = ScriptedMergeProbe::new(failing_probe(pr_url, "head-old", "BEHIND"), true)
+            .with_after_rebase_head("head-rebased");
+        let (state, _temp) = test_server(
+            trunk_client_for(server.uri()),
+            direct_executor.clone(),
+            cube.clone(),
+            probe.clone(),
+        );
+        let (_product_id, chore_id) =
+            seed_ci_blocked_chore(&state.work_db, "ci-trunk-withdraw-pending", pr_url, false, true);
+        let pending_intent = state
+            .work_db
+            .insert_trunk_merge_intent(
+                boss_work_db::TrunkMergeIntentInsertInput::builder()
+                    .work_item_id(&chore_id)
+                    .pr_url(pr_url)
+                    .pr_number(417)
+                    .repo("spinyfin/mono")
+                    .target_branch("main")
+                    .initial_trunk_state(stored_state)
+                    .build(),
+            )
+            .unwrap()
+            .expect("seeded pending cancellation");
+        let sink = make_session_sink();
+
+        handle_merge_when_ready(
+            dispatch_ctx(&state, &sink),
+            FrontendRequest::MergeWhenReady {
+                work_item_id: chore_id.clone(),
+                confirmed_revisions: vec![],
+            },
+        )
         .await;
 
-    let pr_url = "https://github.com/spinyfin/mono/pull/417";
-    let direct_executor = Arc::new(FakeDirectMergeExecutor::returning("head-rebased"));
-    let cube = RebaseCube::clean_pushed();
-    let probe = ScriptedMergeProbe::new(failing_probe(pr_url, "head-old", "BEHIND"), true)
-        .with_after_rebase_head("head-rebased");
-    let (state, _temp) = test_server(
-        trunk_client_for(server.uri()),
-        direct_executor.clone(),
-        cube.clone(),
-        probe.clone(),
-    );
-    let (_product_id, chore_id) =
-        seed_ci_blocked_chore(&state.work_db, "ci-trunk-withdraw-pending", pr_url, false, true);
-    let withdraw_intent = state
-        .work_db
-        .insert_trunk_merge_intent(
-            boss_work_db::TrunkMergeIntentInsertInput::builder()
-                .work_item_id(&chore_id)
-                .pr_url(pr_url)
-                .pr_number(417)
-                .repo("spinyfin/mono")
-                .target_branch("main")
-                .initial_trunk_state(boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_WITHDRAW)
-                .build(),
-        )
-        .unwrap()
-        .expect("seeded withdraw intent");
-    let sink = make_session_sink();
-
-    handle_merge_when_ready(
-        dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
-            work_item_id: chore_id.clone(),
-            confirmed_revisions: vec![],
-        },
-    )
-    .await;
-
-    let envelope = tokio::time::timeout(Duration::from_secs(5), sink.next())
-        .await
-        .unwrap()
-        .expect("expected refusal");
-    match envelope.payload {
-        FrontendEvent::WorkError { message } => {
-            assert!(
-                message.contains("still leaving the merge queue"),
-                "unexpected refusal message: {message}"
-            );
-            assert_plain_merge_message(&message);
+        let envelope = tokio::time::timeout(Duration::from_secs(5), sink.next())
+            .await
+            .unwrap()
+            .expect("expected merge response");
+        match envelope.payload {
+            FrontendEvent::WorkError { message } => {
+                assert_eq!(
+                    stored_state,
+                    boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_WITHDRAW
+                );
+                assert!(
+                    message.contains("still leaving the merge queue"),
+                    "unexpected refusal message: {message}"
+                );
+                assert_plain_merge_message(&message);
+            }
+            FrontendEvent::MergeWhenReadyAccepted { action, .. } => {
+                assert_eq!(
+                    stored_state,
+                    boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT
+                );
+                assert_eq!(action, "merge_request_recorded");
+            }
+            other => panic!("expected merge status, got {other:?}"),
         }
-        other => panic!("expected WorkError refusal, got {other:?}"),
+        assert_eq!(
+            cube.rebase_calls(),
+            0,
+            "pending cancellation must prevent another rebase"
+        );
+        let still_active = state
+            .work_db
+            .get_active_trunk_merge_intent(&chore_id)
+            .unwrap()
+            .expect("intent must remain active for the poller");
+        assert_eq!(still_active.id, pending_intent.id);
+        assert_eq!(still_active.last_trunk_state.as_deref(), Some(stored_state));
+        assert_eq!(still_active.submit_count, 1);
+        server.verify().await;
     }
-    assert_eq!(
-        cube.rebase_calls(),
-        0,
-        "refusal must happen before the rebase is pushed"
-    );
-    let still_active = state
-        .work_db
-        .get_active_trunk_merge_intent(&chore_id)
-        .unwrap()
-        .expect("boss:withdraw intent must remain active until poller cancels it");
-    assert_eq!(still_active.id, withdraw_intent.id);
-    assert_eq!(
-        still_active.last_trunk_state.as_deref(),
-        Some(boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_WITHDRAW)
-    );
-    server.verify().await;
 }
 
 fn move_card_to_in_review(db: &WorkDb, work_item_id: &str) {
