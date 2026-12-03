@@ -1155,35 +1155,52 @@ pub(crate) mod ci_log_reader_hooks {
     }
 }
 
-/// Fetch only the first failing job's control tail before scheduling.
-/// Detailed gathering happens at treated-worker launch, so flag-off mints
-/// retain their original API cost and log selection.
+/// Best-effort: fetch the tail of the first failing job's log and store it
+/// on the `ci_remediations` row so the worker revision directive can embed
+/// a concrete excerpt. Skips silently when no job id is available or the
+/// log fetch fails — the worker can always fetch the full log manually.
 ///
 /// `make_reader` is the injectable factory (production:
 /// [`crate::ci_log_reader::reader_for`]; tests: no-op or a recording fake).
+/// Callers must not hardcode CLI binary paths here — the factory owns
+/// provider dispatch and any test doubles.
 async fn fetch_and_store_log_excerpt(
     work_db: &WorkDb,
     attempt: &CiRemediation,
     failures: &[RequiredCheckFailure],
     make_reader: crate::ci_log_reader::CiLogReaderFactory,
 ) {
-    if let Some(failure) = failures.iter().find(|f| f.provider_job_id.is_some()) {
-        let reader = make_reader(failure.provider, &failure.target_url);
-        if let Ok(excerpt) = reader
-            .read_log_tail(failure.provider_job_id.as_deref().unwrap_or_default(), 100)
-            .await
-            && !excerpt.is_empty()
-            && let Err(err) = work_db.set_ci_remediation_log_excerpt(&attempt.id, &excerpt)
-        {
-            tracing::debug!(?err, "ci_watch: failed to store pre-spawn log excerpt");
+    let Some((first_with_job, job_id)) = failures
+        .iter()
+        .find_map(|f| f.provider_job_id.as_deref().map(|id| (f, id)))
+    else {
+        return;
+    };
+    // `BuildkiteLogReader` needs pipeline + build number to avoid `bk`
+    // resolving its pipeline from cwd (which fails outside a repo
+    // checkout — the engine never runs with cwd inside one). The factory
+    // (`reader_for` in production) parses both out of `target_url`
+    // internally and falls back to a reader that errors cleanly if either
+    // is unparseable.
+    let reader = make_reader(first_with_job.provider, &first_with_job.target_url);
+    match reader.read_log_tail(job_id, 100).await {
+        Ok(log) if !log.is_empty() => {
+            if let Err(err) = work_db.set_ci_remediation_log_excerpt(&attempt.id, &log) {
+                tracing::debug!(
+                    attempt_id = %attempt.id,
+                    ?err,
+                    "ci_watch: failed to store pre-spawn log excerpt",
+                );
+            }
         }
-    }
-    if let Err(err) = work_db.set_ci_remediation_failure_detail(&attempt.id, &collected.json) {
-        tracing::debug!(
-            attempt_id = %attempt.id,
-            ?err,
-            "ci_watch: failed to store failure detail; treatment will fall back",
-        );
+        Ok(_) => {}
+        Err(err) => {
+            tracing::debug!(
+                attempt_id = %attempt.id,
+                ?err,
+                "ci_watch: pre-spawn log fetch failed; excerpt will be absent",
+            );
+        }
     }
 }
 
