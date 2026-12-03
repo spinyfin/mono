@@ -242,6 +242,7 @@ extension ChatViewModel {
             handleWorkItemRefused(id: id, code: code, message: message, suggestedAction: suggestedAction, requestId: requestId)
         case .workError(let message, let requestId):
             if liveWorkerStates.finishCheck(requestID: requestId, error: message) { return }
+            if settleMergeRequestError(message: message, requestID: requestId) { return }
             if let requestId, reviewGuideOpenRequests.remove(requestId) != nil {
                 appendSystemMessage("Review guide open: \(message)")
                 return
@@ -306,7 +307,7 @@ extension ChatViewModel {
             }
             openingReviewTerminalIDs.removeAll()
             openingLiveWorkspaceTerminalIDs.removeAll()
-            failOutstandingMergeRequests(message: message)
+            if requestId == nil { failOutstandingMergeRequests(message: message) }
             // Mirror the disconnect path, but only when this WorkError is
             // the in-flight `get_review_guide_content` envelope — the
             // generic reply's message is otherwise as likely to belong to
@@ -732,6 +733,7 @@ extension ChatViewModel {
             handleMergeConfirmation(workItemID: workItemID, revisions: revisions)
         case .mergeWhenReadyAccepted(let workItemID, _, let action):
             recordMergeAcknowledgement(for: workItemID)
+            clearMergeRevisionConfirmation(for: workItemID)
             // Engine successfully initiated the merge. Clear the in-flight
             // guard so the button re-enables if the user wants to retry.
             // The PR-reconciler was kicked on the engine side, so a

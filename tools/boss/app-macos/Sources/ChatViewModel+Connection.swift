@@ -7,6 +7,7 @@ import Foundation
 extension ChatViewModel {
     /// Restore the session and refresh only data not supplied by subscription.
     func handleConnected() {
+        failOutstandingMergeRequests(message: "Connection changed while requesting merge. Check the PR before retrying.")
         let flow: PopulationFlow = hasConnectedOnce ? .reconnect : .coldStart
         UpdateLifecycle.recordStartup("engine-connected")
         // This burst re-reads most of the pending resync set. Attempt lists,

@@ -59,6 +59,10 @@ enum BossRevealCapture {
             BossTooltipCapture.start(path: path, updateModel: updateModel)
             return
         }
+        if state == "merge-recovery" {
+            BossMergeRecoveryCapture.start(path: path)
+            return
+        }
         if state == "work-item-cost" {
             BossWorkItemCostCapture.start(path: path)
             return

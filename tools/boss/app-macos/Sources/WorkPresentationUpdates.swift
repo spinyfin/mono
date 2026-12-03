@@ -52,6 +52,7 @@ final class WorkPresentationUpdates {
         observe(model.$depFrontierHighlightIDs)
         observe(model.$dragRefusalNotice)
         observe(model.$mergeFeedbackNotice)
+        observe(model.$mergeErrorNoticesByTaskID)
         observe(model.$mergingWhenReadyIDs)
         observe(model.$queuedDispatchByID)
         observe(model.$doingSectionsByID)

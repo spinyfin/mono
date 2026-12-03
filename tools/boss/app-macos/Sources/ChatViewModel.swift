@@ -926,6 +926,7 @@ final class ChatViewModel: ObservableObject {
     /// Guards against a duplicate tap while the engine is running the merge.
     @Published var mergingWhenReadyIDs: Set<String> = []
     var mergeRequestStartedAt: [String: ContinuousClock.Instant] = [:]
+    var mergeRequestIDsByTaskID: [String: String] = [:]
 
     /// Which surface initiated each in-flight merge, keyed by work item id.
     /// Copied onto `MergeRevisionConfirmation.origin` when the engine asks
@@ -1497,15 +1498,10 @@ final class ChatViewModel: ObservableObject {
     /// expanded. Set and auto-dismissed from `ChatViewModel+EventHandling`.
     @Published var mergeFeedbackNotice: MergeFeedbackNotice?
 
-    /// Per-task Merge When Ready failure message, keyed by work item id.
-    /// Populated from the `.workError` arm for every task whose
-    /// `merge_when_ready` request was in flight when the failure arrived
-    /// (the generic reply carries no request id to disambiguate further —
-    /// same limitation `mergeFeedbackNotice`'s doc comment describes for
-    /// success). Read by the review-guide viewer header, which — unlike the
-    /// board card — has no other surface for `workErrorMessage`'s chrome
-    /// banner. Cleared on a fresh `mergeWhenReady(for:)` attempt, on
-    /// `.mergeWhenReadyAccepted`, and via `clearMergeError(for:)`.
+    /// Per-card merge failure or pending-decision notice, rendered on the
+    /// board card and review-guide header. Correlated work errors settle only
+    /// their own merge request; legacy uncorrelated errors fail all pending
+    /// attempts. Cleared on retry, acceptance, or explicit dismissal.
     @Published var mergeErrorNoticesByTaskID: [String: String] = [:]
 
     /// Dismiss a per-task merge failure notice set via

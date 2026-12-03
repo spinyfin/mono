@@ -14,12 +14,30 @@ enum MergeRequestDiagnostics {
 
 extension ChatViewModel {
     func failOutstandingMergeRequests(message: String) {
-        for taskID in mergingWhenReadyIDs {
+        var affected = mergingWhenReadyIDs.union(queuedMergeRevisionConfirmations.map(\.workItemID))
+        if let pending = pendingMergeRevisionConfirmation { affected.insert(pending.workItemID) }
+        for taskID in affected {
             mergeErrorNoticesByTaskID[taskID] = message
         }
+        pendingMergeRevisionConfirmation = nil
+        queuedMergeRevisionConfirmations.removeAll()
         mergingWhenReadyIDs.removeAll()
         mergeRequestStartedAt.removeAll()
+        mergeRequestIDsByTaskID.removeAll()
         mergeRevisionConfirmationOrigins.removeAll()
+    }
+
+    /// Generic work errors also answer unrelated board reads. Only the
+    /// merge envelope's own error may release its duplicate-send guard.
+    func settleMergeRequestError(message: String, requestID: String?) -> Bool {
+        guard let requestID,
+              let taskID = mergeRequestIDsByTaskID.first(where: { $0.value == requestID })?.key else { return false }
+        mergingWhenReadyIDs.remove(taskID)
+        mergeRequestStartedAt.removeValue(forKey: taskID)
+        mergeRequestIDsByTaskID.removeValue(forKey: taskID)
+        clearMergeRevisionConfirmation(for: taskID)
+        mergeErrorNoticesByTaskID[taskID] = message
+        return true
     }
 
     func beginMergeRequestFeedback(for taskID: String) {
@@ -36,12 +54,14 @@ extension ChatViewModel {
         guard mergingWhenReadyIDs.contains(taskID), mergeRequestStartedAt[taskID] == startedAt else { return }
         mergingWhenReadyIDs.remove(taskID)
         mergeRequestStartedAt.removeValue(forKey: taskID)
+        mergeRequestIDsByTaskID.removeValue(forKey: taskID)
         mergeRevisionConfirmationOrigins.removeValue(forKey: taskID)
         mergeErrorNoticesByTaskID[taskID] = "This PR’s merge request timed out; check the PR on GitHub before trying again."
         mergeRequestLog.error("merge request timed out: task=\(taskID, privacy: .public)")
     }
 
     func recordMergeAcknowledgement(for taskID: String) {
+        mergeRequestIDsByTaskID.removeValue(forKey: taskID)
         if let started = mergeRequestStartedAt.removeValue(forKey: taskID) {
             let elapsed = started.duration(to: .now)
             mergeRequestLog.info("merge acknowledgement applied to banner: task=\(taskID, privacy: .public) elapsed=\(String(describing: elapsed), privacy: .public)")

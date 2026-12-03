@@ -177,6 +177,50 @@ final class EngineReconnectIntegrationTests: XCTestCase {
         XCTAssertEqual(client.uncertainActionsForTesting, [attemptedID: "create_product"])
     }
 
+    @MainActor
+    func testMergeRefusalFromIsolatedEngineRestoresCardAndAllowsRetry() throws {
+        let env = ProcessInfo.processInfo.environment
+        let runfiles = try XCTUnwrap(env["TEST_SRCDIR"])
+        let root = try XCTUnwrap(env["TEST_TMPDIR"])
+        let socket = "\(root)/merge.sock"
+        let process = Process()
+        let output = Pipe()
+        defer { try? output.fileHandleForReading.close() }
+        process.executableURL = URL(fileURLWithPath: "\(runfiles)/_main/tools/boss/engine/core/engine_fixture_test")
+        process.arguments = ["--socket-path", socket]
+        var environment = env
+        environment.removeValue(forKey: "BOSS_EVENTS_SOCKET")
+        process.environment = environment
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        defer {
+            if process.isRunning { process.terminate() }
+            process.waitUntilExit()
+        }
+        try output.fileHandleForWriting.close()
+        try EngineFixtureReadiness.waitForListening(socket: socket, output: output.fileHandleForReading)
+        let model = ChatViewModel(socketPath: socket)
+        model.selectedWorkProductID = nil
+        model.engine.start()
+        defer { model.engine.stop() }
+        XCTAssertTrue(waitUntil(10) { model.isConnected })
+        let task = WorkTask(id: "missing-merge-card", productID: "missing", projectID: nil,
+                            kind: "chore", name: "Missing merge fixture", description: "", status: "in_review",
+                            priority: "medium", ordinal: nil, prURL: "https://github.com/example/repo/pull/1",
+                            deletedAt: nil, createdAt: "", updatedAt: "")
+        // A missing task is refused before any GitHub operation. Both attempts
+        // traverse the real socket, event decoder, and model error handler.
+        for _ in 0..<2 {
+            model.mergeWhenReady(for: task)
+            XCTAssertTrue(model.mergingWhenReadyIDs.contains(task.id))
+            XCTAssertTrue(waitUntil(10) { !model.mergingWhenReadyIDs.contains(task.id) })
+            XCTAssertEqual(model.mergeErrorNoticesByTaskID[task.id],
+                           "This card could not be loaded; refresh the board and try again.")
+            XCTAssertNil(model.mergeRequestStartedAt[task.id])
+        }
+    }
+
     /// Exercise the app's replayable mutation handlers against the real engine.
     /// Missing entities intentionally exercise correlated refusals without starting workers.
     private func assertMutationRepliesEchoRequestIDs(_ client: EngineClient) throws {

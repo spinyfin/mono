@@ -1,8 +1,8 @@
 import SwiftUI
 
-/// Shared "Merge When Ready" button + confirmation dialog, used by both the
+/// Shared "Merge When Ready" button + inline confirmation, used by both the
 /// kanban card badge strip and the review-guide viewer header. This view
-/// owns only the button/dialog presentation, never eligibility: the caller
+/// owns only the button/confirmation presentation, never eligibility: the caller
 /// decides whether to mount it at all (the card gates on its precomputed
 /// `WorkCardSnapshot.showsMergeWhenReady`; the review-guide viewer
 /// recomputes live from `WorkTask.isMergeWhenReadyEligible` on every
@@ -27,7 +27,7 @@ struct MergeWhenReadyControl: View {
     var surface = "unknown"
     var onConfirm: () -> Void
 
-    @State private var showConfirmation = false
+    @State var showConfirmation = false
     @State private var dialogAnswered = false
 
     private func record(_ event: String, _ extra: [String: Any] = [:]) {
@@ -37,6 +37,27 @@ struct MergeWhenReadyControl: View {
     }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if showConfirmation {
+                Text("Queue this PR to merge when required checks pass?")
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("Confirm Merge") {
+                        showConfirmation = false
+                        onConfirm()
+                    }
+                    Button("Cancel", role: .cancel) { showConfirmation = false }
+                }
+                .buttonStyle(.bordered)
+            } else {
+                styledButton
+            }
+        }
+        .help("Merge When Ready: enqueue this PR for merging once all required checks pass")
+    }
+
+    private var styledButton: some View {
         Group {
             switch style {
             case .compact:
@@ -48,7 +69,6 @@ struct MergeWhenReadyControl: View {
                     .controlSize(.regular)
             }
         }
-        .disabled(isRequesting)
         .onChange(of: showConfirmation) { _, presented in
             if presented {
                 record("confirmation_shown", ["dialog": "merge_when_ready"])
@@ -57,32 +77,13 @@ struct MergeWhenReadyControl: View {
             }
         }
         .help(isRequesting ? "Requesting merge…" : "Merge When Ready: enqueue this PR for merging once all required checks pass")
-        // Always-attached: confirmationDialog needs false→true while
-        // installed; mount-with-true is a known intermittent failure.
-        .confirmationDialog(
-            "Merge When Ready",
-            isPresented: $showConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button("Confirm Merge When Ready") {
-                dialogAnswered = true
-                record("confirmation_answer", ["dialog": "merge_when_ready", "answer": "confirm"])
-                onConfirm()
-            }
-            Button("Cancel", role: .cancel) {
-                dialogAnswered = true
-                record("confirmation_answer", ["dialog": "merge_when_ready", "answer": "cancel"])
-            }
-        } message: {
-            Text("This will queue the PR for merging once all required checks pass. This action cannot be undone.")
-        }
     }
 
     private var button: some View {
         Button {
             dialogAnswered = false
             record("button_clicked")
-            showConfirmation = true
+            if isRequesting { onConfirm() } else { showConfirmation = true }
         } label: {
             if style == .compact {
                 ZStack {

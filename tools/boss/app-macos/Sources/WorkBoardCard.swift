@@ -92,6 +92,7 @@ struct WorkBoardCardItem: View {
     var dragRefusal: ChatViewModel.DragRefusalNotice? = nil
     /// Pre-resolved by the row state from `mergeFeedbackNotice`.
     var mergeFeedbackMessage: String? = nil
+    var mergeErrorMessage: String? = nil
     var isRequestingMerge = false
     @Environment(\.openWindow) private var openWindow
     @State private var showingDeleteConfirmation = false
@@ -317,6 +318,10 @@ struct WorkBoardCardItem: View {
             if let mergeFeedbackMessage {
                 WorkMergeFeedbackBanner(message: mergeFeedbackMessage) {
                     model.clearMergeFeedback()
+                }
+            } else if let mergeErrorMessage {
+                WorkMergeFeedbackBanner(message: mergeErrorMessage) {
+                    model.clearMergeError(for: task.id)
                 }
             }
         }

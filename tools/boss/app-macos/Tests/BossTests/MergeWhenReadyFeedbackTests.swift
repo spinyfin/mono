@@ -94,10 +94,11 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         let started = model.mergeRequestStartedAt[task.id]!
         model.handleMergeConfirmation(workItemID: task.id, revisions: [OpenMergeRevision(id: "r", label: "revision", status: "open")])
         model.expireMergeRequest(for: task.id, startedAt: started)
-        XCTAssertTrue(model.mergingWhenReadyIDs.contains(task.id))
-        XCTAssertNil(model.mergeErrorNoticesByTaskID[task.id])
+        XCTAssertFalse(model.mergingWhenReadyIDs.contains(task.id))
+        XCTAssertNotNil(model.mergeErrorNoticesByTaskID[task.id])
+        XCTAssertNotNil(model.pendingMergeRevisionConfirmation)
         model.engine.simulateConnectedForTesting = false
-        model.confirmMergeRevision(workItemID: task.id)
+        model.confirmMergeRevision(workItemID: task.id, confirmationID: model.pendingMergeRevisionConfirmation?.id ?? UUID())
         XCTAssertFalse(model.mergingWhenReadyIDs.contains(task.id))
         XCTAssertNotNil(model.mergeErrorNoticesByTaskID[task.id])
     }
@@ -124,13 +125,14 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         model.engine.simulateConnectedForTesting = true
         var sends = 0
         model.engine.outboundRecorder = { _ in sends += 1 }
-        model.confirmMergeRevision(workItemID: task.id)
+        model.confirmMergeRevision(workItemID: task.id, confirmationID: model.pendingMergeRevisionConfirmation?.id ?? UUID())
         model.mergeWhenReady(for: task)
         XCTAssertEqual(sends, 1)
         XCTAssertTrue(model.mergingWhenReadyIDs.contains(task.id))
         XCTAssertNotNil(model.mergeRequestStartedAt[task.id])
         XCTAssertNil(model.mergeErrorNoticesByTaskID[task.id])
-        XCTAssertEqual(model.mergeRevisionConfirmationOrigins[task.id], .reviewGuideViewer)
+        XCTAssertEqual(model.mergeRevisionConfirmationOrigins[task.id], .board)
+        XCTAssertNil(model.pendingMergeRevisionConfirmation, "a reconnect invalidates old consent")
     }
 
     func testTrunkEnqueuedSetsDistinctFeedbackText() {
@@ -307,14 +309,14 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         XCTAssertTrue(requests.isEmpty)
         XCTAssertEqual(model.pendingMergeRevisionConfirmation?.workItemID, "root")
         XCTAssertEqual(model.pendingMergeRevisionConfirmation?.revisions, revisions)
-        model.cancelMergeRevisionConfirmation(workItemID: "root")
+        model.cancelMergeRevisionConfirmation(workItemID: "root", confirmationID: model.pendingMergeRevisionConfirmation?.id ?? UUID())
         XCTAssertTrue(requests.isEmpty)
         XCTAssertNil(model.pendingMergeRevisionConfirmation)
         XCTAssertFalse(model.mergingWhenReadyIDs.contains("root"))
 
         model.mergingWhenReadyIDs.insert("root")
         model.applyEventForTest(.mergeConfirmationRequired(workItemID: "root", revisions: revisions))
-        model.confirmMergeRevision(workItemID: "root")
+        model.confirmMergeRevision(workItemID: "root", confirmationID: model.pendingMergeRevisionConfirmation?.id ?? UUID())
         XCTAssertNil(model.pendingMergeRevisionConfirmation)
         XCTAssertEqual(requests.last?["type"] as? String, "merge_when_ready")
         XCTAssertEqual(requests.last?["confirmed_revisions"] as? [[String: String]], revisions.map(\.wirePayload))
@@ -347,7 +349,7 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
 
         model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_a", revisions: first))
         model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_b", revisions: second))
-        model.confirmMergeRevision(workItemID: "task_a")
+        model.confirmMergeRevision(workItemID: "task_a", confirmationID: model.pendingMergeRevisionConfirmation?.id ?? UUID())
 
         XCTAssertEqual(requests.count, 1)
         XCTAssertEqual(requests[0]["type"] as? String, "merge_when_ready")
@@ -372,14 +374,14 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
 
         model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_a", revisions: first))
         model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_b", revisions: second))
-        model.cancelMergeRevisionConfirmation(workItemID: "task_a")
+        model.cancelMergeRevisionConfirmation(workItemID: "task_a", confirmationID: model.pendingMergeRevisionConfirmation?.id ?? UUID())
         XCTAssertTrue(requests.isEmpty)
         XCTAssertFalse(model.mergingWhenReadyIDs.contains("task_a"))
 
         await waitForMainQueueTurn()
 
         XCTAssertEqual(model.pendingMergeRevisionConfirmation?.workItemID, "task_b")
-        XCTAssertTrue(model.mergingWhenReadyIDs.contains("task_b"))
+        XCTAssertFalse(model.mergingWhenReadyIDs.contains("task_b"))
         XCTAssertTrue(requests.isEmpty)
     }
 
@@ -393,7 +395,7 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
 
         model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_a", revisions: first))
         model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_b", revisions: second))
-        model.confirmMergeRevision(workItemID: "task_a")
+        model.confirmMergeRevision(workItemID: "task_a", confirmationID: model.pendingMergeRevisionConfirmation?.id ?? UUID())
         XCTAssertNil(model.pendingMergeRevisionConfirmation)
 
         model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_c", revisions: third))
@@ -406,8 +408,8 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
             "a confirmation that arrived into the empty slot must not be overwritten by deferred promotion"
         )
         XCTAssertEqual(model.queuedMergeRevisionConfirmations.map(\.workItemID), ["task_b"])
-        XCTAssertTrue(model.mergingWhenReadyIDs.contains("task_c"))
-        XCTAssertTrue(model.mergingWhenReadyIDs.contains("task_b"))
+        XCTAssertFalse(model.mergingWhenReadyIDs.contains("task_c"))
+        XCTAssertFalse(model.mergingWhenReadyIDs.contains("task_b"))
     }
 
     func testPromotionDropsQueuedConfirmationAfterInFlightGuardCleared() async {
@@ -420,9 +422,9 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_b", revisions: second))
         model.applyEventForTest(.workError(message: "merge failed", requestId: nil))
         XCTAssertTrue(model.mergingWhenReadyIDs.isEmpty)
-        XCTAssertEqual(model.pendingMergeRevisionConfirmation?.workItemID, "task_a")
+        XCTAssertNil(model.pendingMergeRevisionConfirmation)
 
-        model.cancelMergeRevisionConfirmation(workItemID: "task_a")
+        model.cancelMergeRevisionConfirmation(workItemID: "task_a", confirmationID: model.pendingMergeRevisionConfirmation?.id ?? UUID())
         await waitForMainQueueTurn()
 
         XCTAssertNil(model.pendingMergeRevisionConfirmation)
@@ -437,11 +439,12 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         model.mergingWhenReadyIDs.insert("task_a")
         model.applyEventForTest(.mergeConfirmationRequired(workItemID: "task_a", revisions: revisions))
 
-        model.confirmMergeRevision(workItemID: "task_other")
-        model.cancelMergeRevisionConfirmation(workItemID: "task_other")
+        model.confirmMergeRevision(workItemID: "task_other", confirmationID: model.pendingMergeRevisionConfirmation?.id ?? UUID())
+        model.cancelMergeRevisionConfirmation(workItemID: "task_other", confirmationID: model.pendingMergeRevisionConfirmation?.id ?? UUID())
 
         XCTAssertEqual(model.pendingMergeRevisionConfirmation?.workItemID, "task_a")
-        XCTAssertTrue(model.mergingWhenReadyIDs.contains("task_a"))
+        XCTAssertEqual(model.pendingMergeRevisionConfirmation?.revisions, revisions)
+        XCTAssertFalse(model.mergingWhenReadyIDs.contains("task_a"))
         XCTAssertTrue(requests.isEmpty)
     }
 
