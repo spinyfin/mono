@@ -214,7 +214,9 @@ fn auto_apply_declared_over_limit_split(
     }
     // Retain a failed split as an answerable question instead of treating the
     // missing question row as a withdrawn declaration.
-    if crate::pr_flow::insert_question_with_liveness(tx, execution_id, &proposal_id, question, None)?.is_some() {
+    if let crate::pr_flow::QuestionInsertOutcome::Opened(_) =
+        crate::pr_flow::insert_question_with_liveness(tx, execution_id, &proposal_id, question, None, false)?
+    {
         return Ok(DeclaredSplitOutcome::Question);
     }
     crate::attentions::worker_questions::create_in_tx(tx, &task, execution_id, question)?;

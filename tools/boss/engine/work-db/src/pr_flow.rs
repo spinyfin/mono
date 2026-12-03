@@ -847,7 +847,7 @@ impl WorkDb {
                     [execution_id],
                     |row| row.get(0),
                 )?;
-                insert_question_with_liveness(&tx, execution_id, &proposal_id, question, None)?;
+                insert_question_with_liveness(&tx, execution_id, &proposal_id, question, None, false)?;
             }
             let fallback_question = if let Some(question) = question {
                 let has_open_question = tx.query_row(

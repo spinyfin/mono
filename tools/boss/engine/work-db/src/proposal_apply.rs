@@ -1268,27 +1268,27 @@ fn apply_run_done(
     if let Some(question) = &stored_question {
         // Over-limit splits are applied after the execution becomes terminal.
         if question.answer_type.over_limit_split().is_none() {
-        let allow_dedup = !super::finding_confirmation::is_confirmation_decision(question);
-        match super::pr_flow::insert_question_with_liveness(
-            tx,
-            execution_id,
-            proposal_id,
-            question,
-            question_worker,
-            allow_dedup,
-        )? {
-            super::pr_flow::QuestionInsertOutcome::Opened(question_id) => {
-                super::finding_confirmation::link_question(tx, execution_id, &question_id, question)?;
+            let allow_dedup = !super::finding_confirmation::is_confirmation_decision(question);
+            match super::pr_flow::insert_question_with_liveness(
+                tx,
+                execution_id,
+                proposal_id,
+                question,
+                question_worker,
+                allow_dedup,
+            )? {
+                super::pr_flow::QuestionInsertOutcome::Opened(question_id) => {
+                    super::finding_confirmation::link_question(tx, execution_id, &question_id, question)?;
+                }
+                super::pr_flow::QuestionInsertOutcome::Linked(canonical_id) => {
+                    tracing::debug!(
+                        execution_id,
+                        canonical_question_id = %canonical_id,
+                        "deduplicated operator question onto existing canonical question",
+                    );
+                }
+                super::pr_flow::QuestionInsertOutcome::NotParkable => {}
             }
-            super::pr_flow::QuestionInsertOutcome::Linked(canonical_id) => {
-                tracing::debug!(
-                    execution_id,
-                    canonical_question_id = %canonical_id,
-                    "deduplicated operator question onto existing canonical question",
-                );
-            }
-            super::pr_flow::QuestionInsertOutcome::NotParkable => {}
-        }
         }
     } else if payload.outcome == boss_protocol::RunDoneOutcome::Blocked
         && !preserve_mismatch_question
