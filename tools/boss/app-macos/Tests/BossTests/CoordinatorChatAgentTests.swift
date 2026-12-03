@@ -1,0 +1,110 @@
+import Foundation
+import XCTest
+@testable import Boss
+
+final class CoordinatorChatAgentTests: XCTestCase {
+    @MainActor
+    func testChildToolsAfterTurnEndStayNestedAcrossFetchAndLiveUpdates() throws {
+        let client = EngineClient(socketPath: "/tmp/unused-chat-agent.sock")
+        let model = CoordinatorChatModel()
+        model.loadFixture(generation: "agents", items: [])
+        func item(_ id: String, seq: Int, updated: Int? = nil, kind: [String: Any]) throws -> CoordinatorChatItem {
+            try XCTUnwrap(client.parseCoordinatorChatItem([
+                "id": id, "seq": seq, "updated_seq": updated ?? seq, "ts_ms": seq * 1000, "kind": kind,
+            ]))
+        }
+        func apply(_ item: CoordinatorChatItem) {
+            model.apply(CoordinatorChatTopicEvent(generation: "agents", update: .item(item)))
+        }
+        let running: [String: Any] = [
+            "type": "agent", "session_id": "child", "name": "Check build", "status": "running",
+        ]
+        apply(try item("agent", seq: 1, kind: running))
+        apply(try item("end", seq: 2, kind: ["type": "turn_boundary", "stop_reason": "end_turn"]))
+        XCTAssertEqual(model.runningAgentCount, 1)
+        XCTAssertEqual(model.statusSummary.runningAgentsLabel, "1 agent running")
+
+        let child = try item("tool", seq: 3, kind: [
+            "type": "tool_call", "tool_call_id": "bash", "title": "bazel test", "status": "completed",
+            "agent_session_id": "child",
+        ])
+        apply(child)
+        XCTAssertEqual(model.transcriptItems.map(\.id), ["agent", "end"])
+        XCTAssertEqual(model.agentDescendants(of: model.items[0]), [child])
+
+        let fetched = CoordinatorChatModel()
+        fetched.apply(.fetch(CoordinatorChatFetchOutcome(
+            generation: "agents", items: model.items, lastSeq: 3,
+            state: .initial, inProgress: nil
+        )), requestId: nil)
+        XCTAssertEqual(fetched.transcriptItems, model.transcriptItems)
+        XCTAssertEqual(fetched.runningAgentCount, 1)
+        XCTAssertEqual(fetched.agentDescendants(of: fetched.items[0]), [child])
+
+        for status in ["completed", "failed", "stopped"] {
+            let ended = try item("agent", seq: 1, updated: 4, kind: running.merging([
+                "status": status, "ended_ts_ms": 4000, "latest_activity": "bazel test · completed",
+            ]) { _, new in new })
+            let replay = CoordinatorChatModel()
+            replay.loadFixture(generation: "agents", items: model.items)
+            replay.apply(CoordinatorChatTopicEvent(generation: "agents", update: .item(ended)))
+            XCTAssertEqual(replay.transcriptItems.map(\.id), ["agent", "end"])
+            XCTAssertEqual(replay.transcriptItems[0].agent?.status.rawValue, status)
+            XCTAssertEqual(replay.transcriptItems[0].agent?.endedTsMs, 4000)
+            XCTAssertEqual(replay.runningAgentCount, 0)
+            XCTAssertNil(replay.statusSummary.runningAgentsLabel)
+            XCTAssertEqual(replay.agentDescendants(of: ended), [child])
+        }
+    }
+
+    @MainActor
+    func testLegacyLaunchCompletionDoesNotClaimBackgroundAgentFinished() {
+        let launch = CoordinatorChatToolCallItem(
+            toolCallId: "launch", blockedByAutoMode: false, status: .completed, title: "Check files",
+            toolKind: .think, input: "{\"run_in_background\":true}", nonExecutionKind: nil,
+            output: "Async agent launched successfully", parentToolCallId: nil, toolName: "Agent"
+        )
+        XCTAssertEqual(CoordinatorChatAgentItem.legacy(launch)?.status, .unknown)
+        let child = CoordinatorChatToolCallItem(
+            toolCallId: "child", blockedByAutoMode: false, status: .completed, title: "Read file",
+            toolKind: .read, input: nil, nonExecutionKind: nil, output: nil,
+            parentToolCallId: "launch", toolName: "Read"
+        )
+        let parentItem = CoordinatorChatItem(id: "launch", seq: 1, updatedSeq: 2, tsMs: 1000, kind: .toolCall(launch))
+        let childItem = CoordinatorChatItem(id: "child", seq: 3, updatedSeq: 4, tsMs: 3000, kind: .toolCall(child))
+        let model = CoordinatorChatModel()
+        model.loadFixture(items: [parentItem, childItem])
+        XCTAssertEqual(model.transcriptItems, [parentItem])
+        XCTAssertEqual(model.agentDescendants(of: parentItem), [childItem])
+    }
+
+    @MainActor
+    func testNestedAgentSummaryExcludesSiblingTools() {
+        func agent(_ id: String, parent: String?, seq: UInt64) -> CoordinatorChatItem {
+            CoordinatorChatItem(id: id, seq: seq, updatedSeq: seq, tsMs: 1000, kind: .agent(
+                CoordinatorChatAgentItem(sessionId: id, name: id, status: .running,
+                                         parentSessionId: parent, endedTsMs: nil, latestActivity: nil)
+            ))
+        }
+        func tool(_ id: String, owner: String, seq: UInt64) -> CoordinatorChatItem {
+            CoordinatorChatItem(id: id, seq: seq, updatedSeq: seq, tsMs: 1000, kind: .toolCall(
+                CoordinatorChatToolCallItem(
+                    toolCallId: id, blockedByAutoMode: false, status: .completed, title: id,
+                    toolKind: .read, input: nil, nonExecutionKind: nil, output: nil,
+                    parentToolCallId: nil, toolName: "Read", agentSessionId: owner
+                )
+            ))
+        }
+        let parent = agent("parent", parent: nil, seq: 1)
+        let nested = agent("nested", parent: "parent", seq: 2)
+        let nestedTool = tool("nested-tool", owner: "nested", seq: 3)
+        let siblingTool = tool("sibling-tool", owner: "parent", seq: 4)
+        let model = CoordinatorChatModel()
+        model.loadFixture(items: [parent, nested, nestedTool, siblingTool])
+        XCTAssertEqual(model.transcriptItems, [parent])
+        XCTAssertEqual(model.runningAgentCount, 2)
+        XCTAssertEqual(model.statusSummary.runningAgentsLabel, "2 agents running")
+        XCTAssertEqual(model.agentDescendants(of: parent), [nested, nestedTool, siblingTool])
+        XCTAssertEqual(CoordinatorChatAgentItem.descendants(of: nested, in: model.items), [nestedTool])
+    }
+}

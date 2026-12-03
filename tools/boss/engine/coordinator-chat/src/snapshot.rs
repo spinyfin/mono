@@ -33,7 +33,9 @@ use boss_agent_host::journal::scan_jsonl;
 ///
 /// Bump this whenever the serialized shape or semantics of [`ReducerSnapshot`]
 /// changes so older snapshots cleanly fall back to full replay.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 3;
+// Version 3 adds native child sessions and tool ownership; older projections
+// must replay so child traffic cannot remain attributed to the coordinator.
 // Version 2 adds `TurnQueue` unbound-prompt tracking and the withdrawn flag on
 // dispatched prompts. A version 1 snapshot taken while an unbound
 // `session/prompt` was in flight would load as idle, so it is a cache miss.

@@ -113,6 +113,10 @@ impl CredentialRedactor {
             return;
         }
         match &mut item.kind {
+            CoordinatorChatItemKind::Agent(agent) => {
+                agent.name = self.redact_str(&agent.name);
+                agent.latest_activity = agent.latest_activity.as_deref().map(|text| self.redact_str(text));
+            }
             CoordinatorChatItemKind::Message(message) => {
                 for image in &mut message.images {
                     if let Some(filename) = &mut image.filename {

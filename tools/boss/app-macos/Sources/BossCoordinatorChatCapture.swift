@@ -17,6 +17,9 @@ import SwiftUI
 ///   not run, nested, truncated output, expanded input/output) and permission
 ///   cards in every outcome (pending, sending, send failed, answered, rejected,
 ///   withdrawn, cancelled with the turn).
+/// Add `--capture-background-agents` to capture agent lifecycle rows; the
+/// activity scenario expands their nested tools and the conversation scenario
+/// keeps them collapsed.
 /// Add `--capture-composer-draft=wrapped|newlines|overflow` to inspect composer
 /// growth at the normal pane width, including its internal scrolling cap.
 @MainActor
@@ -36,7 +39,10 @@ enum BossCoordinatorChatCapture {
     static func start(path: String, scenario: Scenario) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
         let model = CoordinatorChatModel()
-        if scenario == .activity {
+        let captureAgents = CommandLine.arguments.contains("--capture-background-agents")
+        if captureAgents {
+            BossCoordinatorChatAgentFixtures.load(into: model)
+        } else if scenario == .activity {
             BossCoordinatorChatActivityFixtures.load(into: model)
         } else if scenario == .failed {
             model.loadFixture(
@@ -166,10 +172,15 @@ enum BossCoordinatorChatCapture {
             break
         }
 
-        let size: NSSize = switch scenario {
-        case .failed: NSSize(width: 420, height: 420)
-        case .conversation: NSSize(width: 420, height: 1020)
-        case .activity: NSSize(width: 420, height: 2000)
+        let size: NSSize
+        if captureAgents {
+            size = NSSize(width: 480, height: 980)
+        } else {
+            size = switch scenario {
+            case .failed: NSSize(width: 420, height: 420)
+            case .conversation: NSSize(width: 420, height: 1020)
+            case .activity: NSSize(width: 420, height: 2000)
+            }
         }
         let captureWindow = NSWindow(
             contentRect: NSRect(origin: .zero, size: size),

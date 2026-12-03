@@ -16,6 +16,7 @@ struct CoordinatorChatStatusSummary: Equatable, Sendable {
     }
 
     let activity: Activity
+    let runningAgentCount: Int
     /// Messages the engine accepted that the conversation has not shown yet.
     let queuedCount: Int
     let usage: CoordinatorChatUsage?
@@ -24,8 +25,10 @@ struct CoordinatorChatStatusSummary: Equatable, Sendable {
         connectionState: CoordinatorChatConnectionState,
         isConnected: Bool,
         queuedCount: Int,
-        isStopPending: Bool
+        isStopPending: Bool,
+        runningAgentCount: Int = 0
     ) {
+        self.runningAgentCount = runningAgentCount
         self.queuedCount = queuedCount
         self.usage = connectionState.usage.flatMap { $0.size > 0 ? $0 : nil }
         if !isConnected {
@@ -61,6 +64,10 @@ struct CoordinatorChatStatusSummary: Equatable, Sendable {
     /// "1 queued", "3 queued", or nil when nothing is queued.
     var queuedLabel: String? {
         queuedCount > 0 ? "\(queuedCount) queued" : nil
+    }
+
+    var runningAgentsLabel: String? {
+        runningAgentCount > 0 ? "\(runningAgentCount) agent\(runningAgentCount == 1 ? "" : "s") running" : nil
     }
 
     /// Stop applies while a turn is running or blocked on a permission answer,
@@ -116,6 +123,13 @@ struct CoordinatorChatStatusRow: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .accessibilityIdentifier("coordinator-chat-status-queued")
+                }
+
+                if let agents = summary.runningAgentsLabel {
+                    Text("· \(agents)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("coordinator-chat-running-agents")
                 }
 
                 Spacer(minLength: 8)
