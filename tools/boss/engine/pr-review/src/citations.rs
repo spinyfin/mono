@@ -29,11 +29,31 @@ pub fn unmatched_resolution_citations(evidence: &str, rationale: &str) -> Vec<St
         .filter(|required| !evidence_prs.iter().any(|found| required.matches(found)))
         .map(|reference| reference.label())
         .collect();
-    missing.extend(required_files.into_iter().filter(|cite| !evidence_files.contains(cite)));
-    missing.extend(required_shas.into_iter().filter(|cite| !evidence_shas.contains(cite)));
+    missing.extend(
+        required_files
+            .into_iter()
+            .filter(|cite| !evidence_files.iter().any(|found| same_file_line(cite, found))),
+    );
+    missing.extend(required_shas.into_iter().filter(|cite| {
+        !evidence_shas
+            .iter()
+            .any(|found| cite.starts_with(found) || found.starts_with(cite))
+    }));
     missing.sort();
     missing.dedup();
     missing
+}
+
+fn same_file_line(left: &str, right: &str) -> bool {
+    let Some((left_path, left_line)) = left.rsplit_once(':') else {
+        return false;
+    };
+    let Some((right_path, right_line)) = right.rsplit_once(':') else {
+        return false;
+    };
+    let suffix_path = |long: &str, short: &str| long.strip_suffix(short).is_some_and(|prefix| prefix.ends_with('/'));
+    left_line.trim_start_matches('0') == right_line.trim_start_matches('0')
+        && (left_path == right_path || suffix_path(left_path, right_path) || suffix_path(right_path, left_path))
 }
 
 /// Extract file and line references, including paths without an extension.
@@ -102,7 +122,13 @@ mod tests {
             "commit ABC1234",
             "commit abc1234"
         ));
-        assert!(!evidence_matches_resolution_rationale("abc12345", "commit abc1234"));
+        assert!(evidence_matches_resolution_rationale("abc12345", "commit abc1234"));
+        assert!(evidence_matches_resolution_rationale(
+            "abc1234567890123456789012345678901234567",
+            "commit abc1234"
+        ));
+        assert!(evidence_matches_resolution_rationale("abc1234", "commit abc12345"));
+        assert!(!evidence_matches_resolution_rationale("abd1234", "commit abc1234"));
     }
 
     #[test]
@@ -114,6 +140,10 @@ mod tests {
             "mono#3780",
             "PR #3780",
             "#3780",
+            "https://github.com/spinyfin/mono/issues/3780",
+            "http://github.com/spinyfin/mono/issue/3780",
+            "github.com/spinyfin/mono/pull/3780",
+            "<https://github.com/spinyfin/mono/pull/3780>",
         ];
         for rationale in forms {
             for evidence in forms {
@@ -123,6 +153,14 @@ mod tests {
                 );
             }
             assert!(!evidence_matches_resolution_rationale("mono#37800", rationale));
+            assert!(!evidence_matches_resolution_rationale(
+                "src/lib.rs:1",
+                &format!("{rationale}; src/lib.rs:1")
+            ));
+            assert!(evidence_matches_resolution_rationale(
+                "Landed in <https://github.com/spinyfin/mono/pull/3780>; see src/lib.rs:1",
+                rationale
+            ));
             assert!(!evidence_matches_resolution_rationale(
                 "already landed in an earlier change, src/foo.rs:1",
                 &format!("Already landed in {rationale}")
@@ -148,6 +186,14 @@ mod tests {
             unmatched_resolution_citations("mono#4200; a/b/foo:123", "mono#4200; a/b/foo:12; commit abc1234"),
             ["a/b/foo:12", "abc1234"]
         );
+        for short in ["types.rs:419", "src/types.rs:419"] {
+            assert!(evidence_matches_resolution_rationale(
+                "tools/boss/engine/pr-review/src/types.rs:419",
+                short
+            ));
+        }
+        assert!(!evidence_matches_resolution_rationale("src/foo.rs:120", "foo.rs:12"));
+        assert!(!evidence_matches_resolution_rationale("src/notfoo.rs:12", "foo.rs:12"));
         assert!(file_line_citations("10:30 and 1:2").is_empty());
         assert!(!evidence_matches_resolution_rationale(
             "the PR description already records the gap as intentionally deferred",

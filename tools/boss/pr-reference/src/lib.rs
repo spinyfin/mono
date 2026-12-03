@@ -1,4 +1,4 @@
-//! Parsing for canonical GitHub PR URLs.
+//! Canonical GitHub PR URL parsing and prose PR/issue citation scanning.
 //!
 //! Every PR URL the engine handles has the canonical shape
 //! `https://github.com/<owner>/<repo>/pull/<N>`. Several modules used to
@@ -7,7 +7,10 @@
 //! prefix and the `pull` path segment). This module is the single home for
 //! that logic so every call site gets the same validation.
 //!
-//! Two grades of consumer share the same strict structural validation (host,
+//! Prose citations additionally accept issue URLs, HTTP and scheme-less GitHub
+//! URLs, and unqualified hash references; canonical prerequisite URLs remain strict.
+//!
+//! Two grades of URL consumer share the same strict structural validation (host,
 //! owner, repo, and the `pull` segment) but differ on how the trailing number
 //! is read:
 //!
@@ -155,9 +158,7 @@ pub fn scan_pr_refs(text: &str, out: &mut Vec<String>) {
     let mut rest = text;
     while let Some(start) = rest.find("https://github.com/") {
         let candidate = &rest[start..];
-        let end = candidate
-            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ',' | '"' | '\'' | ']' | '`'))
-            .unwrap_or(candidate.len());
+        let end = candidate.find(prose_url_end).unwrap_or(candidate.len());
         let url = candidate[..end].trim_end_matches(['.', ';', ':']);
         if let Some(canonical) = canonical_pr_url(url) {
             out.push(canonical);
@@ -173,6 +174,10 @@ pub fn scan_pr_refs(text: &str, out: &mut Vec<String>) {
         }
         rest = &rest[hash + 1..];
     }
+}
+
+fn prose_url_end(c: char) -> bool {
+    c.is_whitespace() || matches!(c, ')' | ',' | '"' | '\'' | ']' | '`' | '<' | '>')
 }
 
 fn slug_pr_at(text: &str, hash: usize) -> Option<(&str, u64)> {
@@ -216,6 +221,96 @@ pub fn is_pr_reference(text: &str) -> bool {
         return false;
     }
     parse_pr_url_parts(text).is_some() || parse_slug_pr(text).is_some() || parse_pr_number_only(text).is_some()
+}
+
+/// A PR identity with optional repository qualification from prose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrCitation {
+    pub owner: Option<String>,
+    pub repo: Option<String>,
+    pub number: u64,
+}
+
+impl PrCitation {
+    /// Compare all qualifications provided by both references. An omitted
+    /// qualifier means the repository is implicit in the surrounding review.
+    pub fn matches(&self, other: &Self) -> bool {
+        self.number == other.number && compatible(&self.owner, &other.owner) && compatible(&self.repo, &other.repo)
+    }
+
+    pub fn label(&self) -> String {
+        match (&self.owner, &self.repo) {
+            (Some(owner), Some(repo)) => format!("{owner}/{repo}#{}", self.number),
+            (_, Some(repo)) => format!("{repo}#{}", self.number),
+            _ => format!("#{}", self.number),
+        }
+    }
+}
+
+fn compatible(left: &Option<String>, right: &Option<String>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+        _ => true,
+    }
+}
+
+/// Scan PR/issue URLs (HTTPS, HTTP or scheme-less) and hash references,
+/// including `repo#N`, `PR #N` and `#N`, preserving repository qualifiers.
+pub fn scan_pr_citations(text: &str) -> Vec<PrCitation> {
+    let mut citations = Vec::new();
+    for (start, _) in text.match_indices("github.com/") {
+        // Only the exact GitHub host is a citation, not a domain suffix.
+        let prefix = &text[..start];
+        let before_host = prefix
+            .strip_suffix("https://")
+            .or_else(|| prefix.strip_suffix("http://"))
+            .unwrap_or(prefix);
+        if before_host.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-')) {
+            continue;
+        }
+        let candidate = &text[start + "github.com/".len()..];
+        let end = candidate.find(prose_url_end).unwrap_or(candidate.len());
+        let mut parts = candidate[..end].trim_end_matches(['.', ';', ':']).splitn(4, '/');
+        let Some(owner) = parts.next().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(repo) = parts.next().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if !matches!(parts.next(), Some("pull" | "issues" | "issue")) {
+            continue;
+        }
+        let Some(number) = parts
+            .next()
+            .and_then(|tail| tail.split(['/', '?', '#']).next()?.parse().ok())
+        else {
+            continue;
+        };
+        citations.push(PrCitation {
+            owner: Some(owner.to_ascii_lowercase()),
+            repo: Some(repo.to_ascii_lowercase()),
+            number,
+        });
+    }
+    for (hash, _) in text.match_indices('#') {
+        // URL fragments are decorations, not additional PR references.
+        let token = text[..hash].split_whitespace().next_back().unwrap_or("");
+        if token.contains("://") || token.contains("github.com/") {
+            continue;
+        }
+        if let Some((slug, number)) = slug_pr_at(text, hash) {
+            let (owner, repo) = match slug.split_once('/') {
+                Some((owner, repo)) => (Some(owner.to_ascii_lowercase()), Some(repo.to_ascii_lowercase())),
+                None if slug.is_empty() => (None, None),
+                None => (None, Some(slug.to_ascii_lowercase())),
+            };
+            let citation = PrCitation { owner, repo, number };
+            if !citations.contains(&citation) {
+                citations.push(citation);
+            }
+        }
+    }
+    citations
 }
 
 #[cfg(test)]
@@ -383,79 +478,24 @@ mod tests {
         assert_eq!(compact_pr_label("https://example.com/acme/widget/pull/9"), None);
         assert_eq!(compact_pr_label("not-a-url"), None);
     }
-}
 
-/// A PR identity with optional repository qualification from prose.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PrCitation {
-    pub owner: Option<String>,
-    pub repo: Option<String>,
-    pub number: u64,
-}
-
-impl PrCitation {
-    /// Compare all qualifications provided by both references. An omitted
-    /// qualifier means the repository is implicit in the surrounding review.
-    pub fn matches(&self, other: &Self) -> bool {
-        self.number == other.number && compatible(&self.owner, &other.owner) && compatible(&self.repo, &other.repo)
-    }
-
-    pub fn label(&self) -> String {
-        match (&self.owner, &self.repo) {
-            (Some(owner), Some(repo)) => format!("{owner}/{repo}#{}", self.number),
-            (_, Some(repo)) => format!("{repo}#{}", self.number),
-            _ => format!("#{}", self.number),
+    #[test]
+    fn prose_urls_allow_issues_and_autolinks_without_relaxing_pr_validation() {
+        for url in [
+            "https://github.com/Acme/Widget/issues/9",
+            "http://github.com/Acme/Widget/issue/9",
+            "github.com/Acme/Widget/pull/9",
+            "<https://github.com/Acme/Widget/pull/9>",
+        ] {
+            assert_eq!(
+                scan_pr_citations(url).iter().map(PrCitation::label).collect::<Vec<_>>(),
+                ["acme/widget#9"]
+            );
+            assert!(canonical_pr_url(url).is_none());
         }
+        assert!(scan_pr_citations("https://notgithub.com/acme/widget/pull/9").is_empty());
+        assert!(canonical_pr_url("https://github.com/acme/widget/pull/9>").is_none());
     }
-}
-
-fn compatible(left: &Option<String>, right: &Option<String>) -> bool {
-    match (left, right) {
-        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
-        _ => true,
-    }
-}
-
-/// Scan qualified URLs and hash references, including `repo#N`, `PR #N`
-/// and `#N`, without inventing missing repository qualifiers.
-pub fn scan_pr_citations(text: &str) -> Vec<PrCitation> {
-    let mut urls = Vec::new();
-    scan_pr_refs(text, &mut urls);
-    let mut citations: Vec<_> = urls
-        .iter()
-        .filter_map(|url| {
-            let (owner, repo, number) = parse_pr_url_parts(url)?;
-            Some(PrCitation {
-                owner: Some(owner.to_owned()),
-                repo: Some(repo.to_owned()),
-                number,
-            })
-        })
-        .collect();
-    for (hash, _) in text.match_indices('#') {
-        // URL fragments are decorations, not additional PR references.
-        let token = text[..hash].split_whitespace().next_back().unwrap_or("");
-        if token.contains("://") {
-            continue;
-        }
-        if let Some((slug, number)) = slug_pr_at(text, hash) {
-            let (owner, repo) = match slug.split_once('/') {
-                Some((owner, repo)) => (Some(owner.to_ascii_lowercase()), Some(repo.to_ascii_lowercase())),
-                None if slug.is_empty() => (None, None),
-                None => (None, Some(slug.to_ascii_lowercase())),
-            };
-            let citation = PrCitation { owner, repo, number };
-            if !citations.contains(&citation) {
-                citations.push(citation);
-            }
-        }
-    }
-    citations
-}
-
-#[cfg(test)]
-mod citation_tests {
-    use super::*;
 
     #[test]
     fn prose_scanner_preserves_url_identity_and_ignores_fragments() {
