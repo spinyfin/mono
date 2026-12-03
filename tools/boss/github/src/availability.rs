@@ -80,6 +80,7 @@ fn is_transport_error(message: &str) -> bool {
     [
         "error connecting to",
         "could not resolve host",
+        "could not connect to host",
         "no such host",
         "temporary failure in name resolution",
         "network is unreachable",
@@ -131,6 +132,7 @@ mod tests {
     fn transport_errors_exclude_api_errors() {
         for error in [
             "error connecting to api.github.com",
+            "could not connect to host api.github.com",
             "dial tcp: lookup api.github.com: no such host",
             "TLS handshake timeout",
             "read: connection reset by peer",

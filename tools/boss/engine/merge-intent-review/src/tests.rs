@@ -99,7 +99,7 @@ async fn structural_reconciliation_reviews_both_actual_pr_patches() {
     assert_eq!(prompts.len(), 1);
     assert!(prompts[0].contains(&comparison.before.merge_base));
     assert!(prompts[0].contains(&comparison.after.merge_base));
-    assert!(prompts[0].contains("Grouping related parameters into a struct"));
+    assert!(!review_prompt("").contains("Grouping related parameters into a struct"));
     assert!(
         !prompts[0].contains("grouping main's primary_stage"),
         "prompt must not use the incident-specific example"
@@ -246,15 +246,17 @@ fn incomplete_evidence_needs_review_and_fetch_failures_are_transient() {
 }
 
 #[test]
-fn a_content_preserving_rename_retains_both_paths_even_without_patch_text() {
+fn a_patchless_rename_retains_both_paths_and_blob_identity() {
     let mut value = diff("base", "");
     value["files"][0]["status"] = json!("renamed");
     value["files"][0]["previous_filename"] = json!("old/feature.rs");
     value["files"][0]["patch"] = serde_json::Value::Null;
+    value["files"][0]["sha"] = json!("blob-sha");
     let parsed = source::parse_diff(&value, "head").unwrap();
     assert_eq!(parsed.files[0].path, "src/feature.rs");
     assert_eq!(parsed.files[0].previous_path.as_deref(), Some("old/feature.rs"));
     assert_eq!(parsed.files[0].status, "renamed");
+    assert_eq!(parsed.files[0].blob_sha.as_deref(), Some("blob-sha"));
 }
 
 fn metadata() -> boss_github::pr_files::PrComparisonMetadata {
@@ -359,6 +361,9 @@ fn source_failures_preserve_retryability_through_review_mapping() {
         ("gh: Too Many Requests (HTTP 429)", true),
         ("gh: Service Unavailable (HTTP 503)", true),
         ("error connecting: operation timed out", true),
+        ("dial tcp api.github.com: i/o timeout", true),
+        ("context deadline exceeded", true),
+        ("could not connect to host api.github.com", true),
     ] {
         let result = from_source_error(source::classify_fetch_error(detail));
         if transient {
@@ -375,15 +380,15 @@ async fn claude_errors_preserve_retryability_through_review_mapping() {
         before: source::parse_diff(&diff("base", "@@ -1 +1 @@\n-old\n+approved"), "approved").unwrap(),
         after: source::parse_diff(&diff("base", "@@ -1 +1 @@\n-old\n+repaired"), "repaired").unwrap(),
     };
-    for (error, transient) in [
+    for (outcome, transient) in [
         (
-            boss_claude_client::ClaudeError::Decode("invalid response JSON".into()),
+            StructuredCallOutcome::InvalidOutput("invalid response JSON".into()),
             false,
         ),
-        (boss_claude_client::ClaudeError::Transport("timeout".into()), true),
+        (StructuredCallOutcome::Transport("timeout".into()), true),
     ] {
         let model = Reviewer {
-            outcome: boss_engine_structured_call::outcome_from_error(error),
+            outcome,
             prompts: Mutex::new(vec![]),
         };
         let result = assess_comparison(&comparison, &model).await;
@@ -476,5 +481,41 @@ async fn loader_routes_metadata_and_compare_failures_without_model_calls() {
             assert!(model.prompts.lock().unwrap().is_empty());
             assert_eq!(fetcher.requests.lock().unwrap().len(), usize::from(!fail_metadata));
         }
+    }
+}
+
+#[test]
+fn normalization_preserves_content_carriage_returns() {
+    assert_ne!(
+        patch::normalize("@@ -0,0 +1 @@\n+foo\n", 1, 0).unwrap(),
+        patch::normalize("@@ -0,0 +1 @@\n+foo\r\n", 1, 0).unwrap(),
+    );
+}
+
+#[tokio::test]
+async fn patchless_renames_require_review_even_with_matching_blob_identity() {
+    for repaired_sha in ["approved-blob", "changed-blob"] {
+        let mut before = diff("base", "");
+        before["files"][0]["status"] = json!("renamed");
+        before["files"][0]["previous_filename"] = json!("old/feature.rs");
+        before["files"][0]["patch"] = serde_json::Value::Null;
+        before["files"][0]["sha"] = json!("approved-blob");
+        let mut after = before.clone();
+        after["files"][0]["sha"] = json!(repaired_sha);
+        let comparison = RangeDiff {
+            before: source::parse_diff(&before, "approved").unwrap(),
+            after: source::parse_diff(&after, "repaired").unwrap(),
+        };
+        let model = reviewer("equivalent", "must not be called", &["src/feature.rs"]);
+        assert!(matches!(
+            assess_comparison(&comparison, &model).await.unwrap(),
+            Decision::NeedsReview(_)
+        ));
+        assert!(model.prompts.lock().unwrap().is_empty());
+        after["files"][0]["sha"] = serde_json::Value::Null;
+        assert!(matches!(
+            source::parse_diff(&after, "repaired"),
+            Err(SourceError::Incomplete(_))
+        ));
     }
 }
