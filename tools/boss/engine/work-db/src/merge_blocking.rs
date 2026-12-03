@@ -14,7 +14,7 @@ use boss_protocol::{
     MERGE_BLOCKING_KIND_RESOLVING_CONFLICT, MERGE_INTENT_ACTIVE, MERGE_INTENT_INVALIDATED, MERGE_INTENT_LAPSED,
     MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, MergeBlockingState, Task, TaskKind,
 };
-use rusqlite::{Connection, OptionalExtension, params_from_iter};
+use rusqlite::{Connection, params_from_iter};
 
 use crate::merge_conflict_merging::RESOLVING_MERGE_CONFLICT;
 use crate::schema_init::{table_exists, table_has_column};
@@ -35,30 +35,50 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     install_journal_triggers(conn)
 }
 
-/// Observed GitHub dequeue cause scoped to the PR, whether or not a Boss
-/// standing merge request exists. A later enqueue, submission, or merge
-/// deletes the row.
+/// Observed GitHub dequeue cause stored on the task row so it survives
+/// without a Boss merge request. A later enqueue, submission, or merge
+/// clears the columns. Columns on `tasks` reuse that table's board journal.
 pub(super) fn migrate_github_queue_departures(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS github_queue_departures (
-            work_item_id TEXT NOT NULL,
-            pr_url TEXT NOT NULL,
-            head_sha TEXT,
-            dequeue_reason TEXT NOT NULL,
-            dequeued_at INTEGER NOT NULL,
-            PRIMARY KEY (work_item_id, pr_url)
-         );",
-    )?;
-    if table_exists(conn, "merge_intents")? && table_has_column(conn, "merge_intents", "last_dequeue_reason")? {
+    if table_exists(conn, "tasks")? && !table_has_column(conn, "tasks", "github_dequeue_reason")? {
         conn.execute_batch(
-            "INSERT OR IGNORE INTO github_queue_departures
-                (work_item_id, pr_url, dequeue_reason, dequeued_at)
-             SELECT work_item_id, pr_url, lower(last_dequeue_reason), COALESCE(last_dequeue_at, 0)
-             FROM merge_intents
-             WHERE last_dequeue_reason IS NOT NULL AND status = 'active'",
+            "ALTER TABLE tasks ADD COLUMN github_dequeue_reason TEXT;
+             ALTER TABLE tasks ADD COLUMN github_dequeue_pr_url TEXT;
+             ALTER TABLE tasks ADD COLUMN github_dequeue_at INTEGER;",
         )?;
     }
-    install_journal_triggers(conn)
+    if table_has_column(conn, "tasks", "github_dequeue_reason")?
+        && table_exists(conn, "merge_intents")?
+        && table_has_column(conn, "merge_intents", "last_dequeue_reason")?
+    {
+        conn.execute_batch(
+            "UPDATE tasks
+             SET github_dequeue_reason = (
+                    SELECT lower(last_dequeue_reason) FROM merge_intents
+                    WHERE work_item_id = tasks.id AND status = 'active'
+                      AND last_dequeue_reason IS NOT NULL
+                    LIMIT 1
+                 ),
+                 github_dequeue_pr_url = (
+                    SELECT pr_url FROM merge_intents
+                    WHERE work_item_id = tasks.id AND status = 'active'
+                      AND last_dequeue_reason IS NOT NULL
+                    LIMIT 1
+                 ),
+                 github_dequeue_at = (
+                    SELECT COALESCE(last_dequeue_at, 0) FROM merge_intents
+                    WHERE work_item_id = tasks.id AND status = 'active'
+                      AND last_dequeue_reason IS NOT NULL
+                    LIMIT 1
+                 )
+             WHERE github_dequeue_reason IS NULL
+               AND EXISTS (
+                    SELECT 1 FROM merge_intents
+                    WHERE work_item_id = tasks.id AND status = 'active'
+                      AND last_dequeue_reason IS NOT NULL
+               )",
+        )?;
+    }
+    Ok(())
 }
 
 /// Record a GitHub merge-queue departure for this PR. Newer events replace
@@ -70,39 +90,33 @@ pub(crate) fn persist_github_queue_departure(
     queue_reason: &str,
     event_created_at: i64,
 ) -> Result<bool> {
-    if !table_exists(tx, "github_queue_departures")? {
+    if !table_has_column(tx, "tasks", "github_dequeue_reason")? {
         return Ok(false);
     }
     let reason = queue_reason.to_ascii_lowercase();
-    let head_sha: Option<String> = tx
-        .query_row(
-            "SELECT NULLIF(pr_head_sha, '') FROM tasks WHERE id = ?1",
-            [work_item_id],
-            |row| row.get(0),
-        )
-        .optional()?
-        .flatten();
     let changed = tx.execute(
-        "INSERT INTO github_queue_departures
-            (work_item_id, pr_url, head_sha, dequeue_reason, dequeued_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(work_item_id, pr_url) DO UPDATE SET
-            head_sha = excluded.head_sha,
-            dequeue_reason = excluded.dequeue_reason,
-            dequeued_at = excluded.dequeued_at
-         WHERE github_queue_departures.dequeued_at < excluded.dequeued_at",
-        rusqlite::params![work_item_id, pr_url, head_sha, reason, event_created_at],
+        "UPDATE tasks
+         SET github_dequeue_reason = ?2,
+             github_dequeue_pr_url = ?3,
+             github_dequeue_at = ?4
+         WHERE id = ?1
+           AND (github_dequeue_at IS NULL OR github_dequeue_at < ?4)",
+        rusqlite::params![work_item_id, reason, pr_url, event_created_at],
     )?;
     Ok(changed > 0)
 }
 
 /// Drop a stored GitHub dequeue once the PR is resubmitted or merged.
 pub(crate) fn clear_github_queue_departure(tx: &Connection, work_item_id: &str, pr_url: &str) -> Result<()> {
-    if !table_exists(tx, "github_queue_departures")? {
+    if !table_has_column(tx, "tasks", "github_dequeue_reason")? {
         return Ok(());
     }
     tx.execute(
-        "DELETE FROM github_queue_departures WHERE work_item_id = ?1 AND pr_url = ?2",
+        "UPDATE tasks
+         SET github_dequeue_reason = NULL,
+             github_dequeue_pr_url = NULL,
+             github_dequeue_at = NULL
+         WHERE id = ?1 AND (github_dequeue_pr_url IS NULL OR github_dequeue_pr_url = ?2)",
         rusqlite::params![work_item_id, pr_url],
     )?;
     Ok(())
@@ -136,29 +150,6 @@ pub(super) fn install_journal_triggers(conn: &Connection) -> Result<()> {
              AFTER DELETE ON trunk_merge_intents BEGIN
              INSERT INTO board_changes(item_id, source)
              SELECT OLD.work_item_id, 'trunk_merge_intents' WHERE OLD.work_item_id IS NOT NULL;
-             END;",
-        )?;
-    }
-    if table_exists(conn, "github_queue_departures")? {
-        conn.execute_batch(
-            "CREATE TRIGGER IF NOT EXISTS board_changes_github_queue_departures_INSERT
-             AFTER INSERT ON github_queue_departures BEGIN
-             INSERT INTO board_changes(item_id, source)
-             SELECT NEW.work_item_id, 'github_queue_departures' WHERE NEW.work_item_id IS NOT NULL;
-             END;
-             CREATE TRIGGER IF NOT EXISTS board_changes_github_queue_departures_UPDATE
-             AFTER UPDATE OF work_item_id, pr_url, dequeue_reason ON github_queue_departures BEGIN
-             INSERT INTO board_changes(item_id, source)
-             SELECT value, 'github_queue_departures' FROM (
-               WITH affected(value) AS (
-                 SELECT OLD.work_item_id UNION SELECT NEW.work_item_id
-               ) SELECT value FROM affected
-             ) WHERE value IS NOT NULL;
-             END;
-             CREATE TRIGGER IF NOT EXISTS board_changes_github_queue_departures_DELETE
-             AFTER DELETE ON github_queue_departures BEGIN
-             INSERT INTO board_changes(item_id, source)
-             SELECT OLD.work_item_id, 'github_queue_departures' WHERE OLD.work_item_id IS NOT NULL;
              END;",
         )?;
     }
@@ -297,30 +288,31 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
         result.entry(id).or_default().has_active_conflict_resolution = true;
     }
 
-    // 3. GitHub merge-queue dequeue cause, stored per PR independently of a
-    //    Boss standing request (`github_queue_departures`) and still mirrored
-    //    on an active merge_intents row (`failed_checks` via last_dequeue_reason
-    //    or fix_owed_since; `merge_conflict` via last_dequeue_reason).
-    if table_exists(conn, "github_queue_departures")? {
+    // 3. GitHub merge-queue dequeue cause, stored on the task independently of
+    //    a Boss standing request and still mirrored on an active merge_intents
+    //    row (`failed_checks` via last_dequeue_reason or fix_owed_since;
+    //    `merge_conflict` via last_dequeue_reason).
+    if table_has_column(conn, "tasks", "github_dequeue_reason")? {
         let dep_sql = format!(
-            "SELECT work_item_id, pr_url, dequeue_reason
-             FROM github_queue_departures
-             WHERE work_item_id IN ({placeholders})"
+            "SELECT id, github_dequeue_pr_url, github_dequeue_reason
+             FROM tasks
+             WHERE id IN ({placeholders})
+               AND github_dequeue_reason IS NOT NULL"
         );
         let mut stmt = conn.prepare(&dep_sql)?;
         let dep_rows = collect_rows(stmt.query_map(params_from_iter(ids.iter().copied()), |row| {
             Ok((
                 row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
             ))
         })?)?;
         for (id, pr_url, dequeue_reason) in dep_rows {
-            if pr_by_id.get(id.as_str()).copied() != Some(pr_url.as_str()) {
+            if pr_by_id.get(id.as_str()).copied() != pr_url.as_deref() {
                 continue;
             }
             let entry = result.entry(id).or_default();
-            apply_github_dequeue_reason(entry, Some(&dequeue_reason), None);
+            apply_github_dequeue_reason(entry, dequeue_reason.as_deref(), None);
         }
     }
     let gh_eviction_sql = format!(
