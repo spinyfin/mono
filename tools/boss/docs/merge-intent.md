@@ -1,5 +1,20 @@
 # Merge intent: a merge request that outlives its attempt
 
+## Lifecycle history and click diagnostics
+
+`boss task show <item> --json` keeps the existing on-card `merge_intent` and adds:
+
+- `merge_intent_state`: `state` (`pending` or `none`), `since` (the active request's Unix epoch seconds as a string, otherwise null), and `waiting_on` (the last recorded wait reason, otherwise null).
+- `merge_intent_history`: oldest first in ledger order, including requests that no longer appear on the card. Text output prints the latest eight events.
+
+History fields are snake_case: `event`, `timestamp` (UTC), `head_sha`, `pr_url`, `intent_id` (when a standing request or submission exists), `actor`, `surface`, `reason`, `detail`, `code_path`, and `age_is_lower_bound`. A null head means it was unknown. Observations use the latest stored PR head; submissions and head-change decisions carry the head the operation used. Surfaces are `app_button`, `cli_or_socket`, `engine_internal`, or `unknown`. Non-app socket callers cannot reliably be distinguished as CLI versus other clients; their process, session, and request IDs are included in `code_path`.
+
+`requested` records receipt of a click or client request, before the engine decides whether to honor it. `confirmation_required` records the `open_revisions` gate; `accepted` records creation of the standing request. Subsequent events include `attempt_recorded` (a Trunk attempt reserved before submission or adopted from a queue observation), `deferred`, `merge_attempted`, `attempt_failed`, `enqueued`, `queue_state`, `dequeued`, `attempt_ended`, `cleared`, and `merged`. A submission and its standing request may each record `merged`; their `intent_id` values distinguish them. Repeated identical deferrals and dequeue classifications are coalesced until another event or head change.
+
+Events use `task_status_audit` with property `merge_intent`. Database triggers record transitions in the same transaction as the write, including clears caused by task updates and revisions. The merge poller copies committed events to `engine-audit.log` as `event: merge_intent`, with the lifecycle kind in `lifecycle_event`. Its durable cursor resumes after restart and retries failed log writes. A crash between emission and cursor commit may repeat an `audit_id`; the unpruned database ledger is authoritative. Existing requests receive one `historical_state` record on upgrade, using their stored state and timestamps and an unknown actor; intermediate events and attribution cannot be recovered retrospectively.
+
+The app logs clicks before its in-flight guard, including `click_dropped` with `request_in_flight` or `no_pr`, request scheduling and socket writes, engine replies (including confirmation requests), and confirmation answers. These appear in unified logging under `dev.spinyfin.bossmacapp` / `merge-request` and in the app IPC JSONL log. Local-only events have direction `app`; requests and replies carry their wire request ID. Comparing app `request_sent` with the engine's `requested` record distinguishes an ignored click from a request that reached the engine. A socket-write record describes a send attempt, not proof of engine receipt. None of this changes when merge intent is honored or cleared.
+
 When someone asks Boss to merge a work item, the engine starts a merge attempt: a place in GitHub's merge queue, an armed auto-merge, or a Trunk queue entry. That attempt can end without merging, usually because CI failed in the queue or the PR conflicts with its base. The engine then fixes the cause with a CI-fix or conflict-resolution revision.
 
 The request itself is recorded separately, as a **merge intent** on the work item, and a failed attempt does not clear it. It records which PR head the person approved, it stands while the fix is made, and it ends on a specific event with a reason the card shows.
@@ -26,7 +41,7 @@ Every accepted Merge When Ready records one, replacing any intent already standi
 - **GitHub refused the request because of a deferred conflict.** The request still stands and releases the conflict. The approved head is the one the merge poller last stored for the PR.
 - **Trunk submission accepted.** The approved head is the one the merge poller last stored for the PR.
 
-A request refused for a reason other than pending checks or a deferred conflict records nothing: the person saw the error. If the approved head cannot be read, the intent is recorded without one, and the item is later treated as changed (see below).
+A request refused for a reason other than pending checks or a deferred conflict creates no standing intent: the person saw the error. Its receipt remains in the lifecycle ledger. If the approved head cannot be read, the intent is recorded without one, and the item is later treated as changed (see below).
 
 ## What ends an intent
 

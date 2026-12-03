@@ -360,11 +360,19 @@ async fn settle(
         return Ok(None);
     };
     if !review_section_allows_settle(&task) {
+        let reason = match task.blocked_reason.as_deref() {
+            Some("merge_conflict") => "waiting_for_conflict_resolution",
+            Some("ci_failure" | "ci_failure_exhausted") => "waiting_for_ci_fix",
+            _ if task.ci_required_state.as_deref() == Some("in_progress") => "waiting_for_ci",
+            _ => "waiting_for_review",
+        };
+        observe_wait(db, &candidate.work_item_id, reason);
         return Ok(None);
     }
     // Ready also holds deferred-conflict cards that are otherwise reviewable.
     // Settling a merge request still requires the PR to actually be mergeable.
     if task.pr_mergeable_state.as_deref() != Some("mergeable") {
+        observe_wait(db, &candidate.work_item_id, "waiting_for_mergeability");
         return Ok(None);
     }
     // A submission that is still live owns what happens next: GitHub's
@@ -374,11 +382,13 @@ async fn settle(
         .is_some()
         || db.get_active_trunk_merge_intent(&candidate.work_item_id)?.is_some()
     {
+        observe_wait(db, &candidate.work_item_id, "waiting_for_queue");
         return Ok(None);
     }
     // So does a stopped attempt whose GitHub auto-merge is still being
     // turned off: re-requesting now would race the disarm.
     if db.merge_disarm_pending(&candidate.work_item_id, &candidate.pr_url)? {
+        observe_wait(db, &candidate.work_item_id, "waiting_for_auto_merge_disarm");
         return Ok(None);
     }
     if db
@@ -388,6 +398,7 @@ async fn settle(
             .active_conflict_resolution_for_work_item(&candidate.work_item_id)?
             .is_some()
     {
+        observe_wait(db, &candidate.work_item_id, "waiting_for_ci_or_conflict_resolution");
         return Ok(None);
     }
     let current_head = db
@@ -406,7 +417,10 @@ async fn settle(
         can_remerge: merges_directly(db, &candidate.product_id),
     };
     match decide(&intent, current_head.as_deref(), facts) {
-        Outcome::Wait => Ok(None),
+        Outcome::Wait => {
+            observe_wait(db, &candidate.work_item_id, "waiting_for_ci_fix");
+            Ok(None)
+        }
         Outcome::Return(end) => {
             forget_unanswered_remerges(&intent.id);
             Ok(db.end_merge_intent(&intent.id, &end)?.then_some(Settled::Ended(end)))
@@ -419,6 +433,17 @@ async fn settle(
             }
             remerge(db, candidate, executor, &intent, head, basis).await
         }
+    }
+}
+
+fn observe_wait(db: &WorkDb, work_item_id: &str, reason: &str) {
+    if let Err(err) = db.record_merge_observation(
+        work_item_id,
+        "deferred",
+        reason,
+        ("engine", "engine_internal", "merge_intent::settle"),
+    ) {
+        tracing::warn!(?err, work_item_id, "could not record merge deferral");
     }
 }
 
@@ -452,7 +477,12 @@ async fn remerge(
     head: String,
     basis: RemergeBasis,
 ) -> anyhow::Result<Option<Settled>> {
-    let accepted = match executor.execute_matching_head(&candidate.pr_url, Some(&head)).await {
+    db.observe_merge_lifecycle(&candidate.work_item_id, "merge_attempted", basis.as_str());
+    let result = executor.execute_matching_head(&candidate.pr_url, Some(&head)).await;
+    if let Err(err) = &result {
+        db.observe_merge_lifecycle(&candidate.work_item_id, "attempt_failed", &format!("{err:#}"));
+    }
+    let accepted = match result {
         Ok(accepted) => accepted,
         Err(err) if err.downcast_ref::<MergeNotAnswered>().is_some() => {
             // No answer is not a refusal: the request stands and the next

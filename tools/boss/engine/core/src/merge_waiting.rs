@@ -157,7 +157,12 @@ async fn resume(
     {
         return Ok(false);
     }
-    match executor.execute_matching_head(&candidate.pr_url, Some(head)).await {
+    db.observe_merge_lifecycle(&candidate.work_item_id, "merge_attempted", "waiting_checks_passed");
+    let result = executor.execute_matching_head(&candidate.pr_url, Some(head)).await;
+    if let Err(err) = &result {
+        db.observe_merge_lifecycle(&candidate.work_item_id, "attempt_failed", &format!("{err:#}"));
+    }
+    match result {
         Ok(success) => {
             forget_streaks(&intent.id);
             if db

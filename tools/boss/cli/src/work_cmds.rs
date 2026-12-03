@@ -1576,11 +1576,17 @@ pub(crate) async fn run_show_leaf(
         )
         .await,
     );
+    let merge_history = crate::merge_intent_history::history(&field_audit);
     let mut task_json = task_json_with_runtime(&item, &runtime)?;
     // These keys share a namespace with `Task`'s own serialized fields, so a
     // future `Task` field named `dependencies`/`executions`/`attention_items`/
     // `attention_groups` would be silently overwritten by the insert below.
     if let serde_json::Value::Object(map) = &mut task_json {
+        map.insert(
+            "merge_intent_state".into(),
+            crate::merge_intent_history::state(&item, &merge_history),
+        );
+        map.insert("merge_intent_history".into(), serde_json::json!(merge_history));
         map.insert(
             "operator_questions".into(),
             serde_json::to_value(&questions).map_err(CliError::internal)?,
@@ -1648,6 +1654,7 @@ pub(crate) async fn run_show_leaf(
         print_runtime_section(&runtime);
         print_dependency_section(&detail);
         print_executions_section(&execution_runs, executions_total, &item.id);
+        crate::merge_intent_history::print(&merge_history);
         print_field_audit_section(&field_audit);
     })
 }
@@ -1694,6 +1701,7 @@ pub(crate) fn finding_dispositions_from_reply(
 /// engine attributes it to, the stable reason code and the code path that
 /// wrote it, and the operation id that ties together writes made atomically.
 pub(crate) fn print_field_audit_section(rows: &[boss_protocol::TaskFieldAuditRow]) {
+    let rows: Vec<_> = rows.iter().filter(|row| row.property != "merge_intent").collect();
     if rows.is_empty() {
         return;
     }

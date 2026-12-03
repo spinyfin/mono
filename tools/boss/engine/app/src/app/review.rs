@@ -60,6 +60,8 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
         sink,
         request_id,
         recv_instant,
+        peer_pid,
+        session_id,
         ..
     } = ctx;
     let FrontendRequest::MergeWhenReady {
@@ -69,6 +71,20 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
     else {
         unreachable!()
     };
+    let basis = resolve_write_basis(
+        &server_state,
+        peer_pid,
+        &session_id,
+        &request_id,
+        "handle_merge_when_ready",
+    )
+    .await;
+    let surface =
+        if transport_default_created_via(&server_state, &session_id).await == boss_protocol::CREATED_VIA_MAC_APP {
+            "app_button"
+        } else {
+            "cli_or_socket"
+        };
     tracing::info!(%request_id, %work_item_id, elapsed_ms = recv_instant.elapsed().as_secs_f64() * 1000.0, "merge request handler entered");
     let work_item_id = match server_state.resolve_work_item_id(&work_item_id).await {
         Ok(id) => id,
@@ -89,6 +105,14 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
         }
     };
     {
+        if let Err(err) = work_db.record_merge_observation(
+            &work_item_id,
+            "requested",
+            "merge_when_ready",
+            (resolve_status_actor(&server_state, peer_pid), surface, &basis),
+        ) {
+            tracing::warn!(?err, %work_item_id, "could not record merge request observation");
+        }
         // Pre-flight: task must exist and be a Task/Chore.
         let item = match work_db.get_work_item(&work_item_id) {
             Ok(item) => item,
@@ -172,6 +196,19 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
         // every refusal before that point leaves nothing behind.
         let confirmed_now = match work_db.open_merge_revisions(&work_item_id) {
             Ok(revisions) if revisions.iter().any(|revision| !confirmed_revisions.contains(revision)) => {
+                tracing::info!(%work_item_id, %request_id, revision_count = revisions.len(), "merge confirmation required: open revisions");
+                if let Err(err) = work_db.record_merge_observation(
+                    &work_item_id,
+                    "confirmation_required",
+                    "open_revisions",
+                    (
+                        "engine",
+                        "engine_internal",
+                        "handle_merge_when_ready:open_merge_revisions",
+                    ),
+                ) {
+                    tracing::warn!(?err, %work_item_id, "could not record merge confirmation observation");
+                }
                 send_response(
                     &sink,
                     &request_id,
@@ -444,10 +481,14 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
         .as_ref()
         .and_then(|after| after.rebased_head_sha.as_deref());
     let external_started = std::time::Instant::now();
-    match direct_merge_executor
+    work_db.observe_merge_lifecycle(&work_item_id, "merge_attempted", "direct_merge");
+    let result = direct_merge_executor
         .execute_matching_head(&pr_url, expected_head_sha)
-        .await
-    {
+        .await;
+    if let Err(err) = &result {
+        work_db.observe_merge_lifecycle(&work_item_id, "attempt_failed", &format!("{err:#}"));
+    }
+    match result {
         Ok(success) => {
             if after_rebase.as_ref().and_then(|after| after.head_sha_before.as_deref())
                 == Some(success.head_sha.as_str())
@@ -1023,8 +1064,10 @@ pub(super) async fn handle_trunk_queue_merge(
             .pr(boss_trunk_client::TrunkPrRef::new(coords.number))
             .target_branch(target_branch)
             .build();
+        work_db.observe_merge_lifecycle(&work_item_id, "merge_attempted", "trunk_submit");
         match trunk_client.submit_pull_request(&request).await {
             Ok(()) => {
+                work_db.observe_merge_lifecycle(&work_item_id, "enqueued", "trunk_accepted");
                 // Optimistically move the card into the Merging UI ahead of
                 // the queue poller's first sweep. The in-review path does not
                 // kick the GitHub merge poller (it only refreshes
@@ -1086,6 +1129,7 @@ pub(super) async fn handle_trunk_queue_merge(
                 }
             }
             Err(err) => {
+                work_db.observe_merge_lifecycle(&work_item_id, "attempt_failed", &format!("{err:#}"));
                 // Loud, no fallback to `gh pr merge`: no intent row
                 // survives a failed submission.
                 tracing::warn!(

@@ -166,6 +166,9 @@ pub async fn reconcile_batch(
     }
     super::disarm_drain::trace_ended_merge_requests(work_db);
     if let Some(host) = host {
+        host.emit_merge_intent_audit(work_db);
+    }
+    if let Some(host) = host {
         super::disarm_drain::drain_pending_merge_disarms(work_db, probe, publisher, host).await;
     }
 

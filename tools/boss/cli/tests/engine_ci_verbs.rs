@@ -25,6 +25,88 @@ use boss_protocol::{CreateChoreInput, WorkItemPatch};
 use common::{run_boss, run_boss_expect_failure, run_boss_human};
 use harness::{TestEngine, create_product};
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_show_exposes_merge_state_and_ordered_history_after_request_ends() -> Result<()> {
+    let engine = TestEngine::spawn().await?;
+    let mut client = BossClient::connect_socket(engine.socket_str()).await?;
+    let product = create_product(&mut client, "Merge history").await?;
+    let db = engine.db()?;
+    let chore = db.create_chore(
+        CreateChoreInput::builder()
+            .product_id(&product.id)
+            .name("Merge history")
+            .autostart(false)
+            .build(),
+    )?;
+    let pr = "https://github.com/test/boss/pull/42";
+    db.update_work_item(
+        &chore.id,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            pr_url: Some(pr.into()),
+            ..Default::default()
+        },
+    )?;
+    db.record_merge_observation(
+        &chore.id,
+        "requested",
+        "merge_when_ready",
+        ("human", "app_button", "handle_merge_when_ready"),
+    )?;
+    let intent = db.record_waiting_merge_intent(&chore.id, pr, "approved-head")?;
+    let pending = run_boss(engine.socket_str(), &["task", "show", &chore.id])?;
+    assert_eq!(pending["merge_intent_state"]["state"], "pending");
+    assert_eq!(pending["merge_intent_state"]["since"], intent.requested_at);
+    assert_eq!(pending["merge_intent_state"]["waiting_on"], "waiting_for_checks");
+    db.end_merge_intent(
+        &intent.id,
+        &boss_engine::work::MergeIntentEnd {
+            status: boss_protocol::MERGE_INTENT_NEEDS_REVIEW,
+            reason: boss_protocol::MERGE_INTENT_REASON_NO_DECISION,
+            detail: Some("Merge paused: the PR changed. Review the new commits, then merge again.".into()),
+            decided_head_sha: Some("new-head".into()),
+        },
+    )?;
+    let ended = run_boss(engine.socket_str(), &["task", "show", &chore.id])?;
+    assert_eq!(
+        ended["merge_intent_state"],
+        serde_json::json!({"state": "none", "since": null, "waiting_on": null})
+    );
+    let events = ended["merge_intent_history"].as_array().expect("ordered merge history");
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event["event"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["requested", "accepted", "deferred", "cleared"]
+    );
+    assert_eq!(events[0]["surface"], "app_button");
+    assert_eq!(events[0]["actor"], "human");
+    assert_eq!(events[3]["head_sha"], "new-head");
+    for event in events {
+        assert!(event["timestamp"].is_string());
+        assert!(event["code_path"].is_string());
+        assert!(event["reason"].is_string());
+    }
+    let text = run_boss_human(engine.socket_str(), &["task", "show", &chore.id])?;
+    assert!(text.contains("Merge intent history"));
+    assert!(text.contains("the PR changed"));
+    // Direct submissions are recorded before their standing request. The
+    // newer accepted event must not hide the already-live queue submission.
+    db.record_github_merge_intent(
+        boss_engine::work::GithubMergeIntentInsertInput::builder()
+            .work_item_id(&chore.id)
+            .pr_url(pr)
+            .head_sha("new-head")
+            .build(),
+        "queued",
+    )?;
+    db.record_merge_intent(&chore.id, pr, Some("new-head"))?;
+    let queued = run_boss(engine.socket_str(), &["task", "show", &chore.id])?;
+    assert_eq!(queued["merge_intent_state"]["waiting_on"], "waiting_for_queue");
+    Ok(())
+}
+
 /// Seed a chore plus one CI remediation row directly through the
 /// engine's `WorkDb`. Returns `(chore_id, attempt_id)`.
 fn seed_chore_with_ci_attempt(

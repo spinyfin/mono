@@ -61,6 +61,13 @@ fn fixture() -> (tempfile::TempDir, WorkDb, PendingMergeCheck, Executor) {
         },
     )
     .unwrap();
+    db.record_merge_observation(
+        &task.id,
+        "requested",
+        "merge_when_ready",
+        ("human", "app_button", "handle_merge_when_ready"),
+    )
+    .unwrap();
     db.record_waiting_merge_intent(&task.id, &candidate.pr_url, "approved-head")
         .unwrap();
     (
@@ -72,6 +79,83 @@ fn fixture() -> (tempfile::TempDir, WorkDb, PendingMergeCheck, Executor) {
             failure: None,
         },
     )
+}
+
+#[tokio::test]
+async fn merge_lifecycle_records_head_change_retry_enqueue_and_merge_across_restart() {
+    let (dir, db, candidate, executor) = fixture();
+    let pending = probe(
+        &candidate,
+        OpenPrStatus {
+            mergeability: OpenPrMergeability::Clean,
+            ci: OpenPrCiStatus::InFlight,
+        },
+    );
+    resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &pending, &executor).await;
+    let mut changed = probe(&candidate, OpenPrStatus::clean());
+    changed.head_ref_oid = Some("new-head".into());
+    resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &changed, &executor).await;
+    assert!(
+        db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+            .unwrap()
+            .is_none()
+    );
+    db.record_merge_observation(
+        &candidate.work_item_id,
+        "requested",
+        "merge_when_ready",
+        ("human", "cli_or_socket", "handle_merge_when_ready request=retry"),
+    )
+    .unwrap();
+    db.record_waiting_merge_intent(&candidate.work_item_id, &candidate.pr_url, "new-head")
+        .unwrap();
+    drop(db);
+    let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+    resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &changed, &executor).await;
+    assert_eq!(*executor.heads.lock().unwrap(), ["new-head"]);
+    db.retire_github_merge_intent(&candidate.work_item_id, &candidate.pr_url, "merged")
+        .unwrap();
+    let mut events = vec![];
+    db.emit_merge_intent_audit(|event| {
+        events.push(event.clone());
+        Ok(())
+    })
+    .unwrap();
+    let kinds: Vec<_> = events.iter().map(|event| event["event"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "requested",
+            "accepted",
+            "deferred",
+            "cleared",
+            "requested",
+            "accepted",
+            "deferred",
+            "merge_attempted",
+            "enqueued",
+            "merged",
+            "merged"
+        ]
+    );
+    assert_eq!(events[0]["surface"], "app_button");
+    assert_eq!(events[2]["reason"], "waiting_for_checks");
+    assert_eq!(events[3]["head_sha"], "new-head");
+    assert!(events[3]["detail"].as_str().unwrap().contains("the PR changed"));
+    assert!(
+        events[3]["code_path"]
+            .as_str()
+            .unwrap()
+            .contains("merge_intent::end_by_id caller=")
+    );
+    assert!(events[3]["code_path"].as_str().unwrap().contains("merge_waiting.rs"));
+    assert_eq!(events[4]["surface"], "cli_or_socket");
+    assert_eq!(events[8]["head_sha"], "new-head");
+    assert!(
+        events
+            .iter()
+            .all(|event| event["timestamp"].as_str().unwrap().ends_with('Z'))
+    );
 }
 
 fn probe(candidate: &PendingMergeCheck, open: OpenPrStatus) -> PrLifecycleProbe {

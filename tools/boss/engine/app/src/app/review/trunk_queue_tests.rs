@@ -328,6 +328,19 @@ async fn trunk_queue_merge_submits_and_marks_task_queued() {
         task.merge_queue_detail
     );
 
+    let events = merge_audit_events(&state.work_db, &work_item_id);
+    let kinds: Vec<_> = events.iter().map(|event| event["event"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "requested",
+            "attempt_recorded",
+            "merge_attempted",
+            "enqueued",
+            "accepted"
+        ]
+    );
+
     server.verify().await;
 }
 
@@ -609,6 +622,20 @@ async fn trunk_queue_merge_auth_failure_is_loud_with_no_fallback() {
         panic!("expected a chore");
     };
     assert_eq!(task.merge_queue_state, None);
+    let events = merge_audit_events(&state.work_db, &work_item_id);
+    let kinds: Vec<_> = events.iter().map(|event| event["event"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        ["requested", "attempt_recorded", "merge_attempted", "attempt_failed"]
+    );
+    let rows = state.work_db.list_task_field_audit(&work_item_id).unwrap();
+    assert!(rows.iter().any(|row| {
+        row.property == "merge_intent"
+            && row
+                .reason_code
+                .as_deref()
+                .is_some_and(|reason| reason.contains("401") || reason.contains("auth"))
+    }));
 }
 
 /// A `TrunkTokenProvider` that always reports "no token configured" —
@@ -1555,6 +1582,20 @@ async fn merge_confirmation_gate_rechecks_status_and_accepts_explicit_consent() 
     assert_eq!(revisions.len(), 1);
     assert_eq!(revisions[0].id, revision.id);
     assert_eq!(revisions[0].status, "blocked");
+    let history = state.work_db.list_task_field_audit(&root).unwrap();
+    let confirmation = history
+        .iter()
+        .find(|row| row.reason_code.as_deref() == Some("open_revisions"))
+        .unwrap();
+    let event: serde_json::Value = serde_json::from_str(confirmation.new_value.as_deref().unwrap()).unwrap();
+    assert_eq!(event["event"], "confirmation_required");
+    assert_eq!(event["surface"], "engine_internal");
+    assert_eq!(confirmation.basis, "handle_merge_when_ready:open_merge_revisions");
+    assert!(
+        history
+            .iter()
+            .any(|row| row.reason_code.as_deref() == Some("merge_when_ready"))
+    );
     state
         .work_db
         .connect()
@@ -1708,4 +1749,13 @@ async fn server_state_direct_merge_executor_sees_poller_continuation() {
         "the injected ServerState executor must be the one the poller continuation calls"
     );
     server.verify().await;
+}
+
+fn merge_audit_events(db: &boss_work_db::WorkDb, item: &str) -> Vec<serde_json::Value> {
+    db.list_task_field_audit(item)
+        .unwrap()
+        .iter()
+        .filter(|row| row.property == "merge_intent")
+        .map(|row| serde_json::from_str(row.new_value.as_deref().unwrap()).unwrap())
+        .collect()
 }

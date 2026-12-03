@@ -302,7 +302,7 @@ final class EngineClient: @unchecked Sendable {
             ExecutionHistoryTiming.record("requested", taskID: payload["work_item_id"] as? String ?? "", requestID: envelopeRequestId)
         }
         if payload["type"] as? String == "merge_when_ready" {
-            Self.log.info("merge RPC scheduled: request=\(envelopeRequestId, privacy: .public)")
+            MergeRequestDiagnostics.record("request_scheduled", requestID: envelopeRequestId, body: payload)
         }
 
         // Log outbound engine_response messages so both sides of every
@@ -607,7 +607,7 @@ final class EngineClient: @unchecked Sendable {
             data.append(0x0A)
 
             if payload["type"] as? String == "merge_when_ready" {
-                Self.log.info("merge RPC socket write: request=\(envelopeRequestId, privacy: .public)")
+                MergeRequestDiagnostics.record("request_sent", requestID: envelopeRequestId, direction: "app→engine", body: payload)
             }
 
             if payload["type"] as? String == "recreate_coordinator" {
@@ -824,6 +824,12 @@ final class EngineClient: @unchecked Sendable {
             if finished { emit(.retriedActionsStatus(message: nil)) }
         }
 
+        if answeredRequest?["type"] as? String == "merge_when_ready"
+            || type == "merge_confirmation_required" || type == "merge_when_ready_accepted" {
+            var detail = payload
+            if detail["work_item_id"] == nil { detail["work_item_id"] = answeredRequest?["work_item_id"] }
+            MergeRequestDiagnostics.record("reply", requestID: envelopeRequestId ?? "", direction: "engine→app", body: detail)
+        }
         if decodeBoardReply(type: type, payload: payload, envelope: envelope, answeredRequest: answeredRequest, lineRecvNanos: lineRecvNanos, lineByteCount: lineByteCount) { return }
         if decodeReviewReply(type: type, payload: payload, requestId: envelopeRequestId, answeredRequest: answeredRequest) { return }
         if decodeSettingsReply(type: type, payload: payload, requestId: envelopeRequestId) { return }
