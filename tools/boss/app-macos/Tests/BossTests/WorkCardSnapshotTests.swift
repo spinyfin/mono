@@ -1168,7 +1168,7 @@ final class WorkCardSnapshotTests: XCTestCase {
     // MARK: - Per-badge visibility
 
     func testConflictClearedBadgeMutualExclusion() {
-        var task = Self.makeTask(status: "blocked")
+        var task = Self.makeTask(status: "blocked", prURL: "https://github.com/example/repo/pull/42")
         task.blockedReason = "merge_conflict"
         // Active conflict in Review (not resolving) → cleared badge hidden.
         let reviewSnap = WorkCardSnapshot.build(
@@ -1178,7 +1178,7 @@ final class WorkCardSnapshotTests: XCTestCase {
                 showsConflictClearedBadge: true
             )
         )
-        XCTAssertFalse(reviewSnap.conflictClearedBadgeVisible)
+        XCTAssertFalse(reviewSnap.statuses.first { $0.id == .merge }!.detail.contains("Conflict cleared"))
 
         // Doing + resolving conflicts → blocked badge suppressed, so the
         // mutual-exclusion helper allows the cleared chip.
@@ -1190,7 +1190,7 @@ final class WorkCardSnapshotTests: XCTestCase {
             )
         )
         XCTAssertTrue(doingSnap.isResolvingConflicts)
-        XCTAssertTrue(doingSnap.conflictClearedBadgeVisible)
+        XCTAssertTrue(doingSnap.statuses.first { $0.id == .merge }!.detail.contains("Conflict cleared"))
     }
 
     func testCIAutoFixedHiddenWhenFailureChipPresent() {
@@ -1204,7 +1204,7 @@ final class WorkCardSnapshotTests: XCTestCase {
                 ciFailureBadge: badge
             )
         )
-        XCTAssertFalse(snap.showsCIAutoFixedBadge)
+        XCTAssertFalse(snap.statuses.first { $0.id == .ci }!.detail.contains("automatically fixed"))
         XCTAssertTrue(snap.showsCIFailureChip)
     }
 

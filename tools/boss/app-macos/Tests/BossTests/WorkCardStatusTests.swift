@@ -40,7 +40,7 @@ final class WorkCardStatusTests: XCTestCase {
         var task = task()
         let cases: [(String?, WorkCardStatus.Tone)] = [
             (nil, .neutral), ("unknown", .neutral), ("future_state", .neutral),
-            ("success", .good), ("fail", .neutral), ("in_progress", .progress)
+            ("success", .good), ("fail", .pending), ("in_progress", .progress)
         ]
         for (raw, tone) in cases {
             task.ciRequiredState = raw
@@ -73,7 +73,7 @@ final class WorkCardStatusTests: XCTestCase {
             badgeLabel: "CI", statusLine: "CI failed", tooltip: "Build failed")
         task.ciRequiredDetail = #"[{"name":"merge-group","conclusion":"FAILURE","target_url":"https://buildkite.com/example/builds/1"}]"#
         XCTAssertEqual(status(task, .merge).tone, .neutral)
-        XCTAssertEqual(status(task, .ci).tone, .neutral)
+        XCTAssertEqual(status(task, .ci).tone, .pending)
         XCTAssertEqual(status(task, .ci).builds.first?.url.absoluteString, "https://buildkite.com/example/builds/1")
         task.mergeBlockingState?.kind = MergeBlockingKind.queueRejected
         XCTAssertEqual(status(task, .merge).tone, .attention)
@@ -133,7 +133,7 @@ final class WorkCardStatusTests: XCTestCase {
         task.prMergeableState = "conflicting"
         task.hasInProgressRevision = true
         XCTAssertEqual(status(task, .aiReview).tone, .good)
-        XCTAssertEqual(status(task, .ci).tone, .neutral)
+        XCTAssertEqual(status(task, .ci).tone, .pending)
         XCTAssertEqual(status(task, .merge).tone, .attention)
     }
 
@@ -209,7 +209,7 @@ final class WorkCardStatusTests: XCTestCase {
         task.hasInProgressRevision = true
         XCTAssertEqual(status(task, .revision).tone, .progress)
         task.inRevisionBlockedOnly = true
-        XCTAssertEqual(status(task, .revision).tone, .attention)
+        XCTAssertEqual(status(task, .revision).tone, .pending)
     }
 
     func testPRSignalsRemainVisibleInDoingAndOnParentPRRevisions() {
@@ -226,4 +226,85 @@ final class WorkCardStatusTests: XCTestCase {
         let snapshot = WorkCardSnapshot.build(task: task, context: context)
         XCTAssertEqual(snapshot.aiReviewBadge?.findingsMarkdown, "Retained findings")
     }
+    func testCIDiagnosisWithoutLegacyBadge() {
+        var task = task()
+        task.ciRequiredState = "fail"
+        for category in ["ci_transient_retrying", "ci_fix_revision_live"] {
+            task.reviewBlockedCategory = category
+            XCTAssertEqual(status(task, .ci).tone, .pending)
+            XCTAssertTrue(status(task, .ci).summary.contains("in progress"))
+        }
+        for category in ["ci_transient_exhausted", "ci_fix_exhausted"] {
+            task.reviewBlockedCategory = category
+            XCTAssertEqual(status(task, .ci).tone, .attention)
+        }
+    }
+
+    func testReviewDiagnosisAndStatePrecedence() {
+        var task = task()
+        task.aiReviewState = "not_reviewed"
+        for category in ["review_gave_up", "review_unreviewed_after_reap"] {
+            task.reviewBlockedCategory = category
+            XCTAssertEqual(status(task, .aiReview).tone, .attention)
+            XCTAssertTrue(status(task, .aiReview).detail.contains("without a verdict"))
+        }
+        task.reviewBlockedCategory = "review_readmission_pending"
+        XCTAssertEqual(status(task, .aiReview).tone, .progress)
+        task.reviewBlockedCategory = "review_gave_up"
+        for (state, tone) in [("reviewed_all_clear", WorkCardStatus.Tone.good),
+                              ("reviewing", .progress), ("review_queued", .progress), ("stale", .neutral)] {
+            task.aiReviewState = state
+            XCTAssertEqual(status(task, .aiReview).tone, tone)
+        }
+    }
+
+    func testRevisionBlockReasons() {
+        var task = task()
+        task.hasInProgressRevision = true
+        task.inRevisionBlockedOnly = true
+        for (reason, tone) in [("dependency", WorkCardStatus.Tone.pending), ("human", .attention)] {
+            let context = WorkCardSnapshotContext(column: .review, inReviewRevisions: [
+                .init(id: "revision", revisionSeq: 1, name: "Fix", revisionParentPrUrl: task.prURL, blockedReason: reason)
+            ])
+            XCTAssertEqual(status(task, .revision, context: context).tone, tone)
+        }
+    }
+
+    func testHistoryAndHumanReview() {
+        var task = task()
+        task.mergeQueueState = "queued"
+        task.mergeQueueDetail = #"{"enqueued_at":"2026-12-03T10:00:00Z","state":"QUEUED"}"#
+        let context = WorkCardSnapshotContext(column: .doing, showsConflictClearedBadge: true, showsCIAutoFixedBadge: true)
+        XCTAssertTrue(status(task, .merge, context: context).detail.contains("Queued at 2026-12-03T10:00:00Z"))
+        XCTAssertTrue(status(task, .merge, context: context).detail.contains("Conflict cleared"))
+        XCTAssertTrue(status(task, .ci, context: context).detail.contains("automatically fixed"))
+        task.reviewRequiredState = "changes_requested"
+        XCTAssertEqual(status(task, .merge).tone, .attention)
+        task.hasInProgressRevision = true
+        XCTAssertEqual(status(task, .merge).tone, .pending)
+        task.mergeBlockingState = .init(kind: MergeBlockingKind.queueRejectedCi, badgeLabel: "CI", statusLine: "Failed", tooltip: "Build failed")
+        XCTAssertTrue(status(task, .merge).detail.contains("Dequeued: Build failed"))
+    }
+
+    func testTrunkLabelsAndRetiredEntries() {
+        var task = task()
+        task.mergeQueueState = "queued"
+        task.mergeQueueDetail = #"{"source":"trunk","state":"tests_passed"}"#
+        XCTAssertTrue(status(task, .merge).summary.contains("Merging…"))
+        task.mergeIntent = .init(status: "active")
+        for state in ["failed", "pending_failure", "cancelled"] {
+            task.mergeQueueDetail = "{\"source\":\"trunk\",\"state\":\"" + state + "\"}"
+            XCTAssertEqual(status(task, .merge).tone, .neutral)
+        }
+    }
+
+    func testFooterEqualityIncludesActions() {
+        let snapshot = WorkCardSnapshot.build(task: task(), context: .init(column: .review))
+        let action = WorkBoardCardActionRow(slice: .init(snapshot: snapshot))
+        var changed = action
+        changed.isRequestingMerge = true
+        let slice = WorkBoardCardFooterSlice(snapshot: snapshot)
+        XCTAssertNotEqual(WorkBoardCardFooter(slice: slice, actions: action), WorkBoardCardFooter(slice: slice, actions: changed))
+    }
+
 }

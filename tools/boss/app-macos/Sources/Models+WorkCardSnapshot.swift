@@ -223,9 +223,6 @@ struct WorkCardSnapshot: Equatable {
     /// True when the blocked chip is the Dependency variant (hover → frontier).
     let isDependencyBlockedBadge: Bool
     let showsAutoBlockedChain: Bool
-    /// Mutual-exclusion result for the "conflict cleared" chip.
-    let conflictClearedBadgeVisible: Bool
-    let showsCIAutoFixedBadge: Bool
     let showsCIFailureChip: Bool
     let showsRepoChip: Bool
     let showsAutomationBadge: Bool
@@ -351,12 +348,6 @@ struct WorkCardSnapshot: Equatable {
         let isDependencyBlockedBadge = blockedBadgeText
             == WorkBlockedBadge.label(forReason: "dependency")
             || WorkBlockedBadge.isAnsweredAndWaiting(task)
-
-        let conflictClearedBadgeVisible = WorkBlockedBadge.conflictClearedVisible(
-            forTask: task,
-            cleared: context.showsConflictClearedBadge,
-            isResolvingConflicts: isResolvingConflicts
-        )
 
         let autoBlockTooltip: String = {
             guard !context.gatingPrereqs.isEmpty else {
@@ -495,8 +486,6 @@ struct WorkCardSnapshot: Equatable {
             blockedBadgeHasMoreInfo: showsBlockedBadge && blockedBadgeHasMoreInfo,
             isDependencyBlockedBadge: showsBlockedBadge && isDependencyBlockedBadge,
             showsAutoBlockedChain: context.isAutoBlocked,
-            conflictClearedBadgeVisible: conflictClearedBadgeVisible,
-            showsCIAutoFixedBadge: context.showsCIAutoFixedBadge && context.ciFailureBadge == nil,
             showsCIFailureChip: context.ciFailureBadge != nil && !isRemediatingCI,
             showsRepoChip: context.repoChip != nil,
             showsAutomationBadge: task.sourceAutomationId != nil,

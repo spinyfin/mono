@@ -46,9 +46,9 @@ struct ShortIDFramePreferenceKey: PreferenceKey {
 /// Revision rows followed by PR links at bottom-left and the id at bottom-right.
 struct WorkBoardCardFooter: View, @MainActor Equatable {
     let slice: WorkBoardCardFooterSlice
-    var actions: AnyView? = nil
+    var actions: WorkBoardCardActionRow? = nil
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.slice == rhs.slice && (lhs.actions == nil) == (rhs.actions == nil)
+        lhs.slice == rhs.slice && lhs.actions == rhs.actions
     }
 
     private func shortIDLabel(_ id: Int) -> some View {

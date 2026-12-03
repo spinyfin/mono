@@ -523,7 +523,7 @@ struct WorkBoardCardView: View, @MainActor Equatable {
             && lhs.aiReviewFindingsTooltipNote == rhs.aiReviewFindingsTooltipNote
     }
 
-    private var actionRow: some View {
+    private var actionRow: WorkBoardCardActionRow {
         WorkBoardCardActionRow(
                 slice: WorkBoardCardBadgeStripSlice(snapshot: snapshot),
                 onOpenDesignDoc: onOpenDesignDoc,
@@ -537,7 +537,6 @@ struct WorkBoardCardView: View, @MainActor Equatable {
                 onAcceptDeferredScope: onAcceptDeferredScope,
                 onCreateTaskFromDeferredScope: onCreateTaskFromDeferredScope
             )
-            .equatable()
     }
 
     var body: some View {
@@ -588,9 +587,9 @@ struct WorkBoardCardView: View, @MainActor Equatable {
                 onRevisionHover: onRevisionBadgeHover
             )
             .equatable()
-            if !actionsInFooter { actionRow }
+            if !actionsInFooter { actionRow.equatable() }
             if !footerSlice.isEmpty {
-                WorkBoardCardFooter(slice: footerSlice, actions: actionsInFooter ? AnyView(actionRow) : nil)
+                WorkBoardCardFooter(slice: footerSlice, actions: actionsInFooter ? actionRow : nil)
                 .equatable()
             }
         }
