@@ -248,6 +248,8 @@ pub enum RecordedLaunchArm {
 #[derive(Debug, Clone, bon::Builder)]
 #[builder(on(String, into))]
 pub struct FamilyOutcomeRecord {
+    /// Why this ledger family is excluded from PR outcomes (`no_pr` or `deleted`).
+    pub exclusion: Option<String>,
     /// The chain root work item.
     pub family_root: String,
     /// Epoch seconds of the family's first launch (`pr_family_outcomes.opened_at`).

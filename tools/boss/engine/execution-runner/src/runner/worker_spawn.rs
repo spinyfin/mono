@@ -1802,6 +1802,14 @@ pub async fn compose_worker_spawn(
         }
     };
     if let Some(applicability_driver) = applicability_driver.as_deref() {
+        if applicability_driver != spawn_config.driver {
+            tracing::error!(
+                execution_id = %execution.id,
+                applicability_driver,
+                launched_driver = %spawn_config.driver,
+                "experiment applicability driver differs from launched driver",
+            );
+        }
         debug_assert_eq!(
             applicability_driver,
             spawn_config.driver.as_str(),

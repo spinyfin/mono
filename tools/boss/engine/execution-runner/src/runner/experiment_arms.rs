@@ -181,19 +181,21 @@ where
                         execution_id = %execution.id,
                         family_root = %family,
                         error = %format!("{error:#}"),
-                        "could not read the PR family's first launch driver; using this launch's driver",
+                        "could not read the PR family's first launch driver; launching without experiments",
                     );
-                    let ci_fix_treated = flags
-                        .resolve_experiment_arms_for_driver(boss_engine_effort::ENGINE_DEFAULT_DRIVER, |key| {
-                            experiment_bucket(&family, key)
-                        })
-                        .is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT);
-                    ci_fix_treated_hint = Some(ci_fix_treated);
-                    resolve_launch_driver(ci_fix_treated)?
+                    return Ok(ExperimentArmSet::new());
                 }
             };
             let arms = flags.resolve_experiment_arms_for_driver(&family_driver, |key| experiment_bucket(&family, key));
             if let Some(ci_fix_treated) = ci_fix_treated_hint {
+                if arms.is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT) != ci_fix_treated {
+                    tracing::error!(
+                        execution_id = %execution.id,
+                        applicability_driver = boss_engine_effort::ENGINE_DEFAULT_DRIVER,
+                        launched_driver = %family_driver,
+                        "ci_fix_standard_tier arm changed with the resolved driver",
+                    );
+                }
                 debug_assert_eq!(
                     arms.is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_EXPERIMENT),
                     ci_fix_treated,
@@ -273,6 +275,23 @@ mod tests {
         } else {
             ExperimentArm::Control
         }
+    }
+
+    #[test]
+    fn first_driver_read_failure_does_not_draw_arms_or_resolve_launch_driver() {
+        let (_db_dir, db) = open_db();
+        let (_flags_dir, flags) = flags();
+        let execution = execution(&db);
+        flags.set(KEY, true).unwrap();
+        db.connect()
+            .unwrap()
+            .execute_batch("DROP TABLE pr_family_outcomes")
+            .unwrap();
+        let arms = resolve_launch_experiment_arms_with_driver(&flags, &db, &execution, |_| {
+            Err("a failed first-driver read must not resolve the launch driver")
+        })
+        .unwrap();
+        assert_eq!(arms.encode(), "{}");
     }
 
     #[test]

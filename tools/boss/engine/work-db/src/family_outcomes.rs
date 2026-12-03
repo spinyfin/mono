@@ -251,6 +251,7 @@ fn family_cte_of_bound_roots() -> String {
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 struct LedgerFamily {
+    exclusion: Option<String>,
     root: String,
     opened_at_epoch_s: Option<i64>,
     first_driver: Option<String>,
@@ -413,6 +414,7 @@ fn map_ledger_family(row: &rusqlite::Row<'_>) -> rusqlite::Result<LedgerFamily> 
         first_ci: row.get::<_, Option<String>>(3)?.map(|state| state == "success"),
         merged_at: row.get(4)?,
         first_green_at_epoch_s: row.get::<_, Option<String>>(5)?.and_then(|at| at.parse::<i64>().ok()),
+        exclusion: row.get(6)?,
     })
 }
 
@@ -425,15 +427,21 @@ pub(crate) fn read_family_outcomes(
 ) -> Result<Vec<FamilyOutcomeRecord>> {
     let families: Vec<LedgerFamily> = conn
         .prepare(
-            "SELECT o.work_item_id, o.opened_at, o.first_driver, o.first_ci, o.merged_at, o.first_green_at
+            "SELECT o.work_item_id, o.opened_at, o.first_driver, o.first_ci, o.merged_at, o.first_green_at,
+                    CASE WHEN root.deleted_at IS NOT NULL THEN 'deleted'
+                         WHEN root.pr_url IS NULL THEN 'no_pr' END
              FROM pr_family_outcomes o JOIN tasks root ON root.id = o.work_item_id
-             WHERE root.pr_url IS NOT NULL AND root.deleted_at IS NULL
-               AND (?1 IS NULL OR CAST(o.opened_at AS INTEGER) >= ?1)
+             WHERE (?1 IS NULL OR CAST(o.opened_at AS INTEGER) >= ?1)
                AND (?2 IS NULL OR CAST(o.opened_at AS INTEGER) < ?2)
              ORDER BY CAST(o.opened_at AS INTEGER), o.work_item_id",
         )?
         .query_map(params![since_epoch_s, until_epoch_s], map_ledger_family)?
         .collect::<rusqlite::Result<_>>()?;
+    // Non-experiment callers retain the published, live PR population.
+    let families = families
+        .into_iter()
+        .filter(|f| experiment.is_some() || f.exclusion.is_none())
+        .collect();
     read_family_outcomes_for_ledger(conn, families, experiment, true, ci_runs)
 }
 
@@ -450,10 +458,11 @@ pub(crate) fn read_family_outcomes_for_roots(
     let ids = query_ensure::id_array(roots);
     let families: Vec<LedgerFamily> = conn
         .prepare(
-            "SELECT o.work_item_id, o.opened_at, o.first_driver, o.first_ci, o.merged_at, o.first_green_at
+            "SELECT o.work_item_id, o.opened_at, o.first_driver, o.first_ci, o.merged_at, o.first_green_at,
+                    CASE WHEN root.deleted_at IS NOT NULL THEN 'deleted'
+                         WHEN root.pr_url IS NULL THEN 'no_pr' END
              FROM pr_family_outcomes o JOIN tasks root ON root.id = o.work_item_id
              WHERE o.work_item_id IN (SELECT value FROM json_each(?1))
-               AND root.pr_url IS NOT NULL AND root.deleted_at IS NULL
              ORDER BY CAST(o.opened_at AS INTEGER), o.work_item_id",
         )?
         .query_map([&ids], map_ledger_family)?
@@ -482,15 +491,20 @@ fn read_family_outcomes_for_ledger(
         families
             .iter()
             .filter(|family| {
-                launch_arms.get(&family.root).is_some_and(|arms| {
-                    arms.iter()
-                        .any(|arm| matches!(arm, RecordedLaunchArm::Arm(value) if value != "not_applicable"))
-                })
+                family.exclusion.is_none()
+                    && launch_arms.get(&family.root).is_some_and(|arms| {
+                        arms.iter()
+                            .any(|arm| matches!(arm, RecordedLaunchArm::Arm(value) if value != "not_applicable"))
+                    })
             })
             .map(|family| family.root.as_str())
             .collect()
     } else {
-        families.iter().map(|family| family.root.as_str()).collect()
+        families
+            .iter()
+            .filter(|family| family.exclusion.is_none())
+            .map(|family| family.root.as_str())
+            .collect()
     };
 
     let (
@@ -626,6 +640,7 @@ fn read_family_outcomes_for_ledger(
                 ci_fix_revisions.remove(&root).unwrap_or(0) + ci_remediation_execs.remove(&root).unwrap_or(0);
             FamilyOutcomeRecord::builder()
                 .family_root(&root)
+                .maybe_exclusion(family.exclusion)
                 .maybe_opened_at_epoch_s(family.opened_at_epoch_s)
                 .maybe_first_driver(family.first_driver)
                 .launch_arms(launch_arms.remove(&root).unwrap_or_default())

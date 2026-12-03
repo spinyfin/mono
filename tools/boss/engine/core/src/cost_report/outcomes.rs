@@ -307,9 +307,23 @@ pub fn build_experiment_outcomes_with_options(
     } else {
         &[ALL_FAMILIES_ARM]
     };
+    let mut excluded = BTreeMap::new();
     let mut cohorts: BTreeMap<&str, Vec<&FamilyOutcomeRecord>> =
         arm_labels.iter().map(|arm| (*arm, Vec::new())).collect();
     for family in families {
+        if let Some(reason) = family.exclusion.as_deref() {
+            let arm = match enrolment(family, scoped_drivers) {
+                Enrolment::Arm(arm) => arm,
+                Enrolment::NotApplicable => "not_applicable",
+                Enrolment::NotEnrolled => "not_enrolled",
+                Enrolment::NotRecorded => "not_recorded",
+                Enrolment::Mixed => "mixed",
+                Enrolment::Stopped => "stopped",
+            };
+            let driver = family.first_driver.as_deref().unwrap_or(UNKNOWN_DRIVER);
+            *excluded.entry((reason, arm, driver)).or_insert(0u64) += 1;
+            continue;
+        }
         if experiment.is_none() {
             cohorts.entry(ALL_FAMILIES_ARM).or_default().push(family);
             continue;
@@ -350,6 +364,18 @@ pub fn build_experiment_outcomes_with_options(
     let applicable_driver_list: Vec<String> = scoped_drivers
         .map(|drivers| drivers.iter().map(|driver| (*driver).to_owned()).collect())
         .unwrap_or_default();
+    let mut report_notes = notes(
+        experiment,
+        stage_scope,
+        reached_stage,
+        scoped_drivers,
+        options.since_epoch_s.is_some() || options.until_epoch_s.is_some(),
+    );
+    for ((reason, arm, driver), count) in excluded {
+        report_notes.push(format!(
+            "Left out before PR outcomes: {reason}, arm={arm}, first_driver={driver}: {count} families."
+        ));
+    }
     ExperimentOutcomes::builder()
         .maybe_health(experiment.map(|_| health::build(families, options, stage_scope)))
         .maybe_experiment(experiment.map(str::to_owned))
@@ -370,13 +396,7 @@ pub fn build_experiment_outcomes_with_options(
         .maybe_not_comparable_reason(not_comparable_reason)
         .maybe_deltas(deltas)
         .by_driver(by_driver)
-        .notes(notes(
-            experiment,
-            stage_scope,
-            reached_stage,
-            scoped_drivers,
-            options.since_epoch_s.is_some() || options.until_epoch_s.is_some(),
-        ))
+        .notes(report_notes)
         .build()
 }
 
@@ -974,6 +994,31 @@ mod tests {
             .followups(0)
             .runs(vec![run(Some(100))])
             .build()
+    }
+
+    #[test]
+    fn unpublished_and_deleted_families_are_diagnosed_without_entering_arms() {
+        let mut unpublished = family(&[arm_val(TREATMENT)]);
+        unpublished.exclusion = Some("no_pr".into());
+        unpublished.first_driver = Some("claude".into());
+        let mut deleted = family(&[arm_val(CONTROL)]);
+        deleted.exclusion = Some("deleted".into());
+        deleted.first_driver = Some("claude".into());
+        let report = build_experiment_outcomes(Some("alpha"), &[unpublished, deleted]);
+        assert!(report.arms.iter().all(|arm| arm.outcomes.families == 0));
+        assert!(!report.comparable);
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|note| note.contains("no_pr, arm=treatment, first_driver=claude: 1"))
+        );
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|note| note.contains("deleted, arm=control, first_driver=claude: 1"))
+        );
     }
 
     fn arm_val(name: &str) -> RecordedLaunchArm {

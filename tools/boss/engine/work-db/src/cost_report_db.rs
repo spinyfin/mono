@@ -1113,6 +1113,7 @@ mod sol_report_db {
             let mut families: std::collections::HashMap<_, _> =
                 crate::family_outcomes::read_family_outcomes_for_roots(&tx, &root_ids, false)?
                     .into_iter()
+                    .filter(|f| f.exclusion.is_none())
                     .map(|f| (f.family_root.clone(), f))
                     .collect();
             // Only verdicts the engine acted on count; dropped-duplicate and
