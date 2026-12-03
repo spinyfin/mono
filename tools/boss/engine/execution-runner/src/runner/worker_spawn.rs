@@ -4,6 +4,8 @@
 
 use std::path::Path;
 
+mod codex_review_sol;
+
 #[cfg(test)]
 mod experiment_arm_tests;
 #[cfg(test)]
@@ -628,17 +630,21 @@ fn load_batch_leaf_reports(
 /// on is a function of the arm recorded for that same launch (a flag flipped
 /// between the member's creation and the launch cannot split the two). The
 /// member row keeps the profile's model; the launch record carries the one that
-/// ran. Leaf reviewers are never changed.
+/// ran. This supervisor treatment never changes leaf reviewers.
 ///
 /// `slim_post_merge` is the `post_merge_review_slim` treatment, read from the
 /// same launch arm: a post-merge reviewer then runs at `medium` effort rather
 /// than the batch's persisted ordinary policy.
+///
+/// `codex_review_model` is present only for a treated Codex Light/Standard
+/// pre-merge leaf. It overrides the model without changing persisted effort.
 fn resolve_batch_reviewer_spawn(
     registry: &crate::driver::DriverRegistry,
     member: &ReviewBatchMember,
     work_item_kind: Option<&TaskKind>,
     supervisor_standard_tier: bool,
     slim_post_merge: bool,
+    codex_review_model: Option<&str>,
 ) -> anyhow::Result<SpawnConfig> {
     let effort = member.provider_effort.parse::<EffortLevel>().map_err(|error| {
         anyhow::anyhow!(
@@ -653,12 +659,12 @@ fn resolve_batch_reviewer_spawn(
     } else {
         effort
     };
-    let model = match registry.get(member.requested_driver.as_str()) {
+    let model = codex_review_model.unwrap_or_else(|| match registry.get(member.requested_driver.as_str()) {
         Some(driver) if supervisor_standard_tier && member.role == ReviewBatchMemberRole::Supervisor => {
             (driver.descriptor().model_menu.review_model_for_tier)(ReviewModelTier::Balanced)
         }
         _ => member.resolved_model.as_str(),
-    };
+    });
     let input = SpawnResolutionInput::builder()
         .effort_level(effort)
         .model_override(model)
@@ -1749,6 +1755,7 @@ pub async fn compose_worker_spawn(
                 work_item_kind,
                 supervisor_standard_tier,
                 slim_post_merge,
+                codex_review_sol::model_override(work_db, member, &experiment_arms)?,
             )?,
             None => match preliminary_main_pool_spawn {
                 Some((prelim_ci_fix, config)) if prelim_ci_fix == ci_fix_standard_tier && !investigation_routing => {

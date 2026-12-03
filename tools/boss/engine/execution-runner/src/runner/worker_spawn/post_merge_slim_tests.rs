@@ -24,7 +24,7 @@ fn slim_effort_changes_only_the_post_merge_reviewer() {
             .execution_id("execution")
             .build();
         for treated in [false, true] {
-            let config = super::resolve_batch_reviewer_spawn(&registry, &member, None, false, treated).unwrap();
+            let config = super::resolve_batch_reviewer_spawn(&registry, &member, None, false, treated, None).unwrap();
             let slim = treated && role == ReviewBatchMemberRole::PostMergeReviewer;
             assert_eq!(
                 config.effort_level,
