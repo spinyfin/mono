@@ -145,7 +145,7 @@ fn rebase_attempt_preempts_ci(status: &str, mergeability_clean: bool) -> bool {
 /// the design (Phase 6 #18 / §Q7) requires both auto-remediation
 /// paths to honour the same per-product flag and per-PR label. A parked row is
 /// treated as opted out for the same reason.
-fn auto_pr_maintenance_disabled(work_db: &WorkDb, candidate: &PendingMergeCheck, labels: &[String]) -> bool {
+pub fn auto_pr_maintenance_disabled(work_db: &WorkDb, candidate: &PendingMergeCheck, labels: &[String]) -> bool {
     if pr_labels_opt_out(labels) {
         tracing::debug!(
             work_item_id = %candidate.work_item_id,

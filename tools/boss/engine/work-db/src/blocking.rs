@@ -794,6 +794,11 @@ impl WorkDb {
             return Ok(None);
         }
         upsert_task_blocked_signal(&tx, work_item_id, "ci_failure_exhausted", None, &now)?;
+        crate::merge_intent_continuation::pause_for_owner(
+            &tx,
+            work_item_id,
+            "Merge paused: the CI-fix budget is spent and required checks still fail. Review the failing checks before merging again.",
+        )?;
         let updated = query_task(&tx, work_item_id)?
             .with_context(|| format!("unknown task after ci_failure_exhausted flip: {work_item_id}"))?;
         tx.commit()?;
@@ -1155,6 +1160,16 @@ impl WorkDb {
         if rows == 0 {
             tx.commit()?;
             return Ok(None);
+        }
+        // Adopt legacy queue authorization once; history, including withdrawal,
+        // is authoritative and must never be replaced by an automatic repair.
+        if input.failure_kind == "merge_queue_rebounce" && input.before_commit_sha.is_some() {
+            crate::merge_intent_continuation::adopt_queue_request(
+                &tx,
+                &input.work_item_id,
+                &input.pr_url,
+                crate::merge_queue_rebounce_pr_head(&input.head_sha_at_trigger),
+            )?;
         }
         // A fresh remediation attempt supersedes any prior flaky-retrigger
         // verdict for this work item: the failure is being looked at again,
@@ -2179,6 +2194,20 @@ impl WorkDb {
               WHERE id = ?1",
             params![attempt_id, revision_task_id],
         )?;
+        if let Some(attempt) = query_ci_remediation(&tx, attempt_id)? {
+            let disarmed = tx.execute(
+                "UPDATE github_merge_intents SET status = 'disarm_pending'
+                        WHERE work_item_id = ?1 AND pr_url = ?2 AND status = 'active'",
+                params![attempt.work_item_id, attempt.pr_url],
+            )?;
+            if disarmed > 0 {
+                let detail = serde_json::json!({"source": "ci_repair", "status_label": "Merge requested: waiting for automatic CI repair", "paused_label": "Merge requested: waiting for automatic CI repair"}).to_string();
+                tx.execute(
+                    "UPDATE tasks SET merge_queue_state = NULL, merge_queue_detail = ?3 WHERE id = ?1 AND pr_url = ?2",
+                    params![attempt.work_item_id, attempt.pr_url, detail],
+                )?;
+            }
+        }
         finish_attempt_update(tx, rows, attempt_id, query_ci_remediation)
     }
 

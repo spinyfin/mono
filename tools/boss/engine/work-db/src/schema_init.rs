@@ -1052,6 +1052,10 @@ mod floor_tests {
                 Box::new(|c| merge_intent::migrate(c).unwrap()),
             ),
             (
+                "20261203_1135_merge_repair_reviews",
+                Box::new(|c| super::super::merge_intent_continuation::migrate_review_attempts(c).unwrap()),
+            ),
+            (
                 "20261117_0212_no_op_completion_ready",
                 Box::new(|c| {
                     c.execute_batch(

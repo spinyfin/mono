@@ -253,7 +253,7 @@ fn restore_paused_merge_label(conn: &Connection, id: &str) -> Result<bool> {
             "SELECT merge_queue_detail FROM tasks
              WHERE id = ?1 AND merge_queue_state IS NULL
                AND CASE WHEN json_valid(merge_queue_detail)
-                   THEN json_extract(merge_queue_detail, '$.source') IN ('conflict_resolution', 'ci_merge_rebase')
+                   THEN json_extract(merge_queue_detail, '$.source') IN ('conflict_resolution', 'ci_merge_rebase', 'ci_repair')
                     AND json_extract(merge_queue_detail, '$.disarm_error') IS NOT NULL
                    ELSE 0 END",
             [id],
@@ -312,6 +312,13 @@ const DISARM_ERROR_LABEL_MAX: usize = 120;
 /// explanation stays in `merge_queue_detail`; `blocked_detail` is only filled
 /// for a blocked row that has none.
 pub(crate) fn stop(conn: &Connection, id: &str, reason: &str) -> Result<bool> {
+    if reason == "manual_abandon" {
+        crate::merge_intent_continuation::pause_for_owner(
+            conn,
+            id,
+            "Merge cancelled: conflict resolution was stopped manually.",
+        )?;
+    }
     let human = human_reason(reason);
     let (refusal, standing_request): (Option<String>, Option<String>) = conn
         .query_row(
@@ -394,7 +401,7 @@ fn stopped_reason(conn: &Connection, id: &str) -> Result<Option<String>> {
                                   json_extract(merge_queue_detail, '$.status_label')) END
              FROM tasks WHERE id = ?1
                AND CASE WHEN json_valid(merge_queue_detail)
-                   THEN json_extract(merge_queue_detail, '$.source') IN ('conflict_resolution', 'ci_merge_rebase')
+                   THEN json_extract(merge_queue_detail, '$.source') IN ('conflict_resolution', 'ci_merge_rebase', 'ci_repair')
                    ELSE 0 END",
             [id],
             |row| row.get(0),
@@ -411,7 +418,7 @@ pub(crate) fn clear_stopped(conn: &Connection, id: &str) -> Result<bool> {
         "UPDATE tasks SET merge_queue_detail = NULL
          WHERE id = ?1 AND merge_queue_state IS NULL
            AND CASE WHEN json_valid(merge_queue_detail)
-               THEN json_extract(merge_queue_detail, '$.source') IN ('conflict_resolution', 'ci_merge_rebase') ELSE 0 END",
+               THEN json_extract(merge_queue_detail, '$.source') IN ('conflict_resolution', 'ci_merge_rebase', 'ci_repair') ELSE 0 END",
         [id],
     )? > 0)
 }
@@ -437,7 +444,7 @@ fn is_conflict_stop_detail(detail: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(detail).ok().is_some_and(|v| {
         matches!(
             v.get("source").and_then(|s| s.as_str()),
-            Some("conflict_resolution" | "ci_merge_rebase")
+            Some("conflict_resolution" | "ci_merge_rebase" | "ci_repair")
         )
     })
 }
@@ -718,7 +725,7 @@ impl WorkDb {
             .filter(|value| {
                 matches!(
                     value.get("source").and_then(|s| s.as_str()),
-                    Some("conflict_resolution" | "ci_merge_rebase")
+                    Some("conflict_resolution" | "ci_merge_rebase" | "ci_repair")
                 )
             })
             .unwrap_or_else(|| serde_json::json!({"source": "conflict_resolution"}));
@@ -748,7 +755,7 @@ impl WorkDb {
              WHERE id = ?1 AND merge_queue_state IS NULL
                AND COALESCE(merge_queue_detail, '') != ?2
                AND CASE WHEN json_valid(merge_queue_detail)
-                   THEN json_extract(merge_queue_detail, '$.source') IN ('conflict_resolution', 'ci_merge_rebase') ELSE 0 END",
+                   THEN json_extract(merge_queue_detail, '$.source') IN ('conflict_resolution', 'ci_merge_rebase', 'ci_repair') ELSE 0 END",
             params![id, detail],
         )? > 0)
     }
@@ -775,7 +782,7 @@ impl WorkDb {
                     "UPDATE tasks SET merge_queue_detail = ?2
                      WHERE id = ?1 AND merge_queue_state IS NULL
                        AND CASE WHEN json_valid(merge_queue_detail)
-                           THEN json_extract(merge_queue_detail, '$.source') IN ('conflict_resolution', 'ci_merge_rebase') ELSE 0 END",
+                           THEN json_extract(merge_queue_detail, '$.source') IN ('conflict_resolution', 'ci_merge_rebase', 'ci_repair') ELSE 0 END",
                     params![
                         id,
                         serde_json::json!({

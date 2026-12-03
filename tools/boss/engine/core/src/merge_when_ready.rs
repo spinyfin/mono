@@ -344,6 +344,9 @@ pub async fn resume_after_conflict(
         if !db.merge_conflict_resolution_requested(&candidate.work_item_id, &candidate.pr_url)? {
             return Ok(false);
         }
+        if db.merge_intent_ended(&candidate.work_item_id, &candidate.pr_url)? {
+            return db.stop_merge_conflict_resolution(&candidate.work_item_id, "The merge request was withdrawn");
+        }
         if db.is_parked_or_assume_not(&candidate.work_item_id, "resume merge after conflict") {
             return Ok(false);
         }
@@ -367,6 +370,12 @@ pub async fn resume_after_conflict(
         if !db.merge_conflict_resolution_ready(&candidate.work_item_id, &candidate.pr_url)? {
             return Ok(false);
         }
+        // Standing requests share the semantic repair gate, including a
+        // successful mechanical rebase. Legacy requests without a standing
+        // record keep their existing continuation below.
+        if let Some(intent) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? {
+            return db.hold_merge_intent_after_conflict(&intent);
+        }
         // The request this continuation serves; a different active request
         // seen after the GitHub call is a newer one the person made meanwhile.
         let prior_intent = db
@@ -374,6 +383,16 @@ pub async fn resume_after_conflict(
             .map(|intent| intent.id);
         match executor.execute(&candidate.pr_url).await {
             Ok(success) => {
+                if db.merge_intent_ended(&candidate.work_item_id, &candidate.pr_url)? {
+                    db.stop_merge_conflict_resolution(&candidate.work_item_id, "The merge request was withdrawn")?;
+                    db.record_unrecorded_merge_disarm(
+                        &candidate.work_item_id,
+                        &candidate.pr_url,
+                        &success.head_sha,
+                        prior_intent.as_deref(),
+                    )?;
+                    return Ok(true);
+                }
                 match db.finish_merge_conflict_resolution(&candidate.work_item_id, &candidate.pr_url, &success.head_sha)
                 {
                     Ok(true) => {}
@@ -410,7 +429,13 @@ pub async fn resume_after_conflict(
             }
             Err(err) if err.is::<WaitingForChecks>() => {
                 let waiting = err.downcast_ref::<WaitingForChecks>().expect("typed waiting result");
-                db.record_waiting_merge_intent(&candidate.work_item_id, &candidate.pr_url, &waiting.head_sha)?;
+                if let Some(intent) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? {
+                    db.hold_merge_intent_after_conflict(&intent)?;
+                } else if !db.merge_intent_ended(&candidate.work_item_id, &candidate.pr_url)? {
+                    // Compatibility for mechanical requests predating the
+                    // standing-intent record, never a withdrawn approval.
+                    db.record_waiting_merge_intent(&candidate.work_item_id, &candidate.pr_url, &waiting.head_sha)?;
+                }
             }
             Err(err) => {
                 db.stop_merge_conflict_resolution(

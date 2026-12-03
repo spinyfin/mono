@@ -37,6 +37,7 @@ boss-ci-log-reader = { path = "../../ci-log-reader" }
 boss-claude-client = { path = "../../../claude_client" }
 boss-codex-auth = { path = "../../../codex_auth" }
 boss-comment-anchor = { path = "../../../comment_anchor" }
+boss-engine-merge-intent-review = { path = "../../merge-intent-review" }
 boss-engine-comment-classifier = { path = "../../comment-classifier" }
 boss-gh-telemetry = { path = "../../../gh_telemetry" }
 boss-github = { path = "../../../github" }

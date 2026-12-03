@@ -1282,6 +1282,7 @@ dependencies = [
  "boss-engine-host-load",
  "boss-engine-live-status-redact",
  "boss-engine-live-worker-state",
+ "boss-engine-merge-intent-review",
  "boss-engine-merge-poller",
  "boss-engine-network-verification",
  "boss-engine-offsite-backup",

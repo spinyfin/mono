@@ -22,6 +22,8 @@ impl DirectMergeExecutor for Executor {
             return Err(match failure {
                 "permission" => super::super::MergeFailure::Permission.into(),
                 "policy" => super::super::MergeFailure::BranchRules.into(),
+                "conflict" => MergeFailure::Conflict.into(),
+                "failed" => MergeFailure::FailedChecks.into(),
                 "other" => super::super::MergeFailure::Other.into(),
                 "ProbeUnavailable" => MergeFailure::ProbeUnavailable.into(),
                 "ProbeAccessDenied" => MergeFailure::ProbeAccessDenied.into(),
@@ -122,13 +124,11 @@ async fn pending_request_survives_reopen_and_submits_once_when_green() {
 }
 
 #[tokio::test]
-async fn failed_or_conflicting_or_changed_pr_pauses_visibly() {
-    for case in ["failed", "conflict", "head", "permission"] {
+async fn changed_or_refused_pr_pauses_visibly() {
+    for case in ["head", "permission"] {
         let (_dir, db, candidate, mut executor) = fixture();
         let mut observed = probe(&candidate, OpenPrStatus::clean());
         match case {
-            "failed" => observed.state = PrLifecycleState::Open(OpenPrStatus::ci_failing(vec![])),
-            "conflict" => observed.state = PrLifecycleState::Open(OpenPrStatus::conflict_only()),
             "head" => observed.head_ref_oid = Some("new-head".into()),
             _ => executor.failure = Some("permission"),
         }
@@ -391,5 +391,140 @@ async fn repeated_temporary_failures_pause_at_refusal_limit() {
             panic!("chore");
         };
         assert_eq!(task.merge_intent.unwrap().status, MERGE_INTENT_NEEDS_REVIEW);
+    }
+}
+
+#[tokio::test]
+async fn failed_or_conflicting_wait_keeps_the_original_request_for_repair() {
+    for state in [OpenPrStatus::ci_failing(vec![]), OpenPrStatus::conflict_only()] {
+        let (_dir, db, candidate, executor) = fixture();
+        let original = db
+            .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+            .unwrap()
+            .unwrap();
+        resume_waiting_merge(
+            &db,
+            &NoopExecutionPublisher,
+            &candidate,
+            &probe(&candidate, state),
+            &executor,
+        )
+        .await;
+        let held = db
+            .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.id, original.id);
+        assert_eq!(held.requested_at, original.requested_at);
+        assert_eq!(held.approved_head_sha, original.approved_head_sha);
+        assert_eq!(held.reason, None);
+        assert!(executor.heads.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn repairable_refusal_racing_a_clean_probe_keeps_the_request() {
+    for failure in ["conflict", "failed"] {
+        let (_dir, db, candidate, mut executor) = fixture();
+        executor.failure = Some(failure);
+        let original = db
+            .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+            .unwrap()
+            .unwrap();
+        resume_waiting_merge(
+            &db,
+            &NoopExecutionPublisher,
+            &candidate,
+            &probe(&candidate, OpenPrStatus::clean()),
+            &executor,
+        )
+        .await;
+        let held = db
+            .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.id, original.id);
+        assert_eq!(held.reason, None);
+        assert_eq!(executor.heads.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn an_automatic_push_between_observations_hands_the_wait_to_repair_review() {
+    let (_dir, db, candidate, executor) = fixture();
+    let original = db
+        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+        .unwrap()
+        .unwrap();
+    let attempt = db
+        .insert_conflict_resolution(
+            crate::work::ConflictResolutionInsertInput::builder()
+                .product_id(&candidate.product_id)
+                .work_item_id(&candidate.work_item_id)
+                .pr_url(&candidate.pr_url)
+                .pr_number(42)
+                .head_branch("feature")
+                .base_branch("main")
+                .head_sha_before("approved-head")
+                .build(),
+        )
+        .unwrap()
+        .unwrap();
+    db.mark_conflict_resolution_succeeded(&attempt.id, Some("repaired-head"))
+        .unwrap();
+    let mut observed = probe(&candidate, OpenPrStatus::clean());
+    observed.head_ref_oid = Some("repaired-head".into());
+    resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor).await;
+    let held = db
+        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.id, original.id);
+    assert_eq!(held.approved_head_sha, original.approved_head_sha);
+    assert_eq!(held.reason, None);
+    assert!(
+        executor.heads.lock().unwrap().is_empty(),
+        "the repaired head needs the semantic gate first"
+    );
+}
+
+#[tokio::test]
+async fn disabled_repairs_end_a_check_wait_even_if_checks_later_turn_green() {
+    for disabled in ["maintenance", "suppressed"] {
+        let (_dir, db, candidate, executor) = fixture();
+        if disabled == "maintenance" {
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE products SET auto_pr_maintenance_enabled = 0 WHERE id = ?1",
+                    [&candidate.product_id],
+                )
+                .unwrap();
+        } else {
+            db.connect().unwrap().execute("INSERT INTO ci_failure_suppressions(work_item_id, head_sha, created_at) VALUES (?1, 'approved-head', '1')", [&candidate.work_item_id]).unwrap();
+        }
+        let pending = probe(
+            &candidate,
+            OpenPrStatus {
+                mergeability: OpenPrMergeability::Clean,
+                ci: OpenPrCiStatus::InFlight,
+            },
+        );
+        resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &pending, &executor).await;
+        let mut failed = probe(&candidate, OpenPrStatus::clean());
+        failed.state = PrLifecycleState::Open(OpenPrStatus {
+            mergeability: OpenPrMergeability::Clean,
+            ci: OpenPrCiStatus::Failing { failures: vec![] },
+        });
+        resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &failed, &executor).await;
+        let clean = probe(&candidate, OpenPrStatus::clean());
+        resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &clean, &executor).await;
+        assert!(
+            db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+                .unwrap()
+                .is_none(),
+            "{disabled}"
+        );
+        assert!(executor.heads.lock().unwrap().is_empty());
     }
 }

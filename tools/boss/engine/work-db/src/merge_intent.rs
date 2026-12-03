@@ -22,12 +22,13 @@
 //! | blocked for a reason no automatic fix owns | `invalidated` | `blocked` |
 //! | a revision that is not a CI fix or conflict resolution is inserted | `invalidated` | `non_remediation_revision` |
 //!
-//! `blocked: ci_failure`, `ci_failure_exhausted` and `merge_conflict` are the
-//! engine fixing what ended the merge attempt, so they keep the intent.
+//! `blocked: ci_failure` and `merge_conflict` are the engine fixing what
+//! ended the merge attempt, so they keep the intent. Exhausted automatic CI
+//! fixes explicitly pause it with an explanation in the blocking transaction.
 //! The merge poller ends it as `merged` when it observes the merge, before
 //! the card moves to `done` (see `retire_github_merge_intent`); a newer
-//! request supersedes it; and the engine ends it when the item is mergeable
-//! again and a person has to look first ([`WorkDb::end_merge_intent`]).
+//! request supersedes it; and a repaired, ready head continues the same
+//! request. A decision requiring the owner ends it with [`WorkDb::end_merge_intent`].
 //! A failed-checks dequeue that will not mint a CI fix (maintenance off,
 //! budget spent or zero, a human suppression, or an existing attempt for
 //! the same merge-queue episode) ends the intent immediately rather than
@@ -394,7 +395,7 @@ fn stays_on_card(status: &str) -> bool {
 
 /// End one intent, if it still stands. Every ending made in Rust goes
 /// through here, addressed by id.
-fn end_by_id(conn: &Connection, intent_id: &str, end: &MergeIntentEnd) -> Result<bool> {
+pub(crate) fn end_by_id(conn: &Connection, intent_id: &str, end: &MergeIntentEnd) -> Result<bool> {
     let identity: Option<(String, String)> = conn
         .query_row(
             "SELECT work_item_id, pr_url FROM merge_intents WHERE id = ?1 AND status = ?2",
@@ -1317,12 +1318,6 @@ mod tests {
         );
         f.revision(&format!("{CREATED_VIA_CI_FIX_PREFIX}attempt-1"));
         f.db.clear_chore_blocked_ci_failure(&f.task, PR).unwrap();
-        f.db.mark_chore_blocked_ci_failure_exhausted(&f.task, PR).unwrap();
-        assert_eq!(
-            f.db.task_blocked_reason(&f.task).unwrap().as_deref(),
-            Some("ci_failure_exhausted")
-        );
-        f.db.clear_chore_blocked_ci_failure(&f.task, PR).unwrap();
         // So does a conflict against the base.
         f.db.mark_chore_blocked_merge_conflict(&f.task, PR).unwrap();
         assert_eq!(
@@ -1334,6 +1329,21 @@ mod tests {
         assert_eq!(f.db.task_blocked_reason(&f.task).unwrap(), None);
         assert!(f.stored(&intent.id).is_active());
         assert_eq!(f.on_card().unwrap().id, intent.id);
+        // Exhaustion is an owner stop, unlike a repair still in progress.
+        f.db.mark_chore_blocked_ci_failure_exhausted(&f.task, PR).unwrap();
+        assert_eq!(
+            f.db.task_blocked_reason(&f.task).unwrap().as_deref(),
+            Some("ci_failure_exhausted")
+        );
+        f.db.clear_chore_blocked_ci_failure(&f.task, PR).unwrap();
+        assert_eq!(f.stored(&intent.id).status, MERGE_INTENT_NEEDS_REVIEW);
+        assert!(
+            f.on_card()
+                .unwrap()
+                .detail
+                .unwrap()
+                .contains("required checks still fail")
+        );
     }
 
     #[test]

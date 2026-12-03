@@ -43,11 +43,16 @@ pub struct CoreSweepHost {
     /// remediation job probe a failed workspace on the host that refused it.
     host_adapters: Option<Arc<std::sync::OnceLock<Arc<dyn boss_execution_contracts::HostAdapterProvider>>>>,
     design: CoreDocDetection,
-    merge_executor: Arc<dyn crate::merge_when_ready::DirectMergeExecutor>,
+    merge: MergeServices,
     /// Where the just-in-time conflict-resolution flags are read on every
     /// detection. `None` (tests, and any host built without flags) resolves
     /// every conflict on detection.
     feature_flags: Option<Arc<FeatureFlagsStore>>,
+}
+
+struct MergeServices {
+    executor: Arc<dyn crate::merge_when_ready::DirectMergeExecutor>,
+    review: Arc<dyn boss_engine_merge_intent_review::RepairReview>,
 }
 
 impl CoreSweepHost {
@@ -77,7 +82,10 @@ impl CoreSweepHost {
             remediation,
             host_adapters: None,
             design: CoreDocDetection,
-            merge_executor: Arc::new(crate::merge_when_ready::CommandDirectMergeExecutor),
+            merge: MergeServices {
+                executor: Arc::new(crate::merge_when_ready::CommandDirectMergeExecutor),
+                review: Arc::new(boss_engine_merge_intent_review::LiveRepairReview),
+            },
             feature_flags: None,
         }
     }
@@ -85,7 +93,13 @@ impl CoreSweepHost {
     /// Use `executor` for the merge continuation and for turning auto-merge
     /// off, so the poller and the merge handler share one executor.
     pub fn with_merge_executor(mut self, executor: Arc<dyn crate::merge_when_ready::DirectMergeExecutor>) -> Self {
-        self.merge_executor = executor;
+        self.merge.executor = executor;
+        self
+    }
+
+    /// Supply a repair reviewer with the same pinned-head contract as production.
+    pub fn with_merge_review(mut self, review: Arc<dyn boss_engine_merge_intent_review::RepairReview>) -> Self {
+        self.merge.review = review;
         self
     }
 
@@ -170,7 +184,7 @@ impl ConflictHandling for CoreSweepHost {
             publisher,
             candidate,
             probe,
-            self.merge_executor.as_ref(),
+            self.merge.executor.as_ref(),
         )
         .await;
     }
@@ -181,14 +195,20 @@ impl ConflictHandling for CoreSweepHost {
         publisher: &dyn ExecutionPublisher,
         candidate: &PendingMergeCheck,
     ) {
-        crate::merge_when_ready::resume_after_conflict(work_db, publisher, candidate, self.merge_executor.as_ref())
+        crate::merge_when_ready::resume_after_conflict(work_db, publisher, candidate, self.merge.executor.as_ref())
             .await;
         // The same clean probe is when a merge request that outlived its
         // attempt can be settled: requested again if it still stands, ended
         // with its reason if not. It runs second so a merge the line above
         // just re-requested is seen as the live submission it is.
-        crate::merge_intent::settle_after_clean_probe(work_db, publisher, candidate, self.merge_executor.as_ref())
-            .await;
+        crate::merge_intent::settle_after_clean_probe(
+            work_db,
+            publisher,
+            candidate,
+            self.merge.executor.as_ref(),
+            self.merge.review.as_ref(),
+        )
+        .await;
     }
 
     async fn disarm_stopped_merge(
@@ -197,7 +217,7 @@ impl ConflictHandling for CoreSweepHost {
         publisher: &dyn ExecutionPublisher,
         candidate: &PendingMergeCheck,
     ) {
-        crate::merge_when_ready::disarm_stopped_merge(work_db, publisher, candidate, self.merge_executor.as_ref())
+        crate::merge_when_ready::disarm_stopped_merge(work_db, publisher, candidate, self.merge.executor.as_ref())
             .await;
     }
 

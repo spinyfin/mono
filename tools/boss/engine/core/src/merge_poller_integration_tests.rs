@@ -62,6 +62,7 @@ impl ProbeQueuer for NoopProbeQueuer {
 }
 
 mod converted_followup;
+mod merge_intent;
 mod remediation;
 mod source_capture;
 mod stale_revision_sweep;
