@@ -544,16 +544,16 @@ mod tests {
     #[test]
     fn change_output_names_the_transition_and_the_experiment_state() {
         let flags = |enabled: bool, overridden: bool| -> Vec<FeatureFlagSnapshot> {
-            ["token_experiments", "batched_search", "batched_search_ab_split"]
+            ["token_experiments", "worker_autocompact", "worker_autocompact_ab_split"]
                 .iter()
                 .map(|name| FeatureFlagSnapshot {
                     name: (*name).to_owned(),
                     description: String::new(),
                     category: "experiments".to_owned(),
-                    default_enabled: *name != "batched_search",
-                    enabled: if *name == "batched_search" { enabled } else { true },
+                    default_enabled: *name != "worker_autocompact",
+                    enabled: if *name == "worker_autocompact" { enabled } else { true },
                     capability_present: None,
-                    overridden: overridden && *name == "batched_search",
+                    overridden: overridden && *name == "worker_autocompact",
                 })
                 .collect()
         };
@@ -564,8 +564,11 @@ mod tests {
             flags: after_flags,
         };
         let text = render_change(&before, &after, false).unwrap();
-        assert!(text.contains("batched_search: off -> on (default off, set)"), "{text}");
-        assert!(text.contains("experiment batched_search is now: split"), "{text}");
+        assert!(
+            text.contains("worker_autocompact: off -> on (default off, set)"),
+            "{text}"
+        );
+        assert!(text.contains("experiment worker_autocompact is now: split"), "{text}");
         let value: serde_json::Value = serde_json::from_str(&render_change(&before, &after, true).unwrap()).unwrap();
         assert_eq!(value["previous"], false);
         assert_eq!(value["enabled"], true);
@@ -598,12 +601,12 @@ mod tests {
                     .state("held")
                     .lane("worker_prompt")
                     .splits(true)
-                    .held_by("batched_search")
+                    .held_by("worker_autocompact")
                     .build(),
             ],
         };
         let text = render_list(&snapshot, false).unwrap();
         assert!(text.contains("waiting on review_batch_fanout"), "{text}");
-        assert!(text.contains("held by batched_search"), "{text}");
+        assert!(text.contains("held by worker_autocompact"), "{text}");
     }
 }
