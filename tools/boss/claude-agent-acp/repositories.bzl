@@ -8,6 +8,7 @@ def _source_impl(ctx):
         type = "tar.gz",
     )
     ctx.patch(ctx.attr.patch, strip = 1)
+    ctx.patch(ctx.attr.lifecycle_patch, strip = 1)
     ctx.file("src/native-launch.ts", ctx.read(ctx.attr.launch))
     lock = json.decode(ctx.read("package-lock.json"))
     typecheck_packages = [
@@ -39,6 +40,7 @@ acp_source = repository_rule(
     implementation = _source_impl,
     attrs = {
         "patch": attr.label(mandatory = True),
+        "lifecycle_patch": attr.label(mandatory = True),
         "launch": attr.label(mandatory = True),
         "build_file": attr.label(mandatory = True),
     },

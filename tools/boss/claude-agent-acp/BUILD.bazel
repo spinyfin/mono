@@ -7,6 +7,7 @@ exports_files(
     [
         "source.BUILD",
         "native-launch.patch",
+        "lifecycle.patch",
         "native-launch.ts",
     ],
     visibility = ["//:__pkg__"],

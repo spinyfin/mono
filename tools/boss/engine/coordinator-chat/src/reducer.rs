@@ -1104,6 +1104,11 @@ impl ConversationReducer {
             .or_else(|| meta.pointer("/claudeCode/toolName").and_then(Value::as_str))
             .map(|name| self.redactor.redact_str(name));
 
+        if matches!(tool_name.as_deref(), Some("Agent" | "Task")) {
+            tracing::warn!(seq = record.seq, fields = ?raw_update.as_object().map(|value| value.keys().collect::<Vec<_>>()),
+                "legacy coordinator agent tool has no native lifecycle; older hosts require Reset Coordinator to negotiate nativeSubagentSessions");
+        }
+
         // Spike finding: compaction arrives as a tool call carrying
         // `_meta.jetbrains.air.contextCompaction` (or `toolName: "compact"`),
         // not as one of the schema's compaction update kinds.

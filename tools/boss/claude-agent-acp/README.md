@@ -1,6 +1,6 @@
 # Bundled Claude ACP adapter
 
-Boss ships `0.110.0-boss.1`, a maintained patch of upstream
+Boss ships `0.110.0-boss.2`, a maintained patch of upstream
 `agentclientprotocol/claude-agent-acp` v0.110.0. Boss maintains this patch
 because no upstream release emits an authoritative launch mode for native
 subagents; see [Native launch contract](#native-launch-contract) below.
@@ -79,3 +79,18 @@ patch against upstream, review lockfile dependencies and licenses, update the
 patched version and smoke-test expectation, and rerun the contract and packaging
 tests. Keep `LICENSE` in sync with upstream. Remove the maintained patch only
 once an upstream release provides an equivalent authoritative launch contract.
+
+## Agent lifecycle timing
+
+`lifecycle.patch` forwards the SDK's `task_notification.usage.duration_ms` as
+`subagent_state_update.durationMs`. A terminal `task_updated` can arrive first;
+the later notification enriches the same terminal child without reopening it or
+changing its outcome. Foreground completion held for transcript delivery keeps
+that duration too. Missing or invalid durations remain absent.
+
+Native lifecycle events require the `nativeSubagentSessions` client handshake.
+Already-running coordinator hosts retain their original handshake and binary:
+Reset Coordinator starts a new host with lifecycle reporting. Old journals that
+only contain an asynchronous launch result cannot establish its final outcome;
+they retain unknown status and produce a diagnostic rather than guessed status.
+The contract test records native event sequences for the engine reducer fixtures.
