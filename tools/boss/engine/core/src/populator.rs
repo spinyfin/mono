@@ -834,8 +834,12 @@ impl Populator {
                 "Return the design doc to its author. No tasks were created. Fix these entries:\n{reason}\n\n\
                  Add numbered Major deliverables, Likely changed files (explicit paths or globs with \
                  approximate counts), and Estimated size: ~N files / ~M changed lines. Split entries \
-                 exceeding 3 deliverables, 25 files, or 1,500 changed lines along capability boundaries, \
-                 then re-run `boss project plan <project>`. The planner never splits entries."
+                 exceeding 3 deliverables, 25 files, or 1,500 changed lines along capability boundaries. \
+                 Whole-file deletions of generated lockfiles (package-lock.json, pnpm-lock.yaml, yarn.lock, \
+                 Cargo.lock, MODULE.bazel.lock, go.sum, poetry.lock, uv.lock, Gemfile.lock) are not \
+                 counted in ~M: list each under Likely changed files marked (delete), exclude its lines from \
+                 ~M, and add `Generated deletions: ~K lines (<path>, <path>)` next to Estimated size \
+                 (they still count toward the 25-file limit). Then re-run `boss project plan <project>`. The planner never splits entries."
             ),
         }
     }
