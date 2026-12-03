@@ -913,8 +913,9 @@ impl FeatureFlagsStore {
         Some(guard.contains_key(name))
     }
 
-    /// Current snapshot of every registered flag, in the order they
-    /// appear in [`REGISTRY`]. Used by the debug-pane list RPC.
+    /// Current snapshot of every registered flag, sorted case-insensitively
+    /// by name within each category. Categories retain their first-seen
+    /// order in [`REGISTRY`]. Used by the app and bossctl list RPC.
     ///
     /// `capabilities` is the live [`CapabilityRegistry`] to consult
     /// when populating `capability_present` on each snapshot. Pass
@@ -922,9 +923,24 @@ impl FeatureFlagsStore {
     /// any flag with a `capability_id` will report
     /// `capability_present: Some(false)` in that case.
     pub fn snapshot_all(&self, capabilities: Option<&CapabilityRegistry>) -> Vec<FeatureFlagSnapshot> {
+        self.snapshot_registry(REGISTRY, capabilities)
+    }
+
+    fn snapshot_registry(
+        &self,
+        registry: &[FeatureFlagSpec],
+        capabilities: Option<&CapabilityRegistry>,
+    ) -> Vec<FeatureFlagSnapshot> {
+        let mut categories = HashMap::new();
+        for spec in registry {
+            let next = categories.len();
+            categories.entry(spec.category).or_insert(next);
+        }
+        let mut specs: Vec<_> = registry.iter().collect();
+        specs.sort_by_cached_key(|spec| (categories[spec.category], spec.name.to_lowercase()));
         let guard = self.state.lock().expect("feature-flags lock poisoned");
-        REGISTRY
-            .iter()
+        specs
+            .into_iter()
             .map(|spec| {
                 let enabled = guard.get(spec.name).copied().unwrap_or(spec.default_enabled);
                 let capability_present = spec
@@ -1860,3 +1876,6 @@ mod tests {
         assert_eq!(reloaded.is_overridden("detect_pr_cold_fallback"), Some(false));
     }
 }
+
+#[cfg(test)]
+mod ordering_tests;
