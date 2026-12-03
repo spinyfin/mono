@@ -1036,7 +1036,6 @@ async fn maybe_spawn_ci_revision(
     let root = work_db.review_cycle_root_id(&candidate.work_item_id);
     let detailed = publisher.experiment_treated("ci_fix_detailed_brief", &root);
     let mut stored_log_excerpt = false;
-    let mut gather_timed_out = false;
     if detailed {
         let detail = if attempt.failure_kind.as_deref().unwrap_or("pr_branch_ci") == "pr_branch_ci"
             && attempt.attempt_kind == "fix"
@@ -1047,16 +1046,13 @@ async fn maybe_spawn_ci_revision(
                 crate::ci_log_reader::failure_detail::collect_snapshot(
                     &attempt.failed_checks,
                     resolve_ci_log_reader_factory(),
-                    Some(&first_log),
+                    &first_log,
                 ),
             )
             .await
             {
-                Ok(collected) => collected.json,
-                Err(_) => {
-                    gather_timed_out = true;
-                    crate::ci_log_reader::FailureDetail::fallback("gather_timeout").to_json()
-                }
+                Ok(json) => json,
+                Err(_) => crate::ci_log_reader::FailureDetail::fallback("gather_timeout").to_json(),
             };
             if let Some(full_log) = first_log.into_inner().ok().flatten() {
                 let excerpt = crate::ci_log_reader::control_excerpt(&full_log);
@@ -1149,7 +1145,7 @@ async fn maybe_spawn_ci_revision(
     // logged at debug and does not prevent the revision from running.
     // Treated `pr_branch_ci` fixes already derive and store this tail from
     // their single detailed gather above.
-    if !stored_log_excerpt && !gather_timed_out {
+    if !stored_log_excerpt {
         fetch_and_store_log_excerpt(work_db, attempt, failures, resolve_ci_log_reader_factory()).await;
     }
 

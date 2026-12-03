@@ -132,17 +132,21 @@ pub async fn collect_failure_detail(
     failures: &[RequiredCheckFailure],
     make_reader: CiLogReaderFactory,
 ) -> CollectedFailureDetail {
-    collect_failure_detail_with_sink(failures, make_reader, None).await
+    let first_log = std::sync::Mutex::new(None);
+    let json = collect_failure_detail_with_sink(failures, make_reader, &first_log).await;
+    CollectedFailureDetail {
+        first_full_log: first_log.into_inner().ok().flatten(),
+        json,
+    }
 }
 
 async fn collect_failure_detail_with_sink(
     failures: &[RequiredCheckFailure],
     make_reader: CiLogReaderFactory,
-    first_log_out: Option<&std::sync::Mutex<Option<String>>>,
-) -> CollectedFailureDetail {
+    first_log_out: &std::sync::Mutex<Option<String>>,
+) -> String {
     let mut jobs = Vec::new();
     let mut readers = std::collections::HashMap::new();
-    let mut first_full_log = None;
     let mut first_with_job_seen = false;
     let mut reason = (failures.len() > MAX_JOBS).then_some("job_limit_exceeded");
     for failure in failures.iter().take(MAX_JOBS) {
@@ -162,13 +166,8 @@ async fn collect_failure_detail_with_sink(
             .or_insert_with(|| make_reader(failure.provider, &failure.target_url));
         match reader.read_log_full(job_id).await {
             Ok(log) if !log.is_empty() => {
-                if is_first_with_job {
-                    if let Some(sink) = first_log_out
-                        && let Ok(mut guard) = sink.lock()
-                    {
-                        *guard = Some(log.clone());
-                    }
-                    first_full_log = Some(log.clone());
+                if is_first_with_job && let Ok(mut guard) = first_log_out.lock() {
+                    *guard = Some(log.clone());
                 }
                 let mut job = parse_job(failure, &log);
                 if let Ok((agent, os)) = reader.read_host(job_id).await {
@@ -184,30 +183,26 @@ async fn collect_failure_detail_with_sink(
         reason = Some("no_job_id");
     }
     let (recent_same_target, target_history) = collect_target_history(&jobs, make_reader).await;
-    let json = FailureDetail {
+    FailureDetail {
         ok: reason.is_none(),
         reason: reason.map(str::to_owned),
         jobs,
         recent_same_target,
         target_history: Some(target_history),
     }
-    .to_json();
-    CollectedFailureDetail { first_full_log, json }
+    .to_json()
 }
 
 /// Gather a persisted check snapshot at revision mint; malformed snapshots fall back.
-/// When `first_log_out` is supplied, the first fetched full log is recorded into it
+/// The first fetched full log is recorded into `first_log_out`
 /// immediately so a later timeout still retains the control log tail.
 pub async fn collect_snapshot(
     raw: &str,
     make_reader: CiLogReaderFactory,
-    first_log_out: Option<&std::sync::Mutex<Option<String>>>,
-) -> CollectedFailureDetail {
+    first_log_out: &std::sync::Mutex<Option<String>>,
+) -> String {
     let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(raw) else {
-        return CollectedFailureDetail {
-            first_full_log: None,
-            json: FailureDetail::fallback("invalid_checks").to_json(),
-        };
+        return FailureDetail::fallback("invalid_checks").to_json();
     };
     let failures: Vec<_> = entries
         .iter()
@@ -279,7 +274,7 @@ async fn collect_target_history(
                 continue;
             };
             inspected += 1;
-            for target in parse_targets(&log) {
+            for target in parse_targets(&super::transient::clean_buildkite_log(&log)) {
                 if labels.contains(target.label.as_str())
                     && !found
                         .iter()
@@ -314,6 +309,8 @@ fn provider_name(provider: boss_github::CiProvider) -> String {
 
 /// Parse one job log into a [`JobDetail`]. Public for unit tests.
 pub fn parse_job(failure: &RequiredCheckFailure, log: &str) -> JobDetail {
+    let cleaned = super::transient::clean_buildkite_log(log);
+    let log = cleaned.as_str();
     let (agent, os) = parse_agent_os(log);
     let targets = parse_targets(log);
     let log_tail = if targets.is_empty() || targets.iter().any(|target| target.error.is_none()) {
@@ -465,7 +462,7 @@ fn target_from_line(line: &str) -> Option<(String, String)> {
         if let Some(rest) = trimmed.strip_prefix(prefix) {
             let rest = rest.trim_start();
             if rest.starts_with("//")
-                && let Some(label) = first_bazel_label(rest)
+                && let Some(label) = first_bazel_label(rest).filter(|label| rest.starts_with(label))
             {
                 return Some((status.to_owned(), label));
             }
@@ -477,7 +474,7 @@ fn target_from_line(line: &str) -> Option<(String, String)> {
         return Some(("BUILD_ERROR".to_owned(), label));
     }
     if trimmed.starts_with("//")
-        && let Some(label) = first_bazel_label(trimmed)
+        && let Some(label) = first_bazel_label(trimmed).filter(|label| trimmed.starts_with(label))
     {
         let rest = trimmed[label.len()..].trim_start();
         let rest = rest.strip_prefix("(cached)").map_or(rest, str::trim_start);
@@ -1019,6 +1016,32 @@ esac
         let brief = format_detailed_brief(&detail.json).expect("brief still renders");
         assert!(brief.contains("host/agent: `unknown`; OS: `unknown`"), "{brief}");
         assert!(brief.contains("//foo:bar"), "{brief}");
+    }
+
+    #[test]
+    fn unicode_comment_with_later_label_is_not_a_summary() {
+        for log in [
+            "// 😀 //a:b FAILED",
+            "// comment //a:b FAILED",
+            "FAIL: // 😀 //a:b FAILED",
+        ] {
+            assert!(parse_job(&check("ci"), log).targets.is_empty(), "{log}");
+        }
+    }
+
+    #[test]
+    fn raw_buildkite_log_is_cleaned_before_parsing() {
+        let log = "\x1b_bk;t=123\x07\x1b[32mAgent: build-agent\x1b[0m\n\x1b_bk;t=124\x07\x1b[31mFAIL: //pkg:first\x1b[0m\n\x1b_bk;t=125\x07//pkg:second FAILED in 1s\n";
+        let job = parse_job(&check("ci"), log);
+        assert_eq!(job.agent.as_deref(), Some("build-agent"));
+        assert_eq!(
+            job.targets.iter().map(|t| t.label.as_str()).collect::<Vec<_>>(),
+            vec!["//pkg:first", "//pkg:second"]
+        );
+        let tail = job.log_tail.unwrap();
+        assert!(tail.contains("//pkg:second FAILED"));
+        assert!(!tail.contains('\x1b'));
+        assert!(!tail.contains('\x07'));
     }
 
     #[test]

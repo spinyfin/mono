@@ -159,6 +159,7 @@ enum EnrichmentMode {
     LogFetchError,
     HostError,
     HangInHost,
+    SlowLog,
 }
 
 struct FailingEnrichment {
@@ -175,6 +176,10 @@ impl CiLogReader for FailingEnrichment {
         }
         match self.mode {
             EnrichmentMode::LogFetchError => anyhow::bail!("log fetch failed"),
+            EnrichmentMode::SlowLog => {
+                tokio::time::sleep(std::time::Duration::from_secs(46)).await;
+                Ok("FAIL: //foo:bar\nassertion failed".into())
+            }
             EnrichmentMode::HostError | EnrichmentMode::HangInHost => Ok("FAIL: //foo:bar\nassertion failed".into()),
         }
     }
@@ -184,6 +189,10 @@ impl CiLogReader for FailingEnrichment {
         }
         match self.mode {
             EnrichmentMode::LogFetchError => anyhow::bail!("log fetch failed"),
+            EnrichmentMode::SlowLog => {
+                tokio::time::sleep(std::time::Duration::from_secs(46)).await;
+                Ok("FAIL: //foo:bar\nassertion failed".into())
+            }
             EnrichmentMode::HostError | EnrichmentMode::HangInHost => Ok("FAIL: //foo:bar\nassertion failed".into()),
         }
     }
@@ -193,7 +202,7 @@ impl CiLogReader for FailingEnrichment {
                 std::future::pending::<()>().await;
                 unreachable!()
             }
-            EnrichmentMode::LogFetchError | EnrichmentMode::HostError => {
+            EnrichmentMode::LogFetchError | EnrichmentMode::HostError | EnrichmentMode::SlowLog => {
                 anyhow::bail!("host lookup failed")
             }
         }
@@ -222,10 +231,21 @@ async fn enrichment_failures_persist_fallback_and_still_mint_revision() {
             tail_reads: None,
         })
     }
+    fn slow_first_log(_: crate::CiProvider, _: &str) -> Box<dyn CiLogReader> {
+        Box::new(FailingEnrichment {
+            mode: EnrichmentMode::SlowLog,
+            full_reads: None,
+            tail_reads: None,
+        })
+    }
     for (factory, reason) in [
         (
             fetch_failure as crate::ci_log_reader::CiLogReaderFactory,
             "partial_fetch_failed",
+        ),
+        (
+            slow_first_log as crate::ci_log_reader::CiLogReaderFactory,
+            "gather_timeout",
         ),
         (
             hanging_after_log as crate::ci_log_reader::CiLogReaderFactory,
