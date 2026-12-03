@@ -50,7 +50,7 @@ async fn list(state: &Arc<ServerState>, sink: &Arc<SessionSink>, id: &str) -> Ve
         .await;
     match next_event(sink, id).await {
         FrontendEvent::FeatureFlagsList { flags, experiments } => {
-            assert_eq!(experiments.len(), boss_feature_flags::EXPERIMENTS.len());
+            assert_eq!(experiments.len(), boss_feature_flags::EXPERIMENT_REGISTRY.len());
             flags
         }
         other => panic!("expected feature_flags_list, got {other:?}"),

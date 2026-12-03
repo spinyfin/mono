@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use anyhow::{Context, Result, bail};
 use boss_client::BossClient;
 use boss_engine::cost_report::outcomes::experiment_list_entry;
-use boss_engine::feature_flags::{EXPERIMENT_FLAG_CATEGORY, EXPERIMENTS, ab_split_flag_name, list_experiments};
+use boss_engine::feature_flags::{EXPERIMENT_FLAG_CATEGORY, EXPERIMENT_REGISTRY, ab_split_flag_name, list_experiments};
 use boss_protocol::{ExperimentListEntry, FeatureFlagSnapshot, FrontendEvent, FrontendRequest};
 use clap::Subcommand;
 use serde_json::json;
@@ -163,7 +163,7 @@ fn on_off(enabled: bool) -> &'static str {
 
 fn fallback_experiment_entries(flags: &[FeatureFlagSnapshot]) -> Vec<ExperimentListEntry> {
     let values: HashMap<&str, bool> = flags.iter().map(|flag| (flag.name.as_str(), flag.enabled)).collect();
-    list_experiments(EXPERIMENTS, &|name| values.get(name).copied().unwrap_or(false))
+    list_experiments(&EXPERIMENT_REGISTRY, &|name| values.get(name).copied().unwrap_or(false))
         .into_iter()
         .map(experiment_list_entry)
         .collect()
@@ -400,12 +400,12 @@ mod tests {
         assert_eq!(snapshot.flags.len(), boss_engine::feature_flags::REGISTRY.len());
         assert_eq!(
             snapshot.experiments.len(),
-            boss_engine::feature_flags::EXPERIMENTS.len()
+            boss_engine::feature_flags::EXPERIMENT_REGISTRY.len()
         );
 
         let text = render_list(&snapshot, false).unwrap();
         assert!(text.contains("experiments:"), "{text}");
-        for spec in boss_engine::feature_flags::REGISTRY {
+        for spec in boss_engine::feature_flags::REGISTRY.iter() {
             assert!(text.contains(spec.name), "{} missing from:\n{text}", spec.name);
         }
         assert!(text.contains("experiments now"), "{text}");
@@ -430,7 +430,7 @@ mod tests {
         assert_eq!(split["default"], true);
         let experiments: Vec<ExperimentListEntry> =
             serde_json::from_value(value["experiments"].clone()).expect("experiments serialize as ExperimentListEntry");
-        assert_eq!(experiments.len(), boss_engine::feature_flags::EXPERIMENTS.len());
+        assert_eq!(experiments.len(), boss_engine::feature_flags::EXPERIMENT_REGISTRY.len());
     }
 
     #[tokio::test]

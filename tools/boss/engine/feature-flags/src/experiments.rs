@@ -1359,7 +1359,9 @@ mod tests {
     #[test]
     fn worker_autocompact_is_retired_as_adopted() {
         assert!(
-            EXPERIMENT_REGISTRY.iter().all(|spec| spec.key != WORKER_AUTOCOMPACT_EXPERIMENT),
+            EXPERIMENT_REGISTRY
+                .iter()
+                .all(|spec| spec.key != WORKER_AUTOCOMPACT_EXPERIMENT),
             "worker_autocompact must not remain in the live registry"
         );
         let retired = retired_experiment(WORKER_AUTOCOMPACT_EXPERIMENT).expect("retired");
@@ -1494,7 +1496,11 @@ mod tests {
         ];
         let flag = |name: &str| on.contains(&name);
         for key in [REVIEW_GUIDE_WHEN_READY_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT] {
-            assert_eq!(experiment_state(&EXPERIMENT_REGISTRY, key, &flag), ExperimentState::All, "{key}");
+            assert_eq!(
+                experiment_state(&EXPERIMENT_REGISTRY, key, &flag),
+                ExperimentState::All,
+                "{key}"
+            );
         }
         let resolved = resolve_arms(&EXPERIMENT_REGISTRY, &flag, &|_| 0);
         assert!(resolved.is_treated(REVIEW_GUIDE_WHEN_READY_EXPERIMENT));

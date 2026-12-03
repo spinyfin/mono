@@ -319,8 +319,8 @@ const LEGACY_REGISTRY: &[(u32, FeatureFlagSpec)] = &[
     (
         300,
         FeatureFlagSpec {
-        name: TERSE_WORKER_OUTPUT_EXPERIMENT,
-        description: "Experiment `terse_worker_output` (lane `worker_prompt`, held behind \
+            name: TERSE_WORKER_OUTPUT_EXPERIMENT,
+            description: "Experiment `terse_worker_output` (lane `worker_prompt`, held behind \
              `blocking_waits`). Treated Standard workers on every driver are told not to narrate, announce next \
              steps, or recap between tool calls while preserving PR titles/bodies, commit messages, requested \
              documents, required structured markers, and answers to questions or probes. Which PR families are \
@@ -330,24 +330,24 @@ const LEGACY_REGISTRY: &[(u32, FeatureFlagSpec)] = &[
              experiment in the `worker_prompt` lane (`blocking_waits`) is on. DEFAULT OFF: ships \
              inert. Kill switch: set false and the next launch gets today's prompt; a worker already running keeps \
              the one it started with.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: false,
-        capability_id: None,
-    },
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: false,
+            capability_id: None,
+        },
     ),
     (
         310,
         FeatureFlagSpec {
-        name: TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG,
-        description: "Run `terse_worker_output` as an A/B experiment on half of PR families, chosen by a stable hash \
+            name: TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG,
+            description: "Run `terse_worker_output` as an A/B experiment on half of PR families, chosen by a stable hash \
              of the PR family and the experiment key. A work item and all of its revisions, reviews and guides share \
              one arm. On: half of families are treated and the rest are control. Off: every family is treated. Has \
              no effect while `terse_worker_output` is off. DEFAULT ON, so switching `terse_worker_output` on starts \
              the split; turn this off to treat every family.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: true,
-        capability_id: None,
-    },
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: true,
+            capability_id: None,
+        },
     ),
     (
         340,
@@ -588,8 +588,8 @@ const LEGACY_REGISTRY: &[(u32, FeatureFlagSpec)] = &[
     (
         510,
         FeatureFlagSpec {
-        name: BLOCKING_WAITS_EXPERIMENT,
-        description: "Experiment `blocking_waits` (token-consumption investigation R4 steps 1 and 3; lane \
+            name: BLOCKING_WAITS_EXPERIMENT,
+            description: "Experiment `blocking_waits` (token-consumption investigation R4 steps 1 and 3; lane \
              `worker_prompt`). Treated Claude Standard workers are told that a command expected to outlast the \
              ten-minute foreground limit is started in the background, declared with a wait declaration, and the \
              turn ended, so the session is resumed when the command exits instead of polling it. Treated Codex \
@@ -600,10 +600,10 @@ const LEGACY_REGISTRY: &[(u32, FeatureFlagSpec)] = &[
              experiment in the `worker_prompt` lane (for example `terse_worker_output`) is also on. DEFAULT OFF: ships \
              inert. Kill switch: set false and the next launch gets today's brief, rules and launch line; a worker \
              already running keeps the ones it started with.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: false,
-        capability_id: None,
-    },
+            category: EXPERIMENT_FLAG_CATEGORY,
+            default_enabled: false,
+            capability_id: None,
+        },
     ),
     (
         520,
@@ -1031,10 +1031,8 @@ mod tests {
                 TOKEN_EXPERIMENTS_FLAG,
                 POST_MERGE_REVIEW_SLIM_EXPERIMENT,
                 POST_MERGE_REVIEW_SLIM_AB_SPLIT_FLAG,
-                BATCHED_SEARCH_EXPERIMENT,
-                BATCHED_SEARCH_AB_SPLIT_FLAG,
-                WORKER_AUTOCOMPACT_EXPERIMENT,
-                WORKER_AUTOCOMPACT_AB_SPLIT_FLAG,
+                TERSE_WORKER_OUTPUT_EXPERIMENT,
+                TERSE_WORKER_OUTPUT_AB_SPLIT_FLAG,
                 DELTA_REREVIEW_EXPERIMENT,
                 DELTA_REREVIEW_AB_SPLIT_FLAG,
                 CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
@@ -1102,6 +1100,7 @@ mod tests {
             lane,
             requires: &[],
             splits: true,
+            primary_stage: "filed_work",
         }
     }
 
@@ -1131,8 +1130,6 @@ mod tests {
     #[test]
     fn experiment_baseline_order_is_pinned() {
         let baseline = [
-            "batched_search",
-            "worker_autocompact",
             "review_guide_when_ready",
             "delta_rereview",
             "claude_lean_environment",
@@ -1143,6 +1140,7 @@ mod tests {
             "revision_gate_bar",
             "min_review_changed_lines",
             "blocking_waits",
+            "terse_worker_output",
         ];
         let keys: Vec<_> = EXPERIMENT_REGISTRY
             .iter()
