@@ -238,6 +238,7 @@ fn member_arm(experiment: &str, member: &YieldMember) -> Option<ReviewYieldArm> 
         Some(ExperimentArm::Treatment) => ReviewYieldArm::Treatment,
         Some(ExperimentArm::Control) => ReviewYieldArm::Control,
         Some(ExperimentArm::Stopped) => ReviewYieldArm::Stopped,
+        Some(ExperimentArm::NotApplicable) => ReviewYieldArm::NotApplicable,
     })
 }
 

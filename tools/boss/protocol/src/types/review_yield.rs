@@ -133,6 +133,8 @@ pub enum ReviewYieldArm {
     Stopped,
     /// Members recorded different arms, so the batch is in neither.
     Mixed,
+    /// A set was recorded and the experiment was not applicable to this execution.
+    NotApplicable,
     /// A set was recorded and the experiment was not running for it.
     NotEnrolled,
     /// No arm set was recorded for the launched members.
@@ -148,6 +150,7 @@ impl ReviewYieldArm {
             Self::Control => "control",
             Self::Stopped => "stopped",
             Self::Mixed => "mixed",
+            Self::NotApplicable => "not_applicable",
             Self::NotEnrolled => "not_enrolled",
             Self::NotRecorded => "not_recorded",
             Self::Unreadable => "unreadable",
@@ -464,6 +467,7 @@ mod tests {
             ReviewYieldArm::Control,
             ReviewYieldArm::Stopped,
             ReviewYieldArm::Mixed,
+            ReviewYieldArm::NotApplicable,
             ReviewYieldArm::NotEnrolled,
             ReviewYieldArm::NotRecorded,
             ReviewYieldArm::Unreadable,
