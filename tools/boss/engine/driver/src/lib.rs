@@ -1873,6 +1873,13 @@ pub const CLAUDE_WORKER_AUTO_COMPACT_WINDOW: &str = "200k";
 /// blocked in one long poll is not mistaken for a stuck one.
 pub const CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS: u64 = 900_000;
 
+/// Worker rule telling a worker not to narrate between tool calls while keeping
+/// deliverables and required structured outputs intact. Names nothing about why
+/// it is there: a worker has no use for the experiment it happens to be in.
+/// Delivered through [`LaunchOptions::worker_output_directive`] on drivers with
+/// an instruction channel, or at the top of the prompt for drivers without one.
+pub const TERSE_WORKER_OUTPUT_DIRECTIVE: &str = "**Do not narrate between tool calls.** No one is watching your terminal. Do not announce next steps, restate plans, or recap what you just did between tool calls — invoke tools directly. Write full prose only where it is consumed: commit messages, PR titles and bodies, code comments, design or investigation documents and other files you are asked to write, and direct replies to questions or probes. Keep any required structured markers or final-output sections intact; otherwise, end with at most a few lines stating the outcome and anything that needs a human.";
+
 /// Plain launch knobs the runner builds from a launch's experiment arms
 /// and hands to the driver. Drivers never see an experiment key: they
 /// apply these options, and the default (every field unset) is today's
@@ -1901,7 +1908,8 @@ pub struct LaunchOptions {
     /// Claude `--append-system-prompt`, Codex `-c developer_instructions=`,
     /// Grok `--rules`. `None` keeps today's launch line. A driver with no
     /// such channel (Agy) ignores it, so the runner must not set it for one
-    /// (see `worker_output_directive_channel` in the execution runner).
+    /// (see `worker_launch_options` in `runner/pane_spawn.rs` and
+    /// `driver_has_worker_instruction_channel` in `runner/prompt/tool_use.rs`).
     pub worker_output_directive: Option<&'static str>,
 }
 

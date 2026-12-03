@@ -658,7 +658,7 @@ const LEGACY_REGISTRY: &[(u32, FeatureFlagSpec)] = &[
         FeatureFlagSpec {
             name: CI_AS_BUILD_EXPERIMENT,
             description: "Experiment `ci_as_build` (lane `worker_prompt`, held behind `blocking_waits` and \
-             `terse_worker_output`). Treated Standard workers in a Bazel repository that runs Buildkite CI on its \
+             `terse_worker_output_instructions`). Treated Standard workers in a Bazel repository that runs Buildkite CI on its \
              PRs do not run a full local build and test pass before pushing: they push, then monitor the PR's CI the \
              way they would a local build, waiting for it in the same run, fixing failures in-session and pushing \
              again until CI is green. Conflict-resolution runs do the same in place of re-running builds and tests \
@@ -667,7 +667,7 @@ const LEGACY_REGISTRY: &[(u32, FeatureFlagSpec)] = &[
              `ci_as_build_ab_split`, and every launch records its family's arm in the execution's launch record so \
              the arms can be compared in `boss cost experiment`, including start-to-ready time. Has no effect while \
              `token_experiments` is off, and is held back while an earlier-registered experiment in the \
-             `worker_prompt` lane (`blocking_waits`, `terse_worker_output`) is on. DEFAULT OFF: ships inert. Kill \
+             `worker_prompt` lane (`blocking_waits`, `terse_worker_output_instructions`) is on. DEFAULT OFF: ships inert. Kill \
              switch: set false and the next launch gets today's prompt; a worker already running keeps the one it \
              started with.",
             category: EXPERIMENT_FLAG_CATEGORY,

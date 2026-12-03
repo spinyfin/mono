@@ -247,7 +247,7 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 
 ### `blocking_waits` (paused 2026-12-03)
 
-- **Lane:** `worker_prompt`; reassigned to the new `terse_worker_output` version using developer/system-instruction delivery once that version ships.
+- **Lane:** `worker_prompt`; reassigned to `terse_worker_output_instructions` (developer/system-instruction delivery).
 - **What it is:** longer blocking waits on Codex and background waits on Claude; see [`token-experiments.md`](token-experiments.md#blocking_waits).
 - **Status:** `off` (paused).
 - **Decision:** **Paused, no outcome called**, 2026-12-03 (about 14:00 CST), by the repo owner. The experiment was starved of Claude traffic while Claude was ramped down in the driver split. Its stop-early metric, median execution duration, is not computed by any report today.
@@ -297,7 +297,7 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 
 ### `ci_as_build`
 
-- **Lane:** `worker_prompt` (registered after `blocking_waits` and `terse_worker_output`, so it is held while either is on).
+- **Lane:** `worker_prompt` (registered after `blocking_waits` and `terse_worker_output_instructions`, so it is held while either is on).
 - **What it is:** in Bazel repositories with Buildkite CI, treated implementation and conflict-resolution workers skip the full local build and test before pushing; they push and monitor the PR's CI as their build, fixing failures in the same session until it is green. See [`token-experiments.md`](token-experiments.md#ci_as_build).
 - **Status:** registered, `off` (ships inert). The owner switches `ci_as_build` on to start a split.
 - **Outcome so far:** none.

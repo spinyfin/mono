@@ -44,11 +44,10 @@ pub(super) fn with_long_command_directive(prompt: String) -> String {
 }
 
 /// Worker rule telling a worker not to narrate between tool calls while keeping
-/// deliverables and required structured outputs intact. Names nothing about why
-/// it is there: a worker has no use for the experiment it happens to be in.
-/// The same text rides a driver's instruction channel or, for a driver with
-/// none, the top of the prompt (see [`with_terse_worker_output_directive`]).
-pub(in crate::runner) const TERSE_WORKER_OUTPUT_DIRECTIVE: &str = "**Do not narrate between tool calls.** No one is watching your terminal. Do not announce next steps, restate plans, or recap what you just did between tool calls — invoke tools directly. Write full prose only where it is consumed: commit messages, PR titles and bodies, code comments, design or investigation documents and other files you are asked to write, and direct replies to questions or probes. Keep any required structured markers or final-output sections intact; otherwise, end with at most a few lines stating the outcome and anything that needs a human.";
+/// deliverables and required structured outputs intact. Re-exported from
+/// `boss_engine_driver` so the driver's pinned-Codex compatibility test and the
+/// runner share the exact same directive text.
+pub(in crate::runner) use crate::driver::TERSE_WORKER_OUTPUT_DIRECTIVE;
 
 /// Insert [`TERSE_WORKER_OUTPUT_DIRECTIVE`] directly under the prompt's opening
 /// line, where the other rules every worker inherits sit.

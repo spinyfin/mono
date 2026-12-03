@@ -174,7 +174,7 @@ pub const TERSE_WORKER_OUTPUT_INSTRUCTIONS_AB_SPLIT_FLAG: &str = "terse_worker_o
 /// way it would a local build, fixes failures in-session and pushes again until
 /// CI is green. The same applies to the post-rebase verification of a
 /// conflict-resolution run. Shares the `worker_prompt` lane with
-/// `blocking_waits` and `terse_worker_output` (registered after both).
+/// `blocking_waits` and `terse_worker_output_instructions` (registered after both).
 pub const CI_AS_BUILD_EXPERIMENT: &str = "ci_as_build";
 /// Splits [`CI_AS_BUILD_EXPERIMENT`] between half of families and all.
 pub const CI_AS_BUILD_AB_SPLIT_FLAG: &str = "ci_as_build_ab_split";
@@ -553,7 +553,7 @@ pub const RETIRED_EXPERIMENTS: &[RetiredExperiment] = &[
     RetiredExperiment {
         key: TERSE_WORKER_OUTPUT_EXPERIMENT,
         on: "2026-12-02",
-        outcome: RetiredExperimentOutcome::Dropped,
+        outcome: RetiredExperimentOutcome::Restarted,
         successor: Some(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
     },
     RetiredExperiment {
@@ -1042,14 +1042,12 @@ impl FeatureFlagsStore {
     /// Rewrite every key of `arms` whose experiment is not running now to
     /// [`ExperimentArm::Stopped`]. A retired (adopted or dropped) experiment's
     /// key keeps its recorded arm because that arm is history. Restarted keys
-    /// and prompt-placed terse output become stopped on retry so new launches
-    /// leave the old comparison.
+    /// become stopped on retry so new launches leave the old comparison.
     /// See [`ExperimentArmSet::stop_where_not_running`].
     pub fn stop_experiments_not_running(&self, arms: &mut ExperimentArmSet) {
         arms.stop_where_not_running(|key| {
-            key != TERSE_WORKER_OUTPUT_EXPERIMENT
-                && (retired_experiment(key).is_some_and(|entry| entry.outcome != RetiredExperimentOutcome::Restarted)
-                    || self.experiment_state(key).is_running())
+            retired_experiment(key).is_some_and(|entry| entry.outcome != RetiredExperimentOutcome::Restarted)
+                || self.experiment_state(key).is_running()
         });
     }
 }
@@ -1611,7 +1609,7 @@ mod tests {
         assert!(!is_retired_experiment(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT));
         let retired = retired_experiment(TERSE_WORKER_OUTPUT_EXPERIMENT).expect("retired");
         assert_eq!(retired.successor, Some(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT));
-        assert_eq!(retired.outcome, RetiredExperimentOutcome::Dropped);
+        assert_eq!(retired.outcome, RetiredExperimentOutcome::Restarted);
         for retired in RETIRED_EXPERIMENTS {
             if let Some(successor) = retired.successor {
                 assert!(
