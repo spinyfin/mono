@@ -20,6 +20,7 @@ sh_test(
         "flaky_report_test.py",
         "//:.ci.bazelrc",
         "//.buildkite/steps:bazel-build-test.sh",
+        "//.buildkite/steps:clippy-manual-targets.sh",
         "//.buildkite/steps:report-flaky-tests.py",
     ],
 )
@@ -125,6 +126,7 @@ sh_test(
     data = [
         "mac_app_build_decision_test.py",
         "//.buildkite:pipeline_ymls",
+        "//.buildkite/steps:clippy-manual-targets.sh",
         "//.buildkite/steps:integrity-bazel.sh",
         "//.buildkite/steps:mac-app-build.sh",
         "//.buildkite/steps:mac-app-build-decide.sh",

@@ -18,16 +18,51 @@ clippy_manual_targets() {
   for pattern in "$@"; do
     scope+=" except ${pattern#-}"
   done
-  local targets
-  if ! targets=$(bazel query --keep_going --output=label "attr(tags, '\\bmanual\\b', kind('rust_.* rule', ${scope}))"); then
-    echo "[clippy-manual] manual-target query FAILED" >&2
+
+  # `query` does not register --compilation_mode or build-only configs such as
+  # --config=ci-strip. Those live in CI_BAZEL_FLAGS after ci-env.sh appends
+  # step flags (CI_BAZEL_VERIFY_ONLY=1). The bazel() wrapper also merges
+  # stderr into stdout, so a captured query would treat progress/warning text
+  # as labels. Call the real binary with query-safe flags (REPOBIN_BAZEL_FLAGS)
+  # and keep stderr on the step log.
+  local bazel_bin="${CI_REAL_BAZEL:-}"
+  if [[ -z "$bazel_bin" ]]; then
+    bazel_bin="$(type -P bazel || true)"
+  fi
+  if [[ -z "$bazel_bin" ]]; then
+    echo "[clippy-manual] error: bazel binary not found" >&2
     return 1
   fi
-  if [[ -z "$targets" ]]; then
+
+  local query_status=0
+  local targets
+  # shellcheck disable=SC2086 # startup and REPOBIN flags are word lists.
+  targets=$("$bazel_bin" \
+    ${CI_BAZEL_STARTUP_FLAGS:-} \
+    query \
+    ${REPOBIN_BAZEL_FLAGS:-} \
+    --keep_going --noshow_progress --color=no --curses=no \
+    --output=label \
+    "attr(tags, '\\bmanual\\b', kind('rust_.* rule', ${scope}))") || query_status=$?
+  if ((query_status != 0)); then
+    echo "[clippy-manual] manual-target query FAILED (exit ${query_status})" >&2
+    if [[ -n "$targets" ]]; then
+      echo "[clippy-manual] query stdout (discarded):" >&2
+      printf '%s\n' "$targets" >&2
+    fi
+    return 1
+  fi
+
+  local labels="" line
+  while IFS= read -r line; do
+    [[ "$line" == //* ]] || continue
+    labels+="${labels:+ }${line}"
+  done <<< "$targets"
+  if [[ -z "$labels" ]]; then
     echo "[clippy-manual] no manual Rust targets"
     return 0
   fi
   # Word splitting of the label list is intended; labels contain no spaces.
   # shellcheck disable=SC2086
-  bazel_verify_only build --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect --output_groups=clippy_checks --verbose_failures --keep_going -- $targets
+  bazel_verify_only build --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect --output_groups=clippy_checks --verbose_failures --keep_going -- $labels
 }

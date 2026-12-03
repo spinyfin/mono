@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -611,6 +612,8 @@ class AssemblySelectionTest(unittest.TestCase):
             root = Path(directory)
             script = BUILDKITE / 'steps' / script_name
             (root / script.name).write_text(script.read_text())
+            shutil.copyfile(BUILDKITE / 'steps' / 'clippy-manual-targets.sh',
+                            root / 'clippy-manual-targets.sh')
             (root / 'ci-env.sh').write_text(
                 'bazel_verify_only() { printf "%s\\t" "$@" >> "$COMMANDS"; '
                 'printf "\\n" >> "$COMMANDS"; }\n')
@@ -618,10 +621,13 @@ class AssemblySelectionTest(unittest.TestCase):
             stub.parent.mkdir(parents=True)
             stub.write_text('#!/bin/bash\nexit 0\n')
             stub.chmod(0o755)
+            query_bazel = root / 'real-bazel'
+            query_bazel.write_text('#!/bin/bash\nexit 0\n')
+            query_bazel.chmod(0o755)
             log = root / 'commands'
             env = {key: value for key, value in os.environ.items()
                    if not key.startswith('BUILDKITE_')}
-            env.update(metadata, COMMANDS=str(log))
+            env.update(metadata, COMMANDS=str(log), CI_REAL_BAZEL=str(query_bazel))
             subprocess.run(['bash', str(root / script.name)], cwd=root,
                            env=env, check=True, capture_output=True, text=True)
             return [line.rstrip('\t').split('\t') for line in log.read_text().splitlines()]

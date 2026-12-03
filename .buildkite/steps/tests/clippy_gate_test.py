@@ -2,9 +2,29 @@
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
+
+
+REAL_BAZEL_STUB = r'''#!/bin/bash
+# Models the real binary: query-safe flags only, labels on stdout, noise on stderr.
+printf '%s\n' "$*" >> "$QUERIES"
+echo 'Loading: 0 packages loaded' >&2
+echo '//stderr-noise-target' >&2
+echo 'INFO: Empty results, so nothing will be built.' >&2
+for arg in "$@"; do
+  case "$arg" in
+    --compilation_mode=*|--config=ci-strip)
+      echo "ERROR: unrecognized option: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
+echo //tools/boss/engine/core:tmux_recovery_integration_test
+echo 'not-a-label progress line'
+'''
 
 
 class ClippyGateTest(unittest.TestCase):
@@ -19,9 +39,13 @@ class ClippyGateTest(unittest.TestCase):
                         shutil.copyfile(steps / name, root / name)
                         shutil.copyfile(steps / 'clippy-manual-targets.sh',
                                         root / 'clippy-manual-targets.sh')
+                        real_bazel = root / 'real-bazel'
+                        real_bazel.write_text(REAL_BAZEL_STUB)
+                        real_bazel.chmod(real_bazel.stat().st_mode | stat.S_IEXEC)
                         (root / 'ci-env.sh').write_text('''bazel() {
-  printf 'query %s\\n' "$*" >> "$QUERIES"
-  echo //tools/boss/engine/core:tmux_recovery_integration_test
+  echo 'bazel() wrapper must not run query' >&2
+  printf 'WRAPPER %s\\n' "$*" >> "$QUERIES"
+  return 99
 }
 bazel_verify_only() {
   printf '%s\\n' "$*" >> "$CALLS"
@@ -41,8 +65,19 @@ bazel_verify_only() {
                         stub.chmod(0o755)
                         calls = root / 'calls'
                         queries = root / 'queries'
-                        env = dict(os.environ, CALLS=str(calls), QUERIES=str(queries),
-                                   BUILD_STATUS=str(build_status), TEST_STATUS=str(test_status))
+                        env = dict(
+                            os.environ,
+                            CALLS=str(calls),
+                            QUERIES=str(queries),
+                            BUILD_STATUS=str(build_status),
+                            TEST_STATUS=str(test_status),
+                            CI_REAL_BAZEL=str(real_bazel),
+                            CI_BAZEL_STARTUP_FLAGS='--max_idle_secs=1',
+                            # Query-safe set. CI_BAZEL_FLAGS below includes the
+                            # build-only flags the wrapper would have appended.
+                            REPOBIN_BAZEL_FLAGS='--config=ci-linux',
+                            CI_BAZEL_FLAGS='--config=ci-linux --config=ci-strip --compilation_mode=fastbuild',
+                        )
                         result = subprocess.run(['bash', str(root / name)], cwd=root,
                                                 env=env, capture_output=True, text=True)
                         self.assertEqual(result.returncode, int(bool(build_status or test_status)),
@@ -71,14 +106,27 @@ bazel_verify_only() {
                         else:
                             # Manual-tagged Rust targets are linted, not built by default.
                             query = queries.read_text()
+                            self.assertNotIn('WRAPPER', query)
+                            self.assertIn('--max_idle_secs=1', query)
+                            self.assertIn('--config=ci-linux', query)
+                            self.assertIn('--output=label', query)
+                            self.assertNotIn('--compilation_mode', query)
+                            self.assertNotIn('--config=ci-strip', query)
                             self.assertIn("attr(tags, '\\bmanual\\b'", query)
                             self.assertIn('rust_', query)
+                            self.assertIn('Loading: 0 packages loaded', result.stderr)
+                            self.assertIn('//stderr-noise-target', result.stderr)
                             self.assertEqual(len(manual), 1)
                             self.assertEqual(manual[0][0], 'build')
                             self.assertIn('--output_groups=clippy_checks', manual[0])
                             self.assertNotIn('--output_groups=+clippy_checks', manual[0])
                             self.assertIn('//tools/boss/engine/core:tmux_recovery_integration_test',
                                           manual[0])
+                            self.assertNotIn('//stderr-noise-target', manual[0])
+                            self.assertNotIn('not-a-label', ' '.join(manual[0]))
+                            self.assertEqual(
+                                [arg for arg in manual[0] if arg.startswith(('//', '-//'))],
+                                ['//tools/boss/engine/core:tmux_recovery_integration_test'])
                             if name == 'bazel-build-test.sh':
                                 self.assertIn('except //tools/boss/app-macos/...', query)
                                 self.assertIn('except //tools/boss/installer/...', query)
@@ -91,6 +139,40 @@ bazel_verify_only() {
                             # Diagnostic settings belong in the shared rc, not in a step override.
                             self.assertFalse(any(arg.startswith('--@rules_rust//rust/settings:')
                                                  for arg in invocation))
+
+    def test_query_failure_prints_diagnostics(self):
+        workspace = Path(os.environ['TEST_SRCDIR']) / os.environ['TEST_WORKSPACE']
+        steps = workspace / '.buildkite/steps'
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            shutil.copyfile(steps / 'bazel-build-test.sh', root / 'bazel-build-test.sh')
+            shutil.copyfile(steps / 'clippy-manual-targets.sh',
+                            root / 'clippy-manual-targets.sh')
+            real_bazel = root / 'real-bazel'
+            real_bazel.write_text('''#!/bin/bash
+echo 'ERROR: --compilation_mode not allowed on query' >&2
+echo 'partial //tools/boss/engine/core:tmux_recovery_integration_test'
+exit 7
+''')
+            real_bazel.chmod(real_bazel.stat().st_mode | stat.S_IEXEC)
+            (root / 'ci-env.sh').write_text('''bazel_verify_only() {
+  printf '%s\\n' "$*" >> "$CALLS"
+  return 0
+}
+''')
+            (root / 'report-flaky-tests.py').write_text('')
+            calls = root / 'calls'
+            env = dict(os.environ, CALLS=str(calls), CI_REAL_BAZEL=str(real_bazel))
+            result = subprocess.run(['bash', str(root / 'bazel-build-test.sh')], cwd=root,
+                                    env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn('ERROR: --compilation_mode not allowed on query', result.stderr)
+            self.assertIn('manual-target query FAILED', result.stderr)
+            self.assertIn('query stdout (discarded)', result.stderr)
+            self.assertIn('[bazel-build] manual-target Clippy FAILED', result.stdout)
+            invocations = calls.read_text().splitlines()
+            self.assertEqual(len(invocations), 1)
+            self.assertTrue(invocations[0].startswith('build '))
 
 
 if __name__ == '__main__':
