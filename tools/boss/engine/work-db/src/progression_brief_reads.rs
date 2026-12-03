@@ -180,20 +180,22 @@ impl WorkDb {
         exclude_work_item_id: &str,
     ) -> Result<Vec<ProductPrCiSnapshot>> {
         let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT id, name, pr_url, status, ci_required_state, ci_required_detail
              FROM tasks
              WHERE product_id = ?1
                AND id != ?2
                AND deleted_at IS NULL
                AND pr_url IS NOT NULL
+               AND {}
                AND (
                     status NOT IN ('done', 'archived')
                     OR (status = 'done' AND CAST(completed_at AS INTEGER)
                         > CAST(strftime('%s','now') AS INTEGER) - 7 * 86400)
                )
              ORDER BY updated_at DESC, id DESC",
-        )?;
+            crate::review_scope_gate::binds_pr_lifecycle_sql("created_via")
+        ))?;
         let rows = stmt.query_map(params![product_id, exclude_work_item_id], |row| {
             Ok(ProductPrCiSnapshot {
                 work_item_id: row.get(0)?,

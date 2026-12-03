@@ -272,9 +272,38 @@ fn mixed_verdict_files_ordinary_revision_and_one_scope_decision() {
     assert_eq!(row_pr_title.as_deref(), Some("Add bracket seeding"));
     let owner = read_task(&db, &root_id);
     assert_eq!(
-        decision.pr_url.as_deref(),
-        Some(super::PR_URL),
-        "the decision task row records the PR so the board and work show can link to it"
+        decision.pr_url, None,
+        "the subject link must not bind the chore to a PR"
+    );
+    // Even a legacy display-only binding must not skew cross-PR CI history.
+    raw(&db)
+        .execute(
+            "UPDATE tasks SET pr_url = ?1 WHERE id = ?2",
+            params![super::PR_URL, decision_id],
+        )
+        .unwrap();
+    assert!(
+        db.list_product_pr_ci_snapshots(&owner.product_id, &root_id)
+            .unwrap()
+            .iter()
+            .all(|snapshot| snapshot.work_item_id != decision_id)
+    );
+    raw(&db)
+        .execute(
+            "DELETE FROM schema_migrations WHERE id = '20261202_0929_review_scope_unbind_chores'",
+            [],
+        )
+        .unwrap();
+    let upgraded = WorkDb::open(db.path().to_path_buf()).unwrap();
+    assert_eq!(read_task(&upgraded, &decision_id).pr_url, None);
+    assert_eq!(read_task(&upgraded, &root_id).pr_url.as_deref(), Some(super::PR_URL));
+    assert!(read_task(&upgraded, &decision_id).operator_question.is_some());
+    assert!(
+        upgraded
+            .list_product_pr_ci_snapshots(&owner.product_id, &root_id)
+            .unwrap()
+            .iter()
+            .all(|snapshot| snapshot.work_item_id != decision_id)
     );
     assert_eq!(
         decision.origin_task_short_id, owner.short_id,

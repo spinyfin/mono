@@ -79,7 +79,29 @@ pub(crate) fn operator_question_lines(record: &OperatorQuestionRecord) -> Vec<St
             lines.extend(choices.iter().map(|choice| format!("    {choice}")));
         }
     }
-    if let OperatorAnswerType::PerItemChoice { items, choices, .. } = &q.answer_type {
+    if let OperatorAnswerType::PerItemChoice {
+        items,
+        choices,
+        subject,
+    } = &q.answer_type
+    {
+        if let Some(subject) = subject {
+            let pr_url = subject.pr_url.as_deref().filter(|url| !url.is_empty());
+            match (subject.pr_number, pr_url) {
+                (Some(number), Some(url)) => lines.push(format!("  PR: #{number} ({url})")),
+                (Some(number), None) => lines.push(format!("  PR: #{number}")),
+                (None, Some(url)) => lines.push(format!("  PR: {url}")),
+                (None, None) => {}
+            }
+            let work_item_name = subject.work_item_name.as_deref().filter(|name| !name.is_empty());
+            let work_item_id = subject.work_item_id.as_deref().filter(|id| !id.is_empty());
+            match (work_item_name, work_item_id) {
+                (Some(name), Some(id)) => lines.push(format!("  Work item: {name} ({id})")),
+                (Some(name), None) => lines.push(format!("  Work item: {name}")),
+                (None, Some(id)) => lines.push(format!("  Work item: {id}")),
+                (None, None) => {}
+            }
+        }
         lines.push("  Items:".into());
         lines.extend(items.iter().map(|item| format!("    {}: {}", item.id, item.label)));
         lines.push("  Options per item:".into());
@@ -110,7 +132,8 @@ pub(crate) fn operator_question_lines(record: &OperatorQuestionRecord) -> Vec<St
 mod tests {
     use super::*;
     use boss_protocol::{
-        AnswerOptionLabels, FileCountBypassSpec, OperatorAnswer, OperatorQuestionStatus, OperatorQuestionView,
+        AnswerOptionLabels, FileCountBypassSpec, OperatorAnswer, OperatorChoiceItem, OperatorQuestionStatus,
+        OperatorQuestionSubject, OperatorQuestionView,
     };
 
     fn record(answer_type: OperatorAnswerType, answer: Option<OperatorAnswer>) -> OperatorQuestionRecord {
@@ -242,5 +265,52 @@ mod tests {
             "{listed}"
         );
         assert!(listed.contains("Existing task id: task_abc"), "{listed}");
+    }
+
+    #[test]
+    fn a_per_item_question_renders_subject_pr_and_work_item() {
+        let item = OperatorChoiceItem {
+            id: "f1".into(),
+            label: "Handle missing config key".into(),
+            file: Some("src/config.rs".into()),
+            detail: None,
+        };
+        let full = operator_question_lines(&record(
+            OperatorAnswerType::PerItemChoice {
+                items: vec![item.clone()],
+                choices: vec!["Add to PR".into(), "Drop".into()],
+                subject: Some(OperatorQuestionSubject {
+                    pr_number: Some(42),
+                    pr_url: Some("https://github.com/example/repo/pull/42".into()),
+                    work_item_id: Some("task_owner".into()),
+                    work_item_name: Some("Add bracket seeding".into()),
+                }),
+            },
+            None,
+        ))
+        .join("\n");
+        assert!(
+            full.contains("  PR: #42 (https://github.com/example/repo/pull/42)"),
+            "{full}"
+        );
+        assert!(full.contains("  Work item: Add bracket seeding (task_owner)"), "{full}");
+        assert!(full.contains("    f1: Handle missing config key"), "{full}");
+
+        let partial = operator_question_lines(&record(
+            OperatorAnswerType::PerItemChoice {
+                items: vec![item],
+                choices: vec!["Add to PR".into()],
+                subject: Some(OperatorQuestionSubject {
+                    pr_number: Some(42),
+                    pr_url: Some(String::new()),
+                    work_item_id: Some("task_owner".into()),
+                    work_item_name: None,
+                }),
+            },
+            None,
+        ))
+        .join("\n");
+        assert!(partial.contains("  PR: #42\n"), "{partial}");
+        assert!(partial.contains("  Work item: task_owner\n"), "{partial}");
     }
 }

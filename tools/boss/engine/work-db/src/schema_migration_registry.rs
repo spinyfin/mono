@@ -739,6 +739,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: review_scope_gate::migrate_review_scope_decisions,
         },
         Migration {
+            id: "20261202_0929_review_scope_unbind_chores".into(),
+            legacy_version: None,
+            apply: review_scope_gate::migrate_scope_chore_bindings,
+        },
+        Migration {
             id: run_rows::RUN_CONTEXT_SHAPE_MIGRATION_ID.into(),
             legacy_version: None,
             apply: run_rows::migrate_run_context_shape,

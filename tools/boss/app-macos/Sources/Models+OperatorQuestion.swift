@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 /// The open question a blocked worker asked the user, as projected onto a
@@ -190,15 +189,20 @@ struct OperatorQuestionSubject: Hashable {
         prNumber.map { "PR #\($0)" } ?? "Pull request"
     }
 
-    /// Where a file's diff lives on the PR. GitHub anchors a file in the
-    /// "Files changed" tab by the SHA-256 of its path, so the link lands on that
-    /// file's diff; without a PR there is nothing to link.
+    /// Open the file at the PR head even when it is outside the changed-file set.
+    /// Descriptive labels and unsafe/non-repository paths stay plain text.
     func fileURL(_ path: String) -> URL? {
-        guard let prURL, var components = URLComponents(string: prURL) else { return nil }
-        let base = components.path.hasSuffix("/") ? String(components.path.dropLast()) : components.path
-        components.path = base + "/files"
-        let digest = SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined()
-        components.fragment = "diff-\(digest)"
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard !path.isEmpty, !path.contains(where: { $0.isWhitespace }),
+              !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }),
+              path.contains("/") || path.contains("."),
+              let prURL, var components = URLComponents(string: prURL),
+              components.scheme == "https", components.host != nil else { return nil }
+        let prParts = components.path.split(separator: "/")
+        guard prParts.count == 4, prParts[2] == "pull", Int(prParts[3]) != nil else { return nil }
+        components.path = "/\(prParts[0])/\(prParts[1])/blob/refs/pull/\(prParts[3])/head/" + path
+        components.query = nil
+        components.fragment = nil
         return components.url
     }
 }

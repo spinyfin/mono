@@ -60,7 +60,7 @@ struct OperatorQuestionBody: View {
     var onOpenWorkItem: ((String) -> Void)? = nil
 
     @State private var showingDetail = false
-    @State private var itemSelections: [String: String] = [:]
+    @State private var itemAnswers = OperatorItemAnswerState()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -104,7 +104,7 @@ struct OperatorQuestionBody: View {
             // one marked — never a drop-down, so the options are visible
             // without opening anything. A single item answers on the click;
             // several are collected and sent together with Submit.
-            let single = question.choiceItems.count == 1
+            let showsSubmit = itemAnswers.showsSubmit(question)
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(question.choiceItems, id: \.id) { item in
                     VStack(alignment: .leading, spacing: 4) {
@@ -112,12 +112,9 @@ struct OperatorQuestionBody: View {
                         OperatorQuestionItemChoiceButtons(
                             itemID: item.id,
                             choices: question.choices,
-                            selection: itemSelections[item.id]
+                            selection: itemAnswers.selections[item.id]
                         ) { choice in
-                            itemSelections[item.id] = choice
-                            if single {
-                                onAnswer?(.perItemChoice([item.id: choice]))
-                            }
+                            itemAnswers.select(item.id, choice: choice, question: question, onAnswer: onAnswer)
                         }
                     }
                 }
@@ -125,17 +122,11 @@ struct OperatorQuestionBody: View {
                     whyButton
                     dismissButton
                     Spacer(minLength: 0)
-                    if !single {
+                    if showsSubmit {
                         Button("Submit") {
-                            onAnswer?(.perItemChoice(itemSelections))
+                            itemAnswers.submit(question, onAnswer: onAnswer)
                         }
-                        .disabled(
-                            !OperatorQuestionItemChoiceButtons.isComplete(
-                                items: question.choiceItems,
-                                choices: question.choices,
-                                selections: itemSelections
-                            )
-                        )
+                        .disabled(!itemAnswers.canSubmit(question))
                         .accessibilityIdentifier("operator-question-submit")
                     }
                 }

@@ -93,6 +93,15 @@ pub(crate) fn migrate_review_scope_decision_pr_links(conn: &Connection) -> Resul
     Ok(())
 }
 
+/// Remove legacy display-only bindings; the question subject retains the link.
+pub(crate) fn migrate_scope_chore_bindings(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "UPDATE tasks SET pr_url = NULL WHERE created_via LIKE 'pr_review:scope:%'",
+        [],
+    )?;
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct PartitionedFindings {
     pub ordinary: Vec<ConsolidatedFinding>,
@@ -174,9 +183,8 @@ pub(crate) fn is_scope_gate_item(task: &Task) -> bool {
 
 /// SQL predicate: this row's `pr_url` is a PR-lifecycle binding.
 ///
-/// Scope-gate decision chores store the reviewed PR on the task row so the
-/// board and `work show` can link to it. They do not own that PR; merge
-/// polling, binding repair, and uniqueness checks must skip them.
+/// Scope-gate decision chores reference their PR through the question subject,
+/// never a lifecycle binding. Keep this guard for legacy or malformed rows.
 pub(crate) fn binds_pr_lifecycle_sql(qualified_created_via: &str) -> String {
     format!("{qualified_created_via} NOT LIKE '{CREATED_VIA_PREFIX}%'")
 }
@@ -765,24 +773,18 @@ fn insert_scope_question(
     Ok(())
 }
 
-fn park_decision_chore(conn: &Connection, item_id: &str, question: &str, pr_url: Option<&str>) -> Result<()> {
+fn park_decision_chore(conn: &Connection, item_id: &str, question: &str) -> Result<()> {
     crate::task_status_audit::execute(
         conn,
         "review_scope_gate",
         boss_protocol::LAST_STATUS_ACTOR_ENGINE,
         "UPDATE tasks
          SET status = 'blocked', blocked_reason = 'awaiting_operator_answer', blocked_detail = ?2,
-             blocked_attempt_id = NULL, autostart = 0, pr_url = ?5,
+             blocked_attempt_id = NULL, autostart = 0, pr_url = NULL,
              dispatch_failed_reason = NULL, dispatch_failed_error = NULL, dispatch_failed_at = NULL,
              last_status_actor = ?4, updated_at = ?3
          WHERE id = ?1 AND deleted_at IS NULL AND status NOT IN ('done', 'archived')",
-        params![
-            item_id,
-            question,
-            now_string(),
-            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
-            pr_url
-        ],
+        params![item_id, question, now_string(), boss_protocol::LAST_STATUS_ACTOR_ENGINE],
     )?;
     crate::dispatch_admission::resolve_deliberate_park_attention(conn, item_id)?;
     Ok(())
@@ -1174,7 +1176,7 @@ impl WorkDb {
             explanation: question_explanation(findings.len()),
         };
         insert_scope_question(&tx, &chore.id, &execution.id, proposal_id, &question)?;
-        park_decision_chore(&tx, &chore.id, &question_text, non_empty(pr_url).as_deref())?;
+        park_decision_chore(&tx, &chore.id, &question_text)?;
         let parked = query_task(&tx, &chore.id)?.context("missing scope-gate chore after park")?;
         tx.commit()?;
         Ok(parked)

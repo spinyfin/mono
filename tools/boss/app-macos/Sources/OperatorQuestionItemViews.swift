@@ -50,7 +50,7 @@ struct OperatorQuestionSubjectHeader: View {
 }
 
 /// One item of a per-item card: the plain-language summary, the file it
-/// concerns as a link into the PR's diff, and the reviewer's detail behind a
+/// concerns as a link to the PR head, and the reviewer's detail behind a
 /// disclosure.
 struct OperatorQuestionItemRow: View {
     let item: OperatorChoiceItem
@@ -92,7 +92,7 @@ struct OperatorQuestionItemRow: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
-            .help("Open this file's diff in the PR")
+            .help("Open this file at the PR head")
             .accessibilityIdentifier("operator-question-item-file-\(item.id)")
         } else {
             Text(file)
@@ -140,7 +140,7 @@ struct OperatorQuestionItemChoiceButtons: View {
     }
 
     /// True once every item has one of the offered choices.
-    static func isComplete(items: [OperatorChoiceItem], choices: [String], selections: [String: String]) -> Bool {
+    nonisolated static func isComplete(items: [OperatorChoiceItem], choices: [String], selections: [String: String]) -> Bool {
         items.allSatisfy { item in
             guard let selected = selections[item.id] else { return false }
             return choices.contains(selected)
@@ -166,5 +166,36 @@ struct OperatorQuestionItemChoiceButtons: View {
                 .opacity(configuration.isPressed ? 0.7 : 1)
                 .contentShape(RoundedRectangle(cornerRadius: 6))
         }
+    }
+}
+
+/// Shared interaction state for immediate single-item answers and batched answers.
+struct OperatorItemAnswerState {
+    private(set) var selections: [String: String] = [:]
+
+    func showsSubmit(_ question: OperatorQuestionPresentation) -> Bool {
+        question.choiceItems.count > 1
+    }
+
+    func canSubmit(_ question: OperatorQuestionPresentation) -> Bool {
+        showsSubmit(question) && !question.answerInFlight &&
+            OperatorQuestionItemChoiceButtons.isComplete(
+                items: question.choiceItems, choices: question.choices, selections: selections
+            )
+    }
+
+    mutating func select(_ id: String, choice: String, question: OperatorQuestionPresentation,
+                         onAnswer: ((OperatorAnswer) -> Void)?) {
+        guard !question.answerInFlight, question.choiceItems.contains(where: { $0.id == id }),
+              question.choices.contains(choice) else { return }
+        selections[id] = choice
+        if question.choiceItems.count == 1 {
+            onAnswer?(.perItemChoice([id: choice]))
+        }
+    }
+
+    func submit(_ question: OperatorQuestionPresentation, onAnswer: ((OperatorAnswer) -> Void)?) {
+        guard canSubmit(question) else { return }
+        onAnswer?(.perItemChoice(selections))
     }
 }
