@@ -617,32 +617,7 @@ fn evidence_cites_checkable_fact(evidence: &str) -> bool {
 }
 
 fn has_file_line_reference(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    for (colon_idx, &b) in bytes.iter().enumerate() {
-        if b != b':' || colon_idx == 0 || colon_idx + 1 >= bytes.len() {
-            continue;
-        }
-        if !bytes[colon_idx + 1].is_ascii_digit() {
-            continue;
-        }
-        // Walk backward over the path token preceding `:`.
-        let mut start = colon_idx;
-        while start > 0 {
-            let prev = bytes[start - 1];
-            if prev.is_ascii_alphanumeric() || matches!(prev, b'.' | b'/' | b'_' | b'-') {
-                start -= 1;
-            } else {
-                break;
-            }
-        }
-        let path_part = &text[start..colon_idx];
-        // Require a path/file separator (`.` or `/`) and at least one letter so
-        // wall-clock times like `10:30` or bare ratios like `1:2` do not match.
-        if (path_part.contains('.') || path_part.contains('/')) && path_part.bytes().any(|c| c.is_ascii_alphabetic()) {
-            return true;
-        }
-    }
-    false
+    !boss_pr_review::file_line_citations(text).is_empty()
 }
 
 fn has_backticked_citation(text: &str) -> bool {

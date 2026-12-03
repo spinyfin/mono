@@ -1555,6 +1555,7 @@ dependencies = [
  "bon",
  "boss-command-runner",
  "boss-gh-telemetry",
+ "boss-pr-reference",
  "git-utils",
  "jsonwebtoken",
  "reqwest",
@@ -1723,11 +1724,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-pr-reference"
+version = "0.1.0"
+
+[[package]]
 name = "boss-pr-review"
 version = "0.1.0"
 dependencies = [
  "bon",
  "boss-engine-structured-output",
+ "boss-pr-reference",
  "boss-pr-template",
  "boss-protocol",
  "serde",

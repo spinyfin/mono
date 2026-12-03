@@ -35,6 +35,8 @@
 //! shared prompt fragments so this crate does not have to own a second copy.
 
 mod blocks;
+mod citations;
+pub use citations::{evidence_matches_resolution_rationale, file_line_citations, unmatched_resolution_citations};
 mod brief;
 mod delta_render;
 mod diff_embed;
@@ -76,5 +78,5 @@ pub use supervisor_types::{
 pub use types::{
     PrReviewContext, RegressionCheck, ReviewCoverage, ReviewFinding, ReviewFindingCategory, ReviewFindingConfidence,
     ReviewFindingResolution, ReviewFindingSeverity, ReviewResult, ReviewScope, ReviewerReport, ReviewerReportFinding,
-    evidence_matches_resolution_rationale, leaf_finding_id, leaf_finding_role, resolution_fields_error,
+    leaf_finding_id, leaf_finding_role, resolution_fields_error,
 };
