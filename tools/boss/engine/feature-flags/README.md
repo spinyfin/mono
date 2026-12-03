@@ -80,12 +80,14 @@ alongside or instead of `SPEC`:
 ```rust
 use crate::{ExperimentLane, ExperimentSpec, FeatureFlagSpec};
 
+pub const KEY: &str = "your_experiment";
 pub const EXPERIMENT_PRIORITY: u32 = 15; // lower wins a lane first
 pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
-    key: "your_experiment",
+    key: KEY,
     lane: Some(ExperimentLane::WorkerPrompt),
     requires: &[],
     splits: true,
+    primary_stage: "filed_work", // must name a pipeline stage; see usage-report
 };
 // Companion flags (e.g. the `_ab_split` flag), each with a rank.
 pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[/* ... */];
@@ -94,6 +96,12 @@ pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[/* ... */];
 The build collects them into `EXPERIMENT_REGISTRY` (ordered by priority, ties
 by key; central experiments have written-out priorities in `src/experiments.rs`) and
 `REGISTRY`. Lane precedence is the priority order, not file order.
+`primary_stage` must name a known pipeline stage; usage-report tests enforce this.
+
+Per-file modules are public under `boss_feature_flags::flags`. Declare constants
+such as `KEY` in the same file and import them downstream as
+`boss_feature_flags::flags::your_experiment::KEY`. No shared root export list
+needs editing; existing root exports remain available for compatibility.
 
 **2. Check it at the consumer site.** Anywhere the engine wants to
 gate optional behaviour:

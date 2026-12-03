@@ -26,7 +26,7 @@ fn main() {
     for file in &files {
         let module = file.file_stem().and_then(|s| s.to_str()).expect("flag file name");
         let body = std::fs::read_to_string(file).expect("read flag file");
-        writeln!(generated, "pub(crate) mod {module} {{\n{body}}}").unwrap();
+        writeln!(generated, "pub mod {module} {{\n{body}}}").unwrap();
         let has = |item: &str| body.lines().any(|line| line.starts_with(item));
         if has("pub const SPEC:") {
             writeln!(flags, "    ({module}::RANK, {module}::SPEC),").unwrap();

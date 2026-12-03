@@ -107,7 +107,7 @@ pub const COORDINATOR_NATIVE_CHAT_FLAG: &str = "coordinator_native_chat";
 /// Per-file flags: one module per `src/flags/<name>.rs`, collected into
 /// `GENERATED` (and `GENERATED_COMPANIONS` / `GENERATED_EXPERIMENTS`) by the
 /// build (Bazel genrule, or `build.rs` under Cargo).
-mod generated_flags {
+pub mod flags {
     include!(env!("BOSS_FEATURE_FLAGS_GENERATED_RS"));
 }
 
@@ -116,24 +116,30 @@ mod generated_flags {
 /// [`LEGACY_REGISTRY`] by rank, ties broken by name. Read them at the consumer
 /// site with [`FeatureFlagsStore::is_enabled`]. Derefs to `[FeatureFlagSpec]`,
 /// so callers use it as a slice (`REGISTRY.iter()`, `.len()`).
-pub static REGISTRY: std::sync::LazyLock<Vec<FeatureFlagSpec>> = std::sync::LazyLock::new(|| {
-    let mut ranked: Vec<(u32, FeatureFlagSpec)> = generated_flags::GENERATED.to_vec();
-    for companions in generated_flags::GENERATED_COMPANIONS {
-        ranked.extend(companions.iter().cloned());
+pub static REGISTRY: std::sync::LazyLock<Vec<FeatureFlagSpec>> =
+    std::sync::LazyLock::new(|| rank_flags(flags::GENERATED, flags::GENERATED_COMPANIONS, LEGACY_REGISTRY));
+
+fn rank_flags(
+    generated: &[(u32, FeatureFlagSpec)],
+    companions: &[&[(u32, FeatureFlagSpec)]],
+    legacy: &[(u32, FeatureFlagSpec)],
+) -> Vec<FeatureFlagSpec> {
+    let mut ranked = generated.to_vec();
+    for entries in companions {
+        ranked.extend_from_slice(entries);
     }
-    ranked.extend(LEGACY_REGISTRY.iter().cloned());
+    ranked.extend_from_slice(legacy);
     ranked.sort_by(|(rank_a, a), (rank_b, b)| rank_a.cmp(rank_b).then_with(|| a.name.cmp(b.name)));
     ranked.into_iter().map(|(_, spec)| spec).collect()
-});
+}
 
 /// Every experiment, ordered by lane priority: when two experiments in one lane
 /// are switched on, the one with the lower priority runs and the other is
 /// held. Merges the central [`EXPERIMENTS`] list with per-file experiments
 /// (`pub const EXPERIMENT` and `EXPERIMENT_PRIORITY` in a `src/flags/` file);
 /// ties break by key.
-pub static EXPERIMENT_REGISTRY: std::sync::LazyLock<Vec<ExperimentSpec>> = std::sync::LazyLock::new(|| {
-    rank_experiments(generated_flags::GENERATED_EXPERIMENTS, experiments::CENTRAL_EXPERIMENTS)
-});
+pub static EXPERIMENT_REGISTRY: std::sync::LazyLock<Vec<ExperimentSpec>> =
+    std::sync::LazyLock::new(|| rank_experiments(flags::GENERATED_EXPERIMENTS, experiments::CENTRAL_EXPERIMENTS));
 
 /// Orders experiments by explicit priority, ties by key.
 fn rank_experiments(generated: &[(u32, ExperimentSpec)], central: &[(u32, ExperimentSpec)]) -> Vec<ExperimentSpec> {
@@ -1056,11 +1062,11 @@ mod tests {
     #[test]
     fn flag_keys_are_unique_across_per_file_and_legacy_sources() {
         let mut seen = HashSet::new();
-        let all = generated_flags::GENERATED
+        let all = flags::GENERATED
             .iter()
             .map(|(_, spec)| spec.name)
             .chain(
-                generated_flags::GENERATED_COMPANIONS
+                flags::GENERATED_COMPANIONS
                     .iter()
                     .flat_map(|c| c.iter())
                     .map(|(_, spec)| spec.name),
@@ -1123,7 +1129,7 @@ mod tests {
     #[test]
     fn legacy_ranks_increase_and_do_not_reuse_migrated_ranks() {
         assert!(LEGACY_REGISTRY.windows(2).all(|w| w[0].0 < w[1].0));
-        let migrated_ranks: HashSet<u32> = generated_flags::GENERATED
+        let migrated_ranks: HashSet<u32> = flags::GENERATED
             .iter()
             .filter(|(_, spec)| MIGRATED_ORDER.contains(&spec.name))
             .map(|(rank, _)| *rank)
@@ -1146,10 +1152,13 @@ mod tests {
             default_enabled: true,
             capability_id: None,
         };
-        let mut ranked = [(7, flag("zeta")), (7, flag("alpha"))];
-        ranked.sort_by(|(rank_a, a), (rank_b, b)| rank_a.cmp(rank_b).then_with(|| a.name.cmp(b.name)));
-        let names: Vec<&str> = ranked.iter().map(|(_, spec)| spec.name).collect();
-        assert_eq!(names, ["alpha", "zeta"]);
+        let ranked = rank_flags(
+            &[(7, flag("zeta")), (3, flag("first"))],
+            &[&[(7, flag("alpha"))], &[(7, flag("gamma"))]],
+            &[(7, flag("beta")), (9, flag("last"))],
+        );
+        let names: Vec<&str> = ranked.iter().map(|spec| spec.name).collect();
+        assert_eq!(names, ["first", "alpha", "beta", "gamma", "zeta", "last"]);
     }
 
     fn experiment(key: &'static str, lane: Option<ExperimentLane>) -> ExperimentSpec {
@@ -1216,7 +1225,7 @@ mod tests {
     #[test]
     fn migrating_any_central_experiment_preserves_order_and_lane_winners() {
         let central = experiments::CENTRAL_EXPERIMENTS;
-        let before = rank_experiments(generated_flags::GENERATED_EXPERIMENTS, central);
+        let before = rank_experiments(flags::GENERATED_EXPERIMENTS, central);
         let enabled = |name: &str| !name.ends_with("_ab_split") && name != DELTA_REREVIEW_EXPERIMENT;
         for migrated in central {
             let remaining: Vec<_> = central
@@ -1224,7 +1233,7 @@ mod tests {
                 .copied()
                 .filter(|(_, spec)| spec.key != migrated.1.key)
                 .collect();
-            let mut generated = generated_flags::GENERATED_EXPERIMENTS.to_vec();
+            let mut generated = flags::GENERATED_EXPERIMENTS.to_vec();
             generated.push(*migrated);
             let after = rank_experiments(&generated, &remaining);
             assert_eq!(before, after, "migration changed order: {}", migrated.1.key);
@@ -1847,9 +1856,9 @@ mod tests {
 
     #[test]
     fn snapshot_all_reports_capability_present_correctly() {
-        // Build a synthetic store with a custom REGISTRY entry is not
-        // feasible (REGISTRY is const), so we test CapabilityRegistry
-        // directly via the snapshot logic's building blocks.
+        // REGISTRY is built once from the compiled-in flag files and cannot
+        // be extended at runtime, so we test CapabilityRegistry directly via
+        // the snapshot logic's building blocks.
         let reg = CapabilityRegistry::new();
         // A capability that is absent.
         assert!(!reg.is_present("example_capability"));
