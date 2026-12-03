@@ -73,9 +73,6 @@ steps:
     timeout_in_minutes: 60
     artifact_paths:
       - "bazel-execlogs/**/*"
-      - "bazel-out/**/extra_action_outputs/**/*"
-      - "bazel-testlogs/**/test.log"
-      - "bazel-testlogs/**/test.xml"
     agents:
       queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"
     notify:

@@ -10,12 +10,15 @@ import re
 import shutil
 import subprocess
 import sys
-from urllib.parse import unquote, urlparse
 import xml.etree.ElementTree as ET
 
+_STEPS_DIR = str(Path(__file__).resolve().parent)
+if _STEPS_DIR not in sys.path:
+    sys.path.insert(0, _STEPS_DIR)
 
-def identity(event_id):
-    return event_id['label'], event_id.get('configuration', {}).get('id', '')
+import bep_test_events
+
+identity = bep_test_events.identity
 
 
 def failed_cases(path):
@@ -48,10 +51,7 @@ def copy_outputs(items, output, folder, cases, seen, required=False, log_cases=N
         uri = item.get('uri', '')
         if uri in seen:
             continue
-        parsed = urlparse(uri)
-        if parsed.scheme != 'file':
-            raise ValueError(f'Expected a local BEP output, got {uri}')
-        source = Path(unquote(parsed.path))
+        source = bep_test_events.local_output_path(uri)
         name = Path(item.get('name') or source.name).name
         if not required and not source.is_file() and name not in ('test.log', 'test.xml'):
             missing.append(uri)
@@ -69,15 +69,13 @@ def copy_outputs(items, output, folder, cases, seen, required=False, log_cases=N
 
 
 def collect(bep, output):
-    results, summaries = {}, {}
-    with bep.open() as stream:
-        for line in stream:
-            event = json.loads(line)
-            if 'testResult' in event:
-                key = identity(event['id']['testResult'])
-                results.setdefault(key, []).append(event)
-            if event.get('testSummary', {}).get('overallStatus') == 'FLAKY':
-                summaries[identity(event['id']['testSummary'])] = event['testSummary']
+    events = bep_test_events.load_test_events(bep)
+    results = events.results
+    summaries = {
+        key: summary
+        for key, summary in events.summaries.items()
+        if summary.get('overallStatus') == 'FLAKY'
+    }
     tests = []
     for key, summary in sorted(summaries.items()):
         attempts, cases, log_cases, seen, unparsed = [], set(), set(), set(), set()

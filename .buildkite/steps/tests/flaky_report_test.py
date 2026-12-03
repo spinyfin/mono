@@ -241,14 +241,19 @@ class ReportTest(unittest.TestCase):
 pathlib.Path(os.environ['REPORT_MARKER']).touch()
 sys.exit(int(os.environ['REPORT_STATUS']))
 ''')
+            (folder / 'upload-failed-test-logs.py').write_text(
+                'import os, sys; sys.exit(int(os.environ["UPLOAD_STATUS"]))')
             query_bazel = folder / 'real-bazel'
             query_bazel.write_text('#!/bin/bash\nexit 0\n')
             query_bazel.chmod(0o755)
             marker = folder / 'reported'
-            for test_status, report_status, expected in ((0, 0, 0), (1, 0, 1), (0, 1, 1), (1, 1, 1)):
+            for test_status, report_status, upload_status, expected in (
+                    (0, 0, 0, 0), (1, 0, 0, 1), (0, 1, 0, 1), (1, 1, 0, 1),
+                    (0, 0, 1, 1), (1, 0, 1, 1)):
                 marker.unlink(missing_ok=True)
                 env = dict(os.environ, TEST_STATUS=str(test_status),
                            REPORT_STATUS=str(report_status), REPORT_MARKER=str(marker),
+                           UPLOAD_STATUS=str(upload_status),
                            CI_REAL_BAZEL=str(query_bazel))
                 result = subprocess.run(['bash', str(script)], env=env, capture_output=True)
                 self.assertEqual(result.returncode, expected, result.stderr)

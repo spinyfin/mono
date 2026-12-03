@@ -62,8 +62,10 @@ class ClippyGateTest(unittest.TestCase):
         workspace = Path(os.environ['TEST_SRCDIR']) / os.environ['TEST_WORKSPACE']
         steps = workspace / '.buildkite/steps'
         for name in ('bazel-build-test.sh', 'integrity-bazel.sh'):
-            for build_status, test_status in ((0, 0), (1, 0), (0, 1)):
-                with self.subTest(step=name, build=build_status, test=test_status):
+            for build_status, test_status, upload_status in (
+                    (0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)):
+                with self.subTest(step=name, build=build_status, test=test_status,
+                                  upload=upload_status):
                     with tempfile.TemporaryDirectory() as temp:
                         root = Path(temp)
                         shutil.copyfile(steps / name, root / name)
@@ -89,6 +91,8 @@ bazel_verify_only() {
 }
 ''')
                         (root / 'report-flaky-tests.py').write_text('')
+                        (root / 'upload-failed-test-logs.py').write_text(
+                            'import os, sys; sys.exit(int(os.environ.get("UPLOAD_STATUS", "0")))\n')
                         stub = root / 'tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh'
                         stub.parent.mkdir(parents=True)
                         stub.write_text('#!/bin/bash\nexit 0\n')
@@ -101,6 +105,7 @@ bazel_verify_only() {
                             QUERIES=str(queries),
                             BUILD_STATUS=str(build_status),
                             TEST_STATUS=str(test_status),
+                            UPLOAD_STATUS=str(upload_status),
                             CI_REAL_BAZEL=str(real_bazel),
                             CI_BAZEL_STARTUP_FLAGS='--max_idle_secs=1',
                             # REPOBIN_BAZEL_FLAGS is query-oriented but still
@@ -111,8 +116,10 @@ bazel_verify_only() {
                         )
                         result = subprocess.run(['bash', str(root / name)], cwd=root,
                                                 env=env, capture_output=True, text=True)
-                        self.assertEqual(result.returncode, int(bool(build_status or test_status)),
-                                         result.stdout + result.stderr)
+                        self.assertEqual(
+                            result.returncode,
+                            int(bool(build_status or test_status or upload_status)),
+                            result.stdout + result.stderr)
                         invocations = [line.split() for line in calls.read_text().splitlines()]
                         build = invocations[0]
                         manual = [line for line in invocations[1:]

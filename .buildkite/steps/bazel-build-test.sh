@@ -50,9 +50,12 @@ test_status=0
 # Preserve retry evidence even with minimal remote output downloads.
 bazel_verify_only test --flaky_test_attempts=2 --remote_download_regex='.*testlogs/.*\.(log|xml)$' --build_event_json_file="${report_dir}/events.json" --nobuild_event_json_file_path_conversion --test_output=errors --keep_going -- //... -//tools/boss/app-macos/... -//tools/boss/installer/... || test_status=$?
 
+upload_status=0
+python3 "$(dirname "${BASH_SOURCE[0]}")/upload-failed-test-logs.py" "${report_dir}/events.json" "${report_dir}/failed-test-logs" || upload_status=$?
+
 report_status=0
 python3 "$(dirname "${BASH_SOURCE[0]}")/report-flaky-tests.py" "${report_dir}/events.json" "${report_dir}" || report_status=$?
-if ((report_status == 0)); then
+if ((report_status == 0 && upload_status == 0)); then
   rm -rf "$report_dir"
 fi
 # A reporting error must stay visible, and must never hide a test failure.
@@ -60,6 +63,10 @@ if ((test_status != 0)); then
   echo "^^^ +++"
   echo "[bazel-test] FAILED"
   exit 1
+fi
+
+if ((upload_status != 0)); then
+  exit "$upload_status"
 fi
 
 if ((report_status != 0)); then
