@@ -751,7 +751,7 @@ fn answering_a_gated_revision_records_the_answer_and_waits_for_its_gate() {
                     name: "Land the first part".into(),
                     brief: "Land the first part of the change.".into(),
                     file_count_bypass: Some(boss_protocol::FileCountBypassSpec::new(40, 30)),
-                    option_labels: None,
+                    option_labels: Some(boss_protocol::AnswerOptionLabels::split_or_bypass()),
                     existing_id: None,
                     existing_pr: None,
                 },

@@ -282,7 +282,7 @@ pub(super) fn file_count_bypass_no_spec(
     let Some(record) = stored_question(conn, group)? else {
         return Ok(None);
     };
-    if record.question.answer_type.no_coherent_split().is_some() {
+    if !record.question.answer_type.no_authorizes_file_count_bypass() {
         return Ok(None);
     }
     let spec = record.question.answer_type.file_count_bypass().cloned();

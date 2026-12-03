@@ -766,6 +766,53 @@ async fn near_limit_clunky_split_asks_split_or_bypass() {
 }
 
 #[tokio::test]
+async fn near_limit_named_answers_apply_split_or_scoped_bypass() {
+    for choice in ["Split", "Bypass limit"] {
+        let (state, _dir, old_execution, task_id) =
+            parked_task_with_question(file_count_split_payload_with(33, 30, Some("shared generated types"))).await;
+        let response = call_with_peer(
+            &state,
+            None,
+            FrontendRequest::AnswerOperatorQuestion {
+                suppress_start: false,
+                id: task_id.clone(),
+                answer: boss_protocol::OperatorAnswer::MultipleChoice { value: choice.into() },
+            },
+        )
+        .await;
+        assert!(
+            matches!(response, FrontendEvent::WorkItemUpdated { .. }),
+            "{response:?}"
+        );
+        let task = question_task(&state, &task_id);
+        let created = chore_named(&state, &task.product_id, FILE_COUNT_SPLIT_NAME);
+        if choice == "Split" {
+            assert_eq!(created.len(), 1);
+            assert_eq!(prerequisites_of(&state, &task_id), vec![created[0].id.clone()]);
+            assert_eq!(task.blocked_reason.as_deref(), Some("dependency"));
+            assert!(!task.description.contains("BYPASS_CHANGE_FILE_COUNT"));
+        } else {
+            assert!(created.is_empty());
+            assert!(task.description.contains("## Repo owner approval"));
+            assert!(
+                task.description.contains("up to 33 files (repository limit 30)"),
+                "{}",
+                task.description
+            );
+            assert!(task.description.contains("BYPASS_CHANGE_FILE_COUNT"));
+            assert!(
+                state
+                    .work_db
+                    .list_executions(Some(&task_id))
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.id != old_execution && !e.status.is_terminal())
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn near_limit_clean_split_creates_the_prerequisite_with_no_question() {
     let (state, _dir, _, task_id) = parked_task_with_question(file_count_split_payload_with(33, 30, None)).await;
     let task = question_task(&state, &task_id);
@@ -829,6 +876,8 @@ async fn over_limit_split_on_ci_failure_keeps_the_domain_hold() {
     let task = question_task(&state, &task_id);
     assert_eq!(task.status, boss_protocol::TaskStatus::Blocked);
     assert_eq!(task.blocked_reason.as_deref(), Some("ci_failure"));
+    let created = chore_named(&state, &task.product_id, FILE_COUNT_SPLIT_NAME);
+    assert_eq!(prerequisites_of(&state, &task_id), vec![created[0].id.clone()]);
     assert_eq!(chore_named(&state, &task.product_id, FILE_COUNT_SPLIT_NAME).len(), 1);
     assert!(task.description.contains("Over-limit change split automatically"));
     assert!(state.work_db.list_operator_questions(&task_id).unwrap().is_empty());
@@ -912,6 +961,22 @@ async fn auto_apply_error_still_terminalizes_the_execution() {
         .unwrap();
     assert!(finished.status.is_terminal(), "{:?}", finished.status);
     assert_eq!(task.description, "x".repeat(501));
+    assert_eq!(task.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+    assert!(task.operator_question.is_some());
+    // Repair the invalid project so the stored question can carry out Yes.
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute("UPDATE tasks SET project_id = NULL WHERE id = ?1", [&task_id])
+        .unwrap();
+    assert!(matches!(
+        answer_question(&state, &task_id, true).await,
+        FrontendEvent::WorkItemUpdated { .. }
+    ));
+    let created = chore_named(&state, &task.product_id, FILE_COUNT_SPLIT_NAME);
+    assert_eq!(created.len(), 1);
+    assert_eq!(prerequisites_of(&state, &task_id), vec![created[0].id.clone()]);
 }
 
 const LINK_PR_URL: &str = "https://github.com/acme/widget/pull/9";

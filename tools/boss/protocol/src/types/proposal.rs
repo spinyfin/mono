@@ -1838,6 +1838,15 @@ impl OperatorAnswerType {
         }
     }
 
+    /// A No answer grants a bypass only for a near-limit question or an
+    /// explicitly labelled legacy Split / Bypass limit question.
+    pub fn no_authorizes_file_count_bypass(&self) -> bool {
+        self.no_coherent_split().is_none()
+            && self.file_count_bypass().is_some()
+            && (self.near_limit_clunky_bypass().is_some()
+                || self.option_labels() == Some(&AnswerOptionLabels::split_or_bypass()))
+    }
+
     /// Over-limit change with no named first PR: ask whether to keep one PR.
     pub fn no_coherent_split(&self) -> Option<&FileCountBypassSpec> {
         match self {
@@ -2305,6 +2314,7 @@ mod tests {
         };
         assert!(split_type.over_limit_split().is_some());
         assert!(split_type.near_limit_clunky_bypass().is_none());
+        assert!(!split_type.no_authorizes_file_count_bypass());
         let clunky_type = OperatorAnswerType::CreatePrerequisiteTask {
             name: "Extract the first PR".into(),
             brief: "Land the first capability.".into(),
@@ -2315,6 +2325,7 @@ mod tests {
         };
         assert!(clunky_type.over_limit_split().is_none());
         assert!(clunky_type.near_limit_clunky_bypass().is_some());
+        assert!(clunky_type.no_authorizes_file_count_bypass());
         let no_split = OperatorAnswerType::CreatePrerequisiteTask {
             name: String::new(),
             brief: String::new(),
@@ -2325,6 +2336,7 @@ mod tests {
         };
         assert!(no_split.no_coherent_split().is_some());
         assert!(no_split.over_limit_split().is_none());
+        assert!(!no_split.no_authorizes_file_count_bypass());
     }
 }
 

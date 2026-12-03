@@ -841,6 +841,10 @@ pub(super) fn auto_apply_over_limit_split_in_tx(
         );
         return Ok(Some(linked));
     }
+    if !park {
+        // Keep the domain hold while making the prerequisite gate durable.
+        deps::insert_edge(conn, &task.id, &linked.id, RELATION_BLOCKS, now)?;
+    }
     tracing::info!(
         work_item_id = %task.id,
         prerequisite_id = %linked.id,

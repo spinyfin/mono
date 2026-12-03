@@ -569,7 +569,7 @@ fn labelled_yes_no_attention_stores_canonical_answer_and_rejects_typos() {
 #[test]
 fn named_bypass_answer_reaches_the_file_count_bypass_consumer() {
     let (db, product_id, project_id, _task_id) = fixture();
-    let run = |answer: &str| {
+    let run = |answer: &str, labelled: bool| {
         // A parent with an open PR, so the answer continues that PR as a revision.
         let task = db
             .create_task(
@@ -596,7 +596,7 @@ fn named_bypass_answer_reaches_the_file_count_bypass_consumer() {
                 name: "Extract the first capability".to_owned(),
                 brief: "Land the first capability as its own PR.".to_owned(),
                 file_count_bypass: Some(boss_protocol::FileCountBypassSpec::new(48, 30)),
-                option_labels: Some(boss_protocol::AnswerOptionLabels::split_or_bypass()),
+                option_labels: labelled.then(boss_protocol::AnswerOptionLabels::split_or_bypass),
                 existing_id: None,
                 existing_pr: None,
             },
@@ -633,7 +633,7 @@ fn named_bypass_answer_reaches_the_file_count_bypass_consumer() {
         )
     };
 
-    let (stored, description) = run("Bypass limit");
+    let (stored, description) = run("Bypass limit", true);
     assert_eq!(stored.as_deref(), Some("no"));
     assert!(
         !description.contains("A No answer does not authorize the proposed action."),
@@ -645,9 +645,13 @@ fn named_bypass_answer_reaches_the_file_count_bypass_consumer() {
         "{description}"
     );
 
-    let (stored, description) = run("Split");
+    let (stored, description) = run("Split", true);
     assert_eq!(stored.as_deref(), Some("yes"));
     assert!(!description.contains("## Repo owner approval"), "{description}");
+    let (stored, description) = run("no", false);
+    assert_eq!(stored.as_deref(), Some("no"));
+    assert!(!description.contains("## Repo owner approval"), "{description}");
+    assert!(!description.contains("BYPASS_CHANGE_FILE_COUNT"), "{description}");
 }
 
 #[test]

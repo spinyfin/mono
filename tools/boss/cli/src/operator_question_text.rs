@@ -30,12 +30,15 @@ pub(crate) fn operator_question_lines(record: &OperatorQuestionRecord) -> Vec<St
         lines.push("  Proposed brief:".into());
         lines.extend(brief.lines().map(|line| format!("    {line}")));
         if let Some(spec) = q.answer_type.file_count_bypass() {
-            let suffix = q
-                .answer_type
-                .option_labels()
-                .map_or("The engine applies this split.".to_owned(), |labels| {
-                    format!("{} authorizes a file-count exception for this PR only.", labels.no)
-                });
+            let suffix = if q.answer_type.no_coherent_split().is_some() {
+                "Yes authorizes a file-count exception for this PR only; No continues the search for a split."
+                    .to_owned()
+            } else if q.answer_type.no_authorizes_file_count_bypass() {
+                let label = q.answer_type.option_labels().map_or("No", |labels| labels.no.as_str());
+                format!("{label} authorizes a file-count exception for this PR only.")
+            } else {
+                "Yes applies the split; No declines it without authorizing a file-count exception.".to_owned()
+            };
             lines.push(format!(
                 "  File-count split: {} files, limit {}. {suffix}",
                 spec.files, spec.limit
@@ -167,7 +170,10 @@ mod tests {
         let old =
             operator_question_lines(&record(split(None), Some(OperatorAnswer::YesNo { value: false }))).join("\n");
         assert!(!old.contains("Options:"), "{old}");
-        assert!(old.contains("The engine applies this split."), "{old}");
+        assert!(
+            old.contains("No declines it without authorizing a file-count exception."),
+            "{old}"
+        );
         assert!(!old.contains("Bypass limit"), "{old}");
         assert!(old.contains("Answer: No; by: human"), "{old}");
         let yes_no = operator_question_lines(&record(OperatorAnswerType::YesNo, None)).join("\n");
@@ -195,6 +201,22 @@ mod tests {
             typed_choice.contains("Options:\n    Chore is obsolete, archive it [archive]\n    Retry [resume]"),
             "{typed_choice}"
         );
+    }
+
+    #[test]
+    fn a_question_with_no_coherent_split_describes_the_yes_exception() {
+        let mut answer_type = split(None);
+        if let OperatorAnswerType::CreatePrerequisiteTask { name, brief, .. } = &mut answer_type {
+            name.clear();
+            brief.clear();
+        }
+        let listed = operator_question_lines(&record(answer_type, None)).join("\n");
+        assert!(
+            listed.contains("Yes authorizes a file-count exception for this PR only"),
+            "{listed}"
+        );
+        assert!(listed.contains("No continues the search for a split"), "{listed}");
+        assert!(!listed.contains("Yes applies the split"), "{listed}");
     }
 
     #[test]
