@@ -32,7 +32,7 @@ Every figure below comes from `boss cost experiment <key>`. Its definitions are 
 | `post_merge_review_slim`   | `off`                           | None                                                                                      | Never enabled; its guardrail report has not landed.                                                                         |
 | `revision_gate_bar`        | Not in the running build        | None                                                                                      | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                    |
 | `min_review_changed_lines` | Not in the running build        | None                                                                                      | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                    |
-| `terse_worker_output`      | `off` (paused)                  | Paused, 2026-12-02                                                                        | Split ran about an hour; too few families. Off until the directive is delivered as developer/system instructions.           |
+| `terse_worker_output`      | `off` (paused)                  | Paused, 2026-12-02                                                                        | Split ran about an hour; too few families. Off. A later developer/system-instructions version needs a new key.              |
 | Others                     | Open PR or proposed             | None                                                                                      | See [Not yet registered](#not-yet-registered).                                                                              |
 
 ## Registered experiments
@@ -150,6 +150,8 @@ Comparable (both arms over 15 families), but the treatment arm is well short of 
 
 The guardrail source the experiments reference names, `boss cost review-yield`, does not exist in the CLI yet (it is open in mono#3963).
 
+<a id="supervisor_standard_tier"></a>
+
 ### `supervisor_standard_tier` (adopted 2026-12-02)
 
 - **Lane:** none (its runs are disjoint from the other routing experiments').
@@ -223,12 +225,14 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 - **Outcome so far:** none.
 - **Decision:** none.
 
+<a id="terse_worker_output"></a>
+
 ### `terse_worker_output` (paused 2026-12-02)
 
 - **Lane:** `worker_prompt` (registered after `batched_search` and `blocking_waits`, so it is held while either earlier experiment in the lane is on).
 - **What it is:** treated Standard workers on every driver are told not to narrate, announce next steps, or recap between tool calls, while keeping PR descriptions, commit messages, requested documents, required structured markers, and answers to questions. See [`token-experiments.md`](token-experiments.md#terse_worker_output).
-- **Status:** `off` (paused). The split was turned on about 20:00 CT on 2026-12-02 and turned off about 21:10 CT the same day by the repo owner. It stays off until a new experiment version delivers the directive through each driver's developer/system instructions.
-- **Outcome so far:** none. Too few families enrolled during the hour it ran for any outcome. Judge a later version on output tokens and cache-read tokens per merged family per arm in `boss cost experiment terse_worker_output` and the Token Usage window's Experiments tab.
+- **Status:** `off` (paused). The split was turned on about 20:00 CT on 2026-12-02 and turned off about 21:10 CT the same day by the repo owner. It stays off. A later version that delivers the directive through each driver's developer/system instructions is a new key; do not re-enable this one.
+- **Outcome so far:** none. Too few families enrolled during the hour it ran for any outcome. Read this paused experiment on output tokens and cache-read tokens per merged family per arm in `boss cost experiment terse_worker_output` and the Token Usage window's Experiments tab.
 - **Decision:** **Paused**, 2026-12-02 (about 21:10 CT), by the repo owner. The directive is inserted into the worker prompt body. In a controlled offline Codex test (codex-cli 0.169.0, gpt-6-astra, 3 runs per arm), the directive only roughly halved narration when placed in the prompt (47 → 24 words between tool calls). Delivered as developer instructions, it eliminated narration (0 words in 3 of 3 runs).
 
 ## Not yet registered
