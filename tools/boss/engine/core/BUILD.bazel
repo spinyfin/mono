@@ -59,7 +59,10 @@ rust_binary(
         "//tools/boss/event-shim:boss-event",
         "//tools/cube",
         "//tools/repobin",
-    ],
+    ] + select({
+        "@platforms//os:osx": ["//tools/boss/claude-agent-acp:adapter"],
+        "//conditions:default": [],
+    }),
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     # Version and provenance come from leaf crates, not from this crate's

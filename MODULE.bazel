@@ -541,6 +541,22 @@ test_runtime_repository(
 # Rebuild procedure: tools/boss/docs/runbooks/update-ghostty-prebuilt.md
 http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
+# Claude ACP standalone adapter validated by the coordinator spike. Only the
+# adapter executable is packaged; CLAUDE_CODE_EXECUTABLE selects installed Claude.
+http_archive(
+    name = "claude_agent_acp_darwin_arm64",
+    build_file = "//tools/boss/claude-agent-acp:archive.BUILD",
+    sha256 = "9b6e176ea52947442b0f995c7cd8a1718fd806fc8563bf92d81fb9dfd7010877",
+    urls = ["https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.110.0/claude-agent-acp-darwin-arm64.zip"],
+)
+
+http_archive(
+    name = "claude_agent_acp_darwin_x64",
+    build_file = "//tools/boss/claude-agent-acp:archive.BUILD",
+    sha256 = "bde50c8616718a0a2657486fc2c635e21d58744a6bfbb847ff374145f4649c67",
+    urls = ["https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.110.0/claude-agent-acp-darwin-x64.zip"],
+)
+
 gc_store_repositories = use_extension("//tools/cube:testdata/gc_store_repository.bzl", "gc_store_repositories")
 use_repo(gc_store_repositories, "cube_gc_store_tree")
 

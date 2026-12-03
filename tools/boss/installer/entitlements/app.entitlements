@@ -4,7 +4,8 @@
 <!--
     Entitlements for the Developer ID signed Boss.app. Applied to the app
     bundle only, by sign-boss-app.sh; the bundled command line tools are
-    signed with the hardened runtime and no entitlements at all.
+    signed with the hardened runtime. Only the Bun ACP adapter gets the
+    separate adapter.entitlements list for JavaScriptCore JIT.
 
     The list is empty on purpose. Boss runs under the hardened runtime
     without the App Sandbox, and nothing it does needs an exception to the
@@ -17,7 +18,7 @@
       - Every Mach-O in the bundle links only system libraries. GhosttyKit is
         a static library, so no code signed by anyone else is loaded and
         com.apple.security.cs.disable-library-validation is not needed.
-      - No code is generated at run time. The terminal renderer compiles
+      - The app generates no code at run time. The terminal renderer compiles
         Metal shaders through the system, and Ghostty's own notarized
         releases ship without com.apple.security.cs.allow-jit and without
         com.apple.security.cs.allow-unsigned-executable-memory.

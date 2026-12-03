@@ -121,7 +121,7 @@ pub const DEFAULT_COORDINATOR_MODEL: &str = "opus";
 /// Environment variable naming the ACP adapter command for the chat-backed
 /// coordinator (e.g. `node /path/to/claude-agent-acp/dist/index.js` or
 /// `/path/to/claude-agent-acp`). Parsed with shell quoting (`shlex::split`).
-/// When unset or blank, preflight searches `PATH` for `claude-agent-acp`.
+/// When unset or blank, preflight resolves the bundled `claude-agent-acp`.
 pub const COORDINATOR_ACP_ADAPTER_CMD_ENV: &str = "BOSS_COORDINATOR_ACP_ADAPTER_CMD";
 
 #[derive(Debug, Clone)]
@@ -278,7 +278,7 @@ pub struct WorkConfig {
     /// Optional explicit command line (program + args) for the Claude ACP
     /// adapter used when the coordinator runs on the chat backend. Loaded from
     /// [`COORDINATOR_ACP_ADAPTER_CMD_ENV`]; `None` falls back to finding
-    /// `claude-agent-acp` on `PATH` during chat backend preflight.
+    /// the bundled `claude-agent-acp` during chat backend preflight.
     pub coordinator_acp_adapter_cmd: Option<Vec<String>>,
     /// Hub listener, host credentials and server TLS identity. Inert until
     /// listen, credentials directory and TLS cert/key are all set. Test

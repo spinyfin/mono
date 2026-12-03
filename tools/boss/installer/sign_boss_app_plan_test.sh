@@ -47,11 +47,15 @@ if [[ "$(tail -1 "${plan}")" != "bundle"$'\t'"${BUNDLE_ID}"$'\t'"." ]]; then
 fi
 
 # Everything the release step later runs or the app launches from the bundle.
-for required in "${engine_fragment}" Contents/Resources/bin/boss Contents/Resources/bin/bossctl; do
+for required in "${engine_fragment}" Contents/Resources/bin/boss Contents/Resources/bin/bossctl Contents/Resources/bin/claude-agent-acp; do
   if [[ -z "$(awk -F '\t' -v path="${required}" '$1 == "nested" && $3 == path' "${plan}")" ]]; then
     fail "${required} is not in the signing plan"
   fi
 done
+
+if [[ -e "${app}/Contents/Resources/bin/claude" ]]; then
+  fail "the adapter must use installed Claude, not ship a second CLI"
+fi
 
 while IFS=$'\t' read -r kind identifier path; do
   [[ "${kind}" == "nested" ]] || continue
